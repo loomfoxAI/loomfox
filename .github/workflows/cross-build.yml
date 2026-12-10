@@ -5,7 +5,7 @@ name: cross-build
 on:
   workflow_dispatch:
   push:
-    branches: [ci/cross-build, port/windows, "port/windows-*"]
+    branches: [ci/cross-build, port/windows, "port/windows-*", "port/linux-*"]
 
 jobs:
   build:
@@ -123,10 +123,8 @@ jobs:
           RUSTFLAGS: ${{ matrix.app_rustflags }}
         run: cargo build --release --locked -p loomfox-app
 
-      # Windows only, and blocking. The Linux runner was lost three runs in a row in this step
-      # (out of memory even at one build job and two test threads), which also skipped the
-      # artifact upload: Linux tests are left to a larger runner. The app's own test binary
-      # is left out (macOS CI runs it).
+      # Windows only, and blocking (Linux tests are their own job, below). The app's own test
+      # binary is left out (macOS CI runs it).
       - name: Tests (Windows)
         if: always() && runner.os == 'Windows'
         env:
@@ -146,3 +144,41 @@ jobs:
             target/release/loomfox.exe
             target/release/loomfox-app
             target/release/loomfox-app.exe
+
+  # Linux tests in a job of their own: after the app's release build in the same job the runner
+  # was lost three runs in a row. Here nothing builds GPUI (the app is left out, as on Windows),
+  # with swap, two build jobs, no debug info and two test threads. Memory is logged every 15 s
+  # into the step's own output, so a lost runner still shows how close it got.
+  tests-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Add swap
+        run: |
+          sudo swapoff -a || true
+          sudo fallocate -l 8G /mnt/swapfile2 || sudo fallocate -l 8G /swapfile2
+          f=$(ls /mnt/swapfile2 2>/dev/null || echo /swapfile2)
+          sudo chmod 600 "$f" && sudo mkswap "$f" && sudo swapon "$f"
+          nproc; free -m; df -h /
+
+      - run: rustup show active-toolchain
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: tests
+
+      - name: Tests (Linux)
+        env:
+          CARGO_BUILD_JOBS: "2"
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_PROFILE_TEST_DEBUG: "0"
+        run: |
+          (while sleep 15; do echo "mem: $(free -m | awk '/Mem:/ {print "used " $3 " MiB, available " $7 " MiB"} /Swap:/ {print "swap " $3 " MiB"}' | paste -sd' ')"; done) &
+          monitor=$!
+          status=0
+          cargo test --locked --no-fail-fast --workspace --exclude loomfox-app -- --test-threads=2 || status=$?
+          kill $monitor
+          free -m
+          exit $status
