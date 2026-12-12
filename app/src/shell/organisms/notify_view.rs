@@ -30,9 +30,8 @@ use crate::tokens::theme::Theme;
 /// The popover's footer: what is holding notifications back, if anything.
 fn quiet_note(settings: &crate::ui_state::NotificationSettings) -> Option<String> {
     let clock = |minutes: u16| format!("{:02}:{:02}", minutes / 60, minutes % 60);
-    let through = if settings.break_through { ": Needs you still comes through" } else { "" };
     if settings.do_not_disturb {
-        Some(format!("Do Not Disturb is on{through}"))
+        Some("Do Not Disturb is on".to_string())
     } else if settings.quiet_hours {
         Some(format!("Quiet hours {}–{}", clock(settings.quiet_from), clock(settings.quiet_to)))
     } else {
@@ -824,7 +823,52 @@ impl Shell {
     }
 }
 
+/// The Notify me menu's last entry, Tell me when it's done.
+const TELL: usize = 4;
+
 impl Shell {
+    fn choose_task_notify(&mut self, task: &str, choose: Option<notify::TaskMode>, cx: &mut Context<Self>) {
+        let task = task.to_string();
+        self.change_notifications(cx, |settings| match choose {
+            Some(mode) => {
+                settings.tasks.insert(task, mode);
+            },
+            None => {
+                settings.tasks.remove(&task);
+            },
+        });
+    }
+
+    fn toggle_tell_done(&mut self, task: &str, cx: &mut Context<Self>) {
+        let task = task.to_string();
+        self.change_notifications(cx, |settings| {
+            if !settings.tell_done.remove(&task) {
+                settings.tell_done.insert(task);
+            }
+        });
+    }
+
+    /// Up and Down pick an entry, Return chooses it, Escape closes the menu.
+    fn task_notify_key(&mut self, event: &KeyDownEvent, task: &str, cx: &mut Context<Self>) {
+        match event.keystroke.key.as_str() {
+            "escape" => {
+                self.notify.task_menu = false;
+                self.notify.task_highlight = None;
+            },
+            "down" => self.notify.task_highlight = Some(self.notify.task_highlight.map_or(0, |ix| (ix + 1).min(TELL))),
+            "up" => self.notify.task_highlight = Some(self.notify.task_highlight.map_or(0, |ix| ix.saturating_sub(1))),
+            "enter" => match self.notify.task_highlight {
+                Some(TELL) => self.toggle_tell_done(task, cx),
+                Some(0) => self.choose_task_notify(task, None, cx),
+                Some(ix) => self.choose_task_notify(task, notify::TaskMode::ALL.get(ix - 1).copied(), cx),
+                None => return,
+            },
+            _ => return,
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
     /// The task page's "Notify me": how much this task tells you, always showing the current
     /// choice so it is never a hidden mute. A task never set follows Settings.
     pub(in crate::shell) fn task_notify_button(&self, company: &std::path::Path, project: &str, key: &str, id: &str, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -833,13 +877,26 @@ impl Shell {
         let mode = settings.tasks.get(&task).copied();
         let tell_done = settings.tell_done.contains(&task);
         let open = self.notify.task_menu;
+        let lit = self.notify.task_highlight;
         let label = match mode {
             Some(mode) => format!("Notify me: {}", mode.label()),
             None => "Notify me: Default".to_string(),
         };
         let muted = mode == Some(notify::TaskMode::Mute);
+        let keys_task = task.clone();
+        // The keys live on the always-drawn button, so the menu answers them from its first frame.
         let trigger = div()
             .id("tp-notify")
+            .track_focus(&self.notify.task_focus)
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                if this.notify.task_menu {
+                    this.task_notify_key(event, &keys_task, cx);
+                } else if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                    this.notify.task_menu = true;
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             .h(px(26.0))
             .px(px(10.0))
             .flex()
@@ -869,6 +926,7 @@ impl Shell {
                     .rounded(px(8.0))
                     .cursor_pointer()
                     .when(on, |this| this.bg(hex(0x26262a)))
+                    .when(lit == Some(ix), |this| this.bg(hex(0x2c2c30)))
                     .hover(|style| style.bg(hex(0x232326)))
                     .child(div().flex_none().w(px(14.0)).pt(px(2.0)).when(on, |this| this.child(icon(CHECK).size(px(13.0)).text_color(brand::fox_orange()))))
                     .child(
@@ -880,17 +938,7 @@ impl Shell {
                             .child(div().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(theme.foreground).child(title))
                             .child(div().text_xs().text_color(theme.muted_foreground).child(line)),
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let task = task.clone();
-                        this.change_notifications(cx, |settings| match choose {
-                            Some(mode) => {
-                                settings.tasks.insert(task, mode);
-                            },
-                            None => {
-                                settings.tasks.remove(&task);
-                            },
-                        });
-                    })),
+                    .on_click(cx.listener(move |this, _, _, cx| this.choose_task_notify(&task, choose, cx))),
             )
         };
         let mut rows = vec![option(0, "Default", "As Settings › Notifications says", mode.is_none(), None, cx)];
@@ -911,6 +959,7 @@ impl Shell {
                     .rounded(px(8.0))
                     .cursor_pointer()
                     .when(muted, |this| this.opacity(0.5))
+                    .when(lit == Some(TELL), |this| this.bg(hex(0x2c2c30)))
                     .hover(|style| style.bg(hex(0x232326)))
                     .child(div().flex_none().w(px(14.0)).pt(px(2.0)).when(tell_done, |this| this.child(icon(CHECK).size(px(13.0)).text_color(brand::fox_orange()))))
                     .child(
@@ -922,14 +971,7 @@ impl Shell {
                             .child(div().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(theme.foreground).child("Tell me when it’s done"))
                             .child(div().text_xs().text_color(theme.muted_foreground).child("Turns off after this task finishes.")),
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let task = task.clone();
-                        this.change_notifications(cx, |settings| {
-                            if !settings.tell_done.remove(&task) {
-                                settings.tell_done.insert(task);
-                            }
-                        });
-                    })),
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_tell_done(&task, cx))),
             )
         };
         let body = div()
@@ -947,8 +989,13 @@ impl Shell {
             .align(crate::ui::popover::Align::End)
             .width(px(300.0))
             .padded(false)
-            .on_open_change(cx.listener(|this, open: &bool, _, cx| {
+            .initial_focus(self.notify.task_focus.clone())
+            .on_open_change(cx.listener(|this, open: &bool, window, cx| {
                 this.notify.task_menu = *open;
+                this.notify.task_highlight = None;
+                if *open {
+                    window.focus(&this.notify.task_focus, cx);
+                }
                 cx.notify();
             }))
             .trigger(probed("tp-notify", trigger))

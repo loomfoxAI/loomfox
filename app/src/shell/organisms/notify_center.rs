@@ -53,8 +53,11 @@ pub(in crate::shell) struct NotifyUi {
     /// Rows drawn while the popover was open: read once it closes.
     pub shown: BTreeSet<String>,
     pub ticking: bool,
-    /// The task page's Notify me menu is open.
+    /// The task page's Notify me menu is open, its focus, and the entry picked with the arrow
+    /// keys (Default, the three modes, then Tell me when it's done).
     pub task_menu: bool,
+    pub task_focus: FocusHandle,
+    pub task_highlight: Option<usize>,
 }
 
 impl NotifyUi {
@@ -73,6 +76,8 @@ impl NotifyUi {
             shown: BTreeSet::new(),
             ticking: false,
             task_menu: false,
+            task_focus: cx.focus_handle(),
+            task_highlight: None,
         }
     }
 }
@@ -268,7 +273,7 @@ impl Shell {
                     let place = found.and_then(|(project, _, _)| project_name(company, project)).into_iter().collect();
                     let task_id = found.and(mail.task.clone());
                     let actions = vec![(parts.action.to_string(), Act::Need(co.clone(), parts.act.clone()))];
-                    Item { level, who: mail_sender(mail), text, quote, mention: true, place, task_id, task, at, actions, ..base }
+                    Item { level, who: mail_sender(mail), text, quote, mention: level == Level::NeedsYou, place, task_id, task, at, actions, ..base }
                 },
                 Need::Memory(_) => Item {
                     text: "needs you to settle its memory".into(),
@@ -372,6 +377,7 @@ impl Shell {
             }
             let settings = self.notification_settings().clone();
             let moment = Moment {
+                dnd: settings.do_not_disturb,
                 quiet: settings.quiet_at(local_minute()),
                 break_through: settings.break_through,
                 watching: false,

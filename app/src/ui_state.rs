@@ -130,6 +130,9 @@ pub struct NotificationSettings {
     pub terminal_bell: bool,
     /// Nothing for the tab you are looking at while the window is in front.
     pub suppress_focused: bool,
+    /// The Needs-you count on the Dock. Stored under a new name: the old `dock_badge` counted
+    /// unread worktrees and was off by default, so an older value says nothing about this one.
+    #[serde(rename = "dock_needs_you")]
     pub dock_badge: bool,
     /// Nothing reaches the system's notifications until it is turned off again (the menu bar
     /// fox's Do Not Disturb, and Settings).
@@ -159,8 +162,8 @@ pub struct NotificationSettings {
     pub quiet_hours: bool,
     pub quiet_from: u16,
     pub quiet_to: u16,
-    /// Needs you still comes through quiet hours, Do Not Disturb and macOS Focus (Time
-    /// Sensitive).
+    /// Needs you still comes through quiet hours and macOS Focus (Time Sensitive). Do Not
+    /// Disturb holds it all the same.
     pub break_through: bool,
     /// Per company, by its folder: Default, Needs you only or Muted.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -227,9 +230,9 @@ impl NotificationSettings {
         }
     }
 
-    /// Whether it is quiet at `minute` (after local midnight): Do Not Disturb, or quiet hours.
+    /// Whether quiet hours are on at `minute` (after local midnight).
     pub fn quiet_at(&self, minute: u16) -> bool {
-        self.do_not_disturb || (self.quiet_hours && crate::notify::in_quiet_hours(self.quiet_from, self.quiet_to, minute))
+        self.quiet_hours && crate::notify::in_quiet_hours(self.quiet_from, self.quiet_to, minute)
     }
 }
 
@@ -720,6 +723,8 @@ mod tests {
         assert!(state.notifications.enabled && state.notifications.suppress_focused);
         assert!(!state.notifications.terminal_bell, "off by default, as Orca's");
         assert!(state.notifications.dock_badge, "the Dock shows what needs you");
+        let older: NotificationSettings = serde_json::from_str(r#"{"dock_badge":false}"#).unwrap();
+        assert!(older.dock_badge, "the old unread-worktrees switch doesn't turn the Needs-you count off");
         let activity = ActivityOptions {
             unread_only: true,
             projects: vec!["site".into()],

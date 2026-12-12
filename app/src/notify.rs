@@ -340,7 +340,9 @@ pub fn diff<'a>(before: &BTreeSet<String>, now: impl IntoIterator<Item = &'a str
 /// What decides whether a new notification interrupts you, besides its level's route.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Moment {
-    /// Do Not Disturb or quiet hours: the rest wait in the bell.
+    /// Do Not Disturb: everything waits in the bell, Needs you too.
+    pub dnd: bool,
+    /// Quiet hours: the rest wait in the bell.
     pub quiet: bool,
     /// Needs you comes through the quiet anyway (Settings' "Needs you can break through").
     pub break_through: bool,
@@ -353,7 +355,7 @@ pub struct Moment {
 
 /// The quiet holds it in the bell.
 fn held(level: Level, moment: Moment) -> bool {
-    moment.quiet && !(level == Level::NeedsYou && moment.break_through)
+    moment.dnd || (moment.quiet && !(level == Level::NeedsYou && moment.break_through))
 }
 
 /// Whether `minute` (after local midnight) falls in quiet hours from `from` to `to`, which may
@@ -744,6 +746,8 @@ mod tests {
         assert!(toasts(Level::NeedsYou, quiet) && banners(Level::NeedsYou, quiet));
         let sealed = Moment { break_through: false, ..quiet };
         assert!(!toasts(Level::NeedsYou, sealed) && !banners(Level::NeedsYou, sealed), "no break-through: Needs you waits too");
+        let dnd = Moment { dnd: true, break_through: true, ..Moment::default() };
+        assert!(!toasts(Level::NeedsYou, dnd) && !banners(Level::NeedsYou, dnd), "Do Not Disturb holds Needs you as well");
         for level in [Level::Failed, Level::Paused, Level::Review, Level::Done, Level::Info] {
             assert!(!toasts(level, quiet) && !banners(level, quiet), "{level:?} waits in the bell");
         }
