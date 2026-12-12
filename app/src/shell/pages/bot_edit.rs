@@ -9,7 +9,8 @@ use loomfox_core::fox::GOD;
 use crate::data::{CompanyView, FoxView};
 use crate::shell::Shell;
 use crate::shell::molecules::foxes::{fox_badge, you_avatar};
-use crate::shell::molecules::portraits::{Choice, Picker, SAMPLES, sample_image};
+use crate::shell::molecules::portraits::{Choice, Picker, SAMPLES};
+use crate::shell::pages::hire_onboard::tinted;
 use crate::shell::organisms::worker_settings::{agent_choice, model_typed, models, select_trigger};
 use crate::shell::pages::bot_draft::{self, BotDraft, Values};
 use crate::shell::pages::bot_page::BotTab;
@@ -562,7 +563,7 @@ impl Shell {
                     .cursor_pointer()
                     .border_2()
                     .border_color(if on { brand::fox_orange() } else { gpui::transparent_black() })
-                    .child(img(sample_image(ix)).size_full().rounded_full())
+                    .child(img(tinted(ix, self.ws.picker.tint).0).size_full().rounded_full())
                     .on_click(cx.listener(move |this, _, _, cx| this.bot_portrait(Choice::Sample(ix), cx)))
             });
             let upload = matches!(self.ws.picker.choice, Choice::Upload { .. }).then(|| {
@@ -588,6 +589,11 @@ impl Shell {
                         .on_children_prepainted(|bounds, _, _| crate::probe::record_all("worker-portrait-sample-", &bounds))
                         .children(circles),
                 )
+                // A sample on another tint saves at once, as a sample does.
+                .children(self.tint_swatches("worker-portrait-tint", &self.ws.picker, |this| &mut this.ws.picker, |this, cx| {
+                    let choice = this.ws.picker.choice.clone();
+                    this.bot_portrait(choice, cx);
+                }, cx))
                 .child(
                     div()
                         .flex()

@@ -1339,7 +1339,8 @@ The screenshot run also understands these variables:
     stay once drawn, so check before going where they are);
   - `state` prints what is open (`co_page=` is the Companies page, `bots=` the Bots page's
     filter, grouping and search, `bot_tab=`, `bot_dirty=` and `bot_leave=` the bot page's
-    tab, unsaved changes and leave question);
+    tab, unsaved changes and leave question, `ch_thread=` the channel thread open and
+    `portrait_open=` the bot page's portrait picker);
   - `expect:text` fails the run (exit code 2) unless the state contains `text`.
 
   Names come from `src/probe.rs`. They include `plus`, `menu-row-N`, `menu-quick-N`,
@@ -1459,6 +1460,18 @@ address and title).
     (relative to the fox folder; the rest of the file is kept). Clicking a fox's avatar in the
     header opens the same picker as "Portrait for {fox}". Portraits show in sidebar rows, the
     header, tab badges (circular), the Run as submenu and the footer's "All N foxes".
+    A picked sample can sit on any of hiring's tints (Paper, Apricot, … Stone): the Edit profile
+    dialog and the bot page's Identity picker show the swatches under the samples while a sample
+    is picked, and the tint is baked into the saved PNG as hiring does. A bot wearing a sample
+    as drawn opens with that sample picked.
+  - **Bot links**: a bot's face or name opens its page, in Companies only (`bot_link` and
+    `bot_target` in `molecules/foxes.rs`): channel and thread posts (the rest of the row still
+    opens the thread), chat card headers, the DM header, the task Chat tab, the task panel's
+    Open profile beside the Assignee picker, Home's team rows (Message keeps its own action),
+    the approval page (header, Asked by, the rail's bot) and Spend's top runs. On a bot's page,
+    "Reports to X" opens X's, "Working on OPN-1" opens the task and the portrait (Change on
+    hover) opens Identity's picker. In Code mode nothing links (only the top nav changes mode);
+    its Bot profile pill keeps the Edit profile dialog.
   - The fox profile and token budgets per fox are not built yet.
 - **Terminal**:
   - No mouse selection, so Cmd+C has nothing to copy.
