@@ -1393,7 +1393,7 @@ impl Shell {
     }
 
     /// Opens run `file` on bot `fox`'s page: its Runs tab, that run picked.
-    fn open_run_on_bot_page(&mut self, fox: &str, file: PathBuf, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn open_run_on_bot_page(&mut self, fox: &str, file: PathBuf, cx: &mut Context<Self>) {
         self.go(Page::Worker(fox.to_string()), cx);
         self.co.worker_tab = crate::shell::pages::bot_page::BotTab::Runs;
         self.co.bot.run = Some(file);

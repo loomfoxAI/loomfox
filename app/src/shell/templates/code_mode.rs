@@ -108,6 +108,7 @@ impl Shell {
                             .child(Kbd::new("⌘K"))
                             .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::app_menu::Search), cx)),
                     )
+                    .child(self.top_bell(theme, cx))
                     .child(div().text_size(px(14.0)).font_weight(FontWeight::BOLD).text_color(theme.foreground).child("loomfox")),
             )
     }

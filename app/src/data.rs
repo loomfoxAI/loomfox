@@ -116,6 +116,8 @@ pub struct HomeView {
     pub goals: Vec<loomfox_core::goal::Goal>,
     /// The latest events from `activity.jsonl`, newest first.
     pub activity: Vec<loomfox_core::activity::Event>,
+    /// More of them, for the top bar's notifications (newest first).
+    pub feed: Vec<loomfox_core::activity::Event>,
     /// The id the next task gets (`ALX-9`).
     pub next_id: String,
     /// Mail to you not yet read, oldest first, and the latest read, newest first.
@@ -142,6 +144,9 @@ pub struct ChatLine {
     pub by: String,
     pub text: String,
 }
+
+/// How many of the latest activity events the top bar's notifications read.
+const FEED_EVENTS: usize = 120;
 
 /// How many read messages and chat lines the Inbox's Messages shows.
 const MESSAGES_SHOWN: usize = 60;
@@ -1035,6 +1040,7 @@ fn home(
     let now = loomfox_core::time::now_secs();
     let app_started = app_started(now);
     let every = usage::sessions(company);
+    let feed = loomfox_core::activity::recent(company, FEED_EVENTS);
     // Sessions whose dispatch ended with `loomfox done`: Done as sessions, whatever runs after.
     let reported: std::collections::HashSet<&std::path::Path> = dispatched
         .iter()
@@ -1204,7 +1210,8 @@ fn home(
         doing: tasks().filter(|task| task.status == TaskStatus::Doing).count(),
         review: tasks().filter(|task| task.status == TaskStatus::Review).count(),
         goals: loomfox_core::goal::list(company),
-        activity: loomfox_core::activity::recent(company, 20),
+        activity: feed.iter().take(20).cloned().collect(),
+        feed,
         next_id: task::peek_id(company),
         month,
         mail: loomfox_core::mail::waiting(company, &loomfox_core::mail::Mailbox::God),

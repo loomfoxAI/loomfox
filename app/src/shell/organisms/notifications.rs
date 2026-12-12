@@ -114,7 +114,7 @@ impl Shell {
     pub(in crate::shell) fn post_notice(&self, notice: Notice, tag: &str, body: &str, path: &Path, id: EntityId, cx: &App) -> bool {
         let (muted, looked_at) = (self.is_muted(path), self.looked_at(id, cx));
         if should_notify(self.notification_settings(), notice, muted, looked_at) {
-            crate::platform::notify(cx, tag, notice.title(), body);
+            crate::platform::notify(tag, notice.title(), body, notice == Notice::NeedsInput);
         }
         sound_for(self.notification_settings(), notice, muted, looked_at).is_some()
     }
@@ -406,8 +406,8 @@ impl Shell {
                 Button::new("notify-test", "Send test notification")
                     .variant(ButtonVariant::Outline)
                     .disabled(!on)
-                    .on_click(cx.listener(|_, _, _, cx| {
-                        crate::platform::notify(cx, "loomfox-test", Notice::Test.title(), "Agents that need you, finish or fail show up like this.");
+                    .on_click(cx.listener(|_, _, _, _| {
+                        crate::platform::notify("loomfox-test", Notice::Test.title(), "Agents that need you, finish or fail show up like this.", true);
                     })),
             ))
             .child(

@@ -25,6 +25,8 @@ pub(super) mod menu;
 pub(super) mod menu_bar;
 pub(super) mod new_worktree;
 pub(super) mod notifications;
+pub(super) mod notify_center;
+pub(super) mod notify_view;
 pub(super) mod org_move;
 pub(super) mod org_side;
 pub(super) mod pane_view;

@@ -49,20 +49,55 @@ pub fn trash_context() -> trash::TrashContext {
     sys::trash_context()
 }
 
-/// Posts a notification to Notification Center (through GPUI's, which needs the app bundle:
-/// run from `cargo run` nothing shows). `tag` replaces an earlier one with the same tag.
 #[cfg(target_os = "macos")]
-pub fn notify(cx: &gpui::App, tag: &str, title: &str, body: &str) {
-    cx.show_system_notification(gpui::SystemNotification {
-        tag: tag.to_string().into(),
-        title: title.to_string().into(),
-        body: body.to_string().into(),
-        actions: Vec::new(),
-    });
+mod banners;
+#[cfg(target_os = "macos")]
+pub use banners::Banner;
+
+/// A banner for platforms without them: posted nowhere.
+#[cfg(not(target_os = "macos"))]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Banner {
+    pub tag: String,
+    pub title: String,
+    pub subtitle: String,
+    pub body: String,
+    pub thread: String,
+    pub time_sensitive: bool,
+    pub actions: Vec<(String, String, bool)>,
+    pub ask: bool,
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn notify(_cx: &gpui::App, _tag: &str, _title: &str, _body: &str) {}
+/// Posts a banner to Notification Center (macOS, from the app bundle only: run from `cargo run`
+/// nothing shows). The same `tag` replaces an earlier one; a click answers with it.
+pub fn post_banner(banner: Banner) {
+    #[cfg(target_os = "macos")]
+    banners::post(banner);
+    #[cfg(not(target_os = "macos"))]
+    let _ = banner;
+}
+
+/// Takes the banner with `tag` out of Notification Center.
+pub fn dismiss_banner(tag: &str) {
+    #[cfg(target_os = "macos")]
+    banners::dismiss(tag);
+    #[cfg(not(target_os = "macos"))]
+    let _ = tag;
+}
+
+/// Whether banners may be posted, as macOS last said.
+pub fn banner_permission() -> crate::notify::Permission {
+    #[cfg(target_os = "macos")]
+    return banners::permission();
+    #[cfg(not(target_os = "macos"))]
+    crate::notify::Permission::Unavailable
+}
+
+/// A plain banner: `title` and `body`. `ask`: macOS's permission prompt may show for it (only
+/// what needs you, and Settings' test, ask).
+pub fn notify(tag: &str, title: &str, body: &str, ask: bool) {
+    post_banner(Banner { tag: tag.into(), title: title.into(), body: body.into(), ask, ..Banner::default() });
+}
 
 /// True while the key being handled is a plain Return (macOS: AppKit's current event; elsewhere
 /// never). See `macos::handling_plain_return`.

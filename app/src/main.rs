@@ -113,6 +113,15 @@ fn main() {
         let window = open_main_window(cx);
         if !screenshot_run() {
             cx.activate(true);
+            // A banner's click or button (Approve, Open log…) reaches the window's shell.
+            cx.on_system_notification_response(|response, cx| {
+                let Some(window) = cx.windows().into_iter().next() else { return };
+                let _ = window.update(cx, |view, window, cx| {
+                    if let Ok(shell) = view.downcast::<shell::Shell>() {
+                        shell.update(cx, |shell, cx| shell.notice_response(&response.tag, response.action_id.as_deref(), window, cx));
+                    }
+                });
+            });
         }
         // `loomfox browser …` steps from agent sessions (bots' and yours); a screenshot run
         // takes them only when asked, so it never answers for an open Loomfox.

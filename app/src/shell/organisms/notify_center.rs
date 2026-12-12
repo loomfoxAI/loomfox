@@ -1,0 +1,868 @@
+//! The top bar's notifications, from the Shell's side: what the items are (read from real
+//! signals only), what changed since the last look, and what each button does. The model and
+//! its rules are in [`crate::notify`]; the bell, its popover and the toasts are drawn in
+//! `notify_view.rs`.
+//!
+//! Where items come from:
+//! - what waits on you, as Needs you lists it ([`Shell::all_needs`]): approvals, questions,
+//!   messages, memory to settle, budgets at a hard stop, failed Setup tabs. These are state:
+//!   once one is resolved anywhere (here, Needs you, a banner, the CLI) it is gone, and so are
+//!   its toast and its banner;
+//! - each company's activity log (`activity.jsonl`): failed, interrupted and stopped runs,
+//!   reviews, finished tasks, budget warnings and hires. Nothing you did yourself (`by` is you)
+//!   notifies you back;
+//! - a new build of Loomfox, ready to restart into.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use gpui::{App, Context, FocusHandle, Window};
+use loomfox_core::approval::{Kind, Status};
+use loomfox_core::fox::GOD;
+use loomfox_core::task_state::TaskState;
+
+use crate::data::{CompanyView, RunView};
+use crate::notify::{self, Item, Level, Moment, Post, Store, Tab, Toasts};
+use crate::shell::templates::companies::{
+    Need, NeedAction, Page, budget_raise, dollars, limit_usd, mail_about, mail_sender, run_need_actions, run_need_title,
+};
+use crate::shell::{CODE_MODE, COMPANIES_MODE, Shell};
+
+/// How often a timed toast's line moves.
+const TICK: Duration = Duration::from_millis(100);
+
+pub(in crate::shell) struct NotifyUi {
+    /// The bell's popover is open.
+    pub open: bool,
+    pub tab: Tab,
+    /// One company's notifications, or all (None).
+    pub company: Option<PathBuf>,
+    /// The All companies menu is open.
+    pub company_menu: bool,
+    /// The row picked with the arrow keys.
+    pub highlight: Option<usize>,
+    pub focus: FocusHandle,
+    pub store: Store,
+    /// The keys at the last look. None before the first, which posts nothing: what already
+    /// waited when Loomfox opened is in the bell, not thrown at you again.
+    pub known: Option<BTreeSet<String>>,
+    pub toasts: Toasts,
+    /// Banners posted, by tag: taken back when what they are about is resolved or read.
+    pub banners: BTreeSet<String>,
+    /// Rows drawn while the popover was open: read once it closes.
+    pub shown: BTreeSet<String>,
+    pub ticking: bool,
+}
+
+impl NotifyUi {
+    pub fn new(cx: &mut Context<Shell>) -> Self {
+        Self {
+            open: false,
+            tab: Tab::All,
+            company: None,
+            company_menu: false,
+            highlight: None,
+            focus: cx.focus_handle(),
+            store: Store::load(),
+            known: None,
+            toasts: Toasts::default(),
+            banners: BTreeSet::new(),
+            shown: BTreeSet::new(),
+            ticking: false,
+        }
+    }
+}
+
+/// What a notification's button (or its row) does.
+#[derive(Clone)]
+pub(in crate::shell) enum Act {
+    /// What Needs you's button does, for the company at this folder.
+    Need(PathBuf, NeedAction),
+    /// What clicking a Needs you row does: its page, or its session.
+    OpenNeed(PathBuf, Page, NeedAction),
+    /// A task's page: (company, project id, task key).
+    OpenTask(PathBuf, String, String),
+    OpenSpend(PathBuf),
+    /// A run's log: its session in Code, the run on its bot's Runs tab in Companies.
+    OpenLog(PathBuf, RunView),
+    /// Restart into the new build, or not now (its build id).
+    Restart,
+    Later(String),
+}
+
+/// The banner tag for a notification key.
+fn tag(key: &str) -> String {
+    format!("loomfox:{key}")
+}
+
+/// The first letter in lower case, for "wants to publish …".
+fn lower_first(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_lowercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// The first day of the month after `month` (`yyyy-mm`), as "Jan 1": when a monthly budget
+/// starts again.
+pub(in crate::shell) fn resets(month: &str) -> Option<String> {
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let (_, m) = month.split_once('-')?;
+    let m: usize = m.parse().ok()?;
+    (1..=12).contains(&m).then(|| format!("resets {} 1", MONTHS[m % 12]))
+}
+
+/// A task of `company` by its short id: (project id, key, title).
+fn task_by_id<'a>(company: &'a CompanyView, id: &str) -> Option<(&'a str, &'a str, &'a str)> {
+    company.task_ids.iter().find_map(|((project, key), (short, title))| {
+        (short.as_deref() == Some(id)).then_some((project.as_str(), key.as_str(), title.as_str()))
+    })
+}
+
+fn project_name(company: &CompanyView, id: &str) -> Option<String> {
+    company.projects.iter().find(|project| project.id == id).map(|project| project.name.clone())
+}
+
+/// Who did something, by the log's `by`: a bot's name, else the words as written.
+fn name_of(company: &CompanyView, id: &str) -> String {
+    loomfox_core::approval::requester_words(id).unwrap_or_else(|| company.fox_name(id))
+}
+
+/// A run's state is one Failed lists (from the activity log), not one that asks you.
+fn failure(state: &TaskState) -> bool {
+    matches!(state, TaskState::Failed { .. } | TaskState::Interrupted { .. } | TaskState::StoppedNoReport { .. })
+}
+
+impl Shell {
+    /// Every notification there is now, every company's and the app's.
+    pub(in crate::shell) fn notice_items(&self, cx: &App) -> Vec<Item<Act>> {
+        let now = loomfox_core::time::now_secs();
+        let mut items = Vec::new();
+        for company in &self.companies {
+            self.need_items(company, now, cx, &mut items);
+            event_items(company, now as i64, &mut items);
+        }
+        if let Some(ready) = &self.updates.ready {
+            items.push(Item {
+                key: format!("app#update:{}", ready.id),
+                level: Level::Info,
+                company: PathBuf::new(),
+                company_name: String::new(),
+                who: format!("Loomfox {}", ready.version),
+                portrait: None,
+                app: true,
+                text: "is ready".into(),
+                place: vec!["Restart to update · sessions keep running".into()],
+                task_id: None,
+                task: None,
+                quote: None,
+                group: None,
+                group_title: None,
+                step: String::new(),
+                at: now as i64,
+                actions: vec![("Restart now".into(), Act::Restart), ("Later".into(), Act::Later(ready.id.clone()))],
+                open: None,
+            });
+        }
+        items
+    }
+
+    /// What waits on you in `company`, as notifications.
+    fn need_items(&self, company: &CompanyView, now: u64, cx: &App, items: &mut Vec<Item<Act>>) {
+        let co = company.path.clone();
+        for need in self.all_needs(company, now, cx) {
+            let parts = self.need_parts(company, &need, now);
+            let key = format!("{}#{}", co.display(), need.key());
+            let base = Item {
+                key,
+                level: Level::NeedsYou,
+                company: co.clone(),
+                company_name: company.name.clone(),
+                who: parts.who.clone(),
+                portrait: parts.portrait.clone(),
+                app: false,
+                text: String::new(),
+                place: Vec::new(),
+                task_id: None,
+                task: None,
+                quote: None,
+                group: None,
+                group_title: None,
+                step: String::new(),
+                at: now as i64,
+                actions: Vec::new(),
+                open: Some(Act::OpenNeed(co.clone(), parts.open.clone(), parts.act.clone())),
+            };
+            let item = match &need {
+                Need::Approval(approval) => {
+                    let text = match approval.kind {
+                        Kind::Publish | Kind::Hire | Kind::Connector | Kind::Browser => format!("wants to {}", lower_first(&approval.title)),
+                        Kind::Budget | Kind::Decision => format!("needs your decision: {}", approval.title),
+                    };
+                    let task = match (&approval.project, &approval.task) {
+                        (Some(project), Some(key)) => Some((project.clone(), key.clone())),
+                        _ => None,
+                    };
+                    let task_id = task.as_ref().and_then(|task| company.task_ids.get(task)).and_then(|(id, _)| id.clone());
+                    let mut place: Vec<String> = approval.project.as_deref().and_then(|id| project_name(company, id)).into_iter().collect();
+                    if let Some(channel) = &approval.channel {
+                        place.push(format!("# {channel}"));
+                    }
+                    let at = loomfox_core::time::parse_rfc3339(&approval.created).unwrap_or(now) as i64;
+                    let mut actions = vec![(parts.action.to_string(), Act::Need(co.clone(), parts.act.clone()))];
+                    actions.push(match &task {
+                        Some((project, key)) => ("Open task".into(), Act::OpenTask(co.clone(), project.clone(), key.clone())),
+                        None => ("Open".into(), Act::OpenNeed(co.clone(), parts.open.clone(), parts.act.clone())),
+                    });
+                    Item { text, place, task_id, task, at, actions, ..base }
+                },
+                Need::Question(run) => {
+                    if failure(&run.state) {
+                        // The activity log says it, with Open log; see `event_items`.
+                        continue;
+                    }
+                    let (text, quote) = match &run.state {
+                        TaskState::NeedsYou { question, .. } if !question.is_empty() => ("asked a question".to_string(), Some(question.clone())),
+                        TaskState::NeedsYou { .. } | TaskState::WaitingOnYou { .. } => ("is waiting for your answer".to_string(), None),
+                        _ => {
+                            let title = run_need_title(run, &parts.who, now);
+                            (title.strip_prefix(&format!("{} ", parts.who)).map(str::to_string).unwrap_or(title), None)
+                        },
+                    };
+                    let task = run.task_key.clone().map(|key| (run.project.clone(), key));
+                    let task_id = task.as_ref().and_then(|task| company.task_ids.get(task)).and_then(|(id, _)| id.clone());
+                    let place = project_name(company, &run.project).into_iter().collect();
+                    // Answer takes you to the session: the agent's own prompt is answered there,
+                    // never from a notification.
+                    let answer = run_need_actions(run, now).into_iter().next();
+                    let mut actions: Vec<(String, Act)> =
+                        answer.map(|(label, act)| (label.to_string(), Act::Need(co.clone(), act))).into_iter().collect();
+                    if let Some((project, key)) = &task {
+                        actions.push(("Open task".into(), Act::OpenTask(co.clone(), project.clone(), key.clone())));
+                    }
+                    let open = Some(Act::Need(co.clone(), NeedAction::Answer((*run).clone())));
+                    Item { text, quote, place, task_id, task, at: run.last as i64, actions, open, ..base }
+                },
+                Need::Mail(mail) => {
+                    use loomfox_core::mail::Kind as MailKind;
+                    let about = mail_about(mail);
+                    let (level, text) = match mail.kind {
+                        MailKind::Question => (Level::NeedsYou, "asked a question".to_string()),
+                        MailKind::Reply => (Level::NeedsYou, "replied".to_string()),
+                        MailKind::Message => (Level::NeedsYou, "sent you a message".to_string()),
+                        MailKind::Done => (Level::Done, format!("finished: {about}")),
+                    };
+                    let quote = (level == Level::NeedsYou).then_some(about);
+                    let at = loomfox_core::time::parse_rfc3339(&mail.at).unwrap_or(now) as i64;
+                    let actions = vec![(parts.action.to_string(), Act::Need(co.clone(), parts.act.clone()))];
+                    Item { level, who: mail_sender(mail), text, quote, place: mail.task.clone().into_iter().collect(), at, actions, ..base }
+                },
+                Need::Memory(_) => Item {
+                    text: "needs you to settle its memory".into(),
+                    actions: vec![(parts.action.to_string(), Act::Need(co.clone(), parts.act.clone()))],
+                    ..base
+                },
+                Need::Budget(fox) => {
+                    let limit = limit_usd(fox).unwrap_or_default();
+                    let spent = company.home.spend_by_fox.get(&fox.id).copied().unwrap_or(limit);
+                    let ask = fox.budget.is_some_and(|budget| budget.on_limit == loomfox_core::usage::OnLimit::Ask);
+                    let text = if ask {
+                        format!("asks to spend more, {} of {}", dollars(spent), dollars(limit))
+                    } else {
+                        format!("paused at budget, {} of {}", dollars(spent), dollars(limit))
+                    };
+                    let mut place = vec!["Spend".to_string()];
+                    place.extend(resets(&company.home.month));
+                    let first = if ask {
+                        (parts.action.to_string(), Act::Need(co.clone(), parts.act.clone()))
+                    } else {
+                        ("Raise budget".to_string(), Act::Need(co.clone(), NeedAction::Raise(fox.id.clone(), budget_raise(fox.budget))))
+                    };
+                    let actions = vec![first, ("Open Spend".into(), Act::OpenSpend(co.clone()))];
+                    // A pause that started this month: when it was written, else now.
+                    let at = company
+                        .home
+                        .feed
+                        .iter()
+                        .find(|event| event.verb == loomfox_core::activity::verb::BUDGET_PAUSED && event.fox.as_deref() == Some(fox.id.as_str()))
+                        .and_then(|event| loomfox_core::time::parse_rfc3339(&event.ts))
+                        .unwrap_or(now) as i64;
+                    Item { level: Level::Paused, text, place, at, actions, ..base }
+                },
+                Need::Setup(failed) => Item {
+                    level: Level::Failed,
+                    who: String::new(),
+                    text: format!("Setup failed in {}", failed.task),
+                    place: vec![parts.line.clone()],
+                    actions: vec![(parts.action.to_string(), Act::Need(co.clone(), parts.act.clone()))],
+                    open: Some(Act::Need(co.clone(), parts.act.clone())),
+                    ..base
+                },
+            };
+            items.push(item);
+        }
+    }
+
+    /// The badge's number: what waits on you, in every company.
+    pub(in crate::shell) fn notice_badge(&self, cx: &App) -> usize {
+        notify::badge(&self.notice_items(cx))
+    }
+
+    /// The task you are looking at: its page in Companies, its worktree in Code.
+    fn watched_task(&self) -> Option<(PathBuf, String, String)> {
+        let company = self.current_company()?;
+        if self.agent_settings.open {
+            return None;
+        }
+        if self.mode == COMPANIES_MODE && self.co.page == Page::Task {
+            let (project, key) = self.tp.target.clone()?;
+            return Some((company.path.clone(), project, key));
+        }
+        if self.mode == CODE_MODE {
+            let path = self.selected.as_ref()?;
+            let row = company.rows.iter().find(|row| &row.path == path)?;
+            let task = row.task.as_ref()?;
+            let project = company.projects.get(row.project)?;
+            return Some((company.path.clone(), project.id.clone(), task.key.clone()));
+        }
+        None
+    }
+
+    /// Takes a new look: what is new gets its toast, banner and sound; what went (resolved
+    /// anywhere) or was read takes its toast and banner with it. The task you are looking at is
+    /// read. Runs after every reload and on the sessions' tick.
+    pub(in crate::shell) fn sync_notices(&mut self, cx: &mut Context<Self>) {
+        let items = self.notice_items(cx);
+        let watched = self.watched_task();
+        let watched_keys: Vec<&str> = items
+            .iter()
+            .filter(|item| {
+                watched.as_ref().is_some_and(|(company, project, key)| {
+                    item.company == *company && item.task.as_ref().is_some_and(|(p, k)| p == project && k == key)
+                })
+            })
+            // What waits on you stays unread until it is dealt with.
+            .filter(|item| item.level != Level::NeedsYou)
+            .map(|item| item.key.as_str())
+            .collect();
+        if self.notify.store.mark_read(watched_keys) {
+            self.notify.store.save();
+        }
+        let keys: BTreeSet<String> = items.iter().map(|item| item.key.clone()).collect();
+        let mut sounds = Vec::new();
+        let mut changed = false;
+        if let Some(before) = self.notify.known.take() {
+            let (added, gone) = notify::diff(&before, keys.iter().map(String::as_str));
+            for key in &gone {
+                changed |= self.notify.toasts.remove(key);
+                self.take_banner(key);
+            }
+            let settings = self.notification_settings().clone();
+            let moment = Moment {
+                quiet: settings.do_not_disturb,
+                watching: false,
+                in_front: cx.active_window().is_some(),
+            };
+            let now = Instant::now();
+            for key in added {
+                let Some(item) = items.iter().find(|item| item.key == key) else { continue };
+                if self.notify.store.is_read(&key) {
+                    continue;
+                }
+                let watching = watched.as_ref().is_some_and(|(company, project, task)| {
+                    item.company == *company && item.task.as_ref().is_some_and(|(p, k)| p == project && k == task)
+                });
+                let moment = Moment { watching, ..moment };
+                let mut loud = false;
+                if notify::toasts(item.level, moment) {
+                    self.notify.toasts.push(&item.key, item.level, now);
+                    changed = true;
+                    loud = true;
+                }
+                if settings.enabled && !settings.do_not_disturb && wants_banner(&settings, item.level) && notify::banners(item.level, moment) {
+                    loud |= self.post_item_banner(item, &items);
+                }
+                if loud && let Some(notice) = sound_notice(item.level) {
+                    sounds.push(notice);
+                }
+            }
+        }
+        // Read anywhere: its toast and banner go too.
+        let read: Vec<String> = self.notify.toasts.list.iter().filter(|toast| self.notify.store.is_read(&toast.key)).map(|toast| toast.key.clone()).collect();
+        for key in read {
+            changed |= self.notify.toasts.remove(&key);
+            self.take_banner(&key);
+        }
+        self.notify.known = Some(keys);
+        if !sounds.is_empty() && self.notification_settings().sound {
+            self.play_notice_sounds(&sounds);
+        }
+        let badge = notify::badge(&items);
+        self.set_notice_dock(badge);
+        self.tick_toasts(cx);
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// Posts `item`'s banner (one per task for updates on it). Whether it was posted.
+    fn post_item_banner(&mut self, item: &Item<Act>, items: &[Item<Act>]) -> bool {
+        let permission = crate::platform::banner_permission();
+        let ask = match notify::post(item.level, permission) {
+            Post::Now => false,
+            Post::AskFirst => true,
+            Post::Never => return false,
+        };
+        let mut subtitle = vec![item.company_name.clone()];
+        subtitle.extend(item.task_id.clone());
+        let subtitle = subtitle.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
+        let line = item.line();
+        let (title, body) = match item.level {
+            Level::NeedsYou if !item.who.is_empty() => {
+                let what = item.quote.clone().unwrap_or_else(|| capitalized(&item.text));
+                (format!("{} needs you", item.who), sentence(&what))
+            },
+            _ => match line.split_once(": ") {
+                Some((head, rest)) => (head.to_string(), sentence(&capitalized(rest))),
+                None => (line.clone(), sentence(&item.place.join(" · "))),
+            },
+        };
+        // Updates on one task are one banner, its thread the task.
+        let group: Vec<&Item<Act>> = match &item.group {
+            Some(group) if !item.level.alert() => items.iter().filter(|other| other.group.as_ref() == Some(group)).collect(),
+            _ => Vec::new(),
+        };
+        let (key, title, body) = if group.len() > 1 {
+            let steps: Vec<String> = group.iter().map(|other| other.step.clone()).filter(|step| !step.is_empty()).collect();
+            (format!("group:{}", item.group.clone().unwrap_or_default()), format!("{} · {} updates", item.who, group.len()), sentence(&steps.join(". ")))
+        } else {
+            (item.key.clone(), title, body)
+        };
+        let actions = if item.level.route().banner == notify::Banner::Actions {
+            item.actions
+                .iter()
+                .take(notify::MAX_ACTIONS)
+                .enumerate()
+                .map(|(ix, (label, act))| (format!("a{ix}"), label.clone(), foreground(act)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let thread = item.group.clone().unwrap_or_else(|| item.company.display().to_string());
+        crate::platform::post_banner(crate::platform::Banner {
+            tag: tag(&key),
+            title,
+            subtitle,
+            body,
+            thread,
+            time_sensitive: item.level.route().time_sensitive,
+            actions,
+            ask,
+        });
+        self.notify.banners.insert(key);
+        true
+    }
+
+    fn take_banner(&mut self, key: &str) {
+        if self.notify.banners.remove(key) {
+            crate::platform::dismiss_banner(&tag(key));
+        }
+    }
+
+    /// The Dock's number: what needs you, when Settings shows it.
+    fn set_notice_dock(&mut self, badge: usize) {
+        let settings = self.notification_settings();
+        let count = (settings.enabled && settings.dock_badge && badge > 0).then_some(badge);
+        if self.activity.dock != Some(count) {
+            self.activity.dock = Some(count);
+            crate::platform::set_dock_badge(count);
+        }
+    }
+
+    /// Keeps timed toasts counting down: a tick while one is.
+    fn tick_toasts(&mut self, cx: &mut Context<Self>) {
+        if self.notify.ticking || !self.notify.toasts.ticking() {
+            return;
+        }
+        self.notify.ticking = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(TICK).await;
+                let going = this.update(cx, |this, cx| {
+                    this.notify.toasts.expire(Instant::now());
+                    cx.notify();
+                    let going = this.notify.toasts.ticking();
+                    if !going {
+                        this.notify.ticking = false;
+                    }
+                    going
+                });
+                if !matches!(going, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// A notification's key: the bell's rows, the toasts and the banners all know it by this.
+    fn notice_by_key(&self, key: &str, cx: &App) -> Option<Item<Act>> {
+        let items = self.notice_items(cx);
+        match key.strip_prefix("group:") {
+            Some(group) => items.into_iter().filter(|item| item.group.as_deref() == Some(group)).max_by_key(|item| item.at),
+            None => items.into_iter().find(|item| item.key == key),
+        }
+    }
+
+    /// Reads `keys`: their dots go, and their toasts and banners with them.
+    pub(in crate::shell) fn read_notices(&mut self, keys: &[String], cx: &mut Context<Self>) {
+        if self.notify.store.mark_read(keys.iter().map(String::as_str)) {
+            self.notify.store.save();
+        }
+        for key in keys {
+            self.notify.toasts.remove(key);
+            self.take_banner(key);
+            if let Some(group) = key.strip_prefix("group:") {
+                let members: Vec<String> = self.notice_items(cx).into_iter().filter(|item| item.group.as_deref() == Some(group)).map(|item| item.key).collect();
+                if self.notify.store.mark_read(members.iter().map(String::as_str)) {
+                    self.notify.store.save();
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// A notification's button `ix`, or its row (None), from the bell, a toast or a banner:
+    /// done, then read everywhere.
+    pub(in crate::shell) fn notice_act(&mut self, key: &str, ix: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = self.notice_by_key(key, cx) else { return };
+        let act = match ix {
+            Some(ix) => item.actions.get(ix).map(|(_, act)| act.clone()),
+            None => item.open.clone().or_else(|| item.actions.first().map(|(_, act)| act.clone())),
+        };
+        self.close_notices(cx);
+        self.read_notices(&[key.to_string(), item.key.clone()], cx);
+        if let Some(act) = act {
+            self.run_notice_act(act, window, cx);
+        }
+        self.sync_notices(cx);
+    }
+
+    /// A banner was clicked (`action`: None) or one of its buttons pressed.
+    pub fn notice_response(&mut self, tag: &str, action: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(key) = tag.strip_prefix("loomfox:") else { return };
+        let ix = action.and_then(|action| action.strip_prefix('a')).and_then(|ix| ix.parse().ok());
+        self.notice_act(key, ix, window, cx);
+    }
+
+    fn company_ix(&self, path: &Path) -> Option<usize> {
+        self.companies.iter().position(|company| company.path == path)
+    }
+
+    /// The company at `path` shown, in the mode you are in.
+    fn notice_company(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ix) = self.company_ix(path).filter(|ix| *ix != self.company) {
+            self.select_company(ix, window, cx);
+        }
+    }
+
+    fn run_notice_act(&mut self, act: Act, window: &mut Window, cx: &mut Context<Self>) {
+        match act {
+            // Approving never needs the company on screen.
+            Act::Need(company, NeedAction::Approve(n)) => self.decide_in(company, n, Status::Approved, None, cx),
+            // These answer in place, in the mode you are in: a session (Code shows it, Companies
+            // its task), a budget, a done report.
+            Act::Need(company, act @ (NeedAction::Answer(_) | NeedAction::OpenTab(..) | NeedAction::Raise(..) | NeedAction::Allow(_) | NeedAction::Read(_) | NeedAction::MarkDone(_))) => {
+                self.notice_company(&company, window, cx);
+                self.need_action(act, window, cx);
+            },
+            // A reply box, a bot's memory, a task's page: Companies, as the menu bar's fox does.
+            Act::Need(company, act) => {
+                self.show_company_for_notice(&company, window, cx);
+                self.need_action(act, window, cx);
+            },
+            Act::OpenNeed(company, page, act) => {
+                self.show_company_for_notice(&company, window, cx);
+                self.open_need(page, act, window, cx);
+            },
+            Act::OpenTask(company, project, key) => {
+                self.show_company_for_notice(&company, window, cx);
+                self.open_task_page(&project, &key, window, cx);
+            },
+            Act::OpenSpend(company) => {
+                self.show_company_for_notice(&company, window, cx);
+                self.go(Page::Spend, cx);
+            },
+            Act::OpenLog(company, run) => {
+                if self.mode == CODE_MODE {
+                    self.notice_company(&company, window, cx);
+                    self.need_action(NeedAction::Answer(run), window, cx);
+                } else {
+                    self.show_company_for_notice(&company, window, cx);
+                    match (run.fox.clone(), run.task_key.clone()) {
+                        (Some(fox), _) => self.open_run_on_bot_page(&fox, run.file.clone(), cx),
+                        (None, Some(key)) => self.open_task_page(&run.project, &key, window, cx),
+                        (None, None) => self.open_project_page(&run.project.clone(), cx),
+                    }
+                }
+            },
+            Act::Restart => self.apply_update(cx),
+            Act::Later(id) => self.hide_update_card(id, cx),
+        }
+    }
+
+    /// Companies mode on the company at `path`: the top bar's bell is part of the top nav, so it
+    /// may take you there as the menu bar's fox does.
+    fn show_company_for_notice(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mode != COMPANIES_MODE {
+            self.set_mode(COMPANIES_MODE, window, cx);
+        }
+        self.notice_company(path, window, cx);
+    }
+
+    /// Whether the top bar's notifications already speak for the agent tab whose session is
+    /// `session`: a session the companies know asks through Needs you, and a task's session
+    /// fails through its task. Code's own notices leave those out, so nothing sounds twice.
+    pub(in crate::shell) fn notices_cover(&self, session: &Path, needs: bool) -> bool {
+        self.companies.iter().any(|company| {
+            company
+                .home
+                .runs
+                .iter()
+                .chain(&company.home.ended)
+                .any(|run| run.file == session && (needs || run.task_key.is_some()))
+        })
+    }
+}
+
+/// Settings › Notifications' own switches for banners of `level`.
+fn wants_banner(settings: &crate::ui_state::NotificationSettings, level: Level) -> bool {
+    match level {
+        Level::NeedsYou => settings.needs_input,
+        Level::Failed | Level::Paused => settings.task_complete,
+        Level::Review | Level::Done | Level::Info => true,
+    }
+}
+
+/// The sound a level plays, as Settings › Notifications picks it.
+fn sound_notice(level: Level) -> Option<crate::activity::Notice> {
+    use crate::activity::Notice;
+    match level {
+        Level::NeedsYou => Some(Notice::NeedsInput),
+        Level::Failed | Level::Paused => Some(Notice::Failed),
+        Level::Done => Some(Notice::Complete),
+        Level::Review | Level::Info => None,
+    }
+}
+
+/// A banner button that shows something brings Loomfox to the front; one that only acts
+/// (Approve, Raise budget) works from the banner.
+fn foreground(act: &Act) -> bool {
+    !matches!(act, Act::Need(_, NeedAction::Approve(_) | NeedAction::Raise(..) | NeedAction::Allow(_) | NeedAction::Read(_)) | Act::Later(_))
+}
+
+fn capitalized(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// `text` ending in a full stop.
+fn sentence(text: &str) -> String {
+    let text = text.trim();
+    if text.is_empty() || text.ends_with(['.', '?', '!', '…']) { text.to_string() } else { format!("{text}.") }
+}
+
+/// What the activity log of `company` has for you: its events of the last week that you didn't
+/// cause, newest first.
+fn event_items(company: &CompanyView, now: i64, items: &mut Vec<Item<Act>>) {
+    use loomfox_core::activity::verb;
+    let co = company.path.clone();
+    let live: BTreeSet<&str> = items.iter().filter(|item| item.company == co).map(|item| item.key.as_str()).collect();
+    let mut out = Vec::new();
+    for event in &company.home.feed {
+        // Never for your own actions.
+        if event.by == GOD {
+            continue;
+        }
+        let Some(at) = loomfox_core::time::parse_rfc3339(&event.ts).map(|at| at as i64) else { continue };
+        if now - at > notify::HISTORY_SECS {
+            break;
+        }
+        let fox = event.fox.clone().unwrap_or_else(|| event.by.clone());
+        let who = name_of(company, &fox);
+        let portrait = company.profile(&fox).and_then(|profile| profile.portrait.clone());
+        let task = event.task.as_deref().and_then(|id| task_by_id(company, id));
+        let title = event.title.clone().or_else(|| task.map(|(_, _, title)| title.to_string())).unwrap_or_default();
+        let open_task = task.map(|(project, key, _)| Act::OpenTask(co.clone(), project.to_string(), key.to_string()));
+        let mut place: Vec<String> = task.and_then(|(project, _, _)| project_name(company, project)).into_iter().collect();
+        let (level, text, step, actions): (Level, String, String, Vec<(String, Act)>) = match event.verb.as_str() {
+            verb::FAILED | verb::INTERRUPTED | verb::STOPPED => {
+                let text = match event.verb.as_str() {
+                    verb::FAILED => match event.detail.as_deref().filter(|why| !why.is_empty()) {
+                        Some(why) => format!("’s task failed: {why}"),
+                        None => "’s task failed".to_string(),
+                    },
+                    verb::INTERRUPTED => "’s task was interrupted".to_string(),
+                    _ => "’s task stopped without reporting".to_string(),
+                };
+                let run = task.and_then(|(project, key, _)| {
+                    company
+                        .home
+                        .runs
+                        .iter()
+                        .chain(&company.home.ended)
+                        .filter(|run| run.project == project && run.task_key.as_deref() == Some(key))
+                        .max_by_key(|run| run.last)
+                });
+                let mut actions = Vec::new();
+                if let Some(run) = run {
+                    actions.push(("Open log".to_string(), Act::OpenLog(co.clone(), run.clone())));
+                }
+                actions.extend(open_task.clone().map(|open| ("Open task".to_string(), open)));
+                (Level::Failed, text, format!("Failed: {title}"), actions)
+            },
+            verb::REVIEW => (
+                Level::Review,
+                format!("finished “{title}”, ready for review"),
+                format!("Ready for review: {title}"),
+                open_task.clone().map(|open| ("Review changes".to_string(), open)).into_iter().collect(),
+            ),
+            verb::DONE => (
+                Level::Done,
+                format!("finished “{title}”"),
+                format!("Done: {title}"),
+                open_task.clone().map(|open| ("Open".to_string(), open)).into_iter().collect(),
+            ),
+            verb::BUDGET_ALERT => {
+                place = vec!["Spend".to_string()];
+                place.extend(resets(&company.home.month));
+                let used = event.detail.clone().unwrap_or_default();
+                (Level::Paused, format!("passed {used} of its budget"), String::new(), vec![("Open Spend".to_string(), Act::OpenSpend(co.clone()))])
+            },
+            verb::HIRED => {
+                place = vec![format!("Hired by {}", name_of(company, &event.by))];
+                (Level::Info, format!("joined {}", company.name), String::new(), Vec::new())
+            },
+            _ => continue,
+        };
+        let key = format!("{}#ev:{}:{}:{}", co.display(), event.ts, event.verb, event.task.clone().unwrap_or(fox.clone()));
+        if live.contains(key.as_str()) {
+            continue;
+        }
+        out.push(Item {
+            key,
+            level,
+            company: co.clone(),
+            company_name: company.name.clone(),
+            who,
+            portrait,
+            app: false,
+            text,
+            place,
+            task_id: event.task.clone().filter(|_| task.is_some()),
+            task: task.map(|(project, key, _)| (project.to_string(), key.to_string())),
+            quote: None,
+            group: event.task.as_ref().map(|id| format!("{}#task:{id}", co.display())),
+            group_title: (!title.is_empty()).then_some(title),
+            step,
+            at,
+            open: open_task.or_else(|| actions.first().map(|(_, act)| act.clone())),
+            actions,
+        });
+    }
+    items.extend(out);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use loomfox_core::activity::{Event, verb};
+
+    fn company(events: Vec<Event>) -> CompanyView {
+        let mut company = CompanyView {
+            name: "Kitsune Studio".into(),
+            path: PathBuf::from("/c/kitsune"),
+            ..CompanyView::default()
+        };
+        company.task_ids.insert(("launch".into(), "7-thumbnails".into()), (Some("KIT-7".into()), "Thumbnail set".into()));
+        company.home.feed = events;
+        company.home.month = "2026-12".into();
+        company
+    }
+
+    fn event(by: &str, what: &str, task: Option<&str>, ts: &str) -> Event {
+        Event { ts: ts.into(), by: by.into(), verb: what.into(), task: task.map(str::to_string), fox: Some(by.into()), ..Event::default() }
+    }
+
+    const NOW: &str = "2026-12-13T10:00:00Z";
+
+    fn now() -> i64 {
+        loomfox_core::time::parse_rfc3339(NOW).unwrap() as i64
+    }
+
+    #[test]
+    fn your_own_actions_never_notify_you() {
+        let company = company(vec![
+            event(GOD, verb::DONE, Some("KIT-7"), "2026-12-13T09:00:00Z"),
+            event(GOD, verb::REVIEW, Some("KIT-7"), "2026-12-13T08:00:00Z"),
+            event("fern", verb::DONE, Some("KIT-7"), "2026-12-13T07:00:00Z"),
+        ]);
+        let mut items = Vec::new();
+        event_items(&company, now(), &mut items);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].who, "fern");
+        assert_eq!(items[0].level, Level::Done);
+        assert_eq!(items[0].line(), "fern finished “Thumbnail set”");
+        assert_eq!(items[0].task, Some(("launch".into(), "7-thumbnails".into())));
+        assert_eq!(items[0].task_id.as_deref(), Some("KIT-7"));
+    }
+
+    #[test]
+    fn the_log_gives_each_level_and_groups_by_task() {
+        let mut failed = event("reed", verb::FAILED, Some("KIT-7"), "2026-12-13T09:30:00Z");
+        failed.detail = Some("2 of 41 tests".into());
+        let mut alert = event("wren", verb::BUDGET_ALERT, None, "2026-12-13T09:20:00Z");
+        alert.detail = Some("80%".into());
+        let company = company(vec![
+            failed,
+            event("fern", verb::REVIEW, Some("KIT-7"), "2026-12-13T09:10:00Z"),
+            alert,
+            event("fern", verb::STARTED, Some("KIT-7"), "2026-12-13T09:00:00Z"),
+            event("scout", verb::HIRED, None, "2026-12-13T08:00:00Z"),
+            // Older than a week: not in the bell.
+            event("fern", verb::DONE, Some("KIT-7"), "2026-12-01T08:00:00Z"),
+        ]);
+        let mut items = Vec::new();
+        event_items(&company, now(), &mut items);
+        let levels: Vec<Level> = items.iter().map(|item| item.level).collect();
+        assert_eq!(levels, [Level::Failed, Level::Review, Level::Paused, Level::Info]);
+        assert_eq!(items[0].line(), "reed’s task failed: 2 of 41 tests");
+        assert_eq!(items[0].actions.iter().map(|(label, _)| label.as_str()).collect::<Vec<_>>(), ["Open task"], "no run: no log to open");
+        assert_eq!(items[2].line(), "wren passed 80% of its budget");
+        assert_eq!(items[2].place, ["Spend", "resets Jan 1"]);
+        assert_eq!(items[3].place, ["Hired by scout"]);
+        assert_eq!(items[0].group, items[1].group, "one task, one group");
+        assert!(items.iter().all(|item| item.actions.len() <= notify::MAX_ACTIONS));
+    }
+
+    #[test]
+    fn budgets_reset_on_the_first_of_next_month() {
+        assert_eq!(resets("2026-12").as_deref(), Some("resets Jan 1"));
+        assert_eq!(resets("2026-03").as_deref(), Some("resets Apr 1"));
+        assert_eq!(resets("nope"), None);
+        assert_eq!(resets("2026-13"), None);
+    }
+
+    #[test]
+    fn banner_words_read_as_sentences() {
+        assert_eq!(sentence("2 of 41 tests failed"), "2 of 41 tests failed.");
+        assert_eq!(sentence("Ready?"), "Ready?");
+        assert_eq!(capitalized("wants to publish it"), "Wants to publish it");
+        assert_eq!(lower_first("Publish Episode 15"), "publish Episode 15");
+    }
+}
