@@ -14,6 +14,7 @@ use gpui::{
 use loomfox_core::fox::{self, Portrait};
 
 use crate::shell::Shell;
+use crate::shell::pages::hire_onboard::{TINTS, tinted};
 use crate::tokens::brand;
 use crate::data;
 use crate::tokens::icons::{ARROW_UP_FROM_LINE, ROTATE_CW, icon};
@@ -66,6 +67,8 @@ pub(in crate::shell) enum Choice {
 /// The portrait being picked, and why the last upload was refused.
 pub(in crate::shell) struct Picker {
     pub choice: Choice,
+    /// The paper a picked sample is drawn on, an index into [`TINTS`]: 0 is the art as drawn.
+    pub tint: usize,
     /// Samples other foxes in the company already wear.
     pub taken: Vec<usize>,
     pub error: Option<String>,
@@ -75,17 +78,23 @@ impl Picker {
     /// A random sample, preferring one no other fox in the company wears.
     pub fn new(company: Option<&data::CompanyView>, except: Option<&str>) -> Self {
         let taken = company.map(|company| worn_samples(company, except)).unwrap_or_default();
-        let mut picker = Self { choice: Choice::Sample(0), taken, error: None };
+        let mut picker = Self { choice: Choice::Sample(0), tint: 0, taken, error: None };
         picker.shuffle();
         picker
     }
 
-    /// The fox's current portrait, kept unless another is picked.
+    /// The fox's current portrait, kept unless another is picked. One that is a sample as drawn
+    /// shows as that sample picked, so its tints can be tried on it.
     pub fn current(company: Option<&data::CompanyView>, fox: &str) -> Self {
         let taken = company.map(|company| worn_samples(company, Some(fox))).unwrap_or_default();
         let portrait = company.and_then(|company| company.profile(fox)).and_then(|profile| profile.portrait.clone());
+        let sample = portrait.as_ref().and_then(|path| std::fs::read(path).ok()).and_then(|bytes| SAMPLES.iter().position(|sample| *sample == bytes.as_slice()));
         let name = company.map(|company| company.fox_name(fox)).unwrap_or_else(|| fox.to_string());
-        Self { choice: Choice::Current { name, portrait }, taken, error: None }
+        let choice = match sample {
+            Some(ix) => Choice::Sample(ix),
+            None => Choice::Current { name, portrait },
+        };
+        Self { choice, tint: 0, taken, error: None }
     }
 
     /// Another random sample (not the current one), preferring unworn ones.
@@ -106,7 +115,7 @@ impl Picker {
     pub fn portrait(&self) -> Option<Portrait> {
         match &self.choice {
             Choice::Current { .. } => None,
-            Choice::Sample(ix) => Some(Portrait { ext: "png".into(), bytes: SAMPLES[*ix].to_vec() }),
+            Choice::Sample(ix) => Some(Portrait { ext: "png".into(), bytes: tinted(*ix, self.tint).1 }),
             Choice::Upload { portrait, .. } => Some(portrait.clone()),
         }
     }
@@ -118,7 +127,7 @@ impl Picker {
         match &self.choice {
             Choice::Current { portrait: Some(path), .. } => image(path.clone().into()),
             Choice::Current { name, portrait: None } => crate::shell::molecules::foxes::fox_avatar(name, None, size),
-            Choice::Sample(ix) => image(sample_image(*ix).into()),
+            Choice::Sample(ix) => image(tinted(*ix, self.tint).0.into()),
             Choice::Upload { image: upload, .. } => image(upload.clone().into()),
         }
     }
@@ -236,7 +245,7 @@ impl Shell {
                 .border_2()
                 .border_color(if on { brand::fox_orange() } else { gpui::transparent_black() })
                 .hover(|style| style.opacity(0.85))
-                .child(img(sample_image(ix)).size_full().rounded(px(6.0)).object_fit(ObjectFit::Cover))
+                .child(img(tinted(ix, picker.tint).0).size_full().rounded(px(6.0)).object_fit(ObjectFit::Cover))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let picker = picker_of(this);
                     picker.choice = Choice::Sample(ix);
@@ -312,11 +321,53 @@ impl Shell {
                                     .child("PNG, JPEG or WebP, up to 5 MB"),
                             ),
                     )
+                    .children(self.tint_swatches("portrait-tint", picker, picker_of, |_, _| {}, cx))
                     .when_some(picker.error.clone(), |this, error| {
                         this.child(div().text_xs().text_color(theme.destructive).child(error))
                     }),
             )
             .into_any_element()
+    }
+
+    /// The tints a picked sample can be drawn on, as hiring offers them; none unless a sample
+    /// is picked (an upload or the portrait kept stays as it is). `then` runs after a pick.
+    pub(in crate::shell) fn tint_swatches(
+        &self,
+        key: &'static str,
+        picker: &Picker,
+        picker_of: PickerOf,
+        then: fn(&mut Shell, &mut Context<Shell>),
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !matches!(picker.choice, Choice::Sample(_)) {
+            return None;
+        }
+        let swatches = TINTS.iter().enumerate().map(|(ix, (name, hex))| {
+            let on = picker.tint == ix;
+            crate::shell::pages::onboarding::probed(
+                format!("{key}-{ix}"),
+                Tooltip::new(gpui::SharedString::from(format!("{key}-tip-{ix}")), *name).trigger(
+                    div()
+                        .id(gpui::SharedString::from(format!("{key}-{ix}")))
+                        .size(px(22.0))
+                        .rounded_full()
+                        .border_2()
+                        .border_color(if on { brand::fox_orange() } else { gpui::transparent_black() })
+                        .p(px(2.0))
+                        .cursor_pointer()
+                        .hover(|style| style.opacity(0.85))
+                        .child(div().size_full().rounded_full().bg(gpui::rgb(*hex)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let picker = picker_of(this);
+                            picker.tint = ix;
+                            picker.error = None;
+                            then(this, cx);
+                            cx.notify();
+                        })),
+                ),
+            )
+        });
+        Some(div().flex().flex_wrap().gap_1().children(swatches).into_any_element())
     }
 
     /// Opens Edit profile for fox `fox` (its id), filled with its name, role and portrait.
@@ -514,11 +565,29 @@ mod tests {
 
     #[test]
     fn shuffle_prefers_unworn_samples() {
-        let mut picker = Picker { choice: Choice::Sample(0), taken: (1..SAMPLES.len() - 1).collect(), error: None };
+        let mut picker = Picker { choice: Choice::Sample(0), tint: 3, taken: (1..SAMPLES.len() - 1).collect(), error: None };
         for _ in 0..20 {
             picker.shuffle();
             let Choice::Sample(ix) = picker.choice else { panic!() };
             assert!(ix == 0 || ix == SAMPLES.len() - 1);
         }
+        assert_eq!(picker.tint, 3, "Generate keeps the tint");
+    }
+
+    /// A sample picked after hire (Identity, Edit profile) saves on its tint, as hiring does;
+    /// on Paper it is the sample as drawn, and a kept or uploaded portrait ignores the tint.
+    #[test]
+    fn a_sample_picked_after_hire_saves_on_its_tint() {
+        let mut picker = Picker { choice: Choice::Sample(3), tint: 5, taken: Vec::new(), error: None };
+        let saved = picker.portrait().unwrap();
+        assert_eq!(saved.ext, "png");
+        assert_eq!(saved.bytes, tinted(3, 5).1);
+        assert_ne!(saved.bytes, SAMPLES[3], "the tint is baked in");
+        picker.tint = 0;
+        assert_eq!(picker.portrait().unwrap().bytes, SAMPLES[3]);
+        picker.tint = 5;
+        picker.choice = Choice::Current { name: "Wren".into(), portrait: None };
+        assert!(picker.portrait().is_none());
+        assert_eq!(Picker::new(None, None).tint, 0, "a new picker starts on Paper");
     }
 }

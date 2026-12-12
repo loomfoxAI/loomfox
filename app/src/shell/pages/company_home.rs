@@ -582,6 +582,8 @@ impl Shell {
                     format!("home-message-{ix}"),
                     Button::new(("home-message", ix), "Message").variant(ButtonVariant::Outline).size(ButtonSize::Sm).on_click(
                         cx.listener(move |this, _, window, cx| {
+                            // Message stays here: the row around it opens the bot's page.
+                            cx.stop_propagation();
                             this.home.worker = Some(id.clone());
                             let handle = this.home.text.read(cx).focus_handle(cx);
                             window.focus(&handle, cx);
@@ -590,7 +592,15 @@ impl Shell {
                     ),
                 )
             });
-            row()
+            let page = crate::shell::molecules::foxes::bot_target(self.mode, company, &fox.id);
+            let row = row()
+                .id(("home-team-row", ix))
+                .when_some(page, |this, page| {
+                    this.cursor_pointer().hover(|this| this.bg(theme.accent)).on_click(cx.listener(move |this, _, _, cx| {
+                        this.co.worker_tab = crate::shell::pages::bot_page::BotTab::default();
+                        this.go(page.clone(), cx);
+                    }))
+                })
                 .child(crate::shell::molecules::foxes::fox_avatar(&fox.name, fox.portrait.as_ref(), 36.0))
                 .child(
                     div()
@@ -623,8 +633,8 @@ impl Shell {
                                 .child(status),
                         ),
                 )
-                .children(message)
-                .into_any_element()
+                .children(message);
+            probed(format!("home-team-row-{ix}"), row.w_full())
         });
         let ceo = self.ceo().map(|(_, ceo)| ceo.name.clone());
         let hire = div()

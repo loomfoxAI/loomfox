@@ -10,6 +10,7 @@ use loomfox_core::fox::{self, GOD, NewFox};
 use loomfox_core::WorktreeKind;
 
 use crate::shell::Shell;
+use crate::shell::templates::companies::Page;
 use crate::tokens::brand;
 use crate::data::{self, FoxView};
 use crate::tokens::theme::Theme;
@@ -295,6 +296,72 @@ impl Shell {
     }
 }
 
+/// What a click on bot `id`'s face or name opens: its page, in Companies only (only the top
+/// nav changes mode). Not you, nor a bot the company no longer has.
+pub(in crate::shell) fn bot_target(mode: usize, company: &data::CompanyView, id: &str) -> Option<Page> {
+    (mode == crate::shell::COMPANIES_MODE && id != GOD && company.profile(id).is_some()).then(|| Page::Worker(id.to_string()))
+}
+
+/// How a bot link shows it can be clicked: a face brightens, a name underlines.
+#[derive(Clone, Copy)]
+pub(in crate::shell) enum LinkLook {
+    Face,
+    Name,
+}
+
+// Bot links.
+impl Shell {
+    /// `element`, a bot's face or name, as a link to bot `id`'s page (see [`bot_target`]): a
+    /// pointer, a hover look, and a click that goes no further, so the row it sits in keeps its
+    /// own click. Anything else (you, a bot gone, Code mode) is `element` as it was.
+    pub(in crate::shell) fn bot_link(
+        &self,
+        key: impl Into<String>,
+        id: &str,
+        look: LinkLook,
+        element: impl IntoElement,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(page) = self.current_company().and_then(|company| bot_target(self.mode, company, id)) else {
+            return element.into_any_element();
+        };
+        let key = key.into();
+        let group = gpui::SharedString::from(format!("{key}-link"));
+        crate::shell::pages::onboarding::probed(
+            key.clone(),
+            div()
+                .id(gpui::SharedString::from(key))
+                .group(group.clone())
+                .flex_none()
+                .min_w_0()
+                .cursor_pointer()
+                .map(|this| match look {
+                    // A ring just outside the face, so nothing around it moves.
+                    LinkLook::Face => this.relative().child(
+                        div()
+                            .absolute()
+                            .top(px(-3.0))
+                            .left(px(-3.0))
+                            .right(px(-3.0))
+                            .bottom(px(-3.0))
+                            .rounded_lg()
+                            .border_2()
+                            .border_color(brand::fox_orange().opacity(0.7))
+                            .invisible()
+                            .group_hover(group.clone(), |this| this.visible()),
+                    ),
+                    LinkLook::Name => this.hover(|style| style.underline()),
+                })
+                .child(element)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.co.worker_tab = crate::shell::pages::bot_page::BotTab::default();
+                    this.go(page.clone(), cx);
+                })),
+        )
+    }
+}
+
 /// The display name of fox `id`, from its profile when loaded.
 pub(in crate::shell) fn display(profile: Option<&FoxView>, id: &str) -> String {
     profile.map(|profile| profile.name.clone()).unwrap_or_else(|| id.to_string())
@@ -302,7 +369,22 @@ pub(in crate::shell) fn display(profile: Option<&FoxView>, id: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::suggested_name;
+    use super::{Page, bot_target, suggested_name};
+
+    /// A bot's face or name links to its page in Companies; you, a bot gone and Code mode
+    /// don't link (only the top nav changes mode).
+    #[test]
+    fn a_bot_link_opens_its_page_in_companies_only() {
+        let company = crate::data::CompanyView {
+            profiles: vec![crate::data::FoxView { id: "wren".into(), name: "Wren".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        assert_eq!(bot_target(crate::shell::COMPANIES_MODE, &company, "wren"), Some(Page::Worker("wren".into())));
+        assert_eq!(bot_target(crate::shell::COMPANIES_MODE, &company, loomfox_core::fox::GOD), None, "you have no bot page");
+        assert_eq!(bot_target(crate::shell::COMPANIES_MODE, &company, "gone"), None, "a bot the company no longer has");
+        assert_eq!(bot_target(crate::shell::COMPANIES_MODE, &company, ""), None);
+        assert_eq!(bot_target(crate::shell::CODE_MODE, &company, "wren"), None, "Code mode stays in Code");
+    }
 
     #[test]
     fn a_new_worker_starts_with_a_free_neutral_name() {

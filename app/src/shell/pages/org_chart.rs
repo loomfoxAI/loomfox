@@ -911,7 +911,7 @@ impl Shell {
                     this.go(Page::Worker(id.clone()), cx);
                 }
             })))
-            .item(MenuItem::new("Edit role and title").on_select(cx.listener({
+            .item(MenuItem::new("Edit profile").on_select(cx.listener({
                 let id = id.clone();
                 move |this, _, window, cx| {
                     this.co.org_menu = None;
