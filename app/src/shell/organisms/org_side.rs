@@ -768,11 +768,14 @@ impl Shell {
                     .into_any_element()
             },
             LiveTask::Task { project, task } => {
+                // Its live state, as its card, Home and the approval pages show it.
+                let live = crate::shell::organisms::home_work::row_state(company, task, now);
                 let (glyph, state) = match task.status {
-                    TaskStatus::Doing => (Glyph::Queued, "Doing".to_string()),
                     TaskStatus::Review => (Glyph::Review, format!("In review · waiting on {}", reviewer_name(company, project, task))),
-                    _ if !task.deps.is_empty() => (Glyph::Queued, format!("Queued · starts after {}", task.deps.join(", "))),
-                    _ => (Glyph::Queued, "Queued".to_string()),
+                    _ if !task.deps.is_empty() && matches!(live, loomfox_core::task_state::TaskState::Queued) => {
+                        (Glyph::Queued, format!("Queued · starts after {}", task.deps.join(", ")))
+                    },
+                    _ => (Glyph::of(&live), live.badge_word()),
                 };
                 let state = match &task.branch {
                     Some(branch) if task.status != TaskStatus::Review => format!("{state} · {branch}"),
