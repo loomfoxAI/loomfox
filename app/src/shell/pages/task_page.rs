@@ -4515,7 +4515,7 @@ mod tests {
         assert_eq!(read().labels, ["launch"]);
 
         apply_edit(&project, &read(), PanelEdit::Deps(toggled(&read().deps, &other_id, true))).unwrap();
-        assert_eq!(read().deps, [other_id.clone()]);
+        assert_eq!(read().deps, std::slice::from_ref(&other_id));
         apply_edit(&project, &read(), PanelEdit::Deps(toggled(&read().deps, &other_id, false))).unwrap();
         assert!(read().deps.is_empty());
 
