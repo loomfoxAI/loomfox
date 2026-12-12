@@ -198,6 +198,14 @@ pub fn wake(host: &Arc<Host>, company: &Company, channel: &Channel, post: &Post,
     if project.id.is_empty() {
         prompt.push_str(&format!("\n\nYou're in #{}'s folder; no code project is linked.", channel.name));
     }
+    // Posts from this channel that waited for it as mail are in the thread its prompt reads:
+    // read now, so the new run isn't handed them to be typed in later as if they were new.
+    let subject = format!("#{}", channel.name);
+    for mail in loomfox_core::mail::waiting(&company.path, &loomfox_core::mail::Mailbox::Worker(worker.to_string())) {
+        if mail.from == loomfox_core::fox::GOD && mail.subject == subject {
+            loomfox_core::mail::mark_read(&mail);
+        }
+    }
     start(host, company, spec, Start {
         project: &project,
         worker,
@@ -693,6 +701,19 @@ mod tests {
         let (_tmp, host, company) = fixture();
         let goal = loomfox_core::goal::create(&company.path, "Contribute", "").unwrap();
         let loose = channel::create(&company.path, &NewChannel { name: "contribution".into(), goal: Some(goal.n), ..Default::default() }).unwrap();
+        // An earlier post that couldn't wake Reed waited for it as mail; another kind of mail too.
+        let earlier = channel::post(&company, &loose, &Sender::You, "hi everyoe", None, &[]).unwrap();
+        leave_message(&company, &loose, &earlier.post, "reed");
+        let other = loomfox_core::orchestrate::Message {
+            to: "worker:reed",
+            kind: loomfox_core::mail::Kind::Message,
+            subject: "Review".into(),
+            body: "Look at the docs PR".into(),
+            reply_to: None,
+            task: None,
+            interrupt: false,
+        };
+        loomfox_core::orchestrate::send(&company, &Sender::You, other, &[]).unwrap();
         // A post with no @-mention goes to every bot.
         let (post, outcomes) = mention(&host, &company, &loose, "hi everyone");
         assert!(outcomes.iter().any(|outcome| matches!(outcome, Outcome::Wake(id) if id == "reed")), "{outcomes:?}");
@@ -701,6 +722,10 @@ mod tests {
         let n = wake(&host, &company, &loose, &post, "reed", listener).unwrap();
         let run = dispatch::get(&company, n).unwrap();
         assert_eq!((run.project.as_str(), run.worker.as_deref(), run.channel.as_deref()), ("", Some("reed"), Some("contribution")), "no project");
+        // The stale channel post is in the thread the run reads, not handed to it to be typed in
+        // later; the other mail is.
+        let handed = loomfox_core::mail::waiting(&company.path, &loomfox_core::mail::Mailbox::Dispatch(n));
+        assert_eq!(handed.iter().map(|mail| mail.subject.as_str()).collect::<Vec<_>>(), ["Review"]);
         let deadline = Instant::now() + Duration::from_secs(5);
         let heard = loop {
             let text = std::fs::read_to_string(loose.dir.join("heard.txt")).unwrap_or_default();

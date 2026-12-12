@@ -1408,7 +1408,7 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$HOME/typed-$LOOMFOX_FOX";
     assert!(woke["calls"][0]["woke"].is_u64(), "{woke}");
     wait_for("codex-args");
     let args = std::fs::read_to_string(env.home.join("codex-args")).unwrap();
-    let line = args.lines().filter(|line| line.starts_with("projects=")).last().unwrap_or_else(|| panic!("{args}"));
+    let line = args.lines().rfind(|line| line.starts_with("projects=")).unwrap_or_else(|| panic!("{args}"));
     let table: toml::Table = toml::from_str(&format!("p = {}", line.strip_prefix("projects=").unwrap())).unwrap();
     assert_eq!(table["p"][key.as_str()]["trust_level"].as_str(), Some("trusted"), "{args}");
 
