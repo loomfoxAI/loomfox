@@ -65,7 +65,7 @@ impl Shell {
                 cx.notify();
             }));
         let body = if filter == InboxFilter::Messages {
-            self.messages(company, theme)
+            self.messages(company, theme, cx)
         } else if filter == InboxFilter::Decided {
             let rows: Vec<AnyElement> = company
                 .home
@@ -109,40 +109,55 @@ impl Shell {
 
     /// Mail to you, read and unread, and the task chats' lines, newest first: what workers and
     /// you have said, in one place. Unread mail is marked; answering it is in Needs you.
-    fn messages(&self, company: &CompanyView, theme: &Theme) -> AnyElement {
+    fn messages(&self, company: &CompanyView, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         use crate::shell::templates::companies::{first_line, mail_about, mail_sender};
         let name_of = |id: &str| {
             if id == GOD { "You".to_string() } else { company.profile(id).map(|fox| fox.name.clone()).unwrap_or_else(|| id.to_string()) }
         };
-        // (when, who, where, what, unread)
-        let mut lines: Vec<(String, String, String, String, bool)> = Vec::new();
+        // (when, who, where, what, unread, the message's page)
+        let mut lines: Vec<(String, String, String, String, bool, Option<String>)> = Vec::new();
         for (mail, unread) in company.home.mail.iter().map(|mail| (mail, true)).chain(company.home.read_mail.iter().map(|mail| (mail, false))) {
+            // An answer to a question you asked on an approval is kept with the approval.
+            if crate::shell::pages::reply_page::answers_question(company, mail) {
+                continue;
+            }
             let place = match &mail.task {
                 Some(task) => format!("to you · {task}"),
                 None => "to you".to_string(),
             };
-            lines.push((mail.at.clone(), mail_sender(mail), place, mail_about(mail), unread));
+            let who = mail_sender(mail);
+            let what = crate::shell::pages::reply_page::row_title(company, mail, &who).unwrap_or_else(|| mail_about(mail));
+            lines.push((mail.at.clone(), who, place, what, unread, Some(mail.id.clone())));
         }
         for chat in &company.home.chats {
-            lines.push((chat.at.clone(), name_of(&chat.by), format!("{} · {}", chat.project, chat.task), first_line(&chat.text), false));
+            lines.push((chat.at.clone(), name_of(&chat.by), format!("{} · {}", chat.project, chat.task), first_line(&chat.text), false, None));
         }
         lines.sort_by(|a, b| b.0.cmp(&a.0));
+        let now = loomfox_core::time::now_secs();
         if lines.is_empty() {
             return quiet("No messages yet. What bots send you, and what's said on tasks, shows here.", theme);
         }
         let rows: Vec<AnyElement> = lines
             .into_iter()
             .enumerate()
-            .map(|(ix, (at, who, place, what, unread))| {
-                let when = at.get(..16).map(|at| at.replace('T', " ")).unwrap_or_default();
-                probed_wide(
-                    format!("inbox-message-{ix}"),
-                    list_row(fox_badge(&who, None, 28.0), &what, &format!("{who} · {place} · {when}"), theme)
-                        .when(unread, |this| {
-                            this.child(div().flex_none().size(px(8.0)).rounded_full().bg(brand::fox_orange()))
-                        })
-                        .w_full(),
-                )
+            .map(|(ix, (at, who, place, what, unread, page))| {
+                let when = loomfox_core::time::parse_rfc3339(&at).map(|at| crate::shell::pages::approval_detail::clock(at, now)).unwrap_or_default();
+                let row = list_row(fox_badge(&who, None, 28.0), &what, &format!("{who} · {place} · {when}"), theme)
+                    .when(unread, |this| this.child(div().flex_none().size(px(8.0)).rounded_full().bg(brand::fox_orange())))
+                    .w_full();
+                let row = match page {
+                    // A message opens its page, with what it is about and your reply.
+                    Some(id) => div()
+                        .id(("inbox-message", ix))
+                        .w_full()
+                        .cursor_pointer()
+                        .hover(|this| this.bg(theme.accent))
+                        .child(row)
+                        .on_click(cx.listener(move |this, _, _, cx| this.go(Page::Reply(id.clone()), cx)))
+                        .into_any_element(),
+                    None => row.into_any_element(),
+                };
+                probed_wide(format!("inbox-message-{ix}"), row)
             })
             .collect();
         card(rows, theme)
@@ -172,7 +187,12 @@ impl Shell {
             .or_else(|| company.profile(&item.requested_by).map(|fox| fox.name.clone()))
             .unwrap_or(item.requested_by.clone());
         let portrait = company.profile(&item.requested_by).and_then(|fox| fox.portrait.clone());
-        let when = item.decided_at.as_deref().and_then(|at| at.get(..10)).unwrap_or_default();
+        let when = item
+            .decided_at
+            .as_deref()
+            .and_then(loomfox_core::time::parse_rfc3339)
+            .map(|at| crate::shell::pages::approval_detail::clock(at, loomfox_core::time::now_secs()))
+            .unwrap_or_default();
         let n = item.n;
         probed_wide(
             format!("inbox-decided-{ix}"),

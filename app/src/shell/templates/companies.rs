@@ -260,6 +260,8 @@ pub(in crate::shell) enum Page {
     Home,
     /// An approval, by number.
     Approval(u32),
+    /// A message to you from a bot, by its id: what it answers, and your reply.
+    Reply(String),
     Workers,
     Worker(String),
     Org,
@@ -518,7 +520,11 @@ impl Need<'_> {
     /// What the need is known by in a list, so its row can come and go with motion.
     pub(in crate::shell) fn key(&self) -> String {
         match self {
-            Need::Approval(item) => format!("approval-{}", item.n),
+            // An answer to what you asked updates the same item (a new key, so it is news again).
+            Need::Approval(item) => match item.questions.iter().filter(|asked| asked.answer.is_some()).count() {
+                0 => format!("approval-{}", item.n),
+                answered => format!("approval-{}-a{answered}", item.n),
+            },
             Need::Question(run) => format!("question-{}", run.file.display()),
             Need::Mail(mail) => format!("mail-{}", mail.id),
             Need::Memory(run) => format!("memory-{}", run.n),
@@ -535,7 +541,8 @@ pub(in crate::shell) fn needs(company: &CompanyView, now: u64) -> Vec<Need<'_>> 
     waiting.sort_by_key(|item| item.n);
     out.extend(waiting.into_iter().map(Need::Approval));
     out.extend(company.home.runs.iter().filter(|run| run.needs_you).map(Need::Question));
-    out.extend(company.home.mail.iter().map(Need::Mail));
+    // A plain reply to a question you asked on an approval shows on that approval's row.
+    out.extend(company.home.mail.iter().filter(|mail| !crate::shell::pages::reply_page::answers_question(company, mail)).map(Need::Mail));
     out.extend(company.home.conflicts.iter().map(Need::Memory));
     out.extend(company.profiles.iter().filter(|fox| over_budget(fox)).map(Need::Budget));
     out
@@ -583,6 +590,10 @@ impl Shell {
             Page::Approval(n) => {
                 self.focus_approval_detail(window, cx);
                 self.approval_page(company, *n, theme, cx)
+            },
+            Page::Reply(id) => {
+                self.focus_reply(window, cx);
+                self.reply_page(company, id, theme, cx)
             },
             Page::Workers => self.bots_page(company, theme, cx),
             Page::Worker(id) => self.worker_page(company, id, theme, window, cx),
@@ -635,6 +646,9 @@ impl Shell {
             self.load_review(n, cx);
             self.open_approval_detail(n, cx);
         }
+        if let Page::Reply(id) = &page {
+            self.open_reply(id, cx);
+        }
         if let Page::Worker(id) = &page {
             self.open_bot_page(id, cx);
         }
@@ -677,7 +691,7 @@ impl Shell {
         let page = self.co.page.clone();
         let nav = |id: &'static str, glyph: &'static [u8], label: String, target: Page, extra: Option<AnyElement>, cx: &mut Context<Self>| {
             let selected = page == target
-                || (target == Page::Inbox && matches!(page, Page::Approval(_)))
+                || (target == Page::Inbox && matches!(page, Page::Approval(_) | Page::Reply(_)))
                 || (target == Page::Workers && matches!(page, Page::Worker(_)))
                 || (target == Page::Skills && matches!(page, Page::Skill(_)))
                 || (target == Page::Workflows && page == Page::Workflow)
@@ -953,6 +967,12 @@ impl Shell {
                 if let Some(by) = item.decide_by.as_deref().and_then(loomfox_core::time::parse_rfc3339) {
                     line.push(format!("decide by {}", crate::shell::organisms::home_work::day_word(by, now)));
                 }
+                // What you asked before deciding: answered (with the answer), or being answered.
+                match item.questions.last() {
+                    Some(asked) if asked.answer.is_some() => line.push(format!("answered: {}", first_line(asked.answer.as_deref().unwrap_or_default()))),
+                    Some(_) => line.push(format!("you asked {}", name_of(&item.requested_by))),
+                    None => {},
+                }
                 let action = match item.kind {
                     Kind::Hire => "Approve hire",
                     Kind::Browser if item.browser.as_ref().is_some_and(|step| step.action == "signin") => "I signed in",
@@ -977,12 +997,13 @@ impl Shell {
             Need::Mail(mail) => {
                 let who = mail_sender(mail);
                 let about = mail_about(mail);
-                let title = match mail.kind {
+                // About an approval: its whole title, never the mail's "Re: Approval #5: …".
+                let title = crate::shell::pages::reply_page::row_title(company, mail, &who).unwrap_or_else(|| match mail.kind {
                     MailKind::Question => format!("{who} asks: {about}"),
                     MailKind::Done => format!("{who} finished: {about}"),
                     MailKind::Reply => format!("{who} replied: {about}"),
                     MailKind::Message => format!("{who}: {about}"),
-                };
+                });
                 let mut line = vec![mail_excerpt(&mail.body)];
                 if let Some(task) = &mail.task {
                     line.push(task.clone());
@@ -1041,8 +1062,8 @@ impl Shell {
                 Page::Home,
                 run_need_actions(run, now).into_iter().next().map_or_else(|| NeedAction::Answer((*run).clone()), |(_, act)| act),
             ),
-            Need::Mail(mail) if mail.kind == MailKind::Done => (Page::Inbox, NeedAction::Read((*mail).clone())),
-            Need::Mail(mail) => (Page::Inbox, NeedAction::Reply((*mail).clone())),
+            Need::Mail(mail) if mail.kind == MailKind::Done => (Page::Reply(mail.id.clone()), NeedAction::Read((*mail).clone())),
+            Need::Mail(mail) => (Page::Reply(mail.id.clone()), NeedAction::Reply((*mail).clone())),
             Need::Memory(run) => {
                 let worker = run.worker.clone().unwrap_or_default();
                 (Page::Worker(worker.clone()), NeedAction::Settle(worker))
@@ -1103,6 +1124,8 @@ impl Shell {
     /// message answering it; the rest open their page.
     pub(in crate::shell) fn open_need(&mut self, open: Page, act: NeedAction, window: &mut Window, cx: &mut Context<Self>) {
         match act {
+            // A message's row opens its page; Code mode answers in place (no jump to Companies).
+            NeedAction::Reply(_) | NeedAction::Read(_) if self.mode != CODE_MODE => self.go(open, cx),
             NeedAction::Answer(_)
             | NeedAction::Reply(_)
             | NeedAction::Read(_)
@@ -1177,6 +1200,10 @@ impl Shell {
                 let refused = format!("{name} is still over budget; raise the budget on its Budget tab.");
                 self.change_budget_and_resume(&id, refused, cx, loomfox_core::usage::allow_once)
             },
+            // Companies mode answers on the message's page, with what it is about.
+            NeedAction::Reply(mail) if self.mode != CODE_MODE => self.go(Page::Reply(mail.id.clone()), cx),
+            // Code mode can't open a Companies page (only the top nav switches modes): its
+            // Messages list answers in a dialog.
             NeedAction::Reply(mail) => {
                 let input = cx.new(|cx| TextInput::new(cx).placeholder("Your answer"));
                 window.focus(&input.focus_handle(cx), cx);

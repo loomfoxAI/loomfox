@@ -83,6 +83,13 @@ pub fn approval_json(here: &Here, item: &Approval) -> Value {
         "assignee": item.assignee,
         "told": item.told,
         "not_started": item.not_started,
+        "questions": item.questions.iter().map(|question| json!({
+            "by": question.by,
+            "text": question.text,
+            "at": question.at,
+            "answer": question.answer,
+            "answered_at": question.answered_at,
+        })).collect::<Vec<_>>(),
         "hire": item.hire.as_ref().map(|hire| json!({
             "fox": hire.fox,
             "worker": hire.fox,
@@ -152,6 +159,13 @@ fn describe(here: &Here, item: &Approval) -> String {
     }
     if let Some(note) = &item.decision_note {
         text.push_str(&format!("Note: {note}\n"));
+    }
+    for question in &item.questions {
+        text.push_str(&format!("Asked: {}\n", question.text));
+        match &question.answer {
+            Some(answer) => text.push_str(&format!("Answered: {answer}\n")),
+            None => text.push_str(&format!("Waiting for an answer: loomfox approval answer {} \"…\"\n", item.n)),
+        }
     }
     if !item.body.is_empty() {
         text.push_str(&format!("\n{}\n", item.body));
@@ -347,6 +361,19 @@ pub fn approval(global: &Global, command: ApprovalCommand) -> Result<Out> {
             decide(&here, &key, Status::ChangesRequested, Some(note))
         },
         ApprovalCommand::Decline { approval: key, note } => decide(&here, &key, Status::Declined, note),
+        ApprovalCommand::Answer { approval: key, text } => {
+            let item = approval::get(&here.company.path, &key)?;
+            let asked = item.open_question().cloned().ok_or_else(|| format!("Nothing was asked on approval #{} that waits for an answer.", item.n))?;
+            let answered = approval::answer(&item, None, &text)?;
+            // The question's mail is settled: it isn't typed in again.
+            if let Some(mail) = asked.mail.as_deref().and_then(|id| loomfox_core::mail::find(&here.company.path, id)) {
+                let _ = loomfox_core::mail::mark_answered(&mail);
+            }
+            Ok(Out::new(
+                format!("Answered on approval #{}. The user sees your answer with it in Needs you; it still waits for their decision.", answered.n),
+                approval_json(&here, &answered),
+            ))
+        },
         ApprovalCommand::Snooze { approval: key, until } => {
             refuse_agents("Only you can decide approvals.")?;
             let item = approval::get(&here.company.path, &key)?;

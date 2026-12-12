@@ -142,6 +142,122 @@ pub fn follow_up(company: &Company, item: &Approval, live: Live) -> Result<Follo
     Ok(FollowUp { approval: item, work, wake, deliver })
 }
 
+/// Where mail you sent a bot went, and what is left to reach it now (the session host's part,
+/// `loomfox_host::decided::reach`).
+#[derive(Clone, Debug, Default)]
+pub struct Reach {
+    /// The bot it went to (a fox id), when it went to one.
+    pub fox: Option<String>,
+    /// The live runs it went to: typed in where the session sits idle, else read when its turn
+    /// ends.
+    pub runs: Vec<u32>,
+    /// None of their runs is live: the run to start with it (it waits in their box).
+    pub wake: Option<Wake>,
+    /// Why nobody can be woken with it (no project or channel to wake them in).
+    pub why: Option<String>,
+}
+
+/// What reaches the bot `posted` went to: its live runs, or a run to wake it in, in the
+/// approval's place (`about`), else where `from` (the run whose mail you answered) ran.
+fn reach(company: &Company, posted: &[(Mailbox, mail::Mail)], about: Option<&Approval>, from: Option<&crate::dispatch::Run>, text: &str) -> Reach {
+    let mut out = Reach::default();
+    for (mailbox, _) in posted {
+        match mailbox {
+            Mailbox::Dispatch(n) => {
+                out.runs.push(*n);
+                if out.fox.is_none() {
+                    out.fox = crate::dispatch::get(company, *n).and_then(|run| run.worker);
+                }
+            },
+            Mailbox::Worker(fox) => out.fox = Some(fox.clone()),
+            _ => {},
+        }
+    }
+    let Some(fox) = posted.iter().find_map(|(mailbox, _)| match mailbox {
+        Mailbox::Worker(fox) => Some(fox.clone()),
+        _ => None,
+    }) else {
+        return out;
+    };
+    let place = about.and_then(|item| wake_place(company, item).map(|(project, channel)| (project, channel, channel_of(company, item).and_then(|channel| channel.goal))));
+    let place = place.or_else(|| {
+        let run = from?;
+        let channel = run.channel.as_deref().and_then(|name| crate::channel::get(&company.path, name));
+        let project = company.projects().into_iter().find(|project| project.id == run.project).or_else(|| channel.as_ref().map(|channel| channel.folder()))?;
+        Some((project, run.channel.clone(), run.goal))
+    });
+    match place {
+        Some((project, channel, goal)) => {
+            let prompt = format!("{text}\n\nThe same message is in your mail. Read it and do what follows from it.");
+            out.wake = Some(Wake { fox, project, prompt, channel, goal });
+        },
+        None => out.why = Some("there is no project or channel to wake them in".into()),
+    }
+    out
+}
+
+/// Your question on `item`, asked before you decide: kept with the approval, which stays
+/// pending, and mailed to the one who asked with how to answer (`loomfox approval answer`).
+/// Returns the approval as it now is and what reaches them.
+pub fn ask(company: &Company, item: &Approval, text: &str, live: Live) -> Result<(Approval, Reach), String> {
+    let item = approval::get(&company.path, &item.n.to_string())?;
+    let to = handle(company, &item.requested_by).ok_or("Nobody can be asked: the one who asked isn't a bot in the company.")?;
+    let (asked, ix) = approval::ask(&item, GOD, text)?;
+    let body = format!(
+        "The user asks about \"{}\" (approval #{}) before deciding: {}\n\nAnswer with: loomfox approval answer {} \"<your answer>\". It stays waiting for the user until they decide.",
+        asked.title,
+        asked.n,
+        text.trim(),
+        asked.n
+    );
+    let message = Message {
+        to: &to,
+        kind: mail::Kind::Question,
+        subject: format!("Approval #{}: {}", asked.n, asked.title),
+        body: body.clone(),
+        reply_to: None,
+        task: asked.task.clone(),
+        interrupt: false,
+    };
+    let Sent::Posted(posted) = orchestrate::send(company, &Sender::You, message, live)? else {
+        return Err("Your question was held for approval.".into());
+    };
+    let asked = match posted.first() {
+        Some((_, mail)) => approval::set_question_mail(&asked, ix, &mail.id)?,
+        None => asked,
+    };
+    let reach = reach(company, &posted, Some(&asked), None, &body);
+    Ok((asked, reach))
+}
+
+/// Your reply to mail `id` from a bot: sent the way `loomfox reply` sends it (to the run that
+/// wrote it while it runs, else to its bot's box) and kept in your DM with that bot, its
+/// message first, so the conversation is in one place. Returns what reaches them.
+pub fn reply_from_you(company: &Company, id: &str, text: &str, live: Live) -> Result<Reach, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("Write your reply first.".into());
+    }
+    let original = mail::find(&company.path, id).ok_or_else(|| format!("There is no message {id}."))?;
+    let from = original.from.strip_prefix("dispatch:").and_then(|n| n.parse::<u32>().ok()).and_then(|n| crate::dispatch::get(company, n));
+    let Sent::Posted(posted) = orchestrate::reply(company, &Sender::You, id, text.to_string(), live)? else {
+        return Err("Your reply was held for approval.".into());
+    };
+    let fox = from.as_ref().and_then(|run| run.worker.clone()).or_else(|| original.from.strip_prefix("worker:").map(str::to_string));
+    // The reply went out; the DM is its copy, so failing to write it doesn't undo the send.
+    if let Some(fox) = fox.filter(|fox| company.foxes().iter().any(|each| each.id == *fox)) {
+        let turns = crate::workflow_chat::turns(&company.path, &fox);
+        if !turns.iter().any(|turn| turn.by == fox && turn.text == original.body.trim()) {
+            let _ = crate::workflow_chat::record(&company.path, &fox, &fox, &original.body);
+        }
+        let _ = crate::workflow_chat::say(&company.path, &fox, text);
+    }
+    let approvals = approval::list(&company.path);
+    let about = approval::about_mail(&approvals, &original).map(|(item, _)| item);
+    let what = if original.subject.trim().is_empty() { String::new() } else { format!(" \"{}\"", original.subject.trim()) };
+    Ok(reach(company, &posted, about, from.as_ref(), &format!("The user replied to your message{what}: {text}")))
+}
+
 /// What the one who asked is told about your decision; None when there is nothing to say (you
 /// approved, with no note).
 pub fn message(item: &Approval) -> Option<String> {
@@ -294,6 +410,128 @@ mod tests {
 
     fn tasks(company: &Company) -> Vec<Task> {
         company.projects().iter().flat_map(|project| task::list(project, &[], &|id: &str| id.to_string())).collect()
+    }
+
+    /// Ask Reed: the question is kept on the approval, which stays pending, and goes to Reed
+    /// as mail saying how to answer; with no run of Reed live, it wakes Reed in the step's
+    /// place. `loomfox approval answer` records the answer on the same approval, and a plain
+    /// reply to the question's mail does too, without becoming a message of its own.
+    #[test]
+    fn asking_keeps_the_approval_pending_and_the_answer_lands_on_it() {
+        let (_dir, company) = company();
+        let item = step(&company, Some("theo"));
+        let (asked, reach) = ask(&company, &item, "Is this for local or remote on PR?", &[]).unwrap();
+        assert_eq!(asked.status, Status::Pending, "asking decides nothing");
+        assert!(asked.waiting(crate::time::now_secs()));
+        assert_eq!(asked.questions.len(), 1);
+        let question = &asked.questions[0];
+        assert_eq!((question.by.as_str(), question.text.as_str(), question.answer.as_deref()), (GOD, "Is this for local or remote on PR?", None));
+        let mail = waiting(&company.path, &Mailbox::Worker("reed".into()));
+        assert_eq!(mail.len(), 1);
+        assert_eq!(question.mail.as_deref(), Some(mail[0].id.as_str()), "the question knows its mail");
+        assert_eq!(mail[0].kind, mail::Kind::Question);
+        assert_eq!(mail[0].subject, "Approval #1: Start: Write the contributor guide");
+        assert!(mail[0].body.contains("loomfox approval answer 1"), "{}", mail[0].body);
+        assert_eq!(reach.fox.as_deref(), Some("reed"));
+        let wake = reach.wake.expect("Reed has no live run: it is woken with the question");
+        assert_eq!((wake.fox.as_str(), wake.project.id.as_str()), ("reed", "contribution"));
+        assert!(asked.open_question().is_some() && !asked.answered());
+
+        // A plain reply to the question's mail is its answer, not a message for Needs you.
+        let reed = crate::dispatch::Run {
+            n: 8,
+            project: "contribution".into(),
+            task: None,
+            worker: Some("reed".into()),
+            by: None,
+            goal: None,
+            channel: None,
+            agent: "claude".into(),
+            session_id: "s8".into(),
+            session_file: company.path.join("s8.jsonl"),
+            started: String::new(),
+            ended: None,
+            ended_how: None,
+            owner: None,
+            memory_base: None,
+            memory: None,
+            memory_conflict: None,
+            file: std::path::PathBuf::new(),
+        };
+        orchestrate::reply(&company, &Sender::Run(Box::new(reed)), &mail[0].id, "Remote, checked on GitHub.".into(), &[]).unwrap();
+        let answered = approval::get(&company.path, "1").unwrap();
+        assert_eq!(answered.questions[0].answer.as_deref(), Some("Remote, checked on GitHub."));
+        assert!(answered.questions[0].answered_at.is_some());
+        assert_eq!(answered.status, Status::Pending);
+        assert!(answered.answered());
+        assert!(waiting(&company.path, &Mailbox::God).is_empty(), "the reply is kept with the approval, not left as a Messages row");
+
+        // A follow-up, answered with `loomfox approval answer` (the core call it makes).
+        let (again, _) = ask(&company, &answered, "And who runs CI?", &[]).unwrap();
+        assert_eq!(again.questions.len(), 2);
+        let done = approval::answer(&again, None, "GitHub Actions.").unwrap();
+        assert_eq!(done.questions[1].answer.as_deref(), Some("GitHub Actions."));
+        assert_eq!(done.questions[0].answer.as_deref(), Some("Remote, checked on GitHub."), "the first answer stays");
+        assert!(approval::answer(&done, None, "More.").is_err(), "nothing waits for an answer");
+    }
+
+    /// Your reply from the reply page: sent as `loomfox reply` sends it (Reed's run is over,
+    /// so it waits in Reed's box and Reed is woken in the run's place), the mail you answered
+    /// leaves Needs you, and your DM with Reed keeps both sides.
+    #[test]
+    fn a_reply_from_you_is_delivered_and_kept_in_the_dm() {
+        let (_dir, company) = company();
+        let item = step(&company, Some("theo"));
+        let decided = approval::decide(&company.path, &item, Status::ChangesRequested, Some("local or remote?"), None).unwrap();
+        follow_up(&company, &decided, &[]).unwrap();
+        let told = waiting(&company.path, &Mailbox::Worker("reed".into()));
+        // Reed's run 9 read the decision and replied; it has ended since.
+        let run_file = company.path.join("projects/contribution/sessions/runs/9.toml");
+        std::fs::create_dir_all(run_file.parent().unwrap()).unwrap();
+        std::fs::write(&run_file, "n = 9\nproject = \"contribution\"\nworker = \"reed\"\nagent = \"claude\"\nsession_id = \"s9\"\nsession_file = \"/nowhere/s9.jsonl\"\nstarted = \"2026-12-12T21:00:00Z\"\nended = \"2026-12-12T22:03:00Z\"\n").unwrap();
+        let run = crate::dispatch::get(&company, 9).expect("run 9 reads");
+        let posted = orchestrate::reply(&company, &Sender::Run(Box::new(run)), &told[0].id, "Both, but it lives locally.".into(), &[]).unwrap();
+        let Sent::Posted(posted) = posted else { panic!("posted") };
+        let reed_said = posted[0].1.clone();
+        assert_eq!(reed_said.from, "dispatch:9");
+        assert_eq!(waiting(&company.path, &Mailbox::God).len(), 1, "Reed's reply waits on you");
+
+        let reach = reply_from_you(&company, &reed_said.id, "Local is fine. Go ahead.", &[]).unwrap();
+        assert!(waiting(&company.path, &Mailbox::God).is_empty(), "answered: it leaves Needs you");
+        let to_reed = waiting(&company.path, &Mailbox::Worker("reed".into()));
+        let mine = to_reed.iter().find(|mail| mail.body == "Local is fine. Go ahead.").expect("delivered as mail to Reed");
+        assert_eq!(mine.reply_to.as_deref(), Some(reed_said.id.as_str()));
+        assert_eq!(mine.kind, mail::Kind::Reply);
+        let dm = crate::workflow_chat::turns(&company.path, "reed");
+        let said: Vec<(&str, &str)> = dm.iter().map(|turn| (turn.by.as_str(), turn.text.as_str())).collect();
+        assert_eq!(said, [("reed", "Both, but it lives locally."), (GOD, "Local is fine. Go ahead.")]);
+        let wake = reach.wake.expect("no run of Reed is live: it is woken to read it");
+        assert_eq!((wake.fox.as_str(), wake.project.id.as_str(), wake.channel.as_deref()), ("reed", "contribution", None));
+        assert!(wake.prompt.contains("Local is fine. Go ahead."));
+        assert!(reach.runs.is_empty());
+    }
+
+    /// Got it, no reply: Reed's reply is read and leaves Needs you, and nothing goes to Reed.
+    #[test]
+    fn got_it_marks_a_reply_read_and_sends_nothing() {
+        let (_dir, company) = company();
+        let item = step(&company, Some("theo"));
+        let decided = approval::decide(&company.path, &item, Status::ChangesRequested, Some("local or remote?"), None).unwrap();
+        follow_up(&company, &decided, &[]).unwrap();
+        let told = waiting(&company.path, &Mailbox::Worker("reed".into()));
+        let run_file = company.path.join("projects/contribution/sessions/runs/9.toml");
+        std::fs::create_dir_all(run_file.parent().unwrap()).unwrap();
+        std::fs::write(&run_file, "n = 9\nproject = \"contribution\"\nworker = \"reed\"\nagent = \"claude\"\nsession_id = \"s9\"\nsession_file = \"/nowhere/s9.jsonl\"\nstarted = \"2026-12-12T21:00:00Z\"\n").unwrap();
+        let run = crate::dispatch::get(&company, 9).expect("run 9 reads");
+        let Sent::Posted(posted) = orchestrate::reply(&company, &Sender::Run(Box::new(run)), &told[0].id, "Both.".into(), &[]).unwrap() else { panic!("posted") };
+        let reed_said = posted[0].1.clone();
+        assert_eq!(waiting(&company.path, &Mailbox::God).len(), 1);
+        let before = waiting(&company.path, &Mailbox::Worker("reed".into())).len();
+
+        mail::mark_read(&reed_said).expect("read");
+        assert!(waiting(&company.path, &Mailbox::God).is_empty(), "it leaves Needs you");
+        assert!(mail::delivered(&company.path, &Mailbox::God).iter().any(|mail| mail.id == reed_said.id), "kept, read");
+        assert_eq!(waiting(&company.path, &Mailbox::Worker("reed".into())).len(), before, "nothing sent to Reed");
     }
 
     #[test]
