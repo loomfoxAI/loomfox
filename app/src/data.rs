@@ -489,6 +489,35 @@ fn may_run(liveness: Liveness) -> bool {
 
 
 
+/// A portrait file's size and change time (nanoseconds since the epoch): a new face saved
+/// over the same `portrait.png` gets a new stamp.
+pub type PortraitStamp = (u64, u128);
+
+/// `path`'s stamp, or None when it can't be read.
+pub fn portrait_stamp(path: &std::path::Path) -> Option<PortraitStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    let changed = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    Some((meta.len(), changed))
+}
+
+/// The portrait files whose stamp changed between two reads (a face saved over the same
+/// file): images are cached by path, so these are dropped from the cache to be drawn again.
+pub fn changed_portraits(before: &[CompanyView], after: &[CompanyView]) -> Vec<PathBuf> {
+    let was: HashMap<&PathBuf, Option<PortraitStamp>> =
+        before.iter().flat_map(|company| &company.profiles).filter_map(|fox| Some((fox.portrait.as_ref()?, fox.portrait_stamp))).collect();
+    let mut changed: Vec<PathBuf> = after
+        .iter()
+        .flat_map(|company| &company.profiles)
+        .filter_map(|fox| {
+            let path = fox.portrait.as_ref()?;
+            was.get(path).is_some_and(|stamp| *stamp != fox.portrait_stamp).then(|| path.clone())
+        })
+        .collect();
+    changed.sort();
+    changed.dedup();
+    changed
+}
+
 #[derive(Clone, Default)]
 pub struct FoxView {
     /// The folder name, used everywhere a fox is referred to; never changes.
@@ -499,6 +528,8 @@ pub struct FoxView {
     pub path: PathBuf,
     pub role: Option<String>,
     pub portrait: Option<PathBuf>,
+    /// The portrait file's size and change time when read (see [`portrait_stamp`]).
+    pub portrait_stamp: Option<PortraitStamp>,
     pub budget: Option<loomfox_core::Budget>,
     /// When it passed its budget's alert this month (the `budget_alert` in the activity log),
     /// in Unix seconds: its DM with you shows the warning from then.
@@ -826,6 +857,7 @@ fn company(globe: &Globe, company: loomfox_core::Company) -> CompanyView {
                 name: fox.name,
                 path: fox.path,
                 role: fox.role,
+                portrait_stamp: fox.portrait.as_deref().and_then(portrait_stamp),
                 portrait: fox.portrait.filter(|path| path.is_file()),
                 budget: fox.budget,
                 budget_alert,
@@ -2203,5 +2235,36 @@ mod rederive_tests {
         let none = super::load(Some(root));
         assert!(linked(&none).is_empty());
         assert_eq!(status(&none), TaskStatus::Doing);
+    }
+}
+
+#[cfg(test)]
+mod portrait_tests {
+    use super::{CompanyView, FoxView, changed_portraits, portrait_stamp};
+    use loomfox_core::fox::{self, Portrait};
+    use loomfox_core::portraits::SAMPLES;
+
+    /// A face saved over the same `portrait.png` (another sample, or a tint) gets
+    /// a new stamp, so the cached image of that path is dropped and every face draws it again.
+    #[test]
+    fn a_new_portrait_changes_its_stamp_and_drops_the_cached_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let company = dir.path();
+        std::fs::create_dir_all(company.join("foxes/wren")).unwrap();
+        let read = |company: &std::path::Path| {
+            let path = company.join("foxes/wren/portrait.png");
+            let fox = FoxView { id: "wren".into(), portrait_stamp: portrait_stamp(&path), portrait: Some(path), ..FoxView::default() };
+            vec![CompanyView { profiles: vec![fox], ..CompanyView::default() }]
+        };
+        let path = company.join("foxes/wren/portrait.png");
+        fox::set_portrait(company, "wren", &Portrait { ext: "png".into(), bytes: SAMPLES[3].to_vec() }).unwrap();
+        let first = read(company);
+        assert!(first[0].profiles[0].portrait_stamp.is_some());
+        assert!(changed_portraits(&first, &read(company)).is_empty(), "read again unchanged: kept in the cache");
+        fox::set_portrait(company, "wren", &Portrait { ext: "png".into(), bytes: SAMPLES[4].to_vec() }).unwrap();
+        let second = read(company);
+        assert_ne!(first[0].profiles[0].portrait_stamp, second[0].profiles[0].portrait_stamp);
+        assert_eq!(changed_portraits(&first, &second), vec![path]);
+        assert!(changed_portraits(&[], &second).is_empty(), "the first read drops nothing");
     }
 }

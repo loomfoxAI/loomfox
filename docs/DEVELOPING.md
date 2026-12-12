@@ -1461,7 +1461,10 @@ address and title).
     A picked sample can sit on any of hiring's tints (Paper, Apricot, … Stone): the Edit profile
     dialog and the bot page's Identity picker show the swatches under the samples while a sample
     is picked, and the tint is baked into the saved PNG as hiring does. A bot wearing a sample
-    as drawn opens with that sample picked.
+    as drawn opens with that sample picked. Images are cached by path, so each read of the
+    company compares every portrait file's size and change time with the last read and drops
+    the ones that changed from gpui's cache (`data::changed_portraits`): a new face shows at
+    once everywhere, including one saved by the CLI.
   - **Bot links**: a bot's face or name opens its page, in Companies only (`bot_link` and
     `bot_target` in `molecules/foxes.rs`): channel and thread posts (the rest of the row still
     opens the thread), chat card headers, the DM header, the task Chat tab, the task panel's
