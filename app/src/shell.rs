@@ -622,6 +622,11 @@ impl Shell {
         }
         let company_path = self.current_company().map(|company| company.path.clone());
         let before = std::mem::replace(&mut self.companies, companies);
+        // A face saved over the same file is read again everywhere it shows (the header, the
+        // sidebar, posts, the org chart...): images are cached by path.
+        for path in data::changed_portraits(&before, &self.companies) {
+            gpui::ImageSource::from(path).remove_asset(cx);
+        }
         self.git = git;
         self.company = company_path
             .and_then(|path| self.companies.iter().position(|company| company.path == path))
