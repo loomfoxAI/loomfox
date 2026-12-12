@@ -1083,7 +1083,13 @@ impl Shell {
             .text_sm()
             .line_height(px(21.0))
             .when(task.body.trim().is_empty(), |this| this.text_color(theme.muted_foreground))
-            .child(if task.body.trim().is_empty() { "No description.".to_string() } else { task.body.trim().to_string() });
+            // Markdown, read-only, its links clickable and its words selectable.
+            .child(if task.body.trim().is_empty() {
+                "No description.".into_any_element()
+            } else {
+                let body = self.chat_text("tp-desc", task.body.trim(), Some(company), theme, cx);
+                selectable_text::area(&self.ch.select, "tp-desc", body, cx)
+            });
         let children: Vec<&TaskRow> = company
             .task_rows()
             .filter_map(|row| row.task.as_ref())
@@ -1521,11 +1527,7 @@ impl Shell {
                                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(name_of(&message.by)))
                                     .child(div().text_xs().font_features(crate::tokens::fonts::numeric()).text_color(gpui::rgb(0x6f6e72)).child(ago(when, now))),
                             )
-                            .child(div().text_sm().line_height(px(21.0)).child(selectable_text::text(
-                                &self.ch.select,
-                                format!("tp-msg-{n}"),
-                                StyledText::new(SharedString::from(message.text.clone())),
-                            ))),
+                            .child(div().text_sm().line_height(px(21.0)).child(self.chat_text(&format!("tp-msg-{n}"), &message.text, Some(company), theme, cx))),
                     )
                     .into_any_element(),
             ));

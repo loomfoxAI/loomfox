@@ -8,6 +8,10 @@
 //! a `StyledText` that paints the selection behind itself. Like Zed's markdown view, the hit
 //! testing goes through the text's own layout (`index_for_position`), so wrapped lines, mixed
 //! fonts and wide characters land where they are drawn.
+//!
+//! A piece may have links ([`SelectableText::links`]): ranges that show a pointer and an
+//! underline on hover and act on a click. A click is a press and release on the same link with
+//! nothing selected, so a drag that starts on a link still selects.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -16,7 +20,7 @@ use std::rc::Rc;
 
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, CursorStyle, DispatchPhase, Element, ElementId, FocusHandle,
-    GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent,
+    GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, StyledText, TextLayout, Window, div, fill, point,
     prelude::*, px,
 };
@@ -47,6 +51,8 @@ struct State {
     anchor: Option<Spot>,
     head: Option<Spot>,
     dragging: bool,
+    /// The link a press went down on: (piece key, link index). A release on it is a click.
+    pressed: Option<(SharedString, usize)>,
     focus: HashMap<SharedString, FocusHandle>,
 }
 
@@ -95,6 +101,13 @@ impl TextSelection {
         state.anchor = None;
         state.head = None;
         state.dragging = false;
+        state.pressed = None;
+    }
+
+    /// Nothing is selected: no ends, or both at one spot.
+    fn collapsed(&self) -> bool {
+        let state = self.0.borrow();
+        state.anchor.is_none() || state.anchor == state.head
     }
 
     fn select_all(&self, scope: &SharedString) {
@@ -214,7 +227,17 @@ pub fn area(selection: &TextSelection, scope: impl Into<SharedString>, child: im
 /// A piece of selectable text in the nearest [`area`]. `key` names it among the area's pieces,
 /// so a selection survives redraws.
 pub fn text(selection: &TextSelection, key: impl Into<SharedString>, text: StyledText) -> SelectableText {
-    SelectableText { key: key.into(), selection: selection.clone(), text }
+    SelectableText { key: key.into(), selection: selection.clone(), text, links: Vec::new(), on_link: None }
+}
+
+/// What a click on link `ix` of a piece does.
+pub type OnLink = Rc<dyn Fn(usize, &mut Window, &mut App)>;
+
+/// The link under `position`, as its index in `links`: only on the text itself, not the space
+/// after a line's end.
+fn link_at(layout: &TextLayout, links: &[(Range<usize>, Hsla)], position: Point<Pixels>) -> Option<usize> {
+    let ix = layout.index_for_position(position).ok()?;
+    links.iter().position(|(range, _)| range.contains(&ix))
 }
 
 struct Scope {
@@ -331,6 +354,20 @@ pub struct SelectableText {
     key: SharedString,
     selection: TextSelection,
     text: StyledText,
+    /// Byte ranges that act on a click, and the colour of their hover underline.
+    links: Vec<(Range<usize>, Hsla)>,
+    on_link: Option<OnLink>,
+}
+
+impl SelectableText {
+    /// Makes `links` clickable: a click on link `ix` runs `on_click(ix, ..)`.
+    pub fn links(mut self, links: Vec<(Range<usize>, Hsla)>, on_click: OnLink) -> Self {
+        if !links.is_empty() {
+            self.links = links;
+            self.on_link = Some(on_click);
+        }
+        self
+    }
 }
 
 impl Element for SelectableText {
@@ -388,6 +425,7 @@ impl Element for SelectableText {
             return;
         };
         let layout = self.text.layout().clone();
+        let links = Rc::new(std::mem::take(&mut self.links));
         if let Some((texts, start, end)) = self.selection.resolved(&scope) {
             let ix = self.selection.0.borrow().pieces.iter().filter(|piece| piece.scope == scope).position(|piece| piece.key == self.key);
             if let Some(range) = ix.and_then(|ix| piece_range(ix, texts[ix].len(), start, end)) {
@@ -398,9 +436,47 @@ impl Element for SelectableText {
             }
         }
         self.text.paint(id, inspector_id, bounds, state, &mut (), window, cx);
-        window.set_cursor_style(CursorStyle::IBeam, &hitbox);
+        let hovered = if hitbox.is_hovered(window) { link_at(&layout, &links, window.mouse_position()) } else { None };
+        if let Some((range, color)) = hovered.and_then(|ix| links.get(ix)) {
+            for rect in selection_rects(&layout, bounds, range) {
+                let y = rect.bottom() - px(3.0);
+                window.paint_quad(fill(Bounds::from_corners(point(rect.left(), y), point(rect.right(), y + px(1.0))), *color));
+            }
+        }
+        window.set_cursor_style(if hovered.is_some() { CursorStyle::PointingHand } else { CursorStyle::IBeam }, &hitbox);
+        if let Some(on_link) = self.on_link.clone() {
+            let links = links.clone();
+            // Moving onto, off or between links redraws, for the pointer and the underline.
+            let (moved, moved_hitbox, moved_layout) = (links.clone(), hitbox.clone(), layout.clone());
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, _| {
+                if phase != DispatchPhase::Bubble {
+                    return;
+                }
+                let now = if moved_hitbox.is_hovered(window) { link_at(&moved_layout, &moved, event.position) } else { None };
+                if now != hovered {
+                    window.refresh();
+                }
+            });
+            let (selection, key, up_hitbox, up_layout) = (self.selection.clone(), self.key.clone(), hitbox.clone(), layout.clone());
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                if phase != DispatchPhase::Bubble || event.button != MouseButton::Left || !up_hitbox.is_hovered(window) {
+                    return;
+                }
+                let Some(ix) = link_at(&up_layout, &links, event.position) else { return };
+                let pressed = selection.0.borrow().pressed.clone();
+                if pressed.as_ref() != Some(&(key.clone(), ix)) || !selection.collapsed() {
+                    return;
+                }
+                selection.clear();
+                // The click is the link's, not the row's under it (a post opens its thread).
+                cx.stop_propagation();
+                on_link(ix, window, cx);
+                window.refresh();
+            });
+        }
 
         let (selection, key) = (self.selection.clone(), self.key.clone());
+        let links_down = links;
         let focus = self.selection.focus(&scope, cx);
         window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
             if phase != DispatchPhase::Bubble || event.button != MouseButton::Left || !hitbox.is_hovered(window) {
@@ -414,8 +490,10 @@ impl Element for SelectableText {
                 },
             );
             let spot = |offset| Spot { scope: scope.clone(), key: key.clone(), offset };
+            let link = link_at(&layout, &links_down, event.position).filter(|_| event.click_count == 1 && !event.modifiers.shift);
             {
                 let mut state = selection.0.borrow_mut();
+                state.pressed = link.map(|ix| (key.clone(), ix));
                 let extend = event.modifiers.shift && state.anchor.as_ref().is_some_and(|anchor| anchor.scope == scope);
                 let range = match event.click_count {
                     _ if extend => None,

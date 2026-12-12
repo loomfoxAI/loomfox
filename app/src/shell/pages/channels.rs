@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use std::ops::Range;
 use std::time::SystemTime;
 
-use gpui::{Animation, AnimationExt, AnyElement, App, Context, Entity, Focusable, FontWeight, HighlightStyle, SharedString, StyledText, Window, div, img, prelude::*, px};
+use gpui::{Animation, AnimationExt, AnyElement, App, Context, Entity, Focusable, FontWeight, SharedString, StyledText, Window, div, img, prelude::*, px};
 use crate::shell::organisms::selectable_text::{self, TextSelection};
 use loomfox_agents::catalog::AgentSpec;
 use loomfox_core::channel::{self, Channel, NewChannel, Outcome, Post, Unmentioned};
@@ -2066,8 +2066,6 @@ impl Shell {
         let now = loomfox_core::time::now_secs();
         let posts: &[Post] = self.ch.data.as_ref().filter(|data| data.name == name).map(|data| data.posts.as_slice()).unwrap_or(&[]);
         changes::note_items(&self.post_scope(company), posts.iter().map(|post| post.id.as_str()));
-        let known: Vec<String> =
-            company.profiles.iter().flat_map(|fox| [fox.id.clone(), fox.name.clone()]).collect();
         let replies = |id: &str| posts.iter().filter(|post| post.thread.as_deref() == Some(id)).collect::<Vec<_>>();
         let tasks = named_tasks(company, posts);
 
@@ -2387,7 +2385,7 @@ impl Shell {
             };
             let footer = (draft_chip.is_some() || replies_line.is_some())
                 .then(|| div().flex().flex_col().gap_1().children(replies_line).children(draft_chip.map(|chip| div().mt_1().child(chip))).into_any_element());
-            body.push(self.post_row(company, post, ix, open, &known, &owners, footer, theme, cx));
+            body.push(self.post_row(company, post, ix, open, &owners, footer, theme, cx));
         }
         card_rows(None, &mut body, &mut last_day, cx);
         if line.is_some() && frame.unread > 0 {
@@ -2448,7 +2446,7 @@ impl Shell {
             .or_else(|| {
                 self.ch.thread.clone().and_then(|root| {
                     let first = posts.iter().find(|post| post.id == root)?;
-                    Some(self.thread_panel(company, item, first, &replies(&root), &known, theme, cx))
+                    Some(self.thread_panel(company, item, first, &replies(&root), theme, cx))
                 })
             })
             .or_else(|| self.ch.panel.map(|view| self.channel_panel(company, item, &tasks, view, theme, cx)));
@@ -2939,7 +2937,6 @@ impl Shell {
         let now = loomfox_core::time::now_secs();
         // Notes come in through their keyed list (below), not as arrivals of their own.
         let posts: &[Post] = self.ch.data.as_ref().filter(|data| data.name == NOTES).map(|data| data.posts.as_slice()).unwrap_or(&[]);
-        let known: Vec<String> = company.profiles.iter().flat_map(|fox| [fox.id.clone(), fox.name.clone()]).collect();
         let pinned_n = self.company_ui().pinned.len();
         let header = crate::shell::pages::direct::dm_header(
             self.user_avatar(28.0, theme),
@@ -2993,11 +2990,7 @@ impl Shell {
                         .flex_col()
                         .gap_1()
                         .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(theme.muted_foreground).child(answer.by_name.clone()))
-                        .child(div().text_sm().line_height(px(21.0)).child(selectable_text::text(
-                            &self.ch.select,
-                            format!("pin-{}", answer.id),
-                            StyledText::new(SharedString::from(answer.text.clone())),
-                        )))
+                        .child(div().text_sm().line_height(px(21.0)).child(self.chat_text(&format!("pin-{}", answer.id), &answer.text, Some(company), theme, cx)))
                         .child(self.answer_actions(answer, &format!("top-{n}"), &pinned, theme, cx)),
                 );
                 // It slides from the note it answers (the answer shows inside that note's row).
@@ -3064,11 +3057,7 @@ impl Shell {
                         .flex_col()
                         .gap_1()
                         .child(div().text_xs().font_features(crate::tokens::fonts::numeric()).text_color(theme.muted_foreground).child(line))
-                        .child(div().text_sm().line_height(px(21.0)).child(selectable_text::text(
-                            &self.ch.select,
-                            format!("answer-{}", answer.id),
-                            StyledText::new(SharedString::from(answer.text.clone())),
-                        )))
+                        .child(div().text_sm().line_height(px(21.0)).child(self.chat_text(&format!("answer-{}", answer.id), &answer.text, Some(company), theme, cx)))
                         .child(self.answer_actions(answer, &format!("{ix}-{k}"), &pinned, theme, cx))
                         .into_any_element()
                 })
@@ -3137,7 +3126,7 @@ impl Shell {
                 .when(!company.channels.is_empty(), |this| this.child(menu)),
                 ))
                 .into_any_element();
-            body.push((format!("post-{}", post.id), None, self.post_row(company, post, ix, false, &known, &owners, Some(footer), theme, cx)));
+            body.push((format!("post-{}", post.id), None, self.post_row(company, post, ix, false, &owners, Some(footer), theme, cx)));
         }
         if self.ch.data.as_ref().is_none_or(|data| data.name != NOTES) {
             body = vec![("loading".into(), None, div().w_full().child(probed("nt-loading", div().w_full().child(chat::loading_posts("nt-loading", cx)))).into_any_element())];
@@ -3583,17 +3572,7 @@ impl Shell {
                                 .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(self.user_label()))
                                 .child(div().text_xs().font_features(crate::tokens::fonts::numeric()).text_color(theme.muted_foreground).child("now")),
                         )
-                        .child(div().text_sm().line_height(px(21.0)).opacity(0.55).child({
-                            let known: Vec<String> = company.profiles.iter().flat_map(|fox| [fox.id.clone(), fox.name.clone()]).collect();
-                            let tint = mention_ranges(&pending.text, &known)
-                                .into_iter()
-                                .map(|range| (range, HighlightStyle { color: Some(brand::fox_orange()), ..Default::default() }));
-                            selectable_text::text(
-                                &self.ch.select,
-                                format!("pending-{}", pending.id),
-                                StyledText::new(SharedString::from(pending.text.clone())).with_highlights(tint),
-                            )
-                        }))
+                        .child(div().text_sm().line_height(px(21.0)).opacity(0.55).child(self.chat_text(&format!("pending-{}", pending.id), &pending.text, Some(company), theme, cx)))
                         .child(div().mt_0p5().child(status)),
                 ),
         )
@@ -3674,7 +3653,6 @@ impl Shell {
         post: &Post,
         ix: usize,
         open: bool,
-        known: &[String],
         owners: &std::collections::HashMap<String, String>,
         footer: Option<AnyElement>,
         theme: &Theme,
@@ -3907,42 +3885,8 @@ impl Shell {
                             .children(pill)
                             .children(failed),
                     )
-                    .children(if post.text.contains("```") {
-                        // Fenced code reads as code blocks with Copy; the words around them as words.
-                        crate::shell::organisms::run_trace::fenced(&post.text)
-                            .into_iter()
-                            .enumerate()
-                            .map(|(k, piece)| match piece {
-                                crate::shell::organisms::run_trace::Piece::Words(words) => {
-                                    let tint = mention_ranges(&words, known)
-                                        .into_iter()
-                                        .map(|range| (range, HighlightStyle { color: Some(brand::fox_orange()), ..Default::default() }));
-                                    div()
-                                        .text_sm()
-                                        .line_height(px(21.0))
-                                        .child(selectable_text::text(&self.ch.select, format!("post-{}-{k}", post.id), StyledText::new(SharedString::from(words)).with_highlights(tint)))
-                                        .into_any_element()
-                                },
-                                crate::shell::organisms::run_trace::Piece::Code { lang, code } => {
-                                    self.code_block(&format!("ch-code-{}-{k}", post.id), lang.as_deref(), &code, theme, cx)
-                                },
-                            })
-                            .collect::<Vec<_>>()
-                    } else {
-                        vec![div()
-                            .text_sm()
-                            .line_height(px(21.0))
-                            .child(selectable_text::text(
-                                &self.ch.select,
-                                format!("post-{}", post.id),
-                                StyledText::new(SharedString::from(post.text.clone())).with_highlights(
-                                    mention_ranges(&post.text, known)
-                                        .into_iter()
-                                        .map(|range| (range, HighlightStyle { color: Some(brand::fox_orange()), ..Default::default() })),
-                                ),
-                            ))
-                            .into_any_element()]
-                    })
+                    // Markdown, fenced code with Copy, and @mentions, task ids and links that open.
+                    .child(div().text_sm().line_height(px(21.0)).child(self.chat_text(&format!("post-{}", post.id), &post.text, Some(company), theme, cx)))
                     .when(!pictures.is_empty(), |this| this.child(div().mt_2().flex().flex_wrap().gap_2().children(pictures)))
                     .when(!chips.is_empty(), |this| this.child(div().mt_2().flex().flex_wrap().gap_2().children(chips)))
                     .children(cards)
@@ -4216,7 +4160,6 @@ impl Shell {
         item: &Channel,
         first: &Post,
         replies: &[&Post],
-        known: &[String],
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -4235,13 +4178,13 @@ impl Shell {
         };
         let mut rows = Vec::new();
         new_line(first, &mut rows);
-        rows.push(self.post_row(company, first, 10_000, false, known, &owners, None, theme, cx));
+        rows.push(self.post_row(company, first, 10_000, false, &owners, None, theme, cx));
         if !replies.is_empty() {
             rows.push(day_divider(&if replies.len() == 1 { "1 reply".to_string() } else { format!("{} replies", replies.len()) }, theme));
         }
         for (n, reply) in replies.iter().enumerate() {
             new_line(reply, &mut rows);
-            rows.push(self.post_row(company, reply, 10_001 + n, false, known, &owners, None, theme, cx));
+            rows.push(self.post_row(company, reply, 10_001 + n, false, &owners, None, theme, cx));
         }
         rows.extend(self.pending_rows(company, &item.name, Some(&first.id), theme, cx));
         rows.extend(self.waking_rows(company, &item.name, Some(&first.id), theme, cx));

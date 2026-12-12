@@ -155,6 +155,16 @@ struct Style {
 
 /// Markdown text as blocks. Images become their alt text; raw HTML is shown as text.
 pub fn parse(text: &str) -> Vec<Block> {
+    parse_with(text, false)
+}
+
+/// [`parse`] for a chat message: a line break in the text stays a line break, as people mean
+/// it in chat, rather than joining the lines.
+pub fn parse_chat(text: &str) -> Vec<Block> {
+    parse_with(text, true)
+}
+
+fn parse_with(text: &str, chat: bool) -> Vec<Block> {
     let mut stack = vec![Frame::Blocks(Vec::new())];
     let mut style = Style::default();
     let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
@@ -309,7 +319,7 @@ pub fn parse(text: &str) -> Vec<Block> {
             Event::Html(text) | Event::InlineHtml(text) => {
                 push_span(&mut stack, span(text.trim_end().to_string(), &style, false))
             },
-            Event::SoftBreak => push_span(&mut stack, span(" ".into(), &style, false)),
+            Event::SoftBreak => push_span(&mut stack, span(if chat { "\n" } else { " " }.into(), &style, false)),
             Event::HardBreak => push_span(&mut stack, span("\n".into(), &style, false)),
             Event::Rule => {
                 close_implicit(&mut stack);
@@ -834,6 +844,12 @@ mod tests {
                 rows: vec![vec![vec![plain("1")], vec![plain("2")]]]
             }
         );
+    }
+
+    #[test]
+    fn chat_text_keeps_its_line_breaks() {
+        assert_eq!(parse("one\ntwo"), vec![Block::Paragraph(vec![plain("one"), plain(" "), plain("two")])]);
+        assert_eq!(parse_chat("one\ntwo"), vec![Block::Paragraph(vec![plain("one"), plain("\n"), plain("two")])]);
     }
 
     #[test]
