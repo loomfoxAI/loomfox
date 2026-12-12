@@ -27,7 +27,7 @@ use gpui::{
 use crate::notify::{self, Item, Level, Listing, Row, Tab, Toast};
 use crate::shell::Shell;
 use crate::shell::atoms::changes::{self, paced};
-use crate::shell::atoms::list_motion::{motion_list, motion_list_gap};
+use crate::shell::atoms::list_motion::{motion_list, motion_stack};
 use crate::shell::molecules::foxes::fox_badge;
 use crate::shell::organisms::notify_center::{Act, Leaving, Phase, leave_lengths, leave_phase};
 use crate::shell::pages::onboarding::probed;
@@ -225,6 +225,7 @@ fn leaving_wrap(element: AnyElement, leaving: &Leaving, toast: bool, reduced: bo
     let (hold, exit) = leave_lengths(outcome, reduced);
     div()
         .relative()
+        .w_full()
         .child(element)
         .with_animation(ElementId::Name(format!("notify-leave-{at:?}").into()), Animation::new(hold + exit), move |this, _| {
             let phase = leave_phase(outcome, at.elapsed(), reduced);
@@ -1077,7 +1078,7 @@ impl Shell {
         if cards.is_empty() {
             return None;
         }
-        let list = motion_list_gap(&format!("notify-toasts-{}", self.notify.toast_era), cards, 10.0, cx);
+        let list = motion_stack(&format!("notify-toasts-{}", self.notify.toast_era), cards, 10.0, cx);
         let stack = div().absolute().right(px(20.0)).bottom(px(if code_footer { 44.0 } else { 20.0 })).w(px(380.0)).child(list);
         Some(deferred(stack).with_priority(3).into_any_element())
     }

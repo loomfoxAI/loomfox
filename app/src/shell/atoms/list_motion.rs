@@ -66,6 +66,17 @@ pub(crate) fn motion_list_gap(list: &str, rows: Vec<(String, AnyElement)>, gap: 
 /// post, say): a new row whose origin was drawn last time slides from the origin's place
 /// instead of coming in 8px down. Under Reduce Motion it fades in where it is.
 pub(crate) fn motion_list_from(list: &str, rows: Vec<(String, Option<String>, AnyElement)>, gap: f32, cx: &App) -> AnyElement {
+    motion_column(list, rows, gap, false, cx)
+}
+
+/// [`motion_list_gap`] for a column held by its bottom edge (toasts in a corner): a row that
+/// comes in on top leaves the rows under it where they are, since their places are measured
+/// from the bottom.
+pub(crate) fn motion_stack(list: &str, rows: Vec<(String, AnyElement)>, gap: f32, cx: &App) -> AnyElement {
+    motion_column(list, rows.into_iter().map(|(key, row)| (key, None, row)).collect(), gap, true, cx)
+}
+
+fn motion_column(list: &str, rows: Vec<(String, Option<String>, AnyElement)>, gap: f32, bottom: bool, cx: &App) -> AnyElement {
     let reduced = motion::reduced(cx);
     let origins: HashMap<String, String> =
         rows.iter().filter_map(|(key, origin, _)| origin.clone().map(|origin| (key.clone(), origin))).collect();
@@ -146,16 +157,17 @@ pub(crate) fn motion_list_from(list: &str, rows: Vec<(String, Option<String>, An
         });
         out.insert(ix.min(out.len()), space.into_any_element());
     }
-    Scope { list: list.to_string(), child: Some(div().flex().flex_col().gap(px(gap)).children(out).into_any_element()), reduced }
+    Scope { list: list.to_string(), child: Some(div().flex().flex_col().gap(px(gap)).children(out).into_any_element()), reduced, bottom }
         .into_any_element()
 }
 
-/// The list's column: tells its rows where its top is, so a row's place doesn't change when
-/// the page scrolls.
+/// The list's column: tells its rows where its top (or, held by its bottom, its bottom) is, so
+/// a row's place doesn't change when the page scrolls.
 struct Scope {
     list: String,
     child: Option<AnyElement>,
     reduced: bool,
+    bottom: bool,
 }
 
 impl Element for Scope {
@@ -182,7 +194,8 @@ impl Element for Scope {
             memory.frame += 1;
             (memory.frame, std::mem::take(&mut memory.reordered) && !self.reduced)
         });
-        let outer = SCOPE.with(|scope| scope.replace(Some((self.list.clone(), bounds.origin.y, frame, moves))));
+        let edge = if self.bottom { bounds.bottom() } else { bounds.origin.y };
+        let outer = SCOPE.with(|scope| scope.replace(Some((self.list.clone(), edge, frame, moves))));
         child.prepaint(window, cx);
         SCOPE.with(|scope| *scope.borrow_mut() = outer);
     }
