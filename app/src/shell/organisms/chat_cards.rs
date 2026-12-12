@@ -219,7 +219,7 @@ impl Shell {
 
     /// The face and name over a card: the bot that asked (with AI), or what asked when no bot
     /// did ("Run #4 (no bot)").
-    fn card_header(&self, company: &CompanyView, by: &str, at: u64, theme: &Theme) -> (AnyElement, AnyElement) {
+    fn card_header(&self, company: &CompanyView, by: &str, at: u64, key: &str, theme: &Theme, cx: &mut Context<Self>) -> (AnyElement, AnyElement) {
         let you = by == loomfox_core::fox::GOD;
         let fox = company.profile(by);
         let name = if you {
@@ -230,11 +230,13 @@ impl Shell {
                 .unwrap_or_else(|| by.to_string())
         };
         let face = if you { self.user_avatar(28.0, theme) } else { fox_avatar(&name, fox.and_then(|fox| fox.portrait.as_ref()), 28.0) };
+        // The face and name open the bot's page; the card's body keeps its own click.
+        let face = self.bot_link(format!("{key}-face"), by, crate::shell::molecules::foxes::LinkLook::Face, face, cx);
         let line = div()
             .flex()
             .items_baseline()
             .gap_2()
-            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(name))
+            .child(self.bot_link(format!("{key}-name"), by, crate::shell::molecules::foxes::LinkLook::Name, div().text_sm().font_weight(FontWeight::SEMIBOLD).child(name), cx))
             .when(fox.is_some(), |this| {
                 this.child(div().text_xs().px_1().rounded_sm().border_1().border_color(theme.border).text_color(theme.muted_foreground).child("AI"))
             })
@@ -265,7 +267,7 @@ impl Shell {
     pub(in crate::shell) fn approval_post(&self, company: &CompanyView, item: &Approval, now: u64, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let n = item.n;
         let at = loomfox_core::time::parse_rfc3339(&item.created).unwrap_or(0);
-        let (face, header) = self.card_header(company, &item.requested_by, at, theme);
+        let (face, header) = self.card_header(company, &item.requested_by, at, &format!("ch-ask-{}", item.n), theme, cx);
         let done = outcome(item, now);
         let asks = done.is_none();
         let card = match (&item.kind, &item.hire) {
@@ -614,7 +616,7 @@ impl Shell {
                 .child(card)
                 .into_any_element();
         }
-        let (face, header) = self.card_header(company, &post.by, at, theme);
+        let (face, header) = self.card_header(company, &post.by, at, &format!("ch-skills-{}", post.id), theme, cx);
         div().flex().items_start().gap_3().px_2().py_1().child(face).child(div().flex_1().min_w_0().child(header).child(card)).into_any_element()
     }
 
@@ -667,7 +669,7 @@ impl Shell {
     pub(in crate::shell) fn run_post(&self, company: &CompanyView, run: &crate::data::ChannelRun, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let n = run.n;
         let by = run.fox.clone().unwrap_or_default();
-        let (face, header) = self.card_header(company, &by, run.ended, theme);
+        let (face, header) = self.card_header(company, &by, run.ended, &format!("ch-run-{}", run.n), theme, cx);
         let open = {
             let (fox, file) = (by.clone(), run.session.file.clone());
             move |this: &mut Shell, cx: &mut Context<Shell>| {
@@ -999,6 +1001,7 @@ mod tests {
             assignee: None,
             told: None,
             not_started: None,
+            questions: Vec::new(),
             body: String::new(),
             file: std::path::PathBuf::new(),
         }

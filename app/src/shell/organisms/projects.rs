@@ -64,6 +64,9 @@ pub(in crate::shell) struct ProjectsUi {
     pub settings_project: Option<usize>,
     pub settings_search: Entity<TextInput>,
     pub settings_name: Entity<TextInput>,
+    /// Settings › Company: its name, and why the last rename was refused.
+    pub company_name: Entity<TextInput>,
+    pub company_error: Option<String>,
     pub settings_letters: Entity<TextInput>,
     pub settings_hex: Entity<TextInput>,
     /// The icon kind tab: Letters, Avatar, Icon or Emoji.
@@ -97,6 +100,8 @@ impl ProjectsUi {
             settings_project: None,
             settings_search: cx.new(|cx| TextInput::new(cx).bare().placeholder("Search settings")),
             settings_name: cx.new(|cx| TextInput::new(cx).placeholder("Project name")),
+            company_name: cx.new(|cx| TextInput::new(cx).placeholder("Company name")),
+            company_error: None,
             settings_letters: cx.new(|cx| TextInput::new(cx).placeholder("AB")),
             settings_hex: cx.new(|cx| TextInput::new(cx).placeholder("#ff9a4b")),
             settings_tab: 0,

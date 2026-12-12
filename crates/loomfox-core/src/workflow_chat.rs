@@ -107,6 +107,18 @@ pub fn say(company: &Path, fox: &str, text: &str) -> Result<Turn, String> {
     Ok(turn)
 }
 
+/// A message by `by` (a bot's id, or GOD) kept as it was said elsewhere: a bot's mail you
+/// answered from Needs you, so your DM with it holds both sides.
+pub fn record(company: &Path, fox: &str, by: &str, text: &str) -> Result<Turn, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("Nothing to keep.".into());
+    }
+    let turn = Turn { ts: crate::time::now(), by: by.to_string(), text: text.to_string(), ..Turn::default() };
+    append(company, fox, &turn)?;
+    Ok(turn)
+}
+
 /// Starts over: the conversation and its draft go.
 pub fn clear(company: &Path, fox: &str) -> Result<(), String> {
     let folder = dir(company, fox);

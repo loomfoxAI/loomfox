@@ -47,6 +47,14 @@
 //! id = "mailchimp"                    # a connectors list id
 //! fox = "wren"
 //! access = "read"                     # read, ask or write
+//!
+//! [[questions]]                       # asked before deciding: the status stays pending
+//! by = "GOD"
+//! text = "Is this for local or remote on PR?"
+//! at = "2026-12-12T22:01:00Z"
+//! mail = "m18f…"                      # the mail that asked: a plain reply to it is the answer
+//! answer = "Remote. Nadia checks each PR on GitHub."
+//! answered_at = "2026-12-12T22:02:00Z"
 //! +++
 //!
 //! Anything else the fox wants you to read, in markdown.
@@ -238,6 +246,25 @@ pub fn requester_words(requested_by: &str) -> Option<String> {
     Some(format!("Run #{n} (no bot)"))
 }
 
+/// A question you asked the one who asks before deciding (Ask Reed): the approval stays
+/// pending; their answer (`loomfox approval answer`, or a reply to `mail`) is kept with it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Question {
+    /// Who asked: you (`GOD`).
+    #[serde(default)]
+    pub by: String,
+    pub text: String,
+    #[serde(default)]
+    pub at: String,
+    /// The id of the mail that carried it to them, so a plain reply to it still lands here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_at: Option<String>,
+}
+
 /// The front matter, as stored.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct Meta {
@@ -295,6 +322,9 @@ struct Meta {
     browser: Option<BrowserStep>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     connector: Option<ConnectorAsk>,
+    // An array of tables: last, after every other table.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    questions: Vec<Question>,
 }
 
 /// An approval, read from its file.
@@ -337,6 +367,8 @@ pub struct Approval {
     /// Why the run that should follow your decision (the assignee's task, or waking the one who
     /// asked) didn't start; None when it did, or none should.
     pub not_started: Option<String>,
+    /// What you asked before deciding, oldest first, with their answers.
+    pub questions: Vec<Question>,
     pub body: String,
     pub file: PathBuf,
 }
@@ -356,6 +388,46 @@ impl Approval {
         self.status == Status::Snoozed
             && self.snoozed_until.as_deref().and_then(time::parse_rfc3339).is_some_and(|until| until > now)
     }
+
+    /// The question you asked that waits for its answer, if one does.
+    pub fn open_question(&self) -> Option<&Question> {
+        self.questions.iter().rev().find(|question| question.answer.is_none())
+    }
+
+    /// Every question you asked has its answer (and there was one).
+    pub fn answered(&self) -> bool {
+        !self.questions.is_empty() && self.open_question().is_none()
+    }
+}
+
+/// The approval a mail's subject names: "Approval #5: …", as your decision's mail is titled
+/// ([`crate::decided::follow_up`]) and a question's is, or "Re: Approval #5: …", a reply to one.
+pub fn number_in_subject(subject: &str) -> Option<u32> {
+    let mut rest = subject.trim();
+    while let Some(after) = rest.strip_prefix("Re: ") {
+        rest = after.trim_start();
+    }
+    let digits = rest.strip_prefix("Approval #")?;
+    let end = digits.find(|ch: char| !ch.is_ascii_digit()).unwrap_or(digits.len());
+    if !digits[end..].starts_with(':') && end != digits.len() {
+        return None;
+    }
+    digits[..end].parse().ok().filter(|n| *n > 0)
+}
+
+/// What a mail to you answers, when it is about an approval: the approval, and the question it
+/// answers when it replies to one's mail (`reply_to`). Read from the approvals and the mail's
+/// own subject: a reply keeps the subject of what it answers.
+pub fn about_mail<'a>(approvals: &'a [Approval], mail: &crate::mail::Mail) -> Option<(&'a Approval, Option<usize>)> {
+    if let Some(reply_to) = mail.reply_to.as_deref() {
+        for item in approvals {
+            if let Some(ix) = item.questions.iter().position(|question| question.mail.as_deref() == Some(reply_to)) {
+                return Some((item, Some(ix)));
+            }
+        }
+    }
+    let n = number_in_subject(&mail.subject)?;
+    approvals.iter().find(|item| item.n == n).map(|item| (item, None))
 }
 
 /// What a new approval starts with.
@@ -440,6 +512,7 @@ fn from(n: u32, stem: String, meta: Meta, body: String, file: PathBuf) -> Approv
         assignee: meta.assignee,
         told: meta.told,
         not_started: meta.not_started,
+        questions: meta.questions,
         body,
         file,
     }
@@ -700,6 +773,57 @@ pub fn set_not_started(approval: &Approval, why: Option<&str>) -> Result<Approva
     update(approval, |meta| meta.not_started = why)
 }
 
+/// Asks the one who asks a question before deciding (by `by`, you): kept with the approval,
+/// which stays as it is (pending). Returns it and the question's place.
+pub fn ask(approval: &Approval, by: &str, text: &str) -> Result<(Approval, usize), String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("Write your question first.".into());
+    }
+    if approval.status.decided() {
+        return Err(format!("Approval {} is already decided.", approval.n));
+    }
+    let mut ix = 0;
+    let asked = update(approval, |meta| {
+        meta.questions.push(Question { by: by.to_string(), text: text.to_string(), at: time::now(), ..Question::default() });
+        ix = meta.questions.len() - 1;
+    })?;
+    Ok((asked, ix))
+}
+
+/// Notes the mail that carried question `ix`, so a plain reply to it is its answer.
+pub fn set_question_mail(approval: &Approval, ix: usize, mail: &str) -> Result<Approval, String> {
+    update(approval, |meta| {
+        if let Some(question) = meta.questions.get_mut(ix) {
+            question.mail = Some(mail.to_string());
+        }
+    })
+}
+
+/// Records `text` as the answer to the question still open (the latest one without an
+/// answer); question `ix` when given. Refused when nothing waits for an answer.
+pub fn answer(approval: &Approval, ix: Option<usize>, text: &str) -> Result<Approval, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("Write the answer.".into());
+    }
+    let current = crate::read_regular(&approval.file).as_deref().and_then(parse_file).map(|(meta, _)| meta.questions).unwrap_or_default();
+    let at = match ix {
+        Some(ix) if current.get(ix).is_some() => ix,
+        Some(_) => return Err(format!("Approval {} has no such question.", approval.n)),
+        None => current
+            .iter()
+            .rposition(|question| question.answer.is_none())
+            .ok_or_else(|| format!("Nothing was asked on approval {} that waits for an answer.", approval.n))?,
+    };
+    update(approval, |meta| {
+        if let Some(question) = meta.questions.get_mut(at) {
+            question.answer = Some(text.to_string());
+            question.answered_at = Some(time::now());
+        }
+    })
+}
+
 /// Links the approval to `project` (a project id), or unlinks it with None.
 pub fn set_project(approval: &Approval, project: Option<&str>) -> Result<Approval, String> {
     let project = project.map(str::trim).filter(|project| !project.is_empty()).map(str::to_string);
@@ -805,6 +929,63 @@ mod tests {
             decide_by: Some("2026-12-11T18:00:00Z".into()),
             ..NewApproval::default()
         }
+    }
+
+    /// Approvals filed before questions were kept load with none, and asking writes them back
+    /// in a file that still reads.
+    #[test]
+    fn an_old_approval_without_questions_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("approvals");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(
+            folder.join("6-start-write-a-reusable-pr-readiness-checklist-cl.md"),
+            "+++\nkind = \"decision\"\ntitle = \"Start: Write a checklist\"\nrequested_by = \"reed\"\nchannel = \"contribution\"\nstatus = \"pending\"\ncreated = \"2026-12-12T14:36:21Z\"\n+++\n",
+        )
+        .unwrap();
+        let item = get(dir.path(), "6").unwrap();
+        assert!(item.questions.is_empty());
+        assert!(item.open_question().is_none() && !item.answered());
+        let (asked, ix) = ask(&item, crate::fox::GOD, "Local or remote?").unwrap();
+        assert_eq!(ix, 0);
+        let again = get(dir.path(), "6").unwrap();
+        assert_eq!(again.questions, asked.questions, "the questions table reads back");
+        assert_eq!(again.channel.as_deref(), Some("contribution"));
+        assert!(ask(&again, crate::fox::GOD, "  ").is_err());
+    }
+
+    #[test]
+    fn a_reply_names_its_approval_by_its_subject_or_its_question() {
+        assert_eq!(number_in_subject("Re: Approval #5: Start: Reproduce the top-ranked issue"), Some(5));
+        assert_eq!(number_in_subject("Approval #12: Hire a bot"), Some(12));
+        assert_eq!(number_in_subject("Re: Re: Approval #6: x"), Some(6));
+        assert_eq!(number_in_subject("Approval #6x: nope"), None);
+        assert_eq!(number_in_subject("About approval #5"), None);
+        let dir = tempfile::tempdir().unwrap();
+        let five = create(dir.path(), &new("Start: Reproduce the issue")).unwrap();
+        let six = create(dir.path(), &new("Start: Write a checklist")).unwrap();
+        let six = set_question_mail(&ask(&six, crate::fox::GOD, "Local?").unwrap().0, 0, "m-question").unwrap();
+        let approvals = vec![five, six];
+        let mail = |subject: &str, reply_to: Option<&str>| crate::mail::Mail {
+            id: "m1".into(),
+            from: "dispatch:9".into(),
+            from_name: "Reed".into(),
+            to: "GOD".into(),
+            kind: crate::mail::Kind::Reply,
+            subject: subject.into(),
+            body: "Done.".into(),
+            reply_to: reply_to.map(str::to_string),
+            task: None,
+            interrupt: false,
+            answered: false,
+            at: String::new(),
+            file: PathBuf::new(),
+        };
+        let found = about_mail(&approvals, &mail("Re: Approval #1: Start: Reproduce the iss", Some("m-told"))).unwrap();
+        assert_eq!((found.0.n, found.1), (1, None));
+        let found = about_mail(&approvals, &mail("Re: something else", Some("m-question"))).unwrap();
+        assert_eq!((found.0.n, found.1), (2, Some(0)), "a reply to a question's mail answers it");
+        assert!(about_mail(&approvals, &mail("Re: lunch", Some("m-other"))).is_none());
     }
 
     #[test]

@@ -128,6 +128,8 @@ pub struct Shell {
     company: usize,
     /// Companies mode: its page and what its dialogs hold.
     co: templates::companies::CompaniesUi,
+    /// Needs you's reply page (and Home's message rows opened in place).
+    rp: pages::reply_page::ReplyUi,
     /// Home's Give someone a task.
     home: pages::company_home::HomeComposer,
     /// The task page: which task, its tab, and its reply box.
@@ -313,6 +315,7 @@ impl Shell {
                 nyd: pages::approval_detail::DetailUi { focus: Some(cx.focus_handle()), ..Default::default() },
                 ..Default::default()
             },
+            rp: pages::reply_page::ReplyUi { focus: Some(cx.focus_handle()), ..Default::default() },
             home: pages::company_home::HomeComposer::new(cx),
             tp: pages::task_page::TaskPageUi::new(cx),
             ch: pages::channels::ChannelUi::new(cx),
@@ -418,9 +421,11 @@ impl Shell {
         shell.start_workflow_ticks(cx);
         shell.watch_front_agents(cx);
         shell.watch_pull_requests(cx);
-        // Settings › a project: Return saves its name, its letters, or its colour.
+        // Settings › a project: Return saves its name, its letters, or its colour; Settings ›
+        // Company, the company's name.
         for (input, save) in [
             (shell.projects.settings_name.clone(), Shell::save_settings_name as fn(&mut Shell, &mut Context<Shell>)),
+            (shell.projects.company_name.clone(), Shell::save_company_name),
             (shell.projects.settings_letters.clone(), Shell::save_settings_letters),
             (shell.projects.settings_hex.clone(), Shell::save_settings_hex),
             (shell.projects.settings_setup.clone(), Shell::save_project_setup),
@@ -622,6 +627,11 @@ impl Shell {
         }
         let company_path = self.current_company().map(|company| company.path.clone());
         let before = std::mem::replace(&mut self.companies, companies);
+        // A face saved over the same file is read again everywhere it shows (the header, the
+        // sidebar, posts, the org chart...): images are cached by path.
+        for path in data::changed_portraits(&before, &self.companies) {
+            gpui::ImageSource::from(path).remove_asset(cx);
+        }
         self.git = git;
         self.company = company_path
             .and_then(|path| self.companies.iter().position(|company| company.path == path))
@@ -1525,6 +1535,37 @@ impl Shell {
                     self.search_skills(cx);
                 }
             },
+            // A message's page (`reply:<id>`), Home with its row opened in place
+            // (`home-reply:<id>`), or approval n asking its requester (`approval-ask:<n>`);
+            // LOOMFOX_SCREENSHOT_COMPOSE types into the composer.
+            "reply" | "home-reply" | "approval-ask" => {
+                let input = match kind {
+                    "reply" => {
+                        self.go(Page::Reply(arg.to_string()), cx);
+                        self.rp.input.as_ref().map(|(_, input)| input.clone())
+                    },
+                    "home-reply" => {
+                        self.go(Page::Home, cx);
+                        self.open_home_reply(arg, window, cx);
+                        self.rp.input.as_ref().map(|(_, input)| input.clone())
+                    },
+                    _ => {
+                        let n: u32 = arg.parse().unwrap_or(0);
+                        self.go(Page::Approval(n), cx);
+                        let who = self
+                            .current_company()
+                            .and_then(|company| company.home.approvals.iter().find(|item| item.n == n).map(|item| self.asker_name(company, item)))
+                            .unwrap_or_default();
+                        self.open_detail_ask(&who, window, cx);
+                        self.co.nyd.note.as_ref().map(|(_, input)| input.clone())
+                    },
+                };
+                if let (Some(input), Ok(text)) = (input, std::env::var("LOOMFOX_SCREENSHOT_COMPOSE")) {
+                    input.update(cx, |input, cx| input.set_text(text, window, cx));
+                    let handle = gpui::Focusable::focus_handle(&input, cx);
+                    window.focus(&handle, cx);
+                }
+            },
             "project" => {
                 let (n, tab) = arg.split_once(':').unwrap_or((arg, ""));
                 let id = self.current_company().and_then(|company| {
@@ -1701,7 +1742,7 @@ impl Shell {
              add={} project_menu={:?} remove={} collapsed={} view={:?} panes={:?} focused={} tab_menu={:?} \
              pane_menu={:?} setup={} step={} kind={} skip_confirm={} rc_confirm={} replace_confirm={} setup_page={} \
              setup_done={:?} projects={} tab_sets={} settings_project={:?} ps_trusted={:?} ps_setup={:?} task_note={:?} fronts={:?} bar={:?} org_remove={:?} org_undo={:?} org_drag={:?} np_source={:?} np_trust={} \
-             globe={:?} globe_menu={} gs={:?} company_search={} company_find={} new_globe={:?} setup_detail={:?} user={:?} you_row={:?} group_edit={:?} welcome_company={:?} zero_counts={} nt={:?} tp={} tp_tab={:?} tp_panel={} nc={:?} wf={} mode={} unread={} needs={:?} {} co_page={:?} bots={:?}/{:?}/{:?} profile={} bot_tab={:?} bot_dirty={} bot_leave={:?}",
+             globe={:?} globe_menu={} gs={:?} company_search={} company_find={} new_globe={:?} setup_detail={:?} user={:?} you_row={:?} group_edit={:?} welcome_company={:?} zero_counts={} nt={:?} tp={} tp_tab={:?} tp_panel={} nc={:?} wf={} mode={} unread={} needs={:?} {} co_page={:?} bots={:?}/{:?}/{:?} profile={} bot_tab={:?} bot_dirty={} bot_leave={:?} ch_thread={:?} portrait_open={}",
             self.menu.open,
             self.menu.submenu,
             self.agent_settings.open,
@@ -1835,6 +1876,8 @@ impl Shell {
             self.co.worker_tab,
             self.bot_dirty(cx),
             self.co.bot.leave,
+            self.ch.thread,
+            self.co.bot.portrait_open,
         )
     }
 

@@ -1,9 +1,10 @@
 //! Needs you's approval page: who asks and what for, what approving does (requester → the task
 //! → who does it, when that is known), the plan it is a step of with the other steps filed with
 //! it, who gets the work and the approval's details beside it, and the decision at the bottom:
-//! a note, Approve (⌘↵), Request changes (R, then ⌘↵ to send or Esc), Decline, and approving
-//! every waiting step of the plan at once. A decided approval shows what happened instead.
-//! ‹ › and J / K step through what waits on you.
+//! a note, Approve (⌘↵), Request changes (R, then ⌘↵ to send or Esc), Ask the one who asks (Q,
+//! then ⌘↵ to send or Esc: the approval stays waiting, and their answer shows above the
+//! decision), Decline, and approving every waiting step of the plan at once. A decided approval
+//! shows what happened instead. ‹ › and J / K step through what waits on you.
 //!
 //! Only what the files hold is shown: nothing here makes a task, sends a note or predicts an id.
 
@@ -16,6 +17,7 @@ use loomfox_core::task::TaskStatus;
 
 use crate::data::{CompanyView, FoxView, TaskRow};
 use crate::shell::Shell;
+use crate::shell::molecules::foxes::LinkLook;
 use crate::shell::atoms::glyphs::Glyph;
 use crate::shell::molecules::foxes::{fox_badge, you_avatar};
 use crate::shell::molecules::task_state::glyph_badge;
@@ -41,8 +43,57 @@ pub(in crate::shell) struct DetailUi {
     pub note: Option<(u32, Entity<TextInput>)>,
     /// Request changes is open: the note says what should change.
     pub changes: bool,
+    /// Ask is open: the note is a question for the one who asks; sending decides nothing.
+    pub asking: bool,
     /// The Project row's Link… menu is open.
     pub project_open: bool,
+    /// How your last question on an approval reached the one who asks, by its number:
+    /// "Reed was woken to read it".
+    pub reached: std::collections::HashMap<u32, String>,
+    /// A file it names, open in the viewer over the page.
+    pub file: Option<Entity<crate::shell::organisms::viewer::FileViewer>>,
+}
+
+/// Where your questions on a waiting approval stand, for its pill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::shell) enum QuestionState {
+    /// Asked, and the one who asks is mid-turn: "Reed is answering".
+    Answering,
+    /// Asked; no turn of theirs is going yet.
+    Asked,
+    /// Every question has its answer.
+    Answered,
+}
+
+/// Whether you can ask the one who asks before deciding: a bot asked (not you, a run with no
+/// bot, or a workflow) and it still waits.
+pub(in crate::shell) fn can_ask(item: &Approval) -> bool {
+    !item.status.decided()
+        && item.workflow.is_none()
+        && item.requested_by != GOD
+        && loomfox_core::approval::requester_words(&item.requested_by).is_none()
+}
+
+/// A file an approval names, as its chip shows it: where it is (the names are relative to the
+/// company folder), its name, and whether it is there.
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::shell) struct FileChip {
+    pub path: std::path::PathBuf,
+    pub name: String,
+    pub exists: bool,
+}
+
+pub(in crate::shell) fn file_chip(company: &std::path::Path, file: &str) -> FileChip {
+    let path = company.join(file);
+    let name = path.file_name().map(|name| name.to_string_lossy().to_string()).unwrap_or_else(|| file.to_string());
+    let exists = path.exists();
+    FileChip { path, name, exists }
+}
+
+/// Whether the in-app viewer shows `path` (a picture or text); else it is shown in Finder.
+pub(in crate::shell) fn opens_in_viewer(path: &std::path::Path) -> bool {
+    use crate::shell::organisms::viewer::{Content, load};
+    path.is_file() && matches!(load(path), Content::Text { .. } | Content::Image)
 }
 
 /// A step that starts a task, as a goal's plan files them ("Start: …").
@@ -127,14 +178,14 @@ pub(in crate::shell) fn step_order(approvals: &[Approval], current: u32, now: u6
     order
 }
 
-/// The approval before or after `current` in `order`; None at either end.
-pub(in crate::shell) fn neighbour(order: &[u32], current: u32, forward: bool) -> Option<u32> {
-    let at = order.iter().position(|n| *n == current)?;
-    if forward { order.get(at + 1).copied() } else { at.checked_sub(1).and_then(|at| order.get(at).copied()) }
+/// The item before or after `current` in `order`; None at either end.
+pub(in crate::shell) fn neighbour<T: PartialEq + Clone>(order: &[T], current: &T, forward: bool) -> Option<T> {
+    let at = order.iter().position(|each| each == current)?;
+    if forward { order.get(at + 1).cloned() } else { at.checked_sub(1).and_then(|at| order.get(at).cloned()) }
 }
 
 /// A task's board status as a shape and its word.
-fn task_glyph(status: TaskStatus) -> (Glyph, &'static str) {
+pub(in crate::shell) fn task_glyph(status: TaskStatus) -> (Glyph, &'static str) {
     match status {
         TaskStatus::Todo => (Glyph::Queued, "To do"),
         TaskStatus::Doing => (Glyph::Working, "Doing"),
@@ -145,7 +196,7 @@ fn task_glyph(status: TaskStatus) -> (Glyph, &'static str) {
 }
 
 /// The approval's status as a shape and its word, for its pill.
-fn status_glyph(status: Status) -> (Glyph, &'static str) {
+pub(in crate::shell) fn status_glyph(status: Status) -> (Glyph, &'static str) {
     match status {
         Status::Pending => (Glyph::NeedsYou, "Waiting for you"),
         Status::Approved => (Glyph::Done, "Approved"),
@@ -155,32 +206,95 @@ fn status_glyph(status: Status) -> (Glyph, &'static str) {
     }
 }
 
-/// `05:36` on the local clock, with the date when it isn't today.
-fn clock(secs: u64, now: u64) -> String {
+/// `05:36` on the local clock within the last day; `Dec 12 23:36` before that. Never the raw
+/// date: "waiting 25m" beside it says how long ago.
+pub(in crate::shell) fn clock(secs: u64, now: u64) -> String {
     let (at, today) = (loomfox_core::time::local(secs), loomfox_core::time::local(now));
-    if at.date == today.date { at.hm } else { format!("{} {}", at.date, at.hm) }
+    clock_words(&at.date, &at.hm, &today.date, now.saturating_sub(secs))
+}
+
+fn clock_words(date: &str, hm: &str, today: &str, age: u64) -> String {
+    const DAY: u64 = 86_400;
+    if date == today || age < DAY {
+        return hm.to_string();
+    }
+    let month = date.get(5..7).and_then(|month| month.parse::<usize>().ok()).filter(|month| (1..=12).contains(month));
+    let day = date.get(8..10).and_then(|day| day.parse::<u32>().ok());
+    match (month, day) {
+        (Some(month), Some(day)) => {
+            const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+            format!("{} {day} {hm}", MONTHS[month - 1])
+        },
+        _ => hm.to_string(),
+    }
+}
+
+/// The bot who gets the work: the one the approval names, else (for a step filed before steps
+/// named one) a hired bot its "on approval" line gives it to ("… gives it to Nadia."), else
+/// the hire, browser step or connector's bot.
+pub(in crate::shell) fn worker_of<'a>(company: &'a CompanyView, item: &Approval) -> Option<&'a FoxView> {
+    if let Some(fox) = item
+        .assignee
+        .as_deref()
+        .or(item.hire.as_ref().map(|hire| hire.fox.as_str()))
+        .or(item.browser.as_ref().map(|step| step.fox.as_str()))
+        .or(item.connector.as_ref().map(|ask| ask.fox.as_str()))
+        .and_then(|id| company.profile(id))
+    {
+        return Some(fox);
+    }
+    let line = item.on_approval.as_str();
+    company.profiles.iter().filter(|fox| !fox.pending && !fox.name.is_empty()).find(|fox| {
+        line.match_indices(fox.name.as_str()).any(|(at, _)| {
+            let before = line[..at].trim_end();
+            let after = line[at + fox.name.len()..].chars().next();
+            before.ends_with(" to") && after.is_none_or(|ch| !ch.is_alphanumeric())
+        })
+    })
 }
 
 /// The task an approval names (`task`), by its key or short id, over every project.
-fn linked_task<'a>(company: &'a CompanyView, item: &Approval) -> Option<(String, &'a TaskRow)> {
+pub(in crate::shell) fn linked_task<'a>(company: &'a CompanyView, item: &Approval) -> Option<(String, &'a TaskRow)> {
     let key = item.task.as_deref()?;
     company.task_rows().find_map(|row| {
         let task = row.task.as_ref()?;
         let project = company.projects.get(row.project)?;
-        let named = task.id.as_deref() == Some(key) || task.key == key;
+        // The short id (`OPN-1`), the key, or the task's bare number (`1`).
+        let named = task.id.as_deref() == Some(key) || task.key == key || key.parse::<u32>().ok().is_some_and(|n| task.n == Some(n));
         let in_project = item.project.as_deref().is_none_or(|id| id == project.id);
         (named && in_project).then(|| (project.id.clone(), task))
     })
 }
 
-fn kv_row(key: &'static str, value: impl IntoElement, theme: &Theme) -> [AnyElement; 2] {
+/// The task a step became: the one it links, else (approved, made by hand by the one who
+/// asked) the task titled after it. An approval's title can be filed cut short; the task keeps
+/// all of it.
+pub(in crate::shell) fn step_task<'a>(company: &'a CompanyView, item: &Approval) -> Option<(String, &'a TaskRow)> {
+    linked_task(company, item).or_else(|| {
+        if item.status != Status::Approved {
+            return None;
+        }
+        let title = loomfox_core::decided::task_title(item);
+        if title.is_empty() {
+            return None;
+        }
+        company.task_rows().find_map(|row| {
+            let task = row.task.as_ref()?;
+            let project = company.projects.get(row.project)?;
+            let in_project = item.project.as_deref().is_none_or(|id| id == project.id);
+            (in_project && task.title.starts_with(&title)).then(|| (project.id.clone(), task))
+        })
+    })
+}
+
+pub(in crate::shell) fn kv_row(key: &'static str, value: impl IntoElement, theme: &Theme) -> [AnyElement; 2] {
     [
         div().text_color(theme.muted_foreground).child(key).into_any_element(),
         div().min_w_0().flex().items_center().gap(px(7.0)).child(value).into_any_element(),
     ]
 }
 
-fn kv(rows: Vec<[AnyElement; 2]>) -> Div {
+pub(in crate::shell) fn kv(rows: Vec<[AnyElement; 2]>) -> Div {
     let mut grid = div().flex().flex_col().gap(px(10.0)).text_size(px(13.0));
     for [key, value] in rows {
         grid = grid.child(div().flex().items_center().gap(px(10.0)).child(div().w(px(96.0)).flex_none().child(key)).child(div().flex_1().min_w_0().child(value)));
@@ -188,11 +302,11 @@ fn kv(rows: Vec<[AnyElement; 2]>) -> Div {
     grid
 }
 
-fn link_text(id: &'static str, label: impl Into<gpui::SharedString>) -> gpui::Stateful<Div> {
+pub(in crate::shell) fn link_text(id: &'static str, label: impl Into<gpui::SharedString>) -> gpui::Stateful<Div> {
     div().id(id).flex_none().cursor_pointer().text_color(brand::apricot()).hover(|this| this.underline()).child(label.into())
 }
 
-fn rule(theme: &Theme) -> Div {
+pub(in crate::shell) fn rule(theme: &Theme) -> Div {
     div().h(px(1.0)).w_full().bg(theme.border)
 }
 
@@ -209,11 +323,12 @@ impl Shell {
             self.co.nyd.note = Some((n, input));
         }
         self.co.nyd.changes = false;
+        self.co.nyd.asking = false;
         self.co.nyd.project_open = false;
         self.co.nyd.focus_next.set(true);
     }
 
-    fn asker_name(&self, company: &CompanyView, item: &Approval) -> String {
+    pub(in crate::shell) fn asker_name(&self, company: &CompanyView, item: &Approval) -> String {
         loomfox_core::approval::requester_words(&item.requested_by)
             .or_else(|| company.profile(&item.requested_by).map(|fox| fox.name.clone()))
             .unwrap_or_else(|| item.requested_by.clone())
@@ -247,6 +362,7 @@ impl Shell {
             return;
         }
         self.co.nyd.changes = false;
+        self.co.nyd.asking = false;
         self.decide(n, status, note.as_deref(), cx);
         if self.co.error.is_none()
             && let Some((_, input)) = &self.co.nyd.note
@@ -272,23 +388,63 @@ impl Shell {
 
     fn step_approval(&mut self, forward: bool, cx: &mut Context<Self>) {
         let Page::Approval(n) = self.co.page else { return };
-        let Some(company) = self.current_company() else { return };
-        let order = step_order(&company.home.approvals, n, loomfox_core::time::now_secs());
-        if let Some(next) = neighbour(&order, n, forward) {
-            self.go(Page::Approval(next), cx);
-        }
+        self.step_need(&crate::shell::pages::reply_page::NeedItem::Approval(n), forward, cx);
     }
 
     fn open_detail_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((_, input)) = self.co.nyd.note.clone() else { return };
         self.co.nyd.changes = true;
+        self.co.nyd.asking = false;
         input.update(cx, |input, cx| input.set_placeholder("What should change", cx));
         window.focus(&input.focus_handle(cx), cx);
         cx.notify();
     }
 
+    /// Ask (Q): the note becomes your question for the one who asks.
+    pub(in crate::shell) fn open_detail_ask(&mut self, who: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((_, input)) = self.co.nyd.note.clone() else { return };
+        self.co.nyd.asking = true;
+        self.co.nyd.changes = false;
+        input.update(cx, |input, cx| input.set_placeholder(format!("Ask {who} something before you decide"), cx));
+        window.focus(&input.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    /// Sends the note as your question on approval `n`: kept with it (still waiting for you)
+    /// and mailed to the one who asks, who is woken with it when no run of theirs is live.
+    fn ask_here(&mut self, n: u32, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = self.note_text(n, cx) else {
+            self.co.error = Some("Write your question first.".into());
+            cx.notify();
+            return;
+        };
+        let Some(path) = self.current_company().map(|company| company.path.clone()) else { return };
+        let result = loomfox_core::Company::open(&path).ok_or_else(|| "The company is gone.".to_string()).and_then(|company| {
+            let item = loomfox_core::approval::get(&path, &n.to_string())?;
+            let (_, reach) = loomfox_core::decided::ask(&company, &item, &text, &crate::shell::live_session_files())?;
+            Ok((company, reach))
+        });
+        match result {
+            Ok((company, reach)) => {
+                self.co.error = None;
+                self.co.nyd.reached.remove(&n);
+                if let Some((_, input)) = &self.co.nyd.note {
+                    input.update(cx, |input, cx| input.prefill("", cx));
+                }
+                self.close_detail_changes(window, cx);
+                self.reach_bot(company, reach, cx, move |this, words| {
+                    this.co.nyd.reached.insert(n, words);
+                });
+            },
+            Err(error) => self.co.error = Some(error),
+        }
+        self.reload(cx);
+        cx.notify();
+    }
+
     fn close_detail_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.co.nyd.changes = false;
+        self.co.nyd.asking = false;
         if let Some((n, input)) = self.co.nyd.note.clone() {
             let who = self
                 .current_company()
@@ -312,11 +468,12 @@ impl Shell {
         let plain = !keys.modifiers.platform && !keys.modifiers.control && !keys.modifiers.alt;
         let open = item.waiting(loomfox_core::time::now_secs()) || item.status == Status::Snoozed;
         match keys.key.as_str() {
+            "enter" if keys.modifiers.platform && !composing && open && self.co.nyd.asking => self.ask_here(n, window, cx),
             "enter" if keys.modifiers.platform && !composing && open && item.kind != Kind::Browser => {
                 let status = if self.co.nyd.changes { Status::ChangesRequested } else { Status::Approved };
                 self.decide_here(n, status, cx);
             },
-            "escape" if self.co.nyd.changes && !composing => self.close_detail_changes(window, cx),
+            "escape" if (self.co.nyd.changes || self.co.nyd.asking) && !composing => self.close_detail_changes(window, cx),
             "escape" if self.co.nyd.project_open => {
                 self.co.nyd.project_open = false;
                 cx.notify();
@@ -325,6 +482,10 @@ impl Shell {
                 "j" => self.step_approval(true, cx),
                 "k" => self.step_approval(false, cx),
                 "r" if open && item.kind != Kind::Browser => self.open_detail_changes(window, cx),
+                "q" if open && can_ask(&item) => {
+                    let who = self.current_company().map(|company| self.asker_name(company, &item)).unwrap_or_default();
+                    self.open_detail_ask(&who, window, cx);
+                },
                 _ => return,
             },
             _ => return,
@@ -368,11 +529,31 @@ impl Shell {
                             .children(self.approval_plan(company, item, &who, now, theme, cx)),
                     ),
             )
-            .child(div().w_full().max_w(px(860.0)).px(px(32.0)).pb(px(24.0)).pt(px(8.0)).child(self.approval_decision(company, item, &who, now, theme, cx)));
+            // What you asked and the answers stay in sight, right above the decision.
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(860.0))
+                    .px(px(32.0))
+                    .pb(px(24.0))
+                    .pt(px(8.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(16.0))
+                    .children(self.approval_questions(company, item, &who, now, theme, cx))
+                    .child(self.approval_decision(company, item, &who, now, theme, cx)),
+            );
         div()
             .id("approval-page")
             .when_some(self.co.nyd.focus.as_ref(), |this, focus| this.track_focus(focus))
             .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                // Esc closes an open file first.
+                if event.keystroke.key == "escape" && this.co.nyd.file.is_some() {
+                    this.co.nyd.file = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 if event.keystroke.key == "enter" || event.keystroke.key == "escape" {
                     this.approval_key(event, window, cx);
                 }
@@ -391,15 +572,70 @@ impl Shell {
             .flex()
             .child(main)
             .child(self.approval_rail(company, item, &who, now, theme, cx))
+            .child(self.approval_file_dialog(theme, cx))
+            .into_any_element()
+    }
+
+    /// Opens a file the approval names: in the viewer over the page when it shows that kind,
+    /// else in Finder. Neither changes the mode.
+    fn open_approval_file(&mut self, path: std::path::PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if opens_in_viewer(&path) {
+            let mono = crate::tokens::fonts::mono(cx);
+            let viewer = cx.new(|cx| crate::shell::organisms::viewer::FileViewer::new(path, mono, cx));
+            let handle = viewer.read(cx).focus_handle(cx);
+            self.co.nyd.file = Some(viewer);
+            window.focus(&handle, cx);
+        } else {
+            crate::shell::organisms::projects::reveal(&path);
+        }
+        cx.notify();
+    }
+
+    /// The open file, over the page: Esc or a click outside closes it.
+    fn approval_file_dialog(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let file = self.co.nyd.file.clone();
+        let title = file.as_ref().map(|viewer| viewer.read(cx).title()).unwrap_or_default();
+        let shown = file.as_ref().map(|viewer| viewer.read(cx).path().to_path_buf());
+        let footer = div()
+            .flex()
+            .gap_2()
+            .children(shown.map(|path| {
+                probed(
+                    "approval-file-reveal",
+                    Button::new("approval-file-reveal", "Show in Finder")
+                        .variant(ButtonVariant::Outline)
+                        .size(ButtonSize::Sm)
+                        .on_click(move |_, _, _| crate::shell::organisms::projects::reveal(&path)),
+                )
+            }))
+            .child(probed(
+                "approval-file-close",
+                Button::new("approval-file-close", "Close").size(ButtonSize::Sm).on_click(cx.listener(|this, _, _, cx| {
+                    this.co.nyd.file = None;
+                    cx.notify();
+                })),
+            ));
+        crate::ui::dialog::Dialog::new("approval-file", file.is_some())
+            .width(px(820.0))
+            .title(title)
+            .on_open_change(cx.listener(|this, open: &bool, _, cx| {
+                if !*open {
+                    this.co.nyd.file = None;
+                    cx.notify();
+                }
+            }))
+            .children(file.map(|viewer| probed("approval-file-view", div().h(px(520.0)).flex().flex_col().rounded(px(8.0)).border_1().border_color(theme.border).overflow_hidden().child(viewer))))
+            .footer(footer)
             .into_any_element()
     }
 
     /// "← Needs you / Decision from Reed", and "1 of 2 ‹ › J / K".
     fn approval_top_bar(&self, company: &CompanyView, item: &Approval, who: &str, now: u64, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let order = step_order(&company.home.approvals, item.n, now);
-        let at = order.iter().position(|n| *n == item.n).map(|at| at + 1).unwrap_or(0);
-        let (back, next) = (neighbour(&order, item.n, false), neighbour(&order, item.n, true));
-        let step = |id: &'static str, glyph: &'static [u8], target: Option<u32>, cx: &mut Context<Self>| {
+        let me = crate::shell::pages::reply_page::NeedItem::Approval(item.n);
+        let order = crate::shell::pages::reply_page::needs_order(company, &me, now);
+        let at = order.iter().position(|each| *each == me).map(|at| at + 1).unwrap_or(0);
+        let (back, next) = (neighbour(&order, &me, false), neighbour(&order, &me, true));
+        let step = |id: &'static str, glyph: &'static [u8], target: Option<crate::shell::pages::reply_page::NeedItem>, cx: &mut Context<Self>| {
             probed(
                 id,
                 Button::new(id, "")
@@ -409,8 +645,8 @@ impl Shell {
                     .leading(icon(glyph).size(px(12.0)).text_color(theme.foreground))
                     .disabled(target.is_none())
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(target) = target {
-                            this.go(Page::Approval(target), cx);
+                        if let Some(target) = target.clone() {
+                            this.go(target.page(), cx);
                         }
                     })),
             )
@@ -466,6 +702,12 @@ impl Shell {
             }
         }
         let (glyph, word) = status_glyph(item.status);
+        let word = match self.question_state(company, item) {
+            Some(QuestionState::Answering) => format!("{word} · {who} is answering"),
+            Some(QuestionState::Asked) => format!("{word} · asked {who}"),
+            Some(QuestionState::Answered) => format!("{word} · answered"),
+            None => word.to_string(),
+        };
         div()
             .flex()
             .flex_col()
@@ -475,7 +717,7 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap(px(10.0))
-                    .child(fox_badge(who, portrait.as_ref(), 28.0))
+                    .child(self.bot_link("approval-face", &item.requested_by, LinkLook::Face, fox_badge(who, portrait.as_ref(), 28.0), cx))
                     .child(
                         div()
                             .flex_1()
@@ -483,14 +725,14 @@ impl Shell {
                             .text_size(px(13.5))
                             .flex()
                             .gap(px(4.0))
-                            .child(div().font_weight(FontWeight::SEMIBOLD).child(who.to_string()))
+                            .child(self.bot_link("approval-name", &item.requested_by, LinkLook::Name, div().font_weight(FontWeight::SEMIBOLD).child(who.to_string()), cx))
                             .child(div().text_color(theme.muted_foreground).child(line.join(" · "))),
                     )
                     .child(glyph_badge(glyph, word, format!("approval-{}", item.n), theme, cx)),
             )
             .child(probed_wide(
                 "approval-title",
-                div().text_size(px(24.0)).line_height(px(31.0)).font_weight(FontWeight::SEMIBOLD).child(heading(item).to_string()),
+                div().text_size(px(24.0)).line_height(px(31.0)).font_weight(FontWeight::SEMIBOLD).child(crate::shell::pages::reply_page::full_title(item, step_task(company, item).map(|(_, task)| task))),
             ))
             .when(!item.summary.is_empty(), |this| {
                 this.child(div().text_size(px(15.5)).line_height(px(25.0)).max_w(px(640.0)).child(item.summary.clone()))
@@ -599,7 +841,7 @@ impl Shell {
     }
 
     /// "Claude Code" for what the bot runs on: its own agent, else the default.
-    fn runs_on_label(&self, fox: &FoxView) -> String {
+    pub(in crate::shell) fn runs_on_label(&self, fox: &FoxView) -> String {
         if fox.agent.is_empty() { self.agents.default_agent().map(|spec| spec.name).unwrap_or_else(|| "The default agent".into()) } else { self.agent_label(&fox.agent) }
     }
 
@@ -659,7 +901,7 @@ impl Shell {
 
     /// "Step 2 of Reed's plan for #contribution" and every step filed with it, each with how
     /// it stands. Nothing for an approval filed alone.
-    fn approval_plan(&self, company: &CompanyView, item: &Approval, who: &str, now: u64, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(in crate::shell) fn approval_plan(&self, company: &CompanyView, item: &Approval, who: &str, now: u64, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let steps = loomfox_core::approval::plan_steps(&company.home.approvals, item);
         if steps.len() < 2 {
             return None;
@@ -674,7 +916,8 @@ impl Shell {
         for (ix, step) in steps.iter().enumerate() {
             let current = step.n == item.n;
             let fox = step.assignee.as_deref().and_then(|id| company.profile(id));
-            let task = linked_task(company, step);
+            let task = step_task(company, step);
+            let title = crate::shell::pages::reply_page::full_title(step, task.as_ref().map(|(_, task)| *task));
             let (glyph, word, words): (Glyph, &str, String) = match step.status {
                 _ if step.waiting(now) && current => (Glyph::NeedsYou, "Waiting for you", "becomes a task when you approve".into()),
                 _ if step.waiting(now) => (Glyph::NeedsYou, "Waiting for you", "also waiting for you".into()),
@@ -722,7 +965,7 @@ impl Shell {
                             .flex()
                             .flex_col()
                             .gap(px(3.0))
-                            .child(div().text_size(px(13.5)).when(current, |this| this.font_weight(FontWeight::MEDIUM)).child(heading(step).to_string()))
+                            .child(div().text_size(px(13.5)).when(current, |this| this.font_weight(FontWeight::MEDIUM)).child(title))
                             .child(
                                 div()
                                     .flex()
@@ -769,12 +1012,14 @@ impl Shell {
         }
         let note = self.co.nyd.note.as_ref().filter(|(at, _)| *at == n).map(|(_, input)| input.clone());
         let changes = self.co.nyd.changes;
+        let asking = self.co.nyd.asking;
         let note_box = note.map(|input| {
             probed_wide(
                 "approval-note",
                 div()
                     .w_full()
                     .rounded(px(10.0))
+                    .when(asking, |this| this.border_1().border_color(brand::fox_orange()))
                     .when(changes, |this| this.border_1().border_color(brand::review()).shadow(vec![gpui::BoxShadow {
                         color: brand::review().opacity(0.18),
                         offset: gpui::point(px(0.0), px(0.0)),
@@ -786,7 +1031,28 @@ impl Shell {
             )
         });
         let snoozed = item.snoozed_until.as_deref().and_then(loomfox_core::time::parse_rfc3339).filter(|_| item.status == Status::Snoozed);
-        let buttons = if changes {
+        let buttons = if asking {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(probed(
+                    "approval-send-ask",
+                    Button::new("approval-send-ask", format!("Ask {who}"))
+                        .trailing(Kbd::new("⌘↵"))
+                        .on_click(cx.listener(move |this, _, window, cx| this.ask_here(n, window, cx))),
+                ))
+                .child(probed(
+                    "approval-cancel-ask",
+                    Button::new("approval-cancel-ask", "Cancel")
+                        .variant(ButtonVariant::Ghost)
+                        .trailing(Kbd::new("esc"))
+                        .on_click(cx.listener(|this, _, window, cx| this.close_detail_changes(window, cx))),
+                ))
+                .child(div().flex_1().min_w_0().text_size(px(12.5)).text_color(theme.muted_foreground).child(format!(
+                    "{who} answers here. The step keeps waiting for you; nothing is decided."
+                )))
+        } else if changes {
             let send = if item.workflow.is_some() { "Send back".to_string() } else { format!("Send to {who}") };
             div()
                 .flex()
@@ -853,6 +1119,17 @@ impl Shell {
                         .trailing(Kbd::new("⌘↵"))
                         .on_click(cx.listener(move |this, _, _, cx| this.decide_here(n, Status::Approved, cx))),
                 ))
+                .when(can_ask(item), |this| {
+                    let label = if item.answered() { "Ask a follow-up".to_string() } else { format!("Ask {who}") };
+                    let asker = who.to_string();
+                    this.child(probed(
+                        "card-ask",
+                        Button::new("card-ask", label)
+                            .variant(ButtonVariant::Outline)
+                            .trailing(Kbd::new("Q"))
+                            .on_click(cx.listener(move |this, _, window, cx| this.open_detail_ask(&asker, window, cx))),
+                    ))
+                })
                 .child(probed(
                     "card-changes",
                     Button::new("card-changes", if item.workflow.is_some() { "Send back" } else { "Request changes" })
@@ -864,6 +1141,11 @@ impl Shell {
                     "card-decline",
                     Button::new("card-decline", "Decline").variant(ButtonVariant::Ghost).on_click(cx.listener(move |this, _, _, cx| this.decide_here(n, Status::Declined, cx))),
                 ))
+                .when(item.open_question().is_some(), |this| {
+                    this.child(div().flex_1().min_w_0().text_size(px(12.5)).text_color(theme.muted_foreground).child(format!(
+                        "You can decide now or wait for {who}’s answer."
+                    )))
+                })
                 .when(waiting >= 2, |this| {
                     this.child(div().ml_auto().child(probed(
                         "approval-approve-plan",
@@ -961,65 +1243,164 @@ impl Shell {
         )
     }
 
-    /// Beside the page: who gets the work, the approval's details, and nothing invented.
-    fn approval_rail(&self, company: &CompanyView, item: &Approval, who: &str, now: u64, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let worker = item
-            .assignee
-            .as_deref()
-            .or(item.hire.as_ref().map(|hire| hire.fox.as_str()))
-            .or(item.browser.as_ref().map(|step| step.fox.as_str()))
-            .or(item.connector.as_ref().map(|ask| ask.fox.as_str()))
-            .and_then(|id| company.profile(id));
-        let worker_block = worker.map(|fox| {
-            let role = fox.role.clone().filter(|role| !role.is_empty()).map(|role| crate::shell::organisms::workflow_chat::role_label(&role));
-            let reports = format!("reports to {}", manager_name(company, fox));
-            let sub = role.map(|role| format!("{role} · {reports}")).unwrap_or(reports);
-            let spent = company.home.spend_by_fox.get(&fox.id).copied().unwrap_or(0.0);
-            let limit = limit_usd(fox);
-            let spend = match limit {
-                Some(limit) => format!("{} of {} this month", dollars(spent), dollars(limit)),
-                None => format!("{} this month", dollars(spent)),
-            };
-            let share = limit.filter(|limit| *limit > 0.0).map(|limit| (spent / limit).clamp(0.0, 1.0) as f32);
+    /// A bot's card beside a page: face, name, role and manager, what it does now, what it runs
+    /// on, and its spend this month with the meter.
+    pub(in crate::shell) fn bot_card(&self, company: &CompanyView, fox: &FoxView, probe: &'static str, theme: &Theme, cx: &mut Context<Self>) -> Div {
+        let role = fox.role.clone().filter(|role| !role.is_empty()).map(|role| crate::shell::organisms::workflow_chat::role_label(&role));
+        let reports = format!("reports to {}", manager_name(company, fox));
+        let sub = role.map(|role| format!("{role} · {reports}")).unwrap_or(reports);
+        let spent = company.home.spend_by_fox.get(&fox.id).copied().unwrap_or(0.0);
+        let limit = limit_usd(fox);
+        let spend = match limit {
+            Some(limit) => format!("{} of {} this month", dollars(spent), dollars(limit)),
+            None => format!("{} this month", dollars(spent)),
+        };
+        let share = limit.filter(|limit| *limit > 0.0).map(|limit| (spent / limit).clamp(0.0, 1.0) as f32);
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .child(self.bot_link(format!("{probe}-face"), &fox.id, LinkLook::Face, fox_badge(&fox.name, fox.portrait.as_ref(), 40.0), cx))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .child(self.bot_link(
+                                format!("{probe}-name"),
+                                &fox.id,
+                                LinkLook::Name,
+                                div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).child(fox.name.clone()),
+                                cx,
+                            ))
+                            .child(div().text_size(px(12.5)).text_color(theme.muted_foreground).child(sub)),
+                    ),
+            )
+            .child(probed_wide(
+                probe,
+                kv(vec![
+                    kv_row("Now", crate::shell::organisms::org_side::node_line(fox, company).text, theme),
+                    kv_row("Runs on", self.runs_on_label(fox), theme),
+                    kv_row("Spend", spend, theme),
+                ]),
+            ))
+            .children(share.map(|share| meter(share, theme)))
+    }
+
+    /// Where your questions on `item` stand: None when nothing was asked or it is decided.
+    pub(in crate::shell) fn question_state(&self, company: &CompanyView, item: &Approval) -> Option<QuestionState> {
+        if item.questions.is_empty() || item.status.decided() {
+            return None;
+        }
+        if item.answered() {
+            return Some(QuestionState::Answered);
+        }
+        Some(match crate::shell::pages::reply_page::bot_turn(company, &item.requested_by) {
+            crate::data::Turn::Working { .. } => QuestionState::Answering,
+            _ => QuestionState::Asked,
+        })
+    }
+
+    /// What you asked before deciding and the answers, above the decision: "You 07:01 · Is
+    /// this for local or remote on PR?", then Reed's answer, or Reed at work on it.
+    fn approval_questions(&self, company: &CompanyView, item: &Approval, who: &str, now: u64, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if item.questions.is_empty() {
+            return None;
+        }
+        let asker = company.profile(&item.requested_by);
+        let face = || fox_badge(who, asker.and_then(|fox| fox.portrait.as_ref()), 24.0);
+        let when = |at: &str| loomfox_core::time::parse_rfc3339(at).map(|at| clock(at, now)).unwrap_or_default();
+        let row = |face: AnyElement, name: String, meta: String, body: AnyElement| {
             div()
                 .flex()
-                .flex_col()
+                .items_start()
                 .gap(px(12.0))
+                .child(face)
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
-                        .items_center()
-                        .gap(px(12.0))
-                        .child(fox_badge(&fox.name, fox.portrait.as_ref(), 40.0))
+                        .flex_col()
+                        .gap(px(3.0))
                         .child(
                             div()
                                 .flex()
-                                .flex_col()
-                                .min_w_0()
-                                .child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).child(fox.name.clone()))
-                                .child(div().text_size(px(12.5)).text_color(theme.muted_foreground).child(sub)),
-                        ),
+                                .items_baseline()
+                                .gap(px(8.0))
+                                .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child(name))
+                                .child(div().text_size(px(12.5)).text_color(theme.muted_foreground).child(meta)),
+                        )
+                        .child(body),
                 )
-                .child(probed_wide(
-                    "approval-worker",
-                    kv(vec![
-                        kv_row("Now", crate::shell::organisms::org_side::node_line(fox, company).text, theme),
-                        kv_row("Runs on", self.runs_on_label(fox), theme),
-                        kv_row("Spend", spend, theme),
-                    ]),
-                ))
-                .children(share.map(|share| meter(share, theme)))
-        });
+        };
+        let turn = crate::shell::pages::reply_page::bot_turn(company, &item.requested_by);
+        let mut thread = div().flex().flex_col().gap(px(16.0)).px(px(18.0)).py(px(16.0)).rounded(px(12.0)).border_1().border_color(theme.border).bg(brand::panel());
+        for (ix, question) in item.questions.iter().enumerate() {
+            thread = thread.child(probed_wide(
+                format!("approval-question-{ix}"),
+                row(you_avatar(24.0, theme), "You".into(), when(&question.at), div().text_size(px(14.5)).line_height(px(23.0)).child(question.text.clone()).into_any_element()),
+            ));
+            let answer = match (&question.answer, turn) {
+                (Some(answer), _) => row(
+                    face(),
+                    who.to_string(),
+                    question.answered_at.as_deref().map(when).unwrap_or_default(),
+                    div().text_size(px(14.5)).line_height(px(23.0)).child(answer.clone()).into_any_element(),
+                ),
+                (None, crate::data::Turn::Working { since }) => row(
+                    face(),
+                    who.to_string(),
+                    "reading your question".into(),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_size(px(13.0))
+                        .text_color(brand::fox_orange())
+                        .child(crate::shell::glyph_mark(Glyph::Working, 13.0, format!("approval-answering-{ix}"), theme, cx))
+                        .child(format!("Working for {}", loomfox_core::time::age(since, now)))
+                        .into_any_element(),
+                ),
+                (None, _) => {
+                    let reached = self.co.nyd.reached.get(&item.n).cloned().filter(|_| ix + 1 == item.questions.len());
+                    row(
+                        face(),
+                        who.to_string(),
+                        "hasn’t answered yet".into(),
+                        div().text_size(px(13.0)).text_color(theme.muted_foreground).child(reached.unwrap_or_else(|| format!("{who} gets your question as mail and answers here."))).into_any_element(),
+                    )
+                },
+            };
+            thread = thread.child(probed_wide(format!("approval-answer-{ix}"), answer));
+        }
+        Some(probed_wide("approval-questions", thread))
+    }
+
+    /// Beside the page: who gets the work, the approval's details, and nothing invented.
+    fn approval_rail(&self, company: &CompanyView, item: &Approval, who: &str, now: u64, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        // Who gets the work; for an approval that names nobody, the one who asks.
+        let worker = worker_of(company, item).or_else(|| company.profile(&item.requested_by));
+        let worker_block = worker.map(|fox| self.bot_card(company, fox, "approval-worker", theme, cx));
         let asker = company.profile(&item.requested_by);
         let asked_by = div()
             .flex()
             .items_center()
             .gap(px(7.0))
-            .child(fox_badge(who, asker.and_then(|fox| fox.portrait.as_ref()), 18.0))
-            .child(match asker.and_then(|fox| fox.role.clone()).filter(|role| !role.is_empty()) {
-                Some(role) => format!("{who} · {}", crate::shell::organisms::workflow_chat::role_label(&role)),
-                None => who.to_string(),
-            });
+            .child(self.bot_link("approval-asker-face", &item.requested_by, LinkLook::Face, fox_badge(who, asker.and_then(|fox| fox.portrait.as_ref()), 18.0), cx))
+            .child(
+                div().flex().gap_1().child(self.bot_link("approval-asker-name", &item.requested_by, LinkLook::Name, who.to_string(), cx)).children(
+                    asker
+                        .and_then(|fox| fox.role.clone())
+                        .filter(|role| !role.is_empty())
+                        .map(|role| format!("· {}", crate::shell::organisms::workflow_chat::role_label(&role))),
+                ),
+            );
         let mut rows = vec![kv_row("Asked by", asked_by, theme), kv_row("Kind", kind_word(item.kind), theme)];
         if let Some(step) = &item.browser {
             if !step.detail.is_empty() {
@@ -1038,11 +1419,59 @@ impl Shell {
             ));
         }
         rows.push(kv_row("Project", self.approval_project(company, item, theme, cx), theme));
-        if let Some(task) = &item.task {
-            rows.push(kv_row("Task", task.clone(), theme));
+        // The task's page, when the company has it: "OPN-1 · Reproduce the…", the whole title
+        // on hover.
+        match step_task(company, item) {
+            Some((project, row)) => {
+                let key = row.key.clone();
+                let label = match &row.id {
+                    Some(id) => format!("{id} · {}", row.title),
+                    None => row.title.clone(),
+                };
+                let link = link_text("approval-task", label)
+                    .flex_shrink(1.0)
+                    .min_w_0()
+                    .truncate()
+                    .on_click(cx.listener(move |this, _, window, cx| this.open_task_page(&project, &key, window, cx)));
+                let value = div().min_w_0().overflow_hidden().child(crate::ui::tooltip::Tooltip::new("approval-task-tip", row.title.clone()).trigger(link));
+                rows.push(kv_row("Task", probed_wide("approval-task", value), theme));
+            },
+            None => {
+                if let Some(task) = &item.task {
+                    rows.push(kv_row("Task", div().truncate().child(task.clone()), theme));
+                }
+            },
         }
         if !item.files.is_empty() {
-            rows.push(kv_row("Files", div().truncate().child(item.files.join(", ")), theme));
+            let chips = item.files.iter().enumerate().map(|(ix, file)| {
+                let chip = file_chip(&company.path, file);
+                let full = crate::shell::display_path(&chip.path);
+                let path = chip.path.clone();
+                let body = div()
+                    .id(("approval-file", ix))
+                    .max_w_full()
+                    .px_2()
+                    .py(px(1.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.background)
+                    .text_xs()
+                    .truncate()
+                    .when(chip.exists, |this| {
+                        this.cursor_pointer().hover(|this| this.border_color(theme.ring)).on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_approval_file(path.clone(), window, cx)
+                        }))
+                    })
+                    .when(!chip.exists, |this| this.text_color(theme.muted_foreground))
+                    .child(if chip.exists { chip.name.clone() } else { format!("{} · missing", chip.name) });
+                let tip = if chip.exists { full } else { format!("{full} isn't there any more") };
+                probed(
+                    format!("approval-file-{ix}"),
+                    crate::ui::tooltip::Tooltip::new(("approval-file-tip", ix), tip).trigger(body),
+                )
+            });
+            rows.push(kv_row("Files", div().flex().flex_wrap().gap_1().children(chips), theme));
         }
         let open = item.waiting(now) || item.status == Status::Snoozed;
         let deadline = item.decide_by.as_deref().and_then(loomfox_core::time::parse_rfc3339);
@@ -1084,6 +1513,11 @@ impl Shell {
             .children(worker_block.map(|block| block.into_any_element()))
             .when(worker.is_some(), |this| this.child(rule(theme)))
             .child(probed_wide("approval-details", kv(rows)))
+            .when(can_ask(item) || !item.questions.is_empty(), |this| {
+                this.child(rule(theme)).child(div().text_size(px(12.5)).line_height(px(19.0)).text_color(theme.muted_foreground).child(
+                    "Questions stay on this approval, so whoever decides later sees what was asked and answered.",
+                ))
+            })
             .into_any_element()
     }
 
@@ -1130,7 +1564,7 @@ impl Shell {
 }
 
 /// A thin bar of `share` (0 to 1) of the bot's budget spent.
-fn meter(share: f32, theme: &Theme) -> AnyElement {
+pub(in crate::shell) fn meter(share: f32, theme: &Theme) -> AnyElement {
     let fill: Hsla = brand::apricot();
     div()
         .h(px(4.0))
@@ -1145,6 +1579,28 @@ fn meter(share: f32, theme: &Theme) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file chip names the file relative to the company, says when it is gone, and opens
+    /// text and pictures in the viewer (anything else is shown in Finder).
+    #[test]
+    fn file_chips_resolve_paths_against_the_company() {
+        let dir = tempfile::tempdir().unwrap();
+        let company = dir.path().join("kitsune");
+        std::fs::create_dir_all(company.join("scripts")).unwrap();
+        std::fs::write(company.join("scripts/ep15.md"), "# Episode 15\n").unwrap();
+        std::fs::write(company.join("cover.bin"), [0u8, 159, 146, 150]).unwrap();
+
+        let chip = file_chip(&company, "scripts/ep15.md");
+        assert_eq!(chip, FileChip { path: company.join("scripts/ep15.md"), name: "ep15.md".into(), exists: true });
+        assert!(opens_in_viewer(&chip.path));
+
+        let gone = file_chip(&company, "notes/old.txt");
+        assert_eq!((gone.name.as_str(), gone.exists), ("old.txt", false));
+        assert!(!opens_in_viewer(&gone.path));
+
+        assert!(!opens_in_viewer(&file_chip(&company, "cover.bin").path), "a binary file goes to Finder");
+        assert!(!opens_in_viewer(&file_chip(&company, "scripts").path), "so does a folder");
+    }
 
     fn item(n: u32, status: Status) -> Approval {
         Approval {
@@ -1177,9 +1633,19 @@ mod tests {
             assignee: None,
             told: None,
             not_started: None,
+            questions: Vec::new(),
             body: String::new(),
             file: std::path::PathBuf::new(),
         }
+    }
+
+    /// "asked 23:36" the same day or within a day, "Dec 10 23:36" before; never the raw
+    /// 2026-12-12T23:36 stamp.
+    #[test]
+    fn times_read_as_a_clock() {
+        assert_eq!(clock_words("2026-12-12", "23:36", "2026-12-12", 600), "23:36");
+        assert_eq!(clock_words("2026-12-12", "23:36", "2026-12-13", 3_600), "23:36");
+        assert_eq!(clock_words("2026-12-10", "23:36", "2026-12-13", 3 * 86_400), "Dec 10 23:36");
     }
 
     #[test]
@@ -1187,13 +1653,13 @@ mod tests {
         let approvals = vec![item(6, Status::Pending), item(4, Status::Approved), item(2, Status::Pending), item(5, Status::Pending)];
         let order = step_order(&approvals, 5, 0);
         assert_eq!(order, [2, 5, 6], "decided ones are skipped");
-        assert_eq!(neighbour(&order, 5, true), Some(6));
-        assert_eq!(neighbour(&order, 5, false), Some(2));
-        assert_eq!(neighbour(&order, 6, true), None);
-        assert_eq!(neighbour(&order, 2, false), None);
+        assert_eq!(neighbour(&order, &5, true), Some(6));
+        assert_eq!(neighbour(&order, &5, false), Some(2));
+        assert_eq!(neighbour(&order, &6, true), None);
+        assert_eq!(neighbour(&order, &2, false), None);
         // The one shown keeps its place once decided, so J goes on from it.
         assert_eq!(step_order(&approvals, 4, 0), [2, 4, 5, 6]);
-        assert_eq!(neighbour(&step_order(&approvals, 4, 0), 4, true), Some(5));
+        assert_eq!(neighbour(&step_order(&approvals, 4, 0), &4, true), Some(5));
     }
 
     #[test]

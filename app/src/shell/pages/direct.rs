@@ -6,6 +6,7 @@ use gpui::{AnyElement, Context, FontWeight, SharedString, div, prelude::*, px};
 
 use crate::data::{CompanyView, FoxView};
 use crate::shell::Shell;
+use crate::shell::molecules::foxes::LinkLook;
 use crate::shell::organisms::workflow_chat::{lead_of, role_label};
 use crate::shell::pages::onboarding::probed;
 use crate::shell::templates::companies::{Page, quiet};
@@ -99,8 +100,8 @@ impl Shell {
         let Some(lead) = lead_of(company) else { return quiet("This conversation is gone.", theme) };
         let role = lead.role.as_deref().map(role_label).unwrap_or_else(|| "lead".into());
         let header = dm_header(
-            crate::shell::molecules::foxes::fox_avatar(&lead.name, lead.portrait.as_ref(), 28.0),
-            lead.name.clone(),
+            self.bot_link("dm-face", &lead.id, LinkLook::Face, crate::shell::molecules::foxes::fox_avatar(&lead.name, lead.portrait.as_ref(), 28.0), cx),
+            self.bot_link("dm-name", &lead.id, LinkLook::Name, lead.name.clone(), cx),
             format!("{role} · direct message · also works in any channel with @{}", lead.id),
             theme,
         );
@@ -139,7 +140,12 @@ impl Shell {
         };
         let mut line = worker.role.as_deref().map(|role| format!("{} · ", role_label(role))).unwrap_or_default();
         line.push_str("direct message · each message gets one answer, with no tools; work goes in a task");
-        let header = dm_header(crate::shell::molecules::foxes::fox_avatar(&worker.name, worker.portrait.as_ref(), 28.0), worker.name.clone(), line, theme);
+        let header = dm_header(
+            self.bot_link("dm-face", &worker.id, LinkLook::Face, crate::shell::molecules::foxes::fox_avatar(&worker.name, worker.portrait.as_ref(), 28.0), cx),
+            self.bot_link("dm-name", &worker.id, LinkLook::Name, worker.name.clone(), cx),
+            line,
+            theme,
+        );
         div()
             .flex_1()
             .min_w_0()
@@ -206,7 +212,7 @@ impl Shell {
 }
 
 /// A Direct page's header: a face, the name, and one line under it.
-pub(in crate::shell) fn dm_header(face: AnyElement, name: String, line: String, theme: &Theme) -> gpui::Div {
+pub(in crate::shell) fn dm_header(face: AnyElement, name: impl IntoElement, line: String, theme: &Theme) -> gpui::Div {
     div()
         .flex_none()
         .flex()

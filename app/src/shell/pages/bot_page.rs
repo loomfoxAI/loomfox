@@ -23,7 +23,7 @@ use loomfox_core::workflow_run;
 use crate::data::{CompanyView, FoxView, RunView, TaskRow, WorktreeRow};
 use crate::shell::Shell;
 use crate::shell::atoms::glyphs::Glyph;
-use crate::shell::molecules::foxes::fox_badge;
+use crate::shell::molecules::foxes::{LinkLook, fox_badge};
 use crate::shell::organisms::worker_settings::pill_chip;
 use crate::shell::pages::onboarding::{chalk_button, probed};
 use crate::shell::templates::companies::{
@@ -767,6 +767,45 @@ impl Shell {
             .into_any_element()
     }
 
+    /// The header's portrait: a click opens Profile's Identity picker (samples, tints, Upload…,
+    /// Generate); on hover a veil says Change.
+    fn header_portrait(&self, fox: &FoxView, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let group = SharedString::from("worker-portrait-face");
+        div()
+            .id("worker-portrait-face")
+            .group(group.clone())
+            .relative()
+            .flex_none()
+            .size(px(56.0))
+            .rounded_full()
+            .cursor_pointer()
+            .child(fox_badge(&fox.name, fox.portrait.as_ref(), 56.0))
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded_full()
+                    .border_2()
+                    .border_color(brand::fox_orange())
+                    .bg(gpui::black().opacity(0.55))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.foreground)
+                    .invisible()
+                    .group_hover(group, |this| this.visible())
+                    .child("Change"),
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.co.worker_tab = BotTab::Profile;
+                this.co.bot.portrait_open = true;
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn bot_header(
         &self,
@@ -786,12 +825,15 @@ impl Shell {
             .filter(|run| run.fox.as_deref() == Some(&fox.id) && run.running(now))
             .find_map(|run| {
                 let key = run.task_key.as_deref()?;
-                company.task_rows().filter_map(|row| row.task.as_ref()).find(|task| task.key == key).and_then(|task| task.id.clone())
+                let id = company.task_rows().filter_map(|row| row.task.as_ref()).find(|task| task.key == key).and_then(|task| task.id.clone())?;
+                Some((id, run.project.clone(), key.to_string()))
             });
-        let word = match on {
-            Some(task) if state == WorkerState::Working => format!("{} on {task}", state.label()),
+        let word = match &on {
+            Some((task, _, _)) if state == WorkerState::Working => format!("{} on {task}", state.label()),
             _ => state.label().to_string(),
         };
+        // "Working on OPN-1" opens that task.
+        let on = on.filter(|_| state == WorkerState::Working).map(|(_, project, key)| (project, key));
         let glyph = state.glyph();
         let agent = if fox.agent.is_empty() { "Default agent".to_string() } else { self.agent_label(&fox.agent) };
         let tools = std::iter::once(agent).chain(connectors.iter().map(|c| c.name.clone())).collect::<Vec<_>>().join(" + ");
@@ -800,11 +842,29 @@ impl Shell {
         let message_id = fox.id.clone();
         let assign_id = fox.id.clone();
         let pending = fox.pending;
+        let status = mark_label(glyph, state.text_color(theme), &word, format!("profile-{}", fox.id), theme, cx);
+        let status = match on {
+            Some((project, key)) => div()
+                .id("worker-status-task")
+                .cursor_pointer()
+                .hover(|this| this.underline())
+                .child(status)
+                .on_click(cx.listener(move |this, _, window, cx| this.open_task_page(&project, &key, window, cx)))
+                .into_any_element(),
+            None => status,
+        };
+        let manager = div().flex().gap_1().child("Reports to").child(self.bot_link(
+            "worker-reports-to",
+            &fox.reports_to,
+            LinkLook::Name,
+            manager_name(company, fox),
+            cx,
+        ));
         div()
             .flex()
             .items_center()
             .gap_4()
-            .child(fox_badge(&fox.name, fox.portrait.as_ref(), 56.0))
+            .child(probed("worker-portrait-face", self.header_portrait(fox, theme, cx)))
             .child(
                 div()
                     .flex_1()
@@ -818,10 +878,7 @@ impl Shell {
                             .items_center()
                             .gap_3()
                             .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child(fox.name.clone()))
-                            .child(probed(
-                                "worker-status",
-                                mark_label(glyph, state.text_color(theme), &word, format!("profile-{}", fox.id), theme, cx),
-                            )),
+                            .child(probed("worker-status", status)),
                     )
                     .child(
                         div()
@@ -833,7 +890,7 @@ impl Shell {
                             .text_color(theme.muted_foreground)
                             .child(role)
                             .child(sep())
-                            .child(format!("Reports to {}", manager_name(company, fox)))
+                            .child(manager)
                             .child(sep())
                             .child(tools),
                     ),

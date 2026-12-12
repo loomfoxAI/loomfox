@@ -600,6 +600,15 @@ pub enum ApprovalCommand {
         #[arg(long)]
         note: Option<String>,
     },
+    /// Answer the question the user asked on an approval before deciding (Ask in the app):
+    /// the answer is kept with the approval, which still waits for the user, and their Needs
+    /// you item shows it. Bots run this when their mail says "Answer with: loomfox approval
+    /// answer N".
+    Answer {
+        approval: String,
+        /// The answer, in a few sentences.
+        text: String,
+    },
     /// Put it aside until a time (the user only). Default: tomorrow at this time.
     Snooze {
         approval: String,

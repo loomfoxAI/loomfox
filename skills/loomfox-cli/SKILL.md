@@ -96,6 +96,12 @@ loomfox approval show 4                                # status: pending, approv
   `--for WORKER`. The ask still waits for the user.
 - These land in the channel whose post woke your run, if one did, as a card the user can act
   on there; `--channel NAME` picks another.
+- The user may ask you about an approval before deciding. The question arrives as mail
+  ("Approval #6: …") ending in "Answer with: loomfox approval answer 6 …". Answer with that
+  command, not a reply or a new message: `loomfox approval answer 6 "Remote. Nadia checks
+  each PR on GitHub before review."`. The answer is kept with the approval, the user sees it
+  there, and the approval still waits for their decision. `loomfox approval show 6` lists
+  what was asked.
 - Never run `approval approve`, `decline`, `request-changes` or `snooze`: only the user decides
   ("Only you can decide approvals." is the answer you get).
 - A bot paused at its monthly budget can't be launched; tell the user instead of retrying.

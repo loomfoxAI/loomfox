@@ -1339,7 +1339,8 @@ The screenshot run also understands these variables:
     stay once drawn, so check before going where they are);
   - `state` prints what is open (`co_page=` is the Companies page, `bots=` the Bots page's
     filter, grouping and search, `bot_tab=`, `bot_dirty=` and `bot_leave=` the bot page's
-    tab, unsaved changes and leave question);
+    tab, unsaved changes and leave question, `ch_thread=` the channel thread open and
+    `portrait_open=` the bot page's portrait picker);
   - `expect:text` fails the run (exit code 2) unless the state contains `text`.
 
   Names come from `src/probe.rs`. They include `plus`, `menu-row-N`, `menu-quick-N`,
@@ -1386,6 +1387,8 @@ address and title).
 
 ## Stubbed and known gaps
 
+- **Task panel edits in History**: core logs only status and assignee changes, so Reviewer,
+  Goal, Labels, Waiting on and Agent edits don't show in the task's History.
 - **Run traces in chat**: Claude Code runs from their transcript, Codex runs from their rollout
   (read-only; the format is from Codex's source and hasn't been checked against a real file; a
   rollout that doesn't read leaves the run with its status, Working with Stop and its reply).
@@ -1457,6 +1460,21 @@ address and title).
     (relative to the fox folder; the rest of the file is kept). Clicking a fox's avatar in the
     header opens the same picker as "Portrait for {fox}". Portraits show in sidebar rows, the
     header, tab badges (circular), the Run as submenu and the footer's "All N foxes".
+    A picked sample can sit on any of hiring's tints (Paper, Apricot, … Stone): the Edit profile
+    dialog and the bot page's Identity picker show the swatches under the samples while a sample
+    is picked, and the tint is baked into the saved PNG as hiring does. A bot wearing a sample
+    as drawn opens with that sample picked. Images are cached by path, so each read of the
+    company compares every portrait file's size and change time with the last read and drops
+    the ones that changed from gpui's cache (`data::changed_portraits`): a new face shows at
+    once everywhere, including one saved by the CLI.
+  - **Bot links**: a bot's face or name opens its page, in Companies only (`bot_link` and
+    `bot_target` in `molecules/foxes.rs`): channel and thread posts (the rest of the row still
+    opens the thread), chat card headers, the DM header, the task Chat tab, the task panel's
+    Open profile beside the Assignee picker, Home's team rows (Message keeps its own action),
+    the approval page (header, Asked by, the rail's bot) and Spend's top runs. On a bot's page,
+    "Reports to X" opens X's, "Working on OPN-1" opens the task and the portrait (Change on
+    hover) opens Identity's picker. In Code mode nothing links (only the top nav changes mode);
+    its Bot profile pill keeps the Edit profile dialog.
   - The fox profile and token budgets per fox are not built yet.
 - **Terminal**:
   - No mouse selection, so Cmd+C has nothing to copy.
@@ -1858,6 +1876,7 @@ loomfox approval request --kind publish|budget|decision --title T [--summary S] 
 loomfox approval list [--all] | show N
 loomfox approval approve N [--note S] | request-changes N --note S | decline N [--note S]
 loomfox approval snooze N [--until TIME]          # deciding is refused inside an agent's session
+loomfox approval answer N TEXT                    # a bot answers what the user asked before deciding
 loomfox usage [--month 2026-12]                   # API-equivalent dollars per bot, from transcripts
 loomfox browser rules [--worker W]                # a bot's browser rules
 loomfox browser check STEP --url U [--worker W]   # go, ask or never, without asking anyone
@@ -1948,6 +1967,26 @@ loomfox browser click N | fill N --text T | send N | pay N | download N
   and are left out when it has none; Limit is shown, not enforced),
   Plan (the description's `- [ ]` / `- [x]` checklist, `task::checklist`), Files (what its
   branch changed) and Tasks (parent, sub-tasks, what it waits for, what it blocks).
+- **Task controls.** The task's side panel edits through the core setters and reloads the page:
+  Reviewer (You, a hired bot or No reviewer, `task::set_reviewer`), Goal (`task::set_goal`),
+  Labels (✕ on a chip, + opens a box: Enter adds what is typed, the list suggests the project's
+  other labels, `task::set_labels`), Waiting on (chips still open the task; ✕ removes, + adds a
+  task found by id or title; tasks that already wait on this one and its parents are left out so
+  no cycle can form, `task::set_deps`) and Agent (Its bot's agent or an installed agent; it
+  applies to the next run, `task::set_agent`). Pickers are the dropdown menus with type-ahead and
+  Esc; errors show inline. Project opens the project page, Branch has a copy button (no mode
+  jump), and Pull request opens the task's PR from `tasks.prs`. The ⋯ menu has Archive /
+  Unarchive (`task::archive` / `task::unarchive`; a live run is refused, a dirty worktree asks
+  Archive anyway). An archived task leaves the lists; the project page's Tasks tab has
+  **Archived N** to list them, and its page says how to bring it back.
+- **Workflow delete.** The workflow page's ⋯ beside Pause has Delete workflow…, a confirm dialog
+  that moves it and its runs to the Trash (`workflow::delete`). While a run is under way the
+  dialog says to stop it first and has no Delete.
+- **Settings › Company.** A nav row (when a company is open) with the company's Name: Save or
+  Enter renames it (`project::rename_company`); the folder keeps its id.
+- **Approval files and task.** The approval rail's Files are chips (basename, full path on hover);
+  text and images open in the file viewer in a dialog, anything else is shown in Finder
+  (`projects::reveal`); a file that is gone says "missing". Task opens the linked task.
 - **Task Browser tab.** Shows the assigned bot's Browser tab (the same native page, over the
   task page) with Message (opens Chat with the reply addressed to the bot); the tabs lead back.
   When the bot has no tab open, it names the last page and offers Open its browser. Beside the

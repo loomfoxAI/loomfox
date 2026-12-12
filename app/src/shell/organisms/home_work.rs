@@ -1076,6 +1076,8 @@ impl Shell {
                         .children(beside)
                         .into_any_element()
                 },
+                // A message: it opens in place, with a small composer (no modal).
+                Need::Mail(mail) if mail.kind != loomfox_core::mail::Kind::Done => self.home_reply_row(ix, company, mail, now, theme, cx),
                 other => div().border_t_1().border_color(theme.border).child(self.need_row("home", ix, company, other, now, theme, cx)).into_any_element(),
             })
             .collect();

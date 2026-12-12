@@ -381,7 +381,33 @@ pub fn reply(company: &Company, sender: &Sender, id: &str, body: String, live: L
     if matches!(sender, Sender::You) && matches!(sent, Sent::Posted(_)) && mail::is_in(&company.path, &original, &Mailbox::God) {
         mail::mark_read(&original);
     }
+    // A bot's plain reply to a question you asked on an approval is its answer: kept with the
+    // approval (whose Needs you item shows it), not left as a message of its own.
+    if let Sent::Posted(posted) = &sent
+        && to == GOD
+    {
+        let approvals = crate::approval::list(&company.path);
+        let asked = approvals.iter().find_map(|item| {
+            let ix = item.questions.iter().position(|question| question.mail.as_deref() == Some(original.id.as_str()))?;
+            Some((item, ix))
+        });
+        if let Some((item, ix)) = asked
+            && item.questions[ix].answer.is_none()
+            && crate::approval::answer(item, Some(ix), &body_of(posted)).is_ok()
+        {
+            for (mailbox, mail) in posted {
+                if *mailbox == Mailbox::God {
+                    mail::mark_read(mail);
+                }
+            }
+        }
+    }
     Ok(sent)
+}
+
+/// The words of a reply just posted.
+fn body_of(posted: &[(Mailbox, Mail)]) -> String {
+    posted.first().map(|(_, mail)| mail.body.clone()).unwrap_or_default()
 }
 
 /// What `done` did.

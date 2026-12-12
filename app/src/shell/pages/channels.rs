@@ -2940,7 +2940,7 @@ impl Shell {
         let pinned_n = self.company_ui().pinned.len();
         let header = crate::shell::pages::direct::dm_header(
             self.user_avatar(28.0, theme),
-            "You · notes".into(),
+            "You · notes",
             "Only you see this. Your own skills run here; no bot is called unless you @ one.".into(),
             theme,
         )
@@ -3732,6 +3732,8 @@ impl Shell {
             fox.map(|fox| fox.name.clone()).unwrap_or_else(|| if post.by_name.is_empty() { post.by.clone() } else { post.by_name.clone() })
         };
         let face = if you { self.user_avatar(28.0, theme) } else { crate::shell::molecules::foxes::fox_avatar(&name, fox.and_then(|fox| fox.portrait.as_ref()), 28.0) };
+        // A bot's face and name open its page; the rest of the row opens the thread.
+        let face = self.bot_link(format!("ch-face-{ix}"), &post.by, crate::shell::molecules::foxes::LinkLook::Face, face, cx);
         let arrived = changes::arrived(&self.post_scope(company), &post.id, changes::paced(motion::ENTER * 2)).is_some();
         let cards: Vec<AnyElement> = channel::task_ids(&post.text)
             .into_iter()
@@ -3876,7 +3878,7 @@ impl Shell {
                             .flex()
                             .items_baseline()
                             .gap_2()
-                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(name))
+                            .child(self.bot_link(format!("ch-name-{ix}"), &post.by, crate::shell::molecules::foxes::LinkLook::Name, div().text_sm().font_weight(FontWeight::SEMIBOLD).child(name), cx))
                             .when(!you, |this| {
                                 this.child(div().text_xs().px_1().rounded_sm().border_1().border_color(theme.border).text_color(theme.muted_foreground).child("AI"))
                             })
