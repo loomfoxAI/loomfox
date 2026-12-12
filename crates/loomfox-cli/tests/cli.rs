@@ -968,6 +968,39 @@ fn session_file(env: &Env, agent: &str, fox: &str) -> PathBuf {
     path
 }
 
+/// The user asked before deciding (the app's Ask): the bot answers with `approval answer`,
+/// from its own session; the answer is kept on the approval, which still waits.
+#[test]
+fn a_bot_answers_what_you_asked_on_an_approval() {
+    let env = Env::new();
+    let agent = session_file(&env, "claude", "ren");
+    let as_agent = |args: &[&str]| {
+        let mut command = env.cmd(args);
+        command.env("LOOMFOX_SESSION", &agent).env("LOOMFOX_FOX", "ren");
+        command.output().unwrap()
+    };
+    let out = as_agent(&["approval", "request", "--kind", "decision", "--title", "Write a PR checklist"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    // Nothing was asked yet.
+    let refused = as_agent(&["approval", "answer", "1", "Remote."]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("waits for an answer"), "{}", String::from_utf8_lossy(&refused.stderr));
+    // The app writes the question; its mail is the app's to send.
+    let file = env.company().join("approvals").read_dir().unwrap().next().unwrap().unwrap().path();
+    let text = std::fs::read_to_string(&file).unwrap();
+    let asked = text.replacen("\n+++", "\n\n[[questions]]\nby = \"GOD\"\ntext = \"Local or remote?\"\nat = \"2026-12-12T22:01:00Z\"\n+++", 1);
+    std::fs::write(&file, asked).unwrap();
+    assert!(env.ok(&["approval", "show", "1"]).contains("Waiting for an answer: loomfox approval answer 1"));
+    let out = as_agent(&["approval", "answer", "1", "Remote: checked on GitHub before review."]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("still waits for their decision"));
+    let shown = env.json(&["approval", "show", "1"]);
+    assert_eq!(shown["status"], "pending", "answering decides nothing");
+    assert_eq!(shown["questions"][0]["text"], "Local or remote?");
+    assert_eq!(shown["questions"][0]["answer"], "Remote: checked on GitHub before review.");
+    assert!(shown["questions"][0]["answered_at"].is_string());
+}
+
 #[test]
 fn approvals_are_requested_by_agents_and_decided_only_by_you() {
     let env = Env::new();

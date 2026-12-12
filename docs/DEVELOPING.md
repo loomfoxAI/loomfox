@@ -1874,6 +1874,7 @@ loomfox approval request --kind publish|budget|decision --title T [--summary S] 
 loomfox approval list [--all] | show N
 loomfox approval approve N [--note S] | request-changes N --note S | decline N [--note S]
 loomfox approval snooze N [--until TIME]          # deciding is refused inside an agent's session
+loomfox approval answer N TEXT                    # a bot answers what the user asked before deciding
 loomfox usage [--month 2026-12]                   # API-equivalent dollars per bot, from transcripts
 loomfox browser rules [--worker W]                # a bot's browser rules
 loomfox browser check STEP --url U [--worker W]   # go, ask or never, without asking anyone

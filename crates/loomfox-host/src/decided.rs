@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use loomfox_agents::catalog::AgentSpec;
 use loomfox_core::approval::{self, Approval};
-use loomfox_core::decided::{FollowUp, Wake, Work};
+use loomfox_core::decided::{FollowUp, Reach, Wake, Work};
 use loomfox_core::task::TaskStatus;
 use loomfox_core::Company;
 
@@ -70,6 +70,49 @@ pub fn start(
         approval = saved;
     }
     (approval, started)
+}
+
+/// How mail you sent a bot reached it ([`reach`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reached {
+    /// Typed into its session, which sat idle at its prompt.
+    Typed,
+    /// Its session is mid-turn: it reads the mail when the turn ends.
+    AtTurnEnd,
+    /// No run of it was live: this run was started with it.
+    Woken(u32),
+    /// Nothing started (why); the mail waits for its next run.
+    Waits(String),
+}
+
+/// Reaches the bot mail of yours went to ([`loomfox_core::decided::ask`], `reply_from_you`):
+/// typed into its idle live sessions (`host_dir`'s), or a run started with it when none is
+/// live, the way a decision wakes the one who asked. `host` is asked for only to start a run.
+pub fn reach(
+    host: impl FnOnce() -> Result<Arc<Host>, String>,
+    host_dir: Option<&Path>,
+    claude_json: &Path,
+    company: &Company,
+    reach: Reach,
+    agent: impl Fn(&str) -> Result<AgentSpec, String>,
+) -> Reached {
+    if !reach.runs.is_empty() {
+        let typed = host_dir.map(|dir| crate::wake::deliver_all(dir, &company.path, false)).unwrap_or_default();
+        let files: Vec<_> = reach.runs.iter().filter_map(|n| loomfox_core::dispatch::get(company, *n)).map(|run| run.session_file).collect();
+        return if files.iter().any(|file| typed.contains(file)) { Reached::Typed } else { Reached::AtTurnEnd };
+    }
+    match (reach.wake, reach.why) {
+        (Some(wake), _) => {
+            let mut host = Some(host);
+            let mut connect = || host.take().map_or_else(|| Err("The session host isn't running".to_string()), |host| host());
+            match start_wake(&mut connect, claude_json, company, &wake, &agent) {
+                Ok(n) => Reached::Woken(n),
+                Err(why) => Reached::Waits(why),
+            }
+        },
+        (None, Some(why)) => Reached::Waits(why),
+        (None, None) => Reached::Waits("nobody was found to give it to".into()),
+    }
 }
 
 fn start_work(
