@@ -327,6 +327,8 @@ pub(in crate::shell) struct CompaniesUi {
     pub stop: Option<RunView>,
     /// Request changes: the approval and its note.
     pub changes: Option<(u32, Entity<TextInput>)>,
+    /// The approval page's focus, note and Request changes.
+    pub nyd: crate::shell::pages::approval_detail::DetailUi,
     /// What the open workflow approval's run changed.
     pub review: Option<(u32, crate::shell::organisms::approval_review::Review)>,
     /// Answering a message to you: the message and the answer being written.
@@ -576,7 +578,10 @@ impl Shell {
         let page = match &self.co.page {
             Page::Home => self.company_home(company, theme, cx),
             Page::Inbox => self.inbox(company, theme, cx),
-            Page::Approval(n) => self.approval_page(company, *n, theme, cx),
+            Page::Approval(n) => {
+                self.focus_approval_detail(window, cx);
+                self.approval_page(company, *n, theme, cx)
+            },
             Page::Workers => self.bots_page(company, theme, cx),
             Page::Worker(id) => self.worker_page(company, id, theme, window, cx),
             Page::Org => self.org_page(company, theme, cx),
@@ -626,6 +631,7 @@ impl Shell {
         }
         if let Page::Approval(n) = page {
             self.load_review(n, cx);
+            self.open_approval_detail(n, cx);
         }
         if let Page::Worker(id) = &page {
             self.open_bot_page(id, cx);

@@ -994,6 +994,9 @@ mod tests {
             workflow: None,
             browser: None,
             connector: None,
+            plan: None,
+            step: None,
+            assignee: None,
             body: String::new(),
             file: std::path::PathBuf::new(),
         }

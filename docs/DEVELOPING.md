@@ -1286,7 +1286,7 @@ The screenshot run also understands these variables:
 - `LOOMFOX_SCREENSHOT_AGENTS=1` opens Agent settings.
 - `LOOMFOX_SCREENSHOT_SKILLS=<fox id>` opens that fox's Skills & memories sheet (`ss-…` names).
 - `LOOMFOX_SCREENSHOT_OPEN=<path>` opens a file as Files does.
-- `LOOMFOX_SCREENSHOT_PAGE=<page>` opens a Companies page: `inbox`, `workers`, `org`, `workflows`,
+- `LOOMFOX_SCREENSHOT_PAGE=<page>` opens a Companies page: `inbox`, `approval:<n>` (approval n’s page), `workers`, `org`, `workflows`,
   `skills`, `connectors`, `spend`, `storefront`, `discovery`, `activity`, `task:<id>`, `task-activity:<id>`, `task-related:<id>`, `task-browser:<id>` (that tab), or `project:<n>` (the
   nth shown project's page, 0 first; `project:<n>:bots` opens its Bots tab, likewise `tasks`,
   `runs` and `spend`), `channel:<name>`, `notes`, `direct:<worker id>`, `new-channel` (Home

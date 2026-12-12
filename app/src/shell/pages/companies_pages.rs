@@ -1,14 +1,14 @@
-//! Companies mode's pages besides Home: the Needs you inbox, an approval's card (a hire's
-//! card for a proposed worker, and either once decided), a worker's page
+//! Companies mode's pages besides Home: the Needs you inbox (an approval's page is in
+//! `approval_detail.rs`), a worker's page
 //! (Overview and Budget), the org chart with each worker's live task and a reporting-line
 //! picker, Skills, and Workflows. Spend is in `spend.rs`.
 
 use gpui::{AnyElement, Context, Div, FontWeight, div, prelude::*, px};
-use loomfox_core::approval::{Approval, Kind, Status};
+use loomfox_core::approval::{Approval, Status};
 use loomfox_core::fox::GOD;
 
 use crate::shell::templates::companies::{
-    InboxFilter, Page, card, dollars, error_line, list_row, page_scroll, probed_wide, quiet,
+    InboxFilter, Page, card, error_line, list_row, page_scroll, probed_wide, quiet,
 };
 use crate::shell::molecules::foxes::{fox_badge, you_avatar};
 use crate::shell::pages::onboarding::probed;
@@ -16,24 +16,10 @@ use crate::shell::Shell;
 use crate::tokens::brand;
 use crate::data::CompanyView;
 use crate::tokens::theme::Theme;
-use crate::ui::button::{Button, ButtonSize, ButtonVariant};
 use crate::ui::tabs::Tabs;
 
 fn title(text: impl Into<String>) -> Div {
     div().text_xl().font_weight(FontWeight::SEMIBOLD).child(text.into())
-}
-
-fn field(label: &'static str, value: impl Into<String>, theme: &Theme) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .child(div().text_xs().text_color(theme.muted_foreground).child(label))
-        .child(div().child(value.into()))
-}
-
-fn panel(theme: &Theme) -> Div {
-    div().flex().flex_col().gap_4().p_5().rounded_lg().border_1().border_color(theme.border).bg(brand::panel_raised())
 }
 
 /// "pending" → "Waiting for you", in its color.
@@ -202,227 +188,6 @@ impl Shell {
                         .child(status_chip(item.status, theme)),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| this.go(Page::Approval(n), cx))),
-        )
-    }
-
-    /// An approval's card: what it is, what approving does, the risks, who asked and what it
-    /// links to; a hire's adds the proposed worker. Decided cards show the decision instead of
-    /// the buttons.
-    pub(in crate::shell) fn approval_page(
-        &self,
-        company: &CompanyView,
-        n: u32,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let Some(item) = company.home.approvals.iter().find(|item| item.n == n) else {
-            return page_scroll("approval-scroll", div().child(quiet("This approval is gone.", theme)));
-        };
-        let who = loomfox_core::approval::requester_words(&item.requested_by)
-            .or_else(|| company.profile(&item.requested_by).map(|fox| fox.name.clone()))
-            .unwrap_or(item.requested_by.clone());
-        let portrait = company.profile(&item.requested_by).and_then(|fox| fox.portrait.clone());
-        let kind = match item.kind {
-            Kind::Publish => "Publish",
-            Kind::Hire => "Hire",
-            Kind::Budget => "Budget",
-            Kind::Decision => "Decision",
-            Kind::Browser => "Browser",
-            Kind::Connector => "Connector",
-        };
-        let mut asked = vec![format!("Asked by {who}"), format!("{kind} approval")];
-        if let Some(created) = item.created.get(..10) {
-            asked.push(created.to_string());
-        }
-        let mut links = Vec::new();
-        if let Some(project) = &item.project {
-            let name =
-                company.projects.iter().find(|p| &p.id == project).map(|p| p.name.clone()).unwrap_or(project.clone());
-            links.push(format!("Project: {name}"));
-        }
-        if let Some(task) = &item.task {
-            links.push(format!("Task {task}"));
-        }
-        if let Some(channel) = &item.channel {
-            links.push(format!("# {channel}"));
-        }
-        links.extend(item.files.iter().cloned());
-
-        let mut details = panel(theme)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(fox_badge(&who, portrait.as_ref(), 32.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(div().font_weight(FontWeight::SEMIBOLD).child(item.title.clone()))
-                            .child(div().text_xs().text_color(theme.muted_foreground).child(asked.join(" · "))),
-                    )
-                    .child(status_chip(item.status, theme)),
-            )
-            .when_some(item.browser.as_ref(), |this, step| {
-                this.when(!step.detail.is_empty(), |this| this.child(field("Step", step.detail.clone(), theme)))
-                    .when(!step.url.is_empty(), |this| this.child(field("Page", step.url.clone(), theme)))
-            })
-            .when(!item.summary.is_empty(), |this| this.child(field("Summary", item.summary.clone(), theme)))
-            .when(!item.on_approval.is_empty(), |this| {
-                this.child(field("If you approve", item.on_approval.clone(), theme))
-            })
-            .when(!item.risks.is_empty(), |this| this.child(field("Risks", item.risks.clone(), theme)))
-            .when_some(item.decide_by.as_deref().and_then(loomfox_core::time::parse_rfc3339), |this, by| {
-                let word = crate::shell::organisms::home_work::day_word(by, loomfox_core::time::now_secs());
-                let mut chars = word.chars();
-                let word = chars.next().map(|first| first.to_uppercase().collect::<String>() + chars.as_str()).unwrap_or_default();
-                this.child(field("Decide by", word, theme))
-            })
-            .when(!links.is_empty(), |this| this.child(field("Links", links.join(" · "), theme)))
-            .when(!item.body.trim().is_empty(), |this| this.child(field("Notes", item.body.trim().to_string(), theme)));
-
-        if let Some(hire) = &item.hire {
-            let manager = if hire.reports_to == GOD || hire.reports_to.is_empty() {
-                "You".to_string()
-            } else {
-                company.profile(&hire.reports_to).map(|fox| fox.name.clone()).unwrap_or(hire.reports_to.clone())
-            };
-            let hired = company.profile(&hire.fox);
-            details = details.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .pt_4()
-                    .border_t_1()
-                    .border_color(theme.border)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(fox_badge(&hire.name, hired.and_then(|fox| fox.portrait.as_ref()), 40.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .child(div().font_weight(FontWeight::SEMIBOLD).child(hire.name.clone()))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child(format!("{} · reports to {manager}", crate::shell::organisms::workflow_chat::role_label(&hire.role))),
-                                    ),
-                            ),
-                    )
-                    .when(!hire.why.is_empty(), |this| this.child(field("Why", hire.why.clone(), theme)))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_6()
-                            .child(field("Skills", if hire.skills.is_empty() { "none".into() } else { hire.skills.join(", ") }, theme))
-                            .child(field(
-                                "Connectors",
-                                if hire.connectors.is_empty() { "none".into() } else { hire.connectors.join(", ") },
-                                theme,
-                            ))
-                            .child(field(
-                                "Monthly budget",
-                                hire.budget_usd.map(dollars).unwrap_or_else(|| "none".into()),
-                                theme,
-                            )),
-                    )
-                    .when(item.status == Status::Pending, |this| {
-                        this.child(div().text_xs().text_color(theme.muted_foreground).child(format!(
-                            "Until you approve, {} can't be given tasks or started. Declining moves its folder to the Trash.",
-                            hire.name
-                        )))
-                    }),
-            );
-        }
-
-        let actions = if item.status.decided() {
-            let when = item.decided_at.as_deref().and_then(|at| at.get(..10)).unwrap_or_default();
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(you_avatar(20.0, theme))
-                        .child(format!("{} by you on {when}.", item.status.label())),
-                )
-                .when_some(item.decision_note.clone(), |this, note| {
-                    this.child(div().text_color(theme.muted_foreground).child(format!("Your note: {note}")))
-                })
-        } else if item.kind == Kind::Browser {
-            div()
-                .flex()
-                .gap_2()
-                .on_children_prepainted(|bounds, _, _| crate::probe::record_all("card-action-", &bounds))
-                .child(
-                    Button::new(
-                        "card-approve",
-                        if item.browser.as_ref().is_some_and(|step| step.action == "signin") { "I signed in" } else { "Allow once" },
-                    )
-                        .on_click(cx.listener(move |this, _, _, cx| this.decide(n, Status::Approved, None, cx))),
-                )
-                .child(
-                    Button::new("card-take-over", "Take over")
-                        .variant(ButtonVariant::Outline)
-                        .on_click(cx.listener(move |this, _, window, cx| this.take_over_browser(n, window, cx))),
-                )
-                .child(
-                    Button::new("card-decline", "Deny")
-                        .variant(ButtonVariant::Ghost)
-                        .on_click(cx.listener(move |this, _, _, cx| this.decide(n, Status::Declined, None, cx))),
-                )
-        } else {
-            let approve = if item.kind == Kind::Hire { "Approve hire" } else { "Approve" };
-            div()
-                .flex()
-                .gap_2()
-                .on_children_prepainted(|bounds, _, _| crate::probe::record_all("card-action-", &bounds))
-                .child(
-                    Button::new("card-approve", approve)
-                        .on_click(cx.listener(move |this, _, _, cx| this.decide(n, Status::Approved, None, cx))),
-                )
-                .child(
-                    Button::new("card-changes", if item.workflow.is_some() { "Send back" } else { "Request changes" })
-                        .variant(ButtonVariant::Outline)
-                        .on_click(cx.listener(move |this, _, window, cx| this.open_changes(n, window, cx))),
-                )
-                .child(
-                    Button::new("card-decline", "Decline")
-                        .variant(ButtonVariant::Ghost)
-                        .on_click(cx.listener(move |this, _, _, cx| this.decide(n, Status::Declined, None, cx))),
-                )
-        };
-        page_scroll(
-            "approval-scroll",
-            div()
-                .flex()
-                .flex_col()
-                .gap_4()
-                .max_w(px(820.0))
-                .child(probed(
-                    "card-back",
-                    Button::new("card-back", "← Needs you")
-                        .variant(ButtonVariant::Ghost)
-                        .size(ButtonSize::Xs)
-                        .on_click(cx.listener(|this, _, _, cx| this.go(Page::Inbox, cx))),
-                ))
-                .when_some(self.co.error.clone(), |this, error| this.child(error_line(error, theme)))
-                .child(details)
-                .children(self.review_line(item, theme, cx))
-                .child(actions),
         )
     }
 }
