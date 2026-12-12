@@ -241,7 +241,11 @@ Reads the `~/loomfox` folder described in `~/loomfox/README.md`:
     done", the running step in its present tense. A call the agent asked you about shows as
     "Run `rm -rf dist`?" with Answer (the same Needs you entry and action as the session's
     question; Loomfox doesn't answer it for you), then "Ran … approved by you" or "Didn't run
-    … denied by you". Work it handed to another bot (`dispatch --by`) shows nested as "Fern is
+    … denied by you" (plain "Didn't run …" when the run ended before anyone answered). A test
+    command a runner wrote shows "Ran `cargo test` · 12 passed" folded, or "Ran 5 tests, 1
+    failed" open with each file (a failing one open with its tests and what failed), then
+    "Failed: TypeError: …" with its stack frames, the framework's folded into "9 framework
+    frames". Codex runs show their trace from their rollout. Work it handed to another bot (`dispatch --by`) shows nested as "Fern is
     working on it · ALX-14 · from Wren" with Fern's last steps, then "Fern finished ALX-14"
     with a link to the task page. The name row has "11% context" (hover: tokens used of the
     window); a live run has "Working for 3m · step 3 of 4" with Stop (the run's stop), unless a
@@ -331,9 +335,26 @@ Reads the `~/loomfox` folder described in `~/loomfox/README.md`:
   (`isSidechain`) lines and lines it can't read are left out. `prompts(session_file)` lists the
   permission prompts the session's hooks recorded (`needs_you` "Allow Bash: …?") and when they
   were answered; a call that waited on one says whether it ran (approved by you) or not
-  (denied by you). When the run is over (`live` false) whatever was still running stopped.
-  `read_run` takes the run's transcripts and session file; `Cache` reads them again only when
-  a file grew. Codex runs have no transcript Loomfox reads, so they have no trace.
+  (denied by you: its result says the user didn't want it); one still waiting when the run
+  ended is `Ask::Unanswered` (it didn't run, nobody said no). When the run is over (`live`
+  false) whatever was still running stopped. A `Bash` call's whole output goes through
+  `test_output::parse`. `read_run` takes the run's transcripts and session file; `Cache` reads
+  them again only when a file grew.
+  `read_codex(rollout, live)` reads a Codex run's rollout (`{"timestamp", "type", "payload"}`
+  lines) the same way: reasoning summaries as thinking, `shell` / `shell_command` /
+  `exec_command` / local shell calls as commands (exit code and time from their output's
+  `metadata`, or its `Exit code:` / `Wall time:` lines), `apply_patch` as one files row,
+  `update_plan` as the plan, `token_count` as the context used. Unknown record types are
+  skipped; a file where nothing reads as a rollout is None, and the run shows only its status.
+  `codex_rollout(codex_home, thread)` finds the file by the thread id Codex's notify reported
+  (`sessions/YYYY/MM/DD/rollout-…-{thread}.jsonl`, the session file's `conversation` line);
+  the app looks again at most every 10 s while there is none. The format follows Codex's source
+  (`codex-rs/protocol`), checked against no real rollout file.
+- `test_output::parse(output)` reads a test command's output, narrowly, for `cargo test`, Jest or
+  Vitest, and pytest (their own summary line, `test result:` / `Tests:` / `==== … in 0.1s ====`):
+  passed and failed counts, each file or module with its tests and what a failed one said, and
+  the first failure's error and stack frames (frames in `node_modules`, `node:`, `site-packages`
+  are the framework's). Other output is None and shows as the plain command.
 - `git` runs the `git` command (no libgit2):
   - `list_worktrees` parses `git worktree list --porcelain`.
   - `status` parses `git status --porcelain=v1 -b` into ahead, behind and a changed-file count.
@@ -1353,12 +1374,14 @@ address and title).
 
 ## Stubbed and known gaps
 
-- **Run traces in chat**: only Claude Code runs have one (its transcript). Codex runs show
-  their status, Working with Stop and their reply, nothing of their steps. Claude Code writes a
-  command's output only once it finished, so a running command has no output to open. Left out
-  of the design because nothing records them: checkpoints and Restore, suggested replies,
-  Good / Bad / Retry, a reasoning token count, and test results or stack traces as their own
-  rows (a failed test command shows its output instead). An agent's permission prompt has
+- **Run traces in chat**: Claude Code runs from their transcript, Codex runs from their rollout
+  (read-only; the format is from Codex's source and hasn't been checked against a real file; a
+  rollout that doesn't read leaves the run with its status, Working with Stop and its reply).
+  Codex has no permission-prompt hook, so its runs show no confirmation; compressed old rollouts
+  (`.jsonl.zst`) aren't read. Agents write a command's output only once it finished, so a
+  running command has no output to open. Test results come only from `cargo test`, Jest,
+  Vitest and pytest output. Left out of the design because nothing records them: checkpoints
+  and Restore, suggested replies, Good / Bad / Retry, and a reasoning token count. An agent's permission prompt has
   Answer (it opens where you answer it) rather than Approve / Deny in the channel. Direct chats
   and the task page don't show traces: their runs are one-shot lead runs without a transcript
   Loomfox reads, and the task page shows run cards, not posts.

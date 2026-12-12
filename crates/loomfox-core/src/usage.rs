@@ -317,6 +317,9 @@ pub struct Session {
     pub status: Option<String>,
     pub detail: Option<String>,
     pub transcripts: Vec<PathBuf>,
+    /// The agent's conversation id: chosen at launch (Claude Code), or as the agent reported it
+    /// (Codex's `thread-id`).
+    pub conversation: Option<String>,
 }
 
 impl Session {
@@ -374,7 +377,9 @@ pub fn read_session(file: &Path, project: &str) -> Option<Session> {
                 session.agent = str_of("agent").unwrap_or_default();
                 session.task = str_of("task");
                 session.worktree = str_of("worktree").map(PathBuf::from);
+                session.conversation = str_of("conversation");
             },
+            Some("conversation") => session.conversation = str_of("id").or(session.conversation.take()),
             Some("status") => {
                 session.status = str_of("status");
                 session.detail = str_of("detail");
