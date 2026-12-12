@@ -231,6 +231,23 @@ Reads the `~/loomfox` folder described in `~/loomfox/README.md`:
     same calls as the Connectors page and the bot's Connectors tab. Loomfox then posts "Notion
     connected · by you · Wren, asks before changing" with Permissions (the bot's Connectors
     tab). There is no OAuth step in Loomfox, so nothing is shown between Connect and connected.
+  - A bot's dispatch run shows its work in the channel (`organisms/run_trace.rs`, from
+    `run_trace` over `data::DispatchView`, the company's dispatch runs with a channel or
+    handed out by a bot). While it works and hasn't posted, under its woken row; once it
+    posted, under its newest post of the run; a run that posted nothing, in its summary card.
+    Done work folds into one line ("Thought for 6s", "Ran `cargo build` 18s", "Read the
+    project files · 4 steps", "Used 3 sources"); what runs or failed stays open, a failed
+    command with its output and its error lines in red. The plan reads "Plan: {task} · 2 of 4
+    done", the running step in its present tense. A call the agent asked you about shows as
+    "Run `rm -rf dist`?" with Answer (the same Needs you entry and action as the session's
+    question; Loomfox doesn't answer it for you), then "Ran … approved by you" or "Didn't run
+    … denied by you". Work it handed to another bot (`dispatch --by`) shows nested as "Fern is
+    working on it · ALX-14 · from Wren" with Fern's last steps, then "Fern finished ALX-14"
+    with a link to the task page. The name row has "11% context" (hover: tokens used of the
+    window); a live run has "Working for 3m · step 3 of 4" with Stop (the run's stop), unless a
+    task card in the channel already shows that run. On hover a bot's post shows Copy and, once
+    its run ended, "Run 3 · 14m · 41k tokens · $0.62"; a failed run has a Failed badge by its
+    name. Fenced code in a post shows as a code block with its language and Copy.
   - Skill changes (`loomfox worker skill add|remove BOT NAME…`, `loomfox company skill
     add|remove NAME…`; `--copy` to copy instead of link, `--channel`) post with `skills: {to,
     added, removed}` (`channel::skills_changed`) in the run's channel, by the bot whose session
@@ -305,6 +322,18 @@ Reads the `~/loomfox` folder described in `~/loomfox/README.md`:
   and the tokens of models `pricing.toml` doesn't price. `months(company)` lists the months with
   a file, newest first; `month_csv(company, month)` writes a month's lines as CSV (quoted, and
   with a leading `'` on a cell a spreadsheet would read as a formula).
+- `run_trace::read(transcript, prompts, live)` reads a Claude Code run's transcript (JSONL) into
+  what the chat shows of its work, as `Item`s in order: thinking (how long it took: from the
+  last input to the line), a command or other call with its result (its last 12 output lines,
+  how long, failed when the result says `is_error`), Read/Grep/Glob/LS or Edit/Write calls in a
+  row as one row, the latest TodoWrite list as the run's plan, pages it fetched or searched as
+  sources, and the context used (the last turn's input over the model's window). Sub-agent
+  (`isSidechain`) lines and lines it can't read are left out. `prompts(session_file)` lists the
+  permission prompts the session's hooks recorded (`needs_you` "Allow Bash: …?") and when they
+  were answered; a call that waited on one says whether it ran (approved by you) or not
+  (denied by you). When the run is over (`live` false) whatever was still running stopped.
+  `read_run` takes the run's transcripts and session file; `Cache` reads them again only when
+  a file grew. Codex runs have no transcript Loomfox reads, so they have no trace.
 - `git` runs the `git` command (no libgit2):
   - `list_worktrees` parses `git worktree list --porcelain`.
   - `status` parses `git status --porcelain=v1 -b` into ahead, behind and a changed-file count.
@@ -1248,6 +1277,7 @@ The screenshot run also understands these variables:
   for Working with Stop) and `LOOMFOX_SCREENSHOT_PENDING=<text>` your post
   sending there (`!<text>`: not sent); neither runs or posts anything.
   `LOOMFOX_SCREENSHOT_LOAD_DELAY=<ms>` holds a channel's read back to show its loading rows.
+  `LOOMFOX_SCREENSHOT_THREAD=<post id>` opens that post's thread beside the channel.
   `LOOMFOX_SCREENSHOT_CHAT_BOTTOM=1`
   closes the channel's side panel and scrolls its stream to the bottom before the clicks
   (`=after`: after them). `skills:check` opens Skills and runs
@@ -1323,6 +1353,15 @@ address and title).
 
 ## Stubbed and known gaps
 
+- **Run traces in chat**: only Claude Code runs have one (its transcript). Codex runs show
+  their status, Working with Stop and their reply, nothing of their steps. Claude Code writes a
+  command's output only once it finished, so a running command has no output to open. Left out
+  of the design because nothing records them: checkpoints and Restore, suggested replies,
+  Good / Bad / Retry, a reasoning token count, and test results or stack traces as their own
+  rows (a failed test command shows its output instead). An agent's permission prompt has
+  Answer (it opens where you answer it) rather than Approve / Deny in the channel. Direct chats
+  and the task page don't show traces: their runs are one-shot lead runs without a transcript
+  Loomfox reads, and the task page shows run cards, not posts.
 - **Find a company**: the design's rows show a line about each company ("Design studio");
   companies have no such field, so the rows show their counts instead.
 - **Search inside a company**: it reads files on every change of the query (no index), so a

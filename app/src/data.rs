@@ -106,6 +106,9 @@ pub struct HomeView {
     /// Runs a channel's post woke that have ended, oldest first: their summary goes in that
     /// channel.
     pub channel_runs: Vec<ChannelRun>,
+    /// Every dispatch run a channel woke or a bot handed out, with its session: what its trace
+    /// in chat is read from.
+    pub dispatches: Vec<DispatchView>,
     /// Tasks in progress (Doing) and waiting for review, over all projects.
     pub doing: usize,
     pub review: usize,
@@ -186,6 +189,27 @@ impl ChannelRun {
     pub fn failed(&self) -> bool {
         self.session.outcome().starts_with("failed")
     }
+}
+
+/// A dispatch run as its chat shows it: who works, who handed it out, and its session (its
+/// trace is read from the session's transcripts, see [`loomfox_core::run_trace`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DispatchView {
+    pub n: u32,
+    pub worker: Option<String>,
+    /// The bot that handed it out (`loomfox dispatch` from its run), else None.
+    pub by: Option<String>,
+    /// The task it works on, by its key in `project`.
+    pub task: Option<String>,
+    /// The project's id.
+    pub project: String,
+    /// The channel that woke it (no `#`).
+    pub channel: Option<String>,
+    pub started: u64,
+    pub ended: Option<u64>,
+    /// Its program may still run: no end, no exit, and the session host hasn't said it's gone.
+    pub live: bool,
+    pub session: Option<usage::Session>,
 }
 
 /// A live agent session, from its session file.
@@ -1139,6 +1163,27 @@ fn home(
         })
         .collect();
     let channel_runs = channel_runs(company, dispatched, &sessions);
+    let dispatches = dispatched
+        .iter()
+        .filter(|run| run.channel.is_some() || run.by.as_deref().is_some_and(|by| by != loomfox_core::fox::GOD))
+        .map(|run| {
+            let session = sessions.iter().find(|session| session.file == run.session_file).cloned();
+            let ended = run.ended.as_deref().and_then(loomfox_core::time::parse_rfc3339);
+            let live = ended.is_none() && session.as_ref().is_some_and(|session| !session.exited) && !matches!(liveness(&run.session_file), Liveness::Gone | Liveness::Unreachable);
+            DispatchView {
+                n: run.n,
+                worker: run.worker.clone(),
+                by: run.by.clone(),
+                task: run.task.clone(),
+                project: run.project.clone(),
+                channel: run.channel.as_deref().map(|name| name.trim_start_matches('#').to_string()),
+                started: loomfox_core::time::parse_rfc3339(&run.started).unwrap_or(0),
+                ended: ended.or_else(|| session.as_ref().filter(|session| session.exited).map(|session| session.last)),
+                live,
+                session,
+            }
+        })
+        .collect();
     let tasks = || rows.iter().filter_map(|row| row.task.as_ref());
     let lines = usage::read_month(company, &month);
     let spend_report = usage::month_report(company, &month, &sessions);
@@ -1155,6 +1200,7 @@ fn home(
         sessions: open_sessions,
         ended,
         channel_runs,
+        dispatches,
         doing: tasks().filter(|task| task.status == TaskStatus::Doing).count(),
         review: tasks().filter(|task| task.status == TaskStatus::Review).count(),
         goals: loomfox_core::goal::list(company),

@@ -722,9 +722,15 @@ impl Shell {
                 .child(div().flex_1().min_w_0().text_sm().child(run_line(run)));
             probed(format!("ch-run-card-{n}"), card)
         };
+        // What it did, folded (failed work stays open), above how it ended.
+        let key = format!("ch-trace-run-{n}");
+        let dispatch = company.home.dispatches.iter().find(|dispatch| dispatch.n == n);
+        let trace = dispatch.map(crate::shell::organisms::run_trace::trace_of).unwrap_or_default();
+        let shown = dispatch.and_then(|dispatch| self.trace_view(company, dispatch, &trace, &key, theme, cx));
+        let header = div().flex().items_baseline().gap_2().child(header).children(self.context_pill(&trace, &key, theme));
         probed(
             format!("ch-run-{n}"),
-            div().flex().items_start().gap_3().px_2().py_1().child(face).child(div().flex_1().min_w_0().child(header).child(card)),
+            div().flex().items_start().gap_3().px_2().py_1().child(face).child(div().flex_1().min_w_0().child(header).children(shown).child(card)),
         )
     }
 

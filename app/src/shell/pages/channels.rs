@@ -284,6 +284,8 @@ pub(in crate::shell) struct ChannelUi {
     pub ticking: bool,
     /// Text selected in a message list (channel, thread, notes or a DM), for ⌘C.
     pub select: TextSelection,
+    /// A run's trace rows you opened or folded, by row key: over what their state says.
+    pub trace_open: std::collections::HashMap<String, bool>,
 }
 
 impl ChannelUi {
@@ -332,6 +334,7 @@ impl ChannelUi {
             pick: 0,
             invite_menu: false,
             select: TextSelection::new(),
+            trace_open: std::collections::HashMap::new(),
             more_menu: false,
             pinned_only: false,
             ticking: false,
@@ -378,6 +381,19 @@ pub(in crate::shell) fn picks(bots: &[(&str, &str)], word: &str, notes: bool) ->
 }
 
 /// The company's task with short id `id` (`ALX-11`), with its project and bot.
+/// Whether a task card in the channel (`owners`: each named task's card, by task id) is for
+/// `run`'s task: that card shows the run's live line and Stop.
+fn task_card_shows(company: &CompanyView, run: &crate::data::DispatchView, owners: &std::collections::HashMap<String, String>) -> bool {
+    let Some(key) = run.task.as_deref() else { return false };
+    company
+        .task_rows()
+        .filter(|row| company.projects.get(row.project).is_some_and(|project| project.id == run.project))
+        .filter_map(|row| row.task.as_ref())
+        .filter(|task| task.key == key)
+        .filter_map(|task| task.id.as_deref())
+        .any(|id| owners.contains_key(id))
+}
+
 fn task_row<'a>(company: &'a CompanyView, id: &str) -> Option<&'a WorktreeRow> {
     company.task_rows().find(|row| row.task.as_ref().and_then(|task| task.id.as_deref()) == Some(id))
 }
@@ -2185,6 +2201,10 @@ impl Shell {
                 use crate::shell::organisms::chat_cards::StreamCard;
                 let n = match card {
                     StreamCard::RunEnded(n) => {
+                        // A run that posted here has its trace and how it went under its post.
+                        if posts.iter().any(|post| post.run == Some(n)) {
+                            continue;
+                        }
                         if let Some(run) = company.home.channel_runs.iter().find(|run| run.n == n) {
                             body.push(self.run_post(company, run, theme, cx));
                         }
@@ -3199,6 +3219,19 @@ impl Shell {
                 let run = item.session.as_ref().and_then(|id| company.home.runs.iter().find(|run| run.session.id == *id));
                 let state = chat::waking(item.talking, item.since, run.and_then(|run| run.detail.as_deref()), now);
                 let words = chat::waking_words(&state, &place);
+                // Its run's trace, once its agent has done something it records: the trace and
+                // "Working for 3m · step 3 of 4" with Stop, in place of the one live line.
+                let dispatch = company.home.dispatches.iter().find(|run| run.n == item.n);
+                let trace = dispatch.map(crate::shell::organisms::run_trace::trace_of).unwrap_or_default();
+                if let Some(dispatch) = dispatch.filter(|_| !trace.is_empty()) {
+                    let pill = self.context_pill(&trace, &key, theme);
+                    let line = div()
+                        .flex()
+                        .flex_col()
+                        .children(self.trace_view(company, dispatch, &trace, &key, theme, cx))
+                        .child(self.working_card(&trace, dispatch, &key, theme, cx));
+                    return probed(key, chat::bot_row_with(face, name, pill, line, theme));
+                }
                 let line = match &state {
                     chat::Waking::Working(_, detail) => {
                         let stop = run.cloned();
@@ -3536,6 +3569,14 @@ impl Shell {
         cx.notify();
     }
 
+    /// For screenshots: opens post `id`'s thread beside the open channel.
+    #[cfg(feature = "screenshot")]
+    pub(crate) fn screenshot_thread(&mut self, id: String, cx: &mut Context<Self>) {
+        self.ch.panel = None;
+        self.ch.thread = Some(id);
+        cx.notify();
+    }
+
     /// For screenshots: the channel's side panel closed and its stream at the bottom.
     #[cfg(feature = "screenshot")]
     pub(crate) fn screenshot_chat_bottom(&mut self, cx: &mut Context<Self>) {
@@ -3598,10 +3639,6 @@ impl Shell {
             fox.map(|fox| fox.name.clone()).unwrap_or_else(|| if post.by_name.is_empty() { post.by.clone() } else { post.by_name.clone() })
         };
         let face = if you { self.user_avatar(28.0, theme) } else { crate::shell::molecules::foxes::fox_avatar(&name, fox.and_then(|fox| fox.portrait.as_ref()), 28.0) };
-        let text: SharedString = post.text.clone().into();
-        let highlights = mention_ranges(&post.text, known)
-            .into_iter()
-            .map(|range| (range, HighlightStyle { color: Some(brand::fox_orange()), ..Default::default() }));
         let arrived = changes::arrived(&self.post_scope(company), &post.id, changes::paced(motion::ENTER * 2)).is_some();
         let cards: Vec<AnyElement> = channel::task_ids(&post.text)
             .into_iter()
@@ -3684,8 +3721,51 @@ impl Shell {
             .collect();
         let id = post.id.clone();
         let root = post.thread.clone().unwrap_or_else(|| id.clone());
+        // A bot's run still going after it posted: its trace under its newest post of the run
+        // (until then the woken row shows it; once it ends, its summary does).
+        // A bot's run shows its trace under its newest post of the run: open while it works,
+        // folded once it ended (until it posts, the woken row shows it). A run that posted
+        // nothing has its summary card instead.
+        let trace_run = post
+            .run
+            .filter(|_| !you)
+            .filter(|n| !self.ch.reading.iter().any(|item| item.n == *n))
+            .filter(|n| data.and_then(|data| data.posts.iter().rev().find(|other| other.run == Some(*n))).is_some_and(|newest| newest.id == post.id))
+            .and_then(|n| company.home.dispatches.iter().find(|run| run.n == n));
+        let trace = trace_run.map(crate::shell::organisms::run_trace::trace_of).unwrap_or_default();
+        let trace_key = format!("ch-trace-post-{}", post.id);
+        let ended = trace_run.and_then(|run| company.home.channel_runs.iter().find(|ended| ended.n == run.n)).filter(|_| trace_run.is_some_and(|run| !run.live));
+        let pill = trace_run.and_then(|_| self.context_pill(&trace, &trace_key, theme));
+        let failed = ended.filter(|run| run.failed()).map(|_| {
+            crate::shell::molecules::task_state::glyph_badge(crate::shell::atoms::glyphs::Glyph::Failed, "Failed", format!("{trace_key}-failed"), theme, cx)
+        });
+        let live_trace = trace_run.filter(|_| !trace.is_empty()).map(|run| {
+            div()
+                .flex()
+                .flex_col()
+                .children(self.trace_view(company, run, &trace, &trace_key, theme, cx))
+                // A task card in the channel already says how long its task's run works, with Stop.
+                .when(run.live && !task_card_shows(company, run, owners), |this| this.child(self.working_card(&trace, run, &trace_key, theme, cx)))
+                .into_any_element()
+        });
+        let group = SharedString::from(format!("ch-post-{}", post.id));
+        // On hover: Copy, and how its run went once it ended ("Run 3 · 14m · 41k tokens · $0.62").
+        let copy = (!you).then(|| {
+            div()
+                .mt_1()
+                .flex()
+                .items_center()
+                .gap_2()
+                .invisible()
+                .group_hover(group.clone(), |this| this.visible())
+                .child(self.post_copy(&trace_key, &post.text, theme, cx))
+                .children(ended.map(|run| {
+                    div().text_xs().font_features(crate::tokens::fonts::numeric()).text_color(theme.muted_foreground).child(crate::shell::organisms::chat_cards::run_line(run))
+                }))
+        });
         let row = div()
             .id(("ch-post", ix))
+            .group(group.clone())
             .flex()
             .items_start()
             .gap_3()
@@ -3708,13 +3788,46 @@ impl Shell {
                                 this.child(div().text_xs().px_1().rounded_sm().border_1().border_color(theme.border).text_color(theme.muted_foreground).child("AI"))
                             })
                             .children(session.map(|n| div().text_xs().font_features(crate::tokens::fonts::numeric()).text_color(theme.muted_foreground).child(format!("session {n}"))))
-                            .child(div().text_xs().font_features(crate::tokens::fonts::numeric()).text_color(theme.muted_foreground).child(clock(when))),
+                            .child(div().text_xs().font_features(crate::tokens::fonts::numeric()).text_color(theme.muted_foreground).child(clock(when)))
+                            .children(pill)
+                            .children(failed),
                     )
-                    .child(div().text_sm().line_height(px(21.0)).child(selectable_text::text(
-                        &self.ch.select,
-                        format!("post-{}", post.id),
-                        StyledText::new(text).with_highlights(highlights),
-                    )))
+                    .children(if post.text.contains("```") {
+                        // Fenced code reads as code blocks with Copy; the words around them as words.
+                        crate::shell::organisms::run_trace::fenced(&post.text)
+                            .into_iter()
+                            .enumerate()
+                            .map(|(k, piece)| match piece {
+                                crate::shell::organisms::run_trace::Piece::Words(words) => {
+                                    let tint = mention_ranges(&words, known)
+                                        .into_iter()
+                                        .map(|range| (range, HighlightStyle { color: Some(brand::fox_orange()), ..Default::default() }));
+                                    div()
+                                        .text_sm()
+                                        .line_height(px(21.0))
+                                        .child(selectable_text::text(&self.ch.select, format!("post-{}-{k}", post.id), StyledText::new(SharedString::from(words)).with_highlights(tint)))
+                                        .into_any_element()
+                                },
+                                crate::shell::organisms::run_trace::Piece::Code { lang, code } => {
+                                    self.code_block(&format!("ch-code-{}-{k}", post.id), lang.as_deref(), &code, theme, cx)
+                                },
+                            })
+                            .collect::<Vec<_>>()
+                    } else {
+                        vec![div()
+                            .text_sm()
+                            .line_height(px(21.0))
+                            .child(selectable_text::text(
+                                &self.ch.select,
+                                format!("post-{}", post.id),
+                                StyledText::new(SharedString::from(post.text.clone())).with_highlights(
+                                    mention_ranges(&post.text, known)
+                                        .into_iter()
+                                        .map(|range| (range, HighlightStyle { color: Some(brand::fox_orange()), ..Default::default() })),
+                                ),
+                            ))
+                            .into_any_element()]
+                    })
                     .when(!pictures.is_empty(), |this| this.child(div().mt_2().flex().flex_wrap().gap_2().children(pictures)))
                     .when(!chips.is_empty(), |this| this.child(div().mt_2().flex().flex_wrap().gap_2().children(chips)))
                     .children(cards)
@@ -3729,6 +3842,8 @@ impl Shell {
                         let names: Vec<String> = post.mentions.iter().map(|id| company.profile(id).map(|fox| fox.name.clone()).unwrap_or_else(|| id.clone())).collect();
                         this.child(probed(format!("ch-all-{ix}"), relay_line(&self.ch.select, &format!("sent-{}", post.id), format!("Sent to {}", and_list(&names)), arrived, theme, cx)))
                     })
+                    .children(live_trace)
+                    .children(copy)
                     .children(footer),
             )
             .on_click(cx.listener(move |this, _, _, cx| {

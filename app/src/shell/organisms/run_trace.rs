@@ -1,0 +1,804 @@
+//! A bot's run as it shows in chat (the AI elements boards): its thinking, the commands it ran,
+//! its plan, the files it read or changed, the pages it used, a command it asks you about, and
+//! work it handed to another bot, under its name with how full its context is. Done work folds
+//! into one line; running and failed work stays open; a click on a row's chevron opens or folds
+//! it. Everything comes from the run's records ([`loomfox_core::run_trace`]); an agent that keeps
+//! none Loomfox can read shows no trace.
+
+use std::sync::{LazyLock, Mutex};
+
+use gpui::{AnyElement, ClipboardItem, Context, FontWeight, SharedString, StyledText, div, prelude::*, px};
+
+use loomfox_core::run_trace::{Ask, FilesVerb, Item, PlanState, State, Trace};
+
+use crate::data::{CompanyView, DispatchView};
+use crate::shell::Shell;
+use crate::shell::molecules::chat;
+use crate::shell::molecules::foxes::fox_avatar;
+use crate::shell::organisms::selectable_text;
+use crate::shell::pages::onboarding::probed;
+use crate::tokens::brand;
+use crate::tokens::icons::{
+    BRAIN, CHEVRON_DOWN, CHEVRON_RIGHT, CIRCLE, CIRCLE_CHECK, CIRCLE_X, COPY, EXTERNAL_LINK, FILE_TEXT, GLOBE, LAYERS, PENCIL, ROUTE, SEARCH,
+    SQUARE_TERMINAL, icon,
+};
+use crate::tokens::theme::Theme;
+use crate::ui::button::{Button, ButtonSize, ButtonVariant};
+
+/// Traces already read, re-read only when their files grow.
+static TRACES: LazyLock<Mutex<loomfox_core::run_trace::Cache>> = LazyLock::new(Default::default);
+
+/// A trace shows at most this many rows before "N earlier steps".
+const SHOWN: usize = 8;
+
+/// Run `run`'s trace, from its session's transcripts (empty without a session).
+pub(in crate::shell) fn trace_of(run: &DispatchView) -> Trace {
+    let Some(session) = run.session.as_ref() else { return Trace::default() };
+    TRACES.lock().map(|mut cache| cache.read(&session.transcripts, &session.file, run.live)).unwrap_or_default()
+}
+
+/// "Working for 3m · step 3 of 4": how long a live run has gone, and its plan's step.
+pub(in crate::shell) fn working_words(trace: &Trace, started: u64, now: u64) -> (String, Option<String>) {
+    let words = format!("Working for {}", chat::short_elapsed(now.saturating_sub(started)));
+    let step = trace.progress().and_then(|(_, total, on)| on.map(|on| format!("step {on} of {total}")));
+    (words, step)
+}
+
+/// A row's words: the bold part, a mono part (a command) after it, and the dim part.
+struct Words {
+    bold: String,
+    mono: Option<String>,
+    dim: Option<String>,
+}
+
+fn words(bold: impl Into<String>, mono: Option<String>, dim: Option<String>) -> Words {
+    Words { bold: bold.into(), mono, dim }
+}
+
+/// How long, for a folded row: "18s", "2m".
+fn took(secs: Option<u64>) -> Option<String> {
+    secs.filter(|secs| *secs > 0).map(chat::short_elapsed)
+}
+
+/// `path` inside `worktree`, else as it is.
+fn short_path(path: &str, worktree: Option<&std::path::Path>) -> String {
+    worktree
+        .and_then(|worktree| std::path::Path::new(path).strip_prefix(worktree).ok())
+        .map(|rest| rest.display().to_string())
+        .filter(|rest| !rest.is_empty())
+        .unwrap_or_else(|| path.to_string())
+}
+
+/// The byte ranges of a failed command's lines that say what went wrong (an error, a failed
+/// test, a missing command), for red; every line when none says.
+pub(in crate::shell) fn error_lines(text: &str) -> Vec<std::ops::Range<usize>> {
+    const MARKS: [&str; 9] = ["error", "Error", "FAIL", "failed", "×", "✗", "not found", "panicked", "Expected"];
+    let mut out = Vec::new();
+    let mut at = 0;
+    for line in text.split_inclusive('\n') {
+        let shown = line.trim_end_matches('\n');
+        if MARKS.iter().any(|mark| shown.contains(mark)) {
+            out.push(at..at + shown.len());
+        }
+        at += line.len();
+    }
+    if out.is_empty() && !text.is_empty() {
+        out.push(0..text.len());
+    }
+    out
+}
+
+/// A piece of a post: its words, or a fenced code block (` ```lang `).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::shell) enum Piece {
+    Words(String),
+    Code { lang: Option<String>, code: String },
+}
+
+/// A post's text split at its ``` fences. An unclosed fence runs to the end.
+pub(in crate::shell) fn fenced(text: &str) -> Vec<Piece> {
+    let mut out = Vec::new();
+    let mut words: Vec<&str> = Vec::new();
+    let mut code: Option<(Option<String>, Vec<&str>)> = None;
+    for line in text.lines() {
+        let fence = line.trim_start().strip_prefix("```");
+        match (&mut code, fence) {
+            (None, Some(lang)) => {
+                let said = words.join("\n").trim_matches('\n').to_string();
+                if !said.trim().is_empty() {
+                    out.push(Piece::Words(said));
+                }
+                words.clear();
+                let lang = lang.trim();
+                code = Some(((!lang.is_empty()).then(|| lang.to_string()), Vec::new()));
+            },
+            (Some(_), Some(_)) => {
+                if let Some((lang, lines)) = code.take() {
+                    out.push(Piece::Code { lang, code: lines.join("\n") });
+                }
+            },
+            (Some((_, lines)), None) => lines.push(line),
+            (None, None) => words.push(line),
+        }
+    }
+    if let Some((lang, lines)) = code {
+        out.push(Piece::Code { lang, code: lines.join("\n") });
+    }
+    let said = words.join("\n").trim_matches('\n').to_string();
+    if !said.trim().is_empty() {
+        out.push(Piece::Words(said));
+    }
+    out
+}
+
+impl Shell {
+    /// A code block from a post: its language and Copy over the code, in mono. Copy says
+    /// Copied while what it copied is still on the clipboard.
+    pub(in crate::shell) fn code_block(&self, key: &str, lang: Option<&str>, code: &str, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let copied = cx.read_from_clipboard().and_then(|item| item.text()).is_some_and(|text| text == code);
+        let text = code.to_string();
+        probed(
+            key.to_string(),
+            div()
+                .mt_2()
+                .max_w(px(620.0))
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(theme.border)
+                .bg(brand::panel())
+                .overflow_hidden()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .text_size(px(12.0))
+                        .text_color(theme.muted_foreground)
+                        .child(div().font_family(self.mono.clone()).child(lang.unwrap_or("code").to_string()))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("{key}-copy")))
+                                .ml_auto()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .cursor_pointer()
+                                .hover(|this| this.text_color(theme.foreground))
+                                .child(icon(COPY).size(px(13.0)))
+                                .child(if copied { "Copied" } else { "Copy" })
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.stop_propagation();
+                                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .px(px(12.0))
+                        .py(px(10.0))
+                        .font_family(self.mono.clone())
+                        .text_size(px(12.0))
+                        .line_height(px(19.5))
+                        .text_color(theme.foreground.opacity(0.85))
+                        .child(selectable_text::text(&self.ch.select, format!("{key}-code"), StyledText::new(SharedString::from(code.to_string())))),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// Whether trace row `key` is open: your click, else what its state says.
+    fn trace_row_open(&self, key: &str, default: bool) -> bool {
+        self.ch.trace_open.get(key).copied().unwrap_or(default)
+    }
+
+    /// One row: the chevron (when there is more under it), the state's mark, the words; a click
+    /// on a row with more opens or folds it.
+    #[allow(clippy::too_many_arguments)]
+    fn trace_row(&self, key: &str, more: bool, open: bool, mark: AnyElement, state: State, words: Words, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let color = match state {
+            State::Running => brand::working(),
+            State::Failed => brand::failed(),
+            State::Done | State::Stopped => theme.foreground,
+        };
+        let chevron = div()
+            .flex_none()
+            .w(px(16.0))
+            .flex()
+            .justify_center()
+            .children(more.then(|| icon(if open { CHEVRON_DOWN } else { CHEVRON_RIGHT }).size(px(12.0)).text_color(theme.muted_foreground)));
+        // The bold words, the command in mono, then the dim words: each its own selectable piece.
+        let line = div()
+            .min_w_0()
+            .flex()
+            .items_baseline()
+            .gap_1()
+            .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).text_color(color).child(selectable_text::text(
+                &self.ch.select,
+                format!("{key}-b"),
+                StyledText::new(SharedString::from(words.bold)),
+            )))
+            .children(words.mono.map(|mono| {
+                div().min_w_0().truncate().font_family(self.mono.clone()).text_size(px(12.0)).text_color(color).child(selectable_text::text(
+                    &self.ch.select,
+                    format!("{key}-m"),
+                    StyledText::new(SharedString::from(mono)),
+                ))
+            }))
+            .children(words.dim.map(|dim| {
+                div().flex_none().ml_1().text_color(theme.muted_foreground).font_features(crate::tokens::fonts::numeric()).child(selectable_text::text(
+                    &self.ch.select,
+                    format!("{key}-d"),
+                    StyledText::new(SharedString::from(dim)),
+                ))
+            }));
+        let row = div()
+            .id(SharedString::from(key.to_string()))
+            .flex()
+            .items_center()
+            .gap_2()
+            .py(px(3.0))
+            .min_w_0()
+            .text_size(px(13.0))
+            .text_color(theme.muted_foreground)
+            .child(chevron)
+            .child(div().flex_none().w(px(16.0)).flex().justify_center().child(mark))
+            .child(line);
+        let row = if more {
+            let toggle = key.to_string();
+            row.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                let now = !this.trace_row_open(&toggle, open);
+                this.ch.trace_open.insert(toggle.clone(), now);
+                cx.notify();
+            }))
+        } else {
+            row
+        };
+        probed(key.to_string(), row)
+    }
+
+    /// The mark for a state: the spinner while it runs, else `still` in the row's colour.
+    fn trace_mark(&self, key: &str, state: State, still: &'static [u8], theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        match state {
+            State::Running => chat::spin(format!("{key}-spin"), theme, cx),
+            State::Failed => icon(CIRCLE_X).size(px(14.0)).text_color(brand::failed()).into_any_element(),
+            State::Done | State::Stopped => icon(still).size(px(14.0)).text_color(theme.muted_foreground).into_any_element(),
+        }
+    }
+
+    /// What is under an open row, indented under its words.
+    fn trace_nest(children: Vec<AnyElement>) -> AnyElement {
+        div().pl(px(24.0)).pt(px(2.0)).pb_1().flex().flex_col().gap(px(2.0)).children(children).into_any_element()
+    }
+
+    /// A command's output, in mono, in its own well; red when it failed.
+    fn trace_output(&self, key: &str, text: &str, failed: bool, theme: &Theme) -> AnyElement {
+        div()
+            .max_w(px(620.0))
+            .px(px(10.0))
+            .py(px(8.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(theme.border)
+            .bg(brand::panel())
+            .font_family(self.mono.clone())
+            .text_size(px(12.0))
+            .line_height(px(19.5))
+            .text_color(theme.foreground.opacity(0.85))
+            .overflow_hidden()
+            .child(selectable_text::text(
+                &self.ch.select,
+                format!("{key}-out"),
+                StyledText::new(SharedString::from(text.to_string())).with_highlights(if failed {
+                    error_lines(text).into_iter().map(|range| (range, gpui::HighlightStyle { color: Some(brand::failed()), ..Default::default() })).collect()
+                } else {
+                    Vec::new()
+                }),
+            ))
+            .into_any_element()
+    }
+
+    /// Run `run`'s trace as rows, under its key `key` (unique on screen). None when it has
+    /// nothing to show (an agent with no transcript Loomfox reads, or one that did nothing yet).
+    pub(in crate::shell) fn trace_view(&self, company: &CompanyView, run: &DispatchView, trace: &Trace, key: &str, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let worktree = run.session.as_ref().and_then(|session| session.worktree.clone());
+        let mut rows: Vec<AnyElement> = Vec::new();
+        let items: Vec<(usize, &Item)> = trace
+            .items
+            .iter()
+            .enumerate()
+            // A search's own row: its pages are the sources.
+            .filter(|(_, item)| !matches!(item, Item::Call { tool, .. } if tool == "WebSearch"))
+            .collect();
+        let all_key = format!("{key}-all");
+        let hidden = if self.trace_row_open(&all_key, false) { 0 } else { items.len().saturating_sub(SHOWN) };
+        if hidden > 0 {
+            let words = words(crate::shell::templates::companies::plural(hidden, "earlier step", "earlier steps"), None, None);
+            let mark = icon(LAYERS).size(px(14.0)).text_color(theme.muted_foreground).into_any_element();
+            rows.push(self.trace_row(&all_key, true, false, mark, State::Done, words, theme, cx));
+        }
+        for (ix, item) in items.into_iter().skip(hidden) {
+            let row_key = format!("{key}-{ix}");
+            rows.extend(self.trace_item(company, run, item, &row_key, worktree.as_deref(), theme, cx));
+        }
+        rows.extend(self.handed_out(company, run, key, theme, cx));
+        (!rows.is_empty()).then(|| div().mt_1().max_w(px(640.0)).flex().flex_col().children(rows).into_any_element())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn trace_item(
+        &self,
+        company: &CompanyView,
+        run: &DispatchView,
+        item: &Item,
+        key: &str,
+        worktree: Option<&std::path::Path>,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let open = self.trace_row_open(key, item.open());
+        let more = item.has_more();
+        let mut out = Vec::new();
+        match item {
+            Item::Thinking { secs, text, state } => {
+                let (label, mark) = match state {
+                    State::Running => ("Thinking".to_string(), chat::spin(format!("{key}-spin"), theme, cx)),
+                    _ => (
+                        match took(*secs) {
+                            Some(secs) => format!("Thought for {secs}"),
+                            None => "Thought".to_string(),
+                        },
+                        icon(BRAIN).size(px(14.0)).text_color(theme.muted_foreground).into_any_element(),
+                    ),
+                };
+                out.push(self.trace_row(key, more, open, mark, *state, words(label, None, None), theme, cx));
+                if open && more {
+                    out.push(Self::trace_nest(vec![
+                        div()
+                            .max_w(px(520.0))
+                            .text_size(px(13.0))
+                            .line_height(px(19.5))
+                            .text_color(theme.muted_foreground)
+                            .child(selectable_text::text(&self.ch.select, format!("{key}-text"), StyledText::new(SharedString::from(text.clone()))))
+                            .into_any_element(),
+                    ]));
+                }
+            },
+            Item::Call { tool, target, secs, output, state, ask, .. } => {
+                let command = tool == "Bash";
+                let shown = if command { target.clone() } else { format!("{tool} {}", short_path(target, worktree)) };
+                if *ask == Some(Ask::Waiting) && *state == State::Running {
+                    out.push(self.confirmation(company, run, &shown, command, key, theme, cx));
+                    return out;
+                }
+                let (label, dim, mark_icon) = match (state, ask) {
+                    (_, Some(Ask::Denied)) => ("Didn’t run", Some("denied by you".to_string()), CIRCLE_X),
+                    (State::Running, _) => ("Running", None, SQUARE_TERMINAL),
+                    (State::Failed, _) => ("Failed to run", None, CIRCLE_X),
+                    (State::Stopped, _) => ("Didn’t finish", None, SQUARE_TERMINAL),
+                    (State::Done, Some(Ask::Approved)) => ("Ran", Some("approved by you".to_string()), SQUARE_TERMINAL),
+                    (State::Done, _) => ("Ran", took(*secs), SQUARE_TERMINAL),
+                };
+                let mark = match (state, ask) {
+                    (_, Some(Ask::Denied)) => icon(CIRCLE_X).size(px(14.0)).text_color(theme.muted_foreground).into_any_element(),
+                    _ => self.trace_mark(key, *state, mark_icon, theme, cx),
+                };
+                let more = more && *ask != Some(Ask::Denied);
+                out.push(self.trace_row(key, more, open, mark, if *ask == Some(Ask::Denied) { State::Done } else { *state }, words(label, Some(shown), dim), theme, cx));
+                if open && more && let Some(output) = output {
+                    out.push(Self::trace_nest(vec![self.trace_output(key, output, *state == State::Failed, theme)]));
+                }
+            },
+            Item::Files { verb, targets, state } => {
+                let n = targets.len();
+                let label = match (verb, state) {
+                    (FilesVerb::Read, State::Running) => "Reading the project files".to_string(),
+                    (FilesVerb::Read, _) => "Read the project files".to_string(),
+                    (FilesVerb::Edit, State::Running) => match targets.last() {
+                        Some(file) => format!("Editing {}", short_path(file, worktree)),
+                        None => "Editing files".to_string(),
+                    },
+                    (FilesVerb::Edit, _) => crate::shell::templates::companies::plural(n, "file edited", "files edited"),
+                };
+                let dim = (*verb == FilesVerb::Read && *state != State::Running).then(|| crate::shell::templates::companies::plural(n, "step", "steps"));
+                let still = if *verb == FilesVerb::Read { SEARCH } else { PENCIL };
+                let mark = self.trace_mark(key, *state, still, theme, cx);
+                out.push(self.trace_row(key, more, open, mark, *state, words(label, None, dim), theme, cx));
+                if open {
+                    let rows = targets
+                        .iter()
+                        .enumerate()
+                        .map(|(k, target)| {
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .py(px(1.0))
+                                .font_family(self.mono.clone())
+                                .text_size(px(12.0))
+                                .text_color(theme.foreground.opacity(0.85))
+                                .child(icon(FILE_TEXT).size(px(13.0)).text_color(theme.muted_foreground))
+                                .child(div().min_w_0().truncate().child(selectable_text::text(
+                                    &self.ch.select,
+                                    format!("{key}-f{k}"),
+                                    StyledText::new(SharedString::from(short_path(target, worktree))),
+                                )))
+                                .into_any_element()
+                        })
+                        .collect();
+                    out.push(Self::trace_nest(rows));
+                }
+            },
+            Item::Plan { steps } => {
+                let done = steps.iter().filter(|step| step.state == PlanState::Completed).count();
+                let title = run
+                    .task
+                    .as_deref()
+                    .and_then(|key| company.task_rows().find(|row| row.task.as_ref().is_some_and(|task| task.key == key) && company.projects.get(row.project).is_some_and(|project| project.id == run.project)))
+                    .and_then(|row| row.task.as_ref().map(|task| task.title.clone()))
+                    .filter(|title| !title.trim().is_empty());
+                let label = match title {
+                    Some(title) => format!("Plan: {title}"),
+                    None => "Plan".to_string(),
+                };
+                let mark = icon(ROUTE).size(px(14.0)).text_color(theme.muted_foreground).into_any_element();
+                out.push(self.trace_row(key, more, open, mark, State::Done, words(label, None, Some(format!("{done} of {} done", steps.len()))), theme, cx));
+                if open {
+                    let live = run.live;
+                    let rows = steps
+                        .iter()
+                        .enumerate()
+                        .map(|(k, step)| {
+                            let step_key = format!("{key}-s{k}");
+                            // Present tense while it runs, as written when it is done or to do.
+                            let (state, text, mark) = match step.state {
+                                PlanState::InProgress if live => (
+                                    State::Running,
+                                    step.active.clone().unwrap_or_else(|| step.text.clone()),
+                                    chat::spin(format!("{step_key}-spin"), theme, cx),
+                                ),
+                                PlanState::Completed => (State::Done, step.text.clone(), icon(CIRCLE_CHECK).size(px(14.0)).text_color(theme.muted_foreground).into_any_element()),
+                                _ => (State::Done, step.text.clone(), icon(CIRCLE).size(px(14.0)).text_color(theme.muted_foreground.opacity(0.6)).into_any_element()),
+                            };
+                            self.trace_row(&step_key, false, false, mark, state, words(text, None, None), theme, cx)
+                        })
+                        .collect();
+                    out.push(Self::trace_nest(rows));
+                }
+            },
+            Item::Sources { sources } => {
+                if sources.is_empty() {
+                    return out;
+                }
+                let mark = icon(GLOBE).size(px(14.0)).text_color(theme.muted_foreground).into_any_element();
+                let label = format!("Used {}", crate::shell::templates::companies::plural(sources.len(), "source", "sources"));
+                out.push(self.trace_row(key, more, open, mark, State::Done, words(label, None, None), theme, cx));
+                if open {
+                    let rows = sources
+                        .iter()
+                        .enumerate()
+                        .map(|(k, source)| {
+                            let url = source.url.clone();
+                            let title = match &source.title {
+                                Some(title) => format!("{title} · {}", source.host()),
+                                None => source.host(),
+                            };
+                            let source_key = format!("{key}-u{k}");
+                            div()
+                                .id(SharedString::from(source_key.clone()))
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .py(px(3.0))
+                                .text_size(px(13.0))
+                                .cursor_pointer()
+                                .child(icon(GLOBE).size(px(14.0)).text_color(theme.muted_foreground))
+                                .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(selectable_text::text(
+                                    &self.ch.select,
+                                    source_key.clone(),
+                                    StyledText::new(SharedString::from(title)),
+                                )))
+                                .child(icon(EXTERNAL_LINK).size(px(12.0)).text_color(theme.muted_foreground))
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.stop_propagation();
+                                    cx.open_url(&url);
+                                }))
+                                .into_any_element()
+                        })
+                        .collect();
+                    out.push(Self::trace_nest(rows));
+                }
+            },
+        }
+        out
+    }
+
+    /// A command the run waits for you to allow: "Run rm -rf dist?" and where. Its agent asks
+    /// in its own session, and Loomfox never answers for you: Answer opens where you answer it
+    /// (as Needs you does), which lists it too.
+    #[allow(clippy::too_many_arguments)]
+    fn confirmation(&self, company: &CompanyView, run: &DispatchView, shown: &str, command: bool, key: &str, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let who = run.worker.as_deref().and_then(|id| company.profile(id)).map(|fox| fox.name.clone()).unwrap_or_default();
+        let place = company.projects.iter().find(|project| project.id == run.project).map(|project| project.name.clone()).unwrap_or_else(|| run.project.clone());
+        let line = if who.is_empty() { format!("in {place}") } else { format!("{who} · in {place}") };
+        let waiting = run.session.as_ref().and_then(|session| company.home.runs.iter().find(|view| view.file == session.file)).cloned();
+        let (verb, what) = if command { ("Run", shown.to_string()) } else { ("Allow", shown.to_string()) };
+        let answer = waiting.map(|view| {
+            probed(
+                format!("{key}-answer"),
+                Button::new(SharedString::from(format!("{key}-answer")), "Answer")
+                    .variant(ButtonVariant::Outline)
+                    .size(ButtonSize::Sm)
+                    .rounded_full()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.need_action(crate::shell::templates::companies::NeedAction::Answer(view.clone()), window, cx);
+                    })),
+            )
+        });
+        probed(
+            format!("{key}-confirm"),
+            chat::card(chat::CardTone::Attention, theme)
+                .flex()
+                .items_start()
+                .gap_3()
+                .child(
+                    div()
+                        .flex_none()
+                        .size(px(32.0))
+                        .rounded(px(9.0))
+                        .bg(brand::fox_orange().opacity(0.16))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon(SQUARE_TERMINAL).size(px(16.0)).text_color(brand::fox_orange())),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex()
+                                .items_baseline()
+                                .gap_1()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(div().flex_none().child(verb))
+                                .child(div().min_w_0().truncate().font_family(self.mono.clone()).text_size(px(13.0)).child(selectable_text::text(
+                                    &self.ch.select,
+                                    format!("{key}-what"),
+                                    StyledText::new(SharedString::from(format!("{what}?"))),
+                                ))),
+                        )
+                        .child(div().mt_0p5().text_xs().text_color(theme.muted_foreground).child(line))
+                        .children(answer.map(|answer| div().mt(px(10.0)).flex().gap_2().child(answer))),
+                )
+                .child(div().flex_none().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(brand::fox_orange()).child("Needs you")),
+        )
+    }
+
+    /// Work `run`'s bot handed to other bots while it ran: "Fern is working on it · ALX-14 ·
+    /// from Wren" with Fern's latest steps under it, then "Fern finished ALX-14 · 3 commands ·
+    /// 2m", which opens the task.
+    fn handed_out(&self, company: &CompanyView, run: &DispatchView, key: &str, theme: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let Some(by) = run.worker.as_deref() else { return Vec::new() };
+        let until = run.ended.unwrap_or(u64::MAX);
+        let from = company.profile(by).map(|fox| fox.name.clone()).unwrap_or_else(|| by.to_string());
+        let now = loomfox_core::time::now_secs();
+        company
+            .home
+            .dispatches
+            .iter()
+            .filter(|other| other.n != run.n && other.by.as_deref() == Some(by) && other.started >= run.started && other.started <= until)
+            .map(|other| {
+                let sub_key = format!("{key}-h{}", other.n);
+                let worker = other.worker.clone().unwrap_or_default();
+                let fox = company.profile(&worker);
+                let name = fox.map(|fox| fox.name.clone()).unwrap_or_else(|| worker.clone());
+                let face = fox_avatar(&name, fox.and_then(|fox| fox.portrait.as_ref()), 18.0);
+                let row = other.task.as_deref().and_then(|task_key| {
+                    company
+                        .task_rows()
+                        .find(|row| row.task.as_ref().is_some_and(|task| task.key == task_key) && company.projects.get(row.project).is_some_and(|project| project.id == other.project))
+                });
+                let id = row.and_then(|row| row.task.as_ref().and_then(|task| task.id.clone())).or_else(|| other.task.clone()).unwrap_or_default();
+                let trace = trace_of(other);
+                let (label, dim, state) = if other.live {
+                    (format!("{name} is working on it"), format!("{id} · from {from}"), State::Running)
+                } else {
+                    let secs = other.ended.unwrap_or(now).saturating_sub(other.started);
+                    let ran = crate::shell::templates::companies::plural(trace.commands(), "command", "commands");
+                    (format!("{name} finished {id}"), format!("{ran} · {}", chat::short_elapsed(secs)), State::Done)
+                };
+                let open = self.trace_row_open(&sub_key, other.live);
+                let more = !trace.is_empty();
+                let mark = match state {
+                    State::Running => chat::spin(format!("{sub_key}-spin"), theme, cx),
+                    _ => icon(CIRCLE_CHECK).size(px(14.0)).text_color(theme.muted_foreground).into_any_element(),
+                };
+                let header = div()
+                    .id(SharedString::from(sub_key.clone()))
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .py(px(3.0))
+                    .text_size(px(13.0))
+                    .text_color(theme.muted_foreground)
+                    .child(div().flex_none().w(px(16.0)).flex().justify_center().children(
+                        more.then(|| icon(if open { CHEVRON_DOWN } else { CHEVRON_RIGHT }).size(px(12.0)).text_color(theme.muted_foreground)),
+                    ))
+                    .child(div().flex_none().w(px(16.0)).flex().justify_center().child(mark))
+                    .child(face)
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if state == State::Running { brand::working() } else { theme.foreground })
+                            .child(selectable_text::text(&self.ch.select, format!("{sub_key}-l"), StyledText::new(SharedString::from(label)))),
+                    )
+                    .child(div().flex_1().min_w_0().truncate().child(selectable_text::text(&self.ch.select, format!("{sub_key}-d"), StyledText::new(SharedString::from(dim)))))
+                    .when(!other.live && row.is_some(), |this| this.child(icon(EXTERNAL_LINK).size(px(12.0)).text_color(theme.muted_foreground)))
+                    .cursor_pointer()
+                    .on_click({
+                        let (toggle, project, task) = (sub_key.clone(), other.project.clone(), other.task.clone());
+                        let done = !other.live;
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            // A finished one opens its task (in Companies); a live one opens or
+                            // folds its steps.
+                            if done && let Some(task) = &task {
+                                this.open_task_page(&project, task, window, cx);
+                                return;
+                            }
+                            let now = !this.trace_row_open(&toggle, open);
+                            this.ch.trace_open.insert(toggle.clone(), now);
+                            cx.notify();
+                        })
+                    });
+                let mut card = chat::card(chat::CardTone::Plain, theme).py(px(6.0)).child(probed(sub_key.clone(), header));
+                if open && more {
+                    // Its latest steps, as its own trace shows them.
+                    let worktree = other.session.as_ref().and_then(|session| session.worktree.clone());
+                    let steps: Vec<AnyElement> = trace
+                        .items
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, item)| matches!(item, Item::Call { .. } | Item::Files { .. }))
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .take(3)
+                        .rev()
+                        .flat_map(|(ix, item)| self.trace_item(company, other, item, &format!("{sub_key}-{ix}"), worktree.as_deref(), theme, cx))
+                        .collect();
+                    card = card.child(Self::trace_nest(steps));
+                }
+                card.into_any_element()
+            })
+            .collect()
+    }
+
+    /// "11% context" next to a bot's name; hovering shows the tokens. None for a model whose
+    /// window Loomfox doesn't know.
+    pub(in crate::shell) fn context_pill(&self, trace: &Trace, key: &str, theme: &Theme) -> Option<AnyElement> {
+        let context = trace.context.as_ref()?;
+        let percent = context.percent()?;
+        let window = context.window?;
+        let thousands = |n: u64| if n >= 1000 { format!("{:.1}k", n as f64 / 1000.0) } else { n.to_string() };
+        let tip = format!(
+            "{} / {} tokens · input {} · cached {} · output {}",
+            thousands(context.used()),
+            thousands(window),
+            thousands(context.input),
+            thousands(context.cached),
+            thousands(context.output)
+        );
+        Some(probed(
+            format!("{key}-context"),
+            crate::ui::tooltip::Tooltip::new(SharedString::from(format!("{key}-context-tip")), tip).trigger(div()
+                .flex_none()
+                .px(px(8.0))
+                .rounded_full()
+                .border_1()
+                .border_color(theme.border)
+                .text_xs()
+                .font_features(crate::tokens::fonts::numeric())
+                .text_color(theme.muted_foreground)
+                .child(format!("{percent}% context"))),
+        ))
+    }
+
+    /// "Working for 3m · step 3 of 4" with Stop, for a live run with a trace.
+    pub(in crate::shell) fn working_card(&self, trace: &Trace, run: &DispatchView, key: &str, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let now = loomfox_core::time::now_secs();
+        let (words, step) = working_words(trace, run.started, now);
+        let stop = run.session.as_ref().and_then(|session| self.current_company()?.home.runs.iter().find(|view| view.file == session.file).cloned());
+        chat::card(chat::CardTone::Live, theme)
+            .flex()
+            .items_center()
+            .gap_3()
+            .child(chat::spin(format!("{key}-working"), theme, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .gap_1()
+                    .text_sm()
+                    .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(words))
+                    .children(step.map(|step| div().min_w_0().truncate().text_color(theme.muted_foreground).font_features(crate::tokens::fonts::numeric()).child(format!("· {step}")))),
+            )
+            .children(stop.map(|stop| {
+                probed(
+                    format!("{key}-stop"),
+                    Button::new(SharedString::from(format!("{key}-stop")), "Stop")
+                        .variant(ButtonVariant::Outline)
+                        .size(ButtonSize::Xs)
+                        .rounded_full()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.co.stop = Some(stop.clone());
+                            cx.notify();
+                        })),
+                )
+            }))
+            .into_any_element()
+    }
+
+    /// Copy under a bot's post on hover: its text to the clipboard.
+    pub(in crate::shell) fn post_copy(&self, key: &str, text: &str, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let text = text.to_string();
+        probed(
+            format!("{key}-copy"),
+            crate::ui::tooltip::Tooltip::new(SharedString::from(format!("{key}-copy-tip")), "Copy").trigger(div()
+                .id(SharedString::from(format!("{key}-copy")))
+                .flex_none()
+                .size(px(28.0))
+                .rounded(px(7.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|this| this.bg(theme.accent))
+                .child(icon(COPY).size(px(14.0)).text_color(theme.muted_foreground))
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.stop_propagation();
+                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                }))),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_commands_error_lines_are_red() {
+        let text = " ✓ cart.test.ts\n × refunds\nTests  1 failed";
+        let red: Vec<&str> = error_lines(text).into_iter().map(|range| &text[range]).collect();
+        assert_eq!(red, [" × refunds", "Tests  1 failed"]);
+        assert_eq!(error_lines("exit 1"), vec![std::ops::Range { start: 0, end: 6 }]);
+    }
+
+    #[test]
+    fn a_post_splits_at_its_fences() {
+        let text = "Here is the line:\n\n```tsx\nexport const a =\n  \"b\"\n```\nThat's it.";
+        assert_eq!(fenced(text), [
+            Piece::Words("Here is the line:".into()),
+            Piece::Code { lang: Some("tsx".into()), code: "export const a =\n  \"b\"".into() },
+            Piece::Words("That's it.".into()),
+        ]);
+        assert_eq!(fenced("```\nls"), [Piece::Code { lang: None, code: "ls".into() }]);
+        assert_eq!(fenced("no code"), [Piece::Words("no code".into())]);
+    }
+}

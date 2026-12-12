@@ -695,6 +695,7 @@ mod screenshot {
     /// - `LOOMFOX_SCREENSHOT_LOAD_DELAY=ms` holds a channel's read back that long (loading rows).
     /// - `LOOMFOX_SCREENSHOT_CHAT_BOTTOM=1` closes the channel's side panel and scrolls its
     ///   stream to the bottom, before the clicks (`=after`: after them, once the page settled).
+    /// - `LOOMFOX_SCREENSHOT_THREAD=<post id>` opens that post's thread beside the channel.
     /// - `LOOMFOX_SCREENSHOT_PENDING=text` shows your post `text` sending there (`!text`: not
     ///   sent, with Retry); nothing is posted.
     /// - `LOOMFOX_SCREENSHOT_SETUP=auto` turns first-run setup on (screenshot builds leave it off,
@@ -966,6 +967,11 @@ mod screenshot {
             let bottom = env("LOOMFOX_SCREENSHOT_CHAT_BOTTOM");
             if bottom.as_deref().is_some_and(|when| when != "after") {
                 let _ = window.update(cx, |shell, _, cx| shell.screenshot_chat_bottom(cx));
+                redraw(window, cx);
+                cx.background_executor().timer(Duration::from_millis(300)).await;
+            }
+            if let Some(post) = env("LOOMFOX_SCREENSHOT_THREAD") {
+                let _ = window.update(cx, |shell, _, cx| shell.screenshot_thread(post, cx));
                 redraw(window, cx);
                 cx.background_executor().timer(Duration::from_millis(300)).await;
             }
