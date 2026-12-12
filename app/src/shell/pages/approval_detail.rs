@@ -474,7 +474,7 @@ impl Shell {
                     cx.notify();
                 }
             }))
-            .children(file.map(|viewer| probed("approval-file-view", div().h(px(520.0)).rounded(px(8.0)).border_1().border_color(theme.border).overflow_hidden().child(viewer))))
+            .children(file.map(|viewer| probed("approval-file-view", div().h(px(520.0)).flex().flex_col().rounded(px(8.0)).border_1().border_color(theme.border).overflow_hidden().child(viewer))))
             .footer(footer)
             .into_any_element()
     }
@@ -1159,7 +1159,7 @@ impl Shell {
                             this.open_approval_file(path.clone(), window, cx)
                         }))
                     })
-                    .when(!chip.exists, |this| this.text_color(theme.muted_foreground).line_through())
+                    .when(!chip.exists, |this| this.text_color(theme.muted_foreground))
                     .child(if chip.exists { chip.name.clone() } else { format!("{} · missing", chip.name) });
                 let tip = if chip.exists { full } else { format!("{full} isn't there any more") };
                 probed(

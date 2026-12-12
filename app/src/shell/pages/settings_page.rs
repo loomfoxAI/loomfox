@@ -352,6 +352,20 @@ impl Shell {
                 .on_click(cx.listener(|this, _, window, cx| this.open_settings_section(SettingsSection::Globes, window, cx))),
             ));
         }
+        if self.company_view().is_some() && shown(&["company", "rename", "name"]) {
+            let name = self.company_view().map(|company| company.name.clone()).unwrap_or_default();
+            loomfox.push(probed(
+                "settings-company",
+                nav_row(
+                    "settings-company".into(),
+                    section == SettingsSection::Company,
+                    icon(BUILDING_2).size(px(16.0)).text_color(theme.muted_foreground).into_any_element(),
+                    "Company".into(),
+                    Some(&name),
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.open_settings_section(SettingsSection::Company, window, cx))),
+            ));
+        }
         if shown(&["setup", "command", "skill", "path", "company"]) {
             loomfox.push(probed(
                 "settings-tab-1",
@@ -442,20 +456,6 @@ impl Shell {
                         Some("profile"),
                     )
                     .on_click(cx.listener(|this, _, window, cx| this.open_settings_section(SettingsSection::You, window, cx))),
-                ));
-            }
-            if shown(&["company", "rename", "name"]) {
-                let name = self.company_view().map(|company| company.name.clone()).unwrap_or_default();
-                workers.push(probed(
-                    "settings-company",
-                    nav_row(
-                        "settings-company".into(),
-                        section == SettingsSection::Company,
-                        icon(BUILDING_2).size(px(16.0)).text_color(theme.muted_foreground).into_any_element(),
-                        "Company".into(),
-                        Some(&name),
-                    )
-                    .on_click(cx.listener(|this, _, window, cx| this.open_settings_section(SettingsSection::Company, window, cx))),
                 ));
             }
             if shown(&["hire", "new bot"]) {

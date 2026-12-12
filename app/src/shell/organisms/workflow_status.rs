@@ -20,7 +20,7 @@ use crate::shell::pages::onboarding::probed;
 use crate::shell::pages::workflows::{panel, who_label};
 use crate::shell::templates::companies::{Page, page_scroll, probed_wide};
 use crate::tokens::brand;
-use crate::tokens::icons::{CHECK, CIRCLE_HELP, ELLIPSIS, icon};
+use crate::tokens::icons::{CHECK, CIRCLE_HELP, icon};
 use crate::tokens::theme::Theme;
 use crate::ui::button::{Button, ButtonSize, ButtonVariant};
 use crate::ui::dialog::Dialog;
@@ -907,18 +907,7 @@ impl Shell {
 
     /// ⋯ on a saved workflow: Delete (with a confirm).
     fn wf_more_menu(&self, cx: &mut Context<Self>) -> AnyElement {
-        let trigger = div()
-            .id("wf-more")
-            .flex()
-            .items_center()
-            .justify_center()
-            .size(px(28.0))
-            .rounded_full()
-            .border_1()
-            .border_color(gpui::rgb(0x303032))
-            .cursor_pointer()
-            .hover(|this| this.bg(gpui::rgb(0x232326)))
-            .child(icon(ELLIPSIS).size(px(14.0)));
+        let trigger = Button::new("wf-more", "⋯").variant(ButtonVariant::Outline).size(ButtonSize::Sm).rounded_full();
         DropdownMenu::new("wf-more-menu", self.wf.menu == Some("wf-more"))
             .side(Side::Bottom)
             .align(Align::End)
@@ -972,7 +961,7 @@ impl Shell {
                     cx.notify();
                 }
             }))
-            .child(probed("wf-delete-line", div().text_sm().text_color(theme.muted_foreground).child(line)))
+            .child(probed("wf-delete-line", div().w_full().min_w_0().text_sm().text_color(theme.muted_foreground).child(line)))
             .footer(footer)
             .into_any_element()
     }
