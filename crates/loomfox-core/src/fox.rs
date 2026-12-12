@@ -81,6 +81,9 @@ pub struct NewFox {
     /// `use_user_setup = true`: its Claude Code sessions load your own Claude Code setup.
     /// False (the default): clean sessions, and no line is written.
     pub use_user_setup: bool,
+    /// `trust_folders = true`: you let its agent work in the company's channel folders
+    /// ([`crate::folder_trust`]). False (the default): no line is written.
+    pub trust_folders: bool,
     /// Linked (not copied) into the fox's `skills/`: skills from the library, so updates there
     /// show here.
     pub linked_skills: Vec<PathBuf>,
@@ -350,6 +353,10 @@ pub fn fox_toml(fox: &NewFox) -> String {
         let at = out.find("\n[portrait]").unwrap_or(out.len());
         out.insert_str(at, "use_user_setup = true\n");
     }
+    if fox.trust_folders {
+        let at = out.find("\n[portrait]").unwrap_or(out.len());
+        out.insert_str(at, "trust_folders = true\n");
+    }
     let budget: Vec<String> = [("monthly_usd", fox.budget_usd), ("per_task_usd", fox.per_task_usd)]
         .into_iter()
         .filter_map(|(key, usd)| usd.map(|usd| format!("{key} = {usd}\n")))
@@ -449,6 +456,12 @@ pub fn set_paused_reason(company: &Path, id: &str, reason: Option<&str>) -> Resu
 pub fn set_kept_paused(company: &Path, id: &str, kept: bool) -> Result<(), String> {
     let path = fox_dir(company, id)?.join("fox.toml");
     if kept { set_top_level_value(&path, "kept_paused", toml::Value::Boolean(true)) } else { remove_top_level(&path, "kept_paused") }
+}
+
+/// Sets or clears `trust_folders`: you let its agent work in the company's channel folders.
+pub fn set_trust_folders(company: &Path, id: &str, on: bool) -> Result<(), String> {
+    let path = fox_dir(company, id)?.join("fox.toml");
+    if on { set_top_level_value(&path, "trust_folders", toml::Value::Boolean(true)) } else { remove_top_level(&path, "trust_folders") }
 }
 
 /// Sets `[budget] monthly_usd`.

@@ -345,13 +345,19 @@ fn handle(state: &Shared, client: u64, sender: &Sender<Frame>, frame: Frame) {
                 .get_mut(&frame.id)
                 .filter(|session| session.active == Some(client))
                 .and_then(|session| {
-                    if session.taking == Some(client) {
+                    // Typed by a person (TAKE came first), not a terminal's answer to the program's
+                    // query (cursor position, colours, device attributes): only that answers a
+                    // trust prompt.
+                    let typed = session.taking == Some(client);
+                    if typed {
                         session.taking = None;
                         session.last_typed = Instant::now();
                         session.lane.typed();
                         session.typed_at = Some(std::time::SystemTime::now());
                     }
-                    let answered = std::mem::take(&mut session.trust_pending).then(|| session.info.meta["session"].as_str().map(PathBuf::from)).flatten();
+                    let answered = (typed && std::mem::take(&mut session.trust_pending))
+                        .then(|| session.info.meta["session"].as_str().map(PathBuf::from))
+                        .flatten();
                     session.input.clone().map(|input| (input, answered))
                 });
             if let Some((_, Some(file))) = &input {
@@ -364,14 +370,20 @@ fn handle(state: &Shared, client: u64, sender: &Sender<Frame>, frame: Frame) {
             }
         },
         kind::INJECT => {
-            let input = lock(state)
-                .sessions
-                .get_mut(&frame.id)
-                .filter(|session| session.watchers.iter().any(|(watcher, _)| *watcher == client))
-                .and_then(|session| {
-                    session.active = Some(client);
-                    session.input.clone()
-                });
+            let mut guard = lock(state);
+            let Some(session) = guard.sessions.get_mut(&frame.id).filter(|session| session.watchers.iter().any(|(watcher, _)| *watcher == client))
+            else {
+                return;
+            };
+            // Nothing Loomfox sends (mail, a first prompt) ever goes into a trust prompt: only
+            // you answer it, in the tab.
+            if session.trust_pending {
+                eprintln!("loomfox host: input for session {} held: it is at a trust prompt", frame.id);
+                return;
+            }
+            session.active = Some(client);
+            let input = session.input.clone();
+            drop(guard);
             if let Some(input) = input
                 && !input.push(frame.body)
             {
@@ -635,11 +647,14 @@ fn record_exit(state: &Shared, id: u64, exit: PtyExit, reader: std::thread::Join
     while !reader.is_finished() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
-    let (pty, session_file, skills, killed, stopping) = {
+    let (pty, session_file, skills, killed, stopping, at_trust) = {
         let mut state = lock(state);
         let stopping = state.stopping;
         let Some(session) = state.sessions.get_mut(&id) else { return };
         let killed = session.killed;
+        // Ended by itself at a trust prompt nobody answered, woken by a channel post: where.
+        let at_trust = (session.trust_pending && !killed)
+            .then(|| (session.info.meta["channel"].as_str().map(str::to_string), session.info.meta["thread"].as_str().map(str::to_string)));
         session.info.exited = Some(code);
         session.input = None;
         let exited = json!({ "code": code });
@@ -649,7 +664,7 @@ fn record_exit(state: &Shared, id: u64, exit: PtyExit, reader: std::thread::Join
         if session.killed {
             state.sessions.remove(&id);
         }
-        (pty, file, state.skills.clone(), killed, stopping)
+        (pty, file, state.skills.clone(), killed, stopping, at_trust)
     };
     // Dropping the PTY closes it (the program is already reaped).
     drop(pty);
@@ -664,6 +679,9 @@ fn record_exit(state: &Shared, id: u64, exit: PtyExit, reader: std::thread::Join
             loomfox_core::run_end::How::Exited(code)
         };
         loomfox_core::run_end::end_session(&path, how);
+        if let Some((Some(channel), Some(thread))) = &at_trust {
+            crate::summon::trust_stop_note(&path, channel, thread);
+        }
         // The session's skill plugin, if it had one, is named after its session file.
         if let Some(id) = path.file_stem() {
             loomfox_core::session_skills::remove(&skills, &id.to_string_lossy());

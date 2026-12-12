@@ -1567,7 +1567,18 @@ address and title).
     prompt says "You're in #name's folder; no code project is linked." Bots a post couldn't
     wake (paused, over budget, no agent…) share one Loomfox note in the thread that names them
     ("Mira and Nadia are paused · over budget. Reed: …", `summon::answer_all`), not one note
-    each. The header says "3 bots invited · 3 sessions": the
+    each. A channel's own folder is one Claude Code and Codex would ask to trust, and Loomfox
+    never answers that prompt (the host types nothing into a session at a trust prompt, and a
+    terminal's query replies don't count as an answer). So you give the OK in Loomfox: at hire
+    ("Let Mira's agent (Claude Code) work in this company's channel folders", `trust_folders =
+    true` in `fox.toml`), or with Allow on the one note "Kit, Ren and Sora need your OK to work
+    in #name's folder" (`Post::needs_ok`, `summon::allow`, `loomfox channel allow`), which
+    wakes them for that post. Claude Code has no per-launch way, so Loomfox writes one key per
+    channel folder in `~/.claude.json` (`projects["<folder>"].hasTrustDialogAccepted`,
+    `folder_trust::trust_claude`: every other byte kept, written in one rename, never made if
+    missing), at the OK, for each channel made later, and again before a wake if Claude Code
+    dropped it; Codex gets `-c projects={…trusted}` for the folder. A run that still stops at
+    the prompt leaves one note in its thread, not an "exit 1" card each. The header says "3 bots invited · 3 sessions": the
     members, and the runs that worked here. Not built (no data): reactions, attachments and
     "joined" system lines; a question card for a session that stops on a permission prompt
     (only questions asked into the channel get one).

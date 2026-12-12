@@ -60,7 +60,9 @@ pub fn is_asking(detail: &str) -> bool {
 /// under a selection marker, "Enter to confirm", or "Do you want…" over numbered options. Only the
 /// bottom of the screen counts, so a numbered list in an answer above doesn't.
 pub fn shows_choice(screen: &str) -> bool {
-    let lines: Vec<&str> = screen.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+    // A boxed dialog's frame (`│ ❯ 1. Yes`) isn't part of its lines.
+    let frame: &[char] = &['│', '┃', '║', '╭', '╮', '╰', '╯', '─', '━', '|', ' '];
+    let lines: Vec<&str> = screen.lines().map(|line| line.trim_matches(frame).trim()).filter(|line| !line.is_empty()).collect();
     let bottom = &lines[lines.len().saturating_sub(14)..];
     let numbered = |line: &str| {
         let rest = line.trim_start_matches(['❯', '›', '>', ' ']);
@@ -507,6 +509,8 @@ mod tests {
         let answer = "⏺ Next steps:\n  1. Add the line\n  2. Commit it\n\n────\n❯ \n────\n  ⏵⏵ auto mode on\n";
         assert!(!shows_choice(answer));
         assert!(!shows_choice(""));
+        // Claude Code's trust prompt, drawn in a box with no "Enter to confirm".
+        assert!(shows_choice("╭──────────────╮\n│ Quick safety check │\n│ ❯ 1. Yes, I trust this folder │\n│   2. No, exit │\n╰──────────────╯\n"));
         // Codex's dialogs.
         assert!(shows_choice("  Trust this folder?\n› 1. Trust and continue\n  2. Back to Agent Command Center\n  enter continue · esc back\n"));
         assert!(!shows_choice("• Done: added the line.\n\n› Ask Codex to do anything\n  gpt-6-luna · 100% left\n"));

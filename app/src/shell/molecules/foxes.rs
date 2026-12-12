@@ -260,6 +260,16 @@ impl Shell {
                 loomfox_core::worker::add_connector(&company_path, loomfox_core::worker::Connector::from_entry(entry, false))?;
             }
             fox::create_fox(&company_path, &new)?;
+            // Your OK at hire: its agent's trust for every channel folder there is now.
+            if new.trust_folders
+                && let Some(claude_json) = loomfox_core::folder_trust::user_claude_json()
+            {
+                // The bot is hired either way, and its grant is kept: the key is written again
+                // before its first wake.
+                if let Err(error) = loomfox_core::folder_trust::grant(&company_path, &new.id, &claude_json) {
+                    eprintln!("loomfox: {error}");
+                }
+            }
             let companies = data::load(root);
             let git = data::statuses(&companies);
             Ok::<_, String>((companies, git))

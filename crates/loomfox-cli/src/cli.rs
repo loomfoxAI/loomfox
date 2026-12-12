@@ -394,6 +394,10 @@ pub enum FoxCommand {
         /// channel whose post woke this run, if one did.
         #[arg(long)]
         channel: Option<String>,
+        /// Let its agent (Claude Code, Codex) work in this company's channel folders without
+        /// asking to trust them. Only you can give this; a bot's hire request can't.
+        #[arg(long)]
+        trust_folders: bool,
     },
     /// Give a bot skills, or take them away.
     Skill {
@@ -924,6 +928,13 @@ pub enum ChannelCommand {
         /// at most 4). The post then calls them, whether or not it @-mentions them.
         #[arg(long = "choice", value_name = "ANSWER")]
         choices: Vec<String>,
+    },
+    /// Allow the bots a Loomfox note asks your OK for to work in the company's channel folders,
+    /// and wake them for the post they were called for. Only you can allow this.
+    Allow {
+        name: String,
+        /// The note's id (it says "… need your OK to work in #name's folder").
+        note: String,
     },
 }
 

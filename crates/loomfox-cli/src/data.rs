@@ -457,7 +457,10 @@ pub fn fox(global: &Global, command: FoxCommand) -> Result<Out> {
             text.push_str(&format!("Folder: {}\n", fox.path.display()));
             Ok(Out::new(text, value))
         },
-        FoxCommand::Create { name, role, reports_to, portrait, why, skills, connectors, budget_usd, channel } => {
+        FoxCommand::Create { name, role, reports_to, portrait, why, skills, connectors, budget_usd, channel, trust_folders } => {
+            if trust_folders {
+                crate::approval::refuse_agents("Only you can let a bot's agent work in the company's folders.")?;
+            }
             let others: Vec<String> = here.foxes().into_iter().map(|fox| fox.name).collect();
             let name = fox::validate_display_name(&name, &others)?;
             if reports_to != fox::GOD {
@@ -497,6 +500,13 @@ pub fn fox(global: &Global, command: FoxCommand) -> Result<Out> {
                 return crate::approval::request_hire(&here, &session, new, why, budget_usd, channel);
             }
             fox::create_fox(&here.company.path, &new)?;
+            // The bot is hired either way, and its grant is kept: the key is written again before
+            // its first wake.
+            if trust_folders
+                && let Err(error) = loomfox_core::folder_trust::grant(&here.company.path, &id, &loomfox_core::folder_trust::user_claude_json().unwrap_or_default())
+            {
+                eprintln!("loomfox: {error}");
+            }
             let made = here.fox(&id)?;
             Ok(Out::new(format!("Created bot {name} ({id})."), fox_json(&here, &made)))
         },

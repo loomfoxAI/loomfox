@@ -161,6 +161,17 @@ pub struct Post {
     /// where the run was called; the app shows a run's changes as one card ([`skills_changed`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skills: Option<SkillChange>,
+    /// Loomfox's note that these bots need your OK before their agents work in the channel's
+    /// own folder; Allow grants it ([`crate::folder_trust::grant`]) and wakes them for `post`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs_ok: Option<NeedsOk>,
+}
+
+/// Bots waiting for your OK to work in a channel's folder, and the post they were called for.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NeedsOk {
+    pub post: String,
+    pub bots: Vec<String>,
 }
 
 /// Skills given to (or taken from) one bot, or the company's library (`to` = [`COMPANY_LIBRARY`]).
@@ -772,6 +783,7 @@ fn post_full(
             _ => None,
         },
         skills: None,
+        needs_ok: None,
     };
     append(channel, &post)?;
     let answer_in = thread.clone().unwrap_or_else(|| post.id.clone());
@@ -879,6 +891,7 @@ pub fn note_to_self(company: &Company, text: &str, live: Live) -> Result<Posted,
         choices: Vec::new(),
         run: None,
         skills: None,
+        needs_ok: None,
     };
     append(&channel, &post)?;
     let calls = called
@@ -906,6 +919,11 @@ pub fn note_to_self(company: &Company, text: &str, live: Live) -> Result<Posted,
 
 /// A note from Loomfox in a channel's thread (why a worker wasn't woken, …).
 pub fn note(channel: &Channel, thread: &str, text: &str) -> Result<Post, String> {
+    note_with(channel, thread, text, None)
+}
+
+/// [`note`], asking for your OK for `needs_ok`'s bots (Allow).
+pub fn note_with(channel: &Channel, thread: &str, text: &str, needs_ok: Option<NeedsOk>) -> Result<Post, String> {
     let post = Post {
         id: new_id(),
         ts: crate::time::rfc3339(std::time::SystemTime::now()),
@@ -921,6 +939,7 @@ pub fn note(channel: &Channel, thread: &str, text: &str) -> Result<Post, String>
         choices: Vec::new(),
         run: None,
         skills: None,
+        needs_ok,
     };
     append(channel, &post)?;
     Ok(post)

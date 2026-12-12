@@ -14,7 +14,8 @@ use std::time::Duration;
 
 use loomfox_agents::catalog::{self, AgentSpec};
 use loomfox_agents::session::SessionFile;
-use loomfox_core::agents::AgentsFile;
+use loomfox_core::agents::{AgentsFile, FolderTrust};
+use loomfox_core::folder_trust;
 use loomfox_core::channel::{self, Channel, Post};
 use loomfox_core::project::ProjectKind;
 use loomfox_core::{Company, Project, dispatch};
@@ -65,6 +66,31 @@ pub fn project_for(company: &Company, channel: &Channel) -> Project {
     }
 }
 
+/// What a run of `worker` in `place` needs so its agent starts without a trust prompt, which
+/// Loomfox never answers. A project's run: nothing new (its folder is trusted as before). A run
+/// in a channel's own folder: Claude Code's record of it written ([`folder_trust::trust_claude`],
+/// checked again before every wake, as Claude Code rewrites its file), or Codex's arguments for
+/// it; both only once you let this bot's agent work in the company's channel folders, at hire
+/// or with Allow. Without that, [`Why::NeedsOk`]. Returns arguments to put first.
+fn trust_for(claude_json: &Path, company: &Company, place: &Project, worker: &str, spec: &AgentSpec) -> Result<Vec<String>, Why> {
+    if !place.id.is_empty() {
+        return Ok(Vec::new());
+    }
+    let granted = company.foxes().iter().any(|fox| fox.id == worker && fox.trust_folders);
+    match spec.caps.folder_trust {
+        FolderTrust::ClaudeJson if folder_trust::claude_trusted(claude_json, &place.path) => Ok(Vec::new()),
+        FolderTrust::ClaudeJson if !granted => Err(Why::NeedsOk),
+        // No `.claude.json` at all: Claude Code has never run here, and nothing is made for it.
+        FolderTrust::ClaudeJson => folder_trust::trust_claude(claude_json, &place.path).map(|_| Vec::new()).map_err(Why::Other),
+        FolderTrust::CodexConfig if !granted => Err(Why::NeedsOk),
+        FolderTrust::CodexConfig => {
+            let dir = loomfox_core::platform::real_path(&place.path).unwrap_or_else(|_| place.path.clone());
+            Ok(loomfox_core::worker::codex_trust_for(&[dir]))
+        },
+        FolderTrust::None => Ok(Vec::new()),
+    }
+}
+
 /// Why a worker can't be woken, in words that don't name it, so the bots one post couldn't
 /// wake for the same reason share one line ([`note_line`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -74,6 +100,9 @@ pub enum Why {
     NotHired,
     Paused,
     OverBudget,
+    /// Its agent would ask to trust the channel's folder, and you haven't let it work there
+    /// ([`loomfox_core::folder_trust`]): the thread asks you (Allow), and nothing is started.
+    NeedsOk,
     /// Anything else: its agent, the session host, …
     Other(String),
 }
@@ -110,6 +139,7 @@ fn group_line(who: &[String], why: &Why) -> String {
         Why::NotHired => format!("{} {isnt} hired yet", names(who)),
         Why::Paused => format!("{} {is} paused", names(who)),
         Why::OverBudget => format!("{} {is} paused · over budget", names(who)),
+        Why::NeedsOk => format!("{} {} your OK to work in this channel's folder", names(who), if many { "need" } else { "needs" }),
         Why::Other(text) => format!("{}: {}", names(who), text.trim().trim_end_matches('.')),
     }
 }
@@ -176,6 +206,7 @@ pub fn wake(host: &Arc<Host>, company: &Company, channel: &Channel, post: &Post,
         by: Some(loomfox_core::fox::GOD.to_string()),
         goal: channel.goal,
         channel: Some(&channel.name),
+        thread: Some(post.thread.clone().unwrap_or_else(|| post.id.clone())),
     })
 }
 
@@ -191,13 +222,15 @@ pub struct Start<'a> {
     pub goal: Option<u32>,
     /// The channel whose post woke it.
     pub channel: Option<&'a str>,
+    /// The thread of that post, where Loomfox says why the run stopped short.
+    pub thread: Option<String>,
 }
 
 /// Starts a worker's run, as every launch does: the worker's model, instructions and skills
 /// before the prompt, a dispatch record, Loomfox's hooks and env. Returns the run's number, or
 /// why it couldn't start (nothing is left running or recorded as live).
 pub fn start(host: &Arc<Host>, company: &Company, spec: AgentSpec, start: Start) -> Result<u32, String> {
-    let Start { project, worker, prompt, task, by, goal, channel } = start;
+    let Start { project, worker, prompt, task, by, goal, channel, thread } = start;
     let folder: PathBuf = match task {
         Some(task) => task.dir.clone(),
         None if project.kind == ProjectKind::Code => project.repo().ok_or_else(|| format!("{} has no repository.", project.name))?,
@@ -271,6 +304,9 @@ pub fn start(host: &Arc<Host>, company: &Company, spec: AgentSpec, start: Start)
     if let Some(channel) = channel {
         meta["channel"] = channel.to_string().into();
     }
+    if let Some(thread) = thread {
+        meta["thread"] = thread.into();
+    }
     let info = match host.spawn(&plan.spec, GridSize::default(), meta) {
         Ok((_terminal, info)) => info,
         Err(error) => return fail(run, format!("Could not start {}: {error}", spec.name)),
@@ -315,6 +351,7 @@ pub fn step(
             by: Some(loomfox_core::fox::GOD.to_string()),
             goal: found.goal,
             channel: None,
+            thread: None,
         })
     })();
     match started {
@@ -366,13 +403,14 @@ pub enum Woken {
     Waiting(String),
 }
 
-/// What came of waking the workers a post called: each one's [`Woken`], and the one note
-/// posted in the thread for those that couldn't be woken (also what the composer and the CLI
-/// show).
+/// What came of waking the workers a post called: each one's [`Woken`], and the notes posted
+/// in the thread for those that couldn't be woken (also what the composer and the CLI show):
+/// one for those waiting on your OK to work in the channel's folder (with Allow), one for the
+/// rest.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Answered {
     pub each: Vec<(String, Woken)>,
-    pub note: Option<String>,
+    pub notes: Vec<String>,
 }
 
 /// Wakes `worker` for your mention in `post`; see [`answer_all`].
@@ -383,14 +421,18 @@ pub fn answer(
     channel: &Channel,
     post: &Post,
     worker: &str,
+    claude_json: &Path,
 ) -> Woken {
-    answer_all(host, globe, company, channel, post, &[worker.to_string()]).each.remove(0).1
+    answer_all(host, globe, company, channel, post, &[worker.to_string()], claude_json).each.remove(0).1
 }
 
 /// Wakes each of `workers` for your post, or, for one that can't be (paused, over budget, no
 /// agent, no session host), leaves the post as a message for its next run. Those that couldn't
-/// be woken get one note in the thread that names them all, not one note each. `host` is asked
-/// for the session host only once a worker can be woken, and at most once.
+/// be woken get one note in the thread that names them all, not one note each. Bots whose agent
+/// would ask to trust the channel's folder, which you haven't allowed, get one note of their own
+/// asking for your OK ([`allow`] wakes them for the post), and no message. `host` is asked for
+/// the session host only once a worker can be woken, and at most once. `claude_json` is Claude
+/// Code's state file ([`folder_trust::claude_json`]).
 pub fn answer_all(
     host: impl FnOnce() -> Result<Arc<Host>, String>,
     globe: &Path,
@@ -398,11 +440,26 @@ pub fn answer_all(
     channel: &Channel,
     post: &Post,
     workers: &[String],
+    claude_json: &Path,
 ) -> Answered {
     let mut host = Some(host);
     let mut got: Option<Result<Arc<Host>, String>> = None;
     let mut each = Vec::new();
     let mut refused = Vec::new();
+    let mut waiting_ok: Vec<(String, String)> = Vec::new();
+    let place = project_for(company, channel);
+    // Claude Code's trust is the folder's, not one bot's: when you let any of these bots work
+    // here, it is written first, so who is asked doesn't hang on the order they are called in.
+    if place.id.is_empty()
+        && !folder_trust::claude_trusted(claude_json, &place.path)
+        && workers.iter().any(|worker| {
+            why_not(company, worker).is_none()
+                && company.foxes().iter().any(|fox| fox.id == *worker && fox.trust_folders)
+                && agent_of(globe, company, worker).is_ok_and(|spec| spec.caps.folder_trust == FolderTrust::ClaudeJson)
+        })
+    {
+        let _ = folder_trust::trust_claude(claude_json, &place.path);
+    }
     for worker in workers {
         // The checks that need no session host come first, so a refusal never starts one.
         let started = (|| {
@@ -410,7 +467,9 @@ pub fn answer_all(
                 return Err(refusal);
             }
             let refuse = |why| Refusal { name: name_of(company, worker), why };
-            let spec = agent_of(globe, company, worker).map_err(refuse)?;
+            let mut spec = agent_of(globe, company, worker).map_err(refuse)?;
+            let first = trust_for(claude_json, company, &place, worker, &spec).map_err(refuse)?;
+            spec.args.splice(0..0, first);
             if got.is_none() {
                 got = host.take().map(|host| host());
             }
@@ -423,6 +482,11 @@ pub fn answer_all(
         })();
         match started {
             Ok(n) => each.push((worker.clone(), Woken::Started(n))),
+            // Waits for Allow, which wakes it for this post: no message too.
+            Err(refusal) if refusal.why == Why::NeedsOk => {
+                each.push((worker.clone(), Woken::Waiting(refusal.line())));
+                waiting_ok.push((worker.clone(), refusal.name));
+            },
             Err(refusal) => {
                 leave_message(company, channel, post, worker);
                 each.push((worker.clone(), Woken::Waiting(refusal.line())));
@@ -430,12 +494,68 @@ pub fn answer_all(
             },
         }
     }
-    let note = note_line(&refused);
-    if let Some(text) = &note {
-        let thread = post.thread.clone().unwrap_or_else(|| post.id.clone());
-        let _ = channel::note(channel, &thread, text);
+    let thread = post.thread.clone().unwrap_or_else(|| post.id.clone());
+    let mut notes = Vec::new();
+    if !waiting_ok.is_empty() {
+        let who: Vec<String> = waiting_ok.iter().map(|(_, name)| name.clone()).collect();
+        let text = ok_line(&who, &channel.name);
+        let ask = channel::NeedsOk { post: post.id.clone(), bots: waiting_ok.into_iter().map(|(id, _)| id).collect() };
+        let _ = channel::note_with(channel, &thread, &text, Some(ask));
+        notes.push(text);
     }
-    Answered { each, note }
+    if let Some(text) = note_line(&refused) {
+        let _ = channel::note(channel, &thread, &text);
+        notes.push(text);
+    }
+    Answered { each, notes }
+}
+
+/// The note asking for your OK: "Mira and Nadia need your OK to work in #contribution's folder".
+pub fn ok_line(names_of_bots: &[String], channel: &str) -> String {
+    let verb = if names_of_bots.len() > 1 { "need" } else { "needs" };
+    format!("{} {verb} your OK to work in #{channel}'s folder.", names(names_of_bots))
+}
+
+/// You pressed Allow on `note` (a note asking for your OK): each of its bots may now work in the
+/// company's channel folders ([`folder_trust::grant`]), and they are woken for the post they were
+/// called for. Refused for a note that asks nothing, or whose post is gone.
+pub fn allow(
+    host: impl FnOnce() -> Result<Arc<Host>, String>,
+    globe: &Path,
+    company: &Company,
+    channel: &Channel,
+    note: &Post,
+    claude_json: &Path,
+) -> Result<Answered, String> {
+    let ask = note.needs_ok.as_ref().ok_or("That note doesn't ask for your OK.")?;
+    // Allowed already (a second click, or Allow run twice): they were woken then.
+    if ask.bots.iter().all(|bot| company.foxes().iter().any(|fox| fox.id == *bot && fox.trust_folders)) {
+        return Err("Already allowed.".into());
+    }
+    let post = channel::posts(channel).into_iter().find(|item| item.id == ask.post).ok_or("The post it was for is gone.")?;
+    for bot in &ask.bots {
+        folder_trust::grant(&company.path, bot, claude_json)?;
+    }
+    let company = Company::open(&company.path).ok_or("The company's folder is gone.")?;
+    Ok(answer_all(host, globe, &company, channel, &post, &ask.bots, claude_json))
+}
+
+/// A channel run ended by itself at its agent's trust prompt (nobody answered it, and Loomfox
+/// never does): one note in its thread says so, however many of the thread's runs it stopped.
+pub fn trust_stop_note(session_file: &Path, channel: &str, thread: &str) {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // `{company}/channels/{name}/sessions/…` or `{company}/projects/{id}/sessions/…`.
+    let Some(company) = session_file.ancestors().find(|dir| dir.join("company.toml").is_file()) else { return };
+    let Some(channel) = channel::get(company, channel) else { return };
+    let text = format!(
+        "A bot woken here stopped at its agent's prompt to trust #{}'s folder, so it didn't answer. Loomfox never answers that prompt: post again to try once more.",
+        channel.name
+    );
+    let _held = ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if channel::posts(&channel).iter().any(|post| post.by == channel::LOOMFOX && post.thread.as_deref() == Some(thread) && post.text == text) {
+        return;
+    }
+    let _ = channel::note(&channel, thread, &text);
 }
 
 /// `post` as a message to `worker`'s next run, with how to answer in the channel.
@@ -621,7 +741,7 @@ mod tests {
         let posted = channel::post(&company, &channel, &Sender::You, "@wren the shop page?", None, &[]).unwrap();
         // A host folder that doesn't exist: a refusal never gets as far as starting one.
         let nowhere = tmp.path().join("no-host");
-        let woken = answer(|| host_in(&nowhere), tmp.path(), &company, &channel, &posted.post, "wren");
+        let woken = answer(|| host_in(&nowhere), tmp.path(), &company, &channel, &posted.post, "wren", &tmp.path().join(".claude.json"));
         assert_eq!(woken, Woken::Waiting("Wren is paused · over budget".into()));
         assert!(!nowhere.exists());
         let mail = loomfox_core::mail::waiting(&company.path, &loomfox_core::mail::Mailbox::Worker("wren".into()));
@@ -632,6 +752,77 @@ mod tests {
         assert_eq!(note.thread.as_deref(), Some(posted.post.id.as_str()));
         assert_eq!(note.text, "Wren is paused · over budget. They'll see it on their next run.");
         assert_eq!(waiting_line("Wren is paused."), "Wren is paused. They'll see it on their next run.");
+    }
+
+    #[test]
+    fn bots_whose_agent_would_ask_to_trust_the_channels_folder_wait_for_your_ok_in_one_note() {
+        let (tmp, _host, company) = fixture();
+        for (id, agent) in [("mira", "claude"), ("nadia", "codex"), ("reed2", "claude")] {
+            let fox = company.path.join("foxes").join(id);
+            std::fs::create_dir_all(&fox).unwrap();
+            let name = format!("{}{}", id[..1].to_uppercase(), &id[1..]);
+            std::fs::write(fox.join("fox.toml"), format!("name = \"{name}\"\nreports_to = \"GOD\"\nagent = \"{agent}\"\n")).unwrap();
+        }
+        let company = Company::open(&company.path).unwrap();
+        let channel = channel::create(&company.path, &NewChannel { name: "contribution".into(), ..Default::default() }).unwrap();
+        let posted = channel::post(&company, &channel, &Sender::You, "hi everyone", None, &[]).unwrap();
+        let before = channel::posts(&channel).len();
+        let claude_json = tmp.path().join(".claude.json");
+        std::fs::write(&claude_json, "{\"numStartups\": 3}").unwrap();
+        let nowhere = tmp.path().join("no-host");
+        let workers: Vec<String> = ["mira", "nadia", "reed2"].map(String::from).to_vec();
+        let answered = answer_all(|| host_in(&nowhere), tmp.path(), &company, &channel, &posted.post, &workers, &claude_json);
+        let line = "Mira, Nadia and Reed2 need your OK to work in #contribution's folder.";
+        assert_eq!(answered.notes, [line]);
+        let notes: Vec<Post> = channel::posts(&channel).into_iter().skip(before).collect();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert_eq!(notes[0].needs_ok, Some(channel::NeedsOk { post: posted.post.id.clone(), bots: workers.clone() }));
+        assert_eq!(notes[0].thread.as_deref(), Some(posted.post.id.as_str()));
+        // Nothing started, nothing written for them, and no mail: Allow wakes them for this post.
+        assert!(!nowhere.exists());
+        assert_eq!(std::fs::read_to_string(&claude_json).unwrap(), "{\"numStartups\": 3}");
+        for id in &workers {
+            assert!(loomfox_core::mail::waiting(&company.path, &loomfox_core::mail::Mailbox::Worker(id.clone())).is_empty());
+        }
+        // A project's channel is as before: no OK asked.
+        let specs = loomfox_agents::catalog::builtins();
+        let spec = |id: &str| specs.iter().find(|spec| spec.id == id).unwrap().clone();
+        let shop = company.projects().into_iter().find(|project| project.id == "shop").unwrap();
+        assert_eq!(trust_for(&claude_json, &company, &shop, "mira", &spec("claude")), Ok(Vec::new()));
+        // Once you allowed it: Claude Code's record is written for the folder, Codex gets its
+        // arguments for it, and nothing else in the file changes.
+        let place = project_for(&company, &channel);
+        for id in ["mira", "nadia"] {
+            loomfox_core::fox::set_trust_folders(&company.path, id, true).unwrap();
+        }
+        let company = Company::open(&company.path).unwrap();
+        assert_eq!(trust_for(&claude_json, &company, &place, "mira", &spec("claude")), Ok(Vec::new()));
+        assert!(folder_trust::claude_trusted(&claude_json, &channel.dir));
+        let text = std::fs::read_to_string(&claude_json).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&text).unwrap()["numStartups"], 3);
+        let codex = trust_for(&claude_json, &company, &place, "nadia", &spec("codex")).unwrap();
+        assert_eq!(codex[0], "-c");
+        assert!(codex[1].contains("contribution") && codex[1].contains("trust_level = \"trusted\""), "{codex:?}");
+        // Claude Code dropped the record (it rewrites its file): written again before the wake.
+        std::fs::write(&claude_json, "{\"numStartups\": 4}").unwrap();
+        assert_eq!(trust_for(&claude_json, &company, &place, "mira", &spec("claude")), Ok(Vec::new()));
+        assert!(folder_trust::claude_trusted(&claude_json, &channel.dir));
+        // Reed2 still has no OK.
+        assert_eq!(trust_for(&claude_json, &company, &place, "reed2", &spec("codex")), Err(Why::NeedsOk));
+    }
+
+    #[test]
+    fn a_run_stopped_at_a_trust_prompt_leaves_one_note_in_its_thread() {
+        let (_tmp, _host, company) = fixture();
+        let channel = channel::create(&company.path, &NewChannel { name: "contribution".into(), ..Default::default() }).unwrap();
+        let posted = channel::post(&company, &channel, &Sender::You, "hi everyone", None, &[]).unwrap();
+        let file = channel.dir.join("sessions/one.jsonl");
+        for _ in 0..4 {
+            trust_stop_note(&file, "contribution", &posted.post.id);
+        }
+        let notes: Vec<Post> = channel::posts(&channel).into_iter().filter(|post| post.by == channel::LOOMFOX).collect();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].text.contains("stopped at its agent's prompt to trust #contribution's folder"), "{}", notes[0].text);
     }
 
     #[test]
@@ -648,9 +839,9 @@ mod tests {
         let before = channel::posts(&channel).len();
         let nowhere = tmp.path().join("no-host");
         let workers: Vec<String> = ["mira", "wren", "nadia", "theo"].map(String::from).to_vec();
-        let answered = answer_all(|| host_in(&nowhere), tmp.path(), &company, &channel, &posted.post, &workers);
+        let answered = answer_all(|| host_in(&nowhere), tmp.path(), &company, &channel, &posted.post, &workers, &tmp.path().join(".claude.json"));
         let line = "Mira and Wren are paused · over budget. Nadia is paused. Theo: nope isn't set up in Settings › Agents. They'll see it on their next run.";
-        assert_eq!(answered.note.as_deref(), Some(line));
+        assert_eq!(answered.notes, [line]);
         assert_eq!(answered.each[3], ("theo".to_string(), Woken::Waiting("Theo: nope isn't set up in Settings › Agents".into())));
         let notes: Vec<Post> = channel::posts(&channel).into_iter().skip(before).collect();
         assert_eq!(notes.len(), 1, "one note for the post, not one per bot: {notes:?}");
@@ -684,7 +875,7 @@ mod tests {
         let sleeper = AgentSpec { args: vec!["-c".into(), "sleep 30".into()], ..stub() };
         let home = company.projects().into_iter().find(|candidate| candidate.id == project).unwrap();
         let found = loomfox_core::task::start(&home, &loomfox_core::orchestrate::find_task(&home, &[], &task).unwrap()).unwrap();
-        let start_with = Start { project: &home, worker: &worker, prompt, task: Some(&found), by: None, goal: None, channel: None };
+        let start_with = Start { project: &home, worker: &worker, prompt, task: Some(&found), by: None, goal: None, channel: None, thread: None };
         let n = start(&host, &company, sleeper, start_with).unwrap();
         workflow_run::record_dispatch(&mut run, n).unwrap();
         let file = dispatch::get(&company, n).unwrap().session_file;

@@ -749,5 +749,36 @@ mod tests {
             // Scanning the whole saved output after every read took over 8 s here.
             assert!(started.elapsed() < Duration::from_secs(4), "seen after {:?}", started.elapsed());
         }
+
+        #[test]
+        fn nothing_but_your_typing_reaches_or_answers_a_trust_prompt() {
+            let (tmp, dir) = host();
+            let app = connect(&dir);
+            let record = tmp.path().join("s.jsonl");
+            std::fs::write(&record, "").unwrap();
+            let got = tmp.path().join("got");
+            // A stand-in Claude Code at its trust prompt: whatever reaches it is kept.
+            let script = format!(
+                "printf ' Quick safety check\r\n \x1b[36m❯\x1b[0m 1. Yes, I trust this folder\r\n   2. No, exit\r\n'; \
+                 while read line; do echo \"$line\" >> '{}'; echo got-$line; done",
+                got.display()
+            );
+            let (spec, meta) = sh(&script, json!({ "session": record.to_string_lossy() }));
+            let (terminal, info) = app.spawn(&spec, GridSize::default(), meta).unwrap();
+            wait_for("Needs you for the trust prompt", || std::fs::read_to_string(&record).unwrap_or_default().contains(server::TRUST_DETAIL));
+            // The terminal's own answer to a query (a cursor report) is not you answering, and
+            // Loomfox's mail is held: neither types into the prompt.
+            app.send_input_for_test(info.id, b"\x1b[1;1R");
+            app.inject(info.id, b"\x1b[200~hi everyone\x1b[201~\r").unwrap();
+            app.list().unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(!std::fs::read_to_string(&got).unwrap_or_default().contains("hi everyone"), "mail went into the prompt");
+            assert!(!std::fs::read_to_string(&record).unwrap().contains("trust answered"), "a query reply answered the prompt");
+            // You type in the tab: that answers it.
+            terminal.write(b"1\r".to_vec());
+            wait_for("your answer", || screen(&terminal).contains("got-"));
+            wait_for("answered", || std::fs::read_to_string(&record).unwrap_or_default().contains("trust answered"));
+            terminal.kill();
+        }
     }
 }

@@ -1447,12 +1447,13 @@ impl Shell {
                 let host = || crate::host::shared().ok_or_else(|| "The session host isn't running".to_string());
                 // Those that can't be woken get the post as mail, and one note in the thread
                 // says why for all of them; it is shown under the composer too.
-                let answered = summon::answer_all(host, &globe, &company, &item, &posted.post, &wake);
+                let claude_json = loomfox_core::folder_trust::user_claude_json().unwrap_or_default();
+                let answered = summon::answer_all(host, &globe, &company, &item, &posted.post, &wake, &claude_json);
                 woke.extend(answered.each.into_iter().filter_map(|(worker, woken)| match woken {
                     Woken::Started(n) => Some((worker, n)),
                     Woken::Waiting(_) => None,
                 }));
-                failed.extend(answered.note);
+                failed.extend(answered.notes);
             }
             // A post to every bot can fail the same way for each: say it once.
             let mut seen = std::collections::HashSet::new();
@@ -1516,6 +1517,62 @@ impl Shell {
                         this.ch.notice = Some(error);
                     },
                 }
+                this.load_channel(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// You pressed Allow on Loomfox's note asking your OK for bots to work in this channel's own
+    /// folder: they may from now on ([`loomfox_core::folder_trust::grant`]), and they wake for the
+    /// post they were called for, as if it had just been sent.
+    fn allow_bots(&mut self, note: Post, cx: &mut Context<Self>) {
+        let (Some(company), Some(key)) = (self.current_company(), self.shown_key()) else { return };
+        let (company_path, globe) = (company.path.clone(), company.globe.clone());
+        let job = cx.background_executor().spawn(async move {
+            let company = loomfox_core::Company::open(&company_path).ok_or("The company's folder is gone.")?;
+            let item = channel::get(&company_path, &key).ok_or_else(|| format!("#{key} is gone."))?;
+            let host = || crate::host::shared().ok_or_else(|| "The session host isn't running".to_string());
+            let claude_json = loomfox_core::folder_trust::user_claude_json().ok_or("No home folder.")?;
+            let answered = summon::allow(host, &globe, &company, &item, &note, &claude_json)?;
+            let woke: Vec<(String, u32)> = answered
+                .each
+                .into_iter()
+                .filter_map(|(worker, woken)| match woken {
+                    Woken::Started(n) => Some((worker, n)),
+                    Woken::Waiting(_) => None,
+                })
+                .collect();
+            Ok::<_, String>((key, note, woke, answered.notes))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok((key, note, woke, notes)) => {
+                        let (post, thread) = match &note.needs_ok {
+                            Some(ask) => (ask.post.clone(), note.thread.clone().unwrap_or_else(|| ask.post.clone())),
+                            None => (note.id.clone(), note.id.clone()),
+                        };
+                        for (worker, n) in woke {
+                            this.ch.reading.push(Reading {
+                                channel: key.clone(),
+                                post: post.clone(),
+                                thread: thread.clone(),
+                                worker,
+                                n,
+                                since: loomfox_core::time::now_secs(),
+                                talking: false,
+                                session: None,
+                            });
+                        }
+                        this.tick_while_live(cx);
+                        this.ch.notice = (!notes.is_empty()).then(|| notes.join(" "));
+                    },
+                    Err(error) => this.ch.notice = Some(error),
+                }
+                this.reload(cx);
                 this.load_channel(cx);
                 cx.notify();
             });
@@ -1684,6 +1741,12 @@ impl Shell {
         };
         match channel::create(&path, &new) {
             Ok(made) => {
+                // Bots you let work in the company's channel folders may work in this one too.
+                if let (Some(company), Some(claude_json)) = (loomfox_core::Company::open(&path), loomfox_core::folder_trust::user_claude_json())
+                    && let Err(error) = loomfox_core::folder_trust::channel_created(&company, &made, &claude_json)
+                {
+                    eprintln!("loomfox: {error}");
+                }
                 self.ch.new = None;
                 self.reload(cx);
                 self.open_channel(&made.name, cx);
@@ -3616,6 +3679,54 @@ impl Shell {
     ) -> AnyElement {
         let when = loomfox_core::time::parse_rfc3339(&post.ts).unwrap_or(0);
         if post.by == channel::LOOMFOX {
+            // A note asking your OK for bots to work in the channel's folder: a card with Allow,
+            // until each of them has it; then the note, marked Allowed.
+            let ask = post.needs_ok.as_ref();
+            let granted = ask.is_some_and(|ask| ask.bots.iter().all(|bot| company.profile(bot).is_some_and(|fox| fox.trust_folders)));
+            if ask.is_some() && !granted {
+                let note = post.clone();
+                return probed(
+                    format!("ch-allow-card-{ix}"),
+                    div().w_full().min_w_0().pl(px(40.0)).child(
+                        chat::card(CardTone::Attention, theme)
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(div().text_sm().child(selectable_text::text(
+                                &self.ch.select,
+                                format!("post-{}", post.id),
+                                StyledText::new(SharedString::from(post.text.clone())),
+                            )))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("Allow lets their agents work in this company's channel folders from now on."),
+                                    )
+                                    .child(probed(
+                                        format!("ch-allow-{ix}"),
+                                        Button::new(SharedString::from(format!("ch-allow-{ix}")), "Allow")
+                                            .variant(ButtonVariant::Default)
+                                            .size(ButtonSize::Sm)
+                                            .rounded_full()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.allow_bots(note.clone(), cx);
+                                            })),
+                                    )),
+                            ),
+                    ),
+                )
+                .into_any_element();
+            }
+            let allow = granted.then(|| div().flex_none().child("Allowed"));
             return div()
                 .flex()
                 .items_center()
@@ -3629,6 +3740,7 @@ impl Shell {
                     format!("post-{}", post.id),
                     StyledText::new(SharedString::from(format!("{} · {}", post.text, clock(when)))),
                 )))
+                .children(allow)
                 .into_any_element();
         }
         let you = post.by == GOD;

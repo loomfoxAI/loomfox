@@ -39,6 +39,7 @@ pub mod company_new;
 pub mod connector_usage;
 pub mod fox;
 pub mod find;
+pub mod folder_trust;
 pub mod fs;
 pub mod globe_new;
 pub mod hire;
@@ -195,6 +196,7 @@ impl Company {
                     pending: text("status").as_deref() == Some("pending"),
                     paused_reason: text("paused_reason").filter(|reason| !reason.is_empty()),
                     kept_paused: table.get("kept_paused").and_then(|v| v.as_bool()).unwrap_or(false),
+                    trust_folders: table.get("trust_folders").and_then(|v| v.as_bool()).unwrap_or(false),
                     connectors: table
                         .get("connectors")
                         .and_then(|v| v.as_array())
@@ -270,6 +272,9 @@ pub struct Fox {
     /// You chose Keep paused on its pause banner (`kept_paused = true`), so the banner stays
     /// hidden until it is resumed.
     pub kept_paused: bool,
+    /// You let its agent work in the company's channel folders (`trust_folders = true`), at hire
+    /// or with Allow: see [`folder_trust`].
+    pub trust_folders: bool,
     pub connectors: Vec<String>,
     /// `[permissions]`: may ask you to hire foxes (default true).
     pub may_propose_foxes: bool,
