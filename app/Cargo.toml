@@ -61,4 +61,7 @@ tray-icon = "0.28.0"
 # menu's two-line rows (status_item.rs); the same versions GPUI already builds.
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSAttributedString", "NSColor", "NSDockTile", "NSEvent", "NSFont", "NSResponder", "NSSound"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSAttributedString", "NSRange", "NSString"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSAttributedString", "NSBundle", "NSError", "NSRange", "NSSet", "NSString"] }
+# Banners with a subtitle, a thread per task, Time Sensitive and buttons (platform/banners.rs).
+objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "UNNotification", "UNNotificationAction", "UNNotificationCategory", "UNNotificationContent", "UNNotificationRequest", "UNNotificationSettings", "UNNotificationTrigger", "UNUserNotificationCenter"] }
+block2 = "0.6"

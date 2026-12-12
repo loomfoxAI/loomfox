@@ -178,6 +178,8 @@ pub struct Shell {
     projects: organisms::projects::ProjectsUi,
     workers: organisms::workers::WorkersUi,
     activity: organisms::activity::ActivityUi,
+    /// The top bar's bell, its popover and the toasts.
+    notify: organisms::notify_center::NotifyUi,
     panes: organisms::pane_view::PanesUi,
     commands: organisms::commands_menu::CommandsUi,
     onboarding: pages::onboarding::OnboardingUi,
@@ -360,6 +362,7 @@ impl Shell {
             projects: organisms::projects::ProjectsUi::new(cx),
             workers: organisms::workers::WorkersUi::default(),
             activity: organisms::activity::ActivityUi::new(cx),
+            notify: organisms::notify_center::NotifyUi::new(cx),
             panes: organisms::pane_view::PanesUi::new(cx),
             commands: organisms::commands_menu::CommandsUi::new(cx),
             onboarding: pages::onboarding::OnboardingUi::new(cx),
@@ -637,6 +640,7 @@ impl Shell {
         // A worker's answer lands in messages.jsonl from its own process.
         self.load_channel(cx);
         self.load_page_data(cx);
+        self.sync_notices(cx);
         cx.notify();
     }
 
@@ -1939,6 +1943,8 @@ impl Render for Shell {
             self.mode == CODE_MODE && !self.companies.is_empty() && self.new_co.is_none() && self.new_globe.is_none();
         let status_bar = self.projects.state.view.status_bar;
         let dialogs = self.menu_dialogs(&theme, window, cx);
+        let notices = self.notice_popover(&theme, window, cx);
+        let toasts = self.notice_toasts(&theme, code && status_bar, cx);
         let root = self.menu_actions(div().track_focus(&self.root_focus), cx);
         root.size_full()
             .flex()
@@ -1990,6 +1996,8 @@ impl Render for Shell {
             .when_some(self.company_find_overlay(&theme, cx), |this, overlay| this.child(overlay))
             .when_some(self.setup_overlay(&theme, cx), |this, overlay| this.child(overlay))
             .child(self.install_sheet(&theme, cx))
+            .children(toasts)
+            .children(notices)
     }
 }
 

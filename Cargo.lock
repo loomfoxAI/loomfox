@@ -3601,6 +3601,7 @@ name = "loomfox-app"
 version = "0.1.4"
 dependencies = [
  "async-channel",
+ "block2 0.6.2",
  "gpui",
  "gpui_platform",
  "grep-matcher",
@@ -3618,6 +3619,7 @@ dependencies = [
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
+ "objc2-user-notifications",
  "pulldown-cmark",
  "resvg",
  "serde",

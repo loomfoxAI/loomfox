@@ -42,6 +42,8 @@ pub struct FoxMenu {
     pub globes: Vec<String>,
     pub globe: usize,
     pub needs: Vec<FoxRow>,
+    /// The number beside the icon: what needs you, the same as the top bar's bell and the Dock.
+    pub badge: usize,
     /// Bots running something, company by company.
     pub working: Vec<FoxGroup>,
     /// When nothing needs you and nothing runs: each bot's last finished task today, or Idle.

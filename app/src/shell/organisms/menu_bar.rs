@@ -571,6 +571,7 @@ impl Shell {
             self.close_settings(cx);
         }
         self.mode = mode;
+        self.close_notices(cx);
         if mode == CODE_MODE {
             self.focus_active(window, cx);
         }

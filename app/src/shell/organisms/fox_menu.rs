@@ -26,6 +26,7 @@ impl Shell {
             notify: self.projects.state.notifications.enabled && self.projects.state.notifications.needs_input,
             do_not_disturb: self.projects.state.notifications.do_not_disturb,
             has_company: self.current_company().is_some(),
+            badge: self.notice_badge(cx),
             ..FoxMenu::default()
         };
         let mut budget: Option<f64> = None;

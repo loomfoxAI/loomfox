@@ -139,7 +139,7 @@ pub fn sync(menu: Option<&FoxMenu>, visible: bool) {
         let mut commands = HashMap::new();
         let built = build(menu, &mut commands, &mut item.portraits);
         item.tray.set_menu(Some(Box::new(built)));
-        item.tray.set_title(title(menu.needs.len()));
+        item.tray.set_title(title(menu.badge));
         item.commands = commands;
         item.shown = Some(menu.clone());
     });

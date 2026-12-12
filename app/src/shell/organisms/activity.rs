@@ -188,7 +188,8 @@ impl Shell {
 
     /// Compares every tab's status with the last seen one and logs what changed (an agent that
     /// needs you, one that finished its turn, one that failed), posts the notifications
-    /// allowed, drains each tab's bell and keeps the Dock's count. Runs on the poll's tick and
+    /// allowed, drains each tab's bell and has the top bar look again (its Dock count too: see
+    /// `notify_center.rs`). Runs on the poll's tick and
     /// whenever a tab announces a status change.
     pub(in crate::shell) fn watch_sessions(&mut self, cx: &mut Context<Self>) {
         let mut found = Vec::new();
@@ -271,7 +272,11 @@ impl Shell {
                 _ => Notice::Complete,
             };
             let body = format!("{}: {text}", self.worktree_name(&path));
-            if self.post_notice(notice, &key, &body, &path, id, cx) {
+            // A session the companies know asks through the top bar's notifications, and a
+            // task's session fails through its task: posted there, once.
+            let covered = matches!(notice, Notice::NeedsInput | Notice::Failed)
+                && self.notices_cover(Path::new(&key), notice == Notice::NeedsInput);
+            if !covered && self.post_notice(notice, &key, &body, &path, id, cx) {
                 sounds.push(notice);
             }
             self.log_activity(&path, kind, text, agent, Some(key));
@@ -281,7 +286,8 @@ impl Shell {
             self.post_notice(Notice::Bell, &format!("{key}#bell"), &body, &path, id, cx);
         }
         self.play_notice_sounds(&sounds);
-        self.update_dock(cx);
+        // A live session's state feeds Needs you without a reload: the top bar looks again.
+        self.sync_notices(cx);
         if changed {
             cx.notify();
         }
@@ -299,15 +305,6 @@ impl Shell {
                 format!("{project} · {}", row.label)
             },
             None => path.file_name().map(|name| name.to_string_lossy().to_string()).unwrap_or_default(),
-        }
-    }
-
-    /// Sets the Dock's count when it changed.
-    fn update_dock(&mut self, cx: &App) {
-        let count = activity::dock_count(self.notification_settings(), &self.threads(false, cx));
-        if self.activity.dock != Some(count) {
-            self.activity.dock = Some(count);
-            crate::platform::set_dock_badge(count);
         }
     }
 

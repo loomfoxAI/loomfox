@@ -418,15 +418,6 @@ pub fn coalesce_sound(
     }
 }
 
-/// The Dock's count, as Orca's: worktrees with unread activity, when the setting is on.
-pub fn dock_count(settings: &NotificationSettings, threads: &[Thread]) -> Option<usize> {
-    if !settings.enabled || !settings.dock_badge {
-        return None;
-    }
-    let worktrees: BTreeSet<&PathBuf> = threads.iter().filter(|thread| thread.unread).map(|thread| &thread.path).collect();
-    (!worktrees.is_empty()).then_some(worktrees.len())
-}
-
 pub fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -631,19 +622,6 @@ mod tests {
         let dnd = NotificationSettings { do_not_disturb: true, ..on };
         assert!(!should_notify(&dnd, Notice::NeedsInput, false, false), "Do Not Disturb holds everything");
         assert!(should_notify(&dnd, Notice::Test, false, false), "but the test still goes");
-    }
-
-    #[test]
-    fn the_dock_counts_worktrees_with_unread_rows() {
-        let mut threads = vec![thread("a", SessionStatus::Ready, 1), thread("b", SessionStatus::Ready, 2)];
-        threads[1].path = threads[0].path.clone();
-        threads[0].unread = true;
-        threads[1].unread = true;
-        let on = NotificationSettings { dock_badge: true, ..Default::default() };
-        assert_eq!(dock_count(&on, &threads), Some(1), "two agents in one worktree count once");
-        assert_eq!(dock_count(&NotificationSettings::default(), &threads), None, "off by default");
-        threads.iter_mut().for_each(|thread| thread.unread = false);
-        assert_eq!(dock_count(&on, &threads), None);
     }
 
     #[test]
