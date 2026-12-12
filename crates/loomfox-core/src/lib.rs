@@ -60,6 +60,7 @@ pub mod skill_library;
 pub mod skills;
 pub mod task;
 pub mod task_state;
+pub mod test_output;
 pub mod time;
 pub mod unread;
 pub mod usage;

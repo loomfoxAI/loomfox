@@ -37,6 +37,8 @@ pub enum Ask {
     Waiting,
     Approved,
     Denied,
+    /// The run ended while it waited: nobody answered, and it didn't run.
+    Unanswered,
 }
 
 /// What a group of quiet tool calls did.
@@ -102,6 +104,8 @@ pub enum Item {
         output: Option<String>,
         state: State,
         ask: Option<Ask>,
+        /// What a test command's output says ([`crate::test_output`]), when it is a runner's.
+        tests: Option<crate::test_output::Run>,
     },
     /// Calls in a row that only read or only changed files, as one line: "Read 3 files".
     Files { verb: FilesVerb, targets: Vec<String>, state: State },
@@ -218,7 +222,7 @@ impl Trace {
     pub fn commands(&self) -> usize {
         self.items
             .iter()
-            .filter(|item| matches!(item, Item::Call { tool, state: State::Done | State::Failed, ask, .. } if tool == "Bash" && *ask != Some(Ask::Denied)))
+            .filter(|item| matches!(item, Item::Call { tool, state: State::Done | State::Failed, ask, .. } if tool == "Bash" && !matches!(ask, Some(Ask::Denied | Ask::Unanswered))))
             .count()
     }
 
@@ -329,7 +333,7 @@ pub fn read(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool) -> Trace 
                     let Some((row, asked_at)) = calls.get(id).copied() else { continue };
                     let secs = at.map(|at| at.saturating_sub(asked_at));
                     match trace.items.get_mut(row) {
-                        Some(Item::Call { secs: took, output: shown, state, ask, tool, .. }) => {
+                        Some(Item::Call { secs: took, output: shown, state, ask, tool, tests, .. }) => {
                             *took = secs;
                             *state = if failed && !denied { State::Failed } else { State::Done };
                             if denied {
@@ -338,6 +342,8 @@ pub fn read(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool) -> Trace 
                                 *ask = Some(Ask::Approved);
                             }
                             *shown = (!denied).then(|| last_lines(&output, OUTPUT_LINES)).filter(|text| !text.trim().is_empty());
+                            // Read from the whole output: the shown lines are only its last.
+                            *tests = (tool == "Bash" && !denied).then(|| crate::test_output::parse(&output)).flatten();
                             if tool == "WebSearch" && let Some(row) = sources_at {
                                 let found = search_links(&output);
                                 if let Some(Item::Sources { sources }) = trace.items.get_mut(row) {
@@ -445,6 +451,7 @@ pub fn read(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool) -> Trace 
                                     output: None,
                                     state: State::Running,
                                     ask: None,
+                                    tests: None,
                                 });
                                 // Hidden in the app (the sources say it); kept so its result
                                 // has a row.
@@ -476,7 +483,7 @@ pub fn read(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool) -> Trace 
                                 continue;
                             }
                             let description = text_of(input, "description").filter(|_| tool == "Bash").map(str::to_string);
-                            trace.items.push(Item::Call { id: id.clone(), tool, target, description, secs: None, output: None, state: State::Running, ask: None });
+                            trace.items.push(Item::Call { id: id.clone(), tool, target, description, secs: None, output: None, state: State::Running, ask: None, tests: None });
                             calls.insert(id, (trace.items.len() - 1, asked));
                         },
                         _ => {},
@@ -514,6 +521,7 @@ pub fn read(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool) -> Trace 
                         output: None,
                         state: State::Running,
                         ask: Some(Ask::Waiting),
+                        tests: None,
                     });
                 }
             },
@@ -529,12 +537,19 @@ pub fn read(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool) -> Trace 
         }
     }
     trace.items.retain(|item| !matches!(item, Item::Call { id, ask: Some(Ask::Approved), state: State::Running, .. } if id.starts_with("prompt-")));
+    settle(&mut trace, live, waiting_on_agent, input_at);
+    trace
+}
+
+/// A trace's end: once the run is over what still ran stopped (and a prompt nobody answered
+/// didn't run); while it runs, with the agent's answer still to come, it thinks.
+fn settle(trace: &mut Trace, live: bool, waiting_on_agent: bool, input_at: Option<u64>) {
     if !live {
         for item in &mut trace.items {
             match item {
                 // A prompt that waited when the run ended was never answered: it didn't run.
                 Item::Call { ask: Some(ask @ Ask::Waiting), state, .. } => {
-                    *ask = Ask::Denied;
+                    *ask = Ask::Unanswered;
                     *state = State::Stopped;
                 },
                 Item::Call { state, .. } | Item::Files { state, .. } if *state == State::Running => *state = State::Stopped,
@@ -542,11 +557,9 @@ pub fn read(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool) -> Trace 
             }
         }
     }
-    // Live, with the agent's answer still to come: it thinks.
     if live && waiting_on_agent && !trace.items.iter().any(|item| item.state() == State::Running && !matches!(item, Item::Plan { .. })) {
         trace.items.push(Item::Thinking { secs: input_at.map(|since| time::now_secs().saturating_sub(since)), text: String::new(), state: State::Running });
     }
-    trace
 }
 
 /// Reads a run's trace from its transcripts (in order) and its session file. Empty when it has
@@ -573,7 +586,10 @@ pub struct Cache {
 }
 
 impl Cache {
-    pub fn read(&mut self, transcripts: &[PathBuf], session_file: &Path, live: bool) -> Trace {
+    /// A Claude Code run's trace (`codex` false: `transcripts` are its transcripts), or a Codex
+    /// run's (`transcripts` is its rollout, [`read_codex`]; a rollout that doesn't read is no
+    /// trace).
+    pub fn read(&mut self, transcripts: &[PathBuf], session_file: &Path, live: bool, codex: bool) -> Trace {
         let sizes: Vec<u64> = std::iter::once(session_file)
             .chain(transcripts.iter().map(PathBuf::as_path))
             .map(|path| std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0))
@@ -586,10 +602,284 @@ impl Cache {
         {
             return trace.clone();
         }
-        let trace = read_run(transcripts, session_file, live);
+        let trace = if codex {
+            transcripts.first().and_then(|rollout| crate::read_regular(rollout)).and_then(|text| read_codex(&text, live)).unwrap_or_default()
+        } else {
+            read_run(transcripts, session_file, live)
+        };
         self.known.insert(session_file.to_path_buf(), (sizes, live, trace.clone()));
         trace
     }
+}
+
+/// The rollout file Codex keeps for conversation `thread` under its folder (`CODEX_HOME`):
+/// `sessions/YYYY/MM/DD/rollout-{time}-{thread}.jsonl`, newest day first. None for an id that
+/// isn't one (letters, digits and `-` only) or when there is no such file (compressed old
+/// rollouts, `.jsonl.zst`, aren't read).
+pub fn codex_rollout(codex_home: &Path, thread: &str) -> Option<PathBuf> {
+    if thread.is_empty() || !thread.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return None;
+    }
+    let suffix = format!("-{thread}.jsonl");
+    let sorted = |dir: &Path| -> Vec<PathBuf> {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(dir).map(|entries| entries.flatten().map(|entry| entry.path()).collect()).unwrap_or_default();
+        entries.sort();
+        entries.reverse();
+        entries
+    };
+    for year in sorted(&codex_home.join("sessions")) {
+        for month in sorted(&year) {
+            for day in sorted(&month) {
+                if let Some(found) = sorted(&day).into_iter().find(|file| {
+                    file.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.starts_with("rollout-") && name.ends_with(&suffix))
+                }) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Codex's shell call's command: `["bash", "-lc", "cargo test"]` → `cargo test`.
+fn codex_command(args: &Value) -> Option<String> {
+    if let Some(parts) = args.get("command").and_then(Value::as_array) {
+        let parts: Vec<&str> = parts.iter().filter_map(Value::as_str).collect();
+        return Some(match parts.as_slice() {
+            [shell, flag, command] if shell.ends_with("sh") && flag.starts_with('-') && flag.contains('c') => (*command).to_string(),
+            _ => parts.join(" "),
+        });
+    }
+    args.get("command").or_else(|| args.get("cmd")).and_then(Value::as_str).map(str::to_string)
+}
+
+/// A Codex call's output: its text, its exit code and how long it took, when it says. Either a
+/// JSON `{"output", "metadata": {"exit_code", "duration_seconds"}}` or the plain form
+/// (`Exit code: 1`, `Wall time: 2.1 seconds`, `Output:` then the output).
+fn codex_output(output: &Value) -> (String, Option<i64>, Option<u64>) {
+    let text = result_text(output);
+    if let Ok(json) = serde_json::from_str::<Value>(&text)
+        && let Some(said) = json.get("output").and_then(Value::as_str)
+    {
+        let exit = json.pointer("/metadata/exit_code").and_then(Value::as_i64);
+        let secs = json.pointer("/metadata/duration_seconds").and_then(Value::as_f64).map(|secs| secs.round() as u64);
+        return (said.to_string(), exit, secs);
+    }
+    let mut exit = None;
+    let mut secs = None;
+    let mut lines = text.lines();
+    let mut head = 0;
+    for line in lines.by_ref() {
+        head += 1;
+        if let Some(code) = line.strip_prefix("Exit code: ") {
+            exit = code.trim().parse().ok();
+        } else if let Some(wall) = line.strip_prefix("Wall time: ") {
+            secs = wall.split_whitespace().next().and_then(|secs| secs.parse::<f64>().ok()).map(|secs| secs.round() as u64);
+        } else if line.starts_with("Output:") {
+            return (lines.collect::<Vec<_>>().join("\n"), exit, secs);
+        } else if head == 1 {
+            break;
+        }
+    }
+    (text, None, None)
+}
+
+/// The files an `apply_patch` call changes: its `*** Add File:` / `Update File:` / `Delete File:`
+/// lines.
+fn patch_files(patch: &str) -> Vec<String> {
+    patch
+        .lines()
+        .filter_map(|line| ["*** Add File: ", "*** Update File: ", "*** Delete File: "].iter().find_map(|mark| line.strip_prefix(mark)))
+        .map(|path| path.trim().to_string())
+        .collect()
+}
+
+/// Reads a Codex run's rollout (JSONL: `{"timestamp", "type", "payload"}`) into a trace: its
+/// reasoning summaries, shell commands with their output, `apply_patch` edits as one files row,
+/// its `update_plan` plan and its context use. Record types it doesn't know are skipped. None
+/// when nothing in it reads as a rollout, so the run shows only its status.
+pub fn read_codex(text: &str, live: bool) -> Option<Trace> {
+    let mut trace = Trace::default();
+    let mut known = false;
+    let mut model = String::new();
+    let mut calls: HashMap<String, (usize, u64)> = HashMap::new();
+    let mut open_files: HashMap<usize, usize> = HashMap::new();
+    let mut plan_at: Option<usize> = None;
+    let mut input_at: Option<u64> = None;
+    let mut waiting_on_agent = false;
+    for line in text.lines() {
+        let Ok(value) = serde_json::from_str::<Value>(line) else { continue };
+        let (Some(kind), Some(payload)) = (value.get("type").and_then(Value::as_str), value.get("payload")) else { continue };
+        let at = value.get("timestamp").and_then(Value::as_str).and_then(time::parse_rfc3339);
+        let what = payload.get("type").and_then(Value::as_str);
+        match kind {
+            "session_meta" => known = true,
+            "turn_context" => {
+                known = true;
+                if let Some(name) = payload.get("model").and_then(Value::as_str) {
+                    model = name.to_string();
+                }
+            },
+            "event_msg" if what == Some("token_count") => {
+                known = true;
+                let Some(last) = payload.pointer("/info/last_token_usage") else { continue };
+                let n = |key: &str| last.get(key).and_then(Value::as_u64).unwrap_or(0);
+                // OpenAI's input counts its cached part too.
+                let cached = n("cached_input_tokens");
+                trace.context = Some(ContextUse {
+                    model: model.clone(),
+                    input: n("input_tokens").saturating_sub(cached),
+                    cached,
+                    output: n("output_tokens"),
+                    window: payload.pointer("/info/model_context_window").and_then(Value::as_u64).filter(|window| *window > 0),
+                });
+            },
+            "response_item" => {
+                known = true;
+                if let Some(at) = at {
+                    trace.first.get_or_insert(at);
+                    trace.last = Some(at);
+                }
+                match what {
+                    Some("message") => match payload.get("role").and_then(Value::as_str) {
+                        Some("user") => {
+                            // The instructions and environment Codex sends first aren't your input.
+                            let said = result_text(payload.get("content").unwrap_or(&Value::Null));
+                            if !said.trim_start().starts_with('<') {
+                                input_at = at.or(input_at);
+                                waiting_on_agent = true;
+                            }
+                        },
+                        Some("assistant") => waiting_on_agent = false,
+                        _ => {},
+                    },
+                    Some("reasoning") => {
+                        waiting_on_agent = false;
+                        let said = payload
+                            .get("summary")
+                            .and_then(Value::as_array)
+                            .map(|parts| parts.iter().filter_map(|part| part.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join("\n\n"))
+                            .unwrap_or_default();
+                        let secs = at.zip(input_at).map(|(at, since)| at.saturating_sub(since));
+                        if let Some(Item::Thinking { secs: before, text, .. }) = trace.items.last_mut() {
+                            *before = (*before).max(secs);
+                            if !said.is_empty() {
+                                if !text.is_empty() {
+                                    text.push_str("\n\n");
+                                }
+                                text.push_str(said.trim());
+                            }
+                        } else {
+                            trace.items.push(Item::Thinking { secs, text: said.trim().to_string(), state: State::Done });
+                        }
+                    },
+                    Some("function_call" | "local_shell_call" | "custom_tool_call") => {
+                        waiting_on_agent = false;
+                        let Some(id) = payload.get("call_id").and_then(Value::as_str).map(str::to_string) else { continue };
+                        if calls.contains_key(&id) {
+                            continue;
+                        }
+                        let name = payload.get("name").and_then(Value::as_str).unwrap_or("shell");
+                        let asked = at.unwrap_or(0);
+                        input_at = at.or(input_at);
+                        let args: Value = match what {
+                            Some("local_shell_call") => payload.get("action").cloned().unwrap_or(Value::Null),
+                            Some("custom_tool_call") => Value::Null,
+                            _ => payload.get("arguments").and_then(Value::as_str).and_then(|args| serde_json::from_str(args).ok()).unwrap_or(Value::Null),
+                        };
+                        if name == "update_plan" {
+                            let steps: Vec<PlanStep> = args
+                                .get("plan")
+                                .and_then(Value::as_array)
+                                .map(|plan| {
+                                    plan.iter()
+                                        .filter_map(|step| {
+                                            let text = text_of(step, "step")?.to_string();
+                                            let state = match step.get("status").and_then(Value::as_str) {
+                                                Some("completed") => PlanState::Completed,
+                                                Some("in_progress") => PlanState::InProgress,
+                                                _ => PlanState::Pending,
+                                            };
+                                            Some(PlanStep { text, active: None, state })
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            match plan_at {
+                                Some(row) => trace.items[row] = Item::Plan { steps },
+                                None => {
+                                    plan_at = Some(trace.items.len());
+                                    trace.items.push(Item::Plan { steps });
+                                },
+                            }
+                            calls.insert(id, (usize::MAX, asked));
+                            continue;
+                        }
+                        if name == "apply_patch" {
+                            let patch = payload.get("input").and_then(Value::as_str).map(str::to_string).or_else(|| text_of(&args, "input").map(str::to_string)).unwrap_or_default();
+                            let files = patch_files(&patch);
+                            if let Some(Item::Files { verb: FilesVerb::Edit, targets, state }) = trace.items.last_mut()
+                                && *state != State::Failed
+                            {
+                                for file in files {
+                                    if !targets.contains(&file) {
+                                        targets.push(file);
+                                    }
+                                }
+                                *state = State::Running;
+                            } else {
+                                trace.items.push(Item::Files { verb: FilesVerb::Edit, targets: files, state: State::Running });
+                            }
+                            let row = trace.items.len() - 1;
+                            *open_files.entry(row).or_default() += 1;
+                            calls.insert(id, (row, asked));
+                            continue;
+                        }
+                        let (tool, target) = match codex_command(&args) {
+                            Some(command) if matches!(name, "shell" | "shell_command" | "exec_command" | "local_shell" | "container.exec") || what == Some("local_shell_call") => {
+                                ("Bash".to_string(), command)
+                            },
+                            _ => (name.to_string(), String::new()),
+                        };
+                        trace.items.push(Item::Call { id: id.clone(), tool, target, description: None, secs: None, output: None, state: State::Running, ask: None, tests: None });
+                        calls.insert(id, (trace.items.len() - 1, asked));
+                    },
+                    Some("function_call_output" | "custom_tool_call_output") => {
+                        input_at = at.or(input_at);
+                        waiting_on_agent = true;
+                        let Some((row, asked_at)) = payload.get("call_id").and_then(Value::as_str).and_then(|id| calls.get(id).copied()) else { continue };
+                        let (output, exit, took) = codex_output(payload.get("output").unwrap_or(&Value::Null));
+                        let failed = exit.is_some_and(|code| code != 0);
+                        match trace.items.get_mut(row) {
+                            Some(Item::Call { secs, output: shown, state, tool, tests, .. }) => {
+                                *secs = took.or(at.map(|at| at.saturating_sub(asked_at)));
+                                *state = if failed { State::Failed } else { State::Done };
+                                *shown = Some(last_lines(&output, OUTPUT_LINES)).filter(|text| !text.trim().is_empty());
+                                *tests = (tool == "Bash").then(|| crate::test_output::parse(&output)).flatten();
+                            },
+                            Some(Item::Files { state, .. }) => {
+                                let left = open_files.entry(row).or_default();
+                                *left = left.saturating_sub(1);
+                                if failed {
+                                    *state = State::Failed;
+                                } else if *state == State::Running && *left == 0 {
+                                    *state = State::Done;
+                                }
+                            },
+                            _ => {},
+                        }
+                    },
+                    _ => {},
+                }
+            },
+            _ => {},
+        }
+    }
+    if !known {
+        return None;
+    }
+    settle(&mut trace, live, waiting_on_agent, input_at);
+    Some(trace)
 }
 
 fn add_source(trace: &mut Trace, at: &mut Option<usize>, source: Source) {
@@ -896,6 +1186,26 @@ More text."#;
         let Item::Call { ask, state, output, .. } = &trace.items[0] else { panic!() };
         assert_eq!((*ask, *state, output.is_none()), (Some(Ask::Denied), State::Done, true));
         assert_eq!(trace.commands(), 0, "a command you said no to didn't run");
+
+        // The run ended while it waited: nobody said no, it just didn't run.
+        let ended = lines(&[prompt(0, "clean"), bash(1, "t1", "rm -rf dist")]);
+        let Item::Call { ask, state, .. } = &read(&ended, &asked, false).items[0] else { panic!() };
+        assert_eq!((*ask, *state), (Some(Ask::Unanswered), State::Stopped));
+    }
+
+    #[test]
+    fn a_test_commands_output_is_its_test_run() {
+        let out = "test a::b ... ok\ntest a::c ... FAILED\n\ntest result: FAILED. 1 passed; 1 failed; 0 ignored\n";
+        let text = lines(&[bash(0, "t1", "cargo test"), result(5, "t1", out, true)]);
+        let Item::Call { tests, state, .. } = &read(&text, &[], false).items[0] else { panic!() };
+        assert_eq!(*state, State::Failed);
+        let run = tests.as_ref().expect("a cargo test run");
+        assert_eq!((run.passed, run.failed), (1, 1));
+
+        // Any other command's output is just its output.
+        let text = lines(&[bash(0, "t1", "ls"), result(1, "t1", "src\nCargo.toml", false)]);
+        let Item::Call { tests, output, .. } = &read(&text, &[], false).items[0] else { panic!() };
+        assert_eq!((tests, output.as_deref()), (&None, Some("src\nCargo.toml")));
     }
 
     #[test]
@@ -934,10 +1244,104 @@ More text."#;
         std::fs::write(&transcript, format!("{}\n", bash(1, "t1", "cargo test"))).unwrap();
         std::fs::write(&session, "").unwrap();
         let mut cache = Cache::default();
-        let first = cache.read(std::slice::from_ref(&transcript), &session, true);
+        let first = cache.read(std::slice::from_ref(&transcript), &session, true, false);
         assert_eq!(first.items[0].state(), State::Running);
         std::fs::write(&transcript, format!("{}\n{}\n", bash(1, "t1", "cargo test"), result(5, "t1", "ok", false))).unwrap();
-        let second = cache.read(std::slice::from_ref(&transcript), &session, true);
+        let second = cache.read(std::slice::from_ref(&transcript), &session, true, false);
         assert_eq!(second.items[0].state(), State::Done);
+    }
+
+
+    // Made-up Codex rollout lines, built from the format in Codex's own source
+    // (codex-rs/protocol: RolloutLine, ResponseItem, EventMsg); not from a real rollout file.
+
+    fn codex(secs: u32, kind: &str, payload: Value) -> String {
+        json!({"timestamp": format!("2026-12-08T10:{:02}:{:02}.000Z", secs / 60, secs % 60), "type": kind, "payload": payload}).to_string()
+    }
+
+    fn codex_start() -> Vec<String> {
+        vec![
+            codex(0, "session_meta", json!({"id": "0199a0c1-made-up", "timestamp": at(0), "cwd": "/work/shop", "originator": "codex_cli_rs", "cli_version": "0.0.0"})),
+            codex(0, "turn_context", json!({"cwd": "/work/shop", "approval_policy": "on-request", "model": "gpt-made-up", "summary": "auto"})),
+            codex(0, "response_item", json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "<environment_context>made up</environment_context>"}]})),
+            codex(1, "response_item", json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Ship gift cards"}]})),
+        ]
+    }
+
+    fn codex_shell(secs: u32, id: &str, command: &str) -> String {
+        let args = json!({"command": ["bash", "-lc", command], "workdir": "/work/shop"}).to_string();
+        codex(secs, "response_item", json!({"type": "function_call", "name": "shell", "arguments": args, "call_id": id}))
+    }
+
+    fn codex_output(secs: u32, id: &str, output: &str, exit: i64) -> String {
+        let body = json!({"output": output, "metadata": {"exit_code": exit, "duration_seconds": 2.4}}).to_string();
+        codex(secs, "response_item", json!({"type": "function_call_output", "call_id": id, "output": body}))
+    }
+
+    #[test]
+    fn a_codex_rollout_reads_as_its_steps() {
+        let plan = json!({"plan": [{"step": "Add the table", "status": "completed"}, {"step": "Run the tests", "status": "in_progress"}]}).to_string();
+        let patch = "*** Begin Patch\n*** Update File: src/cards.rs\n@@\n-old\n+new\n*** Add File: src/refund.rs\n+new\n*** End Patch";
+        let mut text = codex_start();
+        text.extend([
+            codex(4, "response_item", json!({"type": "reasoning", "summary": [{"type": "summary_text", "text": "**Plan** the cards first"}], "encrypted_content": "made-up"})),
+            codex(5, "response_item", json!({"type": "function_call", "name": "update_plan", "arguments": plan, "call_id": "p1"})),
+            codex(6, "response_item", json!({"type": "custom_tool_call", "name": "apply_patch", "input": patch, "call_id": "e1"})),
+            codex(7, "response_item", json!({"type": "custom_tool_call_output", "call_id": "e1", "output": "Success. Updated the following files:\nM src/cards.rs"})),
+            codex_shell(8, "c1", "cargo test"),
+            codex_output(11, "c1", "test a::b ... FAILED\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored\n", 101),
+            codex(11, "event_msg", json!({"type": "token_count", "info": {
+                "total_token_usage": {"input_tokens": 90000, "cached_input_tokens": 60000, "output_tokens": 900, "reasoning_output_tokens": 300, "total_tokens": 90900},
+                "last_token_usage": {"input_tokens": 30000, "cached_input_tokens": 20000, "output_tokens": 400, "reasoning_output_tokens": 100, "total_tokens": 30400},
+                "model_context_window": 272000}, "rate_limits": null})),
+            codex(12, "event_msg", json!({"type": "something_new", "x": 1})),
+            codex(12, "brand_new_record", json!({"y": 2})),
+        ]);
+        let trace = read_codex(&lines(&text), false).expect("a rollout");
+        assert!(matches!(&trace.items[0], Item::Thinking { secs: Some(3), text, state: State::Done } if text == "**Plan** the cards first"));
+        assert_eq!(trace.progress(), Some((1, 2, Some(2))));
+        assert!(matches!(&trace.items[2], Item::Files { verb: FilesVerb::Edit, targets, state: State::Done } if *targets == ["src/cards.rs", "src/refund.rs"]));
+        let Item::Call { tool, target, secs, state, tests, .. } = &trace.items[3] else { panic!("{:?}", trace.items[3]) };
+        assert_eq!((tool.as_str(), target.as_str(), *secs, *state), ("Bash", "cargo test", Some(2), State::Failed));
+        assert_eq!(tests.as_ref().map(|run| run.failed), Some(1));
+        let context = trace.context.unwrap();
+        assert_eq!((context.used(), context.window, context.percent()), (30400, Some(272000), Some(12)));
+    }
+
+    #[test]
+    fn a_codex_call_in_the_plain_output_form_and_a_live_run() {
+        let mut text = codex_start();
+        text.push(codex_shell(3, "c1", "ls"));
+        // Still running: no output yet.
+        let trace = read_codex(&lines(&text), true).unwrap();
+        assert!(matches!(&trace.items[0], Item::Call { state: State::Running, output: None, .. }));
+        text.push(codex(5, "response_item", json!({"type": "function_call_output", "call_id": "c1", "output": "Exit code: 0\nWall time: 1.2 seconds\nOutput:\nsrc\nCargo.toml"})));
+        let trace = read_codex(&lines(&text), true).unwrap();
+        let Item::Call { output, secs, state, .. } = &trace.items[0] else { panic!() };
+        assert_eq!((output.as_deref(), *secs, *state), (Some("src\nCargo.toml"), Some(1), State::Done));
+        assert!(matches!(trace.items.last(), Some(Item::Thinking { state: State::Running, .. })), "it waits on its agent");
+    }
+
+    #[test]
+    fn what_doesnt_read_as_a_rollout_is_none() {
+        assert_eq!(read_codex("", false), None);
+        assert_eq!(read_codex("not json\n{\"a\": 1}\n", false), None);
+        // A Claude Code transcript isn't a rollout.
+        assert_eq!(read_codex(&lines(&[prompt(0, "hi"), bash(1, "t1", "ls")]), false), None);
+    }
+
+    #[test]
+    fn the_rollout_is_found_by_its_thread_id() {
+        let home = std::env::temp_dir().join(format!("loomfox-codex-{}", std::process::id()));
+        let day = home.join("sessions/2026/12/08");
+        std::fs::create_dir_all(&day).unwrap();
+        let file = day.join("rollout-2026-12-08T10-00-00-0199a0c1-made-up.jsonl");
+        std::fs::write(&file, "").unwrap();
+        std::fs::write(day.join("rollout-2026-12-08T09-00-00-other.jsonl"), "").unwrap();
+        assert_eq!(codex_rollout(&home, "0199a0c1-made-up"), Some(file));
+        assert_eq!(codex_rollout(&home, "missing"), None);
+        assert_eq!(codex_rollout(&home, "../escape"), None);
+        assert_eq!(codex_rollout(&home, ""), None);
+        let _ = std::fs::remove_dir_all(&home);
     }
 }
