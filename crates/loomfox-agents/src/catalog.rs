@@ -639,7 +639,7 @@ mod tests {
             .filter(|spec| spec.caps.folder_trust != loomfox_core::agents::FolderTrust::None)
             .map(|spec| spec.id.as_str())
             .collect();
-        assert_eq!(trusted, ["codex"]);
+        assert_eq!(trusted, ["claude", "claude-teams", "codex"]);
         assert_eq!(spec("claude-teams").variant_of, Some("claude"));
         assert_eq!(variant_of("claude-teams"), Some("claude"));
         assert!(specs.iter().filter(|spec| spec.id != "claude-teams").all(|spec| spec.variant_of.is_none()));

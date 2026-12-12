@@ -255,6 +255,7 @@ fn agent_context_is_json_covering_every_command() {
         "channel list",
         "channel read",
         "channel post",
+        "channel allow",
         "browser rules",
         "browser check",
         "browser open",
@@ -273,7 +274,7 @@ fn agent_context_is_json_covering_every_command() {
     ] {
         assert!(commands.contains(&format!("loomfox {expected}").as_str()), "agent-context lacks {expected}");
     }
-    assert_eq!(commands.len(), 89, "a command was added: list it above too");
+    assert_eq!(commands.len(), 90, "a command was added: list it above too");
     let merge = context["commands"].as_array().unwrap().iter().find(|c| c["command"] == "loomfox task merge").unwrap();
     assert!(merge["args"].as_array().unwrap().iter().any(|arg| arg["long"] == "--commit-all"));
     assert!(context["global_options"].as_array().unwrap().iter().any(|arg| arg["long"] == "--json"));
@@ -1267,9 +1268,25 @@ fn dispatches_mail_each_other_and_done_merges_memory() {
     assert_eq!(answered["calls"][0]["result"]["to"], serde_json::json!(["GOD"]), "{answered}");
     let read = env.ok(&["channel", "read", "standup"]);
     assert!(read.contains("↳") && read.contains("Only the copy."), "{read}");
-    // Kit has no run: your mention wakes Kit, in #standup's own folder (no project is linked).
-    let woke = env.json(&["channel", "post", "standup", "--body", "@kit a banner for this?"]);
+    // Kit has no run, and #standup has no project: Kit would work in the channel's own folder,
+    // which its agent (Claude Code) hasn't been allowed to. The thread asks you once; Allow wakes
+    // Kit there for the post.
+    let claude_json = env.home.join(".claude.json");
+    std::fs::write(&claude_json, "{\n  \"numStartups\": 3,\n  \"projects\": {}\n}\n").unwrap();
+    let asked = env.json(&["channel", "post", "standup", "--body", "@kit a banner for this?"]);
+    assert!(asked["calls"][0]["waiting"].as_str().is_some_and(|why| why.contains("needs your OK")), "{asked}");
+    let posts = env.json(&["channel", "read", "standup"])["posts"].as_array().unwrap().clone();
+    let note = posts.iter().find(|post| post["needs_ok"].is_object()).cloned().unwrap_or_else(|| panic!("{posts:?}"));
+    assert_eq!(note["needs_ok"]["bots"], serde_json::json!(["kit"]));
+    let refused = env.cmd(&["channel", "allow", "standup", note["id"].as_str().unwrap()]).env("LOOMFOX_SESSION", &ren_file).output().unwrap();
+    assert!(!refused.status.success(), "a bot allowed itself");
+    let woke = env.json(&["channel", "allow", "standup", note["id"].as_str().unwrap()]);
     let n = woke["calls"][0]["woke"].as_u64().unwrap_or_else(|| panic!("{woke}"));
+    let trusted: Value = serde_json::from_str(&std::fs::read_to_string(&claude_json).unwrap()).unwrap();
+    let key = standup.canonicalize().unwrap().to_string_lossy().into_owned();
+    assert_eq!(trusted["projects"][key.as_str()]["hasTrustDialogAccepted"], true, "{trusted}");
+    assert_eq!(trusted["numStartups"], 3);
+    assert!(std::fs::read_to_string(env.company().join("foxes/kit/fox.toml")).unwrap().contains("trust_folders = true"));
     let run = env.json(&["dispatch", "list"])["dispatches"].as_array().unwrap().iter().find(|run| run["n"] == n).cloned().unwrap();
     assert_eq!((run["worker"].as_str(), run["project"].as_str()), (Some("kit"), Some("")), "{run}");
     // Asked again while that run is going: a message to it, not a second run.
@@ -1279,8 +1296,8 @@ fn dispatches_mail_each_other_and_done_merges_memory() {
         let output = env.cmd(&["channel", "post", "standup", "--body", "@ren hi"]).env("LOOMFOX_SESSION", &session).output().unwrap();
         assert!(!output.status.success(), "an unknown session posted");
     }
-    // Yours, ren's, and your two to Kit: no note, Kit was woken.
-    assert_eq!(env.json(&["channel", "read", "standup"])["posts"].as_array().unwrap().len(), 4);
+    // Yours, ren's, your two to Kit and the one note asking your OK.
+    assert_eq!(env.json(&["channel", "read", "standup"])["posts"].as_array().unwrap().len(), 5);
 
     let inbox = env.json(&["inbox"]);
     let odd: Vec<&Value> = inbox["messages"].as_array().unwrap().iter().filter(|mail| mail["subject"] == "Odd").collect();
@@ -1290,6 +1307,129 @@ fn dispatches_mail_each_other_and_done_merges_memory() {
     // The user's own settings files are byte for byte what they were.
     assert_eq!(std::fs::read_to_string(&claude_settings).unwrap(), "{\"theme\":\"dark\"}\n");
     assert_eq!(std::fs::read_to_string(&codex_config).unwrap(), "model = \"o4\"\n");
+}
+
+/// A channel with no project: bots work in its own folder. Hiring with your OK records Claude
+/// Code's trust for the company's channel folders; bots hired before get one note asking your OK,
+/// and Allow wakes them. A stand-in Claude shows the trust prompt in a folder it hasn't been told
+/// to trust, and nothing is ever typed into that prompt.
+#[test]
+#[cfg(unix)]
+fn channel_folder_trust_is_given_at_hire_or_with_allow_and_never_typed() {
+    let env = Env::new();
+    // Claude Code's own check, in short: its folder is trusted when `.claude.json` has it.
+    env.stub(
+        "claude",
+        r#"here=$(pwd -P)
+if grep -qF "\"$here\": {" "$HOME/.claude.json" 2>/dev/null; then
+  touch "$HOME/answered-$LOOMFOX_FOX"; exec sleep 60
+fi
+printf ' Quick safety check\r\n \342\235\257 1. Yes, I trust this folder\r\n   2. No, exit\r\n'
+touch "$HOME/prompted-$LOOMFOX_FOX"
+while IFS= read -r line; do printf '%s\n' "$line" >> "$HOME/typed-$LOOMFOX_FOX"; done"#,
+    );
+    let claude_json = env.home.join(".claude.json");
+    let original = "{\n  \"numStartups\": 7,\n  \"theme\": \"dark\"\n}\n";
+    std::fs::write(&claude_json, original).unwrap();
+    let channel = env.company().join("channels/contribution");
+    std::fs::create_dir_all(&channel).unwrap();
+    std::fs::write(channel.join("channel.toml"), "name = \"contribution\"\nmembers = []\n").unwrap();
+    let wait_for = |file: &str| {
+        let path = env.home.join(file);
+        for _ in 0..150 {
+            if path.exists() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!("{file} never appeared");
+    };
+
+    // An untagged post goes to every bot. Their agent (Claude Code) would ask to trust the
+    // channel's folder, which you haven't allowed: one note asks your OK for all of them, and
+    // nothing starts.
+    let posted = env.json(&["channel", "post", "contribution", "--body", "hi everyone"]);
+    let calls = posted["calls"].as_array().unwrap();
+    assert_eq!(calls.len(), 3, "{posted}");
+    assert!(calls.iter().all(|call| call["waiting"].as_str().is_some_and(|why| why.contains("your OK"))), "{posted}");
+    let notes: Vec<Value> = env.json(&["channel", "read", "contribution"])["posts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|post| post["by"] == "loomfox:note")
+        .cloned()
+        .collect();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(notes[0]["needs_ok"]["bots"], serde_json::json!(["kit", "ren", "sora"]), "{notes:?}");
+    assert!(notes[0]["text"].as_str().unwrap().starts_with("Kit Tanaka, Ren and Sora need your OK to work in #contribution's folder"), "{notes:?}");
+    assert!(std::fs::read_dir(&env.home).unwrap().flatten().all(|entry| !entry.file_name().to_string_lossy().contains('-')), "nothing started");
+    assert_eq!(std::fs::read_to_string(&claude_json).unwrap(), original);
+
+    // A bot can't give itself the OK, nor hire with it.
+    let session = env.home.join("agent-session.jsonl");
+    std::fs::write(&session, "{\"ts\":\"2026-01-01T00:00:00Z\",\"event\":\"start\",\"agent\":\"claude\"}\n").unwrap();
+    let refused = env.cmd(&["fox", "create", "--name", "Sly", "--trust-folders"]).env("LOOMFOX_SESSION", &session).output().unwrap();
+    assert_eq!(refused.status.code(), Some(3), "{}", String::from_utf8_lossy(&refused.stdout));
+    let refused = env.cmd(&["channel", "allow", "contribution", notes[0]["id"].as_str().unwrap()]).env("LOOMFOX_SESSION", &session).output().unwrap();
+    assert_eq!(refused.status.code(), Some(3), "{}", String::from_utf8_lossy(&refused.stdout));
+
+    // Hired with your OK: Claude Code's record for every channel folder, one key added and
+    // every other byte of the file kept.
+    env.ok(&["fox", "create", "--name", "Mira", "--trust-folders"]);
+    let key = channel.canonicalize().unwrap().to_string_lossy().into_owned();
+    let text = std::fs::read_to_string(&claude_json).unwrap();
+    let after: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(after["projects"][key.as_str()]["hasTrustDialogAccepted"], true, "{after}");
+    assert!(text.starts_with("{\n  \"projects\": {") && text.ends_with("\n  \"numStartups\": 7,\n  \"theme\": \"dark\"\n}\n"), "{text}");
+    assert!(std::fs::read_to_string(env.company().join("foxes/mira/fox.toml")).unwrap().contains("trust_folders = true"));
+
+    // Allow on the note: Kit, Ren and Sora wake for your post and answer in the folder.
+    let allowed = env.json(&["channel", "allow", "contribution", notes[0]["id"].as_str().unwrap()]);
+    assert_eq!(allowed["calls"].as_array().unwrap().iter().filter(|call| call["woke"].is_u64()).count(), 3, "{allowed}");
+    for bot in ["ren", "kit", "sora"] {
+        wait_for(&format!("answered-{bot}"));
+        assert!(std::fs::read_to_string(env.company().join(format!("foxes/{bot}/fox.toml"))).unwrap().contains("trust_folders = true"));
+    }
+    // And Mira, hired with it, answers at once.
+    let woke = env.json(&["channel", "post", "contribution", "--body", "@mira and you?"]);
+    assert!(woke["calls"][0]["woke"].is_u64(), "{woke}");
+    wait_for("answered-mira");
+    // Allowed already: a second Allow wakes nobody again.
+    let runs = env.json(&["dispatch", "list"])["dispatches"].as_array().unwrap().len();
+    assert!(env.fails(&["channel", "allow", "contribution", notes[0]["id"].as_str().unwrap()], 1).contains("Already allowed"));
+    assert_eq!(env.json(&["dispatch", "list"])["dispatches"].as_array().unwrap().len(), runs);
+
+    // A Codex bot you let work there gets the folder trusted on its command line.
+    env.stub("codex", r#"printf '%s\n' "$@" > "$HOME/codex-args.part"; mv "$HOME/codex-args.part" "$HOME/codex-args"; exec sleep 60"#);
+    let cody = env.company().join("foxes/cody");
+    std::fs::create_dir_all(&cody).unwrap();
+    std::fs::write(cody.join("fox.toml"), "name = \"Cody\"\nreports_to = \"GOD\"\nagent = \"codex\"\ntrust_folders = true\n").unwrap();
+    let woke = env.json(&["channel", "post", "contribution", "--body", "@cody a look?"]);
+    assert!(woke["calls"][0]["woke"].is_u64(), "{woke}");
+    wait_for("codex-args");
+    let args = std::fs::read_to_string(env.home.join("codex-args")).unwrap();
+    let line = args.lines().rfind(|line| line.starts_with("projects=")).unwrap_or_else(|| panic!("{args}"));
+    let table: toml::Table = toml::from_str(&format!("p = {}", line.strip_prefix("projects=").unwrap())).unwrap();
+    assert_eq!(table["p"][key.as_str()]["trust_level"].as_str(), Some("trusted"), "{args}");
+
+    // A folder Claude Code hasn't been told to trust (its file is gone): the stand-in asks, and
+    // nothing Loomfox sends is typed into the prompt.
+    std::fs::remove_file(&claude_json).unwrap();
+    let other = env.company().join("channels/later");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("channel.toml"), "name = \"later\"\nmembers = []\n").unwrap();
+    env.ok(&["fox", "create", "--name", "Nadia", "--trust-folders"]);
+    let woke = env.json(&["channel", "post", "later", "--body", "@nadia a quick look?"]);
+    let n = woke["calls"][0]["woke"].as_u64().unwrap_or_else(|| panic!("{woke}"));
+    wait_for("prompted-nadia");
+    // Mail for that run while it sits at the prompt.
+    env.ok(&["send", "--to", &format!("dispatch:{n}"), "--subject", "More", "--body", "and the footer"]);
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(!env.home.join("typed-nadia").exists(), "something was typed into the trust prompt");
+    // Not typed, and not lost: it waits for after you answer the prompt.
+    let waiting = |dir: &str| std::fs::read_dir(env.company().join(format!("mail/dispatch-{n}/{dir}"))).map(|dir| dir.count()).unwrap_or(0);
+    assert_eq!((waiting("new"), waiting("cur")), (1, 0));
+    assert!(!claude_json.exists(), "Claude Code's file is never made by Loomfox");
 }
 
 #[cfg(unix)]

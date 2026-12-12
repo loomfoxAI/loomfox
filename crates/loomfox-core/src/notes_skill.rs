@@ -161,6 +161,7 @@ pub fn run(company: &Path, globe: &Path, note: &Post, agent: &Agent, scratch: &P
         choices: Vec::new(),
         run: None,
         skills: None,
+        needs_ok: None,
     };
     channel::append_to(&channel::notes(company), &answer)?;
     Ok(answer)

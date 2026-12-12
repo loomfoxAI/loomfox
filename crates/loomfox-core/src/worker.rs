@@ -690,7 +690,7 @@ Needs you) and change nothing until they answer; reading needs no asking: {}.",
 pub fn trust_args(caps: &crate::agents::Caps, project: &crate::Project, folder: &Path) -> Vec<String> {
     match caps.folder_trust {
         crate::agents::FolderTrust::CodexConfig => codex_trust_args(project, folder),
-        crate::agents::FolderTrust::None => Vec::new(),
+        crate::agents::FolderTrust::ClaudeJson | crate::agents::FolderTrust::None => Vec::new(),
     }
 }
 
@@ -729,13 +729,18 @@ pub fn codex_trust_args(project: &crate::Project, folder: &Path) -> Vec<String> 
     } else {
         Vec::new()
     };
-    if trusted.is_empty() {
+    codex_trust_for(&trusted)
+}
+
+/// Codex's `-c projects={ "<dir>" = { trust_level = "trusted" }, … }` for `dirs`, for one session.
+pub fn codex_trust_for(dirs: &[PathBuf]) -> Vec<String> {
+    if dirs.is_empty() {
         return Vec::new();
     }
     // One inline table: Codex splits a -c key on every dot, quoted or not, so a path with a
     // dot in it (`~/.claude/…`) can't be a key there. It stands in for ~/.codex's `projects`
     // for this session only, which only matters for folders this session never opens.
-    let entries: Vec<String> = trusted
+    let entries: Vec<String> = dirs
         .iter()
         .map(|dir| format!("{} = {{ trust_level = \"trusted\" }}", toml::Value::String(dir.to_string_lossy().into_owned())))
         .collect();

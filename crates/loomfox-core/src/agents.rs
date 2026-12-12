@@ -187,6 +187,9 @@ pub enum Resume {
 pub enum FolderTrust {
     /// Codex's `-c projects={…trust_level = "trusted"…}` ([`crate::worker::codex_trust_args`]).
     CodexConfig,
+    /// Claude Code: no per-launch way. A channel folder the user let it work in is recorded in
+    /// `~/.claude.json` ([`crate::folder_trust::trust_claude`]); anything else, it asks.
+    ClaudeJson,
     /// Nothing passed: the agent asks, or doesn't need to.
     #[default]
     None,
@@ -281,7 +284,7 @@ pub const CLAUDE: Caps = Caps {
     read_only_run: true,
     home: Some(CLAUDE_HOME),
     prompt_arg: true,
-    folder_trust: FolderTrust::None,
+    folder_trust: FolderTrust::ClaudeJson,
     // `claude --help`: "-r, --resume [value]  Resume a conversation by session ID" and
     // "--session-id <uuid>  Use a specific session ID for the conversation".
     resume: Resume::Flag("--resume"),

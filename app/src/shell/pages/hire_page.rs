@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use gpui::{AnyElement, App, Context, Entity, FontWeight, SharedString, Window, div, prelude::*, px};
 use loomfox_agents::catalog::AgentSpec;
+use loomfox_core::agents::FolderTrust;
 use loomfox_core::fox::{self, GOD};
 use loomfox_core::hire::{self, Draft, Offer};
 use loomfox_core::skills::{self, LevelSkill};
@@ -64,6 +65,10 @@ pub(in crate::shell) struct HireUi {
     pub max_tasks: u32,
     /// "Use my Claude Code setup" (off: a clean session).
     pub use_user_setup: bool,
+    /// You let its agent work in this company's channel folders: given here, once, so a channel
+    /// post never meets the agent's trust prompt ([`loomfox_core::folder_trust`]). Off until you
+    /// turn it on.
+    pub trust_folders: bool,
     pub model: String,
     pub model_open: bool,
     /// The model, for an agent whose models are typed in ([`model_typed`]).
@@ -105,6 +110,7 @@ impl HireUi {
             ask_before: Vec::new(),
             max_tasks: 1,
             use_user_setup: false,
+            trust_folders: false,
             model: String::new(),
             model_open: false,
             run: 0,
@@ -480,6 +486,7 @@ impl Shell {
         let agent = self.hire_agent_id();
         let spec = self.agents.spec(&agent);
         new.use_user_setup = self.hire.use_user_setup && spec.is_some_and(|spec| spec.caps.clean_settings);
+        new.trust_folders = self.hire.trust_folders && spec.is_some_and(|spec| spec.caps.folder_trust != FolderTrust::None);
         new.budget_usd = dollars(&self.hire.monthly.read(cx).text())?;
         new.per_task_usd = dollars(&self.hire.per_task.read(cx).text())?;
         new.ask_before = self.hire.ask_before.clone();
@@ -786,6 +793,20 @@ impl Shell {
                     }),
                 ))
             })
+            .when_some(spec.as_ref().filter(|spec| spec.caps.folder_trust != FolderTrust::None), |this, spec| {
+                let name = self.new_fox.name.read(cx).text().trim().to_string();
+                this.child(trust_toggle(
+                    "hire-trust-folders",
+                    self.hire.trust_folders,
+                    &name,
+                    &spec.name,
+                    theme,
+                    cx.listener(|this, on: &bool, _, cx| {
+                        this.hire.trust_folders = *on;
+                        cx.notify();
+                    }),
+                ))
+            })
             .into_any_element()
     }
 
@@ -1082,6 +1103,39 @@ pub(in crate::shell) fn user_setup_toggle(
                 .text_xs()
                 .text_color(theme.muted_foreground)
                 .child("Off: your Claude Code plugins, hooks and MCP servers aren't loaded."),
+        )
+        .into_any_element()
+}
+
+/// "Let Mira's agent (Claude Code) work in this company's channel folders": your OK, given at
+/// hire, for what its agent would otherwise ask in a prompt nobody answers.
+pub(in crate::shell) fn trust_toggle(
+    probe: &'static str,
+    on: bool,
+    bot: &str,
+    agent: &str,
+    theme: &Theme,
+    toggle: impl Fn(&bool, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let whose = if bot.is_empty() { "this bot's".to_string() } else { format!("{bot}'s") };
+    div()
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(probed(probe, Switch::new(probe, on).on_toggle(toggle)))
+                .child(div().text_sm().child(format!("Let {whose} agent ({agent}) work in this company's channel folders"))),
+        )
+        .child(
+            div()
+                .pl(px(40.0))
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(format!("Off: {agent} asks to trust a channel's folder the first time, and the bot waits for your OK in the thread.")),
         )
         .into_any_element()
 }

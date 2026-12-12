@@ -50,12 +50,18 @@ The `LOOMFOX_SCREENSHOT_*` variables in DEVELOPING.md open menus, click and sele
   read or write the real `~/loomfox`.
 - Never start a real Claude Code, Codex or other agent session from a test or a check. Tests use
   stub agents. Point `LOOMFOX_AGENT_PATH` at a folder of stubs.
-- Never write to an agent's own settings (`~/.claude`, `~/.codex` and the like).
+- Never write to an agent's own settings (`~/.claude`, `~/.codex` and the like). The one exception
+  is a folder-trust key in `~/.claude.json`, written only by `folder_trust` (see below). Tests
+  point `HOME` at a scratch folder and never touch the real file.
 
 ### Keep the product's promises
 
-- Loomfox never answers an agent's permission or trust prompt for the user. Don't add code that
-  does, even in a convenience path.
+- Loomfox never answers an agent's permission or trust prompt for the user, and never types
+  into a session that shows one. Don't add code that does, even in a convenience path. Folder
+  trust comes only from the user's explicit grant in Loomfox (at hire, or Allow on the thread's
+  note), recorded as `trust_folders` in the bot's `fox.toml`, and is applied before launch: one
+  `projects["<channel folder>"].hasTrustDialogAccepted` key in `~/.claude.json` (every other byte
+  kept, written atomically), or Codex's per-launch `-c projects=…`. No grant, no key.
 - Workers start clean (without the user's plugins and hooks) but keep the user's permission rules.
   Don't widen what an agent may do.
 - Security problems go to [SECURITY.md](SECURITY.md), not to a public issue or pull request.

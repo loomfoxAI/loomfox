@@ -472,6 +472,8 @@ pub struct FoxView {
     pub paused_reason: Option<String>,
     /// You chose Keep paused on its pause banner (`kept_paused` in `fox.toml`).
     pub kept_paused: bool,
+    /// You let its agent work in the company's channel folders (`trust_folders` in `fox.toml`).
+    pub trust_folders: bool,
     /// The agent its tasks start with (an agent id), or empty: the default.
     pub agent: String,
 }
@@ -770,6 +772,7 @@ fn company(globe: &Globe, company: loomfox_core::Company) -> CompanyView {
                 connectors: fox.connectors.clone(),
                 paused_reason: fox.paused_reason.clone(),
                 kept_paused: fox.kept_paused,
+                trust_folders: fox.trust_folders,
                 agent: fox.agent.clone(),
                 // Exactly what its sessions get (see loomfox_core::session_skills).
                 skills: loomfox_core::session_skills::usable(scope.skills()).into_iter().map(|skill| (skill.name, skill.level)).collect(),
@@ -985,6 +988,10 @@ fn channel_runs(company: &std::path::Path, dispatched: &[loomfox_core::dispatch:
         .filter(|run| run.channel.is_some())
         .filter_map(|run| {
             let session = sessions.iter().find(|session| session.file == run.session_file)?;
+            // Stopped at its agent's trust prompt: the thread's one note says so, not a card each.
+            if session.status.as_deref() == Some("needs_you") && session.detail.as_deref() == Some(loomfox_host::server::TRUST_DETAIL) {
+                return None;
+            }
             let at = run
                 .ended
                 .as_deref()

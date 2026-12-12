@@ -1097,6 +1097,24 @@ impl Shell {
                     .child(body),
             )
             .when(ui.tab != FaceTab::Upload, |this| this.child(div().flex().justify_between().px_1().children(swatches)))
+            // Your OK for its agent's folder trust, given once here (see `trust_toggle`).
+            .when_some(
+                self.agents.spec(&self.hire_agent_id()).filter(|spec| spec.caps.folder_trust != loomfox_core::agents::FolderTrust::None),
+                |this, spec| {
+                    let name = ui.name.read(cx).text().trim().to_string();
+                    this.child(div().px_1().child(super::hire_page::trust_toggle(
+                        "onboard-trust-folders",
+                        self.hire.trust_folders,
+                        &name,
+                        &spec.name,
+                        theme,
+                        cx.listener(|this, on: &bool, _, cx| {
+                            this.hire.trust_folders = *on;
+                            cx.notify();
+                        }),
+                    )))
+                },
+            )
             .when_some(self.new_fox.error.clone(), |this, error| {
                 this.child(probed("onboard-error", div().text_xs().text_color(theme.destructive).child(error)))
             })
