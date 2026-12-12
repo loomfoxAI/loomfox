@@ -76,6 +76,8 @@ pub(in crate::shell) struct WorkflowUi {
     pub status: Option<String>,
     /// Past runs lists every run, not only the latest few.
     pub all_runs: bool,
+    /// Delete's confirm is open for the workflow read.
+    pub delete: bool,
 }
 
 impl WorkflowUi {
@@ -112,6 +114,7 @@ impl WorkflowUi {
             editing: true,
             status: None,
             all_runs: false,
+            delete: false,
         }
     }
 }
@@ -750,6 +753,7 @@ impl Shell {
             .child(header)
             .when_some(self.wf.error.clone(), |this, error| this.child(div().px_8().pb_2().child(probed("wf-error", error_line(error, theme)))))
             .child(div().flex_1().min_h_0().flex().gap_4().px_8().pb_6().child(left).child(right))
+            .when(reading, |this| this.child(self.wf_delete_dialog(company, theme, cx)))
             .into_any_element()
     }
 

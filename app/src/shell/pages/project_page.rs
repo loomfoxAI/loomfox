@@ -58,6 +58,15 @@ impl ProjectTab {
     }
 }
 
+/// Project `ix`'s archived tasks, by number.
+pub(in crate::shell) fn archived_rows(company: &CompanyView, ix: usize) -> Vec<(&crate::data::WorktreeRow, &crate::data::TaskRow)> {
+    company
+        .task_rows()
+        .filter(|row| row.project == ix)
+        .filter_map(|row| Some((row, row.task.as_ref().filter(|task| task.archived && task.status != loomfox_core::task::TaskStatus::Discarded)?)))
+        .collect()
+}
+
 /// Done within this long counts as recent on the Overview.
 const RECENT: u64 = 7 * 24 * 60 * 60;
 
@@ -161,6 +170,7 @@ impl Shell {
     /// Opens `project`'s page (from the sidebar, a hook or a link).
     pub(in crate::shell) fn open_project_page(&mut self, project: &str, cx: &mut Context<Self>) {
         self.co.project_tab = ProjectTab::Overview;
+        self.co.project_archived = false;
         self.go(Page::Project(project.to_string()), cx);
     }
 
@@ -217,7 +227,25 @@ impl Shell {
                 .collect(),
             _ => tasks.iter().collect(),
         };
-        let lines: Vec<TaskLine> = shown
+        // Archived tasks are off the board; the Tasks tab lists them on request.
+        let archived = archived_rows(company, ix);
+        let archived_lines: Vec<TaskLine> = archived
+            .iter()
+            .map(|(row, task)| TaskLine {
+                key: task.key.clone(),
+                label: task.id.clone().unwrap_or_else(|| task.key.clone()),
+                title: task.title.clone(),
+                fox: row.fox.clone(),
+                runtime: task.agent.clone(),
+                state: crate::shell::organisms::home_work::state_of_row(company, row, now)
+                    .unwrap_or_else(|| loomfox_core::task_state::for_task(task.status, &[], &Default::default(), 0, 0, now)),
+                spend: company.home.spend_by_task.get(&(project.id.clone(), task.key.clone())).copied().flatten(),
+                waits: None,
+            })
+            .collect();
+        let archived_count = archived_lines.len();
+        let showing_archived = tab == ProjectTab::Tasks && self.co.project_archived;
+        let lines: Vec<TaskLine> = if showing_archived { archived_lines } else { shown
             .iter()
             .map(|item| TaskLine {
                 key: item.task.key.clone(),
@@ -235,10 +263,11 @@ impl Shell {
                 spend: company.home.spend_by_task.get(&(project.id.clone(), item.task.key.clone())).copied().flatten(),
                 waits: waits_line(&item.state, &crate::shell::organisms::home_work::holds(company, item.task, None).open_deps),
             })
-            .collect();
+            .collect() };
 
         // The cards a tab gives the whole left column; the right one keeps the rest.
-        let table = self.tasks_table(company, project, lines, tab == ProjectTab::Overview, theme, cx);
+        let archived_toggle = (tab == ProjectTab::Tasks).then_some((archived_count, showing_archived));
+        let table = self.tasks_table(company, project, lines, tab == ProjectTab::Overview, archived_toggle, theme, cx);
         let runs = self.project_runs(company, project, now, tab == ProjectTab::Overview, theme, cx);
         let agents_card = self.project_agents_card(company, project, ix, &agents, now, theme, cx);
         let needs_card = self.project_needs(company, project, &needs, &on_you, now, theme, cx);
@@ -397,7 +426,19 @@ impl Shell {
     }
 
     /// ID, Task, Agent, Runtime, Status and Spend: a row opens the task's page.
-    fn tasks_table(&self, company: &CompanyView, project: &ProjectView, lines: Vec<TaskLine>, overview: bool, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    /// The tasks table; `archived` (on the Tasks tab): how many archived tasks there are and
+    /// whether the table lists them, for its Archived switch.
+    #[allow(clippy::too_many_arguments)]
+    fn tasks_table(
+        &self,
+        company: &CompanyView,
+        project: &ProjectView,
+        lines: Vec<TaskLine>,
+        overview: bool,
+        archived: Option<(usize, bool)>,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let mono: SharedString = crate::tokens::fonts::mono(cx);
         let head = |text: &'static str| div().text_xs().text_color(theme.muted_foreground).child(text);
         let header = div()
@@ -500,6 +541,19 @@ impl Shell {
                 ),
             ))
         });
+        let showing_archived = archived.is_some_and(|(_, on)| on);
+        let archived_switch = archived.filter(|(count, on)| *count > 0 || *on).map(|(count, on)| {
+            div().ml_auto().child(probed(
+                "project-archived",
+                Button::new("project-archived", if on { "Back to open tasks".to_string() } else { format!("Archived {count}") })
+                    .variant(if on { ButtonVariant::Secondary } else { ButtonVariant::Outline })
+                    .size(ButtonSize::Xs)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.co.project_archived = !on;
+                        cx.notify();
+                    })),
+            ))
+        });
         div()
             .flex()
             .flex_col()
@@ -517,15 +571,27 @@ impl Shell {
                     .py_3()
                     .border_b_1()
                     .border_color(theme.border)
-                    .child(heading("Tasks"))
-                    .child(div().text_xs().text_color(theme.muted_foreground).child("open first"))
-                    .children(all),
+                    .child(heading(if showing_archived { "Archived tasks" } else { "Tasks" }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(if showing_archived { "off the board; Unarchive on a task's page brings it back" } else { "open first" }),
+                    )
+                    .children(all)
+                    .children(archived_switch),
             )
             .child(header)
             .children(rows)
             .when(empty, |this| {
                 this.child(
-                    div().px_4().py_4().border_t_1().border_color(theme.border).text_color(theme.muted_foreground).child("No tasks yet. New task starts one."),
+                    div()
+                        .px_4()
+                        .py_4()
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .text_color(theme.muted_foreground)
+                        .child(if showing_archived { "No archived tasks." } else { "No tasks yet. New task starts one." }),
                 )
             })
             .into_any_element()

@@ -43,6 +43,30 @@ pub(in crate::shell) struct DetailUi {
     pub changes: bool,
     /// The Project row's Link… menu is open.
     pub project_open: bool,
+    /// A file it names, open in the viewer over the page.
+    pub file: Option<Entity<crate::shell::organisms::viewer::FileViewer>>,
+}
+
+/// A file an approval names, as its chip shows it: where it is (the names are relative to the
+/// company folder), its name, and whether it is there.
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::shell) struct FileChip {
+    pub path: std::path::PathBuf,
+    pub name: String,
+    pub exists: bool,
+}
+
+pub(in crate::shell) fn file_chip(company: &std::path::Path, file: &str) -> FileChip {
+    let path = company.join(file);
+    let name = path.file_name().map(|name| name.to_string_lossy().to_string()).unwrap_or_else(|| file.to_string());
+    let exists = path.exists();
+    FileChip { path, name, exists }
+}
+
+/// Whether the in-app viewer shows `path` (a picture or text); else it is shown in Finder.
+pub(in crate::shell) fn opens_in_viewer(path: &std::path::Path) -> bool {
+    use crate::shell::organisms::viewer::{Content, load};
+    path.is_file() && matches!(load(path), Content::Text { .. } | Content::Image)
 }
 
 /// A step that starts a task, as a goal's plan files them ("Start: …").
@@ -373,6 +397,13 @@ impl Shell {
             .id("approval-page")
             .when_some(self.co.nyd.focus.as_ref(), |this, focus| this.track_focus(focus))
             .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                // Esc closes an open file first.
+                if event.keystroke.key == "escape" && this.co.nyd.file.is_some() {
+                    this.co.nyd.file = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 if event.keystroke.key == "enter" || event.keystroke.key == "escape" {
                     this.approval_key(event, window, cx);
                 }
@@ -391,6 +422,60 @@ impl Shell {
             .flex()
             .child(main)
             .child(self.approval_rail(company, item, &who, now, theme, cx))
+            .child(self.approval_file_dialog(theme, cx))
+            .into_any_element()
+    }
+
+    /// Opens a file the approval names: in the viewer over the page when it shows that kind,
+    /// else in Finder. Neither changes the mode.
+    fn open_approval_file(&mut self, path: std::path::PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if opens_in_viewer(&path) {
+            let mono = crate::tokens::fonts::mono(cx);
+            let viewer = cx.new(|cx| crate::shell::organisms::viewer::FileViewer::new(path, mono, cx));
+            let handle = viewer.read(cx).focus_handle(cx);
+            self.co.nyd.file = Some(viewer);
+            window.focus(&handle, cx);
+        } else {
+            crate::shell::organisms::projects::reveal(&path);
+        }
+        cx.notify();
+    }
+
+    /// The open file, over the page: Esc or a click outside closes it.
+    fn approval_file_dialog(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let file = self.co.nyd.file.clone();
+        let title = file.as_ref().map(|viewer| viewer.read(cx).title()).unwrap_or_default();
+        let shown = file.as_ref().map(|viewer| viewer.read(cx).path().to_path_buf());
+        let footer = div()
+            .flex()
+            .gap_2()
+            .children(shown.map(|path| {
+                probed(
+                    "approval-file-reveal",
+                    Button::new("approval-file-reveal", "Show in Finder")
+                        .variant(ButtonVariant::Outline)
+                        .size(ButtonSize::Sm)
+                        .on_click(move |_, _, _| crate::shell::organisms::projects::reveal(&path)),
+                )
+            }))
+            .child(probed(
+                "approval-file-close",
+                Button::new("approval-file-close", "Close").size(ButtonSize::Sm).on_click(cx.listener(|this, _, _, cx| {
+                    this.co.nyd.file = None;
+                    cx.notify();
+                })),
+            ));
+        crate::ui::dialog::Dialog::new("approval-file", file.is_some())
+            .width(px(820.0))
+            .title(title)
+            .on_open_change(cx.listener(|this, open: &bool, _, cx| {
+                if !*open {
+                    this.co.nyd.file = None;
+                    cx.notify();
+                }
+            }))
+            .children(file.map(|viewer| probed("approval-file-view", div().h(px(520.0)).rounded(px(8.0)).border_1().border_color(theme.border).overflow_hidden().child(viewer))))
+            .footer(footer)
             .into_any_element()
     }
 
@@ -1039,10 +1124,50 @@ impl Shell {
         }
         rows.push(kv_row("Project", self.approval_project(company, item, theme, cx), theme));
         if let Some(task) = &item.task {
-            rows.push(kv_row("Task", task.clone(), theme));
+            // The task's page, when the company has it.
+            let value = match linked_task(company, item) {
+                Some((project, row)) => {
+                    let key = row.key.clone();
+                    probed(
+                        "approval-task",
+                        link_text("approval-task", task.clone()).on_click(cx.listener(move |this, _, window, cx| this.open_task_page(&project, &key, window, cx))),
+                    )
+                    .into_any_element()
+                },
+                None => div().truncate().child(task.clone()).into_any_element(),
+            };
+            rows.push(kv_row("Task", value, theme));
         }
         if !item.files.is_empty() {
-            rows.push(kv_row("Files", div().truncate().child(item.files.join(", ")), theme));
+            let chips = item.files.iter().enumerate().map(|(ix, file)| {
+                let chip = file_chip(&company.path, file);
+                let full = crate::shell::display_path(&chip.path);
+                let path = chip.path.clone();
+                let body = div()
+                    .id(("approval-file", ix))
+                    .max_w_full()
+                    .px_2()
+                    .py(px(1.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.background)
+                    .text_xs()
+                    .truncate()
+                    .when(chip.exists, |this| {
+                        this.cursor_pointer().hover(|this| this.border_color(theme.ring)).on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_approval_file(path.clone(), window, cx)
+                        }))
+                    })
+                    .when(!chip.exists, |this| this.text_color(theme.muted_foreground).line_through())
+                    .child(if chip.exists { chip.name.clone() } else { format!("{} · missing", chip.name) });
+                let tip = if chip.exists { full } else { format!("{full} isn't there any more") };
+                probed(
+                    format!("approval-file-{ix}"),
+                    crate::ui::tooltip::Tooltip::new(("approval-file-tip", ix), tip).trigger(body),
+                )
+            });
+            rows.push(kv_row("Files", div().flex().flex_wrap().gap_1().children(chips), theme));
         }
         let open = item.waiting(now) || item.status == Status::Snoozed;
         let deadline = item.decide_by.as_deref().and_then(loomfox_core::time::parse_rfc3339);
@@ -1145,6 +1270,28 @@ fn meter(share: f32, theme: &Theme) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file chip names the file relative to the company, says when it is gone, and opens
+    /// text and pictures in the viewer (anything else is shown in Finder).
+    #[test]
+    fn file_chips_resolve_paths_against_the_company() {
+        let dir = tempfile::tempdir().unwrap();
+        let company = dir.path().join("kitsune");
+        std::fs::create_dir_all(company.join("scripts")).unwrap();
+        std::fs::write(company.join("scripts/ep15.md"), "# Episode 15\n").unwrap();
+        std::fs::write(company.join("cover.bin"), [0u8, 159, 146, 150]).unwrap();
+
+        let chip = file_chip(&company, "scripts/ep15.md");
+        assert_eq!(chip, FileChip { path: company.join("scripts/ep15.md"), name: "ep15.md".into(), exists: true });
+        assert!(opens_in_viewer(&chip.path));
+
+        let gone = file_chip(&company, "notes/old.txt");
+        assert_eq!((gone.name.as_str(), gone.exists), ("old.txt", false));
+        assert!(!opens_in_viewer(&gone.path));
+
+        assert!(!opens_in_viewer(&file_chip(&company, "cover.bin").path), "a binary file goes to Finder");
+        assert!(!opens_in_viewer(&file_chip(&company, "scripts").path), "so does a folder");
+    }
 
     fn item(n: u32, status: Status) -> Approval {
         Approval {

@@ -13,7 +13,7 @@ use crate::shell::Shell;
 use crate::shell::pages::onboarding::probed;
 use crate::shell::molecules::project_tile::{ICONS, SWATCHES, auto_swatch, tile};
 use crate::tokens::brand;
-use crate::tokens::icons::{ARROW_LEFT, BELL, BOOK_OPEN, COPY, FOLDER_OPEN, HARD_DRIVE, IMAGE, ROTATE_CCW, PLUG, SEARCH, SETTINGS, SQUARE_TERMINAL, TRASH_2, icon};
+use crate::tokens::icons::{ARROW_LEFT, BELL, BOOK_OPEN, BUILDING_2, COPY, FOLDER_OPEN, HARD_DRIVE, IMAGE, ROTATE_CCW, PLUG, SEARCH, SETTINGS, SQUARE_TERMINAL, TRASH_2, icon};
 use crate::tokens::theme::Theme;
 use crate::ui::button::{Button, ButtonSize, ButtonVariant};
 use crate::ui::scroll_area::ScrollArea;
@@ -36,6 +36,8 @@ pub(in crate::shell) enum SettingsSection {
     /// Hire a worker.
     Hire,
     You,
+    /// The company itself: its name.
+    Company,
     Connectors,
     Library,
     Storage,
@@ -61,6 +63,7 @@ impl Shell {
             SettingsSection::Globes
             | SettingsSection::Hire
             | SettingsSection::You
+            | SettingsSection::Company
             | SettingsSection::Connectors
             | SettingsSection::Library
             | SettingsSection::Storage
@@ -115,6 +118,11 @@ impl Shell {
             SettingsSection::Storage => self.refresh_storage(cx),
             SettingsSection::Globes => self.open_globe_settings(cx),
             SettingsSection::You => self.load_you_settings(),
+            SettingsSection::Company => {
+                let name = self.current_company().map(|company| company.name.clone()).unwrap_or_default();
+                self.projects.company_name.update(cx, |input, cx| input.set_text(name, window, cx));
+                self.projects.company_error = None;
+            },
             SettingsSection::Agents
             | SettingsSection::Hire
             | SettingsSection::Connectors
@@ -179,6 +187,12 @@ impl Shell {
                 theme,
             ),
             SettingsSection::You => self.page_frame("You", None, self.you_page(theme, cx), theme),
+            SettingsSection::Company => self.page_frame(
+                "Company",
+                Some("The company's own settings. Each bot has its settings on its own page.".into()),
+                self.company_settings_page(theme, cx),
+                theme,
+            ),
             SettingsSection::Connectors => self.page_frame(
                 "Connectors",
                 Some("MCP servers your bots can be given, for this company. Give them to a bot on its Connectors tab.".into()),
@@ -428,6 +442,20 @@ impl Shell {
                         Some("profile"),
                     )
                     .on_click(cx.listener(|this, _, window, cx| this.open_settings_section(SettingsSection::You, window, cx))),
+                ));
+            }
+            if shown(&["company", "rename", "name"]) {
+                let name = self.company_view().map(|company| company.name.clone()).unwrap_or_default();
+                workers.push(probed(
+                    "settings-company",
+                    nav_row(
+                        "settings-company".into(),
+                        section == SettingsSection::Company,
+                        icon(BUILDING_2).size(px(16.0)).text_color(theme.muted_foreground).into_any_element(),
+                        "Company".into(),
+                        Some(&name),
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| this.open_settings_section(SettingsSection::Company, window, cx))),
                 ));
             }
             if shown(&["hire", "new bot"]) {
@@ -1050,6 +1078,38 @@ impl Shell {
             .into_any_element()
     }
 
+    /// Settings › Company: the name, saved on Return or Save.
+    fn company_settings_page(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Name"))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().max_w(px(360.0)).child(probed("company-name", self.projects.company_name.clone().into_any_element())))
+                    .child(probed(
+                        "company-name-save",
+                        Button::new("company-name-save", "Save").size(ButtonSize::Sm).on_click(cx.listener(|this, _, _, cx| this.save_company_name(cx))),
+                    )),
+            )
+            .child(div().text_xs().text_color(theme.muted_foreground).child("The rail, the top bar and your bots see the new name. Its folder keeps its id."))
+            .children(self.projects.company_error.clone().map(|error| probed("company-name-error", crate::shell::templates::companies::error_line(error, theme))))
+            .into_any_element()
+    }
+
+    /// Return in Settings › Company's name: renames the company through its `company.toml`.
+    pub(in crate::shell) fn save_company_name(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.current_company().map(|company| company.path.clone()) else { return };
+        let name = self.projects.company_name.read(cx).text().to_string();
+        self.projects.company_error = loomfox_core::project::rename_company(&path, &name).err();
+        self.reload(cx);
+        cx.notify();
+    }
+
     /// Project `ix`'s company folder and id.
     fn settings_target(&self, ix: usize) -> Option<(std::path::PathBuf, String)> {
         let company = self.current_company()?;
@@ -1401,6 +1461,30 @@ pub(in crate::shell) fn progress_ring(done: usize, total: usize, size: f32, them
 #[cfg(test)]
 mod tests {
     use super::letter_suggestions;
+
+    /// Settings › Company's Save: the company's name changes where the app reads it; a name
+    /// another company has is refused with a reason to show.
+    #[test]
+    fn renaming_the_company_changes_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("loomfox");
+        let companies = root.join("globes/demo/companies");
+        for (id, name) in [("kitsune", "Kitsune Studio"), ("tanuki", "Tanuki Labs")] {
+            std::fs::create_dir_all(companies.join(id).join("projects")).unwrap();
+            std::fs::write(companies.join(id).join("company.toml"), format!("name = \"{name}\"\n")).unwrap();
+        }
+        std::fs::write(root.join("globes/demo/globe.toml"), "name = \"demo\"\n").unwrap();
+        let names = || {
+            let mut names: Vec<String> = crate::data::load_globe(Some(root.clone()), None).into_iter().map(|company| company.name).collect();
+            names.sort();
+            names
+        };
+        assert_eq!(names(), ["Kitsune Studio", "Tanuki Labs"]);
+        loomfox_core::project::rename_company(&companies.join("kitsune"), "Kitsune Films").unwrap();
+        assert_eq!(names(), ["Kitsune Films", "Tanuki Labs"]);
+        assert!(loomfox_core::project::rename_company(&companies.join("kitsune"), "Tanuki Labs").is_err());
+        assert_eq!(names(), ["Kitsune Films", "Tanuki Labs"]);
+    }
 
     #[test]
     fn a_name_suggests_three_letter_pairs() {
