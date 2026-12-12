@@ -26,7 +26,7 @@ use crate::shell::Shell;
 use crate::shell::molecules::foxes::LinkLook;
 use crate::tokens::brand;
 use crate::data::{CompanyView, TaskRow, WorktreeRow};
-use crate::tokens::icons::{CHEVRON_DOWN, CHEVRON_RIGHT, ELLIPSIS, icon};
+use crate::tokens::icons::{CHEVRON_DOWN, CHEVRON_RIGHT, COPY, ELLIPSIS, icon};
 use crate::shell::organisms::terminal_view::Launch;
 use crate::tokens::theme::Theme;
 use crate::ui::button::{Button, ButtonSize, ButtonVariant};
@@ -85,6 +85,8 @@ pub(in crate::shell) struct TaskPageData {
     pub company: PathBuf,
     /// Its done report (`loomfox done` keeps it next to the task), when there is one.
     pub report: Option<String>,
+    /// Every label the project's tasks use, for Labels' suggestions.
+    pub labels: Vec<String>,
 }
 
 pub(in crate::shell) struct TaskPageUi {
@@ -100,6 +102,16 @@ pub(in crate::shell) struct TaskPageUi {
     pub menu: bool,
     pub status_menu: bool,
     pub assignee_menu: bool,
+    pub reviewer_menu: bool,
+    pub goal_menu: bool,
+    pub agent_menu: bool,
+    /// Labels' add box, being typed: Enter adds what it holds, a suggestion adds that one.
+    pub label_add: Option<(Entity<TextInput>, gpui::Subscription)>,
+    /// Waiting on's add box: it filters the tasks it may wait on; Enter adds the first.
+    pub dep_add: Option<(Entity<TextInput>, gpui::Subscription)>,
+    /// Archive refused for these uncommitted files, until Archive anyway.
+    pub archive_dirty: Option<Vec<String>>,
+    pub archiving: bool,
     pub reply_to_menu: bool,
     /// Who a reply goes to; None: the task's worker.
     pub reply_to: Option<String>,
@@ -130,6 +142,13 @@ impl TaskPageUi {
             menu: false,
             status_menu: false,
             assignee_menu: false,
+            reviewer_menu: false,
+            goal_menu: false,
+            agent_menu: false,
+            label_add: None,
+            dep_add: None,
+            archive_dirty: None,
+            archiving: false,
             reply_to_menu: false,
             reply_to: None,
             history: 0,
@@ -433,6 +452,100 @@ pub(in crate::shell) fn as_markdown(task: &Task) -> String {
     out
 }
 
+/// A change the properties panel makes, each through its core setter.
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::shell) enum PanelEdit {
+    /// A bot id, GOD for you, or nobody.
+    Reviewer(Option<String>),
+    Goal(Option<u32>),
+    Labels(Vec<String>),
+    Deps(Vec<String>),
+    /// An agent id, or None for its bot's own.
+    Agent(Option<String>),
+}
+
+pub(in crate::shell) fn apply_edit(project: &loomfox_core::Project, task: &Task, edit: PanelEdit) -> Result<Task, String> {
+    match edit {
+        PanelEdit::Reviewer(who) => task::set_reviewer(project, task, who.as_deref()),
+        PanelEdit::Goal(goal) => task::set_goal(project, task, goal),
+        PanelEdit::Labels(labels) => task::set_labels(project, task, &labels),
+        PanelEdit::Deps(deps) => task::set_deps(project, task, &deps),
+        PanelEdit::Agent(agent) => task::set_agent(project, task, agent.as_deref()),
+    }
+}
+
+/// `list` with `item` added at the end (once, ignoring case) or taken out.
+pub(in crate::shell) fn toggled(list: &[String], item: &str, add: bool) -> Vec<String> {
+    let item = item.trim();
+    let mut out: Vec<String> = list.iter().filter(|other| !other.eq_ignore_ascii_case(item)).cloned().collect();
+    if add && !item.is_empty() {
+        out.push(item.to_string());
+    }
+    out
+}
+
+/// Labels to suggest while `query` is typed: ones the project uses that the task hasn't,
+/// containing it.
+pub(in crate::shell) fn label_suggestions(known: &[String], current: &[String], query: &str) -> Vec<String> {
+    let query = query.trim().to_lowercase();
+    known
+        .iter()
+        .filter(|label| !current.iter().any(|have| have.eq_ignore_ascii_case(label)))
+        .filter(|label| query.is_empty() || label.to_lowercase().contains(&query))
+        .cloned()
+        .collect()
+}
+
+/// A task as Waiting on's picker sees it: its short id, title, what it waits on and its parent.
+pub(in crate::shell) struct DepNode<'a> {
+    pub id: &'a str,
+    pub title: &'a str,
+    pub deps: &'a [String],
+    pub parent: Option<&'a str>,
+}
+
+/// Whether `from` waits on `target`, through any chain of dependencies.
+fn waits_on(nodes: &[DepNode], from: &str, target: &str) -> bool {
+    let mut seen: Vec<&str> = Vec::new();
+    let mut stack = vec![from];
+    while let Some(at) = stack.pop() {
+        if at.eq_ignore_ascii_case(target) {
+            return true;
+        }
+        if seen.contains(&at) {
+            continue;
+        }
+        seen.push(at);
+        if let Some(node) = nodes.iter().find(|node| node.id.eq_ignore_ascii_case(at)) {
+            stack.extend(node.deps.iter().map(String::as_str));
+        }
+    }
+    false
+}
+
+/// The tasks `id` may wait on, matching `query` (id or title): not itself, not one it waits on
+/// already, not one that waits on it (that would be a cycle), and not its parents (a parent
+/// waits on its sub-tasks).
+pub(in crate::shell) fn dep_candidates(nodes: &[DepNode], id: &str, current: &[String], query: &str) -> Vec<(String, String)> {
+    let mut ancestors: Vec<&str> = Vec::new();
+    let mut at = nodes.iter().find(|node| node.id == id).and_then(|node| node.parent);
+    while let Some(parent) = at.filter(|parent| !ancestors.contains(parent)) {
+        ancestors.push(parent);
+        at = nodes.iter().find(|node| node.id == parent).and_then(|node| node.parent);
+    }
+    let query = query.trim().to_lowercase();
+    nodes
+        .iter()
+        .filter(|node| node.id != id && !current.iter().any(|dep| dep.eq_ignore_ascii_case(node.id)))
+        .filter(|node| !ancestors.contains(&node.id) && !waits_on(nodes, node.id, id))
+        .filter(|node| query.is_empty() || node.id.to_lowercase().contains(&query) || node.title.to_lowercase().contains(&query))
+        .map(|node| (node.id.to_string(), node.title.to_string()))
+        .collect()
+}
+
+/// How many suggestions an add box lists under it.
+const SUGGESTIONS_SHOWN: usize = 6;
+
 impl Shell {
     /// Opens task `key` of project `project` on its page, remembering where Back goes.
     pub(in crate::shell) fn open_task_page(&mut self, project: &str, key: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -448,6 +561,9 @@ impl Shell {
             self.tp.subtask = None;
             self.tp.reply_to = None;
             self.tp.notice = None;
+            self.tp.label_add = None;
+            self.tp.dep_add = None;
+            self.tp.archive_dirty = None;
         }
         self.co.page = Page::Task;
         self.co.error = None;
@@ -527,6 +643,9 @@ impl Shell {
                 .map(|text| text.trim().to_string())
                 .filter(|text| !text.is_empty());
             let edits = edited(&runs);
+            let mut labels: Vec<String> = all.iter().flat_map(|other| other.labels.iter().cloned()).collect();
+            labels.sort_by_key(|label| label.to_lowercase());
+            labels.dedup();
             let mine: Vec<String> = files.iter().flatten().map(|file| file.path.clone()).collect();
             let overlaps: Vec<(String, String, Vec<String>)> = if mine.is_empty() {
                 Vec::new()
@@ -582,6 +701,7 @@ impl Shell {
                 bot,
                 company: company_path.clone(),
                 report,
+                labels,
             })
         });
         cx.spawn(async move |this, cx| {
@@ -676,6 +796,136 @@ impl Shell {
         self.reload(cx);
         self.load_task_page(cx);
         cx.notify();
+    }
+
+    /// A panel picker's change, written through its core setter.
+    fn panel_edit(&mut self, edit: PanelEdit, cx: &mut Context<Self>) {
+        self.tp.reviewer_menu = false;
+        self.tp.goal_menu = false;
+        self.tp.agent_menu = false;
+        self.change_task(cx, move |project, task| apply_edit(project, task, edit));
+    }
+
+    /// An add box in the panel (Labels' or Waiting on's): Enter adds, Esc closes.
+    fn panel_add_box(&mut self, placeholder: &str, deps: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let input = cx.new(|cx| TextInput::new(cx).placeholder(placeholder.to_string()));
+        let events = cx.subscribe(&input, move |this, _, event: &InputEvent, cx| match event {
+            InputEvent::Submit(text) => {
+                if deps {
+                    this.add_first_dep(text, cx);
+                } else {
+                    this.add_label(text, cx);
+                }
+            },
+            InputEvent::Change(_) => cx.notify(),
+        });
+        let handle = input.read(cx).focus_handle(cx);
+        if deps {
+            self.tp.dep_add = Some((input, events));
+            self.tp.label_add = None;
+        } else {
+            self.tp.label_add = Some((input, events));
+            self.tp.dep_add = None;
+        }
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    /// Adds label `label` (as typed, or a suggestion) to the shown task.
+    fn add_label(&mut self, label: &str, cx: &mut Context<Self>) {
+        let Some(data) = &self.tp.data else { return };
+        if label.trim().is_empty() {
+            self.tp.label_add = None;
+            cx.notify();
+            return;
+        }
+        let labels = toggled(&data.task.labels, label, true);
+        self.tp.label_add = None;
+        self.panel_edit(PanelEdit::Labels(labels), cx);
+    }
+
+    /// The tasks the shown one may wait on, matching `query`.
+    fn shown_dep_candidates(&self, query: &str) -> Vec<(String, String)> {
+        let (Some(data), Some(company)) = (&self.tp.data, self.current_company()) else { return Vec::new() };
+        let Some(id) = data.task.id.as_deref() else { return Vec::new() };
+        let rows: Vec<&TaskRow> = company.task_rows().filter_map(|row| row.task.as_ref()).filter(|task| !task.archived).collect();
+        let nodes: Vec<DepNode> = rows
+            .iter()
+            .filter_map(|row| {
+                Some(DepNode { id: row.id.as_deref()?, title: &row.title, deps: &row.deps, parent: row.parent.as_deref() })
+            })
+            .collect();
+        dep_candidates(&nodes, id, &data.task.deps, query)
+    }
+
+    /// Enter in Waiting on's box: the first task it lists.
+    fn add_first_dep(&mut self, query: &str, cx: &mut Context<Self>) {
+        match self.shown_dep_candidates(query).into_iter().next() {
+            Some((id, _)) => self.add_dep(&id, cx),
+            None => {
+                self.co.error = Some(format!("No task matches “{}” that this one can wait on.", query.trim()));
+                cx.notify();
+            },
+        }
+    }
+
+    fn add_dep(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(data) = &self.tp.data else { return };
+        let deps = toggled(&data.task.deps, id, true);
+        self.tp.dep_add = None;
+        self.panel_edit(PanelEdit::Deps(deps), cx);
+    }
+
+    /// Archive (`force`: even with uncommitted changes) or Unarchive, off the UI thread: archiving
+    /// removes the task's folder. Refused while a session runs in it.
+    fn set_task_archived(&mut self, archive: bool, force: bool, live: bool, cx: &mut Context<Self>) {
+        self.tp.menu = false;
+        if archive && live {
+            self.co.error = Some("A session is still running in this task. Stop it before archiving.".into());
+            cx.notify();
+            return;
+        }
+        let Some(data) = &self.tp.data else { return };
+        let Some(company) = self.current_company() else { return };
+        let Some(project) = company.projects.iter().find(|project| project.id == data.project_id) else { return };
+        let project = loomfox_core::Project::open(project.path.clone());
+        let item = data.task.clone();
+        let path = item.dir.clone();
+        self.tp.archiving = true;
+        self.tp.archive_dirty = None;
+        self.co.error = None;
+        cx.notify();
+        let job = cx.background_executor().spawn(async move {
+            if archive {
+                task::archive(&project, &item, force).map(|_| ())
+            } else {
+                task::unarchive(&project, &item).map(|_| ()).map_err(task::TaskError::Message)
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.tp.archiving = false;
+                match result {
+                    Ok(()) => {
+                        // The folder is gone: so is anything still open in it.
+                        if archive && let Some(set) = this.tab_sets.remove(&path) {
+                            for tab in set.panes.into_values().flat_map(|pane| pane.tabs) {
+                                if let Some(view) = tab.terminal() {
+                                    view.update(cx, |view, _| view.close());
+                                }
+                            }
+                        }
+                    },
+                    Err(task::TaskError::Dirty(files)) => this.tp.archive_dirty = Some(files),
+                    Err(error) => this.co.error = Some(error.to_string()),
+                }
+                this.reload(cx);
+                this.load_task_page(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// The task page.
@@ -1295,6 +1545,33 @@ impl Shell {
         };
         let composer = (self.tp.tab == TaskTab::Chat).then(|| self.task_composer(company, task, on_you, theme, cx));
 
+        // Archived: off the board until Unarchive.
+        let archived_line = task.archived.then(|| {
+            probed("tp-archived", quiet("Archived: it is off the board and its folder is gone. Unarchive in ⋯ brings it back.", theme))
+        });
+        // Archive refused for uncommitted changes: they are lost if it goes ahead.
+        let archive_dirty = self.tp.archive_dirty.clone().map(|files| {
+            let live = run.is_some();
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .text_sm()
+                .child(div().flex_1().min_w_0().child(format!("Its folder has uncommitted changes, lost if it is archived: {}", files.join(", "))))
+                .child(probed(
+                    "tp-archive-anyway",
+                    Button::new("tp-archive-anyway", "Archive anyway").variant(ButtonVariant::Destructive).size(ButtonSize::Sm).on_click(
+                        cx.listener(move |this, _, _, cx| this.set_task_archived(true, true, live, cx)),
+                    ),
+                ))
+                .child(Button::new("tp-archive-keep", "Keep it").variant(ButtonVariant::Ghost).size(ButtonSize::Sm).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.tp.archive_dirty = None;
+                        cx.notify();
+                    },
+                )))
+        });
+
         // The bar spans the column; under it the page scrolls, no wider than the board's 820.
         let main = div().flex_1().min_w_0().h_full().flex().flex_col().child(top).child(
             div().id("tp-main").flex_1().min_h_0().overflow_y_scroll().child(
@@ -1310,6 +1587,8 @@ impl Shell {
                     .child(header)
                     .when_some(self.co.error.clone(), |this, error| this.child(crate::shell::templates::companies::error_line(error, theme)))
                     .when_some(self.tp.notice.clone(), |this, notice| this.child(quiet(&notice, theme)))
+                    .children(archived_line)
+                    .children(archive_dirty)
                     .children(crate::shell::atoms::changes::confirmation("task-copied", probed("tp-copied", quiet("Copied the task as markdown.", theme)), cx))
                     .children(review)
                     .children(banner)
@@ -1355,7 +1634,8 @@ impl Shell {
         let paused = task.file.is_some() && self.tp_paused(task);
         let path = task.dir.clone();
         let markdown = as_markdown(task);
-        let open = !matches!(task.status, TaskStatus::Done | TaskStatus::Discarded);
+        let open = !matches!(task.status, TaskStatus::Done | TaskStatus::Discarded) && !task.archived;
+        let live = run.is_some();
         let mut menu = DropdownMenu::new("tp-menu", self.tp.menu)
             .side(Side::Bottom)
             .width(px(220.0))
@@ -1390,6 +1670,14 @@ impl Shell {
                 crate::shell::atoms::changes::mark("task-copied");
                 cx.notify();
             })));
+        // Archive takes it off the board and removes its folder (its branch stays); the
+        // project's Tasks › Archived lists it, and Unarchive here brings it back.
+        if task.file.is_some() && !task.legacy {
+            let archived = task.archived;
+            menu = menu.separator().item(MenuItem::new(if archived { "Unarchive" } else { "Archive" }).on_select(cx.listener(
+                move |this, _, _, cx| this.set_task_archived(!archived, false, live, cx),
+            )));
+        }
         menu.into_any_element()
     }
 
@@ -2515,6 +2803,18 @@ impl Shell {
                     },
                 )));
         }
+        // A picker's trigger: the value, then the chevron, as Assignee's.
+        let picker = |id: &'static str, value: AnyElement| {
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .min_w_0()
+                .cursor_pointer()
+                .child(div().min_w_0().child(value))
+                .child(icon(CHEVRON_DOWN).size(px(12.0)).flex_none().text_color(theme.muted_foreground))
+        };
         // The task's agent, else the one its latest run used.
         let agent = task
             .agent
@@ -2522,12 +2822,144 @@ impl Shell {
             .or_else(|| data.runs.last().map(|run| run.session.agent.as_str()).filter(|agent| !agent.is_empty()))
             .map(|agent| self.agent_label(agent))
             .unwrap_or_else(|| "—".into());
+        // Agent picker: a change applies from its next run, never to one under way.
+        let mut agent_menu = DropdownMenu::new("tp-agent-menu", self.tp.agent_menu)
+            .side(Side::Bottom)
+            .width(px(200.0))
+            .trigger(probed("tp-agent", picker("tp-agent", text(agent))))
+            .on_open_change(cx.listener(|this, open: &bool, _, cx| {
+                this.tp.agent_menu = *open;
+                cx.notify();
+            }));
+        agent_menu = agent_menu.item(MenuItem::new("Its bot's agent").checked(task.agent.is_none()).on_select(
+            cx.listener(|this, _, _, cx| this.panel_edit(PanelEdit::Agent(None), cx)),
+        ));
+        for spec in self.installed_agents() {
+            let id = spec.id.clone();
+            agent_menu = agent_menu.item(MenuItem::new(spec.name.clone()).checked(task.agent.as_deref() == Some(spec.id.as_str())).on_select(
+                cx.listener(move |this, _, _, cx| this.panel_edit(PanelEdit::Agent(Some(id.clone())), cx)),
+            ));
+        }
+        let agent_value = div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(agent_menu)
+            .child(div().text_xs().text_color(theme.muted_foreground).child("A change applies to its next run."))
+            .into_any_element();
         let goal = task
             .goal
             .and_then(|n| company.home.goals.iter().find(|goal| goal.n == n))
-            .map(|goal| goal.title.clone())
-            .unwrap_or_else(|| "None".into());
-        let labels = div().flex().flex_wrap().gap_1().children(task.labels.iter().map(|label| chip(label.clone()))).into_any_element();
+            .map(|goal| goal.title.clone());
+        // Goal picker: the company's goals.
+        let goal_shown = match goal {
+            Some(title) => text(title),
+            None => quiet_value("None"),
+        };
+        let mut goal_menu = DropdownMenu::new("tp-goal-menu", self.tp.goal_menu)
+            .side(Side::Bottom)
+            .width(px(240.0))
+            .trigger(probed("tp-goal", picker("tp-goal", goal_shown)))
+            .on_open_change(cx.listener(|this, open: &bool, _, cx| {
+                this.tp.goal_menu = *open;
+                cx.notify();
+            }));
+        for item in &company.home.goals {
+            let n = item.n;
+            goal_menu = goal_menu.item(MenuItem::new(item.title.clone()).checked(task.goal == Some(n)).on_select(
+                cx.listener(move |this, _, _, cx| this.panel_edit(PanelEdit::Goal(Some(n)), cx)),
+            ));
+        }
+        if !company.home.goals.is_empty() {
+            goal_menu = goal_menu.separator();
+        }
+        goal_menu = goal_menu.item(MenuItem::new("No goal").checked(task.goal.is_none()).on_select(
+            cx.listener(|this, _, _, cx| this.panel_edit(PanelEdit::Goal(None), cx)),
+        ));
+        // Labels: a chip each with ✕, then + for the add box.
+        let label_chips = task.labels.iter().enumerate().map(|(ix, label)| {
+            let drop = toggled(&task.labels, label, false);
+            chip(label.clone()).flex().items_center().gap(px(4.0)).child(probed(
+                format!("tp-label-x-{ix}"),
+                div()
+                    .id(("tp-label-x", ix))
+                    .cursor_pointer()
+                    .text_color(theme.muted_foreground)
+                    .hover(|this| this.text_color(theme.foreground))
+                    .child("✕")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.panel_edit(PanelEdit::Labels(drop.clone()), cx);
+                    })),
+            ))
+        });
+        let add_chip = |id: &'static str| {
+            chip("+".into()).id(id).cursor_pointer().text_color(theme.muted_foreground).hover(|this| this.border_color(theme.ring))
+        };
+        let labels = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .children(label_chips)
+            .when(task.labels.is_empty() && self.tp.label_add.is_none(), |this| this.child(quiet_value("None")))
+            .when(self.tp.label_add.is_none(), |this| {
+                this.child(probed(
+                    "tp-label-add",
+                    add_chip("tp-label-add").on_click(cx.listener(|this, _, window, cx| this.panel_add_box("A label", false, window, cx))),
+                ))
+            })
+            .into_any_element();
+        // A list under an add box: what matches what is typed, a click adds it.
+        let suggestion = |probe: &'static str, ix: usize, lead: Option<String>, line: String| {
+            div()
+                .id((probe, ix))
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_2()
+                .py(px(3.0))
+                .rounded(px(6.0))
+                .text_sm()
+                .cursor_pointer()
+                .hover(|this| this.bg(theme.accent))
+                .children(lead.map(|lead| div().flex_none().text_xs().font_family(mono.clone()).text_color(theme.muted_foreground).child(lead)))
+                .child(div().min_w_0().truncate().child(line))
+        };
+        let add_box = |input: Entity<TextInput>, probe: &'static str, rows: Vec<AnyElement>, close: fn(&mut Shell), cx: &mut Context<Self>| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .pl(px(104.0))
+                .pb_1()
+                .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
+                    if event.keystroke.key == "escape" {
+                        close(this);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }))
+                .child(probed(probe, input))
+                .children(rows)
+        };
+        let label_box = self.tp.label_add.as_ref().map(|(input, _)| {
+            let typed = input.read(cx).text().to_string();
+            let rows = label_suggestions(&data.labels, &task.labels, &typed)
+                .into_iter()
+                .take(SUGGESTIONS_SHOWN)
+                .enumerate()
+                .map(|(ix, label)| {
+                    probed(
+                        format!("tp-label-pick-{ix}"),
+                        suggestion("tp-label-pick", ix, None, label.clone())
+                            .on_click(cx.listener(move |this, _, _, cx| this.add_label(&label, cx))),
+                    )
+                })
+                .collect();
+            add_box(input.clone(), "tp-label-input", rows, |this| this.tp.label_add = None, cx)
+        });
+        // Reviewer picker: you, a bot, or nobody.
         let reviewer = match task.reviewer.as_deref() {
             Some(id) => div()
                 .flex()
@@ -2538,6 +2970,26 @@ impl Shell {
                 .into_any_element(),
             None => quiet_value("None"),
         };
+        let mut reviewer_menu = DropdownMenu::new("tp-reviewer-menu", self.tp.reviewer_menu)
+            .side(Side::Bottom)
+            .width(px(200.0))
+            .trigger(probed("tp-reviewer", picker("tp-reviewer", reviewer)))
+            .on_open_change(cx.listener(|this, open: &bool, _, cx| {
+                this.tp.reviewer_menu = *open;
+                cx.notify();
+            }));
+        reviewer_menu = reviewer_menu.item(MenuItem::new("You").checked(task.reviewer.as_deref() == Some(GOD)).on_select(
+            cx.listener(|this, _, _, cx| this.panel_edit(PanelEdit::Reviewer(Some(GOD.to_string())), cx)),
+        ));
+        for fox in company.profiles.iter().filter(|fox| !fox.pending && fox.id != GOD) {
+            let id = fox.id.clone();
+            reviewer_menu = reviewer_menu.item(MenuItem::new(fox.name.clone()).checked(task.reviewer.as_deref() == Some(fox.id.as_str())).on_select(
+                cx.listener(move |this, _, _, cx| this.panel_edit(PanelEdit::Reviewer(Some(id.clone())), cx)),
+            ));
+        }
+        reviewer_menu = reviewer_menu.separator().item(MenuItem::new("No reviewer").checked(task.reviewer.is_none()).on_select(
+            cx.listener(|this, _, _, cx| this.panel_edit(PanelEdit::Reviewer(None), cx)),
+        ));
         // Approver: what its bot asks you before ("You, before publishing"); left out when it
         // asks nothing.
         let asks: Vec<String> = data
@@ -2556,14 +3008,82 @@ impl Shell {
         let work = group()
             .child(prop("Status", status_menu.into_any_element()))
             .child(prop("Assignee", assignee_row))
-            .child(prop("Agent", text(agent)))
-            .child(prop("Goal", text(goal)))
-            .child(prop("Reviewer", reviewer))
+            .child(prop("Agent", agent_value))
+            .child(prop("Goal", goal_menu.into_any_element()))
+            .child(prop("Reviewer", reviewer_menu.into_any_element()))
             .children(approver)
-            .when(!task.labels.is_empty(), |this| this.child(prop("Labels", labels)));
+            .child(prop("Labels", labels))
+            .children(label_box);
 
         let id = task.id.clone().unwrap_or_default();
         let tasks: Vec<&TaskRow> = company.task_rows().filter_map(|row| row.task.as_ref()).collect();
+        // Waiting on: a chip per task it waits on (a click opens it, ✕ takes it off), then +.
+        let dep_chips = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .children(task.deps.iter().enumerate().map(|(ix, other)| {
+                let target = other.clone();
+                let drop = toggled(&task.deps, other, false);
+                probed(
+                    format!("tp-link-dep-{ix}"),
+                    chip(other.clone())
+                        .id(("tp-link-dep", ix))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .cursor_pointer()
+                        .hover(|this| this.border_color(theme.ring))
+                        .on_click(cx.listener(move |this, _, window, cx| this.open_task_id(&target, window, cx)))
+                        .child(probed(
+                            format!("tp-dep-x-{ix}"),
+                            div()
+                                .id(("tp-dep-x", ix))
+                                .cursor_pointer()
+                                .text_color(theme.muted_foreground)
+                                .hover(|this| this.text_color(theme.foreground))
+                                .child("✕")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.panel_edit(PanelEdit::Deps(drop.clone()), cx);
+                                })),
+                        )),
+                )
+            }))
+            .when(task.id.is_some() && self.tp.dep_add.is_none(), |this| {
+                this.child(probed(
+                    "tp-dep-add",
+                    chip("+".into())
+                        .id("tp-dep-add")
+                        .cursor_pointer()
+                        .text_color(theme.muted_foreground)
+                        .hover(|this| this.border_color(theme.ring))
+                        .on_click(cx.listener(|this, _, window, cx| this.panel_add_box("Find a task by id or title", true, window, cx))),
+                ))
+            })
+            .into_any_element();
+        let dep_box = self.tp.dep_add.as_ref().map(|(input, _)| {
+            let typed = input.read(cx).text().to_string();
+            let found = self.shown_dep_candidates(&typed);
+            let rows: Vec<AnyElement> = if found.is_empty() {
+                vec![div().px_2().text_sm().text_color(theme.muted_foreground).child("No task it can wait on matches.").into_any_element()]
+            } else {
+                found
+                    .into_iter()
+                    .take(SUGGESTIONS_SHOWN)
+                    .enumerate()
+                    .map(|(ix, (id, title))| {
+                        probed(
+                            format!("tp-dep-pick-{ix}"),
+                            suggestion("tp-dep-pick", ix, Some(id.clone()), title)
+                                .on_click(cx.listener(move |this, _, _, cx| this.add_dep(&id, cx))),
+                        )
+                    })
+                    .collect()
+            };
+            add_box(input.clone(), "tp-dep-input", rows, |this| this.tp.dep_add = None, cx)
+        });
         let link_chips = |ids: Vec<String>, probe: &'static str| -> AnyElement {
             if ids.is_empty() {
                 return quiet_value("Nothing");
@@ -2606,17 +3126,16 @@ impl Shell {
             theme.muted_foreground
         };
         let has_blocked_by = asking || flag.is_some() || !task.deps.is_empty();
-        let blocked_by = match (asking, flag) {
-            (true, _) => div().text_color(brand::fox_orange()).child("You · a question in its session").into_any_element(),
-            (false, Some(flag)) if task.deps.is_empty() => div().truncate().text_color(flag_color).child(flag).into_any_element(),
-            (false, Some(flag)) => div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(div().truncate().text_color(flag_color).child(flag))
-                .child(link_chips(task.deps.clone(), "tp-link-dep"))
-                .into_any_element(),
-            (false, None) => link_chips(task.deps.clone(), "tp-link-dep"),
+        // What holds it up first (a question, a wait marked on it), then the tasks it waits on.
+        let hold = match (asking, flag) {
+            (true, _) => Some(div().text_color(brand::fox_orange()).child("You · a question in its session")),
+            (false, Some(flag)) => Some(div().truncate().text_color(flag_color).child(flag)),
+            (false, None) => None,
+        };
+        let blocked_by = if has_blocked_by {
+            div().flex().flex_col().gap_1().children(hold).child(dep_chips).into_any_element()
+        } else {
+            div().flex().items_center().gap_2().child(quiet_value("Nothing")).child(dep_chips).into_any_element()
         };
         // A parent waits on its sub-tasks, never the other way round: they are listed as
         // sub-tasks only, even if one names its parent as a dependency.
@@ -2637,7 +3156,8 @@ impl Shell {
         // Sub-tasks only when it has some.
         let links = group()
             .child(prop("Parent", parent))
-            .child(prop("Waiting on", if has_blocked_by { blocked_by } else { quiet_value("Nothing") }))
+            .child(prop("Waiting on", blocked_by))
+            .children(dep_box)
             .child(prop("Blocking", link_chips(blocking_ids, "tp-link-blocking")))
             .when(!sub_ids.is_empty(), |this| this.child(prop("Sub-tasks", link_chips(sub_ids, "tp-link-sub"))));
         let per_task = data.bot.as_ref().and_then(|bot| bot.per_task_usd);
@@ -2704,12 +3224,87 @@ impl Shell {
             .find(|project| project.id == data.project_id)
             .map(|project| project.name.clone())
             .unwrap_or_else(|| data.project_id.clone());
+        // The project's page, in Companies.
+        let project_id = data.project_id.clone();
+        let project = probed(
+            "tp-project",
+            div()
+                .id("tp-project")
+                .truncate()
+                .cursor_pointer()
+                .hover(|this| this.underline())
+                .child(project)
+                .on_click(cx.listener(move |this, _, _, cx| this.open_project_page(&project_id, cx))),
+        )
+        .into_any_element();
+        // The branch, with Copy: nothing here opens Code.
         let branch = match &task.branch {
-            Some(branch) => div().truncate().text_xs().font_family(mono.clone()).child(branch.clone()).into_any_element(),
+            Some(branch) => {
+                let copied = branch.clone();
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(div().min_w_0().truncate().text_xs().font_family(mono.clone()).child(branch.clone()))
+                    .child(probed(
+                        "tp-branch-copy",
+                        crate::ui::tooltip::Tooltip::new("tp-branch-copy-tip", "Copy the branch name").trigger(
+                            div()
+                                .id("tp-branch-copy")
+                                .flex_none()
+                                .cursor_pointer()
+                                .text_color(theme.muted_foreground)
+                                .hover(|this| this.text_color(theme.foreground))
+                                .child(icon(COPY).size(px(13.0)))
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
+                                    crate::shell::atoms::changes::mark("branch-copied");
+                                    cx.notify();
+                                })),
+                        ),
+                    ))
+                    .children(crate::shell::atoms::changes::confirmation(
+                        "branch-copied",
+                        div().flex_none().text_xs().text_color(theme.muted_foreground).child("Copied"),
+                        cx,
+                    ))
+                    .into_any_element()
+            },
             None => text("—".into()),
         };
+        // Its pull request, as Code's task header shows it; a click opens it in the browser.
+        let pr = task.pr.map(|number| {
+            let shown = self.shown_task_row(company).and_then(|(row, _)| self.tasks.prs.get(&row.path));
+            let label = shown.map(|pr| pr.short()).unwrap_or_else(|| format!("PR #{number}"));
+            let url = shown.map(|pr| pr.url.clone()).filter(|url| !url.is_empty());
+            match url {
+                Some(url) => probed(
+                    "tp-pr",
+                    div()
+                        .id("tp-pr")
+                        .truncate()
+                        .cursor_pointer()
+                        .text_color(brand::apricot())
+                        .hover(|this| this.underline())
+                        .child(label)
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            // Click checks open no browser.
+                            let checking = cfg!(feature = "screenshot") && std::env::var_os("LOOMFOX_SCREENSHOT").is_some();
+                            if !checking {
+                                cx.open_url(&url);
+                            }
+                        })),
+                )
+                .into_any_element(),
+                None => text(label),
+            }
+        });
         // Where.
-        let place = group().child(prop("Project", text(project))).child(prop("Branch", branch));
+        let place = group()
+            .child(prop("Project", project))
+            .child(prop("Branch", branch))
+            .children(pr.map(|pr| prop("Pull request", pr)));
         let note = |line: String| div().px_4().py_3().text_sm().text_color(theme.muted_foreground).child(line).into_any_element();
 
         // Plan: the description's checklist.
@@ -3900,5 +4495,112 @@ mod tests {
         assert_eq!((you.fox.as_deref(), you.id(), you.task.as_deref()), (None, loomfox_core::fox::GOD, Some("4")));
         let rae = super::task_driver(&company, Some("rae"), "4");
         assert_eq!((rae.fox.as_deref(), rae.name.as_str()), (Some("rae"), "rae"), "an unknown bot keeps its id as its name");
+    }
+
+    /// Each panel picker writes its value through its core setter, and the page reads it back.
+    #[test]
+    fn panel_edits_write_through_their_setters() {
+        let (_dir, project, _company, made) = review_task();
+        let other = task::create(&project, &NewTask { title: "Banner".into(), ..NewTask::default() }).unwrap();
+        let other_id = other.id.clone().unwrap();
+        let read = || task::get(&project, &[], &made.key).unwrap();
+
+        apply_edit(&project, &made, PanelEdit::Reviewer(Some(GOD.into()))).unwrap();
+        assert_eq!(read().reviewer.as_deref(), Some(GOD));
+        apply_edit(&project, &read(), PanelEdit::Reviewer(Some("mika".into()))).unwrap();
+        assert_eq!(read().reviewer.as_deref(), Some("mika"));
+        apply_edit(&project, &read(), PanelEdit::Reviewer(None)).unwrap();
+        assert_eq!(read().reviewer, None);
+
+        apply_edit(&project, &read(), PanelEdit::Goal(Some(2))).unwrap();
+        assert_eq!(read().goal, Some(2));
+        apply_edit(&project, &read(), PanelEdit::Goal(None)).unwrap();
+        assert_eq!(read().goal, None);
+
+        let labels = toggled(&read().labels, "copy", true);
+        apply_edit(&project, &read(), PanelEdit::Labels(labels)).unwrap();
+        let labels = toggled(&read().labels, "launch", true);
+        apply_edit(&project, &read(), PanelEdit::Labels(labels)).unwrap();
+        assert_eq!(read().labels, ["copy", "launch"]);
+        let labels = toggled(&read().labels, "COPY", false);
+        apply_edit(&project, &read(), PanelEdit::Labels(labels)).unwrap();
+        assert_eq!(read().labels, ["launch"]);
+
+        apply_edit(&project, &read(), PanelEdit::Deps(toggled(&read().deps, &other_id, true))).unwrap();
+        assert_eq!(read().deps, std::slice::from_ref(&other_id));
+        apply_edit(&project, &read(), PanelEdit::Deps(toggled(&read().deps, &other_id, false))).unwrap();
+        assert!(read().deps.is_empty());
+
+        apply_edit(&project, &read(), PanelEdit::Agent(Some("codex".into()))).unwrap();
+        assert_eq!(read().agent.as_deref(), Some("codex"));
+        apply_edit(&project, &read(), PanelEdit::Agent(None)).unwrap();
+        assert_eq!(read().agent, None);
+        // None of it moved the task.
+        assert_eq!(read().status, TaskStatus::Review);
+    }
+
+    #[test]
+    fn toggled_adds_once_and_removes_ignoring_case() {
+        let list = vec!["copy".to_string()];
+        assert_eq!(toggled(&list, " Copy ", true), ["Copy"]);
+        assert_eq!(toggled(&list, "launch", true), ["copy", "launch"]);
+        assert_eq!(toggled(&list, "COPY", false), Vec::<String>::new());
+        assert_eq!(toggled(&list, "  ", true), ["copy"]);
+    }
+
+    #[test]
+    fn label_suggestions_leave_out_the_tasks_own_and_match_what_is_typed() {
+        let known: Vec<String> = ["copy", "design", "launch"].map(String::from).to_vec();
+        let current = vec!["Copy".to_string()];
+        assert_eq!(label_suggestions(&known, &current, ""), ["design", "launch"]);
+        assert_eq!(label_suggestions(&known, &current, "LAU"), ["launch"]);
+        assert!(label_suggestions(&known, &current, "zzz").is_empty());
+    }
+
+    /// Waiting on never offers itself, what it waits on already, a task that waits on it (even
+    /// through another) or its parents.
+    #[test]
+    fn dep_candidates_refuse_cycles_and_parents() {
+        let none: Vec<String> = Vec::new();
+        let on_a = vec!["A-1".to_string()];
+        let on_c = vec!["A-3".to_string()];
+        let nodes = [
+            DepNode { id: "A-1", title: "Logo", deps: &none, parent: None },
+            DepNode { id: "A-2", title: "Banner", deps: &none, parent: Some("A-1") },
+            DepNode { id: "A-3", title: "Site", deps: &on_a, parent: None },
+            DepNode { id: "A-4", title: "Launch post", deps: &on_c, parent: None },
+            DepNode { id: "A-5", title: "Shop page", deps: &none, parent: None },
+        ];
+        let ids = |found: Vec<(String, String)>| found.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+        // A-1: A-3 waits on it, and A-4 through A-3; A-2 is its sub-task (fine).
+        assert_eq!(ids(dep_candidates(&nodes, "A-1", &none, "")), ["A-2", "A-5"]);
+        // A-2: A-1 is its parent.
+        assert_eq!(ids(dep_candidates(&nodes, "A-2", &none, "")), ["A-3", "A-4", "A-5"]);
+        // A-3 waits on A-1 already.
+        assert_eq!(ids(dep_candidates(&nodes, "A-3", &on_a, "")), ["A-2", "A-5"]);
+        // Typing filters by id or title.
+        assert_eq!(ids(dep_candidates(&nodes, "A-5", &none, "post")), ["A-4"]);
+        assert_eq!(ids(dep_candidates(&nodes, "A-5", &none, "a-2")), ["A-2"]);
+    }
+
+    /// Archive takes a task off the board (Home and its project's tasks) into Archived;
+    /// Unarchive brings it back.
+    #[test]
+    fn archive_hides_the_task_and_unarchive_restores_it() {
+        let (_dir, root, _company, project, made) = flow_root();
+        let now = loomfox_core::time::now_secs();
+        let shown = |root: &std::path::Path| {
+            let companies = crate::data::load_globe(Some(root.to_path_buf()), None);
+            let company = &companies[0];
+            let on_board = crate::shell::organisms::home_work::home_tasks(company, now).iter().any(|item| item.task.key == made.key);
+            let archived = crate::shell::pages::project_page::archived_rows(company, 0).iter().any(|(_, task)| task.key == made.key);
+            (on_board, archived)
+        };
+        assert_eq!(shown(&root), (true, false));
+        task::archive(&project, &made, false).unwrap();
+        assert_eq!(shown(&root), (false, true));
+        assert!(task::get(&project, &[], &made.key).unwrap().archived, "the page still reads it, for Unarchive");
+        task::unarchive(&project, &task::get(&project, &[], &made.key).unwrap()).unwrap();
+        assert_eq!(shown(&root), (true, false));
     }
 }

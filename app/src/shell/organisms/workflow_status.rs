@@ -23,6 +23,9 @@ use crate::tokens::brand;
 use crate::tokens::icons::{CHECK, CIRCLE_HELP, icon};
 use crate::tokens::theme::Theme;
 use crate::ui::button::{Button, ButtonSize, ButtonVariant};
+use crate::ui::dialog::Dialog;
+use crate::ui::dropdown_menu::{DropdownMenu, MenuItem};
+use crate::ui::popover::{Align, Side};
 use crate::ui::switch::Switch;
 
 /// The Workflows table's columns: the workflow, its status and its progress (the steps take
@@ -182,6 +185,25 @@ pub(in crate::shell) fn progress_text(run: &Run, steps: usize) -> String {
         },
         _ => format!("Step {} of {steps}", (run.step + 1).min(steps.max(1))),
     }
+}
+
+/// Whether workflow `id` has a run under way (not done, stopped or failed).
+pub(in crate::shell) fn live_run(company: &CompanyView, id: &str) -> bool {
+    company.workflow_runs.get(id).is_some_and(|runs| under_way(runs))
+}
+
+fn under_way(runs: &[Run]) -> bool {
+    runs.iter().any(|run| !run.status.finished())
+}
+
+/// Delete: workflow `id` of `company` (its runs `runs`) moves to `trash`, refused while a run
+/// is under way.
+pub(in crate::shell) fn delete_workflow(company: &std::path::Path, id: &str, runs: &[Run], trash: Option<&std::path::Path>) -> Result<(), String> {
+    if under_way(runs) {
+        return Err("A run is under way. Stop it before deleting the workflow.".into());
+    }
+    let trash = trash.ok_or("There is no Trash folder to move it to.")?;
+    loomfox_core::workflow::delete(company, id, trash)
 }
 
 /// The workflow the run panel shows until you pick one: the one whose latest run needs you
@@ -879,7 +901,90 @@ impl Shell {
                 "wf-run-now",
                 Button::new("wf-run-now", "Run now").size(ButtonSize::Sm).rounded_full().on_click(cx.listener(|this, _, window, cx| this.wf_run_now(window, cx))),
             ))
+            .child(self.wf_more_menu(cx))
             .into_any_element()
+    }
+
+    /// ⋯ on a saved workflow: Delete (with a confirm).
+    fn wf_more_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+        let trigger = Button::new("wf-more", "⋯").variant(ButtonVariant::Outline).size(ButtonSize::Sm).rounded_full();
+        DropdownMenu::new("wf-more-menu", self.wf.menu == Some("wf-more"))
+            .side(Side::Bottom)
+            .align(Align::End)
+            .width(px(200.0))
+            .trigger(probed("wf-more", trigger))
+            .on_open_change(cx.listener(|this, open: &bool, _, cx| {
+                this.wf.menu = open.then_some("wf-more");
+                cx.notify();
+            }))
+            .item(MenuItem::new("Delete workflow…").destructive(true).on_select(cx.listener(|this, _, _, cx| {
+                this.wf.menu = None;
+                this.wf.delete = true;
+                this.wf.error = None;
+                cx.notify();
+            })))
+            .into_any_element()
+    }
+
+    /// Delete's confirm: the workflow and its runs go to the Trash. Refused while a run is under
+    /// way (it would lose where its steps are).
+    pub(in crate::shell) fn wf_delete_dialog(&self, company: &CompanyView, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let id = self.wf.draft.id.clone();
+        let live = live_run(company, &id);
+        let line = if live {
+            "A run is under way. Stop it, or let it finish, before deleting the workflow.".to_string()
+        } else {
+            "It and its past runs move to the Trash. Its schedule starts no more runs.".to_string()
+        };
+        let footer = div()
+            .flex()
+            .gap_2()
+            .child(probed(
+                "wf-delete-cancel",
+                Button::new("wf-delete-cancel", "Cancel").variant(ButtonVariant::Ghost).on_click(cx.listener(|this, _, _, cx| {
+                    this.wf.delete = false;
+                    cx.notify();
+                })),
+            ))
+            .when(!live, |this| {
+                this.child(probed(
+                    "wf-delete-confirm",
+                    Button::new("wf-delete-confirm", "Delete").variant(ButtonVariant::Destructive).on_click(cx.listener(move |this, _, _, cx| this.wf_delete(&id, cx))),
+                ))
+            });
+        Dialog::new("wf-delete", self.wf.delete)
+            .width(px(420.0))
+            .title(format!("Delete {}?", self.wf.draft.name))
+            .on_open_change(cx.listener(|this, open: &bool, _, cx| {
+                if !*open {
+                    this.wf.delete = false;
+                    cx.notify();
+                }
+            }))
+            .child(probed("wf-delete-line", div().w_full().min_w_0().text_sm().text_color(theme.muted_foreground).child(line)))
+            .footer(footer)
+            .into_any_element()
+    }
+
+    /// Moves workflow `id` to the Trash, then back to Workflows.
+    fn wf_delete(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.wf.delete = false;
+        let Some(company) = self.current_company() else { return };
+        let runs = company.workflow_runs.get(id).map(Vec::as_slice).unwrap_or_default();
+        let trash = loomfox_core::project::trash_dir();
+        match delete_workflow(&company.path, id, runs, trash.as_deref()) {
+            Ok(()) => {
+                if self.wf.status.as_deref() == Some(id) {
+                    self.wf.status = None;
+                }
+                self.wf.draft = Workflow::default();
+                self.wf.error = None;
+                self.reload(cx);
+                self.go(Page::Workflows, cx);
+            },
+            Err(error) => self.wf.error = Some(error),
+        }
+        cx.notify();
     }
 
     /// The chart bar's line while a saved workflow is read: its latest run, where it is.
@@ -1137,6 +1242,33 @@ mod tests {
 
     fn run(status: Status, step: usize) -> Run {
         Run { status, step, started: "2026-12-07T09:00:00Z".into(), ..Run::default() }
+    }
+
+    /// Delete moves the workflow to the Trash, and is refused while a run is under way.
+    #[test]
+    fn delete_removes_a_workflow_unless_a_run_is_under_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let company = dir.path().join("kitsune");
+        let trash = dir.path().join("Trash");
+        let workflow = Workflow {
+            id: "weekly-review".into(),
+            name: "Weekly review".into(),
+            steps: vec![Step { title: "Approve".into(), rule: String::new(), who: Who::You }],
+            ..Workflow::default()
+        };
+        let folder = workflow.dir(&company);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("workflow.toml"), loomfox_core::workflow::to_toml(&workflow).unwrap()).unwrap();
+        assert_eq!(loomfox_core::workflow::list(&company).len(), 1);
+
+        let refused = delete_workflow(&company, "weekly-review", &[run(Status::Running, 0)], Some(&trash));
+        assert!(refused.unwrap_err().contains("under way"));
+        assert_eq!(loomfox_core::workflow::list(&company).len(), 1);
+        assert!(delete_workflow(&company, "weekly-review", &[], None).is_err(), "no Trash, nothing moved");
+
+        delete_workflow(&company, "weekly-review", &[run(Status::Done, 0)], Some(&trash)).unwrap();
+        assert!(loomfox_core::workflow::list(&company).is_empty());
+        assert!(trash.join("workflow-weekly-review/workflow.toml").is_file());
     }
 
     #[test]

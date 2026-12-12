@@ -421,9 +421,11 @@ impl Shell {
         shell.start_workflow_ticks(cx);
         shell.watch_front_agents(cx);
         shell.watch_pull_requests(cx);
-        // Settings › a project: Return saves its name, its letters, or its colour.
+        // Settings › a project: Return saves its name, its letters, or its colour; Settings ›
+        // Company, the company's name.
         for (input, save) in [
             (shell.projects.settings_name.clone(), Shell::save_settings_name as fn(&mut Shell, &mut Context<Shell>)),
+            (shell.projects.company_name.clone(), Shell::save_company_name),
             (shell.projects.settings_letters.clone(), Shell::save_settings_letters),
             (shell.projects.settings_hex.clone(), Shell::save_settings_hex),
             (shell.projects.settings_setup.clone(), Shell::save_project_setup),
