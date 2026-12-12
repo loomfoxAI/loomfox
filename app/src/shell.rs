@@ -1701,7 +1701,7 @@ impl Shell {
              add={} project_menu={:?} remove={} collapsed={} view={:?} panes={:?} focused={} tab_menu={:?} \
              pane_menu={:?} setup={} step={} kind={} skip_confirm={} rc_confirm={} replace_confirm={} setup_page={} \
              setup_done={:?} projects={} tab_sets={} settings_project={:?} ps_trusted={:?} ps_setup={:?} task_note={:?} fronts={:?} bar={:?} org_remove={:?} org_undo={:?} org_drag={:?} np_source={:?} np_trust={} \
-             globe={:?} globe_menu={} gs={:?} company_search={} company_find={} new_globe={:?} setup_detail={:?} user={:?} you_row={:?} group_edit={:?} welcome_company={:?} zero_counts={} nt={:?} tp={} tp_tab={:?} tp_panel={} nc={:?} wf={} mode={} unread={} needs={:?} {} co_page={:?} bots={:?}/{:?}/{:?} profile={} bot_tab={:?} bot_dirty={} bot_leave={:?}",
+             globe={:?} globe_menu={} gs={:?} company_search={} company_find={} new_globe={:?} setup_detail={:?} user={:?} you_row={:?} group_edit={:?} welcome_company={:?} zero_counts={} nt={:?} tp={} tp_tab={:?} tp_panel={} nc={:?} wf={} mode={} unread={} needs={:?} {} co_page={:?} bots={:?}/{:?}/{:?} profile={} bot_tab={:?} bot_dirty={} bot_leave={:?} ch_thread={:?} portrait_open={}",
             self.menu.open,
             self.menu.submenu,
             self.agent_settings.open,
@@ -1835,6 +1835,8 @@ impl Shell {
             self.co.worker_tab,
             self.bot_dirty(cx),
             self.co.bot.leave,
+            self.ch.thread,
+            self.co.bot.portrait_open,
         )
     }
 

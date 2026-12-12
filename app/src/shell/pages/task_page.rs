@@ -23,6 +23,7 @@ use loomfox_core::task_state::TaskState;
 use loomfox_core::time::{age, ago};
 use crate::shell::pages::onboarding::probed;
 use crate::shell::Shell;
+use crate::shell::molecules::foxes::LinkLook;
 use crate::tokens::brand;
 use crate::data::{CompanyView, TaskRow, WorktreeRow};
 use crate::tokens::icons::{CHEVRON_DOWN, CHEVRON_RIGHT, ELLIPSIS, icon};
@@ -1508,7 +1509,7 @@ impl Shell {
                     .flex()
                     .items_start()
                     .gap_3()
-                    .child(face(&message.by))
+                    .child(self.bot_link(format!("tp-msg-face-{n}"), &message.by, LinkLook::Face, face(&message.by), cx))
                     .child(
                         div()
                             .flex_1()
@@ -1518,7 +1519,13 @@ impl Shell {
                                     .flex()
                                     .items_baseline()
                                     .gap_2()
-                                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(name_of(&message.by)))
+                                    .child(self.bot_link(
+                                        format!("tp-msg-name-{n}"),
+                                        &message.by,
+                                        LinkLook::Name,
+                                        div().text_sm().font_weight(FontWeight::SEMIBOLD).child(name_of(&message.by)),
+                                        cx,
+                                    ))
                                     .child(div().text_xs().font_features(crate::tokens::fonts::numeric()).text_color(gpui::rgb(0x6f6e72)).child(ago(when, now))),
                             )
                             .child(div().text_sm().line_height(px(21.0)).child(selectable_text::text(
@@ -2540,10 +2547,15 @@ impl Shell {
             .filter_map(|key| loomfox_core::worker::ASK_BEFORE.iter().find(|(id, _)| id == key).map(|(_, label)| label.to_lowercase()))
             .collect();
         let approver = (!asks.is_empty()).then(|| prop("Approver", text(format!("You, before {}", asks.join(", ")))));
+        // The picker reassigns; Open profile beside it opens the bot's page.
+        let open_profile = task.fox.as_deref().filter(|fox| company.profile(fox).is_some()).map(|fox| {
+            self.bot_link("tp-assignee-open", fox, LinkLook::Name, div().text_xs().text_color(theme.muted_foreground).child("Open profile"), cx)
+        });
+        let assignee_row = div().flex().items_center().gap_2().min_w_0().child(assignee_menu).children(open_profile).into_any_element();
         // Work.
         let work = group()
             .child(prop("Status", status_menu.into_any_element()))
-            .child(prop("Assignee", assignee_menu.into_any_element()))
+            .child(prop("Assignee", assignee_row))
             .child(prop("Agent", text(agent)))
             .child(prop("Goal", text(goal)))
             .child(prop("Reviewer", reviewer))

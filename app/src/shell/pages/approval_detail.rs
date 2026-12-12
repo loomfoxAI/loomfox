@@ -16,6 +16,7 @@ use loomfox_core::task::TaskStatus;
 
 use crate::data::{CompanyView, FoxView, TaskRow};
 use crate::shell::Shell;
+use crate::shell::molecules::foxes::LinkLook;
 use crate::shell::atoms::glyphs::Glyph;
 use crate::shell::molecules::foxes::{fox_badge, you_avatar};
 use crate::shell::molecules::task_state::glyph_badge;
@@ -475,7 +476,7 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap(px(10.0))
-                    .child(fox_badge(who, portrait.as_ref(), 28.0))
+                    .child(self.bot_link("approval-face", &item.requested_by, LinkLook::Face, fox_badge(who, portrait.as_ref(), 28.0), cx))
                     .child(
                         div()
                             .flex_1()
@@ -483,7 +484,7 @@ impl Shell {
                             .text_size(px(13.5))
                             .flex()
                             .gap(px(4.0))
-                            .child(div().font_weight(FontWeight::SEMIBOLD).child(who.to_string()))
+                            .child(self.bot_link("approval-name", &item.requested_by, LinkLook::Name, div().font_weight(FontWeight::SEMIBOLD).child(who.to_string()), cx))
                             .child(div().text_color(theme.muted_foreground).child(line.join(" · "))),
                     )
                     .child(glyph_badge(glyph, word, format!("approval-{}", item.n), theme, cx)),
@@ -990,13 +991,19 @@ impl Shell {
                         .flex()
                         .items_center()
                         .gap(px(12.0))
-                        .child(fox_badge(&fox.name, fox.portrait.as_ref(), 40.0))
+                        .child(self.bot_link("approval-worker-face", &fox.id, LinkLook::Face, fox_badge(&fox.name, fox.portrait.as_ref(), 40.0), cx))
                         .child(
                             div()
                                 .flex()
                                 .flex_col()
                                 .min_w_0()
-                                .child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).child(fox.name.clone()))
+                                .child(self.bot_link(
+                                    "approval-worker-name",
+                                    &fox.id,
+                                    LinkLook::Name,
+                                    div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).child(fox.name.clone()),
+                                    cx,
+                                ))
                                 .child(div().text_size(px(12.5)).text_color(theme.muted_foreground).child(sub)),
                         ),
                 )
@@ -1015,11 +1022,15 @@ impl Shell {
             .flex()
             .items_center()
             .gap(px(7.0))
-            .child(fox_badge(who, asker.and_then(|fox| fox.portrait.as_ref()), 18.0))
-            .child(match asker.and_then(|fox| fox.role.clone()).filter(|role| !role.is_empty()) {
-                Some(role) => format!("{who} · {}", crate::shell::organisms::workflow_chat::role_label(&role)),
-                None => who.to_string(),
-            });
+            .child(self.bot_link("approval-asker-face", &item.requested_by, LinkLook::Face, fox_badge(who, asker.and_then(|fox| fox.portrait.as_ref()), 18.0), cx))
+            .child(
+                div().flex().gap_1().child(self.bot_link("approval-asker-name", &item.requested_by, LinkLook::Name, who.to_string(), cx)).children(
+                    asker
+                        .and_then(|fox| fox.role.clone())
+                        .filter(|role| !role.is_empty())
+                        .map(|role| format!("· {}", crate::shell::organisms::workflow_chat::role_label(&role))),
+                ),
+            );
         let mut rows = vec![kv_row("Asked by", asked_by, theme), kv_row("Kind", kind_word(item.kind), theme)];
         if let Some(step) = &item.browser {
             if !step.detail.is_empty() {

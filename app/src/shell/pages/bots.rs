@@ -901,7 +901,7 @@ impl Shell {
         )
     }
 
-    /// A row's ⋯: the org chart's menu (open its page, edit its role, hire under it, pause or
+    /// A row's ⋯: the org chart's menu (open its page, edit its profile, hire under it, pause or
     /// resume, remove), keyed apart from the chart's so only the one clicked opens.
     fn bot_more(&self, ix: usize, company: &CompanyView, fox: &FoxView, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let key = format!("bots:{}", fox.id);
@@ -928,7 +928,7 @@ impl Shell {
                     this.go(Page::Worker(id.clone()), cx);
                 }
             })))
-            .item(MenuItem::new("Edit role and title").on_select(cx.listener({
+            .item(MenuItem::new("Edit profile").on_select(cx.listener({
                 let id = id.clone();
                 move |this, _, window, cx| {
                     close(this);

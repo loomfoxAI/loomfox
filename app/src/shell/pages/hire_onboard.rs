@@ -450,7 +450,10 @@ impl Shell {
         }
         let ui = &self.hire.onboard;
         match ui.tab {
-            FaceTab::Foxes if ui.tint == 0 => self.new_fox.portrait.choice = Choice::Sample(ui.fox),
+            FaceTab::Foxes if ui.tint == 0 => {
+                self.new_fox.portrait.choice = Choice::Sample(ui.fox);
+                self.new_fox.portrait.tint = 0;
+            },
             FaceTab::Foxes => {
                 let (image, bytes) = tinted(ui.fox, ui.tint);
                 self.new_fox.portrait.choice =

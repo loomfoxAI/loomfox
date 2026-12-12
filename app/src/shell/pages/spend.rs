@@ -13,7 +13,7 @@ use loomfox_core::usage::{self, MonthReport};
 
 use crate::data::{CompanyView, FoxView};
 use crate::shell::Shell;
-use crate::shell::molecules::foxes::{fox_badge, you_avatar};
+use crate::shell::molecules::foxes::{LinkLook, fox_badge, you_avatar};
 use crate::shell::pages::onboarding::{chalk_button, probed};
 use crate::shell::templates::companies::{
     Page, WorkerState, error_line, limit_usd, month_name, page_scroll, plural, probed_wide, quiet, status_label,
@@ -251,7 +251,7 @@ impl Shell {
                                 theme,
                             ))
                             .child(share_card("By model", "spend-models", &report.by_model, "No priced model this month.", theme))
-                            .child(top_runs(company, report, theme)),
+                            .child(top_runs(self, company, report, theme, cx)),
                     ),
             )
             .child(
@@ -863,7 +863,7 @@ fn share_card(
     probed(probe, card.w_full()).into_any_element()
 }
 
-fn top_runs(company: &CompanyView, report: &MonthReport, theme: &Theme) -> AnyElement {
+fn top_runs(shell: &Shell, company: &CompanyView, report: &MonthReport, theme: &Theme, cx: &mut Context<Shell>) -> AnyElement {
     let project_name = |id: &str| {
         company
             .projects
@@ -877,10 +877,13 @@ fn top_runs(company: &CompanyView, report: &MonthReport, theme: &Theme) -> AnyEl
         .iter()
         .filter(|run| run.usd > 0.0)
         .take(TOP_RUNS)
-        .map(|run| {
+        .enumerate()
+        .map(|(ix, run)| {
             let badge = match run.fox.as_deref() {
                 Some(id) => match company.profile(id) {
-                    Some(fox) => fox_badge(&fox.name, fox.portrait.as_ref(), 20.0),
+                    Some(fox) => {
+                        shell.bot_link(format!("spend-run-face-{ix}"), id, LinkLook::Face, fox_badge(&fox.name, fox.portrait.as_ref(), 20.0), cx)
+                    },
                     None => fox_badge(id, None, 20.0),
                 },
                 None => you_avatar(20.0, theme),
