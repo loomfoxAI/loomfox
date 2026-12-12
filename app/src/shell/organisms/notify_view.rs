@@ -9,23 +9,97 @@
 //!
 //! Toasts sit bottom right, newest on top and Needs you pinned first, three at most; "+N more"
 //! opens the bell.
+//!
+//! Every change moves, briefly: the popover grows out of the bell and closes faster; a tab or
+//! company switch crossfades the list; rows and toasts arrive, leave and close up with
+//! [`list_motion`]. A button that acts in place (Approve, Allow) shows what it did in its row
+//! for `notify_center::OUTCOME_HOLD`, then the row fades and its space closes; one that fails keeps its row
+//! and says why. Rows resolved elsewhere leave the same way. The badge pops in, ticks and
+//! shrinks out. Under Reduce Motion only fades remain; the outcome's hold stays.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, Context, FontWeight, HighlightStyle, Hsla, KeyDownEvent, MouseDownEvent, SharedString, StyledText, Window,
-    deferred, div, hsla, prelude::*, px, relative, rgb, svg,
+    Animation, AnimationExt, AnyElement, App, Context, ElementId, FontWeight, HighlightStyle, Hsla, KeyDownEvent, MouseDownEvent, SharedString,
+    StyledText, Window, deferred, div, hsla, prelude::*, px, relative, rgb, svg,
 };
 
-use crate::notify::{self, Item, Level, Listing, Row, Tab};
+use crate::notify::{self, Item, Level, Listing, Row, Tab, Toast};
 use crate::shell::Shell;
+use crate::shell::atoms::changes::{self, paced};
+use crate::shell::atoms::list_motion::{motion_list, motion_stack};
 use crate::shell::molecules::foxes::fox_badge;
-use crate::shell::organisms::notify_center::Act;
+use crate::shell::organisms::notify_center::{Act, Leaving, Phase, leave_lengths, leave_phase};
 use crate::shell::pages::onboarding::probed;
 use crate::shell::pages::settings_page::SettingsSection;
 use crate::tokens::brand;
 use crate::tokens::icons::{BELL, BELL_FILLED, CHECK, CHEVRON_DOWN, CIRCLE_FADING_ARROW_UP, EYE, MOON, SETTINGS, X, icon};
 use crate::tokens::theme::Theme;
+use crate::ui::motion;
+use crate::ui::popover::Transition;
+
+/// The popover grows out of the bell this fast, and closes faster.
+const POP_OPEN: Duration = Duration::from_millis(180);
+const POP_CLOSE: Duration = Duration::from_millis(120);
+/// How far the popover (toward the bell) and a leaving toast (back down) travel.
+const POP_SHIFT: f32 = 4.0;
+const TOAST_DROP: f32 = 8.0;
+
+/// How far in a fade of `length` is, `at` after it began: 0 → 1, eased out.
+fn faded_in(at: Instant, length: Duration) -> f32 {
+    motion::ease_out((at.elapsed().as_secs_f32() / length.as_secs_f32().max(1e-3)).min(1.0))
+}
+
+/// A leaving row's opacity in `phase`.
+fn leave_opacity(phase: Phase) -> f32 {
+    match phase {
+        Phase::Holding => 1.0,
+        Phase::Exiting(t) => 1.0 - t,
+        Phase::Gone => 0.0,
+    }
+}
+
+/// How far a leaving toast has dropped back the way it came, in `phase`: none under Reduce Motion.
+fn toast_drop(phase: Phase, reduced: bool) -> f32 {
+    match phase {
+        Phase::Holding => 0.0,
+        Phase::Exiting(t) => motion::slide(TOAST_DROP, 1.0 - t, reduced),
+        Phase::Gone => motion::slide(TOAST_DROP, 0.0, reduced),
+    }
+}
+
+/// The popover's open and close: [`POP_OPEN`] in and [`POP_CLOSE`] out on the entrance curve;
+/// under Reduce Motion the short plain fade both ways.
+fn pop_transition(reduced: bool) -> Transition {
+    if reduced {
+        Transition { enter: paced(motion::REDUCED), exit: paced(motion::REDUCED), easing: |t| t }
+    } else {
+        Transition { enter: paced(POP_OPEN), exit: paced(POP_CLOSE), easing: motion::ease_out }
+    }
+}
+
+/// The badge's size (as a share of its own) and opacity `t` (0 → 1) into popping in, or into
+/// shrinking out when `out`: Reduce Motion keeps its size and only fades.
+fn badge_pop(t: f32, out: bool, reduced: bool) -> (f32, f32) {
+    let shown = if out { 1.0 - t } else { motion::ease_out(t) };
+    let size = if reduced { 1.0 } else { 0.5 + 0.5 * shown };
+    (size, shown)
+}
+
+/// How the badge moves this frame: popping in (`Some(false)`, 0 → n) or shrinking out
+/// (`Some(true)`, n → 0) while that change is recent (`recent_in` / `recent_out`: within the
+/// entrance / the exit), else not at all. Drawn first it stands still.
+fn badge_motion(count: usize, change: &changes::Change<usize>, recent_in: bool, recent_out: bool) -> Option<bool> {
+    if !change.changed() {
+        return None;
+    }
+    match (count, change.previous.unwrap_or(0)) {
+        (0, 0) => None,
+        (0, _) => recent_out.then_some(true),
+        (_, 0) => recent_in.then_some(false),
+        _ => None,
+    }
+}
 
 /// The popover's footer: what is holding notifications back, if anything.
 fn quiet_note(settings: &crate::ui_state::NotificationSettings) -> Option<String> {
@@ -70,8 +144,9 @@ fn text_mark(mark: &'static str, size: f32) -> AnyElement {
     div().text_size(px(size * 0.69)).font_weight(FontWeight::EXTRA_BOLD).text_color(brand::ink()).child(mark).into_any_element()
 }
 
-/// Who: the bot's face with the level's glyph on its corner; the app's news a square tile.
-fn face<A>(item: &Item<A>) -> AnyElement {
+/// Who: the bot's face with the level's glyph on its corner; the app's news a square tile. Once
+/// a button has done what it asked (`done`: since when), the glyph crossfades to a check.
+fn face<A>(item: &Item<A>, done: Option<(Instant, bool)>) -> AnyElement {
     if item.app {
         return div()
             .flex_none()
@@ -88,12 +163,75 @@ fn face<A>(item: &Item<A>) -> AnyElement {
         true => div().size(px(30.0)).rounded_full().bg(hex(0x232326)).into_any_element(),
         false => fox_badge(&item.who, item.portrait.as_ref(), 30.0),
     };
+    let corner = match done {
+        None => glyph(item.level, 16.0),
+        Some((at, reduced)) => {
+            let length = paced(if reduced { motion::REDUCED } else { motion::ENTER });
+            let fade = move |this: gpui::Div, out: bool| {
+                this.absolute().top_0().left_0().with_animation(
+                    ElementId::Name(format!("notify-glyph-{at:?}-{out}").into()),
+                    Animation::new(length),
+                    move |this, _| {
+                        let t = faded_in(at, length);
+                        this.opacity(if out { 1.0 - t } else { t })
+                    },
+                )
+            };
+            div()
+                .relative()
+                .size(px(16.0))
+                .child(fade(div().child(glyph(item.level, 16.0)), true))
+                .child(fade(div().child(glyph(Level::Done, 16.0)), false))
+                .into_any_element()
+        },
+    };
     div()
         .flex_none()
         .relative()
         .size(px(30.0))
         .child(portrait)
-        .child(div().absolute().right(px(-4.0)).bottom(px(-4.0)).rounded_full().border_2().border_color(hex(POP_BG)).child(glyph(item.level, 16.0)))
+        .child(div().absolute().right(px(-4.0)).bottom(px(-4.0)).rounded_full().border_2().border_color(hex(POP_BG)).child(corner))
+        .into_any_element()
+}
+
+/// What a button did ("Approved"), in place of the buttons: it fades in and holds.
+fn outcome_line(word: &'static str, at: Instant, reduced: bool) -> AnyElement {
+    let length = paced(if reduced { motion::REDUCED } else { motion::ENTER });
+    div()
+        .mt(px(9.0))
+        .h(px(28.0))
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .text_size(px(12.5))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(brand::cream())
+        .child(icon(CHECK).size(px(13.0)).text_color(brand::cream()))
+        .child(word)
+        .with_animation(ElementId::Name(format!("notify-outcome-{at:?}").into()), Animation::new(length), move |this, _| {
+            this.opacity(faded_in(at, length))
+        })
+        .into_any_element()
+}
+
+/// Why a button's action failed, under its buttons: the row stays.
+fn failure_line(error: &str) -> AnyElement {
+    div().mt(px(6.0)).text_size(px(12.0)).line_height(px(16.0)).text_color(hex(FAILED)).child(error.to_string()).into_any_element()
+}
+
+/// `element` fading out (and, for a toast, dropping back) as `leaving` goes.
+fn leaving_wrap(element: AnyElement, leaving: &Leaving, toast: bool, reduced: bool) -> AnyElement {
+    let (outcome, at) = (leaving.outcome.is_some(), leaving.at);
+    let (hold, exit) = leave_lengths(outcome, reduced);
+    div()
+        .relative()
+        .w_full()
+        .child(element)
+        .with_animation(ElementId::Name(format!("notify-leave-{at:?}").into()), Animation::new(hold + exit), move |this, _| {
+            let phase = leave_phase(outcome, at.elapsed(), reduced);
+            let this = this.opacity(leave_opacity(phase));
+            if toast { this.top(px(toast_drop(phase, reduced))) } else { this }
+        })
         .into_any_element()
 }
 
@@ -148,13 +286,25 @@ fn button(id: SharedString, label: &str, primary: bool, cx: &mut Context<Shell>,
         .cursor_pointer()
         .text_size(px(12.5))
         .font_weight(FontWeight::SEMIBOLD)
+        // Pressed: a step darker at once, before what it does shows.
         .map(|this| {
             if primary {
-                this.bg(hex(0xF6F5F4)).border_color(hex(0xF6F5F4)).text_color(brand::ink()).hover(|style| style.opacity(0.9))
+                this.bg(hex(0xF6F5F4))
+                    .border_color(hex(0xF6F5F4))
+                    .text_color(brand::ink())
+                    .hover(|style| style.opacity(0.9))
+                    .active(|style| style.bg(hex(0xD9D8D6)).border_color(hex(0xD9D8D6)).opacity(1.0))
             } else if ghost {
-                this.border_color(gpui::transparent_black()).text_color(hex(MUTED)).hover(|style| style.text_color(hex(0xF6F5F4)))
+                this.border_color(gpui::transparent_black())
+                    .text_color(hex(MUTED))
+                    .hover(|style| style.text_color(hex(0xF6F5F4)))
+                    .active(|style| style.bg(hex(0x232326)))
             } else {
-                this.bg(hex(ROW_HOVER)).border_color(hex(LINE)).text_color(hex(0xF6F5F4)).hover(|style| style.bg(hex(0x232326)))
+                this.bg(hex(ROW_HOVER))
+                    .border_color(hex(LINE))
+                    .text_color(hex(0xF6F5F4))
+                    .hover(|style| style.bg(hex(0x232326)))
+                    .active(|style| style.bg(hex(0x2c2c30)))
             }
         })
         .when_some(lead, |this, lead| this.child(icon(lead).size(px(13.0)).text_color(if primary { brand::ink() } else { hex(0xF6F5F4) })))
@@ -216,29 +366,62 @@ impl Shell {
             .when(on, |this| this.bg(brand::fox_orange()))
             .when(!on, |this| this.hover(|style| style.bg(hex(0x232326))))
             .child(bell)
-            .when(count > 0, |this| {
-                this.child(div().absolute().top(px(-3.0)).right(px(-5.0)).child(probed(
-                    "top-bell-count",
-                    div()
-                        .min_w(px(16.0))
-                        .h(px(16.0))
-                        .px(px(4.0))
-                        .rounded_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(if on { brand::cream() } else { brand::fox_orange() })
-                        .border_2()
-                        .border_color(hex(0x101011))
-                        .text_size(px(10.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(brand::ink())
-                        .child(count.to_string()),
-                )))
-            })
+            .children(self.bell_badge(count, on, cx))
             .on_click(cx.listener(|this, _, window, cx| this.toggle_notices(window, cx)));
         let _ = theme;
         crate::ui::tooltip::Tooltip::new("top-bell-tip", label).trigger(probed("top-bell", button)).into_any_element()
+    }
+
+    /// The bell's count: it pops in when something comes to need you, ticks as the number
+    /// changes, and shrinks out (still showing the last number) when nothing does. Drawn first,
+    /// it stands still.
+    fn bell_badge(&self, count: usize, on: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
+        const KEY: &str = "top-bell-badge";
+        let reduced = motion::reduced(cx);
+        let change = changes::watch(KEY, &count);
+        let before = change.previous.unwrap_or(0);
+        let (enter, exit) = (paced(if reduced { motion::REDUCED } else { motion::ENTER }), paced(if reduced { motion::REDUCED } else { motion::EXIT }));
+        let pop = badge_motion(count, &change, changes::recent::<usize>(KEY, enter), changes::recent::<usize>(KEY, exit));
+        if count == 0 && pop.is_none() {
+            return None;
+        }
+        // Shrinking out keeps the number it had: never a 0.
+        let digits = if count == 0 { before.to_string().into_any_element() } else { changes::tick("top-bell", count, cx) };
+        let pill = div()
+            .min_w(px(16.0))
+            .h(px(16.0))
+            .px(px(4.0))
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(if on { brand::cream() } else { brand::fox_orange() })
+            .border_2()
+            .border_color(hex(0x101011))
+            .text_size(px(10.0))
+            .font_weight(FontWeight::BOLD)
+            .text_color(brand::ink())
+            .child(digits);
+        let badge = match pop {
+            None => pill.into_any_element(),
+            Some(out) => {
+                let length = if out { exit } else { enter };
+                let generation = change.generation;
+                // GPUI can't scale: the pill's own size changes, centred in its place.
+                div()
+                    .h(px(16.0))
+                    .min_w(px(16.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(pill.with_animation(ElementId::Name(format!("{KEY}-{generation}").into()), Animation::new(length), move |this, t| {
+                        let (size, opacity) = badge_pop(t, out, reduced);
+                        this.min_w(px(16.0 * size)).h(px(16.0 * size)).px(px(4.0 * size)).text_size(px(10.0 * size)).opacity(opacity)
+                    }))
+                    .into_any_element()
+            },
+        };
+        Some(div().absolute().top(px(-3.0)).right(px(-5.0)).child(probed("top-bell-count", badge)).into_any_element())
     }
 
     pub(in crate::shell) fn toggle_notices(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -246,6 +429,12 @@ impl Shell {
             self.close_notices(cx);
         } else {
             self.notify.open = true;
+            // A new opening: its list is drawn still, and the toasts it hides start over too.
+            self.notify.opens += 1;
+            self.notify.toast_era += 1;
+            self.notify.drawn.clear();
+            self.notify.drawn_toasts.clear();
+            self.notify.swapped = None;
             self.notify.company_menu = false;
             self.notify.highlight = None;
             window.focus(&self.notify.focus, cx);
@@ -273,18 +462,41 @@ impl Shell {
             .filter(|item| self.notify.company.as_ref().is_none_or(|company| item.app || &item.company == company))
             .map(|item| item.key)
             .collect();
+        // Their dots fade rather than blink out.
+        let unread: std::collections::BTreeSet<String> = keys.iter().filter(|key| !self.notify.store.is_read(key)).cloned().collect();
+        self.notify.read_all = Some((Instant::now(), unread));
         self.read_notices(&keys, cx);
     }
 
     fn set_notice_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        if tab != self.notify.tab {
+            self.notify.swapped = Some(Instant::now());
+        }
         self.notify.tab = tab;
         self.notify.highlight = None;
         cx.notify();
     }
 
+    /// Drops what has finished leaving.
+    fn prune_leaving(&mut self, cx: &App) {
+        let reduced = motion::reduced(cx);
+        self.notify.leaving.retain(|leaving| leave_phase(leaving.outcome.is_some(), leaving.at.elapsed(), reduced) != Phase::Gone);
+    }
+
+    /// What the bell lists: every notification there is, and those still leaving that have
+    /// already gone from it (they hold their place until they have).
+    fn bell_items(&mut self, cx: &App) -> Vec<Item<Act>> {
+        self.prune_leaving(cx);
+        let mut items = self.notice_items(cx);
+        let ghosts: Vec<Item<Act>> =
+            self.notify.leaving.iter().filter(|leaving| !items.iter().any(|item| item.key == leaving.item.key)).map(|leaving| leaving.item.clone()).collect();
+        items.extend(ghosts);
+        items
+    }
+
     fn notice_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let rows: Vec<String> = {
-            let items = self.notice_items(cx);
+            let items = self.bell_items(cx);
             let listing = self.notice_listing(&items);
             listing.needs.iter().chain(&listing.today).chain(&listing.earlier).map(Row::key).collect()
         };
@@ -325,13 +537,33 @@ impl Shell {
 
     /// The bell's popover, over every mode.
     pub(in crate::shell) fn notice_popover(&mut self, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.notify.open {
+        let reduced = motion::reduced(cx);
+        let frame = self.notify.presence.update(self.notify.open, pop_transition(reduced), window, cx);
+        if !frame.visible() {
             return None;
         }
-        let items = self.notice_items(cx);
+        // Closing: drawn as it was while it fades, touching nothing.
+        let closing = !self.notify.open;
+        let real = self.notice_items(cx);
+        if !closing {
+            // Rows that went unasked (resolved elsewhere) leave the way an approved one does.
+            let gone: Vec<Item<Act>> = self
+                .notify
+                .drawn
+                .iter()
+                .filter(|drawn| !real.iter().any(|item| item.key == drawn.key) && !self.notify.leaving.iter().any(|leaving| leaving.item.key == drawn.key))
+                .cloned()
+                .collect();
+            for item in gone {
+                self.leave_notice(item, None, None, cx);
+            }
+            self.notify.drawn = real.clone();
+        }
+        let items = self.bell_items(cx);
         let today = loomfox_core::time::local(loomfox_core::time::now_secs()).date;
         let date = |at: i64| loomfox_core::time::local(at.max(0) as u64).date;
-        let counts = notify::counts(&items, self.notify.company.as_deref(), &today, date);
+        // The counts say what is there now, not what is still leaving.
+        let counts = notify::counts(&real, self.notify.company.as_deref(), &today, date);
         let listing = self.notice_listing(&items);
         let now = loomfox_core::time::now_secs() as i64;
         let mono = self.mono.clone();
@@ -440,7 +672,7 @@ impl Shell {
             div().pb(px(10.0)).pr(px(4.0)).child(filter),
         );
         // The list: what needs you, then today, then earlier, a line between them.
-        let mut list: Vec<AnyElement> = Vec::new();
+        let mut list: Vec<(String, AnyElement)> = Vec::new();
         let mut shown: Vec<String> = Vec::new();
         let mut ix = 0;
         for (n, rows) in [&listing.needs, &listing.today, &listing.earlier].into_iter().enumerate() {
@@ -448,19 +680,46 @@ impl Shell {
                 continue;
             }
             if !list.is_empty() {
-                list.push(div().mx(px(12.0)).my(px(6.0)).h(px(1.0)).bg(hex(LINE)).into_any_element());
+                list.push((format!("sep-{n}"), div().mx(px(12.0)).my(px(6.0)).h(px(1.0)).bg(hex(LINE)).into_any_element()));
             }
             for row in rows {
                 shown.extend(row.items().iter().map(|item| item.key.clone()));
                 shown.push(row.key());
-                list.push(self.notice_row(row, ix, n == 2, now, &mono, theme, cx));
+                list.push((row.key(), self.notice_row(row, ix, n == 2, now, &mono, theme, cx)));
                 ix += 1;
             }
         }
         if listing.is_empty() {
-            list.push(self.notice_empty(theme));
+            list.push(("empty".into(), self.notice_empty(theme)));
         }
-        self.notify.shown.extend(shown);
+        // The picked row stays on the row that took the place of one that left.
+        if let Some(lit) = self.notify.highlight
+            && ix > 0
+            && lit >= ix
+        {
+            self.notify.highlight = Some(ix - 1);
+        }
+        if !closing {
+            self.notify.shown.extend(shown);
+        }
+        // Named for this opening, tab and company: each starts still, and only what changes
+        // while it is open moves.
+        let name = format!(
+            "notify-bell-{}-{}-{}",
+            self.notify.opens,
+            self.notify.tab.probe(),
+            self.notify.company.as_ref().map(|path| path.display().to_string()).unwrap_or_default()
+        );
+        let list = motion_list(&name, list, cx);
+        // A tab or company switch crossfades the list in place: never a slide.
+        let swap = paced(motion::REDUCED);
+        let list = match self.notify.swapped.filter(|at| at.elapsed() < swap) {
+            Some(at) => div()
+                .child(list)
+                .with_animation(ElementId::Name(format!("notify-swap-{at:?}").into()), Animation::new(swap), move |this, _| this.opacity(faded_in(at, swap)))
+                .into_any_element(),
+            None => list,
+        };
         let footer = div()
             .flex()
             .items_center()
@@ -512,29 +771,27 @@ impl Shell {
                     .overflow_y_scroll()
                     .px(px(6.0))
                     .py(px(2.0))
-                    .child(div().flex().flex_col().children(list)),
+                    .child(list),
             )
             .child(footer)
             .children(company_menu);
-        // The dim below the top bar closes it; the bell toggles it.
+        // The dim below the top bar closes it; the bell toggles it. Closing, it lets clicks through.
+        let dim = div().id("notify-dim").absolute().top(px(48.0)).left_0().right_0().bottom_0().bg(hsla(240.0 / 360.0, 0.04, 0.045, 0.55));
+        let dim = match closing {
+            true => dim,
+            false => dim.occlude().on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, _, cx| this.close_notices(cx))),
+        };
+        // It grows out of the bell above it: GPUI can't scale, so it comes from a little
+        // nearer the bell as it fades in, and goes back there closing.
+        let shift = motion::slide(POP_SHIFT, frame.value, reduced);
         let overlay = div()
             .absolute()
             .top_0()
             .left_0()
             .size_full()
-            .child(
-                div()
-                    .id("notify-dim")
-                    .occlude()
-                    .absolute()
-                    .top(px(48.0))
-                    .left_0()
-                    .right_0()
-                    .bottom_0()
-                    .bg(hsla(240.0 / 360.0, 0.04, 0.045, 0.55))
-                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, _, cx| this.close_notices(cx))),
-            )
-            .child(div().absolute().top(px(50.0)).right(px(86.0)).child(probed("notify-popover", panel)));
+            .opacity(frame.value.clamp(0.0, 1.0))
+            .child(dim)
+            .child(div().absolute().top(px(50.0 - shift)).right(px(86.0 - shift / 2.0)).child(probed("notify-popover", panel)));
         Some(deferred(overlay).with_priority(5).into_any_element())
     }
 
@@ -563,6 +820,9 @@ impl Shell {
                         .child(div().flex_1().child(name))
                         .when(on, |this| this.child(icon(CHECK).size(px(13.0)).text_color(brand::fox_orange())))
                         .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.notify.company != path {
+                                this.notify.swapped = Some(Instant::now());
+                            }
                             this.notify.company = path.clone();
                             this.notify.company_menu = false;
                             this.notify.highlight = None;
@@ -626,7 +886,21 @@ impl Shell {
     fn notice_row(&self, row: &Row<Act>, ix: usize, earlier: bool, now: i64, mono: &SharedString, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let item = row.newest();
         let members = row.items();
+        let reduced = motion::reduced(cx);
         let unread = members.iter().any(|member| !self.notify.store.is_read(&member.key));
+        // Mark all read: the dots it took fade out.
+        let dot_fade = self.notify.read_all.as_ref().filter(|(at, keys)| {
+            !unread && at.elapsed() < paced(motion::EXIT) && members.iter().any(|member| keys.contains(&member.key))
+        });
+        let dot_fade = dot_fade.map(|(at, _)| *at);
+        // Leaving: every one of its notifications is (a task's updates go together).
+        let leaving = members
+            .iter()
+            .map(|member| self.notify.leaving.iter().find(|leaving| leaving.item.key == member.key))
+            .collect::<Option<Vec<&Leaving>>>()
+            .and_then(|all| all.into_iter().max_by_key(|leaving| leaving.at));
+        let done = leaving.and_then(|leaving| leaving.outcome.map(|word| (word, leaving.at)));
+        let failed = self.notify.failed.get(&item.key).filter(|_| leaving.is_none());
         let lit = self.notify.highlight == Some(ix);
         let key = row.key();
         let time = if earlier && now - item.at < 2 * 86_400 && now - item.at >= 3600 {
@@ -654,9 +928,14 @@ impl Shell {
                             .child(quote.clone()),
                     );
                 }
-                // Only what you act on keeps its buttons in the bell.
-                if item.level.alert() {
-                    body = body.children(actions(item, "notify", ix, cx));
+                // Only what you act on keeps its buttons in the bell. Once one has done what it
+                // asked, what it did takes their place.
+                match done {
+                    Some((word, at)) => body = body.child(outcome_line(word, at, reduced)),
+                    None if item.level.alert() => {
+                        body = body.children(actions(item, "notify", ix, cx)).children(failed.map(|error| failure_line(error)));
+                    },
+                    None => {},
                 }
             },
             Row::Group(items) => {
@@ -697,119 +976,184 @@ impl Shell {
             .when(lit, |this| this.bg(hex(ROW_HOVER)))
             .hover(|style| style.bg(hex(ROW_HOVER)))
             .when(unread, |this| this.child(div().absolute().left(px(3.0)).top(px(20.0)).size(px(5.0)).rounded_full().bg(brand::fox_orange())))
-            .child(face(item))
+            .when_some(dot_fade, |this, at| {
+                let length = paced(motion::EXIT);
+                this.child(
+                    div().absolute().left(px(3.0)).top(px(20.0)).size(px(5.0)).rounded_full().bg(brand::fox_orange()).with_animation(
+                        ElementId::Name(format!("notify-dot-{key}-{at:?}").into()),
+                        Animation::new(length),
+                        move |this, _| this.opacity(1.0 - faded_in(at, length)),
+                    ),
+                )
+            })
+            .child(face(item, done.map(|(_, at)| (at, reduced))))
             .child(body)
             .child(div().flex_none().text_size(px(12.0)).text_color(hex(CAPTION)).child(time))
             .on_click(cx.listener(move |this, _, window, cx| this.notice_act(&key, None, window, cx)));
-        probed(format!("notify-row-{ix}"), row_el.into_any_element())
+        let row_el = match leaving {
+            Some(leaving) => leaving_wrap(row_el.into_any_element(), leaving, false, reduced),
+            None => row_el.into_any_element(),
+        };
+        probed(format!("notify-row-{ix}"), row_el)
     }
 
-    /// The toasts, bottom right; "+N more" opens the bell.
-    pub(in crate::shell) fn notice_toasts(&self, theme: &Theme, code_footer: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.notify.toasts.list.is_empty() || self.notify.open {
+    /// The toasts, bottom right; "+N more" opens the bell. They come in from the corner, leave
+    /// back the way they came (faster), and the rest close up.
+    pub(in crate::shell) fn notice_toasts(&mut self, theme: &Theme, code_footer: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.notify.open {
+            // Hidden by the popover: what they were is forgotten, so coming back plays nothing.
+            self.notify.drawn_toasts.clear();
             return None;
         }
+        self.prune_leaving(cx);
+        let reduced = motion::reduced(cx);
         let items = self.notice_items(cx);
         let (shown, more) = self.notify.toasts.visible();
+        let shown: Vec<Toast> = shown.into_iter().cloned().collect();
+        let live: Vec<(Toast, Item<Act>)> =
+            shown.into_iter().filter_map(|toast| items.iter().find(|item| item.key == toast.key).cloned().map(|item| (toast, item))).collect();
+        // A toast that went unasked (it timed out, was read or resolved elsewhere) leaves from
+        // where it was.
+        let gone: Vec<(usize, Item<Act>)> = self
+            .notify
+            .drawn_toasts
+            .iter()
+            .enumerate()
+            .filter(|(_, drawn)| !live.iter().any(|(_, item)| item.key == drawn.key) && !self.notify.leaving.iter().any(|leaving| leaving.item.key == drawn.key))
+            .map(|(ix, item)| (ix, item.clone()))
+            .collect();
+        for (ix, item) in gone {
+            self.leave_notice(item, None, Some(ix), cx);
+        }
+        self.notify.drawn_toasts = live.iter().map(|(_, item)| item.clone()).collect();
         let now = Instant::now();
         let mono = self.mono.clone();
-        let mut cards: Vec<AnyElement> = Vec::new();
-        for (ix, toast) in shown.iter().enumerate() {
-            let Some(item) = items.iter().find(|item| item.key == toast.key) else { continue };
-            let key = item.key.clone();
-            let hover_key = item.key.clone();
-            let close_key = item.key.clone();
-            let edge = match item.level {
-                Level::NeedsYou => Some(brand::fox_orange().opacity(0.55)),
-                Level::Failed | Level::Paused => Some(hex(FAILED).opacity(0.55)),
-                _ => None,
-            };
-            let spent = toast.spent(now);
-            let card = div()
-                .id(("notify-toast", ix))
-                .occlude()
-                .relative()
-                .w(px(380.0))
-                .flex()
-                .gap(px(10.0))
-                .p(px(12.0))
-                .rounded(px(12.0))
-                .border_1()
-                .border_color(edge.unwrap_or(hex(0x3A3A3D)))
-                .bg(hex(ROW_HOVER))
-                .shadow_lg()
-                .overflow_hidden()
-                .cursor_pointer()
-                .child(face(item))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .child(line(item, theme))
-                        .child(place(item, &mono))
-                        .children(actions(item, "toast", ix, cx)),
-                )
-                .child(probed(
-                    format!("toast-close-{ix}"),
-                    div()
-                        .id(("toast-close", ix))
-                        .flex_none()
-                        .size(px(20.0))
-                        .flex()
-                        .justify_center()
-                        .text_color(hex(CAPTION))
-                        .hover(|style| style.text_color(hex(0xF6F5F4)))
-                        .child(icon(X).size(px(14.0)).text_color(hex(CAPTION)))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.dismiss_toast(&close_key, cx);
-                        })),
-                ))
-                .when(toast.total.is_some() && item.level == Level::Review, |this| {
-                    this.child(div().absolute().left_0().bottom_0().h(px(2.0)).w(relative(1.0 - spent)).bg(hex(REVIEW)))
-                })
-                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                    this.notify.toasts.hover(&hover_key, *hovered, Instant::now());
-                    cx.notify();
-                }))
-                .on_click(cx.listener(move |this, _, window, cx| this.notice_act(&key, None, window, cx)));
-            cards.push(probed(format!("toast-{ix}"), card));
+        let mut cards: Vec<(String, AnyElement)> = Vec::new();
+        for (ix, (toast, item)) in live.iter().enumerate() {
+            cards.push((item.key.clone(), self.toast_card(ix, item, Some(toast), None, now, &mono, theme, cx)));
+        }
+        let mut leaving: Vec<Leaving> = self
+            .notify
+            .leaving
+            .iter()
+            .filter(|leaving| leaving.toast.is_some() && !live.iter().any(|(_, item)| item.key == leaving.item.key))
+            .cloned()
+            .collect();
+        leaving.sort_by_key(|leaving| leaving.toast);
+        for (n, leaving) in leaving.iter().enumerate() {
+            let card = self.toast_card(100 + n, &leaving.item, None, Some(leaving), now, &mono, theme, cx);
+            let card = leaving_wrap(card, leaving, true, reduced);
+            let at = leaving.toast.unwrap_or(0).min(cards.len());
+            cards.insert(at, (leaving.item.key.clone(), card));
         }
         if more > 0 {
-            cards.push(probed(
-                "toast-more",
+            cards.push((
+                "more".into(),
                 div()
-                    .id("toast-more")
-                    .occlude()
-                    .self_end()
-                    .h(px(28.0))
-                    .px(px(12.0))
                     .flex()
-                    .items_center()
-                    .rounded_full()
-                    .border_1()
-                    .border_color(hex(0x3A3A3D))
-                    .bg(hex(ROW_HOVER))
-                    .cursor_pointer()
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .hover(|style| style.bg(hex(0x232326)))
-                    .child(format!("+{more} more"))
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_notices(window, cx))),
+                    .justify_end()
+                    .child(probed(
+                        "toast-more",
+                        div()
+                            .id("toast-more")
+                            .occlude()
+                            .h(px(28.0))
+                            .px(px(12.0))
+                            .flex()
+                            .items_center()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(hex(0x3A3A3D))
+                            .bg(hex(ROW_HOVER))
+                            .cursor_pointer()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .hover(|style| style.bg(hex(0x232326)))
+                            .child(format!("+{more} more"))
+                            .on_click(cx.listener(|this, _, window, cx| this.toggle_notices(window, cx))),
+                    ))
+                    .into_any_element(),
             ));
         }
-        let stack = div()
-            .absolute()
-            .right(px(20.0))
-            .bottom(px(if code_footer { 44.0 } else { 20.0 }))
-            .flex()
-            .flex_col()
-            .items_end()
-            .gap(px(10.0))
-            .children(cards);
+        if cards.is_empty() {
+            return None;
+        }
+        let list = motion_stack(&format!("notify-toasts-{}", self.notify.toast_era), cards, 10.0, cx);
+        let stack = div().absolute().right(px(20.0)).bottom(px(if code_footer { 44.0 } else { 20.0 })).w(px(380.0)).child(list);
         Some(deferred(stack).with_priority(3).into_any_element())
+    }
+
+    /// One toast: who, the line, where and its buttons (or what they did), and ×. `toast` is
+    /// its timer, None while it leaves.
+    #[allow(clippy::too_many_arguments)]
+    fn toast_card(&self, ix: usize, item: &Item<Act>, toast: Option<&Toast>, leaving: Option<&Leaving>, now: Instant, mono: &SharedString, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let reduced = motion::reduced(cx);
+        let key = item.key.clone();
+        let hover_key = item.key.clone();
+        let close_key = item.key.clone();
+        let edge = match item.level {
+            Level::NeedsYou => Some(brand::fox_orange().opacity(0.55)),
+            Level::Failed | Level::Paused => Some(hex(FAILED).opacity(0.55)),
+            _ => None,
+        };
+        let done = leaving.and_then(|leaving| leaving.outcome.map(|word| (word, leaving.at)));
+        let failed = self.notify.failed.get(&item.key).filter(|_| leaving.is_none());
+        let spent = toast.map(|toast| toast.spent(now)).unwrap_or(0.0);
+        let timed = toast.is_some_and(|toast| toast.total.is_some());
+        let card = div()
+            .id(("notify-toast", ix))
+            .occlude()
+            .relative()
+            .w(px(380.0))
+            .flex()
+            .gap(px(10.0))
+            .p(px(12.0))
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(edge.unwrap_or(hex(0x3A3A3D)))
+            .bg(hex(ROW_HOVER))
+            .shadow_lg()
+            .overflow_hidden()
+            .cursor_pointer()
+            .child(face(item, done.map(|(_, at)| (at, reduced))))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(line(item, theme))
+                    .child(place(item, mono))
+                    .map(|this| match done {
+                        Some((word, at)) => this.child(outcome_line(word, at, reduced)),
+                        None => this.children(actions(item, "toast", ix, cx)).children(failed.map(|error| failure_line(error))),
+                    }),
+            )
+            .child(probed(
+                format!("toast-close-{ix}"),
+                div()
+                    .id(("toast-close", ix))
+                    .flex_none()
+                    .size(px(20.0))
+                    .flex()
+                    .justify_center()
+                    .text_color(hex(CAPTION))
+                    .hover(|style| style.text_color(hex(0xF6F5F4)))
+                    .child(icon(X).size(px(14.0)).text_color(hex(CAPTION)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.dismiss_toast(&close_key, cx);
+                    })),
+            ))
+            .when(timed && item.level == Level::Review, |this| {
+                this.child(div().absolute().left_0().bottom_0().h(px(2.0)).w(relative(1.0 - spent)).bg(hex(REVIEW)))
+            })
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                this.notify.toasts.hover(&hover_key, *hovered, Instant::now());
+                cx.notify();
+            }))
+            .on_click(cx.listener(move |this, _, window, cx| this.notice_act(&key, None, window, cx)));
+        probed(format!("toast-{ix}"), card.into_any_element())
     }
 
     /// ×: a toast goes. What needs you stays in the bell; anything else counts as seen.
@@ -1001,5 +1345,50 @@ impl Shell {
             .trigger(probed("tp-notify", trigger))
             .when(open, |this| this.child(body))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_badge_stands_still_drawn_first_and_pops_only_on_a_change() {
+        // First draw of a count: nothing plays, recent or not.
+        let first = changes::watch("test-bell-badge", &3usize);
+        assert_eq!(badge_motion(3, &first, true, true), None);
+        // 3 → 0: it shrinks out while that is recent, showing the 3 it had.
+        let gone = changes::watch("test-bell-badge", &0usize);
+        assert_eq!(gone.previous, Some(3));
+        assert_eq!(badge_motion(0, &gone, true, true), Some(true));
+        assert_eq!(badge_motion(0, &gone, true, false), None, "then it is gone");
+        // 0 → 1 pops in; 1 → 2 only ticks.
+        let back = changes::watch("test-bell-badge", &1usize);
+        assert_eq!(badge_motion(1, &back, true, true), Some(false));
+        let more = changes::watch("test-bell-badge", &2usize);
+        assert_eq!(badge_motion(2, &more, true, true), None);
+        // A 0 seen first draws nothing at all.
+        let none = changes::watch("test-bell-badge-empty", &0usize);
+        assert_eq!(badge_motion(0, &none, true, true), None);
+    }
+
+    #[test]
+    fn reduce_motion_moves_nothing_and_keeps_the_fades() {
+        // The popover: no travel, a plain short fade both ways.
+        assert_eq!(motion::slide(POP_SHIFT, 0.0, true), 0.0);
+        let reduced = pop_transition(true);
+        assert_eq!((reduced.enter, reduced.exit), (motion::REDUCED, motion::REDUCED));
+        let full = pop_transition(false);
+        assert!(full.exit < full.enter, "it closes faster than it opens");
+        assert!(full.enter <= Duration::from_millis(200));
+        // A leaving toast fades but doesn't drop back.
+        assert_eq!(toast_drop(Phase::Exiting(0.5), true), 0.0);
+        assert!(toast_drop(Phase::Exiting(0.5), false) > 0.0);
+        assert_eq!(toast_drop(Phase::Holding, false), 0.0);
+        assert_eq!(leave_opacity(Phase::Exiting(0.5)), 0.5);
+        // The badge keeps its size and only fades.
+        assert_eq!(badge_pop(0.5, false, true).0, 1.0);
+        assert!(badge_pop(0.0, false, false).0 < 1.0);
+        assert_eq!(badge_pop(1.0, true, false).1, 0.0);
     }
 }
