@@ -87,6 +87,17 @@ pub fn dismiss_banner(tag: &str) {
 
 /// Whether banners may be posted, as macOS last said.
 pub fn banner_permission() -> crate::notify::Permission {
+    // Screenshots of Settings show the permission as `LOOMFOX_SCREENSHOT_PERMISSION` says.
+    #[cfg(feature = "screenshot")]
+    if let Some(value) = std::env::var_os("LOOMFOX_SCREENSHOT_PERMISSION") {
+        use crate::notify::Permission;
+        return match value.to_str() {
+            Some("allowed") => Permission::Allowed,
+            Some("denied") => Permission::Denied,
+            Some("not-asked") => Permission::NotAsked,
+            _ => Permission::Unavailable,
+        };
+    }
     #[cfg(target_os = "macos")]
     return banners::permission();
     #[cfg(not(target_os = "macos"))]

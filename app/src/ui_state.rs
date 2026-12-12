@@ -116,14 +116,16 @@ pub enum LaunchGlobe {
     Ask,
 }
 
-/// Settings › Notifications, as Orca's: which agent events reach the system's notifications,
-/// and the Dock's unread count. Defaults are Orca's.
+/// Settings › Notifications: where each type goes besides the bell (a toast, a macOS banner),
+/// its sound, quiet hours, and the per-company and per-task overrides. Defaults are the
+/// Settings board's.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NotificationSettings {
     pub enabled: bool,
+    /// macOS banners for Needs you (the matrix's Needs you row).
     pub needs_input: bool,
-    /// A finished turn, and a failed one.
+    /// macOS banners for failures (the matrix's Failures row).
     pub task_complete: bool,
     pub terminal_bell: bool,
     /// Nothing for the tab you are looking at while the window is in front.
@@ -138,6 +140,97 @@ pub struct NotificationSettings {
     pub needs_you_sound: NoticeSound,
     pub failures_sound: NoticeSound,
     pub done_sound: NoticeSound,
+    pub budgets_sound: NoticeSound,
+    pub review_sound: NoticeSound,
+    pub app_sound: NoticeSound,
+    /// The matrix's Toast column, a row each.
+    pub toast_needs_you: bool,
+    pub toast_failures: bool,
+    pub toast_budgets: bool,
+    pub toast_review: bool,
+    pub toast_done: bool,
+    pub toast_app: bool,
+    /// The matrix's macOS column for the rows that have no older switch.
+    pub macos_budgets: bool,
+    pub macos_review: bool,
+    pub macos_done: bool,
+    pub macos_app: bool,
+    /// Quiet hours, every day: from and to as minutes after midnight.
+    pub quiet_hours: bool,
+    pub quiet_from: u16,
+    pub quiet_to: u16,
+    /// Needs you still comes through quiet hours, Do Not Disturb and macOS Focus (Time
+    /// Sensitive).
+    pub break_through: bool,
+    /// Per company, by its folder: Default, Needs you only or Muted.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub companies: std::collections::BTreeMap<String, crate::notify::CompanyMode>,
+    /// Per task ("Notify me"), by [`crate::notify::task_key`]; a task not here follows the
+    /// matrix.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub tasks: std::collections::BTreeMap<String, crate::notify::TaskMode>,
+    /// "Tell me when it's done": these tasks' next Done comes through, then the ask is gone.
+    #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub tell_done: std::collections::BTreeSet<String>,
+}
+
+impl NotificationSettings {
+    /// A level's row in the matrix: its toast and macOS switches.
+    pub fn channels(&self, level: crate::notify::Level) -> crate::notify::Channels {
+        use crate::notify::{Channels, Level};
+        let (toast, macos) = match level {
+            Level::NeedsYou => (self.toast_needs_you, self.needs_input),
+            Level::Failed => (self.toast_failures, self.task_complete),
+            Level::Paused => (self.toast_budgets, self.macos_budgets),
+            Level::Review => (self.toast_review, self.macos_review),
+            Level::Done => (self.toast_done, self.macos_done),
+            Level::Info => (self.toast_app, self.macos_app),
+        };
+        Channels { toast, macos }
+    }
+
+    /// The matrix's switches for `level`: (toast, macOS).
+    pub fn channels_mut(&mut self, level: crate::notify::Level) -> (&mut bool, &mut bool) {
+        use crate::notify::Level;
+        match level {
+            Level::NeedsYou => (&mut self.toast_needs_you, &mut self.needs_input),
+            Level::Failed => (&mut self.toast_failures, &mut self.task_complete),
+            Level::Paused => (&mut self.toast_budgets, &mut self.macos_budgets),
+            Level::Review => (&mut self.toast_review, &mut self.macos_review),
+            Level::Done => (&mut self.toast_done, &mut self.macos_done),
+            Level::Info => (&mut self.toast_app, &mut self.macos_app),
+        }
+    }
+
+    /// A level's sound.
+    pub fn sound_of(&self, level: crate::notify::Level) -> &NoticeSound {
+        use crate::notify::Level;
+        match level {
+            Level::NeedsYou => &self.needs_you_sound,
+            Level::Failed => &self.failures_sound,
+            Level::Paused => &self.budgets_sound,
+            Level::Review => &self.review_sound,
+            Level::Done => &self.done_sound,
+            Level::Info => &self.app_sound,
+        }
+    }
+
+    pub fn sound_of_mut(&mut self, level: crate::notify::Level) -> &mut NoticeSound {
+        use crate::notify::Level;
+        match level {
+            Level::NeedsYou => &mut self.needs_you_sound,
+            Level::Failed => &mut self.failures_sound,
+            Level::Paused => &mut self.budgets_sound,
+            Level::Review => &mut self.review_sound,
+            Level::Done => &mut self.done_sound,
+            Level::Info => &mut self.app_sound,
+        }
+    }
+
+    /// Whether it is quiet at `minute` (after local midnight): Do Not Disturb, or quiet hours.
+    pub fn quiet_at(&self, minute: u16) -> bool {
+        self.do_not_disturb || (self.quiet_hours && crate::notify::in_quiet_hours(self.quiet_from, self.quiet_to, minute))
+    }
 }
 
 /// A notification type's sound: none, one of the system's by the name Settings shows (see
@@ -173,12 +266,32 @@ impl Default for NotificationSettings {
             task_complete: true,
             terminal_bell: false,
             suppress_focused: true,
-            dock_badge: false,
+            dock_badge: true,
             do_not_disturb: false,
             sound: true,
             needs_you_sound: NoticeSound::named("Chime"),
             failures_sound: NoticeSound::named("Bonk"),
             done_sound: NoticeSound::named("Pop"),
+            budgets_sound: NoticeSound::named("Tink"),
+            review_sound: NoticeSound::None,
+            app_sound: NoticeSound::None,
+            toast_needs_you: true,
+            toast_failures: true,
+            toast_budgets: true,
+            toast_review: true,
+            toast_done: true,
+            toast_app: true,
+            macos_budgets: true,
+            macos_review: false,
+            macos_done: false,
+            macos_app: false,
+            quiet_hours: false,
+            quiet_from: 22 * 60,
+            quiet_to: 8 * 60,
+            break_through: true,
+            companies: Default::default(),
+            tasks: Default::default(),
+            tell_done: Default::default(),
         }
     }
 }
@@ -605,7 +718,8 @@ mod tests {
     fn activity_options_notifications_and_mutes_round_trip() {
         let mut state = UiState::default();
         assert!(state.notifications.enabled && state.notifications.suppress_focused);
-        assert!(!state.notifications.terminal_bell && !state.notifications.dock_badge, "off by default, as Orca's");
+        assert!(!state.notifications.terminal_bell, "off by default, as Orca's");
+        assert!(state.notifications.dock_badge, "the Dock shows what needs you");
         let activity = ActivityOptions {
             unread_only: true,
             projects: vec!["site".into()],
@@ -614,12 +728,12 @@ mod tests {
             show_search: true,
         };
         state.companies.insert("/l/c".into(), CompanyUi { activity: activity.clone(), notify: true, ..Default::default() });
-        state.notifications.dock_badge = true;
+        state.notifications.dock_badge = false;
         state.muted.insert("/l/c/projects/site/work/1-fix".into());
         let back: UiState = serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
         assert_eq!(back.companies["/l/c"].activity, activity);
         assert!(back.companies["/l/c"].notify, "the cards/list choice keeps its old name");
-        assert!(back.notifications.dock_badge);
+        assert!(!back.notifications.dock_badge);
         assert_eq!(back.muted, state.muted);
         // Older files load with the defaults, and a muted folder that is gone is forgotten.
         let old: UiState = serde_json::from_str(r#"{"companies":{"/l/c":{"notify":true}}}"#).unwrap();

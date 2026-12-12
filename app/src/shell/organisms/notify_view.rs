@@ -27,6 +27,19 @@ use crate::tokens::brand;
 use crate::tokens::icons::{BELL, BELL_FILLED, CHECK, CHEVRON_DOWN, CIRCLE_FADING_ARROW_UP, EYE, MOON, SETTINGS, X, icon};
 use crate::tokens::theme::Theme;
 
+/// The popover's footer: what is holding notifications back, if anything.
+fn quiet_note(settings: &crate::ui_state::NotificationSettings) -> Option<String> {
+    let clock = |minutes: u16| format!("{:02}:{:02}", minutes / 60, minutes % 60);
+    let through = if settings.break_through { ": Needs you still comes through" } else { "" };
+    if settings.do_not_disturb {
+        Some(format!("Do Not Disturb is on{through}"))
+    } else if settings.quiet_hours {
+        Some(format!("Quiet hours {}–{}", clock(settings.quiet_from), clock(settings.quiet_to)))
+    } else {
+        None
+    }
+}
+
 fn hex(value: u32) -> Hsla {
     rgb(value).into()
 }
@@ -459,8 +472,8 @@ impl Shell {
             .border_color(hex(LINE))
             .text_size(px(12.0))
             .text_color(hex(CAPTION))
-            .when(self.notification_settings().do_not_disturb, |this| {
-                this.child(icon(MOON).size(px(13.0)).text_color(hex(CAPTION))).child("Do Not Disturb is on: only Needs you comes through")
+            .when_some(quiet_note(self.notification_settings()), |this, note| {
+                this.child(icon(MOON).size(px(13.0)).text_color(hex(CAPTION))).child(note)
             })
             .child(div().flex_1())
             .child(probed(
@@ -808,5 +821,138 @@ impl Shell {
             self.read_notices(&[key.to_string()], cx);
         }
         cx.notify();
+    }
+}
+
+impl Shell {
+    /// The task page's "Notify me": how much this task tells you, always showing the current
+    /// choice so it is never a hidden mute. A task never set follows Settings.
+    pub(in crate::shell) fn task_notify_button(&self, company: &std::path::Path, project: &str, key: &str, id: &str, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let task = notify::task_key(company, project, key);
+        let settings = self.notification_settings();
+        let mode = settings.tasks.get(&task).copied();
+        let tell_done = settings.tell_done.contains(&task);
+        let open = self.notify.task_menu;
+        let label = match mode {
+            Some(mode) => format!("Notify me: {}", mode.label()),
+            None => "Notify me: Default".to_string(),
+        };
+        let muted = mode == Some(notify::TaskMode::Mute);
+        let trigger = div()
+            .id("tp-notify")
+            .h(px(26.0))
+            .px(px(10.0))
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(if open { brand::fox_orange() } else { theme.border })
+            .cursor_pointer()
+            .text_xs()
+            .text_color(theme.foreground)
+            .hover(|style| style.border_color(theme.ring))
+            .child(icon(if muted { BELL } else { BELL_FILLED }).size(px(13.0)).text_color(if muted { theme.muted_foreground } else { brand::fox_orange() }))
+            .child(label)
+            .child(icon(CHEVRON_DOWN).size(px(12.0)).text_color(theme.muted_foreground));
+        let option = |ix: usize, title: &'static str, line: &'static str, on: bool, choose: Option<notify::TaskMode>, cx: &mut Context<Self>| {
+            let task = task.clone();
+            probed(
+                format!("tp-notify-{ix}"),
+                div()
+                    .id(("tp-notify-option", ix))
+                    .w_full()
+                    .flex()
+                    .gap(px(10.0))
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
+                    .cursor_pointer()
+                    .when(on, |this| this.bg(hex(0x26262a)))
+                    .hover(|style| style.bg(hex(0x232326)))
+                    .child(div().flex_none().w(px(14.0)).pt(px(2.0)).when(on, |this| this.child(icon(CHECK).size(px(13.0)).text_color(brand::fox_orange()))))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(div().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(theme.foreground).child(title))
+                            .child(div().text_xs().text_color(theme.muted_foreground).child(line)),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let task = task.clone();
+                        this.change_notifications(cx, |settings| match choose {
+                            Some(mode) => {
+                                settings.tasks.insert(task, mode);
+                            },
+                            None => {
+                                settings.tasks.remove(&task);
+                            },
+                        });
+                    })),
+            )
+        };
+        let mut rows = vec![option(0, "Default", "As Settings › Notifications says", mode.is_none(), None, cx)];
+        for (ix, choice) in notify::TaskMode::ALL.into_iter().enumerate() {
+            rows.push(option(ix + 1, choice.label(), choice.line(), mode == Some(choice), Some(choice), cx));
+        }
+        let tell = {
+            let task = task.clone();
+            probed(
+                "tp-notify-done",
+                div()
+                    .id("tp-notify-done")
+                    .w_full()
+                    .flex()
+                    .gap(px(10.0))
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
+                    .cursor_pointer()
+                    .when(muted, |this| this.opacity(0.5))
+                    .hover(|style| style.bg(hex(0x232326)))
+                    .child(div().flex_none().w(px(14.0)).pt(px(2.0)).when(tell_done, |this| this.child(icon(CHECK).size(px(13.0)).text_color(brand::fox_orange()))))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(div().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(theme.foreground).child("Tell me when it’s done"))
+                            .child(div().text_xs().text_color(theme.muted_foreground).child("Turns off after this task finishes.")),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let task = task.clone();
+                        this.change_notifications(cx, |settings| {
+                            if !settings.tell_done.remove(&task) {
+                                settings.tell_done.insert(task);
+                            }
+                        });
+                    })),
+            )
+        };
+        let body = div()
+            .w(px(300.0))
+            .p(px(6.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(div().px(px(10.0)).pt(px(4.0)).pb(px(6.0)).text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).text_color(brand::cream()).child(format!("Notify me about {id}")))
+            .children(rows)
+            .child(div().my(px(4.0)).mx(px(4.0)).h(px(1.0)).bg(theme.border))
+            .child(tell);
+        crate::ui::popover::Popover::new("tp-notify-menu", open)
+            .side(crate::ui::popover::Side::Bottom)
+            .align(crate::ui::popover::Align::End)
+            .width(px(300.0))
+            .padded(false)
+            .on_open_change(cx.listener(|this, open: &bool, _, cx| {
+                this.notify.task_menu = *open;
+                cx.notify();
+            }))
+            .trigger(probed("tp-notify", trigger))
+            .when(open, |this| this.child(body))
+            .into_any_element()
     }
 }

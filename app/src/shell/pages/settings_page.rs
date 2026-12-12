@@ -193,7 +193,7 @@ impl Shell {
             ),
             SettingsSection::Notifications => self.page_frame(
                 "Notifications",
-                Some("System notifications for agents working in the background, and the Dock's unread count.".into()),
+                Some("Everything always lands in the bell. Choose where else it reaches you.".into()),
                 self.notifications_page(theme, cx),
                 theme,
             ),

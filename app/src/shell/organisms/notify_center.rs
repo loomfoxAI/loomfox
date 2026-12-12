@@ -53,6 +53,8 @@ pub(in crate::shell) struct NotifyUi {
     /// Rows drawn while the popover was open: read once it closes.
     pub shown: BTreeSet<String>,
     pub ticking: bool,
+    /// The task page's Notify me menu is open.
+    pub task_menu: bool,
 }
 
 impl NotifyUi {
@@ -70,6 +72,7 @@ impl NotifyUi {
             banners: BTreeSet::new(),
             shown: BTreeSet::new(),
             ticking: false,
+            task_menu: false,
         }
     }
 }
@@ -89,6 +92,7 @@ pub(in crate::shell) enum Act {
     /// Restart into the new build, or not now (its build id).
     Restart,
     Later(String),
+    ReleaseNotes,
 }
 
 /// The banner tag for a notification key.
@@ -158,12 +162,13 @@ impl Shell {
                 task_id: None,
                 task: None,
                 quote: None,
+                mention: false,
                 group: None,
                 group_title: None,
                 step: String::new(),
                 at: now as i64,
                 actions: vec![("Restart now".into(), Act::Restart), ("Later".into(), Act::Later(ready.id.clone()))],
-                open: None,
+                open: Some(Act::ReleaseNotes),
             });
         }
         items
@@ -188,6 +193,7 @@ impl Shell {
                 task_id: None,
                 task: None,
                 quote: None,
+                mention: false,
                 group: None,
                 group_title: None,
                 step: String::new(),
@@ -262,7 +268,7 @@ impl Shell {
                     let place = found.and_then(|(project, _, _)| project_name(company, project)).into_iter().collect();
                     let task_id = found.and(mail.task.clone());
                     let actions = vec![(parts.action.to_string(), Act::Need(co.clone(), parts.act.clone()))];
-                    Item { level, who: mail_sender(mail), text, quote, place, task_id, task, at, actions, ..base }
+                    Item { level, who: mail_sender(mail), text, quote, mention: true, place, task_id, task, at, actions, ..base }
                 },
                 Need::Memory(_) => Item {
                     text: "needs you to settle its memory".into(),
@@ -366,11 +372,13 @@ impl Shell {
             }
             let settings = self.notification_settings().clone();
             let moment = Moment {
-                quiet: settings.do_not_disturb,
+                quiet: settings.quiet_at(local_minute()),
+                break_through: settings.break_through,
                 watching: false,
                 in_front: cx.active_window().is_some(),
             };
             let now = Instant::now();
+            let mut told = Vec::new();
             for key in added {
                 let Some(item) = items.iter().find(|item| item.key == key) else { continue };
                 if self.notify.store.is_read(&key) {
@@ -380,18 +388,38 @@ impl Shell {
                     item.company == *company && item.task.as_ref().is_some_and(|(p, k)| p == project && k == task)
                 });
                 let moment = Moment { watching, ..moment };
+                let task = item.task.as_ref().map(|(project, key)| notify::task_key(&item.company, project, key));
+                let tell_done = task.as_ref().is_some_and(|task| settings.tell_done.contains(task));
+                let ask = notify::Ask {
+                    level: item.level,
+                    company: settings.companies.get(&item.company.display().to_string()).copied().unwrap_or_default(),
+                    task: task.as_ref().and_then(|task| settings.tasks.get(task)).copied(),
+                    tell_done,
+                    mention: item.mention,
+                };
+                let reach = notify::reach(settings.channels(item.level), ask);
                 let mut loud = false;
-                if notify::toasts(item.level, moment) {
+                if reach.toast && notify::toasts(item.level, moment) {
                     self.notify.toasts.push(&item.key, item.level, now);
                     changed = true;
                     loud = true;
                 }
-                if settings.enabled && !settings.do_not_disturb && wants_banner(&settings, item.level) && notify::banners(item.level, moment) {
-                    loud |= self.post_item_banner(item, &items);
+                if settings.enabled && reach.macos && notify::banners(item.level, moment) {
+                    let time_sensitive = settings.break_through && item.level.route().time_sensitive;
+                    loud |= self.post_item_banner(item, &items, time_sensitive);
                 }
-                if loud && let Some(notice) = sound_notice(item.level) {
-                    sounds.push(notice);
+                if loud {
+                    sounds.push(item.level);
                 }
+                // "Tell me when it's done" is one-shot.
+                if tell_done && item.level == Level::Done {
+                    told.extend(task);
+                }
+            }
+            if !told.is_empty() {
+                self.change_notifications(cx, |settings| told.iter().for_each(|task| {
+                    settings.tell_done.remove(task);
+                }));
             }
         }
         // Read anywhere: its toast and banner go too.
@@ -401,8 +429,10 @@ impl Shell {
             self.take_banner(&key);
         }
         self.notify.known = Some(keys);
-        if !sounds.is_empty() && self.notification_settings().sound {
-            self.play_notice_sounds(&sounds);
+        if self.notification_settings().sound
+            && let Some(level) = sounds.into_iter().min()
+        {
+            self.play_level_sound(level);
         }
         let badge = notify::badge(&items);
         self.set_notice_dock(badge);
@@ -413,7 +443,7 @@ impl Shell {
     }
 
     /// Posts `item`'s banner (one per task for updates on it). Whether it was posted.
-    fn post_item_banner(&mut self, item: &Item<Act>, items: &[Item<Act>]) -> bool {
+    fn post_item_banner(&mut self, item: &Item<Act>, items: &[Item<Act>], time_sensitive: bool) -> bool {
         let permission = crate::platform::banner_permission();
         let ask = match notify::post(item.level, permission) {
             Post::Now => false,
@@ -462,7 +492,7 @@ impl Shell {
             subtitle,
             body,
             thread,
-            time_sensitive: item.level.route().time_sensitive,
+            time_sensitive,
             actions,
             ask,
         });
@@ -628,6 +658,7 @@ impl Shell {
             },
             Act::Restart => self.apply_update(cx),
             Act::Later(id) => self.hide_update_card(id, cx),
+            Act::ReleaseNotes => self.open_release_notes(window, cx),
         }
     }
 
@@ -655,24 +686,11 @@ impl Shell {
     }
 }
 
-/// Settings › Notifications' own switches for banners of `level`.
-fn wants_banner(settings: &crate::ui_state::NotificationSettings, level: Level) -> bool {
-    match level {
-        Level::NeedsYou => settings.needs_input,
-        Level::Failed | Level::Paused => settings.task_complete,
-        Level::Review | Level::Done | Level::Info => true,
-    }
-}
-
-/// The sound a level plays, as Settings › Notifications picks it.
-fn sound_notice(level: Level) -> Option<crate::activity::Notice> {
-    use crate::activity::Notice;
-    match level {
-        Level::NeedsYou => Some(Notice::NeedsInput),
-        Level::Failed | Level::Paused => Some(Notice::Failed),
-        Level::Done => Some(Notice::Complete),
-        Level::Review | Level::Info => None,
-    }
+/// Minutes since local midnight, for quiet hours.
+fn local_minute() -> u16 {
+    let hm = loomfox_core::time::local(loomfox_core::time::now_secs()).hm;
+    let (h, m) = hm.split_once(':').unwrap_or(("0", "0"));
+    h.parse::<u16>().unwrap_or(0) * 60 + m.parse::<u16>().unwrap_or(0)
 }
 
 /// A banner button that shows something brings Loomfox to the front; one that only acts
@@ -785,6 +803,7 @@ fn event_items(company: &CompanyView, now: i64, items: &mut Vec<Item<Act>>) {
             task_id: event.task.clone().filter(|_| task.is_some()),
             task: task.map(|(project, key, _)| (project.to_string(), key.to_string())),
             quote: None,
+            mention: false,
             group: event.task.as_ref().map(|id| format!("{}#task:{id}", co.display())),
             group_title: (!title.is_empty()).then_some(title),
             step,

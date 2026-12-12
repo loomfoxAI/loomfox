@@ -60,10 +60,9 @@ pub enum Banner {
     Actions,
     /// Only while Loomfox isn't the app in front.
     Background,
-    Off,
 }
 
-/// Where a level goes by default (Settings can turn channels off, never on beyond this).
+/// The shape of each level's channels when Settings has them on (the matrix decides whether).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Route {
     pub toast: ToastLife,
@@ -80,8 +79,7 @@ impl Level {
         let (toast, banner) = match self {
             Level::NeedsYou | Level::Failed | Level::Paused => (ToastLife::Sticky, Banner::Actions),
             Level::Review => (ToastLife::Timed(REVIEW_TOAST), Banner::Background),
-            Level::Done => (ToastLife::Timed(DONE_TOAST), Banner::Off),
-            Level::Info => (ToastLife::Timed(DONE_TOAST), Banner::Off),
+            Level::Done | Level::Info => (ToastLife::Timed(DONE_TOAST), Banner::Background),
         };
         Route { toast, banner, badge: self == Level::NeedsYou, time_sensitive: self == Level::NeedsYou }
     }
@@ -159,6 +157,8 @@ pub struct Item<A> {
     pub task: Option<(String, String)>,
     /// What was asked, quoted under the line.
     pub quote: Option<String>,
+    /// A message to you (an @mention): it gets through a company's mute.
+    pub mention: bool,
     /// Rows with the same group (a task) collapse into one: "Fern · 3 updates on …".
     pub group: Option<String>,
     /// The task's title, for the group's line.
@@ -340,8 +340,10 @@ pub fn diff<'a>(before: &BTreeSet<String>, now: impl IntoIterator<Item = &'a str
 /// What decides whether a new notification interrupts you, besides its level's route.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Moment {
-    /// Do Not Disturb (or quiet time): only Needs you comes through; the rest wait in the bell.
+    /// Do Not Disturb or quiet hours: the rest wait in the bell.
     pub quiet: bool,
+    /// Needs you comes through the quiet anyway (Settings' "Needs you can break through").
+    pub break_through: bool,
     /// You are looking at what it is about (its task's page, its session): a Done toast would
     /// tell you what you just saw.
     pub watching: bool,
@@ -349,9 +351,128 @@ pub struct Moment {
     pub in_front: bool,
 }
 
+/// The quiet holds it in the bell.
+fn held(level: Level, moment: Moment) -> bool {
+    moment.quiet && !(level == Level::NeedsYou && moment.break_through)
+}
+
+/// Whether `minute` (after local midnight) falls in quiet hours from `from` to `to`, which may
+/// run past midnight. Equal ends are no quiet hours at all.
+pub fn in_quiet_hours(from: u16, to: u16, minute: u16) -> bool {
+    match from.cmp(&to) {
+        std::cmp::Ordering::Equal => false,
+        std::cmp::Ordering::Less => (from..to).contains(&minute),
+        std::cmp::Ordering::Greater => minute >= from || minute < to,
+    }
+}
+
+/// A row of Settings' matrix: whether a type gets a toast, and a macOS banner.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Channels {
+    pub toast: bool,
+    pub macos: bool,
+}
+
+/// Settings' override for a whole company.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompanyMode {
+    #[default]
+    Default,
+    NeedsYouOnly,
+    Muted,
+}
+
+impl CompanyMode {
+    pub const ALL: [CompanyMode; 3] = [CompanyMode::Default, CompanyMode::NeedsYouOnly, CompanyMode::Muted];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CompanyMode::Default => "Default",
+            CompanyMode::NeedsYouOnly => "Needs you only",
+            CompanyMode::Muted => "Muted",
+        }
+    }
+}
+
+/// A task's "Notify me". A task without one follows Settings' matrix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskMode {
+    /// Every update, macOS banners for reviews and finished work too.
+    All,
+    /// Approvals, questions and failures; reviews and finished work stay in the bell.
+    NeedsAndFailures,
+    /// Nothing, even when it needs you: the bell only.
+    Mute,
+}
+
+impl TaskMode {
+    pub const ALL: [TaskMode; 3] = [TaskMode::All, TaskMode::NeedsAndFailures, TaskMode::Mute];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TaskMode::All => "All updates",
+            TaskMode::NeedsAndFailures => "Needs you & failures",
+            TaskMode::Mute => "Mute this task",
+        }
+    }
+
+    pub fn line(self) -> &'static str {
+        match self {
+            TaskMode::All => "Every status change, comments and files",
+            TaskMode::NeedsAndFailures => "Approvals, questions, failures",
+            TaskMode::Mute => "Nothing, even when it needs you. Shows in the bell only.",
+        }
+    }
+}
+
+/// How Settings knows a task: its company's folder, project and key.
+pub fn task_key(company: &std::path::Path, project: &str, key: &str) -> String {
+    format!("{}#{project}#{key}", company.display())
+}
+
+/// What a new notification is, for [`reach`]: its level, the overrides that apply to it, and
+/// whether it is a message to you (an @mention).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ask {
+    pub level: Level,
+    pub company: CompanyMode,
+    pub task: Option<TaskMode>,
+    /// "Tell me when it's done" is on for its task.
+    pub tell_done: bool,
+    pub mention: bool,
+}
+
+/// Which channels besides the bell a new notification may use: the matrix's row, then the
+/// company's and the task's overrides. A muted task stops everything; a muted company (or one
+/// set to Needs you only) lets @mentions through.
+pub fn reach(row: Channels, ask: Ask) -> Channels {
+    const NONE: Channels = Channels { toast: false, macos: false };
+    if ask.task == Some(TaskMode::Mute) {
+        return NONE;
+    }
+    let company_lets = match ask.company {
+        CompanyMode::Default => true,
+        CompanyMode::NeedsYouOnly => ask.level == Level::NeedsYou || ask.mention,
+        CompanyMode::Muted => ask.mention,
+    };
+    if ask.tell_done && ask.level == Level::Done {
+        return Channels { toast: true, macos: true };
+    }
+    if !company_lets {
+        return NONE;
+    }
+    match (ask.task, ask.level) {
+        (Some(TaskMode::NeedsAndFailures), Level::Review | Level::Done | Level::Info) => NONE,
+        (Some(TaskMode::All), Level::Review | Level::Done) => Channels { toast: true, macos: true },
+        _ => row,
+    }
+}
+
 /// Whether a new notification of `level` gets a toast now.
 pub fn toasts(level: Level, moment: Moment) -> bool {
-    if moment.quiet && level != Level::NeedsYou {
+    if held(level, moment) {
         return false;
     }
     !(level == Level::Done && moment.watching)
@@ -359,13 +480,12 @@ pub fn toasts(level: Level, moment: Moment) -> bool {
 
 /// Whether it gets a macOS banner now (before Settings' own switches).
 pub fn banners(level: Level, moment: Moment) -> bool {
-    if moment.quiet && level != Level::NeedsYou {
+    if held(level, moment) {
         return false;
     }
     match level.route().banner {
         Banner::Actions => true,
         Banner::Background => !moment.in_front,
-        Banner::Off => false,
     }
 }
 
@@ -501,6 +621,7 @@ mod tests {
             task_id: None,
             task: None,
             quote: None,
+            mention: false,
             group: None,
             group_title: None,
             step: String::new(),
@@ -524,10 +645,11 @@ mod tests {
         }
         let review = Level::Review.route();
         assert_eq!((review.toast, review.banner, review.badge), (ToastLife::Timed(Duration::from_secs(6)), Banner::Background, false));
+        // Done and app news have no macOS banner unless Settings turns one on: then a quiet one.
         let done = Level::Done.route();
-        assert_eq!((done.toast, done.banner, done.badge), (ToastLife::Timed(Duration::from_secs(4)), Banner::Off, false));
+        assert_eq!((done.toast, done.banner, done.badge), (ToastLife::Timed(Duration::from_secs(4)), Banner::Background, false));
         let info = Level::Info.route();
-        assert_eq!((info.toast, info.banner, info.badge), (ToastLife::Timed(Duration::from_secs(4)), Banner::Off, false));
+        assert_eq!((info.toast, info.banner, info.badge), (ToastLife::Timed(Duration::from_secs(4)), Banner::Background, false));
         assert!(Level::NeedsYou.alert() && Level::Failed.alert() && Level::Paused.alert());
         assert!(!Level::Review.alert() && !Level::Done.alert() && !Level::Info.alert());
     }
@@ -618,8 +740,10 @@ mod tests {
 
     #[test]
     fn quiet_time_holds_all_but_needs_you_and_done_is_quiet_for_what_you_watch() {
-        let quiet = Moment { quiet: true, ..Moment::default() };
+        let quiet = Moment { quiet: true, break_through: true, ..Moment::default() };
         assert!(toasts(Level::NeedsYou, quiet) && banners(Level::NeedsYou, quiet));
+        let sealed = Moment { break_through: false, ..quiet };
+        assert!(!toasts(Level::NeedsYou, sealed) && !banners(Level::NeedsYou, sealed), "no break-through: Needs you waits too");
         for level in [Level::Failed, Level::Paused, Level::Review, Level::Done, Level::Info] {
             assert!(!toasts(level, quiet) && !banners(level, quiet), "{level:?} waits in the bell");
         }
@@ -628,7 +752,45 @@ mod tests {
         assert!(toasts(Level::Failed, watching), "only Done is quiet for a run you watch");
         let front = Moment { in_front: true, ..Moment::default() };
         assert!(!banners(Level::Review, front) && banners(Level::Review, Moment::default()), "review: only in the background");
-        assert!(banners(Level::Failed, front) && !banners(Level::Done, Moment::default()) && !banners(Level::Info, Moment::default()));
+        assert!(banners(Level::Failed, front) && !banners(Level::Done, front) && banners(Level::Done, Moment::default()));
+    }
+
+    #[test]
+    fn quiet_hours_may_run_past_midnight() {
+        let (ten_pm, eight_am) = (22 * 60, 8 * 60);
+        assert!(in_quiet_hours(ten_pm, eight_am, 23 * 60) && in_quiet_hours(ten_pm, eight_am, 7 * 60 + 59));
+        assert!(in_quiet_hours(ten_pm, eight_am, ten_pm) && !in_quiet_hours(ten_pm, eight_am, eight_am));
+        assert!(!in_quiet_hours(ten_pm, eight_am, 12 * 60));
+        assert!(in_quiet_hours(13 * 60, 14 * 60, 13 * 60 + 30) && !in_quiet_hours(13 * 60, 14 * 60, 15 * 60));
+        assert!(!in_quiet_hours(9 * 60, 9 * 60, 9 * 60), "equal ends: never quiet");
+    }
+
+    #[test]
+    fn companies_and_tasks_narrow_the_matrix_and_mentions_get_through_all_but_a_muted_task() {
+        let on = Channels { toast: true, macos: true };
+        let toast_only = Channels { toast: true, macos: false };
+        let none = Channels::default();
+        let ask = |level, company, task| Ask { level, company, task, tell_done: false, mention: false };
+        // Default: the matrix's row.
+        assert_eq!(reach(toast_only, ask(Level::Review, CompanyMode::Default, None)), toast_only);
+        // Needs you only: just Needs you; Muted: nothing.
+        assert_eq!(reach(on, ask(Level::NeedsYou, CompanyMode::NeedsYouOnly, None)), on);
+        assert_eq!(reach(on, ask(Level::Failed, CompanyMode::NeedsYouOnly, None)), none);
+        assert_eq!(reach(on, ask(Level::NeedsYou, CompanyMode::Muted, None)), none);
+        // An @mention gets through the company's settings, never a muted task.
+        let mention = |company, task| Ask { mention: true, ..ask(Level::NeedsYou, company, task) };
+        assert_eq!(reach(on, mention(CompanyMode::Muted, None)), on);
+        assert_eq!(reach(on, mention(CompanyMode::Default, Some(TaskMode::Mute))), none);
+        // Needs you & failures keeps reviews and finished work in the bell.
+        assert_eq!(reach(on, ask(Level::Review, CompanyMode::Default, Some(TaskMode::NeedsAndFailures))), none);
+        assert_eq!(reach(on, ask(Level::Failed, CompanyMode::Default, Some(TaskMode::NeedsAndFailures))), on);
+        // All updates: reviews and finished work get banners even where the matrix has none.
+        assert_eq!(reach(toast_only, ask(Level::Done, CompanyMode::Default, Some(TaskMode::All))), on);
+        // Tell me when it's done: its Done comes through whatever else is set, but a muted task.
+        let told = |company, task| Ask { tell_done: true, ..ask(Level::Done, company, task) };
+        assert_eq!(reach(none, told(CompanyMode::Muted, Some(TaskMode::NeedsAndFailures))), on);
+        assert_eq!(reach(on, told(CompanyMode::Default, Some(TaskMode::Mute))), none);
+        assert_eq!(task_key(std::path::Path::new("/c/kit"), "launch", "7-x"), "/c/kit#launch#7-x");
     }
 
     #[test]
