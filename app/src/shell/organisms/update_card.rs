@@ -205,7 +205,7 @@ impl Shell {
         cx.notify();
     }
 
-    fn open_release_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn open_release_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(available) = self.updates.ready.clone() else { return };
         let mono = self.mono.clone();
         let task = cx.background_executor().spawn(async move { update::release_notes(&available) });
@@ -273,7 +273,9 @@ impl Shell {
                     .into_any_element(),
             );
         }
-        if let Some(available) = &state.ready {
+        // A ready build is the top bar's to tell (the bell's App row and its toast); the card
+        // comes back only when restarting into it failed, to say why.
+        if let Some(available) = state.ready.as_ref().filter(|_| state.error.is_some()) {
             return Some(
                 card(theme)
                     .child(header(None, "Update Available", Some(available.id.clone()), theme, cx))

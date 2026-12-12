@@ -350,7 +350,9 @@ pub fn should_notify(settings: &NotificationSettings, notice: Notice, muted: boo
     }
     let wanted = match notice {
         Notice::NeedsInput => settings.needs_input,
-        Notice::Complete | Notice::Failed => settings.task_complete,
+        Notice::Failed => settings.task_complete,
+        // A finished turn: the matrix's Done row.
+        Notice::Complete => settings.macos_done,
         Notice::Bell => settings.terminal_bell,
         Notice::Test => true,
     };
@@ -385,9 +387,12 @@ impl Notice {
 }
 
 /// The sound `notice` plays: only when it is posted ([`should_notify`]), Sound is on and its
-/// type has one. The bell and the test have none.
+/// type has one. A finished turn sounds while the Done row has a toast or a banner (its banner
+/// is off by default, its sound isn't). The bell and the test have none.
 pub fn sound_for(settings: &NotificationSettings, notice: Notice, muted: bool, looked_at: bool) -> Option<&NoticeSound> {
-    if !settings.sound || !should_notify(settings, notice, muted, looked_at) {
+    let done = NotificationSettings { macos_done: settings.toast_done || settings.macos_done, ..settings.clone() };
+    let settings_for = if notice == Notice::Complete { &done } else { settings };
+    if !settings.sound || !should_notify(settings_for, notice, muted, looked_at) {
         return None;
     }
     notice_sound(settings, notice)
@@ -618,7 +623,10 @@ mod tests {
         assert!(!should_notify(&off, Notice::NeedsInput, false, false));
         assert!(should_notify(&off, Notice::Test, true, true), "the test always goes");
         let quiet = NotificationSettings { task_complete: false, ..on.clone() };
-        assert!(!should_notify(&quiet, Notice::Complete, false, false) && !should_notify(&quiet, Notice::Failed, false, false));
+        assert!(!should_notify(&quiet, Notice::Failed, false, false));
+        assert!(!should_notify(&on, Notice::Complete, false, false), "a finished turn has no banner unless the Done row asks");
+        let done = NotificationSettings { macos_done: true, ..on.clone() };
+        assert!(should_notify(&done, Notice::Complete, false, false));
         let dnd = NotificationSettings { do_not_disturb: true, ..on };
         assert!(!should_notify(&dnd, Notice::NeedsInput, false, false), "Do Not Disturb holds everything");
         assert!(should_notify(&dnd, Notice::Test, false, false), "but the test still goes");
@@ -639,7 +647,7 @@ mod tests {
         assert_eq!(sound_for(&dnd, Notice::NeedsInput, false, false), None, "Do Not Disturb silences it");
         let off = NotificationSettings { enabled: false, ..on.clone() };
         assert_eq!(sound_for(&off, Notice::Failed, false, false), None);
-        let quiet = NotificationSettings { task_complete: false, ..on.clone() };
+        let quiet = NotificationSettings { toast_done: false, ..on.clone() };
         assert_eq!(sound_for(&quiet, Notice::Complete, false, false), None, "a type that is off is silent");
         let mute = NotificationSettings { sound: false, ..on.clone() };
         assert_eq!(sound_for(&mute, Notice::NeedsInput, false, false), None, "the Sound switch");

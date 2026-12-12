@@ -788,6 +788,10 @@ impl Shell {
             .child(arrow("tp-prev", "‹", neighbour(-1)))
             .child(arrow("tp-next", "›", neighbour(1)))
             .child(panel_toggle)
+            .children(self.tp.target.clone().map(|(project, key)| {
+                let id = task.id.clone().unwrap_or_else(|| key.clone());
+                self.task_notify_button(&company.path, &project, &key, &id, theme, cx)
+            }))
             .child(self.task_menu(task, run.cloned(), theme, cx));
 
         // Title block.
