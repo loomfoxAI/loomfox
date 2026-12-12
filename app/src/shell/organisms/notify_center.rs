@@ -13,7 +13,7 @@
 //!   notifies you back;
 //! - a new build of Loomfox, ready to restart into.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -58,6 +58,102 @@ pub(in crate::shell) struct NotifyUi {
     pub task_menu: bool,
     pub task_focus: FocusHandle,
     pub task_highlight: Option<usize>,
+    /// Rows and toasts on their way out: done here (with what was done), or resolved elsewhere.
+    pub leaving: Vec<Leaving>,
+    /// What went wrong when a button acted in place, by key: shown on its row, which stays.
+    pub failed: BTreeMap<String, String>,
+    /// The popover's opening and closing.
+    pub presence: crate::ui::popover::Presence,
+    /// Counts openings, so each opening's list is new to its motion (a list seen first is still).
+    pub opens: u32,
+    /// Counts the times the toasts were hidden by the popover, likewise.
+    pub toast_era: u32,
+    /// When the tab or the company filter last changed: the list crossfades.
+    pub swapped: Option<Instant>,
+    /// The rows the open popover drew last, and the toasts in their order: what goes from
+    /// them unasked (resolved elsewhere) leaves with the same exit.
+    pub drawn: Vec<Item<Act>>,
+    pub drawn_toasts: Vec<Item<Act>>,
+    /// Mark all read: when, and the dots it took, which fade.
+    pub read_all: Option<(Instant, BTreeSet<String>)>,
+}
+
+/// How long what a button did ("Approved") holds in its row before the row goes.
+pub(in crate::shell) const OUTCOME_HOLD: Duration = Duration::from_millis(750);
+
+/// A row (or toast) on its way out, drawn from what it was.
+#[derive(Clone)]
+pub(in crate::shell) struct Leaving {
+    pub item: Item<Act>,
+    /// What was done, held in place first; None when it went elsewhere and only leaves.
+    pub outcome: Option<&'static str>,
+    pub at: Instant,
+    /// Its place in the toast stack, when it was a toast.
+    pub toast: Option<usize>,
+}
+
+/// Where a leaving row is in its way out.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::shell) enum Phase {
+    /// Showing what was done, still in place.
+    Holding,
+    /// Fading out, this far (0 → 1).
+    Exiting(f32),
+    /// Gone: its list closes its space.
+    Gone,
+}
+
+/// The hold and the fade out of a leaving row, at [`changes::paced`] pace.
+pub(in crate::shell) fn leave_lengths(outcome: bool, reduced: bool) -> (Duration, Duration) {
+    use crate::shell::atoms::changes::paced;
+    let hold = if outcome { paced(OUTCOME_HOLD) } else { Duration::ZERO };
+    let exit = paced(if reduced { crate::ui::motion::REDUCED } else { crate::ui::motion::EXIT });
+    (hold, exit)
+}
+
+/// Where a leaving row is `elapsed` after it began to leave. The hold carries what was done, so
+/// it stays under Reduce Motion; only the fade gets shorter.
+pub(in crate::shell) fn leave_phase(outcome: bool, elapsed: Duration, reduced: bool) -> Phase {
+    let (hold, exit) = leave_lengths(outcome, reduced);
+    if elapsed < hold {
+        Phase::Holding
+    } else if elapsed < hold + exit {
+        Phase::Exiting((elapsed - hold).as_secs_f32() / exit.as_secs_f32())
+    } else {
+        Phase::Gone
+    }
+}
+
+/// How a button that acted in place on `item` went. Done (no `error`): its row starts leaving,
+/// showing `outcome` first. Failed: nothing leaves, and the row says why. Whether it leaves.
+pub(in crate::shell) fn settle(
+    failed: &mut BTreeMap<String, String>,
+    leaving: &mut Vec<Leaving>,
+    item: Item<Act>,
+    outcome: Option<&'static str>,
+    toast: Option<usize>,
+    error: Option<String>,
+    now: Instant,
+) -> bool {
+    if let Some(error) = error {
+        failed.insert(item.key.clone(), error);
+        return false;
+    }
+    failed.remove(&item.key);
+    leaving.retain(|other| other.item.key != item.key);
+    leaving.push(Leaving { item, outcome, at: now, toast });
+    true
+}
+
+/// What a button that acts in place says it did, as its row shows before it goes.
+fn outcome_word(act: &Act) -> Option<&'static str> {
+    match act {
+        Act::Need(_, NeedAction::Approve(_)) => Some("Approved"),
+        Act::Need(_, NeedAction::Allow(_)) => Some("Allowed"),
+        Act::Need(_, NeedAction::Raise(..)) => Some("Budget raised"),
+        Act::Need(_, NeedAction::Read(_)) => Some("Marked read"),
+        _ => None,
+    }
 }
 
 impl NotifyUi {
@@ -78,6 +174,15 @@ impl NotifyUi {
             task_menu: false,
             task_focus: cx.focus_handle(),
             task_highlight: None,
+            leaving: Vec::new(),
+            failed: BTreeMap::new(),
+            presence: crate::ui::popover::Presence::default(),
+            opens: 0,
+            toast_era: 0,
+            swapped: None,
+            drawn: Vec::new(),
+            drawn_toasts: Vec::new(),
+            read_all: None,
         }
     }
 }
@@ -367,6 +472,8 @@ impl Shell {
             self.notify.store.save();
         }
         let keys: BTreeSet<String> = items.iter().map(|item| item.key.clone()).collect();
+        // A failure is shown while its notification is there.
+        self.notify.failed.retain(|key, _| keys.contains(key));
         let mut sounds = Vec::new();
         let mut changed = false;
         if let Some(before) = self.notify.known.take() {
@@ -583,12 +690,48 @@ impl Shell {
             Some(ix) => item.actions.get(ix).map(|(_, act)| act.clone()),
             None => item.open.clone().or_else(|| item.actions.first().map(|(_, act)| act.clone())),
         };
+        // A button that only acts (Approve, Allow, Raise budget) answers where it was pressed:
+        // the row shows what was done, then goes. If it fails, the row stays with why.
+        if let Some(act) = act.clone().filter(|act| !foreground(act)) {
+            let toast = match self.notify.open {
+                true => None,
+                false => self.notify.toasts.visible().0.iter().position(|toast| toast.key == item.key),
+            };
+            let outcome = outcome_word(&act);
+            self.co.error = None;
+            self.run_notice_act(act, window, cx);
+            let error = self.co.error.clone();
+            if settle(&mut self.notify.failed, &mut self.notify.leaving, item.clone(), outcome, toast, error, Instant::now()) {
+                self.redraw_after_leaving(outcome.is_some(), cx);
+                self.read_notices(&[key.to_string(), item.key.clone()], cx);
+            }
+            self.sync_notices(cx);
+            cx.notify();
+            return;
+        }
         self.close_notices(cx);
         self.read_notices(&[key.to_string(), item.key.clone()], cx);
         if let Some(act) = act {
             self.run_notice_act(act, window, cx);
         }
         self.sync_notices(cx);
+    }
+
+    /// `item` leaves its row (and its toast, at `toast`): it shows `outcome` for
+    /// [`OUTCOME_HOLD`] if there is one, then fades, then its list closes its space.
+    pub(in crate::shell) fn leave_notice(&mut self, item: Item<Act>, outcome: Option<&'static str>, toast: Option<usize>, cx: &mut Context<Self>) {
+        settle(&mut self.notify.failed, &mut self.notify.leaving, item, outcome, toast, None, Instant::now());
+        self.redraw_after_leaving(outcome.is_some(), cx);
+    }
+
+    /// A redraw once a row that began leaving now has gone, so its list closes the space.
+    fn redraw_after_leaving(&mut self, outcome: bool, cx: &mut Context<Self>) {
+        let (hold, exit) = leave_lengths(outcome, crate::ui::motion::reduced(cx));
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(hold + exit + Duration::from_millis(16)).await;
+            this.update(cx, |_, cx| cx.notify()).ok();
+        })
+        .detach();
     }
 
     /// The screenshots' toast stack: the newest `count` notifications toasted as if they had just
@@ -891,6 +1034,84 @@ mod tests {
         assert_eq!(items[3].place, ["Hired by scout"]);
         assert_eq!(items[0].group, items[1].group, "one task, one group");
         assert!(items.iter().all(|item| item.actions.len() <= notify::MAX_ACTIONS));
+    }
+
+    fn approval_item() -> Item<Act> {
+        Item {
+            key: "/c/kitsune#approval:3".into(),
+            level: Level::NeedsYou,
+            company: PathBuf::from("/c/kitsune"),
+            company_name: "Kitsune Studio".into(),
+            who: "scout".into(),
+            portrait: None,
+            app: false,
+            text: "wants to publish Episode 15".into(),
+            place: Vec::new(),
+            task_id: None,
+            task: None,
+            quote: None,
+            mention: false,
+            group: None,
+            group_title: None,
+            step: String::new(),
+            at: 0,
+            actions: vec![("Approve".into(), Act::Need(PathBuf::from("/c/kitsune"), NeedAction::Approve(3)))],
+            open: None,
+        }
+    }
+
+    #[test]
+    fn an_approved_row_holds_its_outcome_then_fades_then_goes() {
+        let ms = Duration::from_millis;
+        let (hold, exit) = leave_lengths(true, false);
+        assert_eq!(hold, OUTCOME_HOLD);
+        assert!((ms(600)..=ms(900)).contains(&hold), "the outcome holds 600–900ms");
+        assert!(exit <= ms(300), "nothing moves for longer than 300ms");
+        assert_eq!(leave_phase(true, Duration::ZERO, false), Phase::Holding);
+        assert_eq!(leave_phase(true, hold - ms(1), false), Phase::Holding, "still there until the hold ends");
+        assert!(matches!(leave_phase(true, hold + exit / 2, false), Phase::Exiting(t) if t > 0.4 && t < 0.6));
+        assert_eq!(leave_phase(true, hold + exit, false), Phase::Gone, "then removed");
+        // Resolved elsewhere: no hold, it only leaves.
+        assert!(matches!(leave_phase(false, Duration::ZERO, false), Phase::Exiting(t) if t == 0.0));
+        assert_eq!(leave_phase(false, exit, false), Phase::Gone);
+    }
+
+    #[test]
+    fn reduce_motion_keeps_the_outcome_and_only_shortens_the_fade() {
+        let (hold, exit) = leave_lengths(true, true);
+        assert_eq!(hold, OUTCOME_HOLD, "the hold carries what was done");
+        assert_eq!(exit, crate::ui::motion::REDUCED);
+        assert_eq!(leave_phase(true, hold - Duration::from_millis(1), true), Phase::Holding);
+    }
+
+    #[test]
+    fn a_failed_action_keeps_its_row_and_says_why() {
+        let (mut failed, mut leaving) = (BTreeMap::new(), Vec::new());
+        let item = approval_item();
+        let now = Instant::now();
+        let left = settle(&mut failed, &mut leaving, item.clone(), Some("Approved"), None, Some("Approval 3 was already decided".into()), now);
+        assert!(!left, "a failure never exits");
+        assert!(leaving.is_empty());
+        assert_eq!(failed.get(&item.key).map(String::as_str), Some("Approval 3 was already decided"));
+        // Tried again and done: the reason goes, the row leaves showing what was done.
+        assert!(settle(&mut failed, &mut leaving, item.clone(), Some("Approved"), Some(0), None, now));
+        assert!(failed.is_empty());
+        assert_eq!(leaving.len(), 1);
+        assert_eq!(leaving[0].outcome, Some("Approved"));
+        assert_eq!(leaving[0].toast, Some(0));
+        // Once only: settling again replaces it rather than adding a second.
+        assert!(settle(&mut failed, &mut leaving, item, Some("Approved"), None, None, now));
+        assert_eq!(leaving.len(), 1);
+    }
+
+    #[test]
+    fn only_buttons_that_act_in_place_hold_an_outcome() {
+        let co = PathBuf::from("/c/kitsune");
+        assert_eq!(outcome_word(&Act::Need(co.clone(), NeedAction::Approve(3))), Some("Approved"));
+        assert_eq!(outcome_word(&Act::Need(co.clone(), NeedAction::Allow("wren".into()))), Some("Allowed"));
+        let approve = Act::Need(co.clone(), NeedAction::Approve(3));
+        assert!(!foreground(&approve), "Approve answers in place");
+        assert!(foreground(&Act::OpenSpend(co)), "opening a page closes the bell as before");
     }
 
     #[test]
