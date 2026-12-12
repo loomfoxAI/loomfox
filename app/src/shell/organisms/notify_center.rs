@@ -313,10 +313,15 @@ impl Shell {
             };
             let item = match &need {
                 Need::Approval(approval) => {
-                    let text = match approval.kind {
+                    let mut text = match approval.kind {
                         Kind::Publish | Kind::Hire | Kind::Connector | Kind::Browser => format!("wants to {}", lower_first(&approval.title)),
                         Kind::Budget | Kind::Decision => format!("needs your decision: {}", approval.title),
                     };
+                    // Answered what you asked: the same item, with the answer.
+                    let answer = approval.questions.iter().rev().find_map(|asked| asked.answer.clone());
+                    if answer.is_some() {
+                        text = format!("answered your question on {}", approval.title);
+                    }
                     let task = match (&approval.project, &approval.task) {
                         (Some(project), Some(key)) => Some((project.clone(), key.clone())),
                         _ => None,
@@ -332,7 +337,8 @@ impl Shell {
                         Some((project, key)) => ("Open task".into(), Act::OpenTask(co.clone(), project.clone(), key.clone())),
                         None => ("Open".into(), Act::OpenNeed(co.clone(), parts.open.clone(), parts.act.clone())),
                     });
-                    Item { text, place, task_id, task, at, actions, ..base }
+                    let at = approval.questions.iter().rev().find_map(|asked| asked.answered_at.as_deref()).and_then(loomfox_core::time::parse_rfc3339).map_or(at, |at| at as i64);
+                    Item { text, quote: answer, place, task_id, task, at, actions, ..base }
                 },
                 Need::Question(run) => {
                     if failure(&run.state) {

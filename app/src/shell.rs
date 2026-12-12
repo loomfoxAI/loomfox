@@ -128,6 +128,8 @@ pub struct Shell {
     company: usize,
     /// Companies mode: its page and what its dialogs hold.
     co: templates::companies::CompaniesUi,
+    /// Needs you's reply page (and Home's message rows opened in place).
+    rp: pages::reply_page::ReplyUi,
     /// Home's Give someone a task.
     home: pages::company_home::HomeComposer,
     /// The task page: which task, its tab, and its reply box.
@@ -313,6 +315,7 @@ impl Shell {
                 nyd: pages::approval_detail::DetailUi { focus: Some(cx.focus_handle()), ..Default::default() },
                 ..Default::default()
             },
+            rp: pages::reply_page::ReplyUi { focus: Some(cx.focus_handle()), ..Default::default() },
             home: pages::company_home::HomeComposer::new(cx),
             tp: pages::task_page::TaskPageUi::new(cx),
             ch: pages::channels::ChannelUi::new(cx),
@@ -1528,6 +1531,37 @@ impl Shell {
                 if let Some(form) = self.skl.add.as_ref().filter(|_| !arg.is_empty()) {
                     form.query.clone().update(cx, |input, cx| input.set_text(arg.to_string(), window, cx));
                     self.search_skills(cx);
+                }
+            },
+            // A message's page (`reply:<id>`), Home with its row opened in place
+            // (`home-reply:<id>`), or approval n asking its requester (`approval-ask:<n>`);
+            // LOOMFOX_SCREENSHOT_COMPOSE types into the composer.
+            "reply" | "home-reply" | "approval-ask" => {
+                let input = match kind {
+                    "reply" => {
+                        self.go(Page::Reply(arg.to_string()), cx);
+                        self.rp.input.as_ref().map(|(_, input)| input.clone())
+                    },
+                    "home-reply" => {
+                        self.go(Page::Home, cx);
+                        self.open_home_reply(arg, window, cx);
+                        self.rp.input.as_ref().map(|(_, input)| input.clone())
+                    },
+                    _ => {
+                        let n: u32 = arg.parse().unwrap_or(0);
+                        self.go(Page::Approval(n), cx);
+                        let who = self
+                            .current_company()
+                            .and_then(|company| company.home.approvals.iter().find(|item| item.n == n).map(|item| self.asker_name(company, item)))
+                            .unwrap_or_default();
+                        self.open_detail_ask(&who, window, cx);
+                        self.co.nyd.note.as_ref().map(|(_, input)| input.clone())
+                    },
+                };
+                if let (Some(input), Ok(text)) = (input, std::env::var("LOOMFOX_SCREENSHOT_COMPOSE")) {
+                    input.update(cx, |input, cx| input.set_text(text, window, cx));
+                    let handle = gpui::Focusable::focus_handle(&input, cx);
+                    window.focus(&handle, cx);
                 }
             },
             "project" => {

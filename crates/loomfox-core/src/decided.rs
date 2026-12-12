@@ -511,6 +511,29 @@ mod tests {
         assert!(reach.runs.is_empty());
     }
 
+    /// Got it, no reply: Reed's reply is read and leaves Needs you, and nothing goes to Reed.
+    #[test]
+    fn got_it_marks_a_reply_read_and_sends_nothing() {
+        let (_dir, company) = company();
+        let item = step(&company, Some("theo"));
+        let decided = approval::decide(&company.path, &item, Status::ChangesRequested, Some("local or remote?"), None).unwrap();
+        follow_up(&company, &decided, &[]).unwrap();
+        let told = waiting(&company.path, &Mailbox::Worker("reed".into()));
+        let run_file = company.path.join("projects/contribution/sessions/runs/9.toml");
+        std::fs::create_dir_all(run_file.parent().unwrap()).unwrap();
+        std::fs::write(&run_file, "n = 9\nproject = \"contribution\"\nworker = \"reed\"\nagent = \"claude\"\nsession_id = \"s9\"\nsession_file = \"/nowhere/s9.jsonl\"\nstarted = \"2026-12-12T21:00:00Z\"\n").unwrap();
+        let run = crate::dispatch::get(&company, 9).expect("run 9 reads");
+        let Sent::Posted(posted) = orchestrate::reply(&company, &Sender::Run(Box::new(run)), &told[0].id, "Both.".into(), &[]).unwrap() else { panic!("posted") };
+        let reed_said = posted[0].1.clone();
+        assert_eq!(waiting(&company.path, &Mailbox::God).len(), 1);
+        let before = waiting(&company.path, &Mailbox::Worker("reed".into())).len();
+
+        mail::mark_read(&reed_said).expect("read");
+        assert!(waiting(&company.path, &Mailbox::God).is_empty(), "it leaves Needs you");
+        assert!(mail::delivered(&company.path, &Mailbox::God).iter().any(|mail| mail.id == reed_said.id), "kept, read");
+        assert_eq!(waiting(&company.path, &Mailbox::Worker("reed".into())).len(), before, "nothing sent to Reed");
+    }
+
     #[test]
     fn an_approved_step_makes_one_task_for_its_assignee_made_by_the_one_who_asked() {
         let (_dir, company) = company();
