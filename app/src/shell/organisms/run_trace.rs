@@ -11,7 +11,7 @@ use gpui::{AnyElement, ClipboardItem, Context, FontWeight, SharedString, StyledT
 
 use loomfox_core::run_trace::{Ask, FilesVerb, Item, PlanState, State, Trace};
 
-use crate::data::{CompanyView, DispatchView};
+use crate::data::{CompanyView, DispatchView, Turn};
 use crate::shell::Shell;
 use crate::shell::molecules::chat;
 use crate::shell::molecules::foxes::fox_avatar;
@@ -40,11 +40,13 @@ const LOOK_AGAIN: u64 = 10;
 /// the thread id its notify reported, under `CODEX_HOME`). Empty without either.
 pub(in crate::shell) fn trace_of(run: &DispatchView) -> Trace {
     let Some(session) = run.session.as_ref() else { return Trace::default() };
+    // Steps without an end run only mid-turn: an agent at its prompt after Stop runs nothing.
+    let live = matches!(run.turn(), Turn::Working { .. } | Turn::Asking);
     if session.agent == "codex" {
         let Some(rollout) = session.conversation.as_deref().and_then(codex_rollout) else { return Trace::default() };
-        return TRACES.lock().map(|mut cache| cache.read(&[rollout], &session.file, run.live, true)).unwrap_or_default();
+        return TRACES.lock().map(|mut cache| cache.read(&[rollout], &session.file, live, true)).unwrap_or_default();
     }
-    TRACES.lock().map(|mut cache| cache.read(&session.transcripts, &session.file, run.live, false)).unwrap_or_default()
+    TRACES.lock().map(|mut cache| cache.read(&session.transcripts, &session.file, live, false)).unwrap_or_default()
 }
 
 /// Codex's rollout for conversation `thread`, looked up at most every [`LOOK_AGAIN`] seconds
@@ -63,11 +65,17 @@ fn codex_rollout(thread: &str) -> Option<std::path::PathBuf> {
     found
 }
 
-/// "Working for 3m · step 3 of 4": how long a live run has gone, and its plan's step.
+/// "Working for 3m · step 3 of 4": how long its turn has gone (from the prompt that began it),
+/// and its plan's step.
 pub(in crate::shell) fn working_words(trace: &Trace, started: u64, now: u64) -> (String, Option<String>) {
     let words = format!("Working for {}", chat::short_elapsed(now.saturating_sub(started)));
     let step = trace.progress().and_then(|(_, total, on)| on.map(|on| format!("step {on} of {total}")));
     (words, step)
+}
+
+/// "Worked for 9s": a finished turn, as long as it went.
+pub(in crate::shell) fn worked_words(secs: u64) -> String {
+    format!("Worked for {}", chat::short_elapsed(secs))
 }
 
 /// A row's words: the bold part, a mono part (a command) after it, and the dim part.
@@ -604,7 +612,7 @@ impl Shell {
                 let mark = icon(ROUTE).size(px(14.0)).text_color(theme.muted_foreground).into_any_element();
                 out.push(self.trace_row(key, more, open, mark, State::Done, words(label, None, Some(format!("{done} of {} done", steps.len()))), theme, cx));
                 if open {
-                    let live = run.live;
+                    let live = matches!(run.turn(), Turn::Working { .. });
                     let rows = steps
                         .iter()
                         .enumerate()
@@ -764,14 +772,20 @@ impl Shell {
                 });
                 let id = row.and_then(|row| row.task.as_ref().and_then(|task| task.id.clone())).or_else(|| other.task.clone()).unwrap_or_default();
                 let trace = trace_of(other);
-                let (label, dim, state) = if other.live {
+                // Working only mid-turn: at its prompt after its turn it has finished.
+                let turn = other.turn();
+                let working = matches!(turn, Turn::Working { .. } | Turn::Asking);
+                let (label, dim, state) = if working {
                     (format!("{name} is working on it"), format!("{id} · from {from}"), State::Running)
                 } else {
-                    let secs = other.ended.unwrap_or(now).saturating_sub(other.started);
+                    let secs = match turn {
+                        Turn::Worked { secs } if other.live => secs,
+                        _ => other.ended.unwrap_or(now).saturating_sub(other.started),
+                    };
                     let ran = crate::shell::templates::companies::plural(trace.commands(), "command", "commands");
                     (format!("{name} finished {id}"), format!("{ran} · {}", chat::short_elapsed(secs)), State::Done)
                 };
-                let open = self.trace_row_open(&sub_key, other.live);
+                let open = self.trace_row_open(&sub_key, working);
                 let more = !trace.is_empty();
                 let mark = match state {
                     State::Running => chat::spin(format!("{sub_key}-spin"), theme, cx),
@@ -801,11 +815,11 @@ impl Shell {
                             .child(selectable_text::text(&self.ch.select, format!("{sub_key}-l"), StyledText::new(SharedString::from(label)))),
                     )
                     .child(div().flex_1().min_w_0().truncate().child(selectable_text::text(&self.ch.select, format!("{sub_key}-d"), StyledText::new(SharedString::from(dim)))))
-                    .when(!other.live && row.is_some(), |this| this.child(icon(EXTERNAL_LINK).size(px(12.0)).text_color(theme.muted_foreground)))
+                    .when(!working && row.is_some(), |this| this.child(icon(EXTERNAL_LINK).size(px(12.0)).text_color(theme.muted_foreground)))
                     .cursor_pointer()
                     .on_click({
                         let (toggle, project, task) = (sub_key.clone(), other.project.clone(), other.task.clone());
-                        let done = !other.live;
+                        let done = !working;
                         cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
                             // A finished one opens its task (in Companies); a live one opens or
@@ -872,10 +886,34 @@ impl Shell {
         ))
     }
 
-    /// "Working for 3m · step 3 of 4" with Stop, for a live run with a trace.
-    pub(in crate::shell) fn working_card(&self, trace: &Trace, run: &DispatchView, key: &str, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    /// Under a live run's trace, its turn as its session tells it ([`DispatchView::turn`]):
+    /// "Working for 3m · step 3 of 4" with Stop mid-turn, "Worked for 9s" once its turn ended
+    /// (its agent at its prompt), and nothing while it asks (the trace's question says it) or
+    /// once its run is over (its summary says how it went).
+    pub(in crate::shell) fn turn_card(&self, trace: &Trace, run: &DispatchView, key: &str, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        match run.turn() {
+            Turn::Working { since } => Some(self.working_card(trace, run, since, key, theme, cx)),
+            Turn::Worked { secs } if run.live => Some(probed(
+                format!("{key}-worked"),
+                div()
+                    .mt_1()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_size(px(13.0))
+                    .text_color(theme.muted_foreground)
+                    .font_features(crate::tokens::fonts::numeric())
+                    .child(icon(CIRCLE_CHECK).size(px(14.0)).text_color(theme.muted_foreground))
+                    .child(worked_words(secs)),
+            )),
+            _ => None,
+        }
+    }
+
+    /// "Working for 3m · step 3 of 4" with Stop, timed from `since` (its turn's start).
+    fn working_card(&self, trace: &Trace, run: &DispatchView, since: u64, key: &str, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let now = loomfox_core::time::now_secs();
-        let (words, step) = working_words(trace, run.started, now);
+        let (words, step) = working_words(trace, since, now);
         let stop = run.session.as_ref().and_then(|session| self.current_company()?.home.runs.iter().find(|view| view.file == session.file).cloned());
         chat::card(chat::CardTone::Live, theme)
             .flex()

@@ -801,7 +801,7 @@ impl Shell {
             div()
                 .text_size(px(12.5))
                 .font_weight(FontWeight::MEDIUM)
-                .child(glyph_word(Glyph::Working, format!("{} · {}", Glyph::Working.word(), age(run.started, now)), "tp-live", theme, cx))
+                .child(glyph_word(Glyph::Working, format!("{} · {}", Glyph::Working.word(), age(run.turn_started(), now)), "tp-live", theme, cx))
         });
         let title_row = div()
             .flex()
