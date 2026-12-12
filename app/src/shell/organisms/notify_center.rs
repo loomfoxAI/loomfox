@@ -254,10 +254,15 @@ impl Shell {
                         MailKind::Message => (Level::NeedsYou, "sent you a message".to_string()),
                         MailKind::Done => (Level::Done, format!("finished: {about}")),
                     };
-                    let quote = (level == Level::NeedsYou).then_some(about);
+                    let words = if mail.body.trim().is_empty() { about } else { mail.body.trim().to_string() };
+                    let quote = (level == Level::NeedsYou).then_some(words);
                     let at = loomfox_core::time::parse_rfc3339(&mail.at).unwrap_or(now) as i64;
+                    let found = mail.task.as_deref().and_then(|id| task_by_id(company, id));
+                    let task = found.map(|(project, key, _)| (project.to_string(), key.to_string()));
+                    let place = found.and_then(|(project, _, _)| project_name(company, project)).into_iter().collect();
+                    let task_id = found.and(mail.task.clone());
                     let actions = vec![(parts.action.to_string(), Act::Need(co.clone(), parts.act.clone()))];
-                    Item { level, who: mail_sender(mail), text, quote, place: mail.task.clone().into_iter().collect(), at, actions, ..base }
+                    Item { level, who: mail_sender(mail), text, quote, place, task_id, task, at, actions, ..base }
                 },
                 Need::Memory(_) => Item {
                     text: "needs you to settle its memory".into(),
@@ -548,6 +553,19 @@ impl Shell {
             self.run_notice_act(act, window, cx);
         }
         self.sync_notices(cx);
+    }
+
+    /// The screenshots' toast stack: the newest `count` notifications toasted as if they had just
+    /// come in. No banner, no sound.
+    #[cfg(feature = "screenshot")]
+    pub(crate) fn screenshot_toasts(&mut self, count: usize, cx: &mut Context<Self>) {
+        let mut items = self.notice_items(cx);
+        items.sort_by_key(|item| std::cmp::Reverse(item.at));
+        let now = Instant::now();
+        for item in items.iter().take(count).rev() {
+            self.notify.toasts.push(&item.key, item.level, now);
+        }
+        cx.notify();
     }
 
     /// A banner was clicked (`action`: None) or one of its buttons pressed.

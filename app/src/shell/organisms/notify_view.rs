@@ -145,7 +145,7 @@ fn button(id: SharedString, label: &str, primary: bool, cx: &mut Context<Shell>,
                 this.bg(hex(ROW_HOVER)).border_color(hex(LINE)).text_color(hex(0xF6F5F4)).hover(|style| style.bg(hex(0x232326)))
             }
         })
-        .when_some(lead, |this, lead| this.child(icon(lead).size(px(13.0))))
+        .when_some(lead, |this, lead| this.child(icon(lead).size(px(13.0)).text_color(if primary { brand::ink() } else { hex(0xF6F5F4) })))
         .child(label.to_string())
         .on_click(cx.listener(move |this, _, window, cx| {
             cx.stop_propagation();
@@ -349,7 +349,7 @@ impl Shell {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(hex(MUTED))
                     .hover(|style| style.text_color(hex(0xF6F5F4)))
-                    .child(icon(CHECK).size(px(14.0)))
+                    .child(icon(CHECK).size(px(14.0)).text_color(hex(MUTED)))
                     .child("Mark all read")
                     .on_click(cx.listener(|this, _, _, cx| this.mark_all_notices_read(cx))),
             ))
@@ -366,7 +366,7 @@ impl Shell {
                         .cursor_pointer()
                         .text_color(hex(MUTED))
                         .hover(|style| style.text_color(hex(0xF6F5F4)))
-                        .child(icon(SETTINGS).size(px(15.0)))
+                        .child(icon(SETTINGS).size(px(15.0)).text_color(hex(MUTED)))
                         .on_click(cx.listener(|this, _, window, cx| this.open_notice_settings(window, cx))),
                 ),
             ));
@@ -418,7 +418,7 @@ impl Shell {
                 .text_color(hex(CAPTION))
                 .hover(|style| style.text_color(hex(0xF6F5F4)))
                 .child(company_label)
-                .child(icon(CHEVRON_DOWN).size(px(12.0)))
+                .child(icon(CHEVRON_DOWN).size(px(12.0)).text_color(hex(CAPTION)))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.notify.company_menu = !this.notify.company_menu;
                     cx.notify();
@@ -460,7 +460,7 @@ impl Shell {
             .text_size(px(12.0))
             .text_color(hex(CAPTION))
             .when(self.notification_settings().do_not_disturb, |this| {
-                this.child(icon(MOON).size(px(13.0))).child("Do Not Disturb is on: only Needs you comes through")
+                this.child(icon(MOON).size(px(13.0)).text_color(hex(CAPTION))).child("Do Not Disturb is on: only Needs you comes through")
             })
             .child(div().flex_1())
             .child(probed(
@@ -749,7 +749,7 @@ impl Shell {
                         .justify_center()
                         .text_color(hex(CAPTION))
                         .hover(|style| style.text_color(hex(0xF6F5F4)))
-                        .child(icon(X).size(px(14.0)))
+                        .child(icon(X).size(px(14.0)).text_color(hex(CAPTION)))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.dismiss_toast(&close_key, cx);

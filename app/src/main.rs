@@ -724,6 +724,7 @@ mod screenshot {
     ///   (`bundling`, `installing` and `failed` too), as the footer chip with
     ///   `LOOMFOX_SCREENSHOT_UPDATE_HIDDEN=1`; `LOOMFOX_SCREENSHOT_UPDATE_RESTARTING=1` the restarting
     ///   card.
+    /// - `LOOMFOX_SCREENSHOT_TOASTS=n` toasts the newest `n` notifications, as if just come in.
     /// - `LOOMFOX_SCREENSHOT_CLICKS=steps` clicks with real mouse events last (see [`clicks`]).
     pub fn schedule(window: WindowHandle<Shell>, cx: &mut App) {
         let Some(out) = std::env::var_os("LOOMFOX_SCREENSHOT") else {
@@ -984,6 +985,9 @@ mod screenshot {
                 let _ = window.update(cx, |shell, _, cx| shell.screenshot_thread(post, cx));
                 redraw(window, cx);
                 cx.background_executor().timer(Duration::from_millis(300)).await;
+            }
+            if let Some(count) = env("LOOMFOX_SCREENSHOT_TOASTS").and_then(|count| count.parse().ok()) {
+                let _ = window.update(cx, |shell, _, cx| shell.screenshot_toasts(count, cx));
             }
             let mut failed = false;
             if let Some(steps) = env("LOOMFOX_SCREENSHOT_CLICKS") {
