@@ -188,7 +188,7 @@ impl Shell {
 
     /// Compares every tab's status with the last seen one and logs what changed (an agent that
     /// needs you, one that finished its turn, one that failed), posts the notifications
-    /// allowed and drains each tab's bell (the Dock's count is the top bar's: see
+    /// allowed, drains each tab's bell and has the top bar look again (its Dock count too: see
     /// `notify_center.rs`). Runs on the poll's tick and
     /// whenever a tab announces a status change.
     pub(in crate::shell) fn watch_sessions(&mut self, cx: &mut Context<Self>) {
@@ -286,6 +286,8 @@ impl Shell {
             self.post_notice(Notice::Bell, &format!("{key}#bell"), &body, &path, id, cx);
         }
         self.play_notice_sounds(&sounds);
+        // A live session's state feeds Needs you without a reload: the top bar looks again.
+        self.sync_notices(cx);
         if changed {
             cx.notify();
         }
