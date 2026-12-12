@@ -422,7 +422,7 @@ impl TaskMode {
 
     pub fn line(self) -> &'static str {
         match self {
-            TaskMode::All => "Every status change, comments and files",
+            TaskMode::All => "Every status change: review, done and failures",
             TaskMode::NeedsAndFailures => "Approvals, questions, failures",
             TaskMode::Mute => "Nothing, even when it needs you. Shows in the bell only.",
         }
