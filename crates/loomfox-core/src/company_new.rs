@@ -310,6 +310,23 @@ pub fn kickoff_prompt(company: &str, goal: &str, taken: &[String]) -> String {
     )
 }
 
+/// The longest a kickoff task's title gets, in characters; longer ones end at a word with "…".
+const TITLE_MAX: usize = 300;
+
+/// `text` if it has at most `max` characters, else cut at the last whole word that fits, with
+/// "…" (counted in `max`). A first word longer than `max` is cut where it must be.
+pub fn clip_words(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let room: String = text.chars().take(max.saturating_sub(1)).collect();
+    // The cut fell inside a word unless the next character is a space.
+    let next_is_space = text.chars().nth(room.chars().count()).is_some_and(char::is_whitespace);
+    let kept = if next_is_space { room.as_str() } else { room.rfind(char::is_whitespace).map_or(room.as_str(), |at| &room[..at]) };
+    let kept = kept.trim_end_matches(|ch: char| ch.is_whitespace() || ",;:-".contains(ch));
+    format!("{}…", if kept.is_empty() { room.as_str() } else { kept })
+}
+
 /// Reads the CEO's reply: the first JSON object in it, cut to [`KICKOFF_MAX`] of each, blanks
 /// dropped.
 pub fn parse_kickoff(reply: &str) -> Result<Kickoff, String> {
@@ -330,7 +347,8 @@ pub fn parse_kickoff(reply: &str) -> Result<Kickoff, String> {
     let tasks: Vec<KickoffTask> = raw
         .tasks
         .iter()
-        .map(|task| KickoffTask { title: line(&task.title, 120), who: line(&task.who, 40), why: line(&task.why, 300) })
+        // A title is kept whole: one cut mid-word read as a broken heading in Needs you.
+        .map(|task| KickoffTask { title: clip_words(&line(&task.title, usize::MAX), TITLE_MAX), who: line(&task.who, 40), why: line(&task.why, 300) })
         .filter(|task| !task.title.is_empty())
         .take(KICKOFF_MAX)
         .collect();
@@ -362,10 +380,14 @@ pub fn file_kickoff(company: &Path, ceo: &str, kickoff: &Kickoff, channel: Optio
         crate::problem::write(company, &crate::problem::Problem { lead: ceo.to_string(), approved: false, ..problem.clone() })?;
     }
     let mut filed = 0;
-    let mut workers: Vec<String> = crate::subdirs(&company.join("foxes"))
+    // (id, name) of each worker a task may name.
+    let mut workers: Vec<(String, String)> = crate::subdirs(&company.join("foxes"))
         .into_iter()
         .filter(|(_, dir)| crate::read_toml_str(&dir.join("fox.toml"), "status").as_deref() != Some("pending"))
-        .filter_map(|(id, dir)| crate::read_toml_str(&dir.join("fox.toml"), "name").or(Some(id)))
+        .map(|(id, dir)| {
+            let name = crate::read_toml_str(&dir.join("fox.toml"), "name").unwrap_or_else(|| id.clone());
+            (id, name)
+        })
         .collect();
     for hire in &kickoff.hires {
         let new = NewFox {
@@ -377,18 +399,22 @@ pub fn file_kickoff(company: &Path, ceo: &str, kickoff: &Kickoff, channel: Optio
             ..NewFox::default()
         };
         match crate::approval::file_hire(company, &new, &hire.why, None, ceo, None, trash) {
-            Ok(_) => {
+            Ok((_, id)) => {
                 filed += 1;
-                workers.push(hire.name.clone());
+                workers.push((id, hire.name.clone()));
             },
             Err(error) if error.contains("already") => continue,
             Err(error) => return Err(error),
         }
     }
     let ceo_name = crate::read_toml_str(&ceo_toml, "name").unwrap_or_else(|| ceo.to_string());
-    for task in &kickoff.tasks {
-        let known = workers.iter().find(|name| name.eq_ignore_ascii_case(&task.who));
-        let who = known.map(|name| format!(" and gives it to {name}")).unwrap_or_default();
+    // The tasks are one plan: Needs you shows each as a step of it, beside the others.
+    // Made unique by the first number it files, so two kickoffs in one second stay apart.
+    let next = crate::approval::list(company).last().map_or(1, |last| last.n + 1);
+    let plan = format!("kickoff-{}-{next}", crate::time::now_secs());
+    for (ix, task) in kickoff.tasks.iter().enumerate() {
+        let known = workers.iter().find(|(_, name)| name.eq_ignore_ascii_case(&task.who));
+        let who = known.map(|(_, name)| format!(" and gives it to {name}")).unwrap_or_default();
         crate::approval::create(
             company,
             &crate::approval::NewApproval {
@@ -398,6 +424,9 @@ pub fn file_kickoff(company: &Path, ceo: &str, kickoff: &Kickoff, channel: Optio
                 on_approval: format!("{ceo_name} makes it a task{who}."),
                 requested_by: ceo.to_string(),
                 channel: channel.filter(|channel| !channel.is_empty()).map(str::to_string),
+                plan: Some(plan.clone()),
+                step: u32::try_from(ix + 1).ok(),
+                assignee: known.map(|(id, _)| id.clone()),
                 ..Default::default()
             },
         )?;
@@ -626,15 +655,35 @@ mod tests {
         assert_eq!(task.title, "Start: Pick a shop platform");
         assert_eq!(task.channel.as_deref(), Some("launch-shop"));
         assert!(task.on_approval.contains("gives it to Fern"), "{}", task.on_approval);
+        assert_eq!((task.step, task.assignee.as_deref()), (Some(1), Some("fern")), "a step of the plan, for Fern");
+        assert!(task.plan.is_some());
+        assert_eq!(hire.plan, None, "hires aren't steps");
         let stray = Kickoff { tasks: vec![KickoffTask { title: "Write the FAQ".into(), who: "Nobody".into(), why: String::new() }], ..Kickoff::default() };
         file_kickoff(&made.dir, &ceo, &stray, None, None).unwrap();
         let faq = crate::approval::list(&made.dir).into_iter().find(|item| item.title == "Start: Write the FAQ").unwrap();
         assert!(!faq.on_approval.contains("Nobody"), "a worker that doesn't exist isn't named: {}", faq.on_approval);
+        assert_eq!(faq.assignee, None, "nor given the work");
+        assert_ne!(faq.plan, task.plan, "another kickoff is another plan");
         let fern = crate::subdirs(&made.dir.join("foxes")).into_iter().find(|(id, _)| id == "fern").unwrap().1;
         assert!(std::fs::read_to_string(fern.join("fox.toml")).unwrap().contains("pending"), "Fern waits for approval");
         let agent = crate::read_toml_str(&made.dir.join("foxes").join(&ceo).join("fox.toml"), "agent").unwrap_or_default();
         assert_eq!(crate::read_toml_str(&fern.join("fox.toml"), "agent").unwrap_or_default(), agent, "hires run on the CEO's agent");
         assert!(crate::subdirs(&made.dir.join("projects")).is_empty(), "no task was started");
+    }
+
+    #[test]
+    fn a_long_task_title_is_kept_whole_or_cut_at_a_word() {
+        // The real title that came back cut at 120 characters, as "…and a proposed fi".
+        let title = "Reproduce the top-ranked issue from Mira’s list locally and write a short note covering the root cause and a proposed fix";
+        let reply = format!("{{\"tasks\": [{{\"title\": \"{title}\", \"who\": \"Theo\"}}]}}");
+        assert_eq!(parse_kickoff(&reply).unwrap().tasks[0].title, title);
+        let long = "word ".repeat(100);
+        let reply = format!("{{\"tasks\": [{{\"title\": \"{long}\"}}]}}");
+        let cut = parse_kickoff(&reply).unwrap().tasks[0].title.clone();
+        assert!(cut.chars().count() <= TITLE_MAX && cut.ends_with("word…"), "{cut}");
+        assert_eq!(clip_words("a proposed fix", 13), "a proposed…");
+        assert_eq!(clip_words("a proposed fix", 14), "a proposed fix");
+        assert_eq!(clip_words("abcdefghij", 5), "abcd…", "one long word is cut where it must be");
     }
 
     #[test]

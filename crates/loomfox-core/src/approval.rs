@@ -19,6 +19,9 @@
 //! decision_note = "…"
 //! decided_at = "…"
 //! created = "…"
+//! plan = "k-1765600000"               # optional: the plan it is a step of (approvals filed together)
+//! step = 2                            # its place in that plan, from 1
+//! assignee = "theo"                   # optional: the fox who gets the work once approved
 //!
 //! [hire]                              # kind = "hire" only: the proposed fox
 //! fox = "translator"                  # its id; the folder exists with status = "pending"
@@ -268,6 +271,13 @@ struct Meta {
     decided_at: Option<String>,
     #[serde(default)]
     created: String,
+    // Plain values before the tables below: TOML can't have a value after a table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plan: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    step: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    assignee: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     hire: Option<Hire>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -310,6 +320,12 @@ pub struct Approval {
     pub workflow: Option<String>,
     pub browser: Option<BrowserStep>,
     pub connector: Option<ConnectorAsk>,
+    /// The plan it is a step of: approvals filed together share it. None for one filed alone.
+    pub plan: Option<String>,
+    /// Its place in the plan, from 1.
+    pub step: Option<u32>,
+    /// The fox who gets the work once it is approved, when the one who asked named one.
+    pub assignee: Option<String>,
     pub body: String,
     pub file: PathBuf,
 }
@@ -351,6 +367,9 @@ pub struct NewApproval {
     pub workflow: Option<String>,
     pub browser: Option<BrowserStep>,
     pub connector: Option<ConnectorAsk>,
+    pub plan: Option<String>,
+    pub step: Option<u32>,
+    pub assignee: Option<String>,
     pub body: String,
 }
 
@@ -405,6 +424,9 @@ fn from(n: u32, stem: String, meta: Meta, body: String, file: PathBuf) -> Approv
         workflow: meta.workflow,
         browser: meta.browser,
         connector: meta.connector,
+        plan: meta.plan,
+        step: meta.step,
+        assignee: meta.assignee,
         body,
         file,
     }
@@ -498,6 +520,9 @@ pub fn create(company: &Path, new: &NewApproval) -> Result<Approval, String> {
         workflow: some(&new.workflow),
         browser: new.browser.clone(),
         connector: new.connector.clone(),
+        plan: some(&new.plan),
+        step: new.step,
+        assignee: some(&new.assignee),
         ..Meta::default()
     };
     let text = render(&meta, &new.body)?;
@@ -645,7 +670,27 @@ pub fn mark_asked(approval: &Approval, fox: &str) -> Result<Approval, String> {
     update(approval, |meta| meta.asked = Some(fox.to_string()))
 }
 
-/// The pending hire approval for `fox`, if one is open.
+/// Links the approval to `project` (a project id), or unlinks it with None.
+pub fn set_project(approval: &Approval, project: Option<&str>) -> Result<Approval, String> {
+    let project = project.map(str::trim).filter(|project| !project.is_empty()).map(str::to_string);
+    update(approval, |meta| meta.project = project)
+}
+
+/// The steps of `item`'s plan, `item` among them, in step order (then by number). Empty for an
+/// approval filed alone.
+pub fn plan_steps<'a>(approvals: &'a [Approval], item: &Approval) -> Vec<&'a Approval> {
+    let Some(plan) = item.plan.as_deref() else { return Vec::new() };
+    let mut steps: Vec<&Approval> = approvals.iter().filter(|other| other.plan.as_deref() == Some(plan)).collect();
+    steps.sort_by_key(|other| (other.step.unwrap_or(u32::MAX), other.n));
+    steps
+}
+
+/// The steps of `item`'s plan still waiting on you, `item` among them if it waits: what
+/// "Approve Reed's 2 waiting steps" decides, one by one.
+pub fn waiting_steps(approvals: &[Approval], item: &Approval, now: u64) -> Vec<u32> {
+    plan_steps(approvals, item).into_iter().filter(|step| step.waiting(now)).map(|step| step.n).collect()
+}
+
 /// Proposes `new` for hire: its folder made now as a pending fox (so the chart shows it waiting)
 /// and a hire approval filed for it, asked by `requested_by` (in `channel`, where the app shows
 /// it among the posts). If the approval can't be filed, the pending fox goes to `trash` rather
@@ -697,6 +742,7 @@ pub fn file_hire(
     }
 }
 
+/// The pending hire approval for `fox`, if one is open.
 pub fn hire_for(company: &Path, fox: &str) -> Option<Approval> {
     list(company).into_iter().find(|approval| {
         approval.kind == Kind::Hire
@@ -777,6 +823,81 @@ mod tests {
         let other = create(company, &ask("figma", "read")).unwrap();
         decide(company, &other, Status::Declined, None, None).unwrap();
         assert_eq!(crate::worker::worker_connectors(company, "wren").len(), 1);
+    }
+
+    #[test]
+    fn plan_fields_round_trip_and_old_files_still_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let company = dir.path();
+        let step = |title: &str, step: u32| NewApproval {
+            kind: Kind::Decision,
+            title: title.into(),
+            plan: Some("k-1".into()),
+            step: Some(step),
+            assignee: Some("theo".into()),
+            ..NewApproval::default()
+        };
+        let second = create(company, &step("Start: Reproduce it", 2)).unwrap();
+        let first = create(company, &step("Start: Shortlist repos", 1)).unwrap();
+        let alone = create(company, &new("Publish")).unwrap();
+        let read = get(company, &second.n.to_string()).unwrap();
+        assert_eq!((read.plan.as_deref(), read.step, read.assignee.as_deref()), (Some("k-1"), Some(2), Some("theo")));
+        // Kept through a decision, which rewrites the file.
+        let decided = decide(company, &read, Status::Approved, None, None).unwrap();
+        assert_eq!((decided.plan.as_deref(), decided.step), (Some("k-1"), Some(2)));
+        let all = list(company);
+        let steps: Vec<u32> = plan_steps(&all, &read).iter().map(|item| item.n).collect();
+        assert_eq!(steps, [first.n, second.n], "in step order, not filing order");
+        assert!(plan_steps(&all, &alone).is_empty());
+        assert_eq!(waiting_steps(&all, &read, 0), [first.n], "the approved step no longer waits");
+        assert!(waiting_steps(&all, &alone, 0).is_empty());
+        // A file from before plans loads with none.
+        std::fs::write(
+            super::dir(company).join("9-old.md"),
+            "+++\nkind = \"decision\"\ntitle = \"Start: Old\"\nrequested_by = \"reed\"\nstatus = \"pending\"\ncreated = \"2026-12-01T00:00:00Z\"\n+++\n",
+        )
+        .unwrap();
+        let old = get(company, "9").unwrap();
+        assert_eq!((old.plan, old.step, old.assignee), (None, None, None));
+    }
+
+    #[test]
+    fn approving_a_plan_decides_each_waiting_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let company = dir.path();
+        let step = |n: u32, plan: &str| NewApproval {
+            kind: Kind::Decision,
+            title: format!("Start: Step {n}"),
+            plan: Some(plan.into()),
+            step: Some(n),
+            ..NewApproval::default()
+        };
+        let one = create(company, &step(1, "a")).unwrap();
+        create(company, &step(2, "a")).unwrap();
+        create(company, &step(3, "a")).unwrap();
+        let other = create(company, &step(1, "b")).unwrap();
+        decide(company, &one, Status::Declined, None, None).unwrap();
+        let all = list(company);
+        let second = all.iter().find(|item| item.step == Some(2) && item.plan.as_deref() == Some("a")).unwrap();
+        let targets = waiting_steps(&all, second, 0);
+        assert_eq!(targets, [2, 3]);
+        for n in targets {
+            decide(company, &get(company, &n.to_string()).unwrap(), Status::Approved, Some("Go."), None).unwrap();
+        }
+        let after = list(company);
+        let status = |n: u32| after.iter().find(|item| item.n == n).unwrap().status;
+        assert_eq!((status(1), status(2), status(3)), (Status::Declined, Status::Approved, Status::Approved));
+        assert_eq!(status(other.n), Status::Pending, "another plan is left alone");
+    }
+
+    #[test]
+    fn a_project_can_be_linked_and_unlinked() {
+        let dir = tempfile::tempdir().unwrap();
+        let made = create(dir.path(), &new("Publish")).unwrap();
+        let linked = set_project(&made, Some("booking")).unwrap();
+        assert_eq!(get(dir.path(), "1").unwrap().project.as_deref(), Some("booking"));
+        set_project(&linked, None).unwrap();
+        assert_eq!(get(dir.path(), "1").unwrap().project, None);
     }
 
     #[test]

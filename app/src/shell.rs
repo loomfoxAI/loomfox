@@ -308,7 +308,11 @@ impl Shell {
             mono,
             mode: CODE_MODE,
             company: 0,
-            co: templates::companies::CompaniesUi { org_focus: Some(cx.focus_handle()), ..Default::default() },
+            co: templates::companies::CompaniesUi {
+                org_focus: Some(cx.focus_handle()),
+                nyd: pages::approval_detail::DetailUi { focus: Some(cx.focus_handle()), ..Default::default() },
+                ..Default::default()
+            },
             home: pages::company_home::HomeComposer::new(cx),
             tp: pages::task_page::TaskPageUi::new(cx),
             ch: pages::channels::ChannelUi::new(cx),
@@ -1534,6 +1538,8 @@ impl Shell {
             _ => {
                 let page = match kind {
                     "inbox" => Page::Inbox,
+                    // `approval:<n>` opens approval n's page.
+                    "approval" => arg.parse().map(Page::Approval).unwrap_or(Page::Inbox),
                     "workers" => Page::Workers,
                     "worker" => {
                         // `worker:<id>:<tab>` opens one of its tabs.
