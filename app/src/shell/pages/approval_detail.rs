@@ -47,10 +47,42 @@ pub(in crate::shell) struct DetailUi {
 
 /// A step that starts a task, as a goal's plan files them ("Start: …").
 fn starts_task(item: &Approval) -> bool {
-    item.kind == Kind::Decision
-        && item.mail.is_none()
-        && item.workflow.is_none()
-        && (item.plan.is_some() || item.title.starts_with("Start: "))
+    loomfox_core::decided::starts_task(item)
+}
+
+/// What followed the decision ([`loomfox_core::decided::follow_up`]), as the approval records
+/// it: the task made and who has it, or that the one who asked was told, and why a run didn't
+/// start. None before anything followed (or when nothing does). `name` gives a fox's name.
+fn follow_up_line(item: &Approval, task: Option<&str>, name: &dyn Fn(&str) -> String) -> Option<String> {
+    let asker = name(&item.requested_by);
+    let step = starts_task(item);
+    let mut line = match (item.status, task, item.assignee.as_deref()) {
+        (Status::Approved, Some(task), Some(assignee)) if step => {
+            let assignee = name(assignee);
+            let mut line = format!("{asker} made {task} and gave it to {assignee}.");
+            if item.not_started.is_none() {
+                line.push_str(&format!(" {assignee} started on it."));
+            }
+            if item.told.is_some() {
+                line.push_str(&format!(" Your note went to {asker}."));
+            }
+            line
+        },
+        _ => {
+            let told = item.told.as_deref().map(name)?;
+            let with_note = if item.decision_note.is_some() { ", with your note" } else { "" };
+            match item.status {
+                Status::ChangesRequested if step => format!("{told} was told{with_note}. Nothing starts until a new step is filed."),
+                Status::Approved if step => format!("Nobody could be given it, so {told} was told to make it a task."),
+                Status::Approved => format!("Your note went to {told}."),
+                _ => format!("{told} was told{with_note}."),
+            }
+        },
+    };
+    if let Some(why) = &item.not_started {
+        line.push_str(&format!(" Nothing started: {why}."));
+    }
+    Some(line)
 }
 
 /// What the page's heading reads: the title, without "Start: " on a step that starts a task
@@ -884,6 +916,8 @@ impl Shell {
             _ => {},
         }
         let task = linked_task(company, item);
+        let name = |id: &str| company.profile(id).map(|fox| fox.name.clone()).unwrap_or_else(|| id.to_string());
+        let followed = follow_up_line(item, task.as_ref().and_then(|(_, task)| task.id.as_deref()).or(item.task.as_deref()), &name);
         let (glyph, _) = status_glyph(item.status);
         probed_wide(
             "approval-outcome",
@@ -907,6 +941,9 @@ impl Shell {
                         .flex_col()
                         .gap(px(4.0))
                         .child(div().text_size(px(14.0)).font_weight(FontWeight::MEDIUM).child(text))
+                        .when_some(followed, |this, line| {
+                            this.child(probed_wide("approval-follow-up", div().text_size(px(13.0)).child(line)))
+                        })
                         .when_some(item.decision_note.clone(), |this, note| {
                             this.child(div().text_size(px(13.0)).text_color(theme.muted_foreground).child(format!("Your note: {note}")))
                         }),
@@ -1138,6 +1175,8 @@ mod tests {
             plan: Some("k".into()),
             step: Some(n),
             assignee: None,
+            told: None,
+            not_started: None,
             body: String::new(),
             file: std::path::PathBuf::new(),
         }
@@ -1167,5 +1206,22 @@ mod tests {
         let publish = Approval { kind: Kind::Publish, title: "Start: the show".into(), plan: None, ..item(2, Status::Pending) };
         assert_eq!(heading(&publish), "Start: the show", "only a decision drops it");
         assert_eq!(asks_phrase(&publish), "wants to publish");
+    }
+
+    #[test]
+    fn the_outcome_says_only_what_followed() {
+        let name = |id: &str| format!("{}{}", id[..1].to_uppercase(), &id[1..]);
+        let approved = Approval { assignee: Some("theo".into()), ..item(5, Status::Approved) };
+        assert_eq!(follow_up_line(&approved, None, &name), None, "nothing followed yet");
+        let made = Approval { task: Some("CON-5".into()), ..approved.clone() };
+        assert_eq!(follow_up_line(&made, Some("CON-5"), &name).unwrap(), "Reed made CON-5 and gave it to Theo. Theo started on it.");
+        let paused = Approval { not_started: Some("Theo is paused".into()), ..made };
+        assert_eq!(follow_up_line(&paused, Some("CON-5"), &name).unwrap(), "Reed made CON-5 and gave it to Theo. Nothing started: Theo is paused.");
+        let nobody = Approval { told: Some("reed".into()), ..item(6, Status::Approved) };
+        assert_eq!(follow_up_line(&nobody, None, &name).unwrap(), "Nobody could be given it, so Reed was told to make it a task.");
+        let changes = Approval { told: Some("reed".into()), decision_note: Some("Split it.".into()), ..item(7, Status::ChangesRequested) };
+        assert_eq!(follow_up_line(&changes, None, &name).unwrap(), "Reed was told, with your note. Nothing starts until a new step is filed.");
+        let declined = Approval { told: Some("reed".into()), ..item(8, Status::Declined) };
+        assert_eq!(follow_up_line(&declined, None, &name).unwrap(), "Reed was told.");
     }
 }

@@ -91,6 +91,12 @@ fn trust_for(claude_json: &Path, company: &Company, place: &Project, worker: &st
     }
 }
 
+/// [`trust_for`] for a run that isn't a channel post's (one following your decision on an
+/// approval), with why not as one line about the worker.
+pub fn trust_line(claude_json: &Path, company: &Company, place: &Project, worker: &str, spec: &AgentSpec) -> Result<Vec<String>, String> {
+    trust_for(claude_json, company, place, worker, spec).map_err(|why| Refusal { name: name_of(company, worker), why }.line())
+}
+
 /// Why a worker can't be woken, in words that don't name it, so the bots one post couldn't
 /// wake for the same reason share one line ([`note_line`]).
 #[derive(Clone, Debug, PartialEq, Eq)]

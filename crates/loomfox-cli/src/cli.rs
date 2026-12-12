@@ -580,13 +580,15 @@ pub enum ApprovalCommand {
     },
     /// One approval.
     Show { approval: String },
-    /// Approve (the user only). Approving a hire makes the bot.
+    /// Approve (the user only). Approving a hire makes the bot; an approved plan step becomes a
+    /// task for its assignee, who starts on it.
     Approve {
         approval: String,
         #[arg(long)]
         note: Option<String>,
     },
-    /// Send it back with what to change (the user only). The note goes to the bot's session.
+    /// Send it back with what to change (the user only). The note goes to the bot that asked, as
+    /// mail; one with no run going is woken with it.
     RequestChanges {
         approval: String,
         #[arg(long)]

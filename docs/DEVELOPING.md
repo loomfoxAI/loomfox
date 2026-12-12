@@ -222,6 +222,18 @@ Reads the `~/loomfox` folder described in `~/loomfox/README.md`:
     first paragraph of its SOUL.md with Open soul.md, skills, connectors, then Not now (snooze
     a day, not decline: declining trashes the pending bot) and Hire. Nothing is shown that the
     approval and the pending bot's folder don't hold.
+  - What follows a decision is one path for the app (approval page, chat cards, Approve plan)
+    and `loomfox approval approve|request-changes|decline`: `decided::follow_up` (core) writes
+    it, `loomfox_host::decided::start` starts its runs. An approved plan step (a kickoff's
+    "Start: …", `plan`/`step`/`assignee`) becomes a task as the bot that asked would make it:
+    the step's title, its channel's goal, in the approval's project (else its channel's, its
+    goal's one project, the company's only one), given to `assignee`, `by` the asker, with
+    "From approval #n." in its body; `approval.task` links it, so approving or re-running never
+    makes two. The assignee starts on it through `summon::start` (its refusals, trust and hooks).
+    A change asked, a decline, a note, or a step nobody can take (no assignee, a bot gone or
+    not hired, no one project) goes to the asker as mail, once (`told`); an asker with no run
+    going is woken with it. A run that couldn't start says why in `not_started`. The approval
+    page's outcome says only what these fields hold ("Reed made CON-5 and gave it to Theo").
   - A connector ask (`loomfox connector request ID --access read|ask|write --why …` from a
     bot, or from your own session or shell as `GOD` with `--for BOT`: connectors go to bots, and
     it still waits for your decision; `Kind::Connector` with `[connector] id/fox/access`; only ids in the bundled connectors

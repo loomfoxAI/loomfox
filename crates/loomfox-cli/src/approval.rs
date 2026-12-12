@@ -78,6 +78,11 @@ pub fn approval_json(here: &Here, item: &Approval) -> Value {
         "decision_note": item.decision_note,
         "decided_at": item.decided_at,
         "created": item.created,
+        "plan": item.plan,
+        "step": item.step,
+        "assignee": item.assignee,
+        "told": item.told,
+        "not_started": item.not_started,
         "hire": item.hire.as_ref().map(|hire| json!({
             "fox": hire.fox,
             "worker": hire.fox,
@@ -224,34 +229,31 @@ fn decide(here: &Here, key: &str, status: Status, note: Option<String>) -> Resul
         }
         text.push_str(&format!(" The message went to {n} running session{}.", if n == 1 { "" } else { "s" }));
     }
-    let mut reached = Vec::new();
-    if status != Status::Approved || note.is_some() {
-        let message = match (&note, status) {
-            (Some(note), Status::ChangesRequested) => {
-                format!("The user asked for changes to \"{}\" (approval #{}): {note}", decided.title, decided.n)
-            },
-            (Some(note), Status::Declined) => {
-                format!("The user declined \"{}\" (approval #{}): {note}", decided.title, decided.n)
-            },
-            (None, Status::Declined) => format!("The user declined \"{}\" (approval #{}).", decided.title, decided.n),
-            (Some(note), _) => format!("The user approved \"{}\" (approval #{}): {note}", decided.title, decided.n),
-            (None, _) => String::new(),
-        };
-        if !message.is_empty() && !decided.requested_by.is_empty() {
-            reached = crate::agent::send_to_fox(&decided.requested_by, &message);
-            let who = here.fox_name(&decided.requested_by);
-            text.push_str(&if reached.is_empty() {
-                format!(" {who} has no session running; the note is kept with the approval.")
-            } else {
-                format!(" Sent the note to {who}'s session.")
-            });
-        }
+    // What follows it, as from the app: an approved step becomes its assignee's task and they
+    // start; the one who asked is told (and woken) when there is something to tell.
+    let live = crate::agent::live_session_files();
+    let follow = loomfox_core::decided::follow_up(&here.company, &decided, &live)?;
+    let dir = loomfox_host::dir();
+    let claude_json = loomfox_core::folder_trust::user_claude_json().unwrap_or_default();
+    let host = || dir.as_deref().ok_or_else(|| "Loomfox's host folder can't be found".to_string()).and_then(loomfox_host::summon::host_in);
+    let (decided, started) = loomfox_host::decided::start(host, dir.as_deref(), &claude_json, &here.company, follow, |worker| {
+        loomfox_host::summon::agent_for(&here.globe, &here.company, worker)
+    });
+    if let (Some(linked), Some(assignee)) = (&decided.task, &decided.assignee) {
+        let who = here.fox_name(&decided.requested_by);
+        text.push_str(&format!(" {who} made {linked} and gave it to {}.", here.fox_name(assignee)));
+    }
+    if let Some(told) = &decided.told {
+        text.push_str(&format!(" {} was told.", here.fox_name(told)));
+    }
+    if let Some(why) = &decided.not_started {
+        text.push_str(&format!(" Nothing started: {why}."));
     }
     if let (Status::Approved, Some(hire)) = (status, &decided.hire) {
         text.push_str(&format!(" {} ({}) is hired.", hire.name, hire.fox));
     }
     let mut value = approval_json(here, &decided);
-    value["sent_to_sessions"] = json!(reached);
+    value["started"] = json!({ "work": started.work, "wake": started.wake });
     Ok(Out::new(text, value))
 }
 

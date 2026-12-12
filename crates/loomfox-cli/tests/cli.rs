@@ -1013,7 +1013,9 @@ fn approvals_are_requested_by_agents_and_decided_only_by_you() {
     mine.env("LOOMFOX_SESSION", &shell);
     let out = mine.output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    assert!(String::from_utf8_lossy(&out.stdout).contains("note is kept"));
+    // The note goes to Ren as mail (`decided::follow_up`), never typed into a terminal.
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Ren was told."), "{}", String::from_utf8_lossy(&out.stdout));
+    assert_eq!(env.json(&["approval", "show", "1"])["told"], "ren");
     let decided = env.json(&["approval", "show", "1"]);
     assert_eq!(
         (decided["status"].as_str(), decided["decision_note"].as_str()),
@@ -2699,4 +2701,57 @@ fn a_session_whose_folder_is_removed_is_killed() {
     wait_until("the session to go", || hosted(&env, &file).is_none_or(|info| info.exited.is_some()));
     assert_eq!(run_record(&env, n).ended_how.as_deref(), Some("folder_gone"));
     host.close();
+}
+
+/// A plan step approved here makes its task, as the bot that asked would (`task create`), and
+/// starts its assignee on it, once; a step sent back mails the note to the bot that asked and
+/// wakes it. The same path as the app's (`loomfox_core::decided`, `loomfox_host::decided`).
+#[cfg(unix)]
+#[test]
+fn approving_a_plan_step_makes_its_task_and_starts_its_assignee() {
+    use loomfox_core::approval::{Kind, NewApproval};
+    let env = Env::new();
+    env.booking();
+    env.stub("claude", "sleep 60");
+    let company = env.company();
+    let step = |title: &str, step: u32, assignee: &str| {
+        loomfox_core::approval::create(&company, &NewApproval {
+            kind: Kind::Decision,
+            title: format!("Start: {title}"),
+            on_approval: format!("Ren makes it a task and gives it to {assignee}."),
+            requested_by: "ren".into(),
+            project: Some("booking".into()),
+            plan: Some("kickoff-1".into()),
+            step: Some(step),
+            assignee: Some(assignee.into()),
+            ..Default::default()
+        })
+        .unwrap()
+        .n
+        .to_string()
+    };
+    let first = step("Gift card API", 1, "sora");
+    let approved = env.json(&["approval", "approve", &first]);
+    let id = approved["task"].as_str().expect("the approval links its task").to_string();
+    let made = env.json(&["task", "show", &id]);
+    assert_eq!((made["title"].as_str(), made["fox"].as_str(), made["status"].as_str()), (Some("Gift card API"), Some("sora"), Some("doing")));
+    let n = approved["started"]["work"].as_u64().expect("Sora started");
+    let runs = env.json(&["dispatch", "list"]);
+    let run = runs["dispatches"].as_array().unwrap().iter().find(|run| run["n"] == n).unwrap_or_else(|| panic!("{runs}"));
+    assert_eq!((run["worker"].as_str(), run["task"].as_str(), run["running"].as_bool()), (Some("sora"), Some(id.as_str()), Some(true)));
+    let record = loomfox_core::dispatch::get(&loomfox_core::Company::open(&company).unwrap(), n as u32).unwrap();
+    assert_eq!(record.by.as_deref(), Some("ren"), "its done report goes to the bot that asked");
+    // Not twice.
+    assert!(env.fails(&["approval", "approve", &first], 1).contains("already decided"));
+    let tasks = env.json(&["task", "list", "--project", "booking"]);
+    assert_eq!(tasks.as_array().map(Vec::len), Some(1), "{tasks}");
+
+    let second = step("Gift card page", 2, "kit");
+    let sent_back = env.json(&["approval", "request-changes", &second, "--note", "Split it in two."]);
+    assert_eq!(sent_back["told"], "ren");
+    assert!(sent_back["task"].is_null(), "nothing starts");
+    let woke = sent_back["started"]["wake"].as_u64().expect("Ren woken") as u32;
+    let mail = loomfox_core::mail::waiting(&company, &loomfox_core::mail::Mailbox::Dispatch(woke));
+    assert_eq!(mail.len(), 1);
+    assert!(mail[0].body.ends_with("(approval #2): Split it in two."), "{}", mail[0].body);
 }
