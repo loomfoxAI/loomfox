@@ -261,6 +261,8 @@ pub struct NewTask {
     pub parent: Option<String>,
     /// Tasks it waits for, by short id.
     pub deps: Vec<String>,
+    /// Who makes it, a fox id or GOD; None: whoever runs this ([`activity::actor`]).
+    pub by: Option<String>,
 }
 
 /// The checklist in a task's description: each `- [ ]` / `- [x]` line (also `*` and `+`), in
@@ -475,7 +477,7 @@ pub fn create(project: &Project, new: &NewTask) -> Result<Task, String> {
         goal: new.goal,
         parent: new.parent.clone().map(|parent| parent.trim().to_string()).filter(|parent| !parent.is_empty()),
         deps: new.deps.iter().map(|dep| dep.trim().to_string()).filter(|dep| !dep.is_empty()).collect(),
-        by: Some(activity::actor()),
+        by: Some(new.by.clone().filter(|by| !by.trim().is_empty()).unwrap_or_else(activity::actor)),
         id: company_of(project).and_then(|company| next_id(&company).ok()),
         ..Meta::default()
     };
@@ -490,7 +492,7 @@ pub fn create(project: &Project, new: &NewTask) -> Result<Task, String> {
         match create_file(&dir, &stem, &text) {
             Ok(file) => {
                 let made = task_from(project, n, stem, meta, new.body.trim().to_string(), file);
-                log(project, &made, activity::verb::CREATED);
+                log_by(project, &made, activity::verb::CREATED, made.by.as_deref());
                 return Ok(made);
             },
             // Someone else took this number a moment ago.
@@ -561,9 +563,18 @@ fn company_of(project: &Project) -> Option<PathBuf> {
 }
 
 fn log(project: &Project, task: &Task, verb: &str) {
+    log_by(project, task, verb, None);
+}
+
+/// [`log`], said to be done by `by` (a fox id or GOD) rather than whoever runs this.
+fn log_by(project: &Project, task: &Task, verb: &str, by: Option<&str>) {
     if let Some(company) = company_of(project) {
         let id = task.id.clone().or_else(|| task.n.map(|n| n.to_string()));
-        activity::append(&company, &activity::Event::new(verb).task(id.clone(), &task.title).fox(task.fox.as_deref()));
+        let mut event = activity::Event::new(verb).task(id.clone(), &task.title).fox(task.fox.as_deref());
+        if let Some(by) = by {
+            event.by = by.to_string();
+        }
+        activity::append(&company, &event);
         // Channels that take task updates hear of it starting, going to review and being done.
         if let Some(folder) = project.path.file_name().and_then(|name| name.to_str()) {
             crate::channel::task_update(&company, folder, task.id.as_deref(), &task.title, verb);

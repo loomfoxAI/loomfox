@@ -342,6 +342,7 @@ impl Shell {
             parent: None,
             deps: Vec::new(),
             sparse: Vec::new(),
+            by: None,
         };
         if new.title.is_empty() {
             self.tasks.new_task.error = Some("Give it a name.".into());

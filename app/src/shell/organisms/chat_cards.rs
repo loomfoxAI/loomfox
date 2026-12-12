@@ -997,6 +997,8 @@ mod tests {
             plan: None,
             step: None,
             assignee: None,
+            told: None,
+            not_started: None,
             body: String::new(),
             file: std::path::PathBuf::new(),
         }

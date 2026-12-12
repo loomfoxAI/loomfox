@@ -188,27 +188,6 @@ fn type_into(host: &Arc<Host>, info: &Info, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Types `text` and Enter into the live sessions running as `fox` (agents, not shells), from a
-/// host already running. Returns the sessions it reached.
-pub fn send_to_fox(fox: &str, text: &str) -> Vec<u64> {
-    let Some(host) = running_host() else { return Vec::new() };
-    let mut reached = Vec::new();
-    for info in host.list().unwrap_or_default() {
-        if info.exited.is_none()
-            && info.meta["fox"].as_str() == Some(fox)
-            && info.meta["launch"].as_str().is_some_and(|launch| launch != "shell")
-        {
-            let mut bytes = text.replace(['\n', '\r'], " ").into_bytes();
-            bytes.push(b'\r');
-            if type_into(&host, &info, &bytes).is_ok() {
-                reached.push(info.id);
-            }
-        }
-    }
-    host.close();
-    reached
-}
-
 /// Ends the running sessions in `folder` (a task's, just merged or discarded: their programs'
 /// folder is gone), as the app closes their tabs. Returns how many.
 pub fn end_sessions_in(folder: &std::path::Path) -> usize {

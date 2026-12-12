@@ -1391,6 +1391,14 @@ impl Shell {
             }
             Ok(decided)
         });
+        // What follows it, as from the CLI: an approved step becomes its assignee's task, and
+        // the one who asked is told; the runs that follow start off the UI thread.
+        let result = result.and_then(|decided| {
+            let Some(view) = loomfox_core::Company::open(&company) else { return Ok(decided) };
+            let follow = loomfox_core::decided::follow_up(&view, &decided, &crate::shell::live_session_files())?;
+            self.start_follow_up(view, follow, cx);
+            Ok(decided)
+        });
         // A workflow's approval: its run moves on now.
         let workflow = result.as_ref().is_ok_and(|decided| decided.workflow.is_some());
         self.co.error = result.err();
@@ -1399,6 +1407,30 @@ impl Shell {
             self.advance_workflows(cx);
         }
         cx.notify();
+    }
+
+    /// Starts the runs that follow a decision ([`loomfox_host::decided::start`]) off the UI
+    /// thread, then shows what happened: the task's assignee at work, or why nobody started.
+    fn start_follow_up(&mut self, company: loomfox_core::Company, follow: loomfox_core::decided::FollowUp, cx: &mut Context<Self>) {
+        if follow.work.is_none() && follow.wake.is_none() && !follow.deliver {
+            return;
+        }
+        let job = cx.background_executor().spawn(async move {
+            let host = || crate::host::shared().ok_or_else(|| "The session host isn't running".to_string());
+            let globe = loomfox_core::worker::globe_of(&company.path).unwrap_or_default();
+            let claude_json = loomfox_core::folder_trust::user_claude_json().unwrap_or_default();
+            crate::host::decided::start(host, crate::host::dir().as_deref(), &claude_json, &company, follow, |worker| {
+                crate::host::summon::agent_for(&globe, &company, worker)
+            })
+        });
+        cx.spawn(async move |this, cx| {
+            let _ = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.reload(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Sets the worker's monthly budget to `usd`, clears its pause and resumes its agents.

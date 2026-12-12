@@ -22,6 +22,8 @@
 //! plan = "k-1765600000"               # optional: the plan it is a step of (approvals filed together)
 //! step = 2                            # its place in that plan, from 1
 //! assignee = "theo"                   # optional: the fox who gets the work once approved
+//! told = "reed"                       # who was sent your decision (once, by `follow_up`)
+//! not_started = "Theo is paused"      # why the run that should follow it didn't start
 //!
 //! [hire]                              # kind = "hire" only: the proposed fox
 //! fox = "translator"                  # its id; the folder exists with status = "pending"
@@ -279,6 +281,10 @@ struct Meta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     assignee: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    told: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    not_started: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     hire: Option<Hire>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mail: Option<HeldMail>,
@@ -326,6 +332,11 @@ pub struct Approval {
     pub step: Option<u32>,
     /// The fox who gets the work once it is approved, when the one who asked named one.
     pub assignee: Option<String>,
+    /// Who was sent your decision ([`follow_up`]): a fox id or a session's handle.
+    pub told: Option<String>,
+    /// Why the run that should follow your decision (the assignee's task, or waking the one who
+    /// asked) didn't start; None when it did, or none should.
+    pub not_started: Option<String>,
     pub body: String,
     pub file: PathBuf,
 }
@@ -427,6 +438,8 @@ fn from(n: u32, stem: String, meta: Meta, body: String, file: PathBuf) -> Approv
         plan: meta.plan,
         step: meta.step,
         assignee: meta.assignee,
+        told: meta.told,
+        not_started: meta.not_started,
         body,
         file,
     }
@@ -668,6 +681,23 @@ pub fn snooze(approval: &Approval, until: &str) -> Result<Approval, String> {
 /// Notes that `fox` was asked to recommend.
 pub fn mark_asked(approval: &Approval, fox: &str) -> Result<Approval, String> {
     update(approval, |meta| meta.asked = Some(fox.to_string()))
+}
+
+/// Links the approval to the task it became (a task id), or unlinks it with None.
+pub fn set_task(approval: &Approval, task: Option<&str>) -> Result<Approval, String> {
+    let task = task.map(str::trim).filter(|task| !task.is_empty()).map(str::to_string);
+    update(approval, |meta| meta.task = task)
+}
+
+/// Notes that `who` (a fox id or a session's handle) was sent your decision.
+pub fn set_told(approval: &Approval, who: &str) -> Result<Approval, String> {
+    update(approval, |meta| meta.told = Some(who.to_string()))
+}
+
+/// Notes why the run that should follow your decision didn't start (None: it did).
+pub fn set_not_started(approval: &Approval, why: Option<&str>) -> Result<Approval, String> {
+    let why = why.map(str::trim).filter(|why| !why.is_empty()).map(str::to_string);
+    update(approval, |meta| meta.not_started = why)
 }
 
 /// Links the approval to `project` (a project id), or unlinks it with None.
