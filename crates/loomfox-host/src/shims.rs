@@ -213,6 +213,7 @@ pub fn install(exe: &Path) -> Option<PathBuf> {
 
 /// One of the zsh files: the user's own of that name with their `ZDOTDIR`, then (for the last
 /// ones read) the wrappers first on PATH. After `.zlogin` the user's `ZDOTDIR` is back.
+#[cfg(unix)]
 fn zsh_file(name: &str, last: bool) -> String {
     let mut text = format!(
         "# {MARK}: the user's own {name}, then Loomfox's agent wrappers first on PATH.\n\
@@ -296,6 +297,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_zsh_tab_gets_the_wrappers_first_after_its_own_files() {
         let shims = Path::new("/state/shims");
         let env = HashMap::from([("PATH".to_string(), "/opt/homebrew/bin:/state/shims:/usr/bin".to_string())]);

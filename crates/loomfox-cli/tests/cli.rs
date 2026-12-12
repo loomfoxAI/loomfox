@@ -610,7 +610,6 @@ fn tasks_from_creation_to_merge_and_discard() {
     assert_eq!(git(&repo, &["branch", "--list", "task/*"]), "");
 }
 
-#[cfg(unix)]
 /// The company's last activity event: (verb, task id, by).
 fn last_event(env: &Env) -> (String, String, String) {
     let text = std::fs::read_to_string(env.company().join("activity.jsonl")).unwrap();
@@ -1108,6 +1107,7 @@ fn a_session_of_yours_mails_any_bot_as_your_session_without_asking() {
 }
 
 #[test]
+#[cfg(unix)]
 fn dispatches_mail_each_other_and_done_merges_memory() {
     let env = Env::new();
     env.booking();

@@ -74,11 +74,10 @@ pub fn serve(dir: &Path, handle: impl Fn(Value) -> Value + Send + Sync + 'static
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     #[test]
     fn a_request_reaches_the_app_and_its_reply_comes_back() {
         let dir = tempfile::Builder::new().prefix("lfb").tempdir_in("/tmp").unwrap();

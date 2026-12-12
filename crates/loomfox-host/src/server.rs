@@ -402,6 +402,8 @@ fn spawn(state: &Shared, client: u64, sender: &Sender<Frame>, token: u64, reques
     let reply = |value: Value| {
         let _ = sender.send(Frame::json(kind::SPAWNED, token, &value));
     };
+    // `mut` only for the unix shims below.
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let Some(mut spec) = spec_from(request) else {
         return reply(json!({ "error": "bad spawn request" }));
     };

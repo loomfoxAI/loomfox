@@ -423,7 +423,9 @@ mod tests {
     fn agent_homes_follow_their_variable() {
         let home = Path::new("/home/me");
         assert_eq!(CLAUDE_HOME.resolve_with(home, None), Path::new("/home/me/.claude"));
-        assert_eq!(CODEX_HOME.resolve_with(home, Some("/data/codex".into())), Path::new("/data/codex"));
+        // An absolute path on every platform ("/data/codex" has no drive letter on Windows).
+        let data = std::env::temp_dir().join("codex");
+        assert_eq!(CODEX_HOME.resolve_with(home, Some(data.clone())), data);
         assert_eq!(CODEX_HOME.resolve_with(home, Some("relative".into())), Path::new("/home/me/.codex"));
     }
 
