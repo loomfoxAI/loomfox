@@ -1387,6 +1387,8 @@ address and title).
 
 ## Stubbed and known gaps
 
+- **Task panel edits in History**: core logs only status and assignee changes, so Reviewer,
+  Goal, Labels, Waiting on and Agent edits don't show in the task's History.
 - **Run traces in chat**: Claude Code runs from their transcript, Codex runs from their rollout
   (read-only; the format is from Codex's source and hasn't been checked against a real file; a
   rollout that doesn't read leaves the run with its status, Working with Stop and its reply).
@@ -1964,6 +1966,26 @@ loomfox browser click N | fill N --text T | send N | pay N | download N
   and are left out when it has none; Limit is shown, not enforced),
   Plan (the description's `- [ ]` / `- [x]` checklist, `task::checklist`), Files (what its
   branch changed) and Tasks (parent, sub-tasks, what it waits for, what it blocks).
+- **Task controls.** The task's side panel edits through the core setters and reloads the page:
+  Reviewer (You, a hired bot or No reviewer, `task::set_reviewer`), Goal (`task::set_goal`),
+  Labels (✕ on a chip, + opens a box: Enter adds what is typed, the list suggests the project's
+  other labels, `task::set_labels`), Waiting on (chips still open the task; ✕ removes, + adds a
+  task found by id or title; tasks that already wait on this one and its parents are left out so
+  no cycle can form, `task::set_deps`) and Agent (Its bot's agent or an installed agent; it
+  applies to the next run, `task::set_agent`). Pickers are the dropdown menus with type-ahead and
+  Esc; errors show inline. Project opens the project page, Branch has a copy button (no mode
+  jump), and Pull request opens the task's PR from `tasks.prs`. The ⋯ menu has Archive /
+  Unarchive (`task::archive` / `task::unarchive`; a live run is refused, a dirty worktree asks
+  Archive anyway). An archived task leaves the lists; the project page's Tasks tab has
+  **Archived N** to list them, and its page says how to bring it back.
+- **Workflow delete.** The workflow page's ⋯ beside Pause has Delete workflow…, a confirm dialog
+  that moves it and its runs to the Trash (`workflow::delete`). While a run is under way the
+  dialog says to stop it first and has no Delete.
+- **Settings › Company.** A nav row (when a company is open) with the company's Name: Save or
+  Enter renames it (`project::rename_company`); the folder keeps its id.
+- **Approval files and task.** The approval rail's Files are chips (basename, full path on hover);
+  text and images open in the file viewer in a dialog, anything else is shown in Finder
+  (`projects::reveal`); a file that is gone says "missing". Task opens the linked task.
 - **Task Browser tab.** Shows the assigned bot's Browser tab (the same native page, over the
   task page) with Message (opens Chat with the reply addressed to the bot); the tabs lead back.
   When the bot has no tab open, it names the last page and offers Open its browser. Beside the
