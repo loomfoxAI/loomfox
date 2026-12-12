@@ -1971,6 +1971,94 @@ mod tests {
 
     use super::{and_list, budget_raise, budget_stop_targets, budget_stops, counts, counts_as_working, dollars, elapsed, mail_excerpt, month_name, write_budget_stops};
 
+    /// The bug: four bots answered "hi everyone" in a thread and ended their turns (Stop), their
+    /// interactive agents left running at the prompt. Every reply still said "Working for 38s",
+    /// counting from the run's launch, and the company line could say "4 working". A turn is
+    /// told by its session's signals: Working only from its prompt until Stop, the question
+    /// while it asks, "Worked for" after; and "N working" counts only those mid-turn.
+    #[test]
+    fn a_bot_at_its_prompt_after_its_turn_is_not_working() {
+        use crate::data::Turn;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("loomfox");
+        let company = root.join("globes/demo/companies/acme");
+        let channel = company.join("channels/contribution");
+        let sessions = channel.join("sessions");
+        std::fs::create_dir_all(sessions.join("runs")).unwrap();
+        std::fs::write(company.join("company.toml"), "name = \"Acme\"\n").unwrap();
+        std::fs::write(channel.join("channel.toml"), "name = \"contribution\"\nmembers = []\n").unwrap();
+        let now = loomfox_core::time::now_secs();
+        let at = |ago: u64| loomfox_core::time::rfc3339(std::time::UNIX_EPOCH + std::time::Duration::from_secs(now - ago));
+        let bots = ["mira", "nadia", "reed", "theo"];
+        let mut files = Vec::new();
+        for (ix, bot) in bots.iter().enumerate() {
+            let fox = company.join("foxes").join(bot);
+            std::fs::create_dir_all(&fox).unwrap();
+            std::fs::write(fox.join("fox.toml"), format!("name = \"{bot}\"\nagent = \"claude\"\nreports_to = \"{}\"\n", loomfox_core::fox::GOD)).unwrap();
+            let id = format!("2026-12-12-213504-00000{ix}");
+            let file = sessions.join(format!("{id}.jsonl"));
+            let n = 7 + ix;
+            std::fs::write(
+                sessions.join(format!("runs/{n}.toml")),
+                format!(
+                    "n = {n}\nproject = \"\"\nworker = \"{bot}\"\nby = \"GOD\"\nchannel = \"contribution\"\nagent = \"claude\"\nsession_id = \"{id}\"\nsession_file = {:?}\nstarted = \"{}\"\n",
+                    file.display().to_string(),
+                    at(60)
+                ),
+            )
+            .unwrap();
+            // Its agent's program runs (at its prompt, or mid-turn).
+            crate::data::app_session_started(&file);
+            files.push(file);
+        }
+        let write = |file: &std::path::Path, events: &[(u64, &str, &str)]| {
+            let bot = file.file_stem().unwrap().to_string_lossy().chars().last().and_then(|ix| ix.to_digit(10)).map(|ix| bots[ix as usize]).unwrap();
+            let mut lines = vec![serde_json::json!({"ts": at(60), "event": "start", "agent": "claude", "fox": bot, "task": null}).to_string()];
+            lines.extend(events.iter().map(|(ago, status, detail)| serde_json::json!({"ts": at(*ago), "event": "status", "status": status, "detail": detail}).to_string()));
+            std::fs::write(file, lines.join("\n") + "\n").unwrap();
+        };
+        let turn = [(58, "working", "UserPromptSubmit"), (53, "working", "PreToolUse"), (51, "working", "PostToolUse")];
+        let stop = (49, "ready", "Stop");
+        let look = || {
+            let companies = crate::data::load(Some(root.clone()));
+            let company = companies.into_iter().find(|company| company.name == "Acme").unwrap();
+            let runs: Vec<&crate::data::DispatchView> = (7..11).map(|n| company.home.dispatches.iter().find(|run| run.n == n).unwrap()).collect();
+            assert!(runs.iter().all(|run| run.live), "every program still runs");
+            let turns: Vec<Turn> = runs.iter().map(|run| run.turn()).collect();
+            let line = super::companies_subtitle(&company);
+            (turns, line)
+        };
+
+        // All four turns ended (Stop), every program still at its prompt.
+        for file in &files {
+            write(file, &[turn[0], turn[1], turn[2], stop]);
+        }
+        let (turns, line) = look();
+        assert_eq!(turns, vec![Turn::Worked { secs: 9 }; 4], "a finished turn is never Working");
+        assert_eq!(line.as_deref(), Some("4 bots"), "nobody is working");
+
+        // One mid-turn: Working, timed from its prompt (58s ago), not from its launch (60s).
+        write(&files[0], &turn);
+        let (turns, line) = look();
+        assert_eq!(turns[0], Turn::Working { since: now - 58 });
+        assert_eq!(&turns[1..], &[Turn::Worked { secs: 9 }; 3]);
+        assert_eq!(line.as_deref(), Some("4 bots · 1 working"));
+
+        // One asks: the question, never Working.
+        write(&files[1], &[turn[0], (52, "needs_you", "Claude needs your permission to use Bash")]);
+        let (turns, _) = look();
+        assert_eq!(turns[1], Turn::Asking);
+
+        // You reply to a finished one: its second turn times from its own prompt (10s ago).
+        write(&files[2], &[turn[0], turn[1], stop, (10, "working", "UserPromptSubmit")]);
+        let (turns, _) = look();
+        assert_eq!(turns[2], Turn::Working { since: now - 10 });
+        // ... and once it ends, it worked for that turn only.
+        write(&files[2], &[turn[0], turn[1], stop, (10, "working", "UserPromptSubmit"), (4, "ready", "Stop")]);
+        let (turns, _) = look();
+        assert_eq!(turns[2], Turn::Worked { secs: 6 });
+    }
+
     #[test]
     fn a_budget_stop_reaches_a_folder_projects_task() {
         use loomfox_core::task::{self, NewTask};

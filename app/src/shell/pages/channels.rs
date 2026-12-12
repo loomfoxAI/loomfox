@@ -3263,8 +3263,9 @@ impl Shell {
     /// The bots your mention woke, each as a row where its answer will come: "Starting up ·
     /// reading #channel" until its agent begins (the Waking state on the Chat elements board),
     /// then "Thinking · 12s" (Thinking), or, once its live session says what step it runs,
-    /// "Working for 2m · running cargo test" with Stop (Working); until it posts in the thread or
-    /// its run ends. In a thread, only those reading it.
+    /// "Working for 2m · running cargo test" with Stop (Working), and "Worked for 9s" once its
+    /// turn ended without a post (its agent at its prompt); until it posts in the thread or its
+    /// run ends. In a thread, only those reading it.
     fn waking_rows(&self, company: &CompanyView, channel: &str, thread: Option<&str>, theme: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let now = loomfox_core::time::now_secs();
         let place = if thread.is_some() { "the thread".to_string() } else { format!("#{channel}") };
@@ -3286,13 +3287,15 @@ impl Shell {
                 // "Working for 3m · step 3 of 4" with Stop, in place of the one live line.
                 let dispatch = company.home.dispatches.iter().find(|run| run.n == item.n);
                 let trace = dispatch.map(crate::shell::organisms::run_trace::trace_of).unwrap_or_default();
-                if let Some(dispatch) = dispatch.filter(|_| !trace.is_empty()) {
+                // Its turn over: never "Thinking" or "Working" again, trace or not.
+                let worked = dispatch.is_some_and(|run| matches!(run.turn(), crate::data::Turn::Worked { .. }));
+                if let Some(dispatch) = dispatch.filter(|_| !trace.is_empty() || worked) {
                     let pill = self.context_pill(&trace, &key, theme);
                     let line = div()
                         .flex()
                         .flex_col()
                         .children(self.trace_view(company, dispatch, &trace, &key, theme, cx))
-                        .child(self.working_card(&trace, dispatch, &key, theme, cx));
+                        .children(self.turn_card(&trace, dispatch, &key, theme, cx));
                     return probed(key, chat::bot_row_with(face, name, pill, line, theme));
                 }
                 let line = match &state {
@@ -3857,7 +3860,7 @@ impl Shell {
                 .flex_col()
                 .children(self.trace_view(company, run, &trace, &trace_key, theme, cx))
                 // A task card in the channel already says how long its task's run works, with Stop.
-                .when(run.live && !task_card_shows(company, run, owners), |this| this.child(self.working_card(&trace, run, &trace_key, theme, cx)))
+                .when(!task_card_shows(company, run, owners), |this| this.children(self.turn_card(&trace, run, &trace_key, theme, cx)))
                 .into_any_element()
         });
         let group = SharedString::from(format!("ch-post-{}", post.id));
@@ -4007,7 +4010,7 @@ impl Shell {
             });
         let small = |text: String| div().flex_1().min_w_0().truncate().text_xs().font_features(crate::tokens::fonts::numeric()).text_color(theme.muted_foreground).child(text);
         let live = run.map(|run| {
-            let mut words = format!("Working for {}", crate::shell::templates::companies::elapsed(run.started, now));
+            let mut words = format!("Working for {}", crate::shell::templates::companies::elapsed(run.turn_started(), now));
             if let Some(detail) = run.detail.as_deref().map(str::trim).filter(|detail| !detail.is_empty()) {
                 words.push_str(&format!(" · {detail}"));
             }

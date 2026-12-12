@@ -316,6 +316,10 @@ pub struct Session {
     /// The last status its hooks reported (`working`, `needs_you`, …).
     pub status: Option<String>,
     pub detail: Option<String>,
+    /// When its current (or last) turn began: the prompt that started it (`UserPromptSubmit`),
+    /// or the first `working` after its agent was at its prompt. A question asked mid-turn
+    /// doesn't start a new one. None before any turn.
+    pub turn_started: Option<u64>,
     pub transcripts: Vec<PathBuf>,
     /// The agent's conversation id: chosen at launch (Claude Code), or as the agent reported it
     /// (Codex's `thread-id`).
@@ -381,8 +385,14 @@ pub fn read_session(file: &Path, project: &str) -> Option<Session> {
             },
             Some("conversation") => session.conversation = str_of("id").or(session.conversation.take()),
             Some("status") => {
+                let before = session.status.take();
                 session.status = str_of("status");
                 session.detail = str_of("detail");
+                let prompt = session.detail.as_deref() == Some("UserPromptSubmit");
+                let at_prompt = !matches!(before.as_deref(), Some("working") | Some("needs_you"));
+                if session.status.as_deref() == Some("working") && (prompt || at_prompt) {
+                    session.turn_started = Some(at);
+                }
                 // Work after you closed it (you wrote to it again) opens it again; a hook's last
                 // word as it goes down doesn't.
                 if matches!(session.status.as_deref(), Some("working") | Some("needs_you")) {
@@ -398,6 +408,7 @@ pub fn read_session(file: &Path, project: &str) -> Option<Session> {
                 session.exit_how = None;
                 session.status = None;
                 session.detail = None;
+                session.turn_started = None;
             },
             Some("transcript") => {
                 if let Some(path) = str_of("path").map(PathBuf::from)
@@ -1216,6 +1227,37 @@ pub fn raise_past(limit: f64, spent: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_turn_starts_at_its_prompt_and_a_second_turn_at_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("s.jsonl");
+        let line = |at: &str, status: &str, detail: &str| format!(r#"{{"ts":"2026-12-12T21:{at}Z","event":"status","status":"{status}","detail":"{detail}"}}"#);
+        let mut lines = vec![r#"{"ts":"2026-12-12T21:35:04Z","event":"start","agent":"claude"}"#.to_string()];
+        let read = |lines: &[String]| {
+            std::fs::write(&file, lines.join("\n") + "\n").unwrap();
+            read_session(&file, "p").unwrap()
+        };
+        assert_eq!(read(&lines).turn_started, None, "no turn before its first prompt");
+        lines.push(line("35:06", "working", "UserPromptSubmit"));
+        lines.push(line("35:11", "working", "PreToolUse"));
+        let first = time::parse_rfc3339("2026-12-12T21:35:06Z");
+        assert_eq!(read(&lines).turn_started, first);
+        // A question mid-turn, answered: the same turn.
+        lines.push(line("35:12", "needs_you", "Allow Bash?"));
+        lines.push(line("35:13", "working", "PostToolUse"));
+        lines.push(line("35:15", "ready", "Stop"));
+        let ended = read(&lines);
+        assert_eq!((ended.turn_started, ended.status.as_deref()), (first, Some("ready")));
+        // You reply: the next turn times from its own prompt.
+        lines.push(line("40:00", "working", "UserPromptSubmit"));
+        assert_eq!(read(&lines).turn_started, time::parse_rfc3339("2026-12-12T21:40:00Z"));
+        // An agent with no prompt hook (Codex): its first `working` after the prompt.
+        lines.push(line("41:00", "ready", "Stop"));
+        lines.push(line("42:00", "working", "turn"));
+        lines.push(line("42:30", "working", "turn"));
+        assert_eq!(read(&lines).turn_started, time::parse_rfc3339("2026-12-12T21:42:00Z"));
+    }
 
     #[test]
     fn a_run_reads_failed_with_its_exit_code_and_completed_only_after_a_clean_end() {

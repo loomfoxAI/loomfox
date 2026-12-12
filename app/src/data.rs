@@ -213,8 +213,47 @@ pub struct DispatchView {
     pub started: u64,
     pub ended: Option<u64>,
     /// Its program may still run: no end, no exit, and the session host hasn't said it's gone.
+    /// Not the same as working: an agent at its prompt after its turn still runs.
     pub live: bool,
     pub session: Option<usage::Session>,
+    /// Its session's own state ([`task_state::of_session`]), None before it has one: what
+    /// [`turn`](Self::turn) reads.
+    pub state: Option<TaskState>,
+    /// Background jobs its agent left running once its turn ended (kept for [`rederive`]).
+    pub open_jobs: Vec<String>,
+}
+
+/// What a bot's run shows in chat of its current turn, from its session's own signals (its
+/// hooks, its transcript and its program), never from its program merely running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Turn {
+    /// Mid-turn since `since` (Unix seconds: the prompt that began it): "Working for 9s" with
+    /// Stop.
+    Working { since: u64 },
+    /// Its agent asks you something: the question, never "Working".
+    Asking,
+    /// Its turn ended (Stop), its program at its prompt or gone: "Worked for 9s", no spinner
+    /// and no Stop.
+    Worked { secs: u64 },
+    /// No turn to tell of: no session yet, or none started.
+    Nothing,
+}
+
+impl DispatchView {
+    /// See [`Turn`]. Working and asking are the task page's rule
+    /// (`task_page::live_shown`): Working or Monitoring works, a question asks, and the rest
+    /// (a finished turn, a stopped, failed or quiet one) doesn't work.
+    pub fn turn(&self) -> Turn {
+        let (Some(session), Some(state)) = (self.session.as_ref(), self.state.as_ref()) else { return Turn::Nothing };
+        let since = session.turn_started;
+        match state {
+            TaskState::Working { .. } | TaskState::Monitoring { .. } if self.live => {
+                Turn::Working { since: since.unwrap_or(session.started.max(self.started)) }
+            },
+            TaskState::NeedsYou { .. } if self.live => Turn::Asking,
+            _ => since.map_or(Turn::Nothing, |since| Turn::Worked { secs: session.last.saturating_sub(since) }),
+        }
+    }
 }
 
 /// A live agent session, from its session file.
@@ -275,6 +314,12 @@ impl RunView {
     /// An agent's program is on it: counted in "N running".
     pub fn running(&self, now: u64) -> bool {
         self.state.face(now).running
+    }
+
+    /// When its current turn began (the prompt that began it), else when its session did:
+    /// what "Working for 2m" counts from.
+    pub fn turn_started(&self) -> u64 {
+        self.session.turn_started.unwrap_or(self.started)
     }
 }
 
@@ -1183,6 +1228,9 @@ fn home(
             let session = sessions.iter().find(|session| session.file == run.session_file).cloned();
             let ended = run.ended.as_deref().and_then(loomfox_core::time::parse_rfc3339);
             let live = ended.is_none() && session.as_ref().is_some_and(|session| !session.exited) && !matches!(liveness(&run.session_file), Liveness::Gone | Liveness::Unreachable);
+            let facts = session.as_ref().map(facts);
+            let open_jobs = facts.as_ref().map(|facts| facts.open_jobs.clone()).unwrap_or_default();
+            let state = facts.map(|facts| task_state::of_session(&facts, app_started, now));
             DispatchView {
                 n: run.n,
                 worker: run.worker.clone(),
@@ -1194,6 +1242,8 @@ fn home(
                 ended: ended.or_else(|| session.as_ref().filter(|session| session.exited).map(|session| session.last)),
                 live,
                 session,
+                state,
+                open_jobs,
             }
         })
         .collect();
@@ -1324,6 +1374,18 @@ pub fn rederive(companies: &mut [CompanyView]) -> bool {
             shown(run.status.is_some(), &run.state, now)
         });
         changed |= company.home.runs.len() != before;
+        // A bot's chat run: its turn as its session tells it now (Stop ends "Working").
+        for run in &mut company.home.dispatches {
+            let Some(session) = run.session.as_ref() else { continue };
+            let liveness = liveness(&session.file);
+            let facts = SessionFacts { session, liveness, open_jobs: run.open_jobs.clone() };
+            let state = Some(task_state::of_session(&facts, app_started, now));
+            let live = run.live && !matches!(liveness, Liveness::Gone | Liveness::Unreachable);
+            if state != run.state || live != run.live {
+                (run.state, run.live) = (state, live);
+                changed = true;
+            }
+        }
         // One whose program is gone keeps its final state until you close it.
         for open in &mut company.home.sessions {
             let liveness = liveness(&open.session.file);
