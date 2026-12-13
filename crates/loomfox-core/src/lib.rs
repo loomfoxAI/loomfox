@@ -198,6 +198,11 @@ impl Company {
                     paused_reason: text("paused_reason").filter(|reason| !reason.is_empty()),
                     kept_paused: table.get("kept_paused").and_then(|v| v.as_bool()).unwrap_or(false),
                     trust_folders: table.get("trust_folders").and_then(|v| v.as_bool()).unwrap_or(false),
+                    trust_projects: table
+                        .get("trust_projects")
+                        .and_then(|v| v.as_array())
+                        .map(|list| list.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                        .unwrap_or_default(),
                     connectors: table
                         .get("connectors")
                         .and_then(|v| v.as_array())
@@ -276,6 +281,9 @@ pub struct Fox {
     /// You let its agent work in the company's channel folders (`trust_folders = true`), at hire
     /// or with Allow: see [`folder_trust`].
     pub trust_folders: bool,
+    /// Projects whose folders you let its agent work in (`trust_projects = ["forge"]`), with
+    /// Allow on a held project run: see `loomfox_host::summon::project_trust`.
+    pub trust_projects: Vec<String>,
     pub connectors: Vec<String>,
     /// `[permissions]`: may ask you to hire foxes (default true).
     pub may_propose_foxes: bool,

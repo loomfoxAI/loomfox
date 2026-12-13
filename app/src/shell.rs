@@ -173,6 +173,8 @@ pub struct Shell {
     skl: pages::skills_library::SkillsUi,
     /// Companies › Bots.
     bots: pages::bots::BotsUi,
+    /// Companies › Tasks.
+    tk: pages::tasks_page::TasksUi,
     updates: organisms::update_card::UpdateState,
     tasks: organisms::tasks::TaskUi,
     /// The right panel's Source control and Checks, and Review changes (code-right).
@@ -364,6 +366,7 @@ impl Shell {
             skills_sheet: organisms::skills_sheet::SkillsSheet::new(cx),
             skl: pages::skills_library::SkillsUi::new(cx),
             bots: pages::bots::BotsUi::new(cx),
+            tk: pages::tasks_page::TasksUi::new(cx),
             tasks: organisms::tasks::TaskUi::new(cx),
             right: organisms::review_changes::RightUi::new(cx),
             projects: organisms::projects::ProjectsUi::new(cx),
@@ -902,9 +905,20 @@ impl Shell {
             let typed = view.downgrade();
             cx.spawn(async move |_, cx| {
                 cx.background_executor().timer(std::time::Duration::from_millis(1500)).await;
-                let _ = typed.update(cx, |view, _| view.paste_text(&text));
+                // Never into the agent's folder-trust prompt (Enter would answer it): the prompt
+                // waits until you have answered it in the tab.
+                let mut waited = 0;
+                while typed.update(cx, |view, _| view.at_trust_prompt()).unwrap_or(false) {
+                    // Not answered in an hour: the prompt isn't typed in at all.
+                    waited += 1;
+                    if waited > 3600 {
+                        return;
+                    }
+                    cx.background_executor().timer(std::time::Duration::from_millis(1000)).await;
+                }
+                let _ = typed.update(cx, |view, _| view.inject_paste(&text));
                 cx.background_executor().timer(std::time::Duration::from_millis(50)).await;
-                let _ = typed.update(cx, |view, _| view.type_text("\r"));
+                let _ = typed.update(cx, |view, _| view.inject_text("\r"));
             })
             .detach();
         }
@@ -1449,6 +1463,8 @@ impl Shell {
         let (kind, arg) = spec.split_once(':').unwrap_or((spec, ""));
         match kind {
             "task" => self.open_task_id(arg, window, cx),
+            // `tasks:<spec>`: the Tasks page in a view (see `show_tasks`).
+            "tasks" => self.show_tasks(arg, cx),
             // `task-activity:<id>`, `task-related:<id>` and `task-browser:<id>` open the task on
             // that tab.
             "task-activity" | "task-related" | "task-browser" => {

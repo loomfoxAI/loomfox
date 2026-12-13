@@ -452,6 +452,61 @@ pub struct CompanyUi {
     pub read_since: u64,
     /// Skill answers in your notes pinned to the top, by post id, newest pin first.
     pub pinned: Vec<String>,
+    /// The Tasks page's view, grouping and filters.
+    pub tasks: TasksOptions,
+}
+
+/// How the Tasks page lays its tasks out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TasksLayout {
+    #[default]
+    Board,
+    List,
+}
+
+/// What the Tasks page groups its tasks by.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TasksGroup {
+    #[default]
+    Status,
+    Bot,
+    Project,
+    Goal,
+}
+
+impl TasksGroup {
+    pub const ALL: [TasksGroup; 4] = [Self::Status, Self::Bot, Self::Project, Self::Goal];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Status => "Status",
+            Self::Bot => "Bot",
+            Self::Project => "Project",
+            Self::Goal => "Goal",
+        }
+    }
+}
+
+/// The Tasks page's view, grouping and filters, kept per company. An empty filter list lets
+/// every task through.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TasksOptions {
+    pub layout: TasksLayout,
+    pub group: TasksGroup,
+    /// Project ids.
+    pub projects: Vec<String>,
+    /// Bot ids (`GOD` for you).
+    pub bots: Vec<String>,
+    /// Goal numbers.
+    pub goals: Vec<u32>,
+    pub labels: Vec<String>,
+    /// Only tasks given to you.
+    pub mine: bool,
+    /// Only tasks that need you.
+    pub needs_you: bool,
+    /// Archived and cancelled tasks are shown too.
+    pub show_hidden: bool,
 }
 
 /// A named, foldable heading over some projects in the sidebar (how the app shows a company,

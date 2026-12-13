@@ -169,6 +169,7 @@ mod tests {
             meta: serde_json::json!({"session": file}),
             input_idle_ms: None,
             last_input_ms: None,
+            at_trust: false,
         }
     }
 

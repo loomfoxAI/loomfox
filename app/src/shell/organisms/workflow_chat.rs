@@ -6,7 +6,7 @@
 
 use std::rc::Rc;
 
-use gpui::{AnyElement, Context, Entity, Focusable, FontWeight, SharedString, StyledText, Window, div, prelude::*, px};
+use gpui::{AnyElement, Context, Entity, Focusable, FontWeight, Window, div, prelude::*, px};
 use loomfox_core::workflow::{self, Workflow};
 use loomfox_core::workflow_chat::{self, Turn};
 
@@ -462,11 +462,7 @@ impl Shell {
                                             this.child(div().text_xs().text_color(brand::apricot()).child("updated the draft"))
                                         }),
                                 )
-                                .child(div().w_full().min_w_0().text_sm().line_height(px(21.0)).child(crate::shell::organisms::selectable_text::text(
-                                    &self.ch.select,
-                                    format!("turn-{ix}"),
-                                    StyledText::new(SharedString::from(turn.text.clone())),
-                                )))
+                                .child(div().w_full().min_w_0().text_sm().line_height(px(21.0)).child(self.chat_text(&format!("turn-{ix}"), &turn.text, self.current_company(), theme, cx)))
                                 .children(chips),
                         ),
                 )

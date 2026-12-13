@@ -508,6 +508,7 @@ mod tests {
             pr: None,
             merges_on_github: false,
             archived: false,
+            labels: Vec::new(),
         };
         company.rows.push(WorktreeRow {
             project: 0,

@@ -106,6 +106,11 @@ pub trait Backend: Send + Sync {
     fn typed(&self, bytes: Vec<u8>) {
         self.input(bytes);
     }
+    /// Input Loomfox sends on its own (a first prompt), not typed by you: never counted as an
+    /// answer to a prompt on screen, and held by a host while its program is at a trust prompt.
+    fn inject(&self, bytes: Vec<u8>) {
+        self.input(bytes);
+    }
     fn resize(&self, size: GridSize);
     fn kill(&self);
 }
@@ -389,6 +394,24 @@ impl Terminal {
             Io::Remote(backend) => backend.typed(bytes),
             local => local.input(bytes),
         }
+    }
+
+    /// Sends `bytes` on Loomfox's behalf, not as your typing ([`Backend::inject`]).
+    pub fn inject(&self, bytes: impl Into<Vec<u8>>) {
+        let bytes = bytes.into();
+        if bytes.is_empty() || self.exit.is_some() {
+            return;
+        }
+        match &self.pty {
+            Io::Remote(backend) => backend.inject(bytes),
+            local => local.input(bytes),
+        }
+    }
+
+    /// [`Self::paste`] on Loomfox's behalf ([`Self::inject`]).
+    pub fn inject_paste(&self, text: &str) {
+        let bracketed = self.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
+        self.inject(paste_bytes(text, bracketed));
     }
 
     /// Pastes `text`, wrapped in bracketed-paste markers when the program asked for them.

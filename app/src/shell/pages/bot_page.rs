@@ -1801,7 +1801,42 @@ impl Shell {
         }
         // What it did: the last thing its agent said, and what its workflow step handed on.
         // A bare hook event name ("SessionStart") says nothing, so only sentences show.
-        let said = session.detail.clone().filter(|detail| detail.trim().contains(' '));
+        let said = crate::shell::molecules::task_state::run_said(session);
+        // A run stopped at its agent's folder-trust question: Allow, or since when it is allowed.
+        // One that exited before saying why: its session log.
+        let trust_stop = session.exited && session.failure().is_some() && session.trust_stop.is_some();
+        let unexplained = !trust_stop && session.failure().is_some_and(|why| why.ends_with("before saying why."));
+        let fox_id = session.fox.clone().unwrap_or_default();
+        let open_ask = trust_stop
+            .then(|| {
+                company.home.approvals.iter().find(|item| {
+                    item.kind == loomfox_core::approval::Kind::Access
+                        && item.status != loomfox_core::approval::Status::Approved
+                        && item.access.as_ref().is_some_and(|ask| ask.fox == fox_id)
+                })
+            })
+            .flatten()
+            .map(|item| item.n);
+        let allowed_line = (trust_stop && open_ask.is_none())
+            .then(|| {
+                let name = company.profile(&fox_id).map(|fox| fox.name.clone()).unwrap_or_else(|| fox_id.clone());
+                let since = company
+                    .home
+                    .approvals
+                    .iter()
+                    .filter(|item| item.kind == loomfox_core::approval::Kind::Access && item.status == loomfox_core::approval::Status::Approved)
+                    .filter(|item| item.access.as_ref().is_some_and(|ask| ask.fox == fox_id))
+                    .filter_map(|item| item.decided_at.as_deref().and_then(loomfox_core::time::parse_rfc3339))
+                    .max();
+                let allowed = company.profile(&fox_id).is_some_and(|fox| fox.trust_folders) || since.is_some();
+                allowed.then(|| match since {
+                    Some(at) => format!("Allowed since {}; {name} can work here now.", crate::shell::pages::approval_detail::clock(at, now)),
+                    None => format!("Allowed; {name} can work here now."),
+                })
+            })
+            .flatten();
+        let company_path = company.path.clone();
+        let log = session.file.clone();
         let handed = flow.map(|flow| flow.step.report.trim().to_string()).filter(|report| !report.is_empty());
         let task_link = session
             .task
@@ -1813,6 +1848,21 @@ impl Shell {
             .flex()
             .items_center()
             .gap_2()
+            .when_some(open_ask, |this, n| {
+                let company_path = company_path.clone();
+                this.child(probed(
+                    "worker-run-allow",
+                    Button::new("worker-run-allow", "Allow folder").on_click(cx.listener(move |this, _, _, cx| {
+                        this.decide_in(company_path.clone(), n, loomfox_core::approval::Status::Approved, None, cx)
+                    })),
+                ))
+            })
+            .when(unexplained, |this| {
+                this.child(probed(
+                    "worker-run-log",
+                    outline("worker-run-log", "Open session log").on_click(move |_, _, cx| cx.reveal_path(&log)),
+                ))
+            })
             .when_some(workflow, |this, workflow| {
                 this.child(probed(
                     "worker-run-workflow",
@@ -1872,7 +1922,8 @@ impl Shell {
                 .gap_3()
                 .children(steps)
                 .child(div().text_sm().text_color(theme.muted_foreground).child(facts.join(" · ")))
-                .when_some(said, |this, said| this.child(div().text_sm().child(said)))
+                .when_some(said, |this, said| this.child(crate::shell::templates::companies::probed_wide("worker-run-said", div().text_sm().child(said))))
+                .when_some(allowed_line, |this, line| this.child(div().text_sm().text_color(theme.muted_foreground).child(line)))
                 .when_some(handed, |this, handed| {
                     this.child(div().text_sm().text_color(theme.muted_foreground).child(format!("Handed on: {handed}")))
                 })

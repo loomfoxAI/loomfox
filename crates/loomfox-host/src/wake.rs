@@ -119,6 +119,11 @@ pub fn may_type_after(info: &Info, turn: Turn, interrupting: bool, quiet: Durati
     if info.exited.is_some() {
         return Err("the session has ended");
     }
+    // At its agent's folder-trust prompt (the host says so): Enter would answer it, and only you
+    // do. The same gate as the host's own hold on typed input there.
+    if info.at_trust {
+        return Err("the agent asks you to trust its folder");
+    }
     // Asking you something, or saying nothing: never typed over, interrupt or not.
     match turn.status {
         None => return Err("can't tell what the agent is doing"),
@@ -369,6 +374,7 @@ mod tests {
             meta: json!({}),
             input_idle_ms: idle,
             last_input_ms: Some(0),
+            at_trust: false,
         }
     }
 
@@ -467,6 +473,8 @@ mod tests {
         assert_eq!(may_type(&info(Some(5_000)), turn(SessionStatus::Working, 1_000), true), Ok(()));
         assert!(may_type(&info(Some(500)), turn(SessionStatus::Working, 1_000), true).is_err());
         assert!(may_type(&Info { exited: Some(None), ..info(Some(5_000)) }, ready, false).is_err());
+        // At the folder-trust prompt nothing is typed, not even to interrupt.
+        assert!(may_type(&Info { at_trust: true, ..info(Some(5_000)) }, ready, true).is_err());
         // A tab's retry waits longer for the keys to go quiet.
         assert!(may_type_after(&info(Some(5_000)), ready, false, RETRY_QUIET).is_err());
         assert_eq!(may_type_after(&info(Some(31_000)), ready, false, RETRY_QUIET), Ok(()));
