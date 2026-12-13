@@ -158,7 +158,12 @@ impl Shell {
             let asked = at(&ask.created);
             // A decided one shows in the turn it let start; one waiting in the turn it came in.
             let placed = match ask.status {
-                Status::Pending | Status::Snoozed => turn_of(&access.fox, asked),
+                // A waiting one sits in a turn only while that turn is live (a session stopped at
+                // the prompt); a run held before it started has no turn, so it stands alone.
+                Status::Pending | Status::Snoozed => turn_of(&access.fox, asked).filter(|k| {
+                    let turn = &turns[*k];
+                    turn.turn + 1 == traces[turn.run].turns.len() && matches!(views[turn.run].turn(), Turn::Working { .. } | Turn::Asking)
+                }),
                 _ => starts
                     .get(&access.fox)
                     .and_then(|list| list.iter().find(|(start, _)| *start >= asked).map(|(_, k)| *k))
@@ -175,11 +180,12 @@ impl Shell {
         // Your message before the turn it began, at the same second.
         entries.sort_by_key(|(when, entry)| (*when, !matches!(entry, Entry::Yours(_))));
 
-        let latest_turn = entries.iter().rev().find_map(|(_, entry)| match entry {
+        // The newest turn shows its steps, unless you wrote after it: then it folds like the rest.
+        let latest_turn = entries.iter().rev().take_while(|(_, entry)| !matches!(entry, Entry::Yours(_))).find_map(|(_, entry)| match entry {
             Entry::Turn(k) => Some(*k),
             _ => None,
         });
-        let last_bot = entries.iter().rposition(|(_, entry)| matches!(entry, Entry::Turn(_) | Entry::Said(_)));
+        let last_bot = entries.iter().rposition(|(_, entry)| matches!(entry, Entry::Turn(_) | Entry::Said(_) | Entry::Ask(_)));
         let keys: Vec<String> = entries
             .iter()
             .filter_map(|(_, entry)| match entry {
@@ -297,7 +303,8 @@ impl Shell {
         let mut body: Vec<AnyElement> = Vec::new();
         let rows = |this: &Self, cx: &mut Context<Self>| this.turn_rows(company, data, turn, trace, view, asks, running, &key, now, theme, cx);
         if running || latest {
-            body.extend(rows(self, cx));
+            // Its rows sit 28px apart, with no gap; the answer stands off them.
+            body.push(div().flex().flex_col().children(rows(self, cx)).into_any_element());
         } else {
             let steps = model::steps(items.iter().copied());
             let thought = items.iter().find_map(|item| match item {
@@ -390,7 +397,8 @@ impl Shell {
                     }
                     let title = model::group_title(trace, turn.turn, step, state == State::Running);
                     let count = crate::shell::templates::companies::plural(model::steps(members.iter().copied()), "step", "steps");
-                    let open = self.ai_open(&group_key, matches!(state, State::Running | State::Failed));
+                    // Open while its turn runs (its steps are the news), or when one failed.
+                    let open = self.ai_open(&group_key, running || state == State::Failed);
                     let mark = self.ai_mark(&group_key, state, LIST, theme, cx);
                     let mut shown = vec![self.ai_line(&group_key, true, open, mark, state, words(title, None, Some(count)), false, cx)];
                     if open {
@@ -452,7 +460,7 @@ impl Shell {
                     .text_size(px(12.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(brand::fox_orange())
-                    .child(icon(CIRCLE_DOT).size(px(12.0)))
+                    .child(icon(CIRCLE_DOT).size(px(12.0)).text_color(brand::fox_orange()))
                     .child("Nothing runs until you answer. Also in Needs you.")
                     .into_any_element();
                 let _ = theme;
@@ -567,6 +575,23 @@ impl Shell {
         let sent = loomfox_core::time::parse_rfc3339(&message.ts)?;
         let ok: gpui::Hsla = gpui::rgb(0xAAA9AD).into();
         let still = |glyph: &'static [u8], color: gpui::Hsla| icon(glyph).size(px(12.0)).text_color(color).into_any_element();
+        // Still working on it: a word it said on the way is not yet the answer.
+        let newest = !data.chat[ix + 1..].iter().any(|other| other.by == GOD);
+        let taken = data
+            .runs
+            .iter()
+            .filter(|run| matches!(run.session.status.as_deref(), Some("working")) && !run.session.exited)
+            .filter_map(|run| run.session.turn_started)
+            .filter(|at| *at + 2 >= sent)
+            .max();
+        if newest
+            && self.tp.sent.as_ref().is_none_or(|sent_now| sent_now.task != data.task.key || sent_now.at + 2 < sent)
+            && let Some(got) = taken
+        {
+            let fox = data.task.fox.clone().unwrap_or_default();
+            let name = company.profile(&fox).map(|fox| fox.name.clone()).unwrap_or(fox);
+            return Some(ai::delivery_line(still(CHECK, ok), format!("{name} got your message · {}", clock(got, now)), ok));
+        }
         // Answered: the first bot message after it.
         if let Some(answer) = data.chat[ix + 1..].iter().find(|other| other.by != GOD).and_then(|other| loomfox_core::time::parse_rfc3339(&other.ts))
             && let Some(words) = model::answered_words(sent, answer)
@@ -774,7 +799,7 @@ impl Shell {
         probed(
             name.to_string(),
             ai::pill(name.to_string(), if done { "Copied" } else { label }, false, false)
-                .child(icon(if done { CIRCLE_CHECK } else { glyph }).size(px(14.0)))
+                .child(icon(if done { CIRCLE_CHECK } else { glyph }).size(px(14.0)).text_color(gpui::rgb(0xE8E7EA)))
                 .flex_row_reverse()
                 .on_click(cx.listener(move |_, _, _, cx| {
                     cx.stop_propagation();

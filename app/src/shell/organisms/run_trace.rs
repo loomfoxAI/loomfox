@@ -149,7 +149,7 @@ pub(in crate::shell) fn copy_button<V: 'static>(name: String, label: &'static st
             .text_color(theme.muted_foreground)
             .cursor_pointer()
             .hover(|this| this.text_color(theme.foreground))
-            .child(icon(if shown == label { COPY } else { CIRCLE_CHECK }).size(px(13.0)))
+            .child(icon(if shown == label { COPY } else { CIRCLE_CHECK }).size(px(13.0)).text_color(theme.muted_foreground))
             .child(shown)
             .on_click(cx.listener(move |_, _, _, cx| {
                 cx.stop_propagation();

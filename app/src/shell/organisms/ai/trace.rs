@@ -95,7 +95,8 @@ fn chevron(key: &str, more: bool, open: bool, cx: &App) -> AnyElement {
     }
     let turned = TURNED.with(|turned| turned.borrow().get(key).copied()).filter(|at| at.elapsed() < TURN);
     let (from, to) = if open { (0.0, 0.25) } else { (0.25, 0.0) };
-    let mark = icon(CHEVRON_RIGHT).size(px(14.0));
+    // An svg takes no colour from its parent.
+    let mark = icon(CHEVRON_RIGHT).size(px(14.0)).text_color(dim());
     let mark = match turned.filter(|_| !motion::reduced(cx)) {
         Some(at) => {
             // A new id per turn, so each click plays once.
@@ -243,8 +244,11 @@ pub(in crate::shell) fn rise_in(key: &str, since: Option<Instant>, element: AnyE
 
 /// A 28px round ghost button with a 16px icon (wrap it in [`tip`] for its tooltip).
 pub(in crate::shell) fn icon_button(id: String, glyph: &'static [u8], on: bool) -> gpui::Stateful<gpui::Div> {
+    // An svg takes no colour from its parent: it lights up through the button's group.
+    let group = SharedString::from(format!("{id}-btn"));
     div()
         .id(SharedString::from(id))
+        .group(group.clone())
         .flex_none()
         .size(px(28.0))
         .rounded_full()
@@ -255,7 +259,7 @@ pub(in crate::shell) fn icon_button(id: String, glyph: &'static [u8], on: bool) 
         .text_color(if on { brand::cream() } else { dim() })
         .hover(|this| this.bg(muted_fill()).text_color(gpui::rgb(0xF6F5F4)))
         .active(|this| this.top(px(1.0)))
-        .child(icon(glyph).size(px(16.0)))
+        .child(icon(glyph).size(px(16.0)).text_color(if on { brand::cream() } else { dim() }).group_hover(group, |this| this.text_color(gpui::rgb(0xF6F5F4))))
 }
 
 /// `trigger` with its tooltip.

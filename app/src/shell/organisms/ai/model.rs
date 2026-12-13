@@ -43,8 +43,9 @@ pub(in crate::shell) enum Row {
     Group { step: usize, items: Vec<usize> },
 }
 
-/// Turn `turn`'s rows in order: items in a row done during the same plan step fold under that
-/// step; the rest stand alone. Without a plan, every item stands alone.
+/// Turn `turn`'s rows in order: two or more items in a row done during the same plan step fold
+/// under that step; the rest stand alone (a step with one item is that item's row). Without a
+/// plan, every item stands alone.
 pub(in crate::shell) fn rows(trace: &Trace, turn: usize) -> Vec<Row> {
     let plan = trace.turn_plan(turn).map(<[_]>::len).unwrap_or(0);
     let mut out: Vec<Row> = Vec::new();
@@ -60,7 +61,12 @@ pub(in crate::shell) fn rows(trace: &Trace, turn: usize) -> Vec<Row> {
             None => out.push(Row::Item(ix)),
         }
     }
-    out
+    out.into_iter()
+        .map(|row| match row {
+            Row::Group { items, .. } if items.len() == 1 => Row::Item(items[0]),
+            row => row,
+        })
+        .collect()
 }
 
 /// What one item counts for in "N steps": a call that ran (a command, a page used), and each
@@ -360,7 +366,8 @@ mod tests {
         );
         let rows = rows(&t, 1);
         // The plan row itself is item 0: drawn only as its groups.
-        assert_eq!(rows, [Row::Item(2), Row::Group { step: 0, items: vec![3, 4] }, Row::Group { step: 1, items: vec![5] }]);
+        // A step with one item is that item's own row.
+        assert_eq!(rows, [Row::Item(2), Row::Group { step: 0, items: vec![3, 4] }, Row::Item(5)]);
         assert_eq!(group_title(&t, 1, 0, true), "Set up a clean clone");
         assert_eq!(group_title(&t, 1, 1, true), "Running the tests");
         assert_eq!(group_title(&t, 1, 1, false), "Run the tests");
