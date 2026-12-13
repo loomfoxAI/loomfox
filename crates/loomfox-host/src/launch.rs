@@ -66,7 +66,13 @@ pub fn resume_args(caps: &Caps, recorded: &[String], conversation: Option<&str>)
         }
         args.push(arg.clone());
     }
-    let Some(id) = conversation.filter(|id| !id.is_empty()) else {
+    let Some(id) = conversation.filter(|id| {
+        let valid = loomfox_core::agents::valid_conversation_id(id);
+        if !valid && !id.is_empty() {
+            eprintln!("loomfox: not resuming: the conversation id isn't a plain token");
+        }
+        valid
+    }) else {
         return (args, false);
     };
     match caps.resume {
@@ -481,6 +487,8 @@ mod tests {
         assert_eq!(resume_args(&agents::CLAUDE, &recorded, None), (fresh, false), "never the id of a conversation that exists");
         let codex: Vec<String> = ["-m", "gpt-6"].map(String::from).to_vec();
         assert_eq!(resume_args(&agents::CODEX, &codex, Some("t-1")), (["resume", "t-1", "-m", "gpt-6"].map(String::from).to_vec(), true));
+        let (fresh_args, resumed) = resume_args(&agents::CLAUDE, &recorded, Some("--dangerously-skip-permissions"));
+        assert!(!resumed && !fresh_args.iter().any(|arg| arg == "--resume" || arg.starts_with("--dangerously")), "{fresh_args:?}");
         assert_eq!(resume_args(&agents::NONE, &codex, Some("t-1")), (codex.clone(), false), "an agent that can't resume starts fresh");
         assert_eq!(resume_args(&agents::CURSOR, &codex, None), (codex, false), "nor one whose id isn't known");
         let id = new_conversation_id();
