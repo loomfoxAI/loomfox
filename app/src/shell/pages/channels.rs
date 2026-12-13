@@ -3987,7 +3987,7 @@ impl Shell {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
                         this.open_task_id(&open, window, cx);
-                        this.tp.panel = true;
+                        this.set_task_panel(true, cx);
                         this.tp.panel_tab = crate::shell::pages::task_page::PanelTab::Files;
                         cx.notify();
                     })),
