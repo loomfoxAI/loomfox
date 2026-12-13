@@ -15,6 +15,7 @@
 //! pr = 12                    # its pull request, once opened
 //! goal = 1                    # the company goal it serves
 //! parent = "KTS-1"            # the task it was split from
+//! subtasks = ["KTS-5", "KTS-4"] # the order its sub-tasks show in (others follow by number)
 //! deps = ["KTS-2"]            # tasks it waits for (blocked by)
 //! labels = ["shop", "copy"]
 //! reviewer = "reed"         # who reviews it before you
@@ -127,6 +128,9 @@ struct Meta {
     goal: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     parent: Option<String>,
+    /// The order its sub-tasks show in, by short id; sub-tasks not named follow by number.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    subtasks: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     deps: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -733,6 +737,88 @@ pub fn set_deps(project: &Project, task: &Task, deps: &[String]) -> Result<Task,
     update(project, task, |meta| meta.deps = deps)
 }
 
+/// Makes the task a sub-task of `parent` (a short id), or of nothing: "Remove from KTS-1"
+/// unlinks it and keeps the task. A task can't be its own parent.
+pub fn set_parent(project: &Project, task: &Task, parent: Option<&str>) -> Result<Task, String> {
+    let parent = parent.map(str::trim).filter(|parent| !parent.is_empty()).map(str::to_string);
+    if parent.is_some() && parent == task.id {
+        return Err("A task can't be its own sub-task.".into());
+    }
+    update(project, task, |meta| meta.parent = parent)
+}
+
+/// The order the task's sub-tasks were last put in, by short id (read from its file; empty when
+/// never reordered). [`ordered_subtasks`] applies it.
+pub fn subtask_order(task: &Task) -> Vec<String> {
+    task.file.as_deref().and_then(crate::read_regular).as_deref().and_then(parse_file).map(|(meta, _)| meta.subtasks).unwrap_or_default()
+}
+
+/// Keeps `order` (short ids) as the order the task's sub-tasks show in.
+pub fn set_subtask_order(project: &Project, task: &Task, order: &[String]) -> Result<Task, String> {
+    let mut kept: Vec<String> = Vec::new();
+    for id in order.iter().map(|id| id.trim()).filter(|id| !id.is_empty()) {
+        if !kept.iter().any(|seen| seen == id) {
+            kept.push(id.to_string());
+        }
+    }
+    update(project, task, |meta| meta.subtasks = kept)
+}
+
+/// `children` (each with its short id and number) in the order `order` names, the rest after
+/// them by number: a sub-task made elsewhere (`loomfox task create --parent`) still shows.
+pub fn ordered_subtasks<T>(order: &[String], mut children: Vec<T>, id_of: impl Fn(&T) -> (Option<&str>, Option<u32>)) -> Vec<T> {
+    children.sort_by_key(|child| {
+        let (id, n) = id_of(child);
+        let at = id.and_then(|id| order.iter().position(|each| each == id));
+        (at.is_none(), at.unwrap_or(0), n.unwrap_or(u32::MAX))
+    });
+    children
+}
+
+/// `ids` with `id` moved one place up (`up`) or down; unchanged at an end or when absent.
+pub fn moved(ids: &[String], id: &str, up: bool) -> Vec<String> {
+    let mut ids = ids.to_vec();
+    if let Some(at) = ids.iter().position(|each| each == id) {
+        let to = if up { at.checked_sub(1) } else { (at + 1 < ids.len()).then_some(at + 1) };
+        if let Some(to) = to {
+            ids.swap(at, to);
+        }
+    }
+    ids
+}
+
+/// The items of the description's lists (`-`, `*`, `+` or `1.`, top level, outside code
+/// blocks), as plain text without inline code marks or a checkbox: what "Make one from each"
+/// turns into sub-tasks. Empty when the description has no list.
+pub fn list_items(body: &str) -> Vec<String> {
+    let mut fenced = false;
+    let mut items = Vec::new();
+    for line in body.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            fenced = !fenced;
+            continue;
+        }
+        // Top level only: a nested item is part of the one above it.
+        if fenced || line.len() - trimmed.len() > 1 {
+            continue;
+        }
+        let rest = trimmed.strip_prefix(['-', '*', '+']).and_then(|rest| rest.strip_prefix(' ')).or_else(|| {
+            let digits = trimmed.len() - trimmed.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+            (digits > 0).then(|| trimmed[digits..].strip_prefix(['.', ')'])).flatten()?.strip_prefix(' ')
+        });
+        let Some(rest) = rest else { continue };
+        let rest = rest.trim_start();
+        let rest = ["[ ]", "[x]", "[X]"].iter().find_map(|mark| rest.strip_prefix(mark)).unwrap_or(rest);
+        let text: String = rest.replace('`', "").split_whitespace().collect::<Vec<_>>().join(" ");
+        // A rule (`---`, `***`) isn't an item.
+        if !text.is_empty() && !text.chars().all(|c| matches!(c, '-' | '*' | '_')) {
+            items.push(text);
+        }
+    }
+    items
+}
+
 /// Marks the task blocked on `blocked` (`by`: `you`, a fox id or a task id), or clears it.
 pub fn set_blocked(project: &Project, task: &Task, blocked: Option<Blocked>) -> Result<Task, String> {
     let blocked = blocked
@@ -1244,6 +1330,49 @@ pub(crate) mod tests {
         assert!(std::fs::read_to_string(company.join("company.toml")).unwrap().starts_with("prefix = \"KTS\""));
         let events = crate::activity::recent(&company, 5);
         assert_eq!((events[0].verb.as_str(), events[0].task.as_deref()), ("created", Some("KTS-2")));
+    }
+
+    #[test]
+    fn a_sub_task_is_unlinked_and_its_order_kept_on_the_parent() {
+        let (_dir, project) = setup();
+        let parent = create(&project, &NewTask { title: "Parent".into(), ..NewTask::default() }).unwrap();
+        let new = |title: &str| NewTask { title: title.into(), parent: parent.id.clone(), ..NewTask::default() };
+        let one = create(&project, &new("One")).unwrap();
+        let two = create(&project, &new("Two")).unwrap();
+        let three = create(&project, &new("Three")).unwrap();
+        assert!(subtask_order(&parent).is_empty(), "never reordered");
+        let ids = |tasks: &[&Task]| tasks.iter().map(|task| task.id.clone().unwrap()).collect::<Vec<_>>();
+        let order = moved(&ids(&[&one, &two, &three]), "KTS-4", true);
+        assert_eq!(order, vec!["KTS-2", "KTS-4", "KTS-3"]);
+        let parent = set_subtask_order(&project, &parent, &[order, vec!["KTS-2".into(), " ".into()]].concat()).unwrap();
+        assert_eq!(subtask_order(&parent), vec!["KTS-2", "KTS-4", "KTS-3"], "kept once each, blanks dropped");
+        let four = create(&project, &new("Four (from the command)")).unwrap();
+        let children = list(&project, &[], &|id| id.to_string()).into_iter().filter(|task| task.parent == parent.id).collect::<Vec<_>>();
+        let shown = ordered_subtasks(&subtask_order(&parent), children, |task| (task.id.as_deref(), task.n));
+        assert_eq!(shown.iter().map(|task| task.title.as_str()).collect::<Vec<_>>(), vec!["One", "Three", "Two", "Four (from the command)"]);
+        // Remove from the parent: the task stays, unlinked.
+        let gone = set_parent(&project, &two, None).unwrap();
+        assert_eq!((gone.parent, gone.status), (None, TaskStatus::Todo));
+        assert!(get(&project, &[], &two.key).is_ok(), "nothing is deleted");
+        assert!(set_parent(&project, &four, four.id.as_deref()).is_err(), "not its own parent");
+        assert_eq!(moved(&["a".to_string()], "a", true), vec!["a"], "an end stays");
+        assert_eq!(moved(&["a".to_string(), "b".to_string()], "a", false), vec!["b", "a"]);
+    }
+
+    #[test]
+    fn list_items_are_the_descriptions_top_level_list() {
+        let body = "Write a PR-readiness checklist for `0xtlt/forge`.\n\n- Read `CONTRIBUTING.md` and the last 20 merged outside PRs\n- List what reviewers asked for most\n  - nested, part of the one above\n* Write it up as `docs/pr-checklist.md`\n1. Open it as a draft PR against `main`\n\n```\n- not an item\n```\n---\n**Done when** a maintainer could hand it over.";
+        assert_eq!(
+            list_items(body),
+            vec![
+                "Read CONTRIBUTING.md and the last 20 merged outside PRs",
+                "List what reviewers asked for most",
+                "Write it up as docs/pr-checklist.md",
+                "Open it as a draft PR against main",
+            ]
+        );
+        assert_eq!(list_items("- [ ] Ship it\n- [x] Plan it"), vec!["Ship it", "Plan it"]);
+        assert!(list_items("No list here.\n\nJust words, -not a list, and 3.5 hours.").is_empty());
     }
 
     #[test]

@@ -486,15 +486,33 @@ impl Shell {
         cx: &mut Context<Self>,
         done: impl FnOnce(&mut Self, String, &crate::host::decided::Reached) + 'static,
     ) {
-        let name = reach.fox.as_deref().and_then(|id| company.foxes().into_iter().find(|fox| fox.id == id)).map(|fox| fox.name).unwrap_or_else(|| "The bot".into());
         let pick = reach.fox.as_deref().map(|fox| self.pick_of(fox)).unwrap_or_default();
+        self.reach_bot_on(company, reach, None, pick, cx, done);
+    }
+
+    /// [`Self::reach_bot`] with the run it wakes started on `agent` (a session's own agent, when
+    /// it resumes one), else the bot's, with `pick`'s model and effort.
+    pub(in crate::shell) fn reach_bot_on(
+        &mut self,
+        company: loomfox_core::Company,
+        reach: loomfox_core::decided::Reach,
+        agent: Option<loomfox_agents::catalog::AgentSpec>,
+        pick: crate::shell::organisms::dm_model::Pick,
+        cx: &mut Context<Self>,
+        done: impl FnOnce(&mut Self, String, &crate::host::decided::Reached) + 'static,
+    ) {
+        let name = reach.fox.as_deref().and_then(|id| company.foxes().into_iter().find(|fox| fox.id == id)).map(|fox| fox.name).unwrap_or_else(|| "The bot".into());
         let job = cx.background_executor().spawn(async move {
             let host = || crate::host::shared().ok_or_else(|| "the session host isn't running".to_string());
             let globe = loomfox_core::worker::globe_of(&company.path).unwrap_or_default();
             let claude_json = loomfox_core::folder_trust::user_claude_json().unwrap_or_default();
             crate::host::decided::reach(host, crate::host::dir().as_deref(), &claude_json, &company, reach, |worker| {
                 // A run this wakes starts with the model and effort picked in the box.
-                crate::host::summon::agent_for(&globe, &company, worker).map(|mut spec| {
+                let spec = match &agent {
+                    Some(spec) => Ok(spec.clone()),
+                    None => crate::host::summon::agent_for(&globe, &company, worker),
+                };
+                spec.map(|mut spec| {
                     crate::shell::organisms::dm_model::apply_pick(&mut spec, &pick);
                     spec
                 })

@@ -108,7 +108,7 @@ pub enum Item {
         ask: Option<Ask>,
         /// What a test command's output says ([`crate::test_output`]), when it is a runner's.
         tests: Option<crate::test_output::Run>,
-        /// Its whole result's text (the last [`LOG_LINES`] lines at most), for Copy log; `output`
+        /// Its whole result's text (its first and last [`LOG_LINES`] lines at most), for Copy log; `output`
         /// keeps only what the row shows.
         log: Option<Box<str>>,
         /// Its exit code, when its result says one.
@@ -125,8 +125,9 @@ pub enum Item {
 /// A command's output keeps at most this many lines, its last.
 pub const OUTPUT_LINES: usize = 12;
 
-/// A command's copied log keeps at most this many lines, its last.
-pub const LOG_LINES: usize = 2000;
+/// A command's copied log keeps at most this many lines from each end, with a line saying how
+/// many were cut between them ([`ends`]): a bug report needs how it began and how it ended.
+pub const LOG_LINES: usize = 200;
 
 impl Item {
     /// Whether the row shows what is under it at first: done work folds, running and failed work
@@ -287,9 +288,15 @@ pub struct Trace {
     /// at least one.
     pub turns: Vec<u64>,
     pub context: Option<ContextUse>,
+    /// The model the agent last ran with, as its records name it (Claude Code's replies, Codex's
+    /// turn context), even before any usage was reported.
+    pub model: Option<String>,
     /// When the agent's first and last records were written (Unix seconds).
     pub first: Option<u64>,
     pub last: Option<u64>,
+    /// A command's whole text by its call's id, when its row shows less (its first line, cut at
+    /// 400 characters): what Copy log gives.
+    pub commands: HashMap<String, String>,
 }
 
 /// Gives every item without one its [`Meta`] (`at`, `turn`, `step`), opening a first turn at `at`
@@ -504,7 +511,7 @@ pub fn read(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool) -> Trace 
                                 *ask = Some(Ask::Approved);
                             }
                             *shown = (!denied).then(|| last_lines(&output, OUTPUT_LINES)).filter(|text| !text.trim().is_empty());
-                            *log = (!denied).then(|| last_lines(&output, LOG_LINES)).filter(|text| !text.trim().is_empty()).map(String::into_boxed_str);
+                            *log = (!denied).then(|| ends(&output, LOG_LINES)).filter(|text| !text.trim().is_empty()).map(String::into_boxed_str);
                             *exit = exit_code(&output);
                             // Read from the whole output: the shown lines are only its last.
                             *tests = (tool == "Bash" && !denied).then(|| crate::test_output::parse(&output)).flatten();
@@ -535,6 +542,9 @@ pub fn read(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool) -> Trace 
             Some("assistant") => {
                 waiting_on_agent = false;
                 answered = true;
+                if let Some(model) = value.pointer("/message/model").and_then(Value::as_str).filter(|model| !model.is_empty() && *model != "<synthetic>") {
+                    trace.model = Some(model.to_string());
+                }
                 if let Some(usage) = value.pointer("/message/usage") {
                     let model = value.pointer("/message/model").and_then(Value::as_str).unwrap_or_default();
                     if !model.is_empty() && model != "<synthetic>" {
@@ -604,6 +614,11 @@ pub fn read(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool) -> Trace 
                                 continue;
                             }
                             let target = target(&tool, input);
+                            if tool == "Bash"
+                                && let Some(whole) = text_of(input, "command").filter(|whole| *whole != target)
+                            {
+                                trace.commands.insert(id.clone(), whole.to_string());
+                            }
                             if tool == "WebSearch" {
                                 // Its row is the sources; what it found joins them with its result.
                                 if sources_at.is_none() {
@@ -913,6 +928,7 @@ pub fn read_codex(text: &str, live: bool) -> Option<Trace> {
                 known = true;
                 if let Some(name) = payload.get("model").and_then(Value::as_str) {
                     model = name.to_string();
+                    trace.model = Some(model.clone()).filter(|model| !model.is_empty());
                 }
             },
             "event_msg" if what == Some("token_count") => {
@@ -1062,7 +1078,7 @@ pub fn read_codex(text: &str, live: bool) -> Option<Trace> {
                                 *secs = took.or(at.map(|at| at.saturating_sub(asked_at)));
                                 *state = if failed { State::Failed } else { State::Done };
                                 *shown = Some(last_lines(&output, OUTPUT_LINES)).filter(|text| !text.trim().is_empty());
-                                *log = Some(last_lines(&output, LOG_LINES)).filter(|text| !text.trim().is_empty()).map(String::into_boxed_str);
+                                *log = Some(ends(&output, LOG_LINES)).filter(|text| !text.trim().is_empty()).map(String::into_boxed_str);
                                 *code = exit.and_then(|code| i32::try_from(code).ok());
                                 *tests = (tool == "Bash").then(|| crate::test_output::parse(&output)).flatten();
                             },
@@ -1161,6 +1177,19 @@ fn exit_code(output: &str) -> Option<i32> {
 }
 
 /// The last `n` lines of `text`, without trailing blank lines.
+/// `text`'s first and last `n` lines, with "… N lines cut …" between them when there were more.
+pub fn ends(text: &str, n: usize) -> String {
+    let lines: Vec<&str> = text.trim_end().lines().collect();
+    if lines.len() <= 2 * n {
+        return lines.join("\n");
+    }
+    let cut = lines.len() - 2 * n;
+    let mut out: Vec<String> = lines[..n].iter().map(|line| line.to_string()).collect();
+    out.push(format!("… {cut} lines cut …"));
+    out.extend(lines[lines.len() - n..].iter().map(|line| line.to_string()));
+    out.join("\n")
+}
+
 fn last_lines(text: &str, n: usize) -> String {
     let lines: Vec<&str> = text.trim_end().lines().collect();
     lines[lines.len().saturating_sub(n)..].join("\n")
@@ -1279,6 +1308,7 @@ mod tests {
             result(90, "t2", "ok", false),
         ]);
         let trace = read(&text, &[], false);
+        assert_eq!(trace.model.as_deref(), Some("claude-sonnet-4-5"), "the model its replies name");
         assert_eq!(trace.turns, vec![trace.turns[0], trace.turns[0] + 60]);
         assert_eq!(trace.meta.len(), trace.items.len());
         let turn = |n: usize| trace.turn_items(n).map(|(_, item, _)| item.log().lines().next().unwrap_or_default().to_string()).collect::<Vec<_>>();
@@ -1409,6 +1439,27 @@ mod tests {
     fn a_run_that_ended_mid_command_stopped_it() {
         let text = lines(&[prompt(0, "go"), bash(2, "t1", "sleep 100")]);
         assert_eq!(read(&text, &[], false).items[0].state(), State::Stopped);
+    }
+
+    #[test]
+    fn a_copied_log_keeps_both_ends_of_a_long_output_and_says_what_it_cut() {
+        let long: Vec<String> = (1..=1000).map(|n| format!("line {n}")).collect();
+        let text = lines(&[bash(0, "t1", "cargo test"), result(1, "t1", &long.join("\n"), true)]);
+        let Item::Call { log: Some(log), .. } = &read(&text, &[], false).items[0] else { panic!() };
+        let kept: Vec<&str> = log.lines().collect();
+        assert_eq!(kept.len(), 2 * LOG_LINES + 1);
+        assert_eq!((kept[0], kept[LOG_LINES], kept[2 * LOG_LINES]), ("line 1", "… 600 lines cut …", "line 1000"));
+        assert_eq!(ends("a\nb", 200), "a\nb", "a short one is kept whole");
+    }
+
+    #[test]
+    fn a_command_its_row_shortens_keeps_its_whole_text_for_copy() {
+        let text = lines(&[bash(0, "t1", "cat > notes.md <<'EOF'\nhello\nEOF"), result(1, "t1", "", false), bash(2, "t2", "ls")]);
+        let trace = read(&text, &[], false);
+        let Item::Call { target, .. } = &trace.items[0] else { panic!() };
+        assert_eq!(target, "cat > notes.md <<'EOF'");
+        assert_eq!(trace.commands.get("t1").map(String::as_str), Some("cat > notes.md <<'EOF'\nhello\nEOF"));
+        assert!(!trace.commands.contains_key("t2"), "a one-line command is its row");
     }
 
     #[test]
@@ -1616,6 +1667,7 @@ More text."#;
             codex(12, "brand_new_record", json!({"y": 2})),
         ]);
         let trace = read_codex(&lines(&text), false).expect("a rollout");
+        assert_eq!(trace.model.as_deref(), Some("gpt-made-up"), "the model its turn context names, with no usage yet");
         assert!(matches!(&trace.items[0], Item::Thinking { secs: Some(3), text, state: State::Done } if text == "**Plan** the cards first"));
         assert_eq!(trace.progress(), Some((1, 2, Some(2))));
         assert!(matches!(&trace.items[2], Item::Files { verb: FilesVerb::Edit, targets, state: State::Done } if *targets == ["src/cards.rs", "src/refund.rs"]));

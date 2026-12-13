@@ -45,6 +45,19 @@ pub struct Turn {
     /// full paths, so the prompt can name them).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<PathBuf>,
+    /// The agent that wrote this answer (an agent id), when Loomfox knows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// The model it was asked to use (`""`: the agent's own default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+/// Which agent and model wrote an answer, as a [`Turn`] keeps them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WrittenBy {
+    pub agent: String,
+    pub model: String,
 }
 
 impl Turn {
@@ -338,18 +351,25 @@ pub fn chat_prompt(company: &str, name: &str, turns: &[Turn]) -> String {
 }
 
 /// Writes a worker's plain answer down (see [`chat_prompt`]); an empty one is an error.
-pub fn answer_text(company: &Path, fox: &str, reply: &str) -> Result<Turn, String> {
+pub fn answer_text(company: &Path, fox: &str, reply: &str, by: Option<&WrittenBy>) -> Result<Turn, String> {
     let text: String = reply.trim().chars().take(MAX_MESSAGE).collect();
     if text.is_empty() {
         return Err("the reply was empty".into());
     }
-    let turn = Turn { ts: crate::time::now(), by: fox.to_string(), text, ..Turn::default() };
+    let turn = Turn {
+        ts: crate::time::now(),
+        by: fox.to_string(),
+        text,
+        agent: by.map(|by| by.agent.clone()),
+        model: by.map(|by| by.model.clone()),
+        ..Turn::default()
+    };
     append(company, fox, &turn)?;
     Ok(turn)
 }
 
 /// Writes the worker's reply down, and its draft (keeping the one before when it gave none).
-pub fn answer(company: &Path, fox: &str, reply: &Reply) -> Result<Turn, String> {
+pub fn answer(company: &Path, fox: &str, reply: &Reply, by: Option<&WrittenBy>) -> Result<Turn, String> {
     if let Some(draft) = &reply.draft {
         // Once Create saved the draft, it carries that workflow's id; a later reply keeps it, so
         // Save updates the same workflow.
@@ -367,6 +387,8 @@ pub fn answer(company: &Path, fox: &str, reply: &Reply) -> Result<Turn, String> 
         questions: reply.questions.clone(),
         drafted: reply.draft.is_some(),
         files: Vec::new(),
+        agent: by.map(|by| by.agent.clone()),
+        model: by.map(|by| by.model.clone()),
     };
     append(company, fox, &turn)?;
     Ok(turn)
@@ -432,11 +454,29 @@ mod tests {
         let prompt = chat_prompt("Kitsune Studio", "Ren", &turns(company, "ren"));
         assert!(prompt.contains("User: How is the calendar fix going?") && prompt.contains("no tools"), "{prompt}");
         assert!(!prompt.contains("JSON"), "no workflow draft: {prompt}");
-        assert!(answer_text(company, "ren", "  \n ").is_err());
-        let turn = answer_text(company, "ren", " Nearly done: the time zones are next. ").unwrap();
+        assert!(answer_text(company, "ren", "  \n ", None).is_err());
+        let turn = answer_text(company, "ren", " Nearly done: the time zones are next. ", None).unwrap();
         assert_eq!(turn.text, "Nearly done: the time zones are next.");
         assert_eq!(turns(company, "ren").len(), 2);
         assert!(draft(company, "ren").is_none());
+    }
+
+    /// An answer keeps the agent and model that wrote it, so a switch shows in the history; a
+    /// line written before the fields existed still reads, with neither.
+    #[test]
+    fn an_answer_keeps_who_wrote_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let company = dir.path();
+        let by = WrittenBy { agent: "codex".into(), model: String::new() };
+        answer_text(company, "ren", "Done.", Some(&by)).unwrap();
+        answer(company, "ren", &parse_reply(r#"{"reply": "Anything else?"}"#, &offer()).unwrap(), Some(&WrittenBy { agent: "claude".into(), model: "haiku".into() })).unwrap();
+        let read = turns(company, "ren");
+        assert_eq!((read[0].agent.as_deref(), read[0].model.as_deref()), (Some("codex"), Some("")));
+        assert_eq!((read[1].agent.as_deref(), read[1].model.as_deref()), (Some("claude"), Some("haiku")));
+        let old: Turn = serde_json::from_str(r#"{"ts":"2026-12-01T00:00:00Z","by":"ren","text":"Hi"}"#).unwrap();
+        assert_eq!((old.agent, old.model), (None, None));
+        let line = serde_json::to_string(&Turn { by: "ren".into(), ..Turn::default() }).unwrap();
+        assert!(!line.contains("agent") && !line.contains("model"), "{line}");
     }
 
     #[test]
@@ -506,7 +546,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(reply.draft_error, None);
-        let turn = answer(company, "reed", &reply).unwrap();
+        let turn = answer(company, "reed", &reply, None).unwrap();
         assert!(turn.drafted && !turn.yours());
         let all = turns(company, "reed");
         assert_eq!(all.len(), 2);
@@ -517,12 +557,12 @@ mod tests {
         assert!(text.contains("User: Every Monday, fix the top complaint.") && text.contains("Reed: Drafted.") && text.contains("Top complaint"), "{text}");
         assert!(text.contains("ren (Ren, backend)") && text.contains("one of booking"), "{text}");
         // A reply with no draft keeps the one before.
-        answer(company, "reed", &parse_reply(r#"{"reply": "Anything else?"}"#, &offer()).unwrap()).unwrap();
+        answer(company, "reed", &parse_reply(r#"{"reply": "Anything else?"}"#, &offer()).unwrap(), None).unwrap();
         assert_eq!(draft(company, "reed").unwrap().name, "Top complaint");
         // Once saved as a workflow, the draft keeps its id through later replies.
         let saved = Workflow { id: "top-complaint".into(), ..draft(company, "reed").unwrap() };
         save_draft(company, "reed", &saved).unwrap();
-        answer(company, "reed", &reply).unwrap();
+        answer(company, "reed", &reply, None).unwrap();
         assert_eq!(draft(company, "reed").unwrap().id, "top-complaint");
         clear(company, "reed").unwrap();
         assert!(turns(company, "reed").is_empty() && draft(company, "reed").is_none());

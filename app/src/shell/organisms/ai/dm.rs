@@ -54,13 +54,22 @@ impl Shell {
         let key = format!("dm-t{ix}");
         let face = self.bot_link(format!("dm-turn-face-{ix}"), &bot.id, LinkLook::Face, crate::shell::molecules::foxes::fox_avatar(&bot.name, bot.portrait.as_ref(), 24.0), cx);
         let name = self.bot_link(format!("dm-turn-name-{ix}"), &bot.id, LinkLook::Name, bot.name.clone(), cx);
+        // The role, then which agent and model wrote it ("Engineer · Codex · Default"), so a
+        // switch in the model menu shows in the history.
+        // The agent's mark leads its words, as in the composer's Agent pill.
+        let wrote = self.written_by_words(turn.agent.as_deref(), turn.model.as_deref()).map(|words| {
+            let agent = turn.agent.clone().unwrap_or_default();
+            let name = self.agents.spec(&agent).map(|spec| spec.name.clone()).unwrap_or_else(|| agent.clone());
+            (crate::shell::atoms::logos::agent_mark(&agent, &name, 14.0).into_any_element(), words)
+        });
         let role = bot.role.as_deref().map(crate::shell::organisms::workflow_chat::role_label);
-        let head = ai::message_head(face, name, role, at(turn).map(|when| clock(when, now)), &self.mono);
+        let head = ai::message_head_by(face, name, role, wrote, at(turn).map(|when| clock(when, now)), &self.mono);
         let latest = !dm.turns[ix + 1..].iter().any(|later| !later.yours()) && dm.busy.is_none();
         let mut body = vec![ai::answer(div().flex().flex_col().gap_2().child(text).children(files).into_any_element())];
         body.extend(extra);
         body.push(self.dm_actions(bot, ix, &key, latest, theme, cx));
-        probed(format!("dm-turn-{ix}"), self.bot_message(&key, head, body))
+        // Shrinkable, so the answer wraps inside the column instead of running under the draft.
+        crate::shell::pages::onboarding::probed_shrink(format!("dm-turn-{ix}"), self.bot_message(&key, head, body))
     }
 
     /// Copy, Good, Bad and Retry under answer `ix`. Good and Bad are `rated` lines (no task,

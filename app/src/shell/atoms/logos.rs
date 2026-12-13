@@ -36,6 +36,7 @@ fn logo(id: &str) -> Option<Logo> {
         "opencode" => Logo::Mono(asset!("opencode.svg"), 0x000000),
         "qwen" => Logo::Mono(asset!("qwen.svg"), 0x6950EF),
         "grok" => Logo::Mono(asset!("grok.svg"), 0x000000),
+        "devin" | "devin-cloud" => Logo::Mono(asset!("devin.svg"), 0x000000),
         "amp" => Logo::Color(asset!("amp.svg"), ImageFormat::Svg),
         "droid" => Logo::Color(asset!("droid.svg"), ImageFormat::Svg),
         "kiro" => Logo::Color(asset!("kiro.svg"), ImageFormat::Svg),
@@ -135,6 +136,72 @@ pub fn agent_mark(id: &str, name: &str, size: f32) -> Div {
     )
 }
 
+/// The agent's mark alone, in its brand colour with no tile (beside its name in a line of text:
+/// a task's header, its sessions, its turns), `size` points square.
+pub fn agent_glyph(id: &str, name: &str, size: f32) -> gpui::AnyElement {
+    match logo(id) {
+        Some(Logo::Mono(data, hex)) => {
+            let color: Hsla = if hex == 0 { gpui::rgb(0xECECEC).into() } else { gpui::rgb(hex).into() };
+            svg().data(data).flex_none().size(px(size)).text_color(color).into_any_element()
+        },
+        _ => agent_mark(id, name, size).into_any_element(),
+    }
+}
+
+/// Who makes a model, for its mark beside its name: Claude Code's are Anthropic's, Codex's
+/// OpenAI's, Gemini CLI's Google's, Grok's xAI's; an agent that runs several makers' models
+/// (Cursor Agent) is read from the model's name. None: no maker known (its agent's mark is used).
+pub fn model_maker(agent: &str, model: &str) -> Option<&'static str> {
+    let agent = loomfox_agents::catalog::variant_of(agent).unwrap_or(agent);
+    let by_name = |model: &str| {
+        let model = model.to_ascii_lowercase();
+        if ["claude", "sonnet", "opus", "haiku"].iter().any(|name| model.contains(name)) {
+            Some("anthropic")
+        } else if model.starts_with("gpt") || model.starts_with("o1") || model.starts_with("o3") || model.starts_with("o4") || model.contains("codex") {
+            Some("openai")
+        } else if model.contains("gemini") {
+            Some("google")
+        } else if model.contains("grok") {
+            Some("xai")
+        } else {
+            None
+        }
+    };
+    match agent {
+        "claude" => Some("anthropic"),
+        "codex" => Some("openai"),
+        "gemini" => Some("google"),
+        "grok" => Some("xai"),
+        _ => by_name(model),
+    }
+}
+
+/// A model maker's one-colour mark ([`model_maker`]), drawn in `color` with no tile, `size`
+/// points square (see `assets/agents/SOURCES.md`).
+pub fn maker_mark(maker: &str, size: f32, color: Hsla) -> Option<gpui::Svg> {
+    macro_rules! asset {
+        ($file:literal) => {
+            include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/agents/", $file)) as &'static [u8]
+        };
+    }
+    let data = match maker {
+        "anthropic" => asset!("anthropic.svg"),
+        "openai" => asset!("codex.svg"),
+        "google" => asset!("gemini.svg"),
+        "xai" => asset!("grok.svg"),
+        _ => return None,
+    };
+    Some(svg().data(data).flex_none().size(px(size)).text_color(color))
+}
+
+/// A model's mark beside its name: its maker's, else its agent's own (small, no tile).
+pub fn model_mark(agent: &str, agent_name: &str, model: &str, size: f32, color: Hsla) -> gpui::AnyElement {
+    match model_maker(agent, model).and_then(|maker| maker_mark(maker, size, color)) {
+        Some(mark) => mark.into_any_element(),
+        None => agent_mark(agent, agent_name, size).into_any_element(),
+    }
+}
+
 /// A connector's mark from the built-in connectors list, tinted its brand colour on a dark tile;
 /// a custom connector (or one the list lacks) gets a letter tile.
 pub fn connector_mark(catalog: &str, name: &str, size: f32) -> Div {
@@ -196,12 +263,28 @@ mod tests {
     }
 
     #[test]
-    fn every_builtin_but_crush_and_devin_has_a_logo() {
-        // Crush and Devin publish no mark we may use: they get the letter tile.
+    fn every_builtin_but_crush_has_a_logo() {
+        // Crush publishes no mark we may use: it gets the letter tile.
         for spec in loomfox_agents::catalog::builtins() {
-            assert_eq!(has_logo(&spec.id), !matches!(spec.id.as_str(), "crush" | "devin" | "devin-cloud"), "{}", spec.id);
+            assert_eq!(has_logo(&spec.id), spec.id != "crush", "{}", spec.id);
         }
         assert!(!has_logo("my-custom-agent"));
+    }
+
+    /// A model wears its maker's mark: by agent, else (Cursor Agent) by the model's name.
+    #[test]
+    fn a_model_wears_its_makers_mark() {
+        assert_eq!(model_maker("claude", ""), Some("anthropic"));
+        assert_eq!(model_maker("claude-teams", "opus"), Some("anthropic"));
+        assert_eq!(model_maker("codex", "gpt-5-codex"), Some("openai"));
+        assert_eq!(model_maker("gemini", ""), Some("google"));
+        assert_eq!(model_maker("grok", ""), Some("xai"));
+        assert_eq!(model_maker("cursor-agent", "sonnet-4-thinking"), Some("anthropic"));
+        assert_eq!(model_maker("cursor-agent", "gpt-5"), Some("openai"));
+        assert_eq!(model_maker("cursor-agent", ""), None);
+        for maker in ["anthropic", "openai", "google", "xai"] {
+            assert!(maker_mark(maker, 14.0, gpui::black()).is_some(), "{maker}");
+        }
     }
 
     #[test]
