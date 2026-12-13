@@ -74,6 +74,7 @@ impl Shell {
         trace: &Trace,
         answered: Option<u64>,
         stop: bool,
+        copied: Option<&model::Copied>,
         key: &str,
         theme: &Theme,
         cx: &mut Context<Self>,
@@ -100,7 +101,7 @@ impl Shell {
                 )
             });
         let mut out = vec![div().flex().items_center().gap(px(8.0)).child(row).children(stop).into_any_element()];
-        if open && let Some(rows) = self.trace_view_of(company, run, trace, line.turn, key, theme, cx) {
+        if open && let Some(rows) = self.trace_view_of(company, run, trace, line.turn, copied, key, theme, cx) {
             out.push(ai::kids(vec![rows]));
         }
         out

@@ -164,6 +164,125 @@ pub(in crate::shell) fn line_dim(failed: usize, state: State, took: Option<Strin
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
+/// What Copy gives for one turn: its steps, everything (steps, answer, status line), and how
+/// many steps that is (counted as the folded line counts them, see [`steps`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::shell) struct Copied {
+    pub steps: String,
+    pub all: String,
+    pub count: usize,
+}
+
+impl Copied {
+    /// The toast after a copy: "Copied 31 steps".
+    pub(in crate::shell) fn said(&self, what: &str) -> String {
+        match what {
+            "answer" => "Copied the answer".to_string(),
+            "steps" => format!("Copied {}", crate::shell::templates::companies::plural(self.count, "step", "steps")),
+            _ => format!("Copied {} and the answer", crate::shell::templates::companies::plural(self.count, "step", "steps")),
+        }
+    }
+}
+
+/// Turn `turn`'s steps as text for a bug report (every turn when None), each on its own, folded
+/// ones too: its number, kind (Thought, Ran, Read, Edited, …), when, how it ended, its exit code
+/// and time, the whole command and its output (both ends of a long one, with what was cut).
+/// `all` adds the answer and `status` ("Wren · claude · claude-opus-5-5 · session 1 · Run 10 ·
+/// 623k tokens · $0.68 · done").
+pub(in crate::shell) fn turn_copy(trace: &Trace, turn: Option<usize>, answer: &str, status: &str) -> Copied {
+    let at = |secs: u64| loomfox_core::time::rfc3339(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs));
+    let picked: Vec<(usize, &Item)> = trace
+        .items
+        .iter()
+        .enumerate()
+        .filter(|(ix, _)| turn.is_none_or(|turn| trace.meta.get(*ix).is_some_and(|meta| meta.turn == turn)))
+        .collect();
+    let count = steps(picked.iter().map(|(_, item)| *item));
+    let failed = failed_steps(picked.iter().map(|(_, item)| *item));
+    let mut entries = Vec::new();
+    for (n, (ix, item)) in picked.iter().enumerate() {
+        let meta = trace.meta.get(*ix);
+        let mut head = vec![format!("{}.", n + 1)];
+        let mut body: Vec<String> = Vec::new();
+        let ended = |state: State| match state {
+            State::Running => "still running",
+            State::Done => "done",
+            State::Failed => "failed",
+            State::Stopped => "did not finish",
+        };
+        match item {
+            Item::Thinking { secs, text, .. } => {
+                head.push("Thought".to_string());
+                head.extend(meta.and_then(|meta| meta.at).map(at));
+                head.extend(secs.map(|secs| format!("{secs}s")));
+                if !text.trim().is_empty() {
+                    body.push(text.trim_end().to_string());
+                }
+            },
+            Item::Call { id, tool, target, description, secs, output, state, ask, log, exit, .. } => {
+                head.push(if tool == "Bash" { "Ran".to_string() } else { tool.clone() });
+                head.extend(meta.and_then(|meta| meta.at).map(at));
+                head.push(match ask {
+                    Some(Ask::Denied) => "not run: denied by you".to_string(),
+                    Some(Ask::Unanswered) => "not run: nobody answered".to_string(),
+                    _ => ended(*state).to_string(),
+                });
+                let text = log.as_deref().or(output.as_deref()).map(str::trim_end).filter(|text| !text.trim().is_empty());
+                // Claude Code's result begins "Exit code N" instead of saying it apart.
+                let code = exit.or_else(|| text.and_then(|text| text.strip_prefix("Exit code ")).and_then(|rest| rest.split_whitespace().next()).and_then(|code| code.parse().ok()));
+                head.extend(code.map(|code| format!("exit {code}")));
+                head.extend(secs.filter(|secs| *secs > 0).map(elapsed));
+                if let Some(said) = description {
+                    body.push(said.clone());
+                }
+                let command = trace.commands.get(id).map(String::as_str).unwrap_or(target);
+                let mut block = vec!["```".to_string(), if tool == "Bash" { format!("$ {command}") } else { command.to_string() }];
+                if !matches!(ask, Some(Ask::Denied | Ask::Unanswered)) {
+                    block.push(text.unwrap_or("(no output)").to_string());
+                }
+                block.push("```".to_string());
+                body.push(block.join("\n"));
+            },
+            Item::Files { verb, targets, state } => {
+                head.push(if *verb == FilesVerb::Read { "Read" } else { "Edited" }.to_string());
+                head.extend(meta.and_then(|meta| meta.at).map(at));
+                head.push(ended(*state).to_string());
+                head.extend(meta.and_then(|meta| meta.lines).filter(|(added, removed)| added + removed > 0).map(|(added, removed)| format!("+{added} −{removed}")));
+                body.extend(targets.iter().map(|target| format!("- {target}")));
+            },
+            Item::Plan { .. } | Item::Sources { .. } => {
+                let log = item.log();
+                let mut lines = log.lines();
+                head.push(lines.next().unwrap_or_default().to_string());
+                head.extend(meta.and_then(|meta| meta.at).map(at));
+                body.extend(lines.map(str::to_string));
+            },
+        }
+        let mut entry = head.join(" · ").replacen(". · ", ". ", 1);
+        for part in body {
+            entry.push('\n');
+            entry.push_str(&part);
+        }
+        entries.push(entry);
+    }
+    let plural = crate::shell::templates::companies::plural;
+    let mut summary = plural(count, "step", "steps");
+    if failed > 0 {
+        summary.push_str(&format!(" · {failed} failed"));
+    }
+    let listed = if entries.is_empty() { "No steps recorded.".to_string() } else { entries.join("\n\n") };
+    let steps_text = format!("{summary}\n\n{listed}\n\n{status}").trim_end().to_string();
+    let answer = answer.trim();
+    let all = if answer.is_empty() { steps_text.clone() } else { format!("{summary}\n\n{listed}\n\nAnswer:\n{answer}\n\n{status}").trim_end().to_string() };
+    Copied { steps: steps_text, all, count }
+}
+
+/// The line that ends a copy: who answered, with what, in which session and run, what it cost,
+/// how it ended. Parts nobody recorded are left out.
+pub(in crate::shell) fn copy_status(parts: &[Option<String>]) -> String {
+    parts.iter().flatten().filter(|part| !part.is_empty()).cloned().collect::<Vec<_>>().join(" · ")
+}
+
 /// A plan step's group: its title (as it runs, or as written), the state of what was done in it.
 pub(in crate::shell) fn group_title(trace: &Trace, turn: usize, step: usize, running: bool) -> String {
     let Some(plan) = trace.turn_plan(turn).and_then(|plan| plan.get(step)) else { return String::new() };
@@ -563,6 +682,51 @@ mod tests {
         assert_eq!(RunEnd::of("interrupted"), Some(RunEnd::Interrupted));
         assert_eq!(RunEnd::of("completed"), None);
         assert_eq!(RunEnd::of("closed by you"), None);
+    }
+
+    #[test]
+    fn a_copied_turn_has_every_step_folded_ones_too_with_whole_commands_exit_codes_and_the_answer() {
+        let mut items: Vec<(Item, usize, Option<usize>)> = vec![(call("in an earlier turn", State::Done), 0, None)];
+        // Forty steps: a list shows eight and folds the rest; a copy has all of them.
+        for n in 0..40 {
+            items.push((call(&format!("step {n}"), State::Done), 1, None));
+        }
+        let heredoc = Item::Call {
+            id: "h1".into(),
+            tool: "Bash".into(),
+            target: "cat > /tmp/notes.md <<'EOF'".into(),
+            description: None,
+            secs: Some(3),
+            output: None,
+            state: State::Failed,
+            ask: None,
+            tests: None,
+            log: Some("Exit code 1\nNo such file or directory".into()),
+            exit: None,
+        };
+        items.push((heredoc, 1, None));
+        items.push((Item::Files { verb: FilesVerb::Edit, targets: vec!["src/a.rs".into(), "src/b.rs".into()], state: State::Done }, 1, None));
+        let mut t = trace(items, None);
+        t.commands.insert("h1".into(), "cat > /tmp/notes.md <<'EOF'\nline one\nline two\nEOF".into());
+        let copied = turn_copy(&t, Some(1), "Got it, Reed.", "Wren · claude · Run 10 total · 10h 39m · done");
+        assert_eq!(copied.count, 43, "40 commands, the heredoc and two files: the folded line's count");
+        for n in 0..40 {
+            assert!(copied.steps.contains(&format!("$ step {n}\n")), "step {n} is in the copy, folded or not");
+        }
+        assert!(!copied.steps.contains("in an earlier turn"), "only this turn's steps");
+        assert!(copied.steps.contains("$ cat > /tmp/notes.md <<'EOF'\nline one\nline two\nEOF"), "the whole command, not its first line");
+        assert!(copied.steps.contains("Ran · 1970-01-01T00:"), "each step says when");
+        assert!(copied.steps.contains("· failed · exit 1 · 3s"), "{}", copied.steps);
+        assert!(copied.steps.contains("No such file or directory"));
+        assert!(copied.steps.contains("Edited") && copied.steps.contains("- src/b.rs"));
+        assert!(copied.steps.starts_with("43 steps · 1 failed"));
+        assert!(copied.steps.ends_with("Wren · claude · Run 10 total · 10h 39m · done"));
+        assert!(!copied.steps.contains("Got it, Reed."), "Copy steps leaves the answer out");
+        assert!(copied.all.contains("Answer:\nGot it, Reed.\n\nWren · claude"), "Copy all has the answer, then the status line");
+        assert_eq!(copied.said("steps"), "Copied 43 steps");
+        assert_eq!(copied.said("all"), "Copied 43 steps and the answer");
+        assert_eq!(copied.said("answer"), "Copied the answer");
+        assert_eq!(copy_status(&[Some("Wren".into()), None, Some("Run 7".into())]), "Wren · Run 7");
     }
 
     #[test]
