@@ -958,6 +958,16 @@ impl Shell {
                 if let Some(channel) = &item.channel {
                     line.push(format!("# {channel}"));
                 }
+                // An access request: "Access · folder trust · Your message to Mira is waiting · 3m".
+                if let Some(ask) = item.access.as_ref().filter(|_| item.kind == Kind::Access) {
+                    line = vec![format!("Access · {}", ask.kind.words())];
+                    if !ask.why.is_empty() {
+                        line.push(ask.why.clone());
+                    }
+                    if let Some(asked) = loomfox_core::time::parse_rfc3339(&item.created) {
+                        line.push(loomfox_core::time::age(asked, now));
+                    }
+                }
                 if let Some(hire) = &item.hire {
                     if let Some(budget) = hire.budget_usd {
                         line.push(format!("asks for {} / month", dollars(budget)));
@@ -968,10 +978,6 @@ impl Shell {
                 }
                 if let Some(step) = &item.browser {
                     line.push(step.url.clone());
-                }
-                // Folder access: which agent asks.
-                if let Some(ask) = &item.folder {
-                    line.push(format!("{} asks to trust the folder", ask.agent));
                 }
                 if let Some(by) = item.decide_by.as_deref().and_then(loomfox_core::time::parse_rfc3339) {
                     line.push(format!("decide by {}", crate::shell::organisms::home_work::day_word(by, now)));
@@ -987,7 +993,7 @@ impl Shell {
                     Kind::Browser if item.browser.as_ref().is_some_and(|step| step.action == "signin") => "I signed in",
                     Kind::Browser => "Allow once",
                     Kind::Connector => "Connect",
-                    Kind::Folder => "Allow",
+                    Kind::Access => "Allow",
                     _ => "Approve",
                 };
                 (
@@ -1412,12 +1418,12 @@ impl Shell {
     ) {
         // Folder access: Allow grants it and wakes the bot again; Not now sets it aside.
         if let Ok(item) = loomfox_core::approval::get(&company, &n.to_string())
-            && item.kind == Kind::Folder
+            && item.kind == Kind::Access
         {
             match status {
                 Status::Approved => self.allow_folder(company, item, cx),
                 _ => {
-                    self.co.error = loomfox_core::approval::folder_not_now(&item).err();
+                    self.co.error = loomfox_core::approval::access_not_now(&item).err();
                     self.reload(cx);
                     cx.notify();
                 },
@@ -1472,7 +1478,7 @@ impl Shell {
             let claude_json = loomfox_core::folder_trust::user_claude_json().ok_or("No home folder.")?;
             let host = || crate::host::shared().ok_or_else(|| "The session host isn't running".to_string());
             let answered = crate::host::summon::allow_folder(host, &globe, &view, &item, &claude_json)?;
-            let name = item.folder.as_ref().and_then(|ask| view.foxes().into_iter().find(|fox| fox.id == ask.fox)).map(|fox| fox.name).unwrap_or_default();
+            let name = item.access.as_ref().and_then(|ask| view.foxes().into_iter().find(|fox| fox.id == ask.fox)).map(|fox| fox.name).unwrap_or_default();
             let mut said: Vec<String> = answered
                 .each
                 .iter()
@@ -2369,14 +2375,14 @@ mod tests {
         let beta = root.path().join("globes/demo/companies/beta");
         std::fs::write(beta.join("foxes/ren/fox.toml"), "name = \"Ren\"\nreports_to = \"GOD\"\n").unwrap();
         let folder = beta.join("channels/contribution");
-        let ask = loomfox_core::approval::NewFolderAsk {
-            ask: loomfox_core::approval::FolderAsk {
+        let ask = loomfox_core::approval::NewAccessRequest {
+            ask: loomfox_core::approval::AccessRequest {
                 fox: "ren".into(),
                 agent: "Claude Code".into(),
-                path: folder.to_string_lossy().into_owned(),
+                target: folder.to_string_lossy().into_owned(),
                 post: Some("p1".into()),
                 thread: Some("p1".into()),
-                session: None,
+                ..Default::default()
             },
             name: "Ren".into(),
             channel: Some("contribution".into()),
@@ -2388,7 +2394,7 @@ mod tests {
         let rows: Vec<&Approval> = needs
             .iter()
             .filter_map(|need| match need {
-                super::Need::Approval(item) if item.kind == Kind::Folder => Some(*item),
+                super::Need::Approval(item) if item.kind == Kind::Access => Some(*item),
                 _ => None,
             })
             .collect();
@@ -2398,10 +2404,10 @@ mod tests {
         assert_eq!(line, "Ren answers · Ren is waiting for folder access");
         assert!(!line.contains("Nobody"));
         // Not now: out of Needs you; the channel still says Ren waits for it.
-        loomfox_core::approval::folder_not_now(&made).unwrap();
+        loomfox_core::approval::access_not_now(&made).unwrap();
         let companies = crate::data::load(Some(root.path().to_path_buf()));
         let company = companies.iter().find(|company| company.path == beta).unwrap();
-        assert!(!super::needs(company, 0).iter().any(|need| matches!(need, super::Need::Approval(item) if item.kind == Kind::Folder)));
+        assert!(!super::needs(company, 0).iter().any(|need| matches!(need, super::Need::Approval(item) if item.kind == Kind::Access)));
         assert_eq!(crate::shell::pages::channels::answers_line_in(company, "contribution", &answers), "Ren answers · Ren is waiting for folder access");
     }
 

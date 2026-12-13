@@ -464,6 +464,19 @@ pub fn set_trust_folders(company: &Path, id: &str, on: bool) -> Result<(), Strin
     if on { set_top_level_value(&path, "trust_folders", toml::Value::Boolean(true)) } else { remove_top_level(&path, "trust_folders") }
 }
 
+/// Adds `project` to `trust_projects`: you let its agent work in that project's folders.
+pub fn trust_project(company: &Path, id: &str, project: &str) -> Result<(), String> {
+    let path = fox_dir(company, id)?.join("fox.toml");
+    let text = crate::read_regular(&path).ok_or_else(|| format!("{} can't be read.", path.display()))?;
+    let table: toml::Table = text.parse().map_err(|error| format!("{}: {error}", path.display()))?;
+    let mut projects: Vec<toml::Value> = table.get("trust_projects").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    if projects.iter().any(|value| value.as_str() == Some(project)) {
+        return Ok(());
+    }
+    projects.push(toml::Value::String(project.to_string()));
+    set_top_level_value(&path, "trust_projects", toml::Value::Array(projects))
+}
+
 /// Sets `[budget] monthly_usd`.
 pub fn set_monthly_budget(company: &Path, id: &str, usd: f64) -> Result<(), String> {
     if !(usd.is_finite() && usd > 0.0) {
