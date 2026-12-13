@@ -115,6 +115,10 @@ pub(in crate::shell) struct ReplyUi {
     pub read: Vec<String>,
     /// Home's Needs you row opened in place, by message id.
     pub home_open: Option<String>,
+    /// Files held in the composer, to go with the reply.
+    pub files: Vec<std::path::PathBuf>,
+    /// The composer's + menu is open.
+    pub attach_menu: bool,
 }
 
 /// Your reply, as sent from the page.
@@ -308,7 +312,67 @@ impl Shell {
         let placeholder = format!("Reply to {who}");
         let input = cx.new(|cx| TextInput::new(cx).multi_line(2).bare().placeholder(placeholder));
         self.rp.input = Some((id.to_string(), input.clone()));
+        self.rp.files.clear();
+        self.rp.attach_menu = false;
         input
+    }
+
+    /// The keys every box shares ([`attachments::box_key`]) in a reply's composer: ↵ / ⌘↵ send,
+    /// ⌘V with a picture and ⌘U attach. Whether one was handled.
+    fn reply_box_key(&mut self, id: &str, event: &gpui::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        use crate::shell::molecules::attachments::{self, BoxKey};
+        let Some((composing, typing)) = self.rp.input.as_ref().map(|(_, input)| (input.read(cx).is_composing(), input.read(cx).is_focused(window))) else { return false };
+        match attachments::box_key(&event.keystroke, composing, typing, event.keystroke.modifiers.secondary(cx)) {
+            Some(BoxKey::Send) if !self.rp.sent.contains_key(id) => self.send_reply(id, cx),
+            Some(BoxKey::PastePicture) => match attachments::clipboard_picture(cx) {
+                Some(Ok(path)) => self.reply_hold(vec![path], cx),
+                Some(Err(error)) => self.co.error = Some(error),
+                None => return false,
+            },
+            Some(BoxKey::Attach) => self.reply_pick(cx),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Holds files in the reply's composer, each once.
+    fn reply_hold(&mut self, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
+        crate::shell::molecules::attachments::add_unique(&mut self.rp.files, paths);
+        cx.notify();
+    }
+
+    /// + in the reply's composer: pick files to send with it.
+    fn reply_pick(&mut self, cx: &mut Context<Self>) {
+        self.rp.attach_menu = false;
+        #[cfg(feature = "screenshot")]
+        if let Some(paths) = std::env::var_os("LOOMFOX_PICK_FILES") {
+            self.reply_hold(std::env::split_paths(&paths).filter(|path| !path.as_os_str().is_empty()).collect(), cx);
+            return;
+        }
+        let paths = cx.prompt_for_paths(gpui::PathPromptOptions { files: true, directories: false, multiple: true, prompt: Some("Attach".into()) });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else { return };
+            let _ = this.update(cx, |this, cx| this.reply_hold(paths, cx));
+        })
+        .detach();
+    }
+
+    /// Screenshot in the + menu: the system's selection tool, the picture held in the composer.
+    fn reply_screenshot(&mut self, cx: &mut Context<Self>) {
+        self.rp.attach_menu = false;
+        let job = cx.background_executor().spawn(async { crate::shell::molecules::attachments::capture_screen() });
+        cx.spawn(async move |this, cx| {
+            let found = job.await;
+            let _ = this.update(cx, |this, cx| match found {
+                Ok(Some(path)) => this.reply_hold(vec![path], cx),
+                Ok(None) => {},
+                Err(error) => {
+                    this.co.error = Some(error);
+                    cx.notify();
+                },
+            });
+        })
+        .detach();
     }
 
     /// The composer takes focus when the page was just opened (from [`Self::companies_mode`]).
@@ -342,15 +406,36 @@ impl Shell {
     /// Sends your reply to message `id` ([`loomfox_core::decided::reply_from_you`]): it leaves
     /// Needs you, shows under the bot's message, and the bot is reached off the UI thread.
     pub(in crate::shell) fn send_reply(&mut self, id: &str, cx: &mut Context<Self>) {
-        let Some(text) = self.reply_text(id, cx) else {
+        let typed = self.reply_text(id, cx);
+        if typed.is_none() && self.rp.files.is_empty() {
             self.co.error = Some("Write your reply first.".into());
             cx.notify();
             return;
+        }
+        let text = typed.unwrap_or_default();
+        let Some(company_view) = self.current_company() else { return };
+        let path = company_view.path.clone();
+        // Attached files go into the DM's folder with the bot; the reply tells it where.
+        let held = self.rp.files.clone();
+        let saved = match (held.is_empty(), Self::mail_by_id(company_view, id).and_then(|mail| Self::mail_bot(company_view, mail))) {
+            (true, _) => Ok(Vec::new()),
+            (false, Some(fox)) => {
+                let folder = loomfox_core::workflow_chat::files_dir(&path, &fox.id);
+                crate::shell::molecules::attachments::attach_into(&folder, &held).map(|names| names.into_iter().map(|name| folder.join(name)).collect::<Vec<_>>())
+            },
+            (false, None) => Err("Files can only go to a bot.".to_string()),
         };
-        let Some(path) = self.current_company().map(|company| company.path.clone()) else { return };
+        let saved = match saved {
+            Ok(saved) => saved,
+            Err(error) => {
+                self.co.error = Some(error);
+                cx.notify();
+                return;
+            },
+        };
         let result = loomfox_core::Company::open(&path)
             .ok_or_else(|| "The company is gone.".to_string())
-            .and_then(|company| loomfox_core::decided::reply_from_you(&company, id, &text, &crate::shell::live_session_files()).map(|reach| (company, reach)));
+            .and_then(|company| loomfox_core::decided::reply_from_you(&company, id, &text, &saved, &crate::shell::live_session_files()).map(|reach| (company, reach)));
         match result {
             Ok((company, reach)) => {
                 self.co.error = None;
@@ -358,6 +443,7 @@ impl Shell {
                 if let Some((_, input)) = &self.rp.input {
                     input.update(cx, |input, cx| input.prefill("", cx));
                 }
+                self.rp.files.clear();
                 let id = id.to_string();
                 self.reach_bot(company, reach, cx, move |this, words, _| {
                     if let Some(sent) = this.rp.sent.get_mut(&id) {
@@ -431,6 +517,10 @@ impl Shell {
     fn reply_key(&mut self, id: &str, event: &gpui::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let composing = self.rp.input.as_ref().is_some_and(|(_, input)| input.read(cx).is_composing());
         if composing {
+            return;
+        }
+        if self.reply_box_key(id, event, window, cx) {
+            cx.stop_propagation();
             return;
         }
         let keys = &event.keystroke;
@@ -763,7 +853,45 @@ impl Shell {
         let input = self.rp.input.as_ref().filter(|(at, _)| *at == mail.id).map(|(_, input)| input.clone());
         let Some(input) = input else { return div().into_any_element() };
         let got_id = SharedString::from(format!("{probe}-got-it"));
-        let can_send = !input.read(cx).text().trim().is_empty();
+        let can_send = !input.read(cx).text().trim().is_empty() || !self.rp.files.is_empty();
+        let weak = cx.entity().downgrade();
+        let (pick, shot, change, drop_to, remove_from) = (weak.clone(), weak.clone(), weak.clone(), weak.clone(), weak);
+        let attach = crate::shell::molecules::composer::attach_menu(
+            probe,
+            self.rp.attach_menu,
+            theme,
+            move |open, _, cx| {
+                let open = *open;
+                let _ = change.update(cx, |this, cx| {
+                    this.rp.attach_menu = open;
+                    cx.notify();
+                });
+            },
+            std::rc::Rc::new(move |_, cx| {
+                let _ = pick.update(cx, |this, cx| this.reply_pick(cx));
+            }),
+            std::rc::Rc::new(move |_, cx| {
+                let _ = shot.update(cx, |this, cx| this.reply_screenshot(cx));
+            }),
+            None,
+        );
+        let chips = crate::shell::molecules::composer::chips(
+            probe,
+            &self.rp.files,
+            theme,
+            |_| None,
+            |ix| {
+                let remove = remove_from.clone();
+                std::rc::Rc::new(move |_, cx| {
+                    let _ = remove.update(cx, |this, cx| {
+                        if ix < this.rp.files.len() {
+                            this.rp.files.remove(ix);
+                        }
+                        cx.notify();
+                    });
+                })
+            },
+        );
         let send = {
             let id = id.clone();
             crate::shell::molecules::composer::send_circle(
@@ -796,14 +924,23 @@ impl Shell {
             probe,
             crate::shell::molecules::composer::frame(theme)
                 .border_color(brand::fox_orange().opacity(0.7))
+                // Files dropped on the box attach as + does.
+                .on_drop(move |paths: &gpui::ExternalPaths, _, cx| {
+                    let paths = paths.paths().to_vec();
+                    let _ = drop_to.update(cx, |this, cx| this.reply_hold(paths, cx));
+                })
+                .children(chips)
                 .child(crate::shell::molecules::composer::text_area(format!("{probe}-text"), input))
                 .child(
+                    // In a narrow page the row wraps, so Send never leaves the box.
                     crate::shell::molecules::composer::footer()
+                        .flex_wrap()
+                        .child(attach)
                         .child(div().min_w_0().flex().child(crate::shell::molecules::composer::who_line(faces, format!("{who} reads it as mail"), theme)))
                         .child(div().flex_1())
-                        .children(pills)
-                        .child(probed(got_id.to_string(), got))
-                        .child(send),
+                        .children(pills.into_iter().map(|pill| div().flex_shrink_0().child(pill)))
+                        .child(div().flex_shrink_0().child(probed(got_id.to_string(), got)))
+                        .child(div().flex_shrink_0().child(send)),
                 ),
         )
     }
@@ -1030,6 +1167,10 @@ impl Shell {
     /// Home's opened row: ↵ / ⌘↵ send, E (outside the box) is Got it, Esc folds it.
     fn home_reply_key(&mut self, id: &str, event: &gpui::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.rp.input.as_ref().is_some_and(|(_, input)| input.read(cx).is_composing()) {
+            return;
+        }
+        if self.reply_box_key(id, event, window, cx) {
+            cx.stop_propagation();
             return;
         }
         let keys = &event.keystroke;
