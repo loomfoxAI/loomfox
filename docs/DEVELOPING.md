@@ -1435,6 +1435,10 @@ address and title).
   are the board's end-aligned bubble, in the channel and its threads, with their pictures, file
   chips and task cards under it and "Sent to Mira, Nadia, Reed and Theo · 4 answering" (bots that
   answered in its thread or are reading it) or "{lead} will hand this out".
+  A bot held for your OK shows as "Let Nadia work in #contribution's folder"
+  (`approval::folder_card_title`, the one-click Allow's words) and says what Allow grants today:
+  only those bots, in the company's channel folders ("Other bots still ask"); Allow is
+  `summon::allow`, which decides the folder's one Needs you item for only the note's bots.
   A task's card shows once, at its first mention in the column as shown (a post, then the answers
   under it); later mentions keep only the task's orange link.
   The thread panel shows the same Messages and everything after them. Nothing about routing

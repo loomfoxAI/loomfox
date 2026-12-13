@@ -3602,8 +3602,17 @@ impl Shell {
             let ask = post.needs_ok.as_ref();
             let channel = self.ch.data.as_ref().map(|data| data.name.as_str()).unwrap_or_default();
             let granted = ask.is_some_and(|ask| ask.bots.iter().all(|bot| company.allows_in(bot, channel)));
-            if ask.is_some() && !granted {
+            if let Some(ask) = ask.filter(|_| !granted) {
                 let note = post.clone();
+                // The same words as the one-click Allow elsewhere ("Let Nadia work in
+                // #contribution's folder"), and what Allow grants: these bots, in this folder.
+                let names: Vec<String> = ask.bots.iter().map(|bot| company.profile(bot).map(|fox| fox.name.clone()).unwrap_or_else(|| bot.clone())).collect();
+                let place = self.ch.data.as_ref().map(|data| format!("#{}", data.name)).unwrap_or_else(|| "this channel".to_string());
+                let title = loomfox_core::approval::folder_card_title(&names, &place);
+                let scope_words = format!(
+                    "Allow lets only {} work in {place}'s folder from now on. Other bots and other folders still ask.",
+                    loomfox_core::approval::join_names(&names)
+                );
                 return probed(
                     format!("ch-allow-card-{ix}"),
                     div().w_full().min_w_0().pl(px(40.0)).child(
@@ -3611,11 +3620,7 @@ impl Shell {
                             .flex()
                             .flex_col()
                             .gap_2()
-                            .child(div().text_sm().child(selectable_text::text(
-                                &self.ch.select,
-                                format!("post-{}", post.id),
-                                StyledText::new(SharedString::from(post.text.clone())),
-                            )))
+                            .child(div().text_sm().child(selectable_text::text(&self.ch.select, format!("post-{}", post.id), StyledText::new(SharedString::from(title)))))
                             .child(
                                 div()
                                     .flex()
@@ -3627,7 +3632,7 @@ impl Shell {
                                             .min_w_0()
                                             .text_xs()
                                             .text_color(theme.muted_foreground)
-                                            .child("Allow lets their agents work in this company's channel folders from now on."),
+                                            .child(scope_words),
                                     )
                                     .child(probed(
                                         format!("ch-allow-{ix}"),
