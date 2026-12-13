@@ -360,8 +360,11 @@ impl Shell {
                 .w_full()
                 .min_w_0()
                 .flex()
+                // A narrow column wraps it rather than cut it off.
+                .flex_wrap()
                 .items_center()
-                .gap(px(8.0))
+                .gap_x(px(8.0))
+                .gap_y(px(4.0))
                 .text_size(px(13.0))
                 .text_color(gpui::rgb(0x8E8D91))
                 .whitespace_nowrap()

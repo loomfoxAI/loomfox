@@ -181,7 +181,7 @@ impl Shell {
         let id = task.id.clone().unwrap_or_else(|| format!("#{}", task.key));
         if !condensed {
             let project = company.projects.iter().find(|project| project.id == data.project_id).map(|project| project.name.clone()).unwrap_or_else(|| data.project_id.clone());
-            return div().flex_1().min_w_0().overflow_hidden().child(probed_shrink(
+            return div().flex_1().min_w(px(110.0)).overflow_hidden().child(probed_shrink(
                 "tp-crumb",
                 div()
                     .min_w_0()
@@ -219,7 +219,7 @@ impl Shell {
             .child(div().flex_none().font_family(mono.clone()).text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(gpui::rgb(0xAAA9AD)).child(id))
             .child(probed("tp-strip-title", title))
             .child(div().flex_none().child(state_badge(state, "tp-strip-state", theme, cx)));
-        div().flex_1().min_w_0().overflow_hidden().child(probed_shrink(
+        div().flex_1().min_w(px(180.0)).overflow_hidden().child(probed_shrink(
             "tp-strip",
             strip.with_animation(
                 "tp-strip-in",
@@ -264,6 +264,7 @@ impl Shell {
         let task = &data.task;
         let title_h = self.tp.title_h.clone();
         let title = div()
+            .w_full()
             .text_size(px(26.0))
             .line_height(px(32.0))
             .font_weight(FontWeight::BOLD)
@@ -285,7 +286,7 @@ impl Shell {
             let body = self.doc_text("tp-desc", task.body.trim(), Some(company), theme, cx);
             probed(
                 "tp-desc",
-                div().max_w(px(640.0)).text_size(px(14.5)).line_height(px(23.0)).text_color(gpui::rgb(0xE8E7EA)).child(selectable_text::area(&self.ch.select, "tp-desc", body, cx)),
+                div().w_full().max_w(px(640.0)).text_size(px(14.5)).line_height(px(23.0)).text_color(gpui::rgb(0xE8E7EA)).child(selectable_text::area(&self.ch.select, "tp-desc", body, cx)),
             )
         });
         div()
