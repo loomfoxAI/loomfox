@@ -304,7 +304,7 @@ impl Shell {
     }
 
     /// What a held file's chip says in `fox`'s DM when the agent chosen there can't open it
-    /// ("Grok can't see pictures yet"; see [`loomfox_core::hire::cant_read`]).
+    /// ("Grok can't answer here"; see [`loomfox_core::hire::cant_read`]).
     pub(in crate::shell) fn dm_file_note(&self, fox: &FoxView) -> Option<crate::shell::organisms::prompt_input::Note> {
         let company = self.current_company()?;
         let choice = self.dm_choice_of(&company.path, fox);

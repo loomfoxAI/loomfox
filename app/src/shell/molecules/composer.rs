@@ -57,7 +57,7 @@ pub(in crate::shell) fn chips_row(chips: Vec<AnyElement>) -> Option<AnyElement> 
 /// One attachment: a 32px tile (the picture, or a file glyph), its name, its kind and size, and
 /// a 24px remove button. `open` (a picture's preview) is the tile's and name's click.
 /// With a `note`, the note takes the place of the kind and size, in the warning colour: why the
-/// one who answers can't open this file ("Grok can't see pictures yet"), so it never fails
+/// one who answers can't open this file ("Grok can't answer here"), so it never fails
 /// silently.
 pub(in crate::shell) fn chip_noted(id: String, file: &Path, note: Option<String>, theme: &Theme, open: Option<Handler>, remove: Handler) -> AnyElement {
     let name = file.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
