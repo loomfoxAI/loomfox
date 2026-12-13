@@ -6,11 +6,11 @@
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use gpui::{AnyElement, App, Context, Entity, FontWeight, KeyDownEvent, Window, div, prelude::*, px};
+use gpui::{AnyElement, App, Context, Entity, KeyDownEvent, Window, div, prelude::*, px};
 
 use crate::shell::Shell;
 use crate::shell::pages::onboarding::probed;
-use crate::tokens::icons::{ARROW_UP, FILE_TEXT, MIC, PLUS, X, icon};
+use crate::tokens::icons::{MIC, PLUS, icon};
 use crate::tokens::theme::Theme;
 use crate::ui::button::{Button, ButtonSize, ButtonVariant};
 use crate::ui::input::TextInput;
@@ -47,80 +47,70 @@ pub(in crate::shell) struct PromptActions {
     pub send: Action,
     /// Pills before the mic and send, such as a DM's model and effort.
     pub pickers: Vec<AnyElement>,
+    /// Files dropped on the box or pasted as a picture; with it the box can send only files.
+    pub add: Option<Add>,
+    /// The + as a menu (Photos & Files, Screenshot) instead of a button that picks at once.
+    pub menu: Option<AttachMenu>,
+}
+
+/// Files added to the box.
+pub(in crate::shell) type Add = Rc<dyn Fn(Vec<PathBuf>, &mut Window, &mut App)>;
+
+/// How the + menu asks to open or close.
+pub(in crate::shell) type OpenChange = Rc<dyn Fn(&bool, &mut Window, &mut App)>;
+
+/// The + menu's state: whether it is open, how it asks to open or close, and Screenshot.
+pub(in crate::shell) struct AttachMenu {
+    pub open: bool,
+    pub on_open_change: OpenChange,
+    pub screenshot: Action,
 }
 
 /// The box: `id` prefixes its probes (`{id}-attach`, `{id}-send`, `{id}-file-{n}`, `{id}-mic`).
-/// `who` is the pill naming who answers; `busy` disables sending while an answer is on its way.
+/// `who` is the line naming who answers; `busy` disables sending while an answer is on its way.
+/// Built from the shared composer parts (molecules::composer).
 pub(in crate::shell) fn prompt_input(
     id: &'static str,
     input: &PromptInput,
-    who: Option<String>,
+    who: Option<AnyElement>,
     busy: bool,
     actions: PromptActions,
     theme: &Theme,
     cx: &App,
 ) -> AnyElement {
-    let (fg, muted_fg, muted, border, bg) =
-        (theme.foreground, theme.muted_foreground, theme.muted, theme.border, theme.background);
-    let can_send = !busy && !input.is_empty(cx);
+    use crate::shell::molecules::composer;
+    let muted_fg = theme.muted_foreground;
+    let can_send = !busy && (!input.is_empty(cx) || (actions.add.is_some() && !input.files.is_empty()));
 
-    let chips = input.files.iter().enumerate().map(|(ix, file)| {
-        let name = file.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-        let remove = actions.remove.clone();
-        div()
-            .flex()
-            .items_center()
-            .gap(px(10.0))
-            .min_w(px(160.0))
-            .p(px(6.0))
-            .rounded(px(18.0))
-            .border_1()
-            .border_color(border)
-            .bg(bg)
-            .text_xs()
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(fg)
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .justify_center()
-                    .size(px(32.0))
-                    .rounded(px(10.0))
-                    .bg(muted)
-                    .child(icon(FILE_TEXT).size(px(16.0)).text_color(fg)),
-            )
-            .child(div().flex_1().min_w_0().truncate().line_height(px(15.0)).child(name))
-            .child(probed(
-                format!("{id}-file-{ix}"),
-                div()
-                    .id((id, ix))
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .justify_center()
-                    .size(px(24.0))
-                    .rounded_full()
-                    .cursor_pointer()
-                    .hover(move |style| style.bg(muted))
-                    .child(icon(X).size(px(16.0)).text_color(fg))
-                    .on_click(move |_, window, cx| remove(ix, window, cx)),
-            ))
+    let remove = actions.remove.clone();
+    let chips = composer::chips(id, &input.files, theme, |_| None, |ix| {
+        let remove = remove.clone();
+        Rc::new(move |window, cx| remove(ix, window, cx))
     });
-    let has_files = !input.files.is_empty();
 
-    let attach = actions.attach.clone().map(|attach| {
-        probed(
+    let attach = actions.attach.clone().map(|attach| match actions.menu.as_ref() {
+        Some(menu) => {
+            let change = menu.on_open_change.clone();
+            let (files, screenshot) = (attach.clone(), menu.screenshot.clone());
+            composer::attach_menu(id, menu.open, theme, move |open, window, cx| change(open, window, cx), Rc::new(move |window, cx| files(window, cx)), Rc::new(move |window, cx| screenshot(window, cx)), None)
+        },
+        None => probed(
             format!("{id}-attach"),
-            Button::new((id, 1usize), "")
-                .variant(ButtonVariant::Outline)
-                .size(ButtonSize::Md)
-                .icon_only()
+            div()
+                .id((id, 1usize))
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .size(px(32.0))
                 .rounded_full()
-                .leading(icon(PLUS).size(px(16.0)).text_color(muted_fg))
+                .border_1()
+                .border_color(gpui::rgb(0x303032))
+                .cursor_pointer()
+                .hover(|style| style.bg(theme.accent))
+                .child(icon(PLUS).size(px(16.0)).text_color(muted_fg))
                 .on_click(move |_, window, cx| attach(window, cx)),
-        )
+        ),
     });
     // Dictation into this box (see `platform::start_dictation`): speak, and the words land here.
     let focus = gpui::Focusable::focus_handle(input.text.read(cx), cx);
@@ -140,65 +130,74 @@ pub(in crate::shell) fn prompt_input(
         ),
     );
     let send = actions.send.clone();
-    let send = Button::new((id, 4usize), "")
-        .size(ButtonSize::Md)
-        .icon_only()
-        .rounded_full()
-        .disabled(!can_send)
-        .leading(icon(ARROW_UP).size(px(16.0)).text_color(theme.primary_foreground))
-        .on_click(move |_, window, cx| send(window, cx));
-    let who = who.map(|who| {
-        div()
-            .h(px(32.0))
-            .flex()
-            .items_center()
-            .px_3()
-            .rounded_full()
-            .border_1()
-            .border_color(border)
-            .text_sm()
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(muted_fg)
-            .child(who)
-    });
+    let send = composer::send_circle(
+        // Probe ids are static: one per box this is built for.
+        match id {
+            "dm" => "dm-send",
+            _ => "wf-describe-send",
+        },
+        can_send,
+        move |_, window, cx| send(window, cx),
+    );
 
     let on_enter = actions.send.clone();
+    let (add, add_drop, open_files) = (actions.add.clone(), actions.add.clone(), actions.attach.clone());
     let pickers = actions.pickers;
     let text = input.text.clone();
-    div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .rounded(px(18.0))
-        .border_1()
-        .border_color(gpui::transparent_black())
-        .bg(theme.input.opacity(0.5))
-        // Return sends and Shift-Return (or Option-Return) breaks the line, as in a channel.
+    composer::frame(theme)
+        // The same keys as every box: Return sends (⇧↵ breaks the line, an IME's Return is its
+        // own), ⌘V with a picture attaches it, ⌘U picks files, Esc leaves.
         .capture_key_down(move |event: &KeyDownEvent, window, cx| {
-            // While an IME is composing (Korean, Japanese) Return is the IME's: it commits.
-            if crate::ui::input::sends_message(&event.keystroke, text.read(cx).is_composing()) {
-                cx.stop_propagation();
-                if can_send {
-                    on_enter(window, cx);
-                }
+            use crate::shell::molecules::attachments::{self, BoxKey};
+            let (composing, focused) = (text.read(cx).is_composing(), text.read(cx).is_focused(window));
+            match attachments::box_key(&event.keystroke, composing, focused, event.keystroke.modifiers.secondary(cx)) {
+                Some(BoxKey::Send) => {
+                    cx.stop_propagation();
+                    if can_send {
+                        on_enter(window, cx);
+                    }
+                },
+                Some(BoxKey::PastePicture) if add.is_some() => {
+                    if let Some(Ok(path)) = attachments::clipboard_picture(cx) {
+                        cx.stop_propagation();
+                        if let Some(add) = &add {
+                            add(vec![path], window, cx);
+                        }
+                    }
+                },
+                Some(BoxKey::Attach) => {
+                    if let Some(open) = &open_files {
+                        cx.stop_propagation();
+                        open(window, cx);
+                    }
+                },
+                Some(BoxKey::Leave) => {
+                    cx.stop_propagation();
+                    window.blur(cx);
+                },
+                _ => {},
             }
         })
-        .when(has_files, |this| this.child(div().flex().flex_wrap().gap_2().px(px(10.0)).pt_2().pb(px(6.0)).children(chips)))
-        .child(probed(format!("{id}-text"), div().w_full().min_h(px(64.0)).p_3().child(input.text.clone())))
+        // Files dropped on the box attach as + does.
+        .when(add_drop.is_some(), |this| {
+            let add = add_drop.clone();
+            this.on_drop(move |paths: &gpui::ExternalPaths, window, cx| {
+                if let Some(add) = &add {
+                    add(paths.paths().to_vec(), window, cx);
+                }
+            })
+            .drag_over::<gpui::ExternalPaths>(|style, _, _, _| style.border_color(crate::tokens::brand::fox_orange()))
+        })
+        .children(chips)
+        .child(composer::text_area(format!("{id}-text"), input.text.clone()))
         .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .px(px(10.0))
-                .pt(px(6.0))
-                .pb_2()
+            composer::footer()
                 .children(attach)
+                .child(div().min_w_0().flex().children(who))
                 .child(div().flex_1())
-                .children(who)
                 .children(pickers)
-                .child(probed(format!("{id}-mic"), mic))
-                .child(probed(format!("{id}-send"), send)),
+                .child(mic)
+                .child(send),
         )
         .into_any_element()
 }

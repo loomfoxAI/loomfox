@@ -101,6 +101,10 @@ fn main() {
         cx.activate(true);
     });
     app.run(|cx: &mut App| {
+        // Copies of a DM's attachments that a crash left behind (a call removes its own).
+        if let Some(state) = ui_state::state_dir() {
+            loomfox_core::dm_read::sweep(&state, loomfox_core::dm_read::STALE_AFTER);
+        }
         theme::init(cx);
         tokens::fonts::load(cx);
         shell::bind_keys(cx);
@@ -988,6 +992,11 @@ mod screenshot {
             }
             if let Some(count) = env("LOOMFOX_SCREENSHOT_TOASTS").and_then(|count| count.parse().ok()) {
                 let _ = window.update(cx, |shell, _, cx| shell.screenshot_toasts(count, cx));
+            }
+            // The box of the page shown: its text and its held files (the old TASK_FILES too), put there before the clicks so Send can send them.
+            let (words, held) = (env("LOOMFOX_SCREENSHOT_COMPOSER"), env("LOOMFOX_SCREENSHOT_COMPOSER_FILES").or_else(|| env("LOOMFOX_SCREENSHOT_TASK_FILES")));
+            if words.is_some() || held.is_some() {
+                let _ = window.update(cx, |shell, _, cx| shell.screenshot_composer(words.as_deref(), held.as_deref(), cx));
             }
             let mut failed = false;
             if let Some(steps) = env("LOOMFOX_SCREENSHOT_CLICKS") {

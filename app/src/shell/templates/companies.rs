@@ -730,10 +730,7 @@ impl Shell {
             Page::Inbox => self.ny_sync(cx),
             Page::Connectors => self.load_connectors(cx),
             Page::Activity => self.load_activity_log(cx),
-            Page::Task => {
-                self.load_task_steps(cx);
-                self.refresh_task_chat(cx);
-            },
+            Page::Task => self.refresh_task_chat(cx),
             _ => {},
         }
     }

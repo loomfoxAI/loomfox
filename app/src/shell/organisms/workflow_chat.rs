@@ -28,6 +28,8 @@ pub(in crate::shell) struct DirectUi {
     /// Whose conversation is loaded (a worker id).
     pub fox: String,
     pub turns: Vec<Turn>,
+    /// Your `rated` and `retried` lines about this conversation's answers, oldest first.
+    pub events: Vec<loomfox_core::activity::Event>,
     pub draft: Option<Workflow>,
     /// The steps the last reply changed.
     pub changed: Vec<usize>,
@@ -59,8 +61,10 @@ pub(in crate::shell) struct DirectUi {
     pub who_menu: Option<usize>,
     /// Why the last change by hand didn't take.
     pub step_error: Option<String>,
-    /// The model or effort pill whose menu is open.
-    pub menu: Option<crate::shell::organisms::dm_model::Menu>,
+    /// The model or effort pill whose menu is open: the box it is in (`dm`, `tp`, `rp`) and which.
+    pub menu: Option<(&'static str, crate::shell::organisms::dm_model::Menu)>,
+    /// The + menu of the box is open.
+    pub attach_menu: bool,
     /// The conversation's scroll: it follows the answers down while you are at the bottom.
     pub scroll: ChatScroll,
 }
@@ -90,6 +94,7 @@ impl DirectUi {
         Self {
             fox: String::new(),
             turns: Vec::new(),
+            events: Vec::new(),
             draft: None,
             changed: Vec::new(),
             budget_changed: false,
@@ -108,6 +113,7 @@ impl DirectUi {
             who_menu: None,
             step_error: None,
             menu: None,
+            attach_menu: false,
             scroll: ChatScroll::default(),
         }
     }
@@ -145,6 +151,7 @@ impl Shell {
             self.direct.dry = false;
         }
         self.direct.turns = workflow_chat::turns(&path, fox);
+        self.direct.events = crate::shell::organisms::ai::dm::dm_events(&path, fox);
         self.direct.draft = workflow_chat::draft(&path, fox);
         self.direct.fox = fox.to_string();
     }
@@ -181,33 +188,39 @@ impl Shell {
         self.ch.thread = None;
         self.direct.side = Some(channel);
         let text = strip_mention(&text, &lead.0, &lead.1);
-        self.direct_say(text, window, cx);
+        self.direct_say(text, &[], window, cx);
     }
 
     /// Send: your message, then the lead is asked.
     pub(in crate::shell) fn direct_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.direct.input.text.read(cx).text().to_string();
-        if text.trim().is_empty() {
+        let held = self.direct.input.files.clone();
+        if text.trim().is_empty() && held.is_empty() {
             return;
         }
         // `/name …` runs a skill of yours in your notes, as from a channel; it never reaches the bot.
         self.ch.notice = None;
         let input = self.direct.input.text.clone();
-        if self.send_slash_from(&text, input, cx) {
+        if held.is_empty() && self.send_slash_from(&text, input, cx) {
             return;
         }
-        if self.direct_say(text, window, cx) {
+        if self.direct_say(text, &held, window, cx) {
             self.direct.input.text.update(cx, |input, cx| input.set_text("", window, cx));
+            self.direct.input.files.clear();
         }
     }
 
-    /// Writes `text` down as your message and asks the lead; false when it wasn't sent.
-    fn direct_say(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    /// Writes `text` down as your message, with `held` files saved in the conversation's folder
+    /// (the bot's prompt names them), and asks the lead; false when it wasn't sent.
+    pub(in crate::shell) fn direct_say(&mut self, text: String, held: &[std::path::PathBuf], window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.direct.busy.is_some() {
             return false;
         }
         let Some(company) = self.current_company() else { return false };
-        match workflow_chat::say(&company.path, &self.direct.fox, &text) {
+        let folder = workflow_chat::files_dir(&company.path, &self.direct.fox);
+        let saved = crate::shell::molecules::attachments::attach_into(&folder, held).map(|names| names.into_iter().map(|name| folder.join(name)).collect::<Vec<_>>());
+        let said = saved.and_then(|saved| workflow_chat::say(&company.path, &self.direct.fox, &text, &saved));
+        match said {
             Ok(turn) => {
                 self.direct.turns.push(turn);
                 self.direct.scroll.yours();
@@ -222,6 +235,46 @@ impl Shell {
         }
     }
 
+    /// Holds files in the DM's box, each once.
+    fn direct_hold(&mut self, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
+        crate::shell::molecules::attachments::add_unique(&mut self.direct.input.files, paths);
+        cx.notify();
+    }
+
+    /// + in the DM's box: pick files to send with the message.
+    fn direct_pick(&mut self, cx: &mut Context<Self>) {
+        self.direct.attach_menu = false;
+        #[cfg(feature = "screenshot")]
+        if let Some(paths) = std::env::var_os("LOOMFOX_PICK_FILES") {
+            self.direct_hold(std::env::split_paths(&paths).filter(|path| !path.as_os_str().is_empty()).collect(), cx);
+            return;
+        }
+        let paths = cx.prompt_for_paths(gpui::PathPromptOptions { files: true, directories: false, multiple: true, prompt: Some("Attach".into()) });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else { return };
+            let _ = this.update(cx, |this, cx| this.direct_hold(paths, cx));
+        })
+        .detach();
+    }
+
+    /// Screenshot in the + menu: the system's selection tool, the picture held in the box.
+    fn direct_screenshot(&mut self, cx: &mut Context<Self>) {
+        self.direct.attach_menu = false;
+        let job = cx.background_executor().spawn(async { crate::shell::molecules::attachments::capture_screen() });
+        cx.spawn(async move |this, cx| {
+            let found = job.await;
+            let _ = this.update(cx, |this, cx| match found {
+                Ok(Some(path)) => this.direct_hold(vec![path], cx),
+                Ok(None) => {},
+                Err(error) => {
+                    this.direct.error = Some(error);
+                    cx.notify();
+                },
+            });
+        })
+        .detach();
+    }
+
     /// Asks the lead about the conversation as it stands (Send, a quick reply, Try again).
     pub(in crate::shell) fn direct_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.direct.busy.is_some() {
@@ -233,6 +286,7 @@ impl Shell {
         let Some(company) = self.current_company() else { return };
         let path = company.path.clone();
         let fox = self.direct.fox.clone();
+        let mut refused = None;
         let started = company
             .profile(&fox)
             .ok_or_else(|| "they aren't in this company any more".to_string())
@@ -240,8 +294,10 @@ impl Shell {
             .map(|writer| self.dm_chosen(writer))
             .and_then(|writer| {
                 let offer = self.wf_offer();
-                let prompt = workflow_chat::prompt(&offer, &writer.who, &self.direct.turns, self.direct.draft.as_ref());
-                Self::ask_as(writer, prompt, cx).map(|(who, task)| (who, task, offer))
+                let (turns, reading, line) = Self::dm_files(&path, &fox, &self.direct.turns, &writer.who);
+                refused = line;
+                let prompt = workflow_chat::prompt(&offer, &writer.who, &turns, self.direct.draft.as_ref());
+                Self::ask_as_reading(writer, prompt, reading, cx).map(|(who, task)| (who, task, offer))
             });
         let (who, task, offer) = match started {
             Ok(started) => started,
@@ -257,7 +313,7 @@ impl Shell {
         crate::platform::play_sent_sound();
         self.direct.busy_since = Some(loomfox_core::time::now_secs());
         self.tick_while_live(cx);
-        self.direct.error = None;
+        self.direct.error = refused;
         self.direct.created = None;
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
@@ -292,20 +348,41 @@ impl Shell {
         .detach();
     }
 
-    /// A worker's answer (not the lead's): one no-tools call with its soul and instructions,
+    /// What a DM call with attachments is made from: the turns with their files' paths pointing
+    /// at private copies, the guard of the folder holding them (the call may read there and
+    /// nowhere else; it is removed when the guard drops), and the line to show when a file
+    /// couldn't be copied. The shared `files/` folder is never granted: it may hold links
+    /// ([`loomfox_core::dm_read`]). Without files the call has no tools.
+    fn dm_files(company: &std::path::Path, fox: &str, turns: &[Turn], who: &str) -> (Vec<Turn>, Option<loomfox_core::dm_read::DmRead>, Option<String>) {
+        let state = crate::ui_state::state_dir().unwrap_or_else(std::env::temp_dir);
+        match loomfox_core::dm_read::prepare(&state, company, fox, turns) {
+            Ok(None) => (turns.to_vec(), None, None),
+            Ok(Some(prepared)) => {
+                let line = prepared.skipped_line(who);
+                (prepared.turns, prepared.read, line)
+            },
+            Err(_) => (turns.to_vec(), None, Some(format!("{who} can't open these files: their folder isn't safe to share (it's a link or has unusual characters)."))),
+        }
+    }
+
+    /// A worker's answer (not the lead's): one call with its soul and instructions, with no
+    /// tools unless the chat has files (then Read, in their folder only),
     /// read as plain text.
     fn direct_ask_worker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(company) = self.current_company() else { return };
         let (path, name) = (company.path.clone(), company.name.clone());
         let fox = self.direct.fox.clone();
+        let mut refused = None;
         let started = company
             .profile(&fox)
             .ok_or_else(|| "they aren't in this company any more".to_string())
             .and_then(|worker| self.writer_for(&path, worker))
             .map(|writer| self.dm_chosen(writer))
             .and_then(|writer| {
-                let prompt = workflow_chat::chat_prompt(&name, &writer.who, &self.direct.turns);
-                Self::ask_as(writer, prompt, cx)
+                let (turns, reading, line) = Self::dm_files(&path, &fox, &self.direct.turns, &writer.who);
+                refused = line;
+                let prompt = workflow_chat::chat_prompt(&name, &writer.who, &turns);
+                Self::ask_as_reading(writer, prompt, reading, cx)
             });
         let (who, task) = match started {
             Ok(started) => started,
@@ -321,7 +398,7 @@ impl Shell {
         crate::platform::play_sent_sound();
         self.direct.busy_since = Some(loomfox_core::time::now_secs());
         self.tick_while_live(cx);
-        self.direct.error = None;
+        self.direct.error = refused;
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             let reply = task.await;
@@ -423,64 +500,31 @@ impl Shell {
             .iter()
             .enumerate()
             .map(|(ix, turn)| {
-                let yours = turn.yours();
-                let (face, name) = if yours {
-                    (self.user_avatar(24.0, theme), div().child(self.user_label()).into_any_element())
-                } else {
-                    (
-                        self.bot_link(
-                            format!("dm-turn-face-{ix}"),
-                            &lead.id,
-                            LinkLook::Face,
-                            crate::shell::molecules::foxes::fox_avatar(&lead.name, lead.portrait.as_ref(), 24.0),
-                            cx,
-                        ),
-                        self.bot_link(format!("dm-turn-name-{ix}"), &lead.id, LinkLook::Name, lead.name.clone(), cx),
-                    )
-                };
-                let chips = (!yours && ix == last && dm.busy.is_none() && !turn.questions.is_empty()).then(|| {
-                    div().flex().flex_wrap().gap_2().pt_1().children(turn.questions.iter().enumerate().map(|(n, question)| {
-                        let text = question.clone();
-                        probed(
-                            format!("dm-q-{n}"),
-                            Button::new(("dm-q", n), question.clone()).variant(ButtonVariant::Outline).size(ButtonSize::Xs).on_click(cx.listener(
-                                move |this, _, window, cx| {
-                                    this.direct_say(text.clone(), window, cx);
-                                },
-                            )),
-                        )
-                    }))
-                });
-                probed(
-                    format!("dm-turn-{ix}"),
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .flex()
-                        .items_start()
-                        .gap_3()
-                        .child(face)
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap_0p5()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_baseline()
-                                        .gap_2()
-                                        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(name))
-                                        .when(turn.drafted, |this| {
-                                            this.child(div().text_xs().text_color(brand::apricot()).child("updated the draft"))
-                                        }),
+                let mut extra: Vec<AnyElement> = Vec::new();
+                if turn.drafted {
+                    extra.push(div().text_xs().text_color(brand::apricot()).child("updated the draft").into_any_element());
+                }
+                if !turn.yours() && ix == last && dm.busy.is_none() && !turn.questions.is_empty() {
+                    extra.push(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .children(turn.questions.iter().enumerate().map(|(n, question)| {
+                                let text = question.clone();
+                                probed(
+                                    format!("dm-q-{n}"),
+                                    Button::new(("dm-q", n), question.clone()).variant(ButtonVariant::Outline).size(ButtonSize::Xs).on_click(cx.listener(
+                                        move |this, _, window, cx| {
+                                            this.direct_say(text.clone(), &[], window, cx);
+                                        },
+                                    )),
                                 )
-                                .child(div().w_full().min_w_0().text_sm().line_height(px(21.0)).child(self.chat_text(&format!("turn-{ix}"), &turn.text, self.current_company(), theme, cx)))
-                                .children(chips),
-                        ),
-                )
+                            }))
+                            .into_any_element(),
+                    );
+                }
+                self.dm_turn(lead, ix, extra, theme, cx)
             })
             .collect();
         // Loomfox's budget warning, among the turns at the time the bot passed its alert.
@@ -496,7 +540,7 @@ impl Shell {
                     lead.name
                 )
             } else {
-                format!("Ask {} anything about their work. Each message gets one answer, with no tools: nothing runs here.", lead.name)
+                format!("Ask {} anything about their work. Each message gets one answer, it can read files you attach and nothing else: nothing runs here.", lead.name)
             };
             vec![div().text_sm().text_color(theme.muted_foreground).child(hint).into_any_element()]
         } else {
@@ -545,14 +589,47 @@ impl Shell {
         let company = self.current_company();
         let skills = company.and_then(|company| self.skills_picker(company, &dm.input.text, &typed, if narrow { "dm-side" } else { "dm" }, theme, cx));
         let send = cx.entity().downgrade();
+        let weak = cx.entity().downgrade();
+        let (pick, remove, add, shot, change) = (weak.clone(), weak.clone(), weak.clone(), weak.clone(), weak);
         let actions = PromptActions {
-            attach: None,
-            remove: Rc::new(|_, _, _| {}),
+            attach: Some(Rc::new(move |_, cx| {
+                let _ = pick.update(cx, |this, cx| this.direct_pick(cx));
+            })),
+            remove: Rc::new(move |ix, _, cx| {
+                let _ = remove.update(cx, |this, cx| {
+                    if ix < this.direct.input.files.len() {
+                        this.direct.input.files.remove(ix);
+                    }
+                    cx.notify();
+                });
+            }),
             send: Rc::new(move |window, cx| {
                 let _ = send.update(cx, |this, cx| this.direct_send(window, cx));
             }),
-            pickers: self.dm_pickers(lead, theme, cx),
+            pickers: self.bot_pickers(lead, "dm", theme, cx),
+            add: Some(Rc::new(move |paths, _, cx| {
+                let _ = add.update(cx, |this, cx| this.direct_hold(paths, cx));
+            })),
+            menu: Some(crate::shell::organisms::prompt_input::AttachMenu {
+                open: dm.attach_menu,
+                on_open_change: Rc::new(move |open, _, cx| {
+                    let open = *open;
+                    let _ = change.update(cx, |this, cx| {
+                        this.direct.attach_menu = open;
+                        cx.notify();
+                    });
+                }),
+                screenshot: Rc::new(move |_, cx| {
+                    let _ = shot.update(cx, |this, cx| this.direct_screenshot(cx));
+                }),
+            }),
         };
+        let who = crate::shell::molecules::composer::who_line(
+            vec![crate::shell::molecules::foxes::fox_avatar(&lead.name, lead.portrait.as_ref(), 18.0)],
+            format!("{} answers", lead.name),
+            theme,
+        )
+        .into_any_element();
         let pad = if narrow { 3.0 } else { 6.0 };
         let frame = {
             use std::hash::{Hash, Hasher};
@@ -587,7 +664,10 @@ impl Shell {
                             .child(crate::shell::organisms::selectable_text::area(
                                 &self.ch.select,
                                 place,
-                                div().w_full().min_w_0().flex().flex_col().gap_4().px(px(pad * 4.0)).py_4().children(body),
+                                // One centred column, as the board's (720 wide); beside a channel, the side's width.
+                                div().w_full().min_w_0().px(px(pad * 4.0)).py_4().child(
+                                    div().w_full().max_w(px(720.0)).mx_auto().flex().flex_col().gap(px(24.0)).children(body),
+                                ),
                                 cx,
                             )),
                     )
@@ -596,6 +676,9 @@ impl Shell {
             .child(
                 div()
                     .flex_none()
+                    .w_full()
+                    .max_w(px(720.0 + pad * 8.0))
+                    .mx_auto()
                     .px(px(pad * 4.0))
                     .pb_4()
                     .flex()
@@ -604,8 +687,7 @@ impl Shell {
                     .children(status)
                     .children(waits)
                     .children(skills)
-                    // No "who answers" chip: the conversation is already with the lead.
-                    .child(prompt_input("dm", &dm.input, None, dm.busy.is_some(), actions, theme, cx)),
+                    .child(prompt_input("dm", &dm.input, Some(who), dm.busy.is_some(), actions, theme, cx)),
             )
             .into_any_element()
     }

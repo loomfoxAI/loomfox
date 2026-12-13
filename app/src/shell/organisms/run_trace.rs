@@ -12,6 +12,8 @@ use gpui::{AnyElement, ClipboardItem, Context, FontWeight, SharedString, StyledT
 use loomfox_core::run_trace::{Ask, FilesVerb, Item, PlanState, State, Trace};
 
 use crate::data::{CompanyView, DispatchView, Turn};
+use crate::shell::organisms::ai::model::{elapsed, files_words};
+use crate::shell::organisms::ai::trace::{Words, kids, words};
 use crate::shell::Shell;
 use crate::shell::molecules::chat;
 use crate::shell::molecules::foxes::fox_avatar;
@@ -19,8 +21,8 @@ use crate::shell::organisms::selectable_text;
 use crate::shell::pages::onboarding::probed;
 use crate::tokens::brand;
 use crate::tokens::icons::{
-    BRAIN, CHEVRON_DOWN, CHEVRON_RIGHT, CIRCLE, CIRCLE_CHECK, CIRCLE_X, COPY, EXTERNAL_LINK, FILE_TEXT, GLOBE, LAYERS, PENCIL, ROUTE, SEARCH,
-    SQUARE_TERMINAL, icon,
+    BRAIN, CHECK, CHEVRON_DOWN, CHEVRON_RIGHT, CIRCLE, CIRCLE_CHECK, CIRCLE_X, COPY, EXTERNAL_LINK, FILE_CODE, FILE_TEXT, FLASK_CONICAL, GLOBE,
+    LAYERS, PENCIL, ROUTE, SQUARE_TERMINAL, X, icon,
 };
 use crate::tokens::theme::Theme;
 use crate::ui::button::{Button, ButtonSize, ButtonVariant};
@@ -42,6 +44,12 @@ pub(in crate::shell) fn trace_of(run: &DispatchView) -> Trace {
     let Some(session) = run.session.as_ref() else { return Trace::default() };
     // Steps without an end run only mid-turn: an agent at its prompt after Stop runs nothing.
     let live = matches!(run.turn(), Turn::Working { .. } | Turn::Asking);
+    trace_of_session(session, live)
+}
+
+/// [`trace_of`] for a session read from its file: `live` while its agent is mid-turn (its steps
+/// without an end still run).
+pub(in crate::shell) fn trace_of_session(session: &loomfox_core::usage::Session, live: bool) -> Trace {
     if session.agent == "codex" {
         let Some(rollout) = session.conversation.as_deref().and_then(codex_rollout) else { return Trace::default() };
         return TRACES.lock().map(|mut cache| cache.read(&[rollout], &session.file, live, true)).unwrap_or_default();
@@ -78,20 +86,9 @@ pub(in crate::shell) fn worked_words(secs: u64) -> String {
     format!("Worked for {}", chat::short_elapsed(secs))
 }
 
-/// A row's words: the bold part, a mono part (a command) after it, and the dim part.
-struct Words {
-    bold: String,
-    mono: Option<String>,
-    dim: Option<String>,
-}
-
-fn words(bold: impl Into<String>, mono: Option<String>, dim: Option<String>) -> Words {
-    Words { bold: bold.into(), mono, dim }
-}
-
-/// How long, for a folded row: "18s", "2m".
+/// How long, for a folded row: "18s", "1m 12s".
 fn took(secs: Option<u64>) -> Option<String> {
-    secs.filter(|secs| *secs > 0).map(chat::short_elapsed)
+    secs.filter(|secs| *secs > 0).map(elapsed)
 }
 
 /// `path` inside `worktree`, else as it is.
@@ -152,7 +149,7 @@ pub(in crate::shell) fn copy_button<V: 'static>(name: String, label: &'static st
             .text_color(theme.muted_foreground)
             .cursor_pointer()
             .hover(|this| this.text_color(theme.foreground))
-            .child(icon(if shown == label { COPY } else { CIRCLE_CHECK }).size(px(13.0)))
+            .child(icon(if shown == label { COPY } else { CIRCLE_CHECK }).size(px(13.0)).text_color(theme.muted_foreground))
             .child(shown)
             .on_click(cx.listener(move |_, _, _, cx| {
                 cx.stop_propagation();
@@ -215,71 +212,14 @@ impl Shell {
     /// on a row with more opens or folds it.
     #[allow(clippy::too_many_arguments)]
     fn trace_row(&self, key: &str, more: bool, open: bool, mark: AnyElement, state: State, words: Words, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let color = match state {
-            State::Running => brand::working(),
-            State::Failed => brand::failed(),
-            State::Done | State::Stopped => theme.foreground,
-        };
-        let chevron = div()
-            .flex_none()
-            .w(px(16.0))
-            .flex()
-            .justify_center()
-            .children(more.then(|| icon(if open { CHEVRON_DOWN } else { CHEVRON_RIGHT }).size(px(12.0)).text_color(theme.muted_foreground)));
-        // The bold words, the command in mono, then the dim words: each its own selectable piece.
-        let line = div()
-            .min_w_0()
-            .flex()
-            .items_baseline()
-            .gap_1()
-            .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).text_color(color).child(selectable_text::text(
-                &self.ch.select,
-                format!("{key}-b"),
-                StyledText::new(SharedString::from(words.bold)),
-            )))
-            .children(words.mono.map(|mono| {
-                div().min_w_0().truncate().font_family(self.mono.clone()).text_size(px(12.0)).text_color(color).child(selectable_text::text(
-                    &self.ch.select,
-                    format!("{key}-m"),
-                    StyledText::new(SharedString::from(mono)),
-                ))
-            }))
-            .children(words.dim.map(|dim| {
-                div().flex_none().ml_1().text_color(theme.muted_foreground).font_features(crate::tokens::fonts::numeric()).child(selectable_text::text(
-                    &self.ch.select,
-                    format!("{key}-d"),
-                    StyledText::new(SharedString::from(dim)),
-                ))
-            }));
-        let row = div()
-            .id(SharedString::from(key.to_string()))
-            .flex()
-            .items_center()
-            .gap_2()
-            .py(px(3.0))
-            .min_w_0()
-            .text_size(px(13.0))
-            .text_color(theme.muted_foreground)
-            .child(chevron)
-            .child(div().flex_none().w(px(16.0)).flex().justify_center().child(mark))
-            .child(line);
-        let row = if more {
-            let toggle = key.to_string();
-            row.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
-                cx.stop_propagation();
-                let now = !this.trace_row_open(&toggle, open);
-                this.ch.trace_open.insert(toggle.clone(), now);
-                cx.notify();
-            }))
-        } else {
-            row
-        };
-        probed(key.to_string(), row)
+        let _ = theme;
+        self.ai_line(key, more, open, mark, state, words, false, cx)
     }
 
-    /// A test command's rows: "Ran `cargo test` · 12 passed" folded, or "Ran 5 tests, 1 failed"
-    /// open with each file (a failing one open with its tests and what the failed one said),
-    /// then the first failure's error and stack trace, its framework frames folded.
+    /// A test command's rows (Test Results): "Ran `cargo test` · 12 passed" folded, or "Ran 214
+    /// tests, 1 failed" open with each file, a failing one open with its tests; under the failed
+    /// test, the command and what it said in red (Stack Trace), then the frames in your code and
+    /// the framework's folded.
     #[allow(clippy::too_many_arguments)]
     fn test_rows(
         &self,
@@ -292,13 +232,15 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let failed = tests.failed > 0;
-        let more = !tests.suites.is_empty();
+        let trace = tests.trace.as_ref().filter(|_| failed);
+        let more = !tests.suites.is_empty() || trace.is_some();
         let mut out = Vec::new();
         let row = if failed {
             let label = format!("Ran {}, {} failed", crate::shell::templates::companies::plural(tests.total(), "test", "tests"), tests.failed);
-            self.trace_row(key, more, open, self.trace_mark(key, State::Failed, SQUARE_TERMINAL, theme, cx), State::Failed, words(label, None, None), theme, cx)
+            let mark = icon(FLASK_CONICAL).size(px(14.0)).text_color(brand::failed()).into_any_element();
+            self.trace_row(key, more, open, mark, State::Failed, words(label, None, None), theme, cx)
         } else {
-            let passed = format!("{} passed", tests.passed);
+            let passed = format!("{} passed", crate::shell::organisms::ai::model::thousands(tests.passed));
             let dim = match took(secs) {
                 Some(took) => format!("{passed} · {took}"),
                 None => passed,
@@ -306,96 +248,112 @@ impl Shell {
             self.trace_row(key, more, open, self.trace_mark(key, State::Done, SQUARE_TERMINAL, theme, cx), State::Done, words("Ran", Some(command.to_string()), Some(dim)), theme, cx)
         };
         out.push(row);
-        if open && more {
-            let mut suites = Vec::new();
-            for (ix, suite) in tests.suites.iter().enumerate() {
-                let suite_key = format!("{key}-s{ix}");
-                let bad = suite.failed > 0;
-                let suite_open = self.trace_row_open(&suite_key, bad);
-                let count = suite.count.max(suite.cases.len());
-                let dim = if bad {
-                    format!("{}, {} failed", crate::shell::templates::companies::plural(count, "test", "tests"), suite.failed)
-                } else {
-                    crate::shell::templates::companies::plural(count, "test", "tests")
-                };
-                let state = if bad { State::Failed } else { State::Done };
-                let mark = self.trace_mark(&suite_key, state, CIRCLE_CHECK, theme, cx);
-                suites.push(self.trace_row(&suite_key, !suite.cases.is_empty(), suite_open, mark, state, words(suite.name.clone(), None, Some(dim)), theme, cx));
-                if suite_open {
-                    let mut cases = Vec::new();
-                    for (n, case) in suite.cases.iter().enumerate() {
-                        let case_key = format!("{suite_key}-c{n}");
-                        let state = if case.passed { State::Done } else { State::Failed };
-                        let mark = self.trace_mark(&case_key, state, CIRCLE_CHECK, theme, cx);
-                        cases.push(self.trace_row(&case_key, false, false, mark, state, words(case.name.clone(), None, None), theme, cx));
-                        if let Some(message) = case.message.as_deref().filter(|_| !case.passed) {
-                            cases.push(Self::trace_nest(vec![self.trace_output(&case_key, message, true, theme)]));
-                        }
-                    }
-                    suites.push(Self::trace_nest(cases));
-                }
-            }
-            out.push(Self::trace_nest(suites));
+        if !open || !more {
+            return out;
         }
-        if let Some(trace) = tests.trace.as_ref().filter(|_| failed) {
-            let trace_key = format!("{key}-trace");
-            let trace_open = self.trace_row_open(&trace_key, true);
-            // The error in mono, so a long one truncates in its row.
-            let mark = self.trace_mark(&trace_key, State::Failed, CIRCLE_X, theme, cx);
-            out.push(self.trace_row(&trace_key, !trace.frames.is_empty(), trace_open, mark, State::Failed, words("Failed:", Some(trace.error.clone()), None), theme, cx));
-            if trace_open && !trace.frames.is_empty() {
-                let (framework, own): (Vec<_>, Vec<_>) = trace.frames.iter().partition(|frame| frame.framework);
-                let mut rows: Vec<AnyElement> = own
-                    .iter()
-                    .enumerate()
-                    .map(|(n, frame)| {
-                        let frame_key = format!("{trace_key}-f{n}");
-                        let mark = icon(FILE_TEXT).size(px(13.0)).text_color(theme.muted_foreground).into_any_element();
-                        let (bold, mono) = match &frame.function {
-                            Some(function) => (function.clone(), frame.location.clone()),
-                            None => (frame.location.clone(), String::new()),
-                        };
-                        self.frame_row(&frame_key, mark, &bold, &mono, theme)
-                    })
-                    .collect();
-                if !framework.is_empty() {
-                    let fw_key = format!("{trace_key}-fw");
-                    let fw_open = self.trace_row_open(&fw_key, false);
-                    let mark = icon(LAYERS).size(px(13.0)).text_color(theme.muted_foreground).into_any_element();
-                    let label = crate::shell::templates::companies::plural(framework.len(), "framework frame", "framework frames");
-                    rows.push(self.trace_row(&fw_key, true, fw_open, mark, State::Done, words(label, None, None), theme, cx));
-                    if fw_open {
-                        let frames = framework
-                            .iter()
-                            .enumerate()
-                            .map(|(n, frame)| {
-                                let mark = icon(FILE_TEXT).size(px(13.0)).text_color(theme.muted_foreground).into_any_element();
-                                self.frame_row(&format!("{fw_key}-{n}"), mark, frame.function.as_deref().unwrap_or_default(), &frame.location, theme)
-                            })
-                            .collect();
-                        rows.push(Self::trace_nest(frames));
+        // The first failure's error and frames go under the first failing file; without files,
+        // straight under the row.
+        let mut trace_shown = false;
+        let mut suites = Vec::new();
+        for (ix, suite) in tests.suites.iter().enumerate() {
+            let suite_key = format!("{key}-s{ix}");
+            let bad = suite.failed > 0;
+            let suite_open = self.trace_row_open(&suite_key, bad);
+            let count = suite.count.max(suite.cases.len());
+            let label = if bad {
+                format!("{}, {}, {} failed", suite.name, crate::shell::templates::companies::plural(count, "test", "tests"), suite.failed)
+            } else {
+                format!("{}, {}", suite.name, crate::shell::templates::companies::plural(count, "test", "tests"))
+            };
+            let state = if bad { State::Failed } else { State::Done };
+            let mark = icon(FILE_CODE).size(px(14.0)).text_color(if bad { brand::failed() } else { gpui::rgb(0xAAA9AD).into() }).into_any_element();
+            let has = !suite.cases.is_empty() || (bad && trace.is_some() && !trace_shown);
+            suites.push(self.ai_line(&suite_key, has, suite_open, mark, state, words(label, None, None), true, cx));
+            if suite_open && has {
+                let mut cases = Vec::new();
+                for (n, case) in suite.cases.iter().enumerate() {
+                    let case_key = format!("{suite_key}-c{n}");
+                    let state = if case.passed { State::Done } else { State::Failed };
+                    let mark = if case.passed {
+                        icon(CHECK).size(px(14.0)).text_color(gpui::rgb(0xAAA9AD)).into_any_element()
+                    } else {
+                        icon(X).size(px(14.0)).text_color(brand::failed()).into_any_element()
+                    };
+                    let said = case.message.clone().filter(|_| !case.passed);
+                    let case_open = self.trace_row_open(&case_key, said.is_some());
+                    cases.push(self.ai_line(&case_key, said.is_some(), case_open, mark, state, words(case.name.clone(), None, None), true, cx));
+                    if let Some(said) = said.filter(|_| case_open) {
+                        cases.push(self.error_well(&case_key, command, &said));
                     }
                 }
-                out.push(Self::trace_nest(rows));
+                if bad && !trace_shown && let Some(trace) = trace {
+                    trace_shown = true;
+                    if suite.cases.iter().all(|case| case.passed || case.message.is_none()) {
+                        cases.push(self.error_well(&format!("{suite_key}-err"), command, &trace.error));
+                    }
+                    cases.extend(self.frame_rows(&format!("{key}-trace"), trace, cx));
+                }
+                suites.push(kids(cases));
             }
         }
+        if let Some(trace) = trace.filter(|_| !trace_shown) {
+            suites.push(self.error_well(&format!("{key}-err"), command, &trace.error));
+            suites.extend(self.frame_rows(&format!("{key}-trace"), trace, cx));
+        }
+        out.push(kids(suites));
         out
     }
 
-    /// A stack frame: its function in mono, then where, dim.
-    fn frame_row(&self, key: &str, mark: AnyElement, function: &str, location: &str, theme: &Theme) -> AnyElement {
+    /// What a failed test said, under the command that ran it: the command dim, the rest red.
+    fn error_well(&self, key: &str, command: &str, said: &str) -> AnyElement {
+        let head = format!("$ {command}\n\n");
+        let text = format!("{head}{said}");
+        let highlights = vec![
+            (0..head.len(), gpui::HighlightStyle { color: Some(gpui::rgb(0x8E8D91).into()), ..Default::default() }),
+            (head.len()..text.len(), gpui::HighlightStyle { color: Some(brand::failed()), ..Default::default() }),
+        ];
         div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .py(px(2.0))
-            .min_w_0()
+            .w_full()
+            .p(px(12.0))
+            .rounded(px(14.0))
+            .bg(crate::shell::organisms::ai::trace::well())
             .font_family(self.mono.clone())
             .text_size(px(12.0))
-            .child(div().flex_none().w(px(16.0)).flex().justify_center().child(mark))
-            .child(div().flex_none().text_color(theme.foreground).child(selectable_text::text(&self.ch.select, format!("{key}-fn"), StyledText::new(SharedString::from(function.to_string())))))
-            .child(div().min_w_0().truncate().text_color(theme.muted_foreground).child(selectable_text::text(&self.ch.select, format!("{key}-at"), StyledText::new(SharedString::from(location.to_string())))))
+            .line_height(px(19.5))
+            .child(selectable_text::text(&self.ch.select, format!("{key}-err"), StyledText::new(SharedString::from(text)).with_highlights(highlights)))
             .into_any_element()
+    }
+
+    /// A stack trace's frames: yours as "function in file:line", then the framework's folded
+    /// into one row.
+    fn frame_rows(&self, key: &str, trace: &loomfox_core::test_output::Trace, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let (framework, own): (Vec<_>, Vec<_>) = trace.frames.iter().partition(|frame| frame.framework);
+        let frame_mark = || icon(FILE_TEXT).size(px(14.0)).text_color(gpui::rgb(0xAAA9AD)).into_any_element();
+        let frame_words = |frame: &loomfox_core::test_output::Frame| match &frame.function {
+            Some(function) => format!("{function} in {}", frame.location),
+            None => frame.location.clone(),
+        };
+        let mut rows: Vec<AnyElement> = own
+            .iter()
+            .enumerate()
+            .map(|(n, frame)| self.ai_line(&format!("{key}-f{n}"), false, false, frame_mark(), State::Done, words(frame_words(frame), None, None), true, cx))
+            .collect();
+        if !framework.is_empty() {
+            let fw_key = format!("{key}-fw");
+            let fw_open = self.trace_row_open(&fw_key, false);
+            let mark = icon(LAYERS).size(px(14.0)).text_color(gpui::rgb(0xAAA9AD)).into_any_element();
+            let label = crate::shell::templates::companies::plural(framework.len(), "framework frame", "framework frames");
+            rows.push(self.ai_line(&fw_key, true, fw_open, mark, State::Done, words(label, None, None), true, cx));
+            if fw_open {
+                let frames = framework
+                    .iter()
+                    .enumerate()
+                    .map(|(n, frame)| self.ai_line(&format!("{fw_key}-{n}"), false, false, frame_mark(), State::Done, words(frame_words(frame), None, None), true, cx))
+                    .collect();
+                rows.push(kids(frames));
+            }
+        }
+        rows
     }
 
     /// The mark for a state: the spinner while it runs, else `still` in the row's colour.
@@ -403,13 +361,13 @@ impl Shell {
         match state {
             State::Running => chat::spin(format!("{key}-spin"), theme, cx),
             State::Failed => icon(CIRCLE_X).size(px(14.0)).text_color(brand::failed()).into_any_element(),
-            State::Done | State::Stopped => icon(still).size(px(14.0)).text_color(theme.muted_foreground).into_any_element(),
+            State::Done | State::Stopped => icon(still).size(px(14.0)).text_color(gpui::rgb(0xAAA9AD)).into_any_element(),
         }
     }
 
-    /// What is under an open row, indented under its words.
+    /// What is under an open row, hung from the guide under its chevron.
     fn trace_nest(children: Vec<AnyElement>) -> AnyElement {
-        div().pl(px(24.0)).pt(px(2.0)).pb_1().flex().flex_col().gap(px(2.0)).children(children).into_any_element()
+        kids(children)
     }
 
     /// One selectable line under a step: "No output", its exit code, why it failed.
@@ -426,29 +384,8 @@ impl Shell {
 
     /// A command's output, in mono, in its own well; red when it failed.
     fn trace_output(&self, key: &str, text: &str, failed: bool, theme: &Theme) -> AnyElement {
-        div()
-            .max_w(px(620.0))
-            .px(px(10.0))
-            .py(px(8.0))
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(theme.border)
-            .bg(brand::panel())
-            .font_family(self.mono.clone())
-            .text_size(px(12.0))
-            .line_height(px(19.5))
-            .text_color(theme.foreground.opacity(0.85))
-            .overflow_hidden()
-            .child(selectable_text::text(
-                &self.ch.select,
-                format!("{key}-out"),
-                StyledText::new(SharedString::from(text.to_string())).with_highlights(if failed {
-                    error_lines(text).into_iter().map(|range| (range, gpui::HighlightStyle { color: Some(brand::failed()), ..Default::default() })).collect()
-                } else {
-                    Vec::new()
-                }),
-            ))
-            .into_any_element()
+        let _ = theme;
+        self.ai_output(key, text, failed)
     }
 
     /// Run `run`'s trace as rows, under its key `key` (unique on screen). None when it has
@@ -472,7 +409,8 @@ impl Shell {
         }
         for (ix, item) in items.into_iter().skip(hidden) {
             let row_key = format!("{key}-{ix}");
-            rows.extend(self.trace_item(company, run, item, &row_key, worktree.as_deref(), theme, cx));
+            let lines = trace.meta.get(ix).and_then(|meta| meta.lines);
+            rows.extend(self.trace_item(company, run, item, lines, &row_key, worktree.as_deref(), theme, cx));
         }
         rows.extend(self.handed_out(company, run, key, theme, cx));
         // The whole run's log, always there (not only on hover), so a failure can be copied.
@@ -482,40 +420,42 @@ impl Shell {
         (!rows.is_empty()).then(|| div().mt_1().max_w(px(640.0)).flex().flex_col().children(rows).into_any_element())
     }
 
+    /// One item's rows. `lines`: what its edits added and removed, when its calls said.
     #[allow(clippy::too_many_arguments)]
-    fn trace_item(
+    pub(in crate::shell) fn trace_item(
         &self,
         company: &CompanyView,
         run: &DispatchView,
         item: &Item,
+        lines: Option<(usize, usize)>,
         key: &str,
         worktree: Option<&std::path::Path>,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let open = self.trace_row_open(key, item.open());
+        let open = self.trace_row_open(key, crate::shell::organisms::ai::model::opens(item));
         let more = item.has_more();
         let mut out = Vec::new();
         match item {
             Item::Thinking { secs, text, state } => {
                 let (label, mark) = match state {
-                    State::Running => ("Thinking".to_string(), chat::spin(format!("{key}-spin"), theme, cx)),
+                    State::Running => ("Thinking…".to_string(), chat::spin(format!("{key}-spin"), theme, cx)),
                     _ => (
                         match took(*secs) {
                             Some(secs) => format!("Thought for {secs}"),
                             None => "Thought".to_string(),
                         },
-                        icon(BRAIN).size(px(14.0)).text_color(theme.muted_foreground).into_any_element(),
+                        icon(BRAIN).size(px(14.0)).text_color(gpui::rgb(0xAAA9AD)).into_any_element(),
                     ),
                 };
                 out.push(self.trace_row(key, more, open, mark, *state, words(label, None, None), theme, cx));
                 if open && more {
                     out.push(Self::trace_nest(vec![
                         div()
-                            .max_w(px(520.0))
-                            .text_size(px(13.0))
-                            .line_height(px(19.5))
-                            .text_color(theme.muted_foreground)
+                            .max_w(px(560.0))
+                            .text_size(px(13.5))
+                            .line_height(px(20.0))
+                            .text_color(crate::shell::organisms::ai::trace::dim())
                             .child(selectable_text::text(&self.ch.select, format!("{key}-text"), StyledText::new(SharedString::from(text.clone()))))
                             .into_any_element(),
                     ]));
@@ -552,9 +492,9 @@ impl Shell {
                 out.push(self.trace_row(key, more, open, mark, if unrun { State::Done } else { *state }, words(label, Some(shown), dim), theme, cx));
                 if open && more {
                     let failed = *state == State::Failed;
-                    // The row cuts a long command short; here it is whole, wrapped.
                     let mut nest = Vec::new();
-                    if command {
+                    // The row cuts a long command short; a failed one is here whole, wrapped.
+                    if command && failed {
                         nest.push(self.trace_note(format!("{key}-cmd"), format!("$ {target}"), theme, true));
                     }
                     match output {
@@ -570,26 +510,21 @@ impl Shell {
                             nest.push(self.trace_note(format!("{key}-why"), why.to_string(), theme, false));
                         }
                     }
-                    nest.push(copy_button(format!("{key}-copy"), "Copy", item.log(), theme, cx));
+                    if failed {
+                        nest.push(copy_button(format!("{key}-copy"), "Copy", item.log(), theme, cx));
+                    }
                     out.push(Self::trace_nest(nest));
                 }
             },
             Item::Files { verb, targets, state } => {
-                let n = targets.len();
-                let label = match (verb, state) {
-                    (FilesVerb::Read, State::Running) => "Reading the project files".to_string(),
-                    (FilesVerb::Read, _) => "Read the project files".to_string(),
-                    (FilesVerb::Edit, State::Running) => match targets.last() {
-                        Some(file) => format!("Editing {}", short_path(file, worktree)),
-                        None => "Editing files".to_string(),
-                    },
-                    (FilesVerb::Edit, _) => crate::shell::templates::companies::plural(n, "file edited", "files edited"),
-                };
-                let dim = (*verb == FilesVerb::Read && *state != State::Running).then(|| crate::shell::templates::companies::plural(n, "step", "steps"));
-                let still = if *verb == FilesVerb::Read { SEARCH } else { PENCIL };
+                let shown: Vec<String> = targets.iter().map(|target| short_path(target, worktree)).collect();
+                let (bold, mono, dim) = files_words(*verb, &shown, lines, *state == State::Running);
+                // One file is the row itself; more list under it.
+                let more = more && shown.len() > 1;
+                let still = if *verb == FilesVerb::Read { FILE_TEXT } else { PENCIL };
                 let mark = self.trace_mark(key, *state, still, theme, cx);
-                out.push(self.trace_row(key, more, open, mark, *state, words(label, None, dim), theme, cx));
-                if open {
+                out.push(self.trace_row(key, more, open, mark, *state, words(bold, mono, dim), theme, cx));
+                if open && more {
                     let rows = targets
                         .iter()
                         .enumerate()
@@ -864,7 +799,10 @@ impl Shell {
                         .rev()
                         .take(3)
                         .rev()
-                        .flat_map(|(ix, item)| self.trace_item(company, other, item, &format!("{sub_key}-{ix}"), worktree.as_deref(), theme, cx))
+                        .flat_map(|(ix, item)| {
+                            let lines = trace.meta.get(ix).and_then(|meta| meta.lines);
+                            self.trace_item(company, other, item, lines, &format!("{sub_key}-{ix}"), worktree.as_deref(), theme, cx)
+                        })
                         .collect();
                     card = card.child(Self::trace_nest(steps));
                 }

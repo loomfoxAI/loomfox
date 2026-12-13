@@ -204,15 +204,35 @@ pub fn cant_write_as(worker: &str, agent: &str, able: &[String]) -> String {
 /// `system`: instructions to run with (the CEO's). An agent with no one-shot mode
 /// ([`crate::agents::Caps::one_shot`]) can't be asked.
 pub fn one_shot_args(caps: &crate::agents::Caps, model: &str, system: &str) -> Result<Vec<String>, String> {
+    one_shot_args_reading(caps, model, system, None)
+}
+
+/// [`one_shot_args`] that may also open the files under `reading` (a DM's attachments folder):
+/// Claude Code gets its Read tool and nothing else, allowed for that folder only, the rest
+/// refused (`dontAsk`), so no write, no shell and no search. Codex already runs in its read-only
+/// sandbox, which lets it read them and write nothing. Pass [`crate::platform::safe_read_grant`]'s
+/// answer; a path with glob characters is refused.
+pub fn one_shot_args_reading(caps: &crate::agents::Caps, model: &str, system: &str, reading: Option<&std::path::Path>) -> Result<Vec<String>, String> {
     use crate::agents::OneShot;
+    // Defence in depth: callers hand over [`crate::platform::safe_read_grant`]'s answer.
+    if let Some(dir) = reading.filter(|dir| crate::platform::has_glob_chars(dir)) {
+        return Err(format!("{} can't be shared: its path has characters a permission rule would read as a pattern.", dir.display()));
+    }
     let mut args: Vec<String> = Vec::new();
     match caps.one_shot {
         OneShot::Claude => {
             // Not saved as a Claude Code session: one-shot calls stay out of the user's history.
             args.extend(
-                ["-p", "--no-session-persistence", "--output-format", "text", "--tools", "", "--permission-mode", "dontAsk", "--strict-mcp-config"]
-                    .map(String::from),
+                ["-p", "--no-session-persistence", "--output-format", "text"].map(String::from),
             );
+            match reading.and_then(|dir| dir.to_str()).filter(|dir| dir.starts_with('/')) {
+                // A rule's leading `//` is the filesystem's root; the folder is added so it is in reach.
+                Some(dir) => args.extend(
+                    ["--tools", "Read", "--allowedTools", &format!("Read(/{dir}/**)"), "--add-dir", dir].map(String::from),
+                ),
+                None => args.extend(["--tools", ""].map(String::from)),
+            }
+            args.extend(["--permission-mode", "dontAsk", "--strict-mcp-config"].map(String::from));
             args.extend(["--settings".to_string(), r#"{"disableAllHooks":true}"#.to_string()]);
             if !model.is_empty() {
                 args.extend(["--model".to_string(), model.to_string()]);
@@ -393,6 +413,57 @@ mod tests {
         assert_eq!(full_prompt(&crate::agents::CLAUDE, "Be brief.", "Go."), "Go.");
         assert_eq!(codex[..6], ["exec", "--ephemeral", "--skip-git-repo-check", "--ignore-user-config", "-s", "read-only"]);
         assert!(one_shot_args(&crate::agents::GEMINI, "", "").is_err());
+    }
+
+    #[test]
+    fn a_call_with_files_may_read_that_folder_and_nothing_else() {
+        let dir = std::path::Path::new("/co/direct/mira/files");
+        let claude = one_shot_args_reading(&crate::agents::CLAUDE, "", "", Some(dir)).unwrap();
+        let after = |flag: &str| claude.iter().position(|arg| arg == flag).map(|at| claude[at + 1].as_str());
+        assert_eq!(after("--tools"), Some("Read"));
+        assert_eq!(after("--allowedTools"), Some("Read(//co/direct/mira/files/**)"));
+        assert_eq!(after("--add-dir"), Some("/co/direct/mira/files"));
+        assert_eq!(after("--permission-mode"), Some("dontAsk"));
+        assert!(!claude.iter().any(|arg| arg == "Bash" || arg == "Write" || arg == "Edit"));
+        // With no files it is the no-tools call, as before.
+        assert_eq!(one_shot_args_reading(&crate::agents::CLAUDE, "", "", None).unwrap(), one_shot_args(&crate::agents::CLAUDE, "", "").unwrap());
+        // Codex's sandbox is read-only either way.
+        let codex = one_shot_args_reading(&crate::agents::CODEX, "", "", Some(dir)).unwrap();
+        assert!(codex.windows(2).any(|w| w == ["-s", "read-only"]));
+    }
+
+    #[test]
+    fn a_folder_with_glob_characters_is_refused_and_no_folder_means_no_read_tool() {
+        let odd = std::path::Path::new("/co/direct/mira/files/*");
+        assert!(one_shot_args_reading(&crate::agents::CLAUDE, "", "", Some(odd)).is_err());
+        let none = one_shot_args_reading(&crate::agents::CLAUDE, "", "", None).unwrap();
+        let at = none.iter().position(|arg| arg == "--tools").unwrap();
+        assert_eq!(none[at + 1], "");
+        assert!(!none.iter().any(|arg| arg == "Read" || arg.starts_with("Read(") || arg == "--add-dir"));
+    }
+
+    /// A stand-in `claude` that records what it was started with: the DM call's real argv.
+    #[cfg(unix)]
+    #[test]
+    fn the_run_a_dm_with_files_makes_is_started_with_read_for_their_folder_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (record, files) = (dir.path().join("argv"), dir.path().join("files"));
+        std::fs::create_dir(&files).unwrap();
+        let stub = dir.path().join("claude");
+        std::fs::write(&stub, format!("#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > '{}'\ncat > /dev/null\necho ok\n", record.display())).unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let args = one_shot_args_reading(&crate::agents::CLAUDE, "", "", Some(&crate::platform::real_path(&files).unwrap())).unwrap();
+        let out = run(&stub, &args, "hi", "/usr/bin:/bin", &dir.path().join("scratch"), Duration::from_secs(10)).unwrap();
+        assert_eq!(out.trim(), "ok");
+        let seen = std::fs::read_to_string(&record).unwrap();
+        let real = crate::platform::real_path(&files).unwrap();
+        let lines: Vec<&str> = seen.lines().collect();
+        let after = |flag: &str| lines.iter().position(|line| *line == flag).map(|at| lines[at + 1].to_string());
+        assert_eq!(after("--tools").as_deref(), Some("Read"));
+        assert_eq!(after("--allowedTools"), Some(format!("Read(/{}/**)", real.display())));
+        assert_eq!(after("--add-dir"), Some(real.display().to_string()));
+        assert!(!lines.iter().any(|line| matches!(*line, "Bash" | "Write" | "Edit" | "Grep" | "Glob")));
     }
 
     #[test]

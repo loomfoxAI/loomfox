@@ -1313,6 +1313,9 @@ The screenshot run also understands these variables:
   `LOOMFOX_SCREENSHOT_TASK_SENT=<sending|queued|woken|typed|held>:<epoch>` shows the shown task's chat as
   after Send to its bot at that time; the row under your message follows its session's own
   signals (`typed`) and writes nothing.
+  `LOOMFOX_SCREENSHOT_COMPOSER=<text>` types that text into the box of the page shown (a task's chat,
+  a DM, a channel or the notes) and `LOOMFOX_SCREENSHOT_COMPOSER_FILES=<paths>` holds those files there, as
+  + would (`..._TASK_FILES` is the same). Nothing is sent.
   `LOOMFOX_SCREENSHOT_LOAD_DELAY=<ms>` holds a channel's read back to show its loading rows.
   `LOOMFOX_SCREENSHOT_THREAD=<post id>` opens that post's thread beside the channel.
   `LOOMFOX_SCREENSHOT_CHAT_BOTTOM=1`
@@ -1409,11 +1412,65 @@ address and title).
   Codex has no permission-prompt hook, so its runs show no confirmation; compressed old rollouts
   (`.jsonl.zst`) aren't read. Agents write a command's output only once it finished, so a
   running command has no output to open. Test results come only from `cargo test`, Jest,
-  Vitest and pytest output. Left out of the design because nothing records them: checkpoints
-  and Restore, suggested replies, Good / Bad / Retry, and a reasoning token count. An agent's permission prompt has
+  Vitest and pytest output. Left out of the design because nothing records them: suggested
+  replies other than the two below, and a reasoning token count. An agent's permission prompt has
   Answer (it opens where you answer it) rather than Approve / Deny in the channel. Direct chats
-  and the task page don't show traces: their runs are one-shot lead runs without a transcript
-  Loomfox reads, and the task page shows run cards, not posts.
+  don't show traces: their runs are one-shot lead runs without a transcript Loomfox reads.
+- **Channel answers** (`organisms/ai/channel.rs`): a bot's post in a channel is one Message with
+  its run folded to one line above the answer ("Ran 4 steps · 38s"; "Running 2 steps · 22s" with
+  Stop while it works, unless a task card in the channel already has Stop), its rows under it
+  when opened, and a checkpoint row for each commit the run made (as on the task page; the
+  confirm card names the channel's project folder, and restores outside any task are
+  `restored`/`unrestored` events with no task). Under a thread's answers, chips that act in one
+  click, only from what the bots said: "Start OPN-1 with Theo" for a To do task with a bot that
+  a finished answer names (at most two; it posts "@Theo start OPN-1" in the thread) and "Make
+  this a task" for the newest finished answer (a queued task for you in the channel's project,
+  noted in the thread). No row while no bot has finished an answer; nothing like "Ask Mira for
+  the full ranking", which nothing in the data supports. With no bot members the header's faces
+  and count are the bots an untagged post goes to (every hired bot), never 0. Your post and the
+  bots' answers stay in the thread panel; the main column shows the post with its replies line.
+- **Direct message turns** (`organisms/ai/dm.rs`): a DM is the same thread in a centred 720px
+  column: your messages as bubbles ("Retried", "Answered in 9s" under the newest), each answer a
+  Message (face, name, role, time) with Copy, Good, Bad and Retry (hover-revealed, always on the
+  newest). Ratings and retries are `rated` / `retried` events with no task and the bot as `fox`.
+- **Task chat turns** (`organisms/ai`): the task page's Chat is the AI Elements thread. Your
+  messages are end-aligned muted bubbles that rise in (10px, 260ms, none under Reduce Motion),
+  with one line under the newest: Sending…, "{bot} gets it when this turn ends", "{bot} got your
+  message · 06:02" (its session's turn began after it), "{bot} is working · 9s", "Held: {bot}
+  needs your OK first" (a waiting folder ask for the task) or "Answered in 3m 2s" (the first
+  bot message after it). Each bot turn is one Message: the run's transcript split at your
+  prompts (`run_trace::Trace::turns`, `turn_items`), its answers being the bot's chat messages
+  in that turn's window (`model::window_of`). The newest turn shows its rows (Received, Thought
+  for 6s, tool rows, plan steps folded under the TodoWrite step they ran in when there are two
+  or more, the bot's own description edits with their diff, folder asks); earlier ones and a
+  turn you wrote after fold to "Ran 6 steps · 3m 40s". A live turn ends with "Working 1m 48s ·
+  step 3 of 4" and Stop; a failed one with Copy and Copy log; an answered one with Copy, Good,
+  Bad and Retry (always shown on the newest answer, on hover elsewhere; Retry only on the bot's
+  last turn). Good and Bad are kept as `rated` activity events ("good <ts> <session>" / "bad …"
+  / "cleared …", `ts` the answer's, `session` the id of the session that gave it; pressing the
+  lit one again clears it). Retry sends your message before it again to the same bot, keeping
+  your draft and held files; the bubble it sent reads "Retried" (a `retried` event names its
+  time). The thread reads the task's own activity lines (`TaskPageData::events`, all of them,
+  oldest first). What your last message did reads only under its bubble; the line under the
+  composer says what the next one will do.
+  A commit the bot made in the task's folder that turn (a `git commit` call in its transcript,
+  sha and subject from git's `[branch sha] subject` line) is a checkpoint row: "Theo committed
+  Add the failing test · a3f9c21" with Restore and Copy sha. Restore asks first ("Reset OPN-1's
+  folder to a3f9c21? Your current state is saved and can be brought back.") and then
+  (`loomfox_core::checkpoint::restore`) stashes work not committed (named with the time),
+  creates `loomfox/before-restore-<yyyymmdd-hhmmss>` at the current commit and runs `git reset
+  --hard <sha>` in that worktree only; a `restored` event keeps sha, branch and stash. The row
+  then reads "Restored to a3f9c21" with Undo, which resets to that branch, applies the stash and
+  drops it (`unrestored`). Undo first saves what happened since the restore the same way: work
+  not committed in a stash, and commits made since on `loomfox/before-undo-<stamp>`. Both refuse,
+  changing nothing, while any run or session of the company works in that folder, whatever its
+  task (folder projects share one folder): Restore says so at once ("Theo is working in this
+  folder now. Stop the run first, then restore."). A failed test run
+  opens by default to the failing case, its error and its app frames, framework frames folded.
+  A waiting folder ask is the card "Let Mira work in contribution's folder?" with Not now and
+  Allow (the same decision as Needs you; nothing grants it for you), placed in the live turn it
+  stopped or, for a run held before it started, on its own after your message; once decided it
+  is the row "Allowed to work in contribution's folder · by you · 06:04".
 - **Find a company**: the design's rows show a line about each company ("Design studio");
   companies have no such field, so the rows show their counts instead.
 - **Search inside a company**: it reads files on every change of the query (no index), so a
@@ -1640,7 +1697,7 @@ address and title).
     then folder rows), so Home, the project, bot and task pages and channels' task cards show
     them. Before this, a company with only folder projects showed its tasks nowhere. A hard
     budget stop targets `task_rows()` too, so a bot over budget is paused in folder tasks as well.
-  - Task page runs (Chat's run cards and Activity's Runs card): a whole row opens that run on
+  - Task page runs (the panel's Sessions and Activity's Runs card): a whole row opens that run on
     its bot's page (Runs tab, the run picked), so it stays in Companies; a live run keeps
     Stop, and a run of yours opens nothing. There is no Copy transcript path. A run's title
     is what its agent said when that is a sentence, else the task's title (a bare hook event
@@ -1811,14 +1868,9 @@ address and title).
   no data; Plan reads only a checklist written in the description, and Files lists the branch's
   changes, not uploads. A run card's cost is the usage the agent recorded; runs without usage
   show none. Activity and Related keep their earlier data (runs, history, mentions, overlaps).
-- **Task page, live run**: the card of the run working now counts its steps and shows its
-  latest three ("read  shop/notes/studio.md", "edit  shop/about.md  +18", paths inside the
-  worktree), then what the agent last said if it came after its last step. They come from the
-  Claude Code transcripts its session file names (`usage::session_steps`: each tool call once,
-  side chains left out), read off the UI thread when the page opens and on every refresh
-  (`Shell::load_task_steps`). Agents without such a transcript (Codex, Devin) keep the one line
-  their hooks report and no count. There is no Open terminal button: Code is reached from the
-  top bar.
+- **Task page, live run**: its steps are the turn's trace rows (see Task chat turns). Agents
+  without a transcript Loomfox reads (Devin) show their answers and the working row only.
+  There is no Open terminal button: Code is reached from the top bar.
 - **Task page, Activity › History**: All and Changes also list the files the task changed:
   each file of the branch's diff ("Sam changed shop/home.md +42 −3", timed by the last edit to
   it in a run's transcript, else the latest run's last report), then files an agent edited
@@ -1944,35 +1996,34 @@ loomfox browser click N | fill N --text T | send N | pay N | download N
   user can take the step themselves. A bot with a waiting browser approval shows as "needs you",
   and one that took a step in the last two minutes as "browsing" (`HomeView::browsing`, from
   `browser::last_steps`).
-- **Task page.** Tabs Chat, Activity, Related and Browser. Chat starts with run cards (worker,
-  duration, tokens, cost, outcome, transcript); a live run shows its detail, its cost so far and
-  how many sub-tasks are done, with Stop. The badge, the Waiting on you banner and the live
-  card read one state (`home_work::task_state`, `task_page::live_shown`): the banner shows
-  only for Needs you (a question in a session that still runs), the live card only for Working
-  or Monitoring, so a session that stopped without reporting, failed, was interrupted or has
-  gone quiet shows its badge and an ordinary run card. The banner says what the bot needs:
+- **Task page.** The layout of the AI Elements task boards: a 57px header (the id in mono, the
+  title, "Browser waits on you" when it does, the assignee's face and name · agent, ‹ › to the
+  tasks beside it, Notify and ⋯), the chat in the middle column (no wider than 720, the shared
+  composer under it) and the 320px panel on the right. ⋯ has Back, Hide / Show properties
+  (`]`), Activity, Related and Browser (each swaps the middle column, with Back to chat), then
+  the task's own actions. The panel's Properties hold the description ("Edited by Mira · just
+  now" after a bot's edit), Sessions (each open session on the task with its live state; a
+  click opens it on the bot's page) and Sub-tasks; Plan, Files and Tasks tabs show when they
+  have something. Run cards and status events are no longer in Chat: runs are in Sessions and
+  Activity, events in Activity. The badge and the Waiting on you banner read one state
+  (`home_work::task_state`): the banner shows only for Needs you (a question in a session that
+  still runs). The banner says what the bot needs:
   the task's blocked reason when it is blocked on you, else the session's last detail. A run
   that stopped without reporting, was interrupted or failed gets its own banner instead
   (`task_page::ended_words`): what happened (a stopped turn quotes its last words) and the
   state's buttons, Reply (focuses the reply box while its program runs) and Mark done (the
-  report `loomfox done` writes, `mark_run_done`; the task goes to review). The header shows
-  "Working · 4m" beside the badge while the live card does. Chat also lists the activity
-  log's asked, stopped, interrupted and failed events with their state shape and word
-  (`task_page::state_event`), and run cards carry the shared outcome badge. The status menu
+  report `loomfox done` writes, `mark_run_done`; the task goes to review). The status menu
   has To do, In progress, In review and Done (Done merges nothing; cleanup keeps a Done
   worktree whose branch isn't in its base). Panel groups have no captions (their names are
   code comments); the Tasks tab heads each list (Parent, Sub-tasks, Waiting on, Blocking). The
   Sub-tasks card shows each sub-task with its state shape, its state line (struck through once
-  done) and badge, and a progress bar. The layout follows the TaskDetail boards: a top bar
-  over the column (company › parent › id, the neighbours "KTS-8 ‹ › KTS-10", Properties with
-  its `]` key hint and ⋯ as outlined pills), the content no wider than 820, the header line (shape, id, badge,
-  "Working · 4m", "Goal: …"), for a task in review a banner (TaskDetailReview): "Ready for your
+  done) and badge, and a progress bar. For a task in review a banner (TaskDetailReview): "Ready for your
   review.", its report's first paragraph (else its last run's line), the files its branch
   changed, Approve & mark done (to Done, logged "done") and Request changes (a note, Enter or
   Send back: posted in its chat from you as a reply is, the task back to In progress, logged
   "started"; a session still running gets it typed in, else its bot starts again in the task's
   worktree, made again if it was removed, as a new task's bot is started, with "{id} was sent
-  back from review" and the note as its prompt), Output on one line (file pills, then branch and count), Runs,
+  back from review" and the note as its prompt), Runs,
   History (with each actor's face) and Related's lists as cards with a count, and the reply
   box addressed by name ("Reply to Sam", "Sam reads it at the next step"). The title keeps the
   serif of TaskDetail-xf2d (the three ALX-4 boards draw it in Inter). The right panel has tabs: Properties (work with Reviewer, links that

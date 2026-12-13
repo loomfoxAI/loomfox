@@ -2,6 +2,7 @@
 //! list, task rows, menus, the terminal and file views).
 
 pub(super) mod activity;
+pub(super) mod ai;
 pub(super) mod agent_cards;
 pub(super) mod agent_install;
 pub(super) mod clone_github;

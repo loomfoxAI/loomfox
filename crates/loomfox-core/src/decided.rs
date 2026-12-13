@@ -239,12 +239,21 @@ pub fn ask(company: &Company, item: &Approval, text: &str, live: Live) -> Result
 
 /// Your reply to mail `id` from a bot: sent the way `loomfox reply` sends it (to the run that
 /// wrote it while it runs, else to its bot's box) and kept in your DM with that bot, its
-/// message first, so the conversation is in one place. Returns what reaches them.
-pub fn reply_from_you(company: &Company, id: &str, text: &str, live: Live) -> Result<Reach, String> {
-    let text = text.trim();
-    if text.is_empty() {
+/// message first, so the conversation is in one place. `files` are what you attached, already
+/// saved in the DM's folder (full paths): the bot is told where to read them. Returns what
+/// reaches them.
+pub fn reply_from_you(company: &Company, id: &str, text: &str, files: &[std::path::PathBuf], live: Live) -> Result<Reach, String> {
+    let said = text.trim();
+    if said.is_empty() && files.is_empty() {
         return Err("Write your reply first.".into());
     }
+    let attached = if files.is_empty() {
+        String::new()
+    } else {
+        format!("\n\nThey attached these files, read them: {}", files.iter().map(|file| file.display().to_string()).collect::<Vec<_>>().join(", "))
+    };
+    let text = format!("{said}{attached}");
+    let text = text.trim();
     let original = mail::find(&company.path, id).ok_or_else(|| format!("There is no message {id}."))?;
     let from = original.from.strip_prefix("dispatch:").and_then(|n| n.parse::<u32>().ok()).and_then(|n| crate::dispatch::get(company, n));
     let Sent::Posted(posted) = orchestrate::reply(company, &Sender::You, id, text.to_string(), live)? else {
@@ -257,7 +266,7 @@ pub fn reply_from_you(company: &Company, id: &str, text: &str, live: Live) -> Re
         if !turns.iter().any(|turn| turn.by == fox && turn.text == original.body.trim()) {
             let _ = crate::workflow_chat::record(&company.path, &fox, &fox, &original.body);
         }
-        let _ = crate::workflow_chat::say(&company.path, &fox, text);
+        let _ = crate::workflow_chat::say(&company.path, &fox, said, files);
     }
     let approvals = approval::list(&company.path);
     let about = approval::about_mail(&approvals, &original).map(|(item, _)| item);
@@ -276,15 +285,21 @@ pub fn task_say_line(project: &Project, id: &str) -> String {
 /// woken with it, in the task's folder, linked to the task). The bot answers in the chat with
 /// [`task_say_line`]. Nothing moves the task: a task in review stays in review. Returns what
 /// reaches the bot; with nobody on the task, only the chat has it.
-pub fn task_message(company: &Company, project: &Project, task: &Task, text: &str, live: Live) -> Result<Reach, String> {
+pub fn task_message(company: &Company, project: &Project, task: &Task, text: &str, files: &[std::path::PathBuf], live: Live) -> Result<Reach, String> {
     let text = text.trim();
     task::post(project, task, GOD, text)?;
     let Some(fox) = task.fox.clone().filter(|fox| company.foxes().iter().any(|each| each.id == *fox)) else {
         return Ok(Reach { why: Some("nobody has the task".into()), ..Reach::default() });
     };
     let id = task.id.clone().unwrap_or_else(|| task.key.clone());
+    // `files`: what they attached, already saved (their full paths, so the bot can open them).
+    let attached = if files.is_empty() {
+        String::new()
+    } else {
+        format!("\n\nThey attached these files, read them: {}", files.iter().map(|file| file.display().to_string()).collect::<Vec<_>>().join(", "))
+    };
     let body = format!(
-        "The user wrote in the chat of task {id} (\"{}\"): {text}\n\nAnswer them in the task's chat with: {}. Only answer: don't move the task or change its work unless they ask you to. If they ask you to change the task itself (title, description, format), use `loomfox task edit {} --project {}` (--title, --body, --body-file or --append), then say what you changed with `loomfox task say`.",
+        "The user wrote in the chat of task {id} (\"{}\"): {text}{attached}\n\nAnswer them in the task's chat with: {}. Only answer: don't move the task or change its work unless they ask you to. If they ask you to change the task itself (title, description, format), use `loomfox task edit {} --project {}` (--title, --body, --body-file or --append), then say what you changed with `loomfox task say`.",
         task.title,
         task_say_line(project, &id),
         id,
@@ -578,7 +593,7 @@ mod tests {
         assert_eq!(reed_said.from, "dispatch:9");
         assert_eq!(waiting(&company.path, &Mailbox::God).len(), 1, "Reed's reply waits on you");
 
-        let reach = reply_from_you(&company, &reed_said.id, "Local is fine. Go ahead.", &[]).unwrap();
+        let reach = reply_from_you(&company, &reed_said.id, "Local is fine. Go ahead.", &[], &[]).unwrap();
         assert!(waiting(&company.path, &Mailbox::God).is_empty(), "answered: it leaves Needs you");
         let to_reed = waiting(&company.path, &Mailbox::Worker("reed".into()));
         let mine = to_reed.iter().find(|mail| mail.body == "Local is fine. Go ahead.").expect("delivered as mail to Reed");

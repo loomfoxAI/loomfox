@@ -1,0 +1,129 @@
+//! A direct message conversation, as the AI Elements board draws it: your messages as bubbles at
+//! the end of the column with "Answered in 12s" under them, each answer as a Message (portrait,
+//! name, role, when) with Copy, Good, Bad and Retry under it (always on the newest answer, on
+//! hover elsewhere). A DM call keeps no transcript Loomfox reads, so an answer has no trace rows.
+
+use gpui::{AnyElement, Context, SharedString, div, prelude::*, px};
+
+use loomfox_core::activity::{self, verb};
+use loomfox_core::workflow_chat::Turn;
+
+use super::model::{self, Action};
+use super::trace as ai;
+use crate::data::FoxView;
+use crate::shell::Shell;
+use crate::shell::molecules::foxes::LinkLook;
+use crate::shell::pages::approval_detail::clock;
+use crate::shell::pages::onboarding::probed;
+use crate::tokens::icons::{CIRCLE_CHECK, REFRESH_CCW, THUMBS_DOWN, THUMBS_DOWN_FILLED, THUMBS_UP, THUMBS_UP_FILLED, icon};
+use crate::tokens::theme::Theme;
+
+/// Your `rated` and `retried` lines about the DM with one bot: no task, `fox` the bot.
+pub(in crate::shell) fn dm_events(company: &std::path::Path, fox: &str) -> Vec<activity::Event> {
+    let mut events: Vec<activity::Event> = activity::recent(company, usize::MAX)
+        .into_iter()
+        .filter(|event| event.task.is_none() && event.fox.as_deref() == Some(fox) && (event.verb == verb::RATED || event.verb == verb::RETRIED))
+        .collect();
+    events.reverse();
+    events
+}
+
+impl Shell {
+    /// Turn `ix` of the conversation with `bot`: your bubble, or the bot's Message.
+    pub(in crate::shell) fn dm_turn(&self, bot: &FoxView, ix: usize, extra: Vec<AnyElement>, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let dm = &self.direct;
+        let turn = &dm.turns[ix];
+        let now = loomfox_core::time::now_secs();
+        let at = |turn: &Turn| loomfox_core::time::parse_rfc3339(&turn.ts);
+        let files = crate::shell::molecules::composer::message_files(&format!("dm-turn-{ix}"), &turn.files, theme);
+        let text = self.chat_text(&format!("turn-{ix}"), &turn.text, self.current_company(), theme, cx);
+        if turn.yours() {
+            let body = div().flex().flex_col().gap_2().child(text).children(files).into_any_element();
+            let ok: gpui::Hsla = gpui::rgb(0xAAA9AD).into();
+            let mut said: Vec<AnyElement> = Vec::new();
+            if dm.events.iter().any(|event| event.verb == verb::RETRIED && event.detail.as_deref() == Some(turn.ts.as_str())) {
+                said.push(ai::delivery_line(icon(REFRESH_CCW).size(px(12.0)).text_color(ok).into_any_element(), "Retried".into(), ok));
+            }
+            let answered = dm.turns.get(ix + 1).filter(|next| !next.yours()).and_then(at).zip(at(turn)).and_then(|(answer, sent)| model::answered_words(sent, answer));
+            if let Some(words) = answered {
+                said.push(ai::delivery_line(icon(CIRCLE_CHECK).size(px(12.0)).text_color(ok).into_any_element(), words, ok));
+            }
+            let line = (!said.is_empty()).then(|| div().flex().items_center().gap(px(10.0)).children(said).into_any_element());
+            return probed(format!("dm-turn-{ix}"), ai::bubble(body, line));
+        }
+        let key = format!("dm-t{ix}");
+        let face = self.bot_link(format!("dm-turn-face-{ix}"), &bot.id, LinkLook::Face, crate::shell::molecules::foxes::fox_avatar(&bot.name, bot.portrait.as_ref(), 24.0), cx);
+        let name = self.bot_link(format!("dm-turn-name-{ix}"), &bot.id, LinkLook::Name, bot.name.clone(), cx);
+        let role = bot.role.as_deref().map(crate::shell::organisms::workflow_chat::role_label);
+        let head = ai::message_head(face, name, role, at(turn).map(|when| clock(when, now)), &self.mono);
+        let latest = !dm.turns[ix + 1..].iter().any(|later| !later.yours()) && dm.busy.is_none();
+        let mut body = vec![ai::answer(div().flex().flex_col().gap_2().child(text).children(files).into_any_element())];
+        body.extend(extra);
+        body.push(self.dm_actions(bot, ix, &key, latest, theme, cx));
+        probed(format!("dm-turn-{ix}"), self.bot_message(&key, head, body))
+    }
+
+    /// Copy, Good, Bad and Retry under answer `ix`. Good and Bad are `rated` lines (no task,
+    /// `fox` the bot); Retry, on the newest answer only, sends your message before it again.
+    fn dm_actions(&self, bot: &FoxView, ix: usize, key: &str, latest: bool, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let dm = &self.direct;
+        let turn = &dm.turns[ix];
+        let before = dm.turns[..ix].iter().rposition(Turn::yours);
+        let rating = model::rating(dm.events.iter(), &turn.ts);
+        let mut row: Vec<AnyElement> = Vec::new();
+        for action in model::actions(!turn.text.trim().is_empty(), false, latest, before.is_some()) {
+            let name = format!("{key}-{}", action.tip().to_lowercase().replace(' ', "-"));
+            let element = match action {
+                Action::Copy => self.ai_copy(key, turn.text.clone(), theme, cx),
+                Action::Good | Action::Bad => {
+                    let good = action == Action::Good;
+                    let on = rating == Some(good);
+                    let glyph = match (good, on) {
+                        (true, true) => THUMBS_UP_FILLED,
+                        (true, false) => THUMBS_UP,
+                        (false, true) => THUMBS_DOWN_FILLED,
+                        (false, false) => THUMBS_DOWN,
+                    };
+                    let (fox, ts) = (bot.id.clone(), turn.ts.clone());
+                    let button = ai::icon_button(name.clone(), glyph, on).on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        let Some(company) = this.current_company().map(|company| company.path.clone()) else { return };
+                        let word = if on { "cleared" } else if good { "good" } else { "bad" };
+                        activity::append(&company, &activity::Event::new(verb::RATED).fox(Some(&fox)).detail(format!("{word} {ts}")));
+                        this.direct.events = dm_events(&company, &fox);
+                        cx.notify();
+                    }));
+                    probed(name.clone(), ai::tip(format!("{name}-tip"), action.tip(), button))
+                },
+                Action::Retry => {
+                    let Some(before) = before else { continue };
+                    let (text, files, fox) = (dm.turns[before].text.clone(), dm.turns[before].files.clone(), bot.id.clone());
+                    let button = ai::icon_button(name.clone(), REFRESH_CCW, false).on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        if !this.direct_say(text.clone(), &files, window, cx) {
+                            return;
+                        }
+                        // The message it sent reads "Retried", by its time.
+                        let Some(company) = this.current_company().map(|company| company.path.clone()) else { return };
+                        if let Some(sent) = this.direct.turns.last().filter(|turn| turn.yours()) {
+                            activity::append(&company, &activity::Event::new(verb::RETRIED).fox(Some(&fox)).detail(sent.ts.clone()));
+                        }
+                        this.direct.events = dm_events(&company, &fox);
+                        cx.notify();
+                    }));
+                    probed(name.clone(), ai::tip(format!("{name}-tip"), action.tip(), button))
+                },
+            };
+            row.push(element);
+        }
+        let group = SharedString::from(format!("{key}-msg"));
+        div()
+            .flex()
+            .items_center()
+            .gap(px(2.0))
+            .ml(px(-6.0))
+            .when(!latest, |this| this.invisible().group_hover(group, |style| style.visible()))
+            .children(row)
+            .into_any_element()
+    }
+}

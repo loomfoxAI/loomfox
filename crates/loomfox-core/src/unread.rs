@@ -102,7 +102,7 @@ mod tests {
         let post = channel::Post { id: "p1".into(), ts: crate::time::now(), by: "fern".into(), text: "hi".into(), ..Default::default() };
         channel::append_to(&launch, &post).unwrap();
         // Fern's Direct reply, and her mail to you.
-        crate::workflow_chat::say(&path, "fern", "how's it going?").unwrap();
+        crate::workflow_chat::say(&path, "fern", "how's it going?", &[]).unwrap();
         crate::workflow_chat::answer_text(&path, "fern", "fine").unwrap();
         let message = Message {
             to: GOD,
