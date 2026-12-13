@@ -3,14 +3,13 @@
 //! and efforts are the bot's own agent's (`loomfox_core::agents::Caps`); a choice is that DM's
 //! for its next turn and leaves the bot's saved model alone unless "Make default" is used.
 
-use gpui::{AnyElement, Context, FontWeight, SharedString, div, prelude::*, px};
+use gpui::{AnyElement, Context, IntoElement, SharedString, px};
 use loomfox_core::agents::Caps;
 use loomfox_core::worker;
 
 use crate::data::FoxView;
 use crate::shell::Shell;
 use crate::shell::pages::onboarding::probed;
-use crate::tokens::icons::{CHEVRON_DOWN, icon};
 use crate::tokens::theme::Theme;
 use crate::ui::dropdown_menu::{DropdownMenu, MenuItem};
 use crate::ui::popover::Side;
@@ -61,6 +60,15 @@ fn capitalised(word: &str) -> String {
     chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
 }
 
+/// Puts `pick`'s model and effort on `spec`'s command line, after the bot's own (the agent takes
+/// the last): a run woken by a message in a task's chat or a reply starts with what was chosen.
+pub(in crate::shell) fn apply_pick(spec: &mut loomfox_agents::catalog::AgentSpec, pick: &Pick) {
+    if let (Some(flag), Some(model)) = (spec.caps.model_flag, pick.model.as_deref().filter(|model| !model.is_empty())) {
+        spec.args.extend([flag.to_string(), model.to_string()]);
+    }
+    spec.args.extend(loomfox_core::hire::effort_args(spec.caps, pick.effort.as_deref().unwrap_or_default()));
+}
+
 /// The model the next turn runs with: this DM's choice, else the bot's saved one.
 pub(in crate::shell) fn effective_model(saved: &str, pick: &Pick) -> String {
     pick.model.clone().unwrap_or_else(|| saved.to_string())
@@ -84,9 +92,15 @@ fn label_of(choices: &[(String, String)], value: &str) -> String {
 }
 
 impl Shell {
+    /// What `fox`'s next turn was asked to use, in any box that talks to it (its DM, a task's
+    /// chat, a reply): kept per company and bot.
+    pub(in crate::shell) fn pick_of(&self, fox: &str) -> Pick {
+        self.company_ui().dm_picks.get(fox).cloned().unwrap_or_default()
+    }
+
     /// What this DM's next turn was asked to use.
     pub(in crate::shell) fn dm_pick(&self) -> Pick {
-        self.company_ui().dm_picks.get(&self.direct.fox).cloned().unwrap_or_default()
+        self.pick_of(&self.direct.fox)
     }
 
     /// The writer for this DM's next turn, with its model and effort as chosen.
@@ -97,16 +111,15 @@ impl Shell {
         writer
     }
 
-    fn dm_choose(&mut self, edit: impl FnOnce(&mut Pick), cx: &mut Context<Self>) {
-        let fox = self.direct.fox.clone();
+    fn bot_choose(&mut self, fox: &str, edit: impl FnOnce(&mut Pick), cx: &mut Context<Self>) {
         self.direct.menu = None;
-        self.update_company_ui(|ui| remember(&mut ui.dm_picks, &fox, edit), cx);
+        self.update_company_ui(|ui| remember(&mut ui.dm_picks, fox, edit), cx);
     }
 
-    /// Writes the model this DM is using as `fox`'s own, and drops the choice (it is the bot's now).
-    fn dm_make_default(&mut self, fox: &str, cx: &mut Context<Self>) {
+    /// Writes the model `fox`'s boxes are using as its own, and drops the choice (it is the bot's now).
+    fn bot_make_default(&mut self, fox: &str, cx: &mut Context<Self>) {
         let Some(path) = self.current_company().map(|company| company.path.clone()) else { return };
-        let mut pick = self.dm_pick();
+        let mut pick = self.pick_of(fox);
         match make_default(&path, fox, &mut pick) {
             Ok(()) => {
                 let fox = fox.to_string();
@@ -118,78 +131,89 @@ impl Shell {
         cx.notify();
     }
 
-    /// The pills for `fox`'s composer: the model (hidden when its agent can't be given one) and
-    /// the effort (hidden when its agent has no such setting).
-    pub(in crate::shell) fn dm_pickers(&self, fox: &FoxView, theme: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    /// The "8% context" pill of `fox`'s newest session (on task `task`, as (key, label), when the
+    /// box is a task's), from what that session reported. None when it has no session or has
+    /// reported no usage yet.
+    pub(in crate::shell) fn context_of(&self, company: &crate::data::CompanyView, fox: &FoxView, surface: &str, task: Option<(&str, &str)>, theme: &Theme) -> Option<AnyElement> {
+        let run = company
+            .home
+            .runs
+            .iter()
+            .filter(|run| run.fox.as_deref() == Some(fox.id.as_str()) && task.is_none_or(|(key, label)| matches!(run.task_key.as_deref(), Some(on) if on == key || on == label)))
+            .max_by_key(|run| run.started)?;
+        let context = crate::shell::organisms::run_trace::trace_of_session(&run.session, false).context?;
+        let agent = self.agents.spec(&self.agents.worker_agent(&fox.agent)).map(|spec| spec.name.clone()).unwrap_or_else(|| "agent".into());
+        let line = match task {
+            Some((_, label)) => format!("{}'s {agent} session for {label}.", fox.name),
+            None => format!("{}'s latest {agent} session.", fox.name),
+        };
+        crate::shell::molecules::composer::context_pill(surface, &context, line, theme)
+    }
+
+    /// The pills for `fox`'s composer in box `surface` (`dm`, `tp`, `rp`): the model (hidden when
+    /// its agent can't be given one) and the effort (hidden when its agent has no such setting).
+    pub(in crate::shell) fn bot_pickers(&self, fox: &FoxView, surface: &'static str, theme: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let Some(company) = self.current_company() else { return Vec::new() };
         let agent = self.agents.worker_agent(&fox.agent);
         let Some(spec) = self.agents.spec(&agent) else { return Vec::new() };
         let saved = worker::model(&company.path, &fox.id);
-        let pick = self.dm_pick();
+        let pick = self.pick_of(&fox.id);
+        let open = |which: Menu| self.direct.menu == Some((surface, which));
         let mut pills = Vec::new();
 
         let models = model_choices(spec.caps, &saved);
         if !models.is_empty() {
             let current = effective_model(&saved, &pick);
-            let mut menu = self.dm_menu("dm-model", (None, if current.is_empty() { "Default model".into() } else { label_of(&models, &current) }), self.direct.menu == Some(Menu::Model), Menu::Model, theme, cx).label(spec.name.clone()).separator();
+            let shown = if current.is_empty() { "Default".into() } else { label_of(&models, &current) };
+            let mut menu = self.pill_menu(surface, (None, shown), open(Menu::Model), Menu::Model, theme, cx).label(spec.name.clone()).separator();
             for (value, label) in models {
                 let selected = value == current;
+                let id = fox.id.clone();
                 menu = menu.item(MenuItem::new(label).radio(selected).on_select(cx.listener(move |this, _, _, cx| {
                     let value = value.clone();
-                    this.dm_choose(move |pick| pick.model = Some(value), cx);
+                    this.bot_choose(&id, move |pick| pick.model = Some(value), cx);
                 })));
             }
             if current != saved {
                 let id = fox.id.clone();
                 menu = menu.separator().item(MenuItem::new(format!("Make default for {}", fox.name)).on_select(cx.listener(
-                    move |this, _, _, cx| this.dm_make_default(&id, cx),
+                    move |this, _, _, cx| this.bot_make_default(&id, cx),
                 )));
             }
-            pills.push(probed("dm-model", menu.into_any_element()));
+            pills.push(probed(format!("{surface}-model"), menu.into_any_element()));
         }
 
         let efforts = effort_choices(spec.caps);
         if !efforts.is_empty() {
             let current = pick.effort.clone().unwrap_or_default();
-            let mut menu = self.dm_menu("dm-effort", (Some("Effort"), label_of(&efforts, &current)), self.direct.menu == Some(Menu::Effort), Menu::Effort, theme, cx).label("Effort").separator();
+            let shown = if current.is_empty() { "Default".to_string() } else { label_of(&efforts, &current) };
+            let mut menu = self.pill_menu(surface, (Some("Effort"), shown), open(Menu::Effort), Menu::Effort, theme, cx).label("Effort").separator();
             for (value, label) in efforts {
                 let selected = value == current;
+                let id = fox.id.clone();
                 menu = menu.item(MenuItem::new(label).radio(selected).on_select(cx.listener(move |this, _, _, cx| {
                     let value = value.clone();
-                    this.dm_choose(move |pick| pick.effort = Some(value), cx);
+                    this.bot_choose(&id, move |pick| pick.effort = Some(value), cx);
                 })));
             }
-            pills.push(probed("dm-effort", menu.into_any_element()));
+            pills.push(probed(format!("{surface}-effort"), menu.into_any_element()));
         }
         pills
     }
 
     /// A pill and its menu, opening above it, left-aligned.
-    fn dm_menu(&self, id: &'static str, (name, value): (Option<&'static str>, String), open: bool, which: Menu, theme: &Theme, cx: &mut Context<Self>) -> DropdownMenu {
-        let pill = div()
-            .id(SharedString::from(format!("{id}-pill")))
-            .h(px(32.0))
-            .flex()
-            .items_center()
-            .gap_1p5()
-            .px_3()
-            .rounded_full()
-            .border_1()
-            .border_color(theme.border)
-            .text_sm()
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(theme.muted_foreground)
-            .cursor_pointer()
-            .hover(|this| this.bg(theme.accent))
-            .children(name.map(|name| div().text_color(theme.muted_foreground).child(name)))
-            .child(div().text_color(theme.foreground).child(value))
-            .child(icon(CHEVRON_DOWN).size(px(14.0)).text_color(theme.muted_foreground));
-        DropdownMenu::new(SharedString::from(format!("{id}-menu")), open)
+    fn pill_menu(&self, surface: &'static str, (name, value): (Option<&'static str>, String), open: bool, which: Menu, theme: &Theme, cx: &mut Context<Self>) -> DropdownMenu {
+        let what = match which {
+            Menu::Model => "model",
+            Menu::Effort => "effort",
+        };
+        let pill = crate::shell::molecules::composer::picker_pill(format!("{surface}-{what}-pill"), name, value, theme);
+        DropdownMenu::new(SharedString::from(format!("{surface}-{what}-menu")), open)
             .side(Side::Top)
             .width(px(192.0))
             .trigger(pill)
             .on_open_change(cx.listener(move |this, open: &bool, _, cx| {
-                this.direct.menu = open.then_some(which);
+                this.direct.menu = open.then_some((surface, which));
                 cx.notify();
             }))
     }
@@ -237,6 +261,19 @@ mod tests {
         assert_eq!(effective_model("opus", &Pick::default()), "opus");
         // "Default" is a choice too: the agent's own, not the bot's.
         assert_eq!(effective_model("opus", &Pick { model: Some(String::new()), effort: None }), "");
+    }
+
+    /// A run woken by a message starts with the chosen model and effort, last on the line.
+    #[test]
+    fn a_woken_run_starts_with_the_chosen_model_and_effort() {
+        let mut spec = loomfox_agents::catalog::agents(&Default::default()).into_iter().find(|spec| spec.id == "claude").unwrap();
+        apply_pick(&mut spec, &Pick { model: Some("haiku".into()), effort: Some("high".into()) });
+        assert!(spec.args.windows(2).any(|w| w == ["--model", "haiku"]));
+        assert!(spec.args.windows(2).any(|w| w == ["--effort", "high"]));
+        let mut plain = loomfox_agents::catalog::agents(&Default::default()).into_iter().find(|spec| spec.id == "claude").unwrap();
+        let before = plain.args.clone();
+        apply_pick(&mut plain, &Pick::default());
+        assert_eq!(plain.args, before);
     }
 
     /// A choice is kept for its own bot's DM, not another's.

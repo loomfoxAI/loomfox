@@ -276,15 +276,21 @@ pub fn task_say_line(project: &Project, id: &str) -> String {
 /// woken with it, in the task's folder, linked to the task). The bot answers in the chat with
 /// [`task_say_line`]. Nothing moves the task: a task in review stays in review. Returns what
 /// reaches the bot; with nobody on the task, only the chat has it.
-pub fn task_message(company: &Company, project: &Project, task: &Task, text: &str, live: Live) -> Result<Reach, String> {
+pub fn task_message(company: &Company, project: &Project, task: &Task, text: &str, files: &[std::path::PathBuf], live: Live) -> Result<Reach, String> {
     let text = text.trim();
     task::post(project, task, GOD, text)?;
     let Some(fox) = task.fox.clone().filter(|fox| company.foxes().iter().any(|each| each.id == *fox)) else {
         return Ok(Reach { why: Some("nobody has the task".into()), ..Reach::default() });
     };
     let id = task.id.clone().unwrap_or_else(|| task.key.clone());
+    // `files`: what they attached, already saved (their full paths, so the bot can open them).
+    let attached = if files.is_empty() {
+        String::new()
+    } else {
+        format!("\n\nThey attached these files, read them: {}", files.iter().map(|file| file.display().to_string()).collect::<Vec<_>>().join(", "))
+    };
     let body = format!(
-        "The user wrote in the chat of task {id} (\"{}\"): {text}\n\nAnswer them in the task's chat with: {}. Only answer: don't move the task or change its work unless they ask you to. If they ask you to change the task itself (title, description, format), use `loomfox task edit {} --project {}` (--title, --body, --body-file or --append), then say what you changed with `loomfox task say`.",
+        "The user wrote in the chat of task {id} (\"{}\"): {text}{attached}\n\nAnswer them in the task's chat with: {}. Only answer: don't move the task or change its work unless they ask you to. If they ask you to change the task itself (title, description, format), use `loomfox task edit {} --project {}` (--title, --body, --body-file or --append), then say what you changed with `loomfox task say`.",
         task.title,
         task_say_line(project, &id),
         id,

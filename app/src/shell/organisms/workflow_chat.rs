@@ -59,8 +59,8 @@ pub(in crate::shell) struct DirectUi {
     pub who_menu: Option<usize>,
     /// Why the last change by hand didn't take.
     pub step_error: Option<String>,
-    /// The model or effort pill whose menu is open.
-    pub menu: Option<crate::shell::organisms::dm_model::Menu>,
+    /// The model or effort pill whose menu is open: the box it is in (`dm`, `tp`, `rp`) and which.
+    pub menu: Option<(&'static str, crate::shell::organisms::dm_model::Menu)>,
     /// The conversation's scroll: it follows the answers down while you are at the bottom.
     pub scroll: ChatScroll,
 }
@@ -551,8 +551,14 @@ impl Shell {
             send: Rc::new(move |window, cx| {
                 let _ = send.update(cx, |this, cx| this.direct_send(window, cx));
             }),
-            pickers: self.dm_pickers(lead, theme, cx),
+            pickers: self.bot_pickers(lead, "dm", theme, cx),
         };
+        let who = crate::shell::molecules::composer::who_line(
+            vec![crate::shell::molecules::foxes::fox_avatar(&lead.name, lead.portrait.as_ref(), 18.0)],
+            format!("{} answers", lead.name),
+            theme,
+        )
+        .into_any_element();
         let pad = if narrow { 3.0 } else { 6.0 };
         let frame = {
             use std::hash::{Hash, Hasher};
@@ -604,8 +610,7 @@ impl Shell {
                     .children(status)
                     .children(waits)
                     .children(skills)
-                    // No "who answers" chip: the conversation is already with the lead.
-                    .child(prompt_input("dm", &dm.input, None, dm.busy.is_some(), actions, theme, cx)),
+                    .child(prompt_input("dm", &dm.input, Some(who), dm.busy.is_some(), actions, theme, cx)),
             )
             .into_any_element()
     }

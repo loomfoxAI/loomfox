@@ -201,7 +201,7 @@ impl Shell {
                 Entry::Yours(ix) => {
                     let message = &data.chat[*ix];
                     let line = self.your_line(company, data, &turns, &traces, &views, *ix, now, theme, cx);
-                    let body = self.chat_text(&format!("tp-msg-{ix}"), &message.text, Some(company), theme, cx);
+                    let body = self.message_body(company, data, *ix, theme, cx);
                     let key = format!("y{}", message.ts);
                     let bubble = probed(format!("tp-you-{ix}"), ai::bubble(body, line));
                     ai::rise_in(&key, rising.get(&key).copied(), bubble, cx)
@@ -213,7 +213,7 @@ impl Shell {
                 Entry::Said(ix) => {
                     let message = &data.chat[*ix];
                     let head = self.turn_head(company, &message.by, at(&message.ts), &format!("tp-said-{ix}"), now, cx);
-                    let body = ai::answer(self.chat_text(&format!("tp-msg-{ix}"), &message.text, Some(company), theme, cx));
+                    let body = ai::answer(self.message_body(company, data, *ix, theme, cx));
                     let actions = self.turn_actions(company, data, &format!("tp-said-{ix}"), &message.by, &[message], None, last_bot == Some(n), theme, cx);
                     self.bot_message(&format!("tp-said-{ix}"), head, vec![body, actions], last_bot == Some(n))
                 },
@@ -258,6 +258,27 @@ impl Shell {
                 .child(head)
                 .child(div().pl(px(32.0)).flex().flex_col().gap(px(12.0)).children(body)),
         )
+    }
+
+    /// Chat message `ix`'s words, then the files you attached that it names (pictures as
+    /// pictures), from the task's files folder.
+    fn message_body(&self, company: &CompanyView, data: &TaskPageData, ix: usize, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let message = &data.chat[ix];
+        let text = self.chat_text(&format!("tp-msg-{ix}"), &message.text, Some(company), theme, cx);
+        let dir = company
+            .projects
+            .iter()
+            .find(|project| project.id == data.project_id)
+            .map(|project| loomfox_core::task::files_dir(&loomfox_core::Project::open(project.path.clone()), &data.task));
+        let named: Vec<std::path::PathBuf> = dir
+            .iter()
+            .flat_map(|dir| crate::shell::molecules::attachments::file_words(&message.text).into_iter().map(|word| dir.join(word)))
+            .filter(|path| path.is_file())
+            .collect();
+        if named.is_empty() {
+            return text;
+        }
+        div().flex().flex_col().child(text).child(self.message_files(ix, &named, theme, cx)).into_any_element()
     }
 
     /// A turn's head: the bot's portrait and name (each opens its page), its role, the time.
@@ -320,8 +341,8 @@ impl Shell {
                 body.push(ai::kids(inner));
             }
         }
-        for (n, message) in answers.iter().enumerate() {
-            body.push(ai::answer(self.chat_text(&format!("{key}-a{n}"), &message.text, Some(company), theme, cx)));
+        for ix in &turn.answers {
+            body.push(ai::answer(self.message_body(company, data, *ix, theme, cx)));
         }
         if running {
             let step = trace.turn_plan(turn.turn).and_then(|plan| {
@@ -697,9 +718,9 @@ impl Shell {
                 },
                 Action::Retry => {
                     let again = retry.clone().unwrap_or_default();
-                    let button = ai::icon_button(name.clone(), REFRESH_CCW, false).on_click(cx.listener(move |this, _, _, cx| {
+                    let button = ai::icon_button(name.clone(), REFRESH_CCW, false).on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
-                        this.retry_task_message(&again, cx);
+                        this.retry_task_message(&again, window, cx);
                     }));
                     probed(name.clone(), ai::tip(format!("{name}-tip"), action.tip(), button))
                 },

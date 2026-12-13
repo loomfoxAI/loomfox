@@ -993,6 +993,9 @@ mod screenshot {
             if let Some(steps) = env("LOOMFOX_SCREENSHOT_CLICKS") {
                 failed = !clicks(window, &steps, cx).await;
             }
+            if let Some(paths) = env("LOOMFOX_SCREENSHOT_TASK_FILES") {
+                let _ = window.update(cx, |shell, _, cx| shell.screenshot_task_files(&paths, cx));
+            }
             if let Some(spec) = env("LOOMFOX_SCREENSHOT_TASK_SENT") {
                 let _ = window.update(cx, |shell, _, cx| shell.screenshot_task_sent(&spec, cx));
             }
