@@ -109,7 +109,7 @@ impl Shell {
             None => div().child(format!("{who} wrote to you")).into_any_element(),
         };
         let when = loomfox_core::time::parse_rfc3339(&mail.at).map(|at| clock(at, now));
-        let head = ai::message_head(face, name, None, when, &self.mono);
+        let head = ai::message_head_by(face, name, None, None, when, &self.mono);
         let subject = mail.subject.trim();
         let body = mail.body.trim();
         // The subject leads unless the body opens with it.
