@@ -292,17 +292,19 @@ impl Shell {
     /// A bot message: its head, then what it holds indented to its name. It is the hover group
     /// that shows an earlier answer's actions row.
     pub(in crate::shell) fn bot_message(&self, key: &str, head: AnyElement, body: Vec<AnyElement>) -> AnyElement {
-        probed(
+        crate::shell::pages::onboarding::probed_shrink(
             key.to_string(),
             div()
                 .id(SharedString::from(format!("{key}-msg")))
                 .group(SharedString::from(format!("{key}-msg")))
                 .w_full()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .gap(px(8.0))
                 .child(head)
-                .child(div().pl(px(32.0)).flex().flex_col().gap(px(12.0)).children(body)),
+                // Shrinkable: a long answer wraps inside the column, never past it.
+                .child(div().w_full().min_w_0().pl(px(32.0)).flex().flex_col().gap(px(12.0)).children(body)),
         )
     }
 

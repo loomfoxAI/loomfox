@@ -292,6 +292,26 @@ pub fn codex_home(home: &Path) -> PathBuf {
     CODEX_HOME.resolve(home)
 }
 
+/// The models your Codex setup names, read-only from `config.toml` in Codex's folder under
+/// `home` (`CODEX_HOME`, else `~/.codex`): its `model` and each profile's, in file order. Codex
+/// publishes no model list of its own, so these and its default are what a picker can offer.
+pub fn codex_models(home: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(codex_home(home).join("config.toml")) else { return Vec::new() };
+    let Ok(config) = text.parse::<toml::Table>() else { return Vec::new() };
+    let model = |table: &toml::Table| table.get("model").and_then(|model| model.as_str()).map(str::trim).filter(|model| !model.is_empty()).map(String::from);
+    let mut models: Vec<String> = model(&config).into_iter().collect();
+    if let Some(profiles) = config.get("profiles").and_then(|profiles| profiles.as_table()) {
+        models.extend(profiles.values().filter_map(|profile| profile.as_table()).filter_map(model));
+    }
+    let mut seen = Vec::new();
+    models.retain(|model| {
+        let first = !seen.contains(model);
+        seen.push(model.clone());
+        first
+    });
+    models
+}
+
 /// Claude Code (and Claude Agent Teams, the same CLI).
 pub const CLAUDE: Caps = Caps {
     model_flag: Some("--model"),
@@ -414,6 +434,22 @@ mod tests {
     }
 
     use super::*;
+
+    /// Codex's models come from your config, read-only: its model and its profiles', once each.
+    #[test]
+    fn codex_models_come_from_its_config() {
+        let home = tempfile::tempdir().unwrap();
+        assert!(codex_models(home.path()).is_empty());
+        std::fs::create_dir_all(home.path().join(".codex")).unwrap();
+        std::fs::write(
+            home.path().join(".codex/config.toml"),
+            "model = \"gpt-5-codex\"\n[profiles.fast]\nmodel = \"gpt-5-mini\"\n[profiles.same]\nmodel = \"gpt-5-codex\"\n[profiles.none]\napproval_policy = \"never\"\n",
+        )
+        .unwrap();
+        assert_eq!(codex_models(home.path()), ["gpt-5-codex", "gpt-5-mini"]);
+        std::fs::write(home.path().join(".codex/config.toml"), "not toml [").unwrap();
+        assert!(codex_models(home.path()).is_empty());
+    }
 
     #[test]
     fn missing_file_is_the_default() {
