@@ -504,7 +504,10 @@ fn ended_words(state: &TaskState, worker: &str, now: u64) -> Option<(String, Str
         TaskState::StoppedNoReport { last_message, .. } => (
             "Stopped without reporting.".into(),
             match last_message.as_deref().map(str::trim).filter(|said| !said.is_empty()) {
-                Some(said) => format!("{worker}'s turn ended without a report. It last said: “{said}”"),
+                Some(said) => format!(
+                    "{worker}'s turn ended without a report. It last said: “{}”",
+                    crate::shell::organisms::markdown::clip(&crate::shell::organisms::markdown::plain_line(said), 240)
+                ),
                 None => format!("{worker}'s turn ended without a report. Reply to keep it going, or mark it done."),
             },
         ),
@@ -531,12 +534,13 @@ fn banner_button(
     }
 }
 
-/// The line under "Ready for your review.": its report's first paragraph, else what its last run
-/// said it did, else only that its bot sent it. Only what the task has; nothing made up.
+/// The line under "Ready for your review.": its report's first block as plain words (a bot's
+/// "# Ranked issues" is "Ranked issues"), else what its last run said it did, else only that its
+/// bot sent it. Only what the task has; nothing made up.
 fn review_words(worker: Option<&str>, report: Option<&str>, last_run: Option<&str>, task_title: &str) -> String {
     let said = report
-        .and_then(|report| report.split("\n\n").map(str::trim).find(|part| !part.is_empty()))
-        .map(|part| part.lines().map(str::trim).collect::<Vec<_>>().join(" "))
+        .map(|report| crate::shell::organisms::markdown::clip(&crate::shell::organisms::markdown::plain_first(report), 240))
+        .filter(|first| !first.is_empty())
         .or_else(|| Some(run_title(last_run, task_title)).filter(|line| line != task_title));
     match (worker, said) {
         (Some(worker), Some(said)) => format!("{worker}: {said}"),
@@ -1359,7 +1363,13 @@ impl Shell {
             let worker = name_of(task.fox.as_deref().unwrap_or(GOD));
             let ask = match task.blocked.as_ref().filter(|blocked| matches!(blocked.by.as_str(), "you" | GOD) && !blocked.reason.is_empty()) {
                 Some(blocked) => format!("{worker} needs {}.", blocked.reason.trim_end_matches('.')),
-                None => run.detail.clone().unwrap_or_else(|| format!("{worker} is waiting for your answer.")),
+                // Its question, as the agent wrote it: plain words in the banner's one line.
+                None => run
+                    .detail
+                    .as_deref()
+                    .map(|said| crate::shell::organisms::markdown::clip(&crate::shell::organisms::markdown::plain_line(said), 240))
+                    .filter(|said| !said.is_empty())
+                    .unwrap_or_else(|| format!("{worker} is waiting for your answer.")),
             };
             let answer = run.clone();
             banner_line(div())
@@ -1458,7 +1468,7 @@ impl Shell {
             .child(if task.body.trim().is_empty() {
                 "No description.".into_any_element()
             } else {
-                let body = self.chat_text("tp-desc", task.body.trim(), Some(company), theme, cx);
+                let body = self.doc_text("tp-desc", task.body.trim(), Some(company), theme, cx);
                 selectable_text::area(&self.ch.select, "tp-desc", body, cx)
             });
         let children: Vec<&TaskRow> = company
@@ -4035,7 +4045,8 @@ fn may_do(rules: &loomfox_core::browser::Browser, host: &str) -> Vec<(&'static s
 /// A run's title: what its agent last said when that is a sentence, else the task's title.
 /// A bare hook event name ("SessionStart", "Stop") says nothing, as on the bot page.
 fn run_title(detail: Option<&str>, task_title: &str) -> String {
-    detail.map(str::trim).filter(|detail| detail.contains(' ')).map(str::to_string).unwrap_or_else(|| task_title.to_string())
+    // What the agent said may be Markdown: plain words in a row.
+    detail.map(crate::shell::organisms::markdown::plain_line).filter(|detail| detail.contains(' ')).unwrap_or_else(|| task_title.to_string())
 }
 
 /// Where clicking a run's row goes: the run on its bot's page (Runs, that run picked), which
@@ -4465,6 +4476,11 @@ mod tests {
         assert_eq!(review_words(Some("Sam"), None, Some("Wrote all 12 listings"), title), "Sam: Wrote all 12 listings");
         assert_eq!(review_words(Some("Sam"), Some("  "), Some("Stop"), title), "Sam sent this for your review.");
         assert_eq!(review_words(None, None, None, title), "This was sent for your review.");
+        assert_eq!(
+            review_words(Some("Mira"), Some("# Ranked fixable issues in 0xtlt/forge (task 4)\n\nThe repo is **15 commits behind**."), None, title),
+            "Mira: Ranked fixable issues in 0xtlt/forge (task 4)"
+        );
+        assert_eq!(review_words(Some("Mira"), Some("```\nls\n\nmore\n```"), None, title), "Mira: ls more");
         let files = [("a.md".to_string(), 30, 2), ("b.md".to_string(), 10, 0)];
         assert_eq!(files_line(&files), "2 files changed · +40 −2");
         assert_eq!(files_line(&files[..1]), "1 file changed · +30 −2");

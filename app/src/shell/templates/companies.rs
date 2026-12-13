@@ -19,6 +19,7 @@ use loomfox_core::fox::{self, GOD};
 
 use crate::shell::atoms::changes;
 use crate::shell::molecules::foxes::fox_badge;
+use crate::shell::organisms::markdown;
 use crate::ui::motion;
 use crate::shell::pages::onboarding::probed;
 use crate::shell::{CODE_MODE, SIDEBAR, Shell};
@@ -1443,7 +1444,10 @@ impl Shell {
                             .text_color(theme.muted_foreground)
                             .max_h(px(160.0))
                             .overflow_hidden()
-                            .child(if mail.subject.is_empty() { mail.body.clone() } else { format!("{}\n\n{}", mail.subject, mail.body) })
+                            .child({
+                                let body = markdown::plain_line(&mail.body);
+                                if mail.subject.is_empty() { body } else { format!("{}\n\n{body}", markdown::plain_line(&mail.subject)) }
+                            })
                     }))
                     .children(input.map(|input| probed("answer-text", input))),
             )
@@ -1886,7 +1890,7 @@ pub(in crate::shell) fn run_need_title(run: &RunView, who: &str, now: u64) -> St
     use loomfox_core::task_state::TaskState;
     let what = run.task.clone().unwrap_or_else(|| who.to_string());
     match &run.state {
-        TaskState::NeedsYou { question, .. } if !question.is_empty() => format!("{who} asks: {question}"),
+        TaskState::NeedsYou { question, .. } if !question.is_empty() => format!("{who} asks: {}", markdown::plain_line(question)),
         TaskState::NeedsYou { .. } => format!("{who} is waiting for your answer"),
         TaskState::StoppedNoReport { .. } => format!("{what} stopped without reporting"),
         TaskState::Interrupted { since } => format!("{what} was interrupted {}", loomfox_core::time::ago(*since, now)),
@@ -1931,19 +1935,23 @@ pub(in crate::shell) fn mail_sender(mail: &loomfox_core::mail::Mail) -> String {
     name.chars().take(60).collect()
 }
 
-/// A message's subject, else its first line.
+/// A message's subject, else its first block, as plain words: a bot's "# Plan" is "Plan".
 pub(in crate::shell) fn mail_about(mail: &loomfox_core::mail::Mail) -> String {
-    if mail.subject.trim().is_empty() { first_line(&mail.body) } else { first_line(&mail.subject) }
+    let text = if mail.subject.trim().is_empty() { &mail.body } else { &mail.subject };
+    first_line(&markdown::plain_first(text))
 }
 
 /// The first line of `text`, cut to a row's length.
 /// What a mail says, for its Needs you row: its first line, or the line after it when that is
 /// only a heading ("Fern in #shop-launch (thread):"), so the row shows the words themselves.
+/// Markdown is stripped first, so the row never shows `#`, `**` or backticks.
 pub(in crate::shell) fn mail_excerpt(body: &str) -> String {
-    let mut lines = body.lines().map(str::trim).filter(|line| !line.is_empty());
-    match (lines.next(), lines.next()) {
+    let blocks = markdown::plain_blocks(body);
+    let mut blocks = blocks.iter();
+    match (blocks.next(), blocks.next()) {
         (Some(heading), Some(next)) if heading.ends_with(':') => first_line(next),
-        _ => first_line(body),
+        (Some(first), _) => first_line(first),
+        _ => String::new(),
     }
 }
 
@@ -1958,7 +1966,7 @@ pub(in crate::shell) fn first_line(text: &str) -> String {
 
 /// "Fix the signup form's time zones · 4 min · $0.38 so far".
 pub(in crate::shell) fn run_line(run: &RunView, now: u64) -> String {
-    let what = run.task.clone().or_else(|| run.detail.clone()).unwrap_or_else(|| run.project.clone());
+    let what = run.task.clone().or_else(|| run.detail.as_deref().map(crate::shell::organisms::markdown::plain_line)).unwrap_or_else(|| run.project.clone());
     format!("{what} · {} · {} so far", elapsed(run.started, now), dollars(run.usd))
 }
 
@@ -2373,6 +2381,8 @@ mod tests {
         assert_eq!(mail_excerpt(body), "Need your OK since it changes the terms page.");
         assert_eq!(mail_excerpt("Ship it today?"), "Ship it today?");
         assert_eq!(mail_excerpt("Heading only:"), "Heading only:");
+        assert_eq!(mail_excerpt("# Ranked **fixable** issues\n\nThe repo is `15 commits` behind."), "Ranked fixable issues");
+        assert_eq!(mail_excerpt("**Fern** in #shop:\n\n- ship `v2` today"), "ship v2 today");
     }
 
     #[test]

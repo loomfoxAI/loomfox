@@ -1140,9 +1140,12 @@ impl Shell {
             .child(head);
         if open {
             let fold = id.clone();
+            let key = format!("home-reply-body-{}", mail.id);
+            let words = self.chat_text(&key, mail.body.trim(), Some(company), theme, cx);
+            let words = crate::shell::organisms::selectable_text::area(&self.ch.select, key, words, cx);
             body = body
                 .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| this.home_reply_key(&fold, event, window, cx)))
-                .child(div().text_size(px(14.0)).line_height(px(22.0)).child(mail.body.trim().to_string()))
+                .child(div().min_w_0().text_size(px(14.0)).line_height(px(22.0)).child(words))
                 .children(context.task.map(|(project, row, task)| self.task_card("home-reply-task", company, project, row, task, now, theme, cx)))
                 .child(match &sent {
                     Some(sent) => sent_row(sent, &who, now, theme),
