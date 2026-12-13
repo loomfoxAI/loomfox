@@ -332,6 +332,10 @@ pub struct AppView {
     /// The globe the window shows, by account (`globes/{account}/`). None: the first one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub globe: Option<String>,
+    /// The mode the window was last in, `companies` or `code` (the top nav's pick). Opening
+    /// restores it; None until one is made, when the path chosen at setup decides.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_mode: Option<String>,
 }
 
 impl Default for AppView {
@@ -344,6 +348,7 @@ impl Default for AppView {
             zoom: 1.0,
             recent: Vec::new(),
             globe: None,
+            last_mode: None,
         }
     }
 }
@@ -686,6 +691,17 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn the_last_mode_is_kept_and_an_old_file_has_none() {
+        let view = AppView { last_mode: Some("code".into()), ..AppView::default() };
+        let json = serde_json::to_string(&view).unwrap();
+        let back: AppView = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.last_mode.as_deref(), Some("code"));
+        let old: AppView = serde_json::from_str(r#"{"sidebar":true}"#).unwrap();
+        assert_eq!(old.last_mode, None);
+        assert!(!serde_json::to_string(&AppView::default()).unwrap().contains("last_mode"));
+    }
 
     #[test]
     fn layouts_and_approvals_of_gone_folders_are_forgotten() {

@@ -579,6 +579,21 @@ impl Shell {
         cx.notify();
     }
 
+    /// Writes the mode you are in, so the next launch opens in it. Called while drawing: every
+    /// way into a mode (the top nav, a menu item, a clicked notice) is a user's, since nothing
+    /// at launch changes it.
+    pub(in crate::shell) fn save_last_mode(&mut self) {
+        let key = match self.mode {
+            COMPANIES_MODE => "companies",
+            CODE_MODE => "code",
+            _ => return,
+        };
+        if self.projects.state.view.last_mode.as_deref() != Some(key) {
+            self.projects.state.view.last_mode = Some(key.into());
+            self.projects.state.save();
+        }
+    }
+
     fn company_page(&mut self, page: Page, cx: &mut Context<Self>) {
         self.mode = COMPANIES_MODE;
         self.go(page, cx);
