@@ -735,6 +735,17 @@ mod tests {
     }
 
     #[test]
+    fn the_task_panel_is_open_until_hidden_and_stays_as_left_through_ui_json() {
+        let mut state = UiState::default();
+        assert!(state.view.task_panel, "open by default");
+        let old: UiState = serde_json::from_str(r#"{"view":{"zoom":1.1}}"#).unwrap();
+        assert!(old.view.task_panel, "a ui.json from before the setting opens it");
+        state.view.task_panel = false;
+        let back: UiState = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        assert!(!back.view.task_panel, "hidden stays hidden after a restart");
+    }
+
+    #[test]
     fn a_group_is_made_moved_into_and_kept_until_ungrouped() {
         let mut ui = CompanyUi::default();
         assert_eq!(ui.new_group_from("site", "Site"), 0);

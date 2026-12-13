@@ -2012,9 +2012,13 @@ loomfox browser click N | fill N --text T | send N | pay N | download N
   `browser::last_steps`).
 - **Task page.** The layout of the AI Elements task boards: a 57px header (the id in mono, the
   title, "Browser waits on you" when it does, the assignee's face and name · agent, ‹ › to the
-  tasks beside it, Notify and ⋯), the chat in the middle column (no wider than 720, the shared
-  composer under it) and the 320px panel on the right. ⋯ has Back, Hide / Show properties
-  (`]`), Activity, Related and Browser (each swaps the middle column, with Back to chat), then
+  tasks beside it, Notify, ⋯ and the panel button), the chat in the middle column (no wider than
+  720, the shared composer under it) and the 320px panel on the right. The panel button, ⋯ ›
+  Hide / Show details and `]` (while the page itself has focus) show or hide the panel; the
+  choice is `task_panel` in `ui.json`, kept for every task and launch, and open by default.
+  When the chat and panel's row is under 660pt the panel opens over the chat from the button
+  instead. Fenced code and a command's output keep their lines whole and scroll sideways in
+  their own box. ⋯ has Back, Hide / Show details, Activity, Related and Browser (each swaps the middle column, with Back to chat), then
   the task's own actions. The panel's Properties hold the description ("Edited by Mira · just
   now" after a bot's edit), Sessions (each open session on the task with its live state; a
   click opens it on the bot's page) and Sub-tasks; Plan, Files and Tasks tabs show when they
