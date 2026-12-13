@@ -27,6 +27,7 @@ pub mod browser;
 pub mod approval;
 pub mod channel;
 pub mod decided;
+pub mod dm_read;
 pub mod checks;
 pub mod notes_skill;
 pub mod cleanup;
