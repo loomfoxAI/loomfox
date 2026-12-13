@@ -320,6 +320,9 @@ pub struct Session {
     /// or the first `working` after its agent was at its prompt. A question asked mid-turn
     /// doesn't start a new one. None before any turn.
     pub turn_started: Option<u64>,
+    /// When its last turn ended: its last `ready` (Claude Code's Stop) or `failed`. Kept across a
+    /// resume, so a run lost with the host after it finished still ended then.
+    pub turn_ended: Option<u64>,
     pub transcripts: Vec<PathBuf>,
     /// The agent's conversation id: chosen at launch (Claude Code), or as the agent reported it
     /// (Codex's `thread-id`).
@@ -329,6 +332,18 @@ pub struct Session {
 }
 
 impl Session {
+    /// How long it ran, in seconds: to the end of its last turn, unless it is (or was cut off)
+    /// mid-turn, then to its last report. A session's last report can be much later than its
+    /// work (it closed, or the host went, long after its turn ended).
+    pub fn ran_for(&self) -> u64 {
+        let mid_turn = matches!(self.status.as_deref(), Some("working") | Some("needs_you"));
+        let end = match self.turn_ended {
+            Some(ended) if !mid_turn => ended,
+            _ => self.last,
+        };
+        end.saturating_sub(self.started)
+    }
+
     /// How a run that isn't live any more ended, from its reconciled exit line ([`crate::run_end`]):
     /// "failed (exit N)" for a non-zero exit, "failed" when its agent said the turn failed,
     /// "closed by you" when you closed it (the `closed` mark, or an exit line saying so),
@@ -476,6 +491,9 @@ pub fn read_session(file: &Path, project: &str) -> Option<Session> {
                 let at_prompt = !matches!(before.as_deref(), Some("working") | Some("needs_you"));
                 if session.status.as_deref() == Some("working") && (prompt || at_prompt) {
                     session.turn_started = Some(at);
+                }
+                if matches!(session.status.as_deref(), Some("ready") | Some("failed")) {
+                    session.turn_ended = Some(at);
                 }
                 // Work after you closed it (you wrote to it again) opens it again; a hook's last
                 // word as it goes down doesn't.
@@ -1312,6 +1330,37 @@ pub fn raise_past(limit: f64, spent: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// OPN-2's run: it ended its turn 46s in, then sat at its prompt until the host went and it
+    /// was resumed. It ran 46s, not until its last line.
+    #[test]
+    fn a_run_lasts_until_its_last_turn_ended_not_its_last_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("s.jsonl");
+        let status = |at: &str, status: &str, detail: &str| format!(r#"{{"ts":"2026-12-12T23:{at}Z","event":"status","status":"{status}","detail":"{detail}"}}"#);
+        let mut lines = vec![
+            r#"{"ts":"2026-12-12T23:40:46Z","event":"start","agent":"claude"}"#.to_string(),
+            status("40:46", "working", "UserPromptSubmit"),
+            status("41:27", "working", "PostToolUse"),
+            status("41:32", "ready", "Stop"),
+            status("50:36", "idle", "SessionEnd"),
+            r#"{"ts":"2026-12-12T23:50:37Z","event":"exit","code":null,"how":"host_lost"}"#.to_string(),
+            r#"{"ts":"2026-12-12T23:50:38Z","event":"resumed","restored":true}"#.to_string(),
+            status("50:38", "idle", "Recovered"),
+        ];
+        let read = |lines: &[String]| {
+            std::fs::write(&file, lines.join("\n") + "\n").unwrap();
+            read_session(&file, "p").unwrap()
+        };
+        assert_eq!(read(&lines).ran_for(), 46);
+        // Woken again: while it works it runs on to its latest report.
+        lines.push(status("55:00", "working", "UserPromptSubmit"));
+        lines.push(status("55:10", "working", "PreToolUse"));
+        assert_eq!(read(&lines).ran_for(), 14 * 60 + 24);
+        // Cut off mid-turn: to its last report, as before.
+        lines.push(r#"{"ts":"2026-12-12T23:55:20Z","event":"exit","code":null,"how":"host_lost"}"#.to_string());
+        assert_eq!(read(&lines).ran_for(), 14 * 60 + 34);
+    }
 
     /// The run that showed "trust answered" (Mira's #3 in #contribution): its own log, as the
     /// host wrote it then. No migration: the plain reason comes from the log.
