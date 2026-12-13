@@ -1298,10 +1298,10 @@ impl Shell {
         let only = !every;
         let waiting: Vec<String> = ask.waiters().into_iter().map(|waiter| company.profile(&waiter.fox).map(|fox| fox.name.clone()).unwrap_or(waiter.fox)).collect();
         let only_text = match waiting.len() {
-            1 => format!("Only {who}\u{2019}s {}, only this folder", ask.agent),
-            _ => format!("Only {}, only this folder", loomfox_core::approval::join_names(&waiting)),
+            1 => format!("Only {who}\u{2019}s {}, in the company\u{2019}s channel folders", ask.agent),
+            _ => format!("Only {}, in the company\u{2019}s channel folders", loomfox_core::approval::join_names(&waiting)),
         };
-        let every_text = format!("Every bot in {}, in all its channel folders", company.name);
+        let every_text = format!("Every bot in {}, in all its channel folders, now and later", company.name);
         let radio = |id: &'static str, on: bool, text: String, to_only: bool, cx: &mut Context<Self>| {
             probed_wide(
                 id,

@@ -1166,7 +1166,7 @@ impl Shell {
                         Ok(taken) => {
                             let names: Vec<String> = taken.bots.iter().map(|id| this.current_company().and_then(|company| company.profile(id)).map(|fox| fox.name.clone()).unwrap_or_else(|| id.clone())).collect();
                             let line = match names.as_slice() {
-                                [] => "Every bot is taken back; no bot had its own folder grant removed.".to_string(),
+                                [] => "Taken back from every bot. Bots you allowed one by one keep their access.".to_string(),
                                 names => format!("Removed folder access for {}.", loomfox_core::approval::join_names(names)),
                             };
                             let folders: Vec<String> = taken
