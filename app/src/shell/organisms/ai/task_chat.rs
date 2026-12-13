@@ -360,15 +360,12 @@ impl Shell {
         let items: Vec<&Item> = trace.turn_items(turn.turn).map(|(_, item, _)| item).collect();
         let last_of_run = turn.turn + 1 == trace.turns.len();
         let running = last_of_run && matches!(view.turn(), Turn::Working { .. });
-        let mut state = model::state_of(items.iter().copied());
-        if running {
-            state = State::Running;
-        } else if state == State::Running {
-            // Its run went on to another turn, or ended: what still says running never will.
-            state = State::Stopped;
-        }
         let answers: Vec<&Message> = turn.answers.iter().map(|ix| &data.chat[*ix]).collect();
         let answered_at = answers.first().and_then(|message| loomfox_core::time::parse_rfc3339(&message.ts));
+        // An answered turn is done even when a step in it failed; its run's end (failed, cut
+        // off) tells of its last turn only. What still says running once it's over never will.
+        let end = (last_of_run && !view.live).then(|| view.session.as_ref().and_then(|session| model::RunEnd::of(&session.outcome()))).flatten();
+        let state = model::turn_state(items.iter().copied(), running, !answers.is_empty(), end);
         let mut body: Vec<AnyElement> = Vec::new();
         let rows = |this: &Self, cx: &mut Context<Self>| this.turn_rows(company, data, turn, trace, view, asks, running, &key, now, theme, cx);
         if running || latest {
@@ -381,9 +378,10 @@ impl Shell {
                 _ => None,
             });
             let (label, took) = model::summary(steps, model::turn_took(trace, turn.turn, answered_at), state, answered_at.is_some(), thought);
+            let dim = model::line_dim(model::failed_steps(items.iter().copied()), state, took);
             let open = self.ai_open(&key, false);
             let mark = self.ai_mark(&key, state, CIRCLE_CHECK, theme, cx);
-            body.push(self.ai_line(&key, true, open, mark, state, words(label, None, took), false, cx));
+            body.push(self.ai_line(&key, true, open, mark, state, words(label, None, dim), false, cx));
             if open {
                 let inner = rows(self, cx);
                 body.push(ai::kids(inner));
