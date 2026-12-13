@@ -662,7 +662,10 @@ impl Shell {
         let role = bot.and_then(|fox| fox.role.clone()).filter(|role| !role.is_empty()).map(|role| crate::shell::organisms::workflow_chat::role_label(&role));
         let at = loomfox_core::time::parse_rfc3339(&mail.at).map(|at| clock(at, now));
         let meta = [role, at].into_iter().flatten().collect::<Vec<_>>().join(" · ");
-        let words = crate::shell::organisms::markdown::render_text_compact(mail.body.trim(), &format!("reply-body-{}", mail.id), cx);
+        // As in a channel: Markdown, its mentions, task ids and links clickable, its words selectable.
+        let key = format!("reply-body-{}", mail.id);
+        let words = self.chat_text(&key, mail.body.trim(), Some(company), theme, cx);
+        let words = crate::shell::organisms::selectable_text::area(&self.ch.select, key, words, cx);
         probed_wide(
             "reply-message",
             div()
@@ -685,7 +688,7 @@ impl Shell {
                                 .child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).child(who.to_string()))
                                 .child(div().text_size(px(12.5)).text_color(theme.muted_foreground).child(meta)),
                         )
-                        .child(div().text_size(px(15.5)).line_height(px(24.0)).flex().flex_col().gap(px(8.0)).children(words))
+                        .child(div().text_size(px(15.5)).line_height(px(24.0)).child(words))
                         .children(context.task.map(|(project, row, task)| div().pt(px(6.0)).child(self.task_card("reply-task", company, project, row, task, now, theme, cx)))),
                 ),
         )
