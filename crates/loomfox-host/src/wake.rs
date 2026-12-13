@@ -369,6 +369,7 @@ mod tests {
             meta: json!({}),
             input_idle_ms: idle,
             last_input_ms: Some(0),
+            at_trust: false,
         }
     }
 

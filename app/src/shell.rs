@@ -905,9 +905,20 @@ impl Shell {
             let typed = view.downgrade();
             cx.spawn(async move |_, cx| {
                 cx.background_executor().timer(std::time::Duration::from_millis(1500)).await;
-                let _ = typed.update(cx, |view, _| view.paste_text(&text));
+                // Never into the agent's folder-trust prompt (Enter would answer it): the prompt
+                // waits until you have answered it in the tab.
+                let mut waited = 0;
+                while typed.update(cx, |view, _| view.at_trust_prompt()).unwrap_or(false) {
+                    // Not answered in an hour: the prompt isn't typed in at all.
+                    waited += 1;
+                    if waited > 3600 {
+                        return;
+                    }
+                    cx.background_executor().timer(std::time::Duration::from_millis(1000)).await;
+                }
+                let _ = typed.update(cx, |view, _| view.inject_paste(&text));
                 cx.background_executor().timer(std::time::Duration::from_millis(50)).await;
-                let _ = typed.update(cx, |view, _| view.type_text("\r"));
+                let _ = typed.update(cx, |view, _| view.inject_text("\r"));
             })
             .detach();
         }

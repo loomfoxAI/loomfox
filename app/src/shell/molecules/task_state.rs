@@ -120,6 +120,19 @@ pub(in crate::shell) fn run_outcome(session: &loomfox_core::usage::Session) -> (
     }
 }
 
+/// What a run said, as its card and row show it: why it failed, in plain words
+/// ([`Session::failure`](loomfox_core::usage::Session::failure)), else its agent's last sentence.
+/// Never a raw status: an ended run's trust-prompt detail says nothing more than its failure.
+pub(in crate::shell) fn run_said(session: &loomfox_core::usage::Session) -> Option<String> {
+    session.failure().or_else(|| {
+        session
+            .detail
+            .clone()
+            .filter(|detail| detail.trim().contains(' '))
+            .filter(|detail| !(session.exited && loomfox_core::usage::is_trust_detail(detail)))
+    })
+}
+
 /// A state's action as its button says it.
 pub(in crate::shell) fn action_label(action: Action) -> &'static str {
     match action {
@@ -136,8 +149,28 @@ pub(in crate::shell) fn action_label(action: Action) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::action_label;
+    use super::{action_label, run_said};
     use loomfox_core::task_state::{Action, TaskState};
+
+    #[test]
+    fn an_old_run_stopped_at_the_trust_prompt_never_shows_trust_answered() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("2026-12-12-193507-761b78.jsonl");
+        std::fs::write(
+            &file,
+            concat!(
+                r#"{"ts":"2026-12-12T19:35:07Z","event":"start","agent":"claude","fox":"mira"}"#, "\n",
+                r#"{"ts":"2026-12-12T19:35:08Z","event":"status","status":"needs_you","detail":"Claude Code asks you to trust this folder once"}"#, "\n",
+                r#"{"ts":"2026-12-12T19:35:08Z","event":"status","status":"idle","detail":"trust answered"}"#, "\n",
+                r#"{"ts":"2026-12-12T19:35:39Z","event":"exit","code":1}"#, "\n",
+            ),
+        )
+        .unwrap();
+        let session = loomfox_core::usage::read_session(&file, "").unwrap();
+        let said = run_said(&session).unwrap();
+        assert_eq!(said, "Stopped at Claude Code's folder-trust question: this folder wasn't allowed yet.");
+        assert!(!said.contains("trust answered"));
+    }
 
     #[test]
     fn every_row_button_has_its_word() {

@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! +++
-//! kind = "publish"                    # publish, hire, budget, decision, browser or connector
+//! kind = "publish"                    # publish, hire, budget, decision, browser, connector or folder
 //! title = "Publish Episode 15 to YouTube"
 //! summary = "Eight-minute episode, three acts."
 //! on_approval = "Bram uploads it as public and posts the link."
@@ -48,6 +48,14 @@
 //! fox = "wren"
 //! access = "read"                     # read, ask or write
 //!
+//! [folder]                            # kind = "folder" only: a bot's agent asks to trust a folder
+//! fox = "mira"                        # one item per bot and folder ([`ask_folder`])
+//! agent = "Claude Code"
+//! path = "/Users/me/loomfox/…/channels/contribution"
+//! post = "p18f…"                      # the channel post it was woken for: Allow wakes it again
+//! thread = "p18f…"
+//! session = "…/sessions/2026-12-12-193507-761b78.jsonl"   # a live session stopped at the prompt
+//!
 //! [[questions]]                       # asked before deciding: the status stays pending
 //! by = "GOD"
 //! text = "Is this for local or remote on PR?"
@@ -87,10 +95,13 @@ pub enum Kind {
     Browser,
     /// A connector from the connectors list that a worker asks to be given.
     Connector,
+    /// A bot's agent asks you to trust a folder before it works there ("Folder access"). Only
+    /// you answer it: Allow grants it ([`crate::folder_trust::grant`]), Not now leaves it.
+    Folder,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 6] = [Self::Publish, Self::Hire, Self::Budget, Self::Decision, Self::Browser, Self::Connector];
+    pub const ALL: [Kind; 7] = [Self::Publish, Self::Hire, Self::Budget, Self::Decision, Self::Browser, Self::Connector, Self::Folder];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -100,6 +111,7 @@ impl Kind {
             Self::Decision => "decision",
             Self::Browser => "browser",
             Self::Connector => "connector",
+            Self::Folder => "folder",
         }
     }
 
@@ -112,6 +124,7 @@ impl Kind {
             Self::Decision => "Approve",
             Self::Browser => "Allow",
             Self::Connector => "Connect",
+            Self::Folder => "Allow",
         }
     }
 
@@ -119,7 +132,7 @@ impl Kind {
         Self::ALL
             .into_iter()
             .find(|kind| kind.as_str() == text)
-            .ok_or_else(|| format!("An approval's kind is publish, hire, budget, decision, browser or connector, not {text}."))
+            .ok_or_else(|| format!("An approval's kind is publish, hire, budget, decision, browser, connector or folder, not {text}."))
     }
 }
 
@@ -169,6 +182,23 @@ pub struct ConnectorAsk {
     pub id: String,
     pub fox: String,
     pub access: String,
+}
+
+/// The folder a folder-access item asks about: which bot, its agent, the folder, and what to do
+/// once you allow it (wake the bot again for `post`, or restart the `session` stopped at the
+/// agent's prompt).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderAsk {
+    pub fox: String,
+    /// The agent's name, as you know it: "Claude Code", "Codex".
+    pub agent: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
 }
 
 /// The fox a hire approval proposes.
@@ -322,6 +352,8 @@ struct Meta {
     browser: Option<BrowserStep>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     connector: Option<ConnectorAsk>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    folder: Option<FolderAsk>,
     // An array of tables: last, after every other table.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     questions: Vec<Question>,
@@ -356,6 +388,7 @@ pub struct Approval {
     pub workflow: Option<String>,
     pub browser: Option<BrowserStep>,
     pub connector: Option<ConnectorAsk>,
+    pub folder: Option<FolderAsk>,
     /// The plan it is a step of: approvals filed together share it. None for one filed alone.
     pub plan: Option<String>,
     /// Its place in the plan, from 1.
@@ -450,6 +483,7 @@ pub struct NewApproval {
     pub workflow: Option<String>,
     pub browser: Option<BrowserStep>,
     pub connector: Option<ConnectorAsk>,
+    pub folder: Option<FolderAsk>,
     pub plan: Option<String>,
     pub step: Option<u32>,
     pub assignee: Option<String>,
@@ -507,6 +541,7 @@ fn from(n: u32, stem: String, meta: Meta, body: String, file: PathBuf) -> Approv
         workflow: meta.workflow,
         browser: meta.browser,
         connector: meta.connector,
+        folder: meta.folder,
         plan: meta.plan,
         step: meta.step,
         assignee: meta.assignee,
@@ -573,6 +608,9 @@ pub fn create(company: &Path, new: &NewApproval) -> Result<Approval, String> {
     if new.kind == Kind::Browser && new.browser.is_none() {
         return Err("A browser approval needs the step it asks about.".into());
     }
+    if new.kind == Kind::Folder && new.folder.as_ref().is_none_or(|ask| ask.fox.is_empty() || ask.path.is_empty()) {
+        return Err("A folder approval needs the bot and the folder it asks about.".into());
+    }
     match (new.kind, &new.connector) {
         (Kind::Connector, None) => return Err("A connector approval needs the connector it asks for.".into()),
         (Kind::Connector, Some(ask)) => {
@@ -606,6 +644,7 @@ pub fn create(company: &Path, new: &NewApproval) -> Result<Approval, String> {
         workflow: some(&new.workflow),
         browser: new.browser.clone(),
         connector: new.connector.clone(),
+        folder: new.folder.clone(),
         plan: some(&new.plan),
         step: new.step,
         assignee: some(&new.assignee),
@@ -662,6 +701,10 @@ pub fn decide(
         return Err("Decide with approve, request-changes or decline.".into());
     }
     let current = get(company, &approval.n.to_string())?;
+    // Allow grants the folder and wakes the bot again; Not now sets it aside (`folder_not_now`).
+    if current.kind == Kind::Folder {
+        return Err("Folder access is answered with Allow or Not now, in Needs you or the channel.".into());
+    }
     if current.status.decided() {
         return Err(format!("Approval {} was already decided: {}.", current.n, current.status.label().to_lowercase()));
     }
@@ -708,6 +751,125 @@ fn grant_connector(company: &Path, ask: &ConnectorAsk) -> Result<(), String> {
     }
     worker::set_connector(company, &ask.fox, &ask.id, true)?;
     worker::set_access_level(company, &ask.fox, &ask.id, &ask.access)
+}
+
+/// What a folder-access item starts with ([`ask_folder`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NewFolderAsk {
+    pub ask: FolderAsk,
+    /// The bot's name, for the title.
+    pub name: String,
+    /// The channel it works for, when it was woken by a post there.
+    pub channel: Option<String>,
+}
+
+/// The folder-access item for `fox` and `path` that is still open or set aside with Not now (not
+/// allowed yet), if there is one.
+pub fn folder_ask(company: &Path, fox: &str, path: &str) -> Option<Approval> {
+    list(company).into_iter().find(|item| {
+        item.kind == Kind::Folder
+            && item.status != Status::Approved
+            && item.folder.as_ref().is_some_and(|ask| ask.fox == fox && same_folder(&ask.path, path))
+    })
+}
+
+fn same_folder(a: &str, b: &str) -> bool {
+    let real = |path: &str| crate::platform::real_path(Path::new(path)).unwrap_or_else(|_| PathBuf::from(path));
+    a == b || real(a) == real(b)
+}
+
+/// Files that `new.ask.fox`'s agent asks you to trust `new.ask.path`, as a Needs you item: one
+/// per bot and folder. When there is one already (open, or set aside with Not now), it is kept
+/// as it is, with the post or session it is for brought up to date, and returned.
+pub fn ask_folder(company: &Path, new: &NewFolderAsk) -> Result<Approval, String> {
+    let ask = &new.ask;
+    if let Some(item) = folder_ask(company, &ask.fox, &ask.path) {
+        if item.folder.as_ref() == Some(ask) {
+            return Ok(item);
+        }
+        let mut kept = ask.clone();
+        let old = item.folder.clone().unwrap_or_default();
+        kept.post = kept.post.or(old.post);
+        kept.thread = kept.thread.or(old.thread);
+        kept.session = kept.session.or(old.session);
+        return update(&item, |meta| {
+            meta.folder = Some(kept);
+            if meta.channel.is_none() {
+                meta.channel = new.channel.clone();
+            }
+        });
+    }
+    let shown = match &new.channel {
+        Some(channel) => format!("#{channel}'s folder"),
+        None => Path::new(&ask.path).file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| ask.path.clone()),
+    };
+    create(company, &NewApproval {
+        kind: Kind::Folder,
+        title: format!("{} wants to work in {shown}", new.name),
+        summary: format!("{} asks you to trust {} before it can read or change files there.", ask.agent, ask.path),
+        on_approval: format!(
+            "{}'s agent ({}) may read and change the files inside this folder, from now on. {} starts again and answers what it was woken for.",
+            new.name, ask.agent, new.name
+        ),
+        risks: format!(
+            "{} asks once before it works in a folder it hasn't been told to trust. Loomfox never answers that for you, so the bot waits until you allow it here.",
+            ask.agent
+        ),
+        requested_by: ask.fox.clone(),
+        channel: new.channel.clone(),
+        folder: Some(ask.clone()),
+        ..NewApproval::default()
+    })
+}
+
+/// You allowed `path` for `fox` (or, with `fox` None, for every bot): their folder-access items
+/// for it are approved. Returns the ones that were open (or set aside), as they were.
+pub fn folder_allowed(company: &Path, fox: Option<&str>, path: &str) -> Vec<Approval> {
+    let open: Vec<Approval> = list(company)
+        .into_iter()
+        .filter(|item| item.kind == Kind::Folder && item.status != Status::Approved)
+        .filter(|item| item.folder.as_ref().is_some_and(|ask| fox.is_none_or(|fox| ask.fox == fox) && same_folder(&ask.path, path)))
+        .collect();
+    for item in &open {
+        let _ = update(item, |meta| {
+            meta.status = Status::Approved;
+            meta.decided_at = Some(time::now());
+            meta.snoozed_until = None;
+            meta.decision_note = None;
+        });
+    }
+    open
+}
+
+/// Not now on a folder-access item: it leaves Needs you and stays set aside (the bot waits for
+/// folder access) until you allow it, here or in the channel.
+pub fn folder_not_now(approval: &Approval) -> Result<Approval, String> {
+    if approval.kind != Kind::Folder {
+        return Err("Only a folder-access item is set aside with Not now.".into());
+    }
+    update(approval, |meta| {
+        if meta.status != Status::Approved {
+            meta.status = Status::Declined;
+            meta.decision_note = Some(NOT_NOW.into());
+            meta.decided_at = Some(time::now());
+        }
+    })
+}
+
+/// The note on a folder-access item set aside with Not now.
+pub const NOT_NOW: &str = "Not now";
+
+/// Bot `fox` was removed: its folder-access items that wait are closed.
+pub fn drop_folder_asks(company: &Path, fox: &str) {
+    for item in list(company) {
+        if item.kind == Kind::Folder && item.status != Status::Approved && item.folder.as_ref().is_some_and(|ask| ask.fox == fox) {
+            let _ = update(&item, |meta| {
+                meta.status = Status::Declined;
+                meta.decision_note = Some("The bot was removed.".into());
+                meta.decided_at.get_or_insert_with(time::now);
+            });
+        }
+    }
 }
 
 /// Marks an approved browser step as taken, so the approval can't be used for another.
@@ -916,6 +1078,53 @@ pub fn edit_hire(approval: &Approval, hire: Hire) -> Result<Approval, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn folder(fox: &str, path: &str, post: &str) -> NewFolderAsk {
+        NewFolderAsk {
+            ask: FolderAsk { fox: fox.into(), agent: "Claude Code".into(), path: path.into(), post: Some(post.into()), thread: Some(post.into()), session: None },
+            name: "Mira".into(),
+            channel: Some("contribution".into()),
+        }
+    }
+
+    #[test]
+    fn a_folder_ask_is_one_needs_you_item_per_bot_and_folder_until_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let company = dir.path();
+        let path = "/tmp/co/channels/contribution";
+        let made = ask_folder(company, &folder("mira", path, "p1")).unwrap();
+        assert_eq!((made.kind, made.status), (Kind::Folder, Status::Pending));
+        assert_eq!(made.title, "Mira wants to work in #contribution's folder");
+        assert!(made.summary.contains(path) && made.summary.starts_with("Claude Code asks you to trust"), "{}", made.summary);
+        assert!(made.on_approval.contains("read and change the files inside this folder"), "{}", made.on_approval);
+        // Kept on disk (a restart reads it back), and asked again: the same item, for the newer post.
+        let again = ask_folder(company, &folder("mira", path, "p2")).unwrap();
+        assert_eq!(again.n, made.n);
+        let listed = list(company);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].folder.as_ref().and_then(|ask| ask.post.as_deref()), Some("p2"));
+        assert!(listed[0].waiting(time::now_secs()));
+        // Another bot, or another folder: an item of its own.
+        ask_folder(company, &folder("nadia", path, "p2")).unwrap();
+        ask_folder(company, &folder("mira", "/tmp/co/channels/later", "p3")).unwrap();
+        assert_eq!(list(company).len(), 3);
+        // Deciding it the way other approvals are decided is refused: Allow or Not now.
+        assert!(decide(company, &made, Status::Approved, None, None).is_err());
+        // Not now: out of Needs you, and asking again doesn't bring it back.
+        folder_not_now(&made).unwrap();
+        assert!(!get(company, &made.n.to_string()).unwrap().waiting(time::now_secs()));
+        assert_eq!(ask_folder(company, &folder("mira", path, "p4")).unwrap().n, made.n);
+        assert_eq!(get(company, &made.n.to_string()).unwrap().status, Status::Declined);
+        // Allowed (here or in the channel): approved, and a later ask is a new item.
+        let allowed = folder_allowed(company, Some("mira"), path);
+        assert_eq!(allowed.iter().map(|item| item.n).collect::<Vec<_>>(), [made.n]);
+        assert_eq!(get(company, &made.n.to_string()).unwrap().status, Status::Approved);
+        assert!(folder_ask(company, "mira", path).is_none());
+        // The bot removed: its open items close.
+        drop_folder_asks(company, "nadia");
+        assert!(list(company).iter().filter(|item| item.folder.as_ref().is_some_and(|ask| ask.fox == "nadia")).all(|item| !item.waiting(time::now_secs())));
+        assert!(create(company, &NewApproval { kind: Kind::Folder, title: "x".into(), ..NewApproval::default() }).is_err());
+    }
 
     fn new(title: &str) -> NewApproval {
         NewApproval {

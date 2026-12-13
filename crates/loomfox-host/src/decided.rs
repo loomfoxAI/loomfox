@@ -144,6 +144,7 @@ fn start_work(
         goal: task.goal,
         channel: work.channel.as_deref(),
         thread: None,
+        post: None,
     })
 }
 
@@ -170,6 +171,7 @@ fn start_wake(
         goal: wake.goal,
         channel: wake.channel.as_deref(),
         thread: None,
+        post: None,
     })
 }
 

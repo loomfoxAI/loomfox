@@ -1117,6 +1117,7 @@ mod tests {
             workflow: None,
             browser: None,
             connector: None,
+            folder: None,
             plan: None,
             step: None,
             assignee: None,
