@@ -1062,13 +1062,12 @@ impl Shell {
                     Kind::Access => "Allow",
                     _ => "Approve",
                 };
-                (
-                    name_of(&item.requested_by),
-                    portrait_of(&item.requested_by),
-                    item.title.clone(),
-                    line.join(" · "),
-                    action,
-                )
+                // A folder several bots wait on: all of them, as the item says.
+                let who = match item.access.as_ref().filter(|ask| item.kind == Kind::Access && !ask.also.is_empty()) {
+                    Some(ask) => loomfox_core::approval::join_names(&ask.waiters().iter().map(|waiter| name_of(&waiter.fox)).collect::<Vec<_>>()),
+                    None => name_of(&item.requested_by),
+                };
+                (who, portrait_of(&item.requested_by), item.title.clone(), line.join(" · "), action)
             },
             Need::Question(run) => {
                 let who = run.fox.as_deref().map(name_of).unwrap_or_else(|| run.agent.clone());
@@ -1490,7 +1489,12 @@ impl Shell {
                 // The detail page shows the outcome on its own card: no toast over it.
                 Status::Approved => {
                     let here = self.mode == crate::shell::COMPANIES_MODE && self.co.page == Page::Approval(n);
-                    self.allow_folder(company, item, !here, cx)
+                    // The page's own choice (Only the bots waiting), else every bot.
+                    let scope = match item.access.as_ref().filter(|_| self.co.nyd.folder_only == Some(n)) {
+                        Some(ask) => crate::host::summon::Scope::Only(ask.waiters().into_iter().map(|waiter| waiter.fox).collect()),
+                        None => crate::host::summon::Scope::Everyone,
+                    };
+                    self.allow_folder(company, item, scope, !here, cx)
                 },
                 _ => {
                     self.co.error = loomfox_core::approval::access_not_now(&item).err();
@@ -1542,27 +1546,32 @@ impl Shell {
     /// the bot may work in the folder, a session stopped at its agent's prompt ends, and the bot
     /// wakes again for what it was called for. What came of it is said in a toast, unless `say` is off
     /// because the page already shows it.
-    pub(in crate::shell) fn allow_folder(&mut self, company: std::path::PathBuf, item: loomfox_core::approval::Approval, say: bool, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn allow_folder(&mut self, company: std::path::PathBuf, item: loomfox_core::approval::Approval, scope: crate::host::summon::Scope, say: bool, cx: &mut Context<Self>) {
         let job = cx.background_executor().spawn(async move {
             let view = loomfox_core::Company::open(&company).ok_or("The company's folder is gone.")?;
             let globe = loomfox_core::worker::globe_of(&company).unwrap_or_default();
             let claude_json = loomfox_core::folder_trust::user_claude_json().ok_or("No home folder.")?;
             let host = || crate::host::shared().ok_or_else(|| "The session host isn't running".to_string());
-            let answered = crate::host::summon::allow_folder(host, &globe, &view, &item, &claude_json)?;
-            let name = item.access.as_ref().and_then(|ask| view.foxes().into_iter().find(|fox| fox.id == ask.fox)).map(|fox| fox.name).unwrap_or_default();
-            let folder = folder_words(item.access.as_ref().map(|ask| ask.place.as_str()).unwrap_or_default());
-            let mut said: Vec<String> = answered
-                .each
-                .iter()
-                .map(|(_, woken)| match woken {
-                    crate::host::summon::Woken::Started(_) => format!("{name} can work in {folder} now and is answering."),
-                    crate::host::summon::Woken::Waiting(why) => why.clone(),
+            let answered = crate::host::summon::allow_folder(host, &globe, &view, &item, &claude_json, &scope)?;
+            let waiting: Vec<String> = item
+                .access
+                .as_ref()
+                .map(|ask| ask.waiters())
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|waiter| match &scope {
+                    crate::host::summon::Scope::Everyone => true,
+                    crate::host::summon::Scope::Only(foxes) => foxes.contains(&waiter.fox),
                 })
+                .map(|waiter| view.foxes().into_iter().find(|fox| fox.id == waiter.fox).map(|fox| fox.name).unwrap_or(waiter.fox))
                 .collect();
+            let folder = folder_words(item.access.as_ref().map(|ask| ask.place.as_str()).unwrap_or_default());
+            let mut said = vec![allowed_line(&waiting, &folder, !answered.each.is_empty() && answered.each.iter().all(|(_, woken)| matches!(woken, crate::host::summon::Woken::Started(_))))];
+            said.extend(answered.each.iter().filter_map(|(_, woken)| match woken {
+                crate::host::summon::Woken::Waiting(why) => Some(why.clone()),
+                crate::host::summon::Woken::Started(_) => None,
+            }));
             said.extend(answered.notes);
-            if said.is_empty() {
-                said.push(format!("{name} can work in {folder} now."));
-            }
             Ok::<_, String>(said.join(" "))
         });
         cx.spawn(async move |this, cx| {
@@ -2143,10 +2152,31 @@ pub(in crate::shell) fn folder_words(place: &str) -> String {
     }
 }
 
+/// What an Allow on a folder came to: "Nadia, Reed and Theo can work in #contribution’s folder
+/// now and are answering.", naming up to three bots, else "Your bots".
+fn allowed_line(bots: &[String], folder: &str, answering: bool) -> String {
+    let who = if (1..=3).contains(&bots.len()) { loomfox_core::approval::join_names(bots) } else { "Your bots".to_string() };
+    let answers = match (answering, bots.len()) {
+        (false, _) => "",
+        (true, 1) => " and is answering",
+        (true, _) => " and are answering",
+    };
+    format!("{who} can work in {folder} now{answers}.")
+}
+
 #[cfg(test)]
 mod tests {
     use crate::data::{CompanyView, FoxView};
-    use super::{Page, folder_words};
+    use super::{Page, allowed_line, folder_words};
+
+    #[test]
+    fn the_allowed_toast_names_up_to_three_bots() {
+        let bots = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+        let folder = folder_words("#contribution");
+        assert_eq!(allowed_line(&bots(&["Mira"]), &folder, true), "Mira can work in #contribution\u{2019}s folder now and is answering.");
+        assert_eq!(allowed_line(&bots(&["Nadia", "Reed", "Theo"]), &folder, true), "Nadia, Reed and Theo can work in #contribution\u{2019}s folder now and are answering.");
+        assert_eq!(allowed_line(&bots(&["Mira", "Nadia", "Reed", "Theo"]), &folder, false), "Your bots can work in #contribution\u{2019}s folder now.");
+    }
 
     /// The confirmation names the folder it is about, not "there".
     #[test]

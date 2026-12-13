@@ -1401,30 +1401,32 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$HOME/typed-$LOOMFOX_FOX";
     assert!(notes[0]["text"].as_str().unwrap().starts_with("Kit Tanaka, Ren and Sora need your OK to work in #contribution's folder"), "{notes:?}");
     assert!(std::fs::read_dir(&env.home).unwrap().flatten().all(|entry| !entry.file_name().to_string_lossy().contains('-')), "nothing started");
     assert_eq!(std::fs::read_to_string(&claude_json).unwrap(), original);
-    // Each of them is one Folder access item in Needs you, with the folder, the agent and the
-    // post; posting again doesn't make a second one, and it now names the newer post.
+    // They are one Folder access item in Needs you, with the folder and each bot's agent and
+    // post; posting again doesn't make another, and it now names the newer post.
     let folder_items = || -> Vec<Value> {
         env.json(&["approval", "list", "--all"]).as_array().unwrap().iter().filter(|item| item["kind"] == "access").cloned().collect()
     };
+    let waiting_bots = |item: &Value| -> Vec<String> { item["access"]["waiting"].as_array().unwrap().iter().map(|waiter| waiter["fox"].as_str().unwrap().to_string()).collect() };
     let asked = folder_items();
-    assert_eq!(asked.len(), 3, "{asked:?}");
-    assert!(asked.iter().all(|item| item["status"] == "pending" && item["access"]["agent"] == "Claude Code"), "{asked:?}");
-    assert!(asked.iter().all(|item| item["access"]["target"].as_str().is_some_and(|path| path.ends_with("channels/contribution"))), "{asked:?}");
-    assert!(asked.iter().any(|item| item["title"] == "Ren's Claude Code wants to work in the #contribution folder"), "{asked:?}");
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!(waiting_bots(&asked[0]), ["kit", "ren", "sora"], "{asked:?}");
+    assert!(asked[0]["status"] == "pending" && asked[0]["access"]["agent"] == "Claude Code", "{asked:?}");
+    assert!(asked[0]["access"]["target"].as_str().is_some_and(|path| path.ends_with("channels/contribution")), "{asked:?}");
+    assert_eq!(asked[0]["title"], "Let your bots work in #contribution's folder", "{asked:?}");
     let again = env.json(&["channel", "post", "contribution", "--body", "anyone?"]);
     let again_id = again["post"]["id"].as_str().unwrap().to_string();
     let asked = folder_items();
-    assert_eq!(asked.len(), 3, "one per bot and folder: {asked:?}");
-    assert!(asked.iter().all(|item| item["access"]["post"] == again_id.as_str()), "{asked:?}");
-    // Not now on Sora's: out of Needs you, still not allowed; a bot can't answer it.
-    let sora = asked.iter().find(|item| item["requested_by"] == "sora").unwrap()["number"].to_string();
-    let refused = env.cmd(&["approval", "approve", &sora]).env("LOOMFOX_SESSION", env.home.join("nowhere.jsonl")).output().unwrap();
+    assert_eq!(asked.len(), 1, "one per folder: {asked:?}");
+    assert!(asked[0]["access"]["waiting"].as_array().unwrap().iter().all(|waiter| waiter["post"] == again_id.as_str()), "{asked:?}");
+    // Not now: out of Needs you, still not allowed; a bot can't answer it.
+    let number = asked[0]["number"].to_string();
+    let refused = env.cmd(&["approval", "approve", &number]).env("LOOMFOX_SESSION", env.home.join("nowhere.jsonl")).output().unwrap();
     assert!(!refused.status.success(), "a bot allowed its own folder");
-    env.ok(&["approval", "decline", &sora]);
+    env.ok(&["approval", "decline", &number]);
     let waiting: Vec<Value> = env.json(&["approval", "list"]).as_array().unwrap().iter().filter(|item| item["kind"] == "access").cloned().collect();
-    assert_eq!(waiting.len(), 2, "{waiting:?}");
+    assert_eq!(waiting.len(), 0, "{waiting:?}");
     env.json(&["channel", "post", "contribution", "--body", "still there?"]);
-    assert_eq!(folder_items().len(), 3, "set aside stays set aside");
+    assert_eq!(folder_items().len(), 1, "set aside stays set aside");
 
     // A bot can't give itself the OK, nor hire with it.
     let session = env.home.join("agent-session.jsonl");

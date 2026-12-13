@@ -108,10 +108,33 @@ pub fn grant(company: &Path, id: &str, claude_json: &Path) -> Result<(), String>
     Ok(())
 }
 
+/// `company.toml` key: you let every bot of the company, now and later, work in its channel
+/// folders (the "Every bot" choice on a folder request).
+const EVERYONE: &str = "trust_all_folders";
+
+/// Whether you let every bot of the company work in its channel folders ([`grant_everyone`]).
+pub fn everyone_trusted(company: &Path) -> bool {
+    crate::read_regular(&company.join("company.toml"))
+        .and_then(|text| text.parse::<toml::Table>().ok())
+        .and_then(|table| table.get(EVERYONE).and_then(|value| value.as_bool()))
+        .unwrap_or(false)
+}
+
+/// You let every bot of the company work in its channel folders: kept in `company.toml`, so a
+/// bot hired later never asks, and each bot there is now has the grant ([`grant`]).
+pub fn grant_everyone(company: &Path, claude_json: &Path) -> Result<(), String> {
+    crate::fox::set_top_level_value(&company.join("company.toml"), EVERYONE, toml::Value::Boolean(true))?;
+    let view = crate::Company::open(company).ok_or("The company's folder is gone.")?;
+    for fox in view.foxes().into_iter().filter(|fox| !fox.pending) {
+        grant(company, &fox.id, claude_json)?;
+    }
+    Ok(())
+}
+
 /// A channel was made: when any hired bot of the company has the grant, Claude Code's trust is
 /// recorded for its folder too.
 pub fn channel_created(company: &crate::Company, channel: &crate::channel::Channel, claude_json: &Path) -> Result<(), String> {
-    if company.foxes().iter().any(|fox| fox.trust_folders && !fox.pending) {
+    if everyone_trusted(&company.path) || company.foxes().iter().any(|fox| fox.trust_folders && !fox.pending) {
         trust_claude(claude_json, &channel.dir)?;
     }
     Ok(())

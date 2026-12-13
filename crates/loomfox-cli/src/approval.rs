@@ -57,6 +57,11 @@ fn kind_of(arg: ApprovalKindArg) -> Kind {
     }
 }
 
+/// The bots waiting on a folder request, the first one first.
+fn waiting_json(ask: &approval::AccessRequest) -> Vec<serde_json::Value> {
+    ask.waiters().iter().map(|waiter| json!({ "fox": waiter.fox, "agent": waiter.agent, "post": waiter.post, "thread": waiter.thread, "session": waiter.session })).collect()
+}
+
 pub fn approval_json(here: &Here, item: &Approval) -> Value {
     json!({
         "number": item.n,
@@ -95,6 +100,8 @@ pub fn approval_json(here: &Here, item: &Approval) -> Value {
             "project": ask.project,
             "task": ask.task,
             "session": ask.session,
+            // Every bot that waits on the folder, the first one first.
+            "waiting": waiting_json(ask),
         })),
         "questions": item.questions.iter().map(|question| json!({
             "by": question.by,
@@ -290,17 +297,18 @@ fn decide(here: &Here, key: &str, status: Status, note: Option<String>) -> Resul
 /// An access request: approve is Allow (the folder is granted and the bot woken again for
 /// what it was called for), decline is Not now.
 fn access(here: &Here, item: &approval::Approval, status: Status) -> Result<Out> {
-    let name = item.access.as_ref().map(|ask| here.fox_name(&ask.fox)).unwrap_or_default();
+    let who: Vec<String> = item.access.as_ref().map(|ask| ask.waiters().iter().map(|waiter| here.fox_name(&waiter.fox)).collect()).unwrap_or_default();
+    let name = approval::join_names(&who);
     match status {
         Status::Approved => {
             let dir = loomfox_host::dir();
             let claude_json = loomfox_core::folder_trust::user_claude_json().ok_or("No home folder.")?;
             let host = || dir.as_deref().ok_or_else(|| "Loomfox's host folder can't be found".to_string()).and_then(loomfox_host::summon::host_in);
-            let answered = loomfox_host::summon::allow_folder(host, &here.globe, &here.company, item, &claude_json)?;
+            let answered = loomfox_host::summon::allow_folder(host, &here.globe, &here.company, item, &claude_json, &loomfox_host::summon::Scope::Everyone)?;
             let mut text = format!("You allowed #{} {}.", item.n, item.title);
-            for (_, woken) in &answered.each {
+            for (fox, woken) in &answered.each {
                 match woken {
-                    loomfox_host::summon::Woken::Started(n) => text.push_str(&format!(" {name} started again (run {n}).")),
+                    loomfox_host::summon::Woken::Started(n) => text.push_str(&format!(" {} started again (run {n}).", here.fox_name(fox))),
                     loomfox_host::summon::Woken::Waiting(why) => text.push_str(&format!(" {why}")),
                 }
             }
@@ -309,7 +317,7 @@ fn access(here: &Here, item: &approval::Approval, status: Status) -> Result<Out>
         },
         Status::Declined => {
             let decided = approval::access_not_now(item)?;
-            Ok(Out::new(format!("Not now: #{} {}. {name} waits for access.", item.n, item.title), approval_json(here, &decided)))
+            Ok(Out::new(format!("Not now: #{} {}. {name} {} for access.", item.n, item.title, if who.len() > 1 { "wait" } else { "waits" }), approval_json(here, &decided)))
         },
         _ => Err("An access request is answered with approve (Allow) or decline (Not now).".into()),
     }

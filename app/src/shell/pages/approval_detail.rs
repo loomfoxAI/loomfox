@@ -47,6 +47,9 @@ pub(in crate::shell) struct DetailUi {
     pub asking: bool,
     /// The Project row's Link… menu is open.
     pub project_open: bool,
+    /// The folder request (by its number) whose Allow is for only the bots waiting on it; any
+    /// other is for every bot of the company.
+    pub folder_only: Option<u32>,
     /// How your last question on an approval reached the one who asks, by its number:
     /// "Reed was woken to read it".
     pub reached: std::collections::HashMap<u32, String>,
@@ -175,6 +178,9 @@ fn kind_word(kind: Kind) -> &'static str {
 /// "Let Mira's Claude Code work in the #contribution folder": an access request's heading.
 pub(in crate::shell) fn access_heading(item: &Approval, who: &str) -> Option<String> {
     let ask = item.access.as_ref().filter(|_| item.kind == Kind::Access)?;
+    if !ask.also.is_empty() {
+        return Some(item.title.clone());
+    }
     Some(format!("Let {who}'s {} work in the {} folder", ask.agent, ask.place))
 }
 
@@ -327,6 +333,11 @@ impl Shell {
     }
 
     pub(in crate::shell) fn asker_name(&self, company: &CompanyView, item: &Approval) -> String {
+        // A folder several bots wait on: all of them.
+        if let Some(ask) = item.access.as_ref().filter(|ask| item.kind == Kind::Access && !ask.also.is_empty()) {
+            let names: Vec<String> = ask.waiters().into_iter().map(|waiter| company.profile(&waiter.fox).map(|fox| fox.name.clone()).unwrap_or(waiter.fox)).collect();
+            return loomfox_core::approval::join_names(&names);
+        }
         loomfox_core::approval::requester_words(&item.requested_by)
             .or_else(|| company.profile(&item.requested_by).map(|fox| fox.name.clone()))
             .unwrap_or_else(|| item.requested_by.clone())
@@ -1268,8 +1279,68 @@ impl Shell {
                 div().text_size(px(12.5)).text_color(theme.muted_foreground).child(format!("Snoozed until {}; it comes back by itself.", clock(until, now)))
             }))
             .children(note_box)
+            .children(self.folder_scope(company, item, who, theme, cx))
             .child(buttons)
             .into_any_element()
+    }
+
+    /// An open folder request's choice of who Allow lets in: every bot of the company (the
+    /// default), or only the bots waiting on it.
+    fn folder_scope(&self, company: &CompanyView, item: &Approval, who: &str, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let ask = item.access.as_ref().filter(|ask| item.kind == Kind::Access && item.status == Status::Pending && ask.project.is_none())?;
+        let n = item.n;
+        let only = self.co.nyd.folder_only == Some(n);
+        let waiting: Vec<String> = ask.waiters().into_iter().map(|waiter| company.profile(&waiter.fox).map(|fox| fox.name.clone()).unwrap_or(waiter.fox)).collect();
+        let only_text = match waiting.len() {
+            1 => format!("Only {who}\u{2019}s {}, only this folder", ask.agent),
+            _ => format!("Only {}, only this folder", loomfox_core::approval::join_names(&waiting)),
+        };
+        let every_text = format!("Every bot in {}, in all its channel folders", company.name);
+        let radio = |id: &'static str, on: bool, text: String, to_only: bool, cx: &mut Context<Self>| {
+            probed_wide(
+                id,
+                div()
+                    .id(id)
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .text_size(px(13.5))
+                    .cursor_pointer()
+                    .when(!on, |this| this.text_color(theme.muted_foreground))
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(px(14.0))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(if on { brand::fox_orange() } else { theme.border })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(on, |this| this.child(div().size(px(6.0)).rounded_full().bg(brand::fox_orange()))),
+                    )
+                    .child(div().flex_1().min_w_0().child(text))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.co.nyd.folder_only = to_only.then_some(n);
+                        cx.notify();
+                    })),
+            )
+        };
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .px(px(16.0))
+                .py(px(14.0))
+                .rounded(px(12.0))
+                .border_1()
+                .border_color(theme.border)
+                .bg(brand::panel())
+                .child(radio("approval-scope-every", !only, every_text, false, cx))
+                .child(radio("approval-scope-only", only, only_text, true, cx))
+                .into_any_element(),
+        )
     }
 
     /// What happened: "You approved this at 05:48." with your note, what Loomfox did because
@@ -1707,10 +1778,35 @@ impl Shell {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mut rows = vec![
-            kv_row("Kind", format!("Access · {}", ask.kind.words()), theme),
-            kv_row("Agent", ask.agent.clone(), theme),
-        ];
+        // One bot: its card and agent. Several wait on the folder: each bot with its agent.
+        let group = !ask.also.is_empty();
+        let bots = group.then(|| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .children(ask.waiters().into_iter().enumerate().map(|(ix, waiter)| {
+                    let fox = company.profile(&waiter.fox);
+                    let name = fox.map(|fox| fox.name.clone()).unwrap_or_else(|| waiter.fox.clone());
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(self.bot_link(format!("approval-waiter-{ix}-face"), &waiter.fox, LinkLook::Face, fox_badge(&name, fox.and_then(|fox| fox.portrait.as_ref()), 28.0), cx))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .child(self.bot_link(format!("approval-waiter-{ix}"), &waiter.fox, LinkLook::Name, name, cx))
+                                .child(div().text_size(px(12.5)).text_color(theme.muted_foreground).child(waiter.agent.clone())),
+                        )
+                }))
+        });
+        let worker_block = if group { None } else { worker_block };
+        let mut rows = vec![kv_row("Kind", format!("Access · {}", ask.kind.words()), theme)];
+        if !group {
+            rows.push(kv_row("Agent", ask.agent.clone(), theme));
+        }
         match item.channel.as_deref().map(|channel| channel.trim_start_matches('#').to_string()) {
             Some(channel) => {
                 let label = format!("# {channel}");
@@ -1724,7 +1820,9 @@ impl Shell {
         }
         let waiting = if item.status == Status::Approved { "Nothing".to_string() } else { ask.why.clone() };
         rows.push(kv_row("Waiting", div().flex_1().min_w_0().child(waiting), theme));
-        let note = if ask.agent == "Codex" {
+        let note = if group {
+            "Claude Code is answered in its own settings file, for this one folder. Codex gets a launch flag for it; nothing is written to its settings."
+        } else if ask.agent == "Codex" {
             "Claude Code gets the same question answered in its own settings file, for this one folder."
         } else {
             "Codex gets the same question answered by a launch flag for this folder. Nothing is written to its settings."
@@ -1745,6 +1843,7 @@ impl Shell {
             .flex_col()
             .gap(px(22.0))
             .children(worker_block.map(|block| block.into_any_element()))
+            .children(bots.map(|bots| probed_wide("approval-waiters", bots)))
             .child(rule(theme))
             .child(probed_wide("approval-details", kv(rows)))
             .child(rule(theme))
