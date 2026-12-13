@@ -531,6 +531,13 @@ impl Shell {
             .bg(theme.background)
             .w_full()
             .cursor_text()
+            // ↵ and ⌘↵ send, ⇧↵ breaks the line, as in every chat box; an IME's Return is its own.
+            .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if crate::ui::input::sends_message(&event.keystroke, this.home.text.read(cx).is_composing()) {
+                    cx.stop_propagation();
+                    this.send_home_task(window, cx);
+                }
+            }))
             .child(div().w_full().child(self.home.text.clone()))
             .on_click(cx.listener(|this, _, window, cx| {
                 let handle = this.home.text.read(cx).focus_handle(cx);

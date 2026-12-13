@@ -170,11 +170,10 @@ pub(in crate::shell) fn prompt_input(
         .border_1()
         .border_color(gpui::transparent_black())
         .bg(theme.input.opacity(0.5))
-        // Return sends and Shift-Return breaks the line.
+        // Return sends and Shift-Return (or Option-Return) breaks the line, as in a channel.
         .capture_key_down(move |event: &KeyDownEvent, window, cx| {
-            let keystroke = &event.keystroke;
             // While an IME is composing (Korean, Japanese) Return is the IME's: it commits.
-            if keystroke.key == "enter" && !keystroke.modifiers.shift && !text.read(cx).is_composing() {
+            if crate::ui::input::sends_message(&event.keystroke, text.read(cx).is_composing()) {
                 cx.stop_propagation();
                 if can_send {
                     on_enter(window, cx);

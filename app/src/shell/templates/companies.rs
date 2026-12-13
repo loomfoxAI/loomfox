@@ -690,7 +690,10 @@ impl Shell {
         match self.co.page {
             Page::Connectors => self.load_connectors(cx),
             Page::Activity => self.load_activity_log(cx),
-            Page::Task => self.load_task_steps(cx),
+            Page::Task => {
+                self.load_task_steps(cx);
+                self.refresh_task_chat(cx);
+            },
             _ => {},
         }
     }

@@ -1430,3 +1430,33 @@ impl Element for TextElement {
         });
     }
 }
+
+/// A chat box's Return, the same in every composer: ↵ and ⌘↵ send; ⇧↵ and ⌥↵ (and ⌃↵) reach the
+/// box, which breaks the line. Never while an IME composes (Korean, Japanese…): Return there
+/// commits the syllable.
+pub fn sends_message(keystroke: &gpui::Keystroke, composing: bool) -> bool {
+    let keys = &keystroke.modifiers;
+    keystroke.key == "enter" && !composing && !keys.shift && !keys.alt && !keys.control
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sends_message;
+
+    fn key(text: &'static str) -> gpui::Keystroke {
+        gpui::Keystroke::parse(text).unwrap()
+    }
+
+    #[test]
+    fn return_sends_and_shift_return_breaks_the_line() {
+        assert!(sends_message(&key("enter"), false), "↵ sends");
+        assert!(sends_message(&key("cmd-enter"), false), "⌘↵ sends");
+        assert!(!sends_message(&key("shift-enter"), false), "⇧↵ adds a new line");
+        assert!(!sends_message(&key("alt-enter"), false), "⌥↵ adds a new line");
+        assert!(!sends_message(&key("ctrl-enter"), false));
+        assert!(!sends_message(&key("a"), false));
+        // Korean IME composing: Return commits the syllable, never sends.
+        assert!(!sends_message(&key("enter"), true));
+        assert!(!sends_message(&key("cmd-enter"), true));
+    }
+}
