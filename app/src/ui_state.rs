@@ -429,9 +429,21 @@ impl UiState {
     }
 }
 
+/// What a bot's DM asks its next turn to use; None: what the bot is set to.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DmPick {
+    /// A model (`""`: the agent's own default).
+    pub model: Option<String>,
+    /// An effort level (`""`: the agent's own).
+    pub effort: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CompanyUi {
+    /// The model and effort each bot's DM was last given, by bot id.
+    pub dm_picks: BTreeMap<String, DmPick>,
     pub workers_collapsed: bool,
     pub workers: WorkerOptions,
     pub projects_collapsed: bool,

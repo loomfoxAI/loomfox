@@ -13,6 +13,7 @@ use loomfox_core::workflow_chat::{self, Turn};
 use crate::data::{CompanyView, FoxView};
 use crate::shell::Shell;
 use crate::shell::molecules::chat_scroll::ChatScroll;
+use crate::shell::molecules::foxes::LinkLook;
 use crate::shell::organisms::prompt_input::{PromptActions, PromptInput, prompt_input};
 use crate::shell::pages::onboarding::probed;
 use crate::shell::pages::workflows::{panel, who_label};
@@ -58,6 +59,8 @@ pub(in crate::shell) struct DirectUi {
     pub who_menu: Option<usize>,
     /// Why the last change by hand didn't take.
     pub step_error: Option<String>,
+    /// The model or effort pill whose menu is open.
+    pub menu: Option<crate::shell::organisms::dm_model::Menu>,
     /// The conversation's scroll: it follows the answers down while you are at the bottom.
     pub scroll: ChatScroll,
 }
@@ -104,6 +107,7 @@ impl DirectUi {
             add_input,
             who_menu: None,
             step_error: None,
+            menu: None,
             scroll: ChatScroll::default(),
         }
     }
@@ -233,6 +237,7 @@ impl Shell {
             .profile(&fox)
             .ok_or_else(|| "they aren't in this company any more".to_string())
             .and_then(|lead| self.writer_for(&path, lead))
+            .map(|writer| self.dm_chosen(writer))
             .and_then(|writer| {
                 let offer = self.wf_offer();
                 let prompt = workflow_chat::prompt(&offer, &writer.who, &self.direct.turns, self.direct.draft.as_ref());
@@ -297,6 +302,7 @@ impl Shell {
             .profile(&fox)
             .ok_or_else(|| "they aren't in this company any more".to_string())
             .and_then(|worker| self.writer_for(&path, worker))
+            .map(|writer| self.dm_chosen(writer))
             .and_then(|writer| {
                 let prompt = workflow_chat::chat_prompt(&name, &writer.who, &self.direct.turns);
                 Self::ask_as(writer, prompt, cx)
@@ -419,9 +425,18 @@ impl Shell {
             .map(|(ix, turn)| {
                 let yours = turn.yours();
                 let (face, name) = if yours {
-                    (self.user_avatar(24.0, theme), self.user_label())
+                    (self.user_avatar(24.0, theme), div().child(self.user_label()).into_any_element())
                 } else {
-                    (crate::shell::molecules::foxes::fox_avatar(&lead.name, lead.portrait.as_ref(), 24.0), lead.name.clone())
+                    (
+                        self.bot_link(
+                            format!("dm-turn-face-{ix}"),
+                            &lead.id,
+                            LinkLook::Face,
+                            crate::shell::molecules::foxes::fox_avatar(&lead.name, lead.portrait.as_ref(), 24.0),
+                            cx,
+                        ),
+                        self.bot_link(format!("dm-turn-name-{ix}"), &lead.id, LinkLook::Name, lead.name.clone(), cx),
+                    )
                 };
                 let chips = (!yours && ix == last && dm.busy.is_none() && !turn.questions.is_empty()).then(|| {
                     div().flex().flex_wrap().gap_2().pt_1().children(turn.questions.iter().enumerate().map(|(n, question)| {
@@ -492,7 +507,8 @@ impl Shell {
             (Some(_), _) => {
                 let secs = loomfox_core::time::now_secs().saturating_sub(dm.busy_since.unwrap_or_else(loomfox_core::time::now_secs));
                 let verb = if self.direct_is_lead() { "Drafting" } else { "Thinking" };
-                let face = crate::shell::molecules::foxes::fox_avatar(&lead.name, lead.portrait.as_ref(), 24.0);
+                let face = self.bot_link("dm-busy-face", &lead.id, LinkLook::Face, crate::shell::molecules::foxes::fox_avatar(&lead.name, lead.portrait.as_ref(), 24.0), cx);
+                let name = self.bot_link("dm-busy-name", &lead.id, LinkLook::Name, lead.name.clone(), cx);
                 let line = div()
                     .flex()
                     .items_center()
@@ -501,7 +517,7 @@ impl Shell {
                     .text_color(theme.muted_foreground)
                     .child(crate::shell::molecules::chat::dots("dm-busy", theme, cx))
                     .child(format!("{verb} · {}", crate::shell::molecules::chat::short_elapsed(secs)));
-                Some(probed("dm-busy", crate::shell::molecules::chat::bot_row(face, lead.name.clone(), line, theme).px_0()))
+                Some(probed("dm-busy", crate::shell::molecules::chat::bot_row(face, name, line, theme).px_0()))
             },
             (None, Some(error)) => Some(probed(
                 "dm-error",
@@ -522,6 +538,9 @@ impl Shell {
             _ if !narrow => self.ch.notice.clone().map(|notice| probed("dm-notice", div().text_sm().text_color(brand::fox_orange()).child(notice))),
             _ => None,
         };
+        // A turn already on its way keeps the model it started with: a change waits.
+        let waits = (dm.busy.is_some() && self.dm_pick() != Default::default())
+            .then(|| probed("dm-model-hint", div().text_xs().text_color(theme.muted_foreground).child(format!("Applies from {}’s next turn", lead.name))));
         let typed = dm.input.text.read(cx).text().to_string();
         let company = self.current_company();
         let skills = company.and_then(|company| self.skills_picker(company, &dm.input.text, &typed, if narrow { "dm-side" } else { "dm" }, theme, cx));
@@ -532,6 +551,7 @@ impl Shell {
             send: Rc::new(move |window, cx| {
                 let _ = send.update(cx, |this, cx| this.direct_send(window, cx));
             }),
+            pickers: self.dm_pickers(lead, theme, cx),
         };
         let pad = if narrow { 3.0 } else { 6.0 };
         let frame = {
@@ -582,6 +602,7 @@ impl Shell {
                     .flex_col()
                     .gap_2()
                     .children(status)
+                    .children(waits)
                     .children(skills)
                     // No "who answers" chip: the conversation is already with the lead.
                     .child(prompt_input("dm", &dm.input, None, dm.busy.is_some(), actions, theme, cx)),

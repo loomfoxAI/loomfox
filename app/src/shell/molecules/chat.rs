@@ -152,12 +152,12 @@ pub(in crate::shell) fn spin(id: impl Into<SharedString>, theme: &Theme, cx: &Ap
 }
 
 /// A bot's row with no post yet: its face, its name and the AI tag, and `line` under them.
-pub(in crate::shell) fn bot_row(face: AnyElement, name: String, line: impl IntoElement, theme: &Theme) -> Div {
+pub(in crate::shell) fn bot_row(face: AnyElement, name: impl IntoElement, line: impl IntoElement, theme: &Theme) -> Div {
     bot_row_with(face, name, None, line, theme)
 }
 
 /// [`bot_row`] with `pill` after the AI tag (how full its context is).
-pub(in crate::shell) fn bot_row_with(face: AnyElement, name: String, pill: Option<AnyElement>, line: impl IntoElement, theme: &Theme) -> Div {
+pub(in crate::shell) fn bot_row_with(face: AnyElement, name: impl IntoElement, pill: Option<AnyElement>, line: impl IntoElement, theme: &Theme) -> Div {
     div()
         .flex()
         .items_start()
