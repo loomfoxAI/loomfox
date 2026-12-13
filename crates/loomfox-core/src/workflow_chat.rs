@@ -41,6 +41,10 @@ pub struct Turn {
     /// This reply changed the draft.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub drafted: bool,
+    /// Files that came with your message, saved in the conversation's `files/` folder (their
+    /// full paths, so the prompt can name them).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<PathBuf>,
 }
 
 impl Turn {
@@ -52,6 +56,21 @@ impl Turn {
 /// The folder of your conversation with `fox`.
 pub fn dir(company: &Path, fox: &str) -> PathBuf {
     company.join("direct").join(fox)
+}
+
+/// Where files sent in the conversation are kept.
+pub fn files_dir(company: &Path, fox: &str) -> PathBuf {
+    dir(company, fox).join("files")
+}
+
+/// What a turn says in a prompt: its text, then the files that came with it.
+fn said(turn: &Turn) -> String {
+    let text = turn.text.trim().to_string();
+    if turn.files.is_empty() {
+        return text;
+    }
+    let paths: Vec<String> = turn.files.iter().map(|file| file.display().to_string()).collect();
+    format!("{text}\n(They attached these files: {})", paths.join(", ")).trim_start().to_string()
 }
 
 /// The conversation, oldest first. Lines that don't parse are skipped.
@@ -93,16 +112,17 @@ pub fn save_draft(company: &Path, fox: &str, draft: &Workflow) -> Result<(), Str
     }
 }
 
-/// Your message, written down before the worker is asked.
-pub fn say(company: &Path, fox: &str, text: &str) -> Result<Turn, String> {
+/// Your message, written down before the worker is asked. `files` are already saved in
+/// [`files_dir`]; a message may be only files.
+pub fn say(company: &Path, fox: &str, text: &str, files: &[PathBuf]) -> Result<Turn, String> {
     let text = text.trim();
-    if text.is_empty() {
+    if text.is_empty() && files.is_empty() {
         return Err("Write something to send.".into());
     }
     if text.len() > MAX_MESSAGE {
         return Err(format!("Keep a message under {} KB.", MAX_MESSAGE / 1000));
     }
-    let turn = Turn { ts: crate::time::now(), by: GOD.into(), text: text.to_string(), ..Turn::default() };
+    let turn = Turn { ts: crate::time::now(), by: GOD.into(), text: text.to_string(), files: files.to_vec(), ..Turn::default() };
     append(company, fox, &turn)?;
     Ok(turn)
 }
@@ -147,7 +167,7 @@ pub fn prompt(offer: &Offer, name: &str, turns: &[Turn], draft: Option<&Workflow
         let said: String = said.join(" / ").chars().take(300).collect();
         talk.push(format!("(Earlier, {skip} messages; the user said: {said})"));
     }
-    talk.extend(turns.iter().skip(skip).map(|turn| format!("{}: {}", if turn.yours() { "User" } else { name }, turn.text.trim())));
+    talk.extend(turns.iter().skip(skip).map(|turn| format!("{}: {}", if turn.yours() { "User" } else { name }, said(turn))));
     let current = match draft {
         Some(draft) => format!("The draft so far (TOML):\n<draft>\n{}</draft>\n\n", toml::to_string(draft).unwrap_or_default()),
         None => "There is no draft yet.\n\n".to_string(),
@@ -306,7 +326,7 @@ pub fn chat_prompt(company: &str, name: &str, turns: &[Turn]) -> String {
     if skip > 0 {
         talk.push(format!("(Earlier, {skip} messages left out.)"));
     }
-    talk.extend(turns.iter().skip(skip).map(|turn| format!("{}: {}", if turn.yours() { "User" } else { name }, turn.text.trim())));
+    talk.extend(turns.iter().skip(skip).map(|turn| format!("{}: {}", if turn.yours() { "User" } else { name }, said(turn))));
     format!(
         "You are {name}, a bot in the company {company}, in a direct conversation with the user (who runs the company). \
          You have no tools here: you can't run anything, read files or change anything, so answer from what you know and \
@@ -346,6 +366,7 @@ pub fn answer(company: &Path, fox: &str, reply: &Reply) -> Result<Turn, String> 
         text: text.trim().to_string(),
         questions: reply.questions.clone(),
         drafted: reply.draft.is_some(),
+        files: Vec::new(),
     };
     append(company, fox, &turn)?;
     Ok(turn)
@@ -362,6 +383,22 @@ mod tests {
             projects: vec!["booking".into()],
             channels: vec!["launch".into()],
         }
+    }
+
+    /// A DM turn keeps the files that came with it, and the bot's prompt names their paths.
+    #[test]
+    fn a_turn_with_files_names_them_in_the_prompt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let company = tmp.path();
+        let saved = files_dir(company, "mira").join("ci-log.txt");
+        let turn = say(company, "mira", "Does this change the list?", std::slice::from_ref(&saved)).unwrap();
+        assert_eq!(turn.files, std::slice::from_ref(&saved));
+        assert_eq!(turns(company, "mira")[0].files, std::slice::from_ref(&saved));
+        let prompt = chat_prompt("Acme", "Mira", &turns(company, "mira"));
+        assert!(prompt.contains(&format!("(They attached these files: {})", saved.display())), "{prompt}");
+        // Only files is a message too; nothing at all is not.
+        assert!(say(company, "mira", " ", std::slice::from_ref(&saved)).is_ok());
+        assert!(say(company, "mira", " ", &[]).is_err());
     }
 
     #[test]
@@ -391,7 +428,7 @@ mod tests {
     fn a_workers_direct_conversation_is_plain_text() {
         let dir = tempfile::tempdir().unwrap();
         let company = dir.path();
-        say(company, "ren", "How is the calendar fix going?").unwrap();
+        say(company, "ren", "How is the calendar fix going?", &[]).unwrap();
         let prompt = chat_prompt("Kitsune Studio", "Ren", &turns(company, "ren"));
         assert!(prompt.contains("User: How is the calendar fix going?") && prompt.contains("no tools"), "{prompt}");
         assert!(!prompt.contains("JSON"), "no workflow draft: {prompt}");
@@ -461,8 +498,8 @@ mod tests {
     fn the_conversation_and_its_draft_are_kept_beside_notes_and_go_on_start_over() {
         let dir = tempfile::tempdir().unwrap();
         let company = dir.path();
-        assert!(say(company, "reed", "  ").is_err());
-        say(company, "reed", "Every Monday, fix the top complaint.").unwrap();
+        assert!(say(company, "reed", "  ", &[]).is_err());
+        say(company, "reed", "Every Monday, fix the top complaint.", &[]).unwrap();
         let reply = parse_reply(
             r#"{"reply": "Drafted.", "questions": ["Ask me first"], "draft": {"name": "Top complaint", "budget_per_run": 5, "steps": [{"title": "Fix", "rule": "", "who": {"kind": "worker", "id": "ren"}}]}}"#,
             &offer(),

@@ -989,12 +989,14 @@ mod screenshot {
             if let Some(count) = env("LOOMFOX_SCREENSHOT_TOASTS").and_then(|count| count.parse().ok()) {
                 let _ = window.update(cx, |shell, _, cx| shell.screenshot_toasts(count, cx));
             }
+            // The box of the page shown: its text and its held files (the old TASK_FILES too), put there before the clicks so Send can send them.
+            let (words, held) = (env("LOOMFOX_SCREENSHOT_COMPOSER"), env("LOOMFOX_SCREENSHOT_COMPOSER_FILES").or_else(|| env("LOOMFOX_SCREENSHOT_TASK_FILES")));
+            if words.is_some() || held.is_some() {
+                let _ = window.update(cx, |shell, _, cx| shell.screenshot_composer(words.as_deref(), held.as_deref(), cx));
+            }
             let mut failed = false;
             if let Some(steps) = env("LOOMFOX_SCREENSHOT_CLICKS") {
                 failed = !clicks(window, &steps, cx).await;
-            }
-            if let Some(paths) = env("LOOMFOX_SCREENSHOT_TASK_FILES") {
-                let _ = window.update(cx, |shell, _, cx| shell.screenshot_task_files(&paths, cx));
             }
             if let Some(spec) = env("LOOMFOX_SCREENSHOT_TASK_SENT") {
                 let _ = window.update(cx, |shell, _, cx| shell.screenshot_task_sent(&spec, cx));

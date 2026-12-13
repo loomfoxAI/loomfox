@@ -1294,6 +1294,16 @@ impl RenderOnce for DropdownMenu {
                 })
                 // GPUI turns Enter and Space on the focused trigger into a click; Down opens the
                 // menu too, as in Base UI, and in a menubar Left and Right move between triggers.
+                // Esc closes an open menu even while focus is still on the trigger (a click
+                // focuses it, and the panel only takes focus two frames after it opens).
+                .when_some(keys.clone().filter(|_| open), |this, handler| {
+                    this.on_key_down(move |event, window, cx| {
+                        if event.keystroke.key == "escape" {
+                            handler(&false, window, cx);
+                            cx.stop_propagation();
+                        }
+                    })
+                })
                 .when_some(keys.filter(|_| !open), |this, handler| {
                     this.on_key_down(move |event, window, cx| match event.keystroke.key.as_str() {
                         "down" => {
