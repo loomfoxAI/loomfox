@@ -1,13 +1,17 @@
-//! Bundled fonts. The app uses Inter for everything, headlines and IDs, paths and commands
-//! included (the user's call: no serif, no monospace in the UI). The one exception is the
-//! terminal grid, which needs every cell the same width: it uses `code()`, IBM Plex Mono if
-//! installed, else the bundled JetBrains Mono. See assets/fonts/README.md for licenses.
+//! Bundled fonts. Inter for the UI and Georgia for headlines. No monospace in the UI, ever (the
+//! user's rule): IDs, paths, commands and code are Inter too. The one exception is the terminal
+//! grid, which needs every cell the same width: it uses `code()`, IBM Plex Mono if installed,
+//! else the bundled JetBrains Mono. See assets/fonts/README.md for licenses.
 
 use std::borrow::Cow;
 
 use gpui::{App, FontFeatures, SharedString};
 
 pub const SANS: &str = "Inter";
+/// The headlines' serif: Georgia, which ships with macOS; never bundled.
+const SERIF: &str = "Georgia";
+/// What headlines use, found once at start: Georgia if the system has it, else Inter.
+static HEADLINE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 /// The brandbook's code font, used when it is installed.
 const PREFERRED_MONO: &str = "IBM Plex Mono";
 const BUNDLED_MONO: &str = "JetBrains Mono";
@@ -32,12 +36,13 @@ pub fn load(cx: &App) {
         eprintln!("loomfox: failed to load bundled fonts: {error:#}");
     }
     let installed = cx.text_system().all_font_names();
+    let _ = HEADLINE.set(if installed.iter().any(|name| name == SERIF) { SERIF } else { SANS });
     let _ = MONO.set(if installed.iter().any(|name| name == PREFERRED_MONO) { PREFERRED_MONO } else { BUNDLED_MONO });
 }
 
-/// The headline family: Inter, like everything else.
+/// The headline family: Georgia, else Inter (its italic set by `.italic()` either way).
 pub fn headline() -> &'static str {
-    SANS
+    HEADLINE.get().copied().unwrap_or(SANS)
 }
 
 /// Inter's tabular figures (OpenType `tnum`): every digit as wide as the others, so numbers
