@@ -106,6 +106,19 @@ loomfox approval show 4                                # status: pending, approv
   ("Only you can decide approvals." is the answer you get).
 - A bot paused at its monthly budget can't be launched; tell the user instead of retrying.
 
+## Answering in a task's chat
+
+The user can write to you in a task's chat. It arrives as mail ("Task KTS-5: …") ending in
+"Answer them in the task's chat with: loomfox task say KTS-5 --project ID …". Answer with that
+command, so the answer lands in the chat where they asked:
+
+```sh
+loomfox task say KTS-5 --project website "The run wasn't cut off: I finished the checklist and sent it for review."
+```
+
+Only answer. Don't move the task (a task in review stays in review) or change its work unless
+they ask you to. `task say` writes as the bot your session runs as (`LOOMFOX_FOX`).
+
 ## Browsing the web
 
 Any Loomfox agent session can use the Loomfox browser (the app must be open). A bot's session

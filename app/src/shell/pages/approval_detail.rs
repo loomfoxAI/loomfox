@@ -468,7 +468,9 @@ impl Shell {
         let plain = !keys.modifiers.platform && !keys.modifiers.control && !keys.modifiers.alt;
         let open = item.waiting(loomfox_core::time::now_secs()) || item.status == Status::Snoozed;
         match keys.key.as_str() {
-            "enter" if keys.modifiers.platform && !composing && open && self.co.nyd.asking => self.ask_here(n, window, cx),
+            // A question is a message: ↵ sends it, as in chat. Deciding stays on ⌘↵ (a plain ↵
+            // in the note must never approve).
+            "enter" if open && self.co.nyd.asking && crate::ui::input::sends_message(keys, composing) => self.ask_here(n, window, cx),
             "enter" if keys.modifiers.platform && !composing && open && item.kind != Kind::Browser => {
                 let status = if self.co.nyd.changes { Status::ChangesRequested } else { Status::Approved };
                 self.decide_here(n, status, cx);

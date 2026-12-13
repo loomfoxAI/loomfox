@@ -223,6 +223,7 @@ fn agent_context_is_json_covering_every_command() {
         "task assign",
         "task block",
         "task unblock",
+        "task say",
         "task diff",
         "task merge",
         "task discard",
@@ -275,7 +276,7 @@ fn agent_context_is_json_covering_every_command() {
     ] {
         assert!(commands.contains(&format!("loomfox {expected}").as_str()), "agent-context lacks {expected}");
     }
-    assert_eq!(commands.len(), 91, "a command was added: list it above too");
+    assert_eq!(commands.len(), 92, "a command was added: list it above too");
     let merge = context["commands"].as_array().unwrap().iter().find(|c| c["command"] == "loomfox task merge").unwrap();
     assert!(merge["args"].as_array().unwrap().iter().any(|arg| arg["long"] == "--commit-all"));
     assert!(context["global_options"].as_array().unwrap().iter().any(|arg| arg["long"] == "--json"));
@@ -2788,4 +2789,113 @@ fn approving_a_plan_step_makes_its_task_and_starts_its_assignee() {
     let mail = loomfox_core::mail::waiting(&company, &loomfox_core::mail::Mailbox::Dispatch(woke));
     assert_eq!(mail.len(), 1);
     assert!(mail[0].body.ends_with("(approval #2): Split it in two."), "{}", mail[0].body);
+}
+
+/// A stand-in for the agent a bot runs on, started the way the app's wake starts it: `script` (sh)
+/// with Loomfox's env, and its first prompt typed in.
+#[cfg(unix)]
+fn stub_spec(env: &Env, name: &str, script: &str) -> loomfox_agents::catalog::AgentSpec {
+    env.stub(name, script);
+    loomfox_agents::catalog::AgentSpec {
+        id: name.into(),
+        name: "Stub".into(),
+        command: env.stubs.join(name).to_string_lossy().into_owned(),
+        args: Vec::new(),
+        env: Vec::new(),
+        hooks: loomfox_agents::catalog::Hooks::None,
+        builtin: false,
+        enabled: true,
+        install: None,
+        caps: &loomfox_core::agents::NONE,
+        recommended: None,
+        variant_of: None,
+    }
+}
+
+/// The task page's Send, as the app does it: the message in the chat and mailed to the bot
+/// (`decided::task_message`), then the bot reached (`loomfox_host::decided::reach`).
+#[cfg(unix)]
+fn send_in_task_chat(env: &Env, id: &str, text: &str, spec: loomfox_agents::catalog::AgentSpec) -> loomfox_host::decided::Reached {
+    let company = loomfox_core::Company::open(&env.company()).unwrap();
+    let project = loomfox_core::Project::open(env.company().join("projects/booking"));
+    let task = loomfox_core::task::get(&project, &["ren".into(), "kit".into(), "sora".into()], id).unwrap();
+    let host = loomfox_host::client::Host::connect(&env.host).unwrap();
+    let live = loomfox_host::summon::live_files(&host);
+    let reach = loomfox_core::decided::task_message(&company, &project, &task, text, &live).unwrap();
+    assert_eq!(reach.fox.as_deref(), Some("ren"));
+    let reached = loomfox_host::decided::reach(|| Ok(host.clone()), Some(&env.host), &env.home.join(".claude.json"), &company, reach, |_| Ok(spec.clone()));
+    host.close();
+    reached
+}
+
+/// The bug: you wrote in a task's chat while the task was in review, and nothing answered (the
+/// hint said "reads it at the next step"; there was none). Now its bot is woken with the
+/// message, in the task's folder; it answers with `loomfox task say`, which lands in this task's
+/// chat; and the task stays in review.
+#[cfg(unix)]
+#[test]
+fn a_message_in_a_task_in_review_wakes_its_bot_and_its_answer_lands_in_the_chat() {
+    let env = Env::new();
+    // Ren's first run hands the task in and ends.
+    let (n, _file) = start_one(&env, r#"
+"$LOOMFOX_TEST_CLI" hook --session "$LOOMFOX_SESSION" --status working
+"$LOOMFOX_TEST_CLI" task move "$LOOMFOX_TASK" --status review
+"$LOOMFOX_TEST_CLI" hook --session "$LOOMFOX_SESSION" --status ready --detail Stop
+"#);
+    let id = run_record(&env, n).task.unwrap();
+    wait_until("the first run to end", || run_record(&env, n).ended.is_some());
+    assert_eq!(env.json(&["task", "show", &id])["status"], "review");
+    // The run woken with your message reads its prompt and answers in the task's chat.
+    let answer = r#"
+while read -r line; do
+  case "$line" in
+    *"wrote in the chat"*)
+      "$LOOMFOX_TEST_CLI" task say "$LOOMFOX_TASK" --project booking "It wasn't cut off: I finished and sent it for review."
+      break ;;
+  esac
+done
+exec sleep 60
+"#;
+    let reached = send_in_task_chat(&env, &id, "Why was your work interrupted?", stub_spec(&env, "answerer", answer));
+    let loomfox_host::decided::Reached::Woken(woken) = reached else { panic!("not woken: {reached:?}") };
+    let project = loomfox_core::Project::open(env.company().join("projects/booking"));
+    let task = loomfox_core::task::get(&project, &["ren".into()], &id).unwrap();
+    wait_until("Ren's answer in the chat", || loomfox_core::task::chat(&project, &task).iter().any(|message| message.by == "ren"));
+    let chat = loomfox_core::task::chat(&project, &task);
+    assert_eq!(chat[0].by, "GOD");
+    assert_eq!(chat[0].text, "Why was your work interrupted?");
+    assert_eq!(chat.last().unwrap().text, "It wasn't cut off: I finished and sent it for review.");
+    // The woken run is one of the task's sessions, in its folder; the task wasn't moved.
+    let run = run_record(&env, u64::from(woken));
+    assert_eq!(run.task.as_deref(), Some(id.as_str()));
+    assert_eq!(run.by.as_deref(), Some("GOD"));
+    let session = loomfox_core::usage::read_session(&run.session_file, "booking").unwrap();
+    assert_eq!(session.task.as_deref(), Some(task.key.as_str()));
+    assert_eq!(env.json(&["task", "show", &id])["status"], "review", "answering never reopens the task");
+}
+
+/// Delivery never types into a trust prompt: a bot's live run that hasn't said anything yet (its
+/// agent shows "Do you trust the files in this folder?" before any hook runs) keeps your message
+/// in its mail, and its screen never gets it.
+#[cfg(unix)]
+#[test]
+fn a_task_chat_message_is_never_typed_into_a_trust_prompt() {
+    let env = Env::new();
+    let (n, file) = start_one(&env, r#"
+printf 'Do you trust the files in this folder?\n> 1. Yes, proceed\n  2. No, exit\n'
+exec sleep 60
+"#);
+    let id = run_record(&env, n).task.unwrap();
+    wait_until("the session in the host", || hosted(&env, &file).is_some());
+    let session = hosted(&env, &file).unwrap().id.to_string();
+    let screen = env.screen_with(&session, "Do you trust");
+    assert!(screen.contains("Do you trust"), "{screen}");
+    let reached = send_in_task_chat(&env, &id, "Use the staging calendar.", stub_spec(&env, "unused", "exit 1"));
+    assert_eq!(reached, loomfox_host::decided::Reached::AtTurnEnd, "its live run has it, typed in only at its prompt");
+    std::thread::sleep(Duration::from_millis(500));
+    let screen = env.ok(&["agent", "read", &session]);
+    assert!(!screen.contains("staging calendar"), "typed into the trust prompt: {screen}");
+    let company = loomfox_core::Company::open(&env.company()).unwrap();
+    let waiting = loomfox_core::mail::waiting(&company.path, &loomfox_core::mail::Mailbox::Dispatch(n as u32));
+    assert_eq!(waiting.len(), 1, "it waits in the run's mail");
 }

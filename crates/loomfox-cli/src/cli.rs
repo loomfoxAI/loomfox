@@ -739,6 +739,14 @@ pub enum TaskCommand {
         #[arg(long)]
         project: Option<String>,
     },
+    /// Say TEXT in the task's chat, as the bot this session runs as (LOOMFOX_FOX), else as you:
+    /// how a bot answers what the user wrote in the task's chat. It never moves the task.
+    Say {
+        task: String,
+        text: String,
+        #[arg(long)]
+        project: Option<String>,
+    },
     /// The task's changes against its base, as a unified diff.
     Diff {
         task: String,

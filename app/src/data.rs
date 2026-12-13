@@ -984,7 +984,7 @@ fn company(globe: &Globe, company: loomfox_core::Company) -> CompanyView {
         .iter()
         .filter_map(|(key, (id, _))| Some((key.clone(), *moves.get(id.as_deref()?)?)))
         .collect();
-    let home = home(&company.path, &rows, &titles, &statuses, &moved, &dispatched);
+    let home = home(&company.path, &rows, &titles, &statuses, &moved, &dispatched, &ids);
     // Live by the one rule: not ended, and its program not known to be gone.
     let live: Vec<_> = dispatched
         .into_iter()
@@ -1117,6 +1117,7 @@ fn home(
     statuses: &HashMap<(String, String), TaskStatus>,
     moved: &HashMap<(String, String), u64>,
     dispatched: &[loomfox_core::dispatch::Run],
+    ids: &HashMap<(String, String), (Option<String>, String)>,
 ) -> HomeView {
     let month = usage::this_month();
     let spend_by_fox = usage::spend_by_fox(company, &month);
@@ -1124,7 +1125,15 @@ fn home(
     let now = loomfox_core::time::now_secs();
     let app_started = app_started(now);
     let every = usage::sessions(company);
-    let feed = loomfox_core::activity::recent(company, FEED_EVENTS);
+    let mut feed = loomfox_core::activity::recent(company, FEED_EVENTS);
+    // An "interrupted" line its own run contradicts (written before the spawn grace) isn't told.
+    feed.retain(|event| {
+        let of_task = every.iter().filter(|session| {
+            let key = session.task.clone().map(|task| (session.project.clone(), task));
+            key.and_then(|key| ids.get(&key)).is_some_and(|(id, title)| event.task.as_deref() == Some(id.as_deref().unwrap_or(title)))
+        });
+        !false_interruption(event, of_task)
+    });
     // Sessions whose dispatch ended with `loomfox done`: Done as sessions, whatever runs after.
     let reported: std::collections::HashSet<&std::path::Path> = dispatched
         .iter()
@@ -1223,7 +1232,8 @@ fn home(
     // Stopped without reporting): for the activity log only.
     let ended = sessions
         .iter()
-        .filter(|session| !session.closed && (session.exited || liveness(&session.file) == Liveness::Gone))
+        // One just started may not be in the host's list yet: not gone ([`SessionFacts::liveness_at`]).
+        .filter(|session| !session.closed && (session.exited || facts(session).liveness_at(now) == Liveness::Gone))
         .filter_map(|session| {
             let key = session.task.clone().map(|task| (session.project.clone(), task))?;
             let status = *statuses.get(&key).filter(|status| matches!(status, TaskStatus::Todo | TaskStatus::Doing))?;
@@ -1341,6 +1351,22 @@ fn runs_today(sessions: &[usage::Session], by_session: &HashMap<String, f64>, no
         day.usd += by_session.get(&session.id).copied().unwrap_or(0.0);
     }
     out
+}
+
+/// Whether `event` is an "interrupted" line that the run it was about contradicts: logged
+/// within [`SPAWN_GRACE`](loomfox_core::run_end::SPAWN_GRACE) of a session of its task starting
+/// (the host's list didn't have the new program yet), by a session that went on reporting after
+/// it and didn't end with the host. Such lines were written before that grace existed.
+pub fn false_interruption<'a>(event: &loomfox_core::activity::Event, of_task: impl IntoIterator<Item = &'a usage::Session>) -> bool {
+    if event.verb != loomfox_core::activity::verb::INTERRUPTED {
+        return false;
+    }
+    let Some(at) = loomfox_core::time::parse_rfc3339(&event.ts) else { return false };
+    of_task.into_iter().any(|session| {
+        let young = session.started <= at && at < session.started + loomfox_core::run_end::SPAWN_GRACE;
+        let lost = matches!(session.exit_how.as_deref(), Some("host_lost" | "folder_gone"));
+        young && session.last > at && !lost
+    })
 }
 
 /// Evidence from before this app started is told as such; screenshot builds have no host to ask.

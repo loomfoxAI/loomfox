@@ -49,6 +49,17 @@ pub struct SessionFacts<'a> {
     pub open_jobs: Vec<String>,
 }
 
+impl SessionFacts<'_> {
+    /// The host's word on its program, `now`: a program started within
+    /// [`SPAWN_GRACE`](crate::run_end::SPAWN_GRACE) may not be in the host's latest list yet (it
+    /// was taken before the program was spawned, or by another process), so its absence there
+    /// says nothing yet: Unknown, never Gone.
+    pub fn liveness_at(&self, now: u64) -> Liveness {
+        let young = now < self.session.started.saturating_add(crate::run_end::SPAWN_GRACE);
+        if self.liveness == Liveness::Gone && young { Liveness::Unknown } else { self.liveness }
+    }
+}
+
 /// Where a task stands.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TaskState {
@@ -419,7 +430,7 @@ pub fn derive(status: TaskStatus, sessions: &[SessionFacts], app_started: u64, n
     let Some(state) = sessions
         .iter()
         // A program known gone (its end not recorded yet) is as good as ended.
-        .filter(|facts| linked(facts.session) && facts.liveness != Liveness::Gone)
+        .filter(|facts| linked(facts.session) && facts.liveness_at(now) != Liveness::Gone)
         .map(|facts| (session_state(facts, app_started, now), facts.session.started, facts.session.last))
         .max_by_key(|(state, started, last)| (urgency(state, now), *started, *last))
         .map(|(state, ..)| state)
@@ -511,6 +522,7 @@ pub fn of_session(facts: &SessionFacts, app_started: u64, now: u64) -> TaskState
 
 fn session_state(facts: &SessionFacts, app_started: u64, now: u64) -> TaskState {
     let session = facts.session;
+    let liveness = facts.liveness_at(now);
     let since = session.last;
     let status = session.status.as_deref();
     // A hook with nothing to say writes its event's name ("Stop", "UserPromptSubmit"): no words.
@@ -536,12 +548,12 @@ fn session_state(facts: &SessionFacts, app_started: u64, now: u64) -> TaskState 
     if status == Some("failed") {
         return failed(detail);
     }
-    if facts.liveness == Liveness::Gone {
+    if liveness == Liveness::Gone {
         return if turn_ended { ended_quietly() } else { TaskState::Interrupted { since } };
     }
     // Nobody can say whether its program still runs: neither running nor asking, whatever it
     // last said. No state outlives the session it came from.
-    if facts.liveness == Liveness::Unreachable {
+    if liveness == Liveness::Unreachable {
         return TaskState::Unheard { since };
     }
     let age = now.saturating_sub(since);
@@ -556,7 +568,7 @@ fn session_state(facts: &SessionFacts, app_started: u64, now: u64) -> TaskState 
         Some("ready") => TaskState::Done,
         // Working, or no hooks to say: evidence counts only while it is fresh and from this run.
         _ => {
-            let restored = since < app_started && facts.liveness != Liveness::Alive;
+            let restored = since < app_started && liveness != Liveness::Alive;
             if restored {
                 TaskState::Unverified { since, after_restart: true }
             } else if age >= STALE_AFTER {
@@ -1087,5 +1099,68 @@ mod tests {
         assert!(idle.actions.is_empty() && idle.tone == Tone::Quiet);
         // Nothing holding it: as before.
         assert_eq!(for_task(TaskStatus::Todo, &[], &Holds::default(), 0, 0, NOW), TaskState::Queued);
+    }
+
+    /// OPN-2's real session log (paths made generic): a bot's run started on its task, worked,
+    /// moved the task to Review, and its turn ended (Stop). No exit line, no host loss.
+    const OPN2_LOG: &str = r#"{"ts":"2026-12-12T23:40:46Z","event":"start","session":"2026-12-12-234046-f7ae69","agent":"claude","fox":"nadia","company":"Opensource contribution, inc","project":"forge","worktree":"/tmp/forge/work/2-write-a-reusable-pr-readiness-checklist","task":"2-write-a-reusable-pr-readiness-checklist"}
+{"ts":"2026-12-12T23:40:46Z","event":"status","status":"idle","detail":"SessionStart"}
+{"ts":"2026-12-12T23:40:46Z","event":"status","status":"working","detail":"UserPromptSubmit"}
+{"ts":"2026-12-12T23:40:50Z","event":"status","status":"working","detail":"PreToolUse"}
+{"ts":"2026-12-12T23:40:54Z","event":"status","status":"working","detail":"PostToolUse"}
+{"ts":"2026-12-12T23:41:27Z","event":"status","status":"working","detail":"PreToolUse"}
+{"ts":"2026-12-12T23:41:27Z","event":"status","status":"working","detail":"PostToolUse"}
+{"ts":"2026-12-12T23:41:32Z","event":"status","status":"ready","detail":"Stop"}
+"#;
+
+    fn read_log(text: &str) -> (tempfile::TempDir, Session) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("2026-12-12-234046-f7ae69.jsonl");
+        std::fs::write(&file, text).unwrap();
+        let session = crate::usage::read_session(&file, "forge").unwrap();
+        (dir, session)
+    }
+
+    /// The bug: OPN-2's run was logged "interrupted" two seconds after it started, because the
+    /// app's last list from the session host was taken before the program was spawned. A run
+    /// that finished its turn and handed its task in is in review, never interrupted.
+    #[test]
+    fn a_run_that_handed_its_task_in_is_in_review_not_interrupted() {
+        let (_dir, session) = read_log(OPN2_LOG);
+        assert!(worker_run(&session) && !session.exited);
+        let started = session.started;
+        let later = session.last + HOUR;
+        // Handed in: the task is in Review, whatever the host says of its program.
+        for liveness in [Liveness::Alive, Liveness::Gone, Liveness::Unknown, Liveness::Unreachable] {
+            assert_eq!(derive(TaskStatus::Review, &[facts(&session, liveness)], 0, later), TaskState::Review, "{liveness:?}");
+        }
+        // Its turn ended (Stop): gone afterwards, it stopped, it wasn't cut off.
+        assert_ne!(of_session(&facts(&session, Liveness::Gone), 0, later).kind(), Kind::Interrupted);
+        // Two seconds in, mid-turn, not yet in the host's list: not interrupted either.
+        let (_dir, early) = read_log(&OPN2_LOG.lines().take(3).map(|line| format!("{line}\n")).collect::<String>());
+        let at = started + 2;
+        assert_eq!(facts(&early, Liveness::Gone).liveness_at(at), Liveness::Unknown);
+        assert_eq!(of_session(&facts(&early, Liveness::Gone), 0, at).kind(), Kind::Working);
+        assert_eq!(derive(TaskStatus::Doing, &[facts(&early, Liveness::Gone)], 0, at).kind(), Kind::Working);
+        // Past the grace, a mid-turn program the host doesn't run is cut off.
+        let past = started + crate::run_end::SPAWN_GRACE;
+        assert_eq!(facts(&early, Liveness::Gone).liveness_at(past), Liveness::Gone);
+        assert_eq!(of_session(&facts(&early, Liveness::Gone), 0, past).kind(), Kind::Interrupted);
+    }
+
+    /// A real host loss (the app reinstalled mid-turn): the exit line says host_lost, and the run
+    /// is interrupted, however young.
+    #[test]
+    fn a_real_host_loss_is_interrupted() {
+        let lost = OPN2_LOG.lines().take(4).map(|line| format!("{line}\n")).collect::<String>()
+            + "{\"ts\":\"2026-12-12T23:40:52Z\",\"event\":\"exit\",\"code\":null,\"how\":\"host_lost\"}\n";
+        let (_dir, session) = read_log(&lost);
+        assert!(session.exited);
+        assert_eq!(session.exit_how.as_deref(), Some("host_lost"));
+        for at in [session.started + 6, session.last + HOUR] {
+            for liveness in [Liveness::Gone, Liveness::Unknown] {
+                assert_eq!(of_session(&facts(&session, liveness), 0, at), TaskState::Interrupted { since: session.last }, "{liveness:?} at {at}");
+            }
+        }
     }
 }

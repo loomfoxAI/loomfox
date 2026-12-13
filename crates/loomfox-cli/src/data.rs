@@ -917,6 +917,21 @@ pub fn task(global: &Global, command: TaskCommand) -> Result<Out> {
             let cleared = task::set_blocked(&project, &item, None)?;
             Ok(Out::new(format!("Task {} is no longer blocked.", cleared.key), task_json(&here, &cleared)))
         },
+        TaskCommand::Say { task, text, project } => {
+            let (project, item) = find_task(&here, project.as_deref(), &task)?;
+            // A session running as a bot says it as that bot; anyone else, as you.
+            let by = std::env::var("LOOMFOX_FOX")
+                .ok()
+                .filter(|id| here.company.foxes().iter().any(|each| each.id == *id))
+                .unwrap_or_else(|| fox::GOD.to_string());
+            let said = task::post(&project, &item, &by, &text)?;
+            let id = item.id.clone().unwrap_or_else(|| item.key.clone());
+            let who = if by == fox::GOD { "you".to_string() } else { here.fox_name(&by) };
+            Ok(Out::new(
+                format!("Said in task {id}'s chat, as {who}."),
+                json!({ "task": id, "project": project.id, "by": said.by, "ts": said.ts, "text": said.text }),
+            ))
+        },
         TaskCommand::Diff { task, project } => {
             let (project, item) = find_task(&here, project.as_deref(), &task)?;
             let files = task::diff(&project, &item)?;

@@ -126,6 +126,8 @@ pub(in crate::shell) struct TaskPageUi {
     /// Request changes: the note for its bot, being typed (Enter sends it back).
     pub send_back: Option<(Entity<TextInput>, gpui::Subscription)>,
     pub notice: Option<String>,
+    /// The message you last sent from the chat, while the line under the composer tells of it.
+    pub sent: Option<TaskSent>,
     pub focus: FocusHandle,
 }
 
@@ -158,6 +160,7 @@ impl TaskPageUi {
             block: None,
             send_back: None,
             notice: None,
+            sent: None,
             focus: cx.focus_handle(),
         }
     }
@@ -238,14 +241,74 @@ fn reply_placeholder(to: Option<&str>) -> String {
     }
 }
 
-/// The line beside the reply's recipient: what sending does.
-fn reply_hint(on_you: bool, reassigning: bool, to: Option<&str>) -> String {
+/// How a message in the task's chat reaches the bot it goes to, as far as the page can tell
+/// before it is sent (`loomfox_core::decided::task_message` does the rest).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reaches {
+    /// Nothing of the bot's runs: one is woken with it.
+    Wakes,
+    /// A run of the bot is mid-turn: it reads it when that turn ends.
+    AtTurnEnd,
+    /// The bot is paused: nothing starts until it is resumed.
+    Paused,
+}
+
+/// The line beside the reply's recipient: what sending does, truthfully.
+fn reply_hint(on_you: bool, reassigning: bool, to: Option<&str>, reaches: Reaches) -> String {
     match (on_you, reassigning, to) {
         (true, _, _) => "Sending a reply unblocks the task".into(),
         (false, true, _) => "Sending gives the task to them".into(),
-        (false, false, Some(name)) => format!("{name} reads it at the next step"),
-        (false, false, None) => "They read it at their next step".into(),
+        (false, false, Some(name)) => match reaches {
+            Reaches::Wakes => format!("{name} is woken to answer"),
+            Reaches::AtTurnEnd => format!("{name} reads it when this turn ends"),
+            Reaches::Paused => format!("{name} is paused; resume to deliver"),
+        },
+        (false, false, None) => "Nobody has this task: it stays in the chat".into(),
     }
+}
+
+/// A message you sent from the task's chat, for the line under the composer: who it went to,
+/// when, and how it reached them (None while Loomfox is still reaching them).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::shell) struct TaskSent {
+    /// The task's key.
+    pub task: String,
+    pub fox: String,
+    pub at: u64,
+    pub reached: Option<String>,
+}
+
+/// The line under the composer after you sent: answered once the bot's answer is in the chat;
+/// while its run works on it, "Working for 5s" (#121's words); else how it reached the bot.
+fn sent_line(name: &str, sent: &TaskSent, chat: &[Message], runs: &[Run], now: u64) -> String {
+    let answered = chat.iter().any(|message| message.by == sent.fox && loomfox_core::time::parse_rfc3339(&message.ts).is_some_and(|at| at >= sent.at));
+    if answered {
+        return format!("{name} answered");
+    }
+    // Its run since the message: the one woken with it, or the live one it was given to.
+    let run = runs
+        .iter()
+        .map(|run| &run.session)
+        .filter(|session| session.fox.as_deref() == Some(sent.fox.as_str()) && !session.exited && session.last + 2 >= sent.at)
+        .max_by_key(|session| session.started);
+    match (run.map(|session| session.status.as_deref()), &sent.reached) {
+        (Some(Some("working")), _) => {
+            let since = run.and_then(|session| session.turn_started).unwrap_or(sent.at).max(sent.at.min(now));
+            format!("{name}: Working for {}", duration(now.saturating_sub(since)))
+        },
+        (Some(Some("needs_you")), _) => format!("{name} asks you something in its terminal"),
+        (_, Some(reached)) => reached.clone(),
+        (_, None) => format!("Reaching {name}…"),
+    }
+}
+
+/// Whether a question a session waits on may get your chat message typed in as its answer: a
+/// plain question, never a permission, trust or choice prompt (typing there would answer it).
+fn may_type_answer(question: &str) -> bool {
+    let lower = question.to_lowercase();
+    !question.trim().is_empty()
+        && !crate::host::wake::is_asking(question)
+        && !["permission", "trust", "allow", "approve"].iter().any(|word| lower.contains(word))
 }
 
 /// A bordered card for a list on the page (Runs, History, Related's lists).
@@ -309,6 +372,22 @@ fn state_event(event: &str, worker: &str, detail: Option<&str>) -> Option<(Glyph
         (verb::FAILED, None) => (Glyph::Failed, format!("{worker}'s run failed")),
         _ => return None,
     })
+}
+
+/// Whether `session` handed its task in: its bot moved the task to review (or done) while it ran,
+/// and its turn ended cleanly after. Such a run is Done, not Stopped, whatever its program does
+/// after. `events`: the task's activity.
+fn handed_in(session: &loomfox_core::usage::Session, events: &[&loomfox_core::activity::Event]) -> bool {
+    let clean = !matches!(session.status.as_deref(), Some("failed" | "working" | "needs_you"))
+        && !matches!(session.exit_how.as_deref(), Some("host_lost" | "folder_gone"))
+        && session.exit_code.is_none_or(|code| code == 0);
+    let by_bot = |event: &&&loomfox_core::activity::Event| event.by != GOD && matches!(event.verb.as_str(), verb::REVIEW | verb::DONE);
+    clean
+        && session.fox.is_some()
+        && events.iter().filter(by_bot).any(|event| {
+            loomfox_core::time::parse_rfc3339(&event.ts)
+                .is_some_and(|at| session.started <= at && at <= session.last + loomfox_core::run_end::SPAWN_GRACE)
+        })
 }
 
 /// What the banner says when the task's run ended without finishing it: its title and the line
@@ -741,6 +820,34 @@ impl Shell {
             let _ = this.update(cx, |this, cx| {
                 if this.tp.target.as_ref().is_some_and(|(p, k)| *p == project && *k == key) {
                     this.tp.live = Some((file, steps));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The chat and the task's runs, read again on every refresh while the page is shown: a bot's
+    /// answer (`loomfox task say`) and the run woken with your message arrive from their own
+    /// processes.
+    pub(in crate::shell) fn refresh_task_chat(&mut self, cx: &mut Context<Self>) {
+        let Some((project_id, key)) = self.tp.target.clone() else { return };
+        let Some(data) = self.tp.data.as_ref().filter(|data| data.project_id == project_id && data.task.key == key) else { return };
+        let Some(project) = self.current_company().and_then(|company| company.projects.iter().find(|project| project.id == project_id)) else { return };
+        let (project_path, company_path, task) = (project.path.clone(), data.company.clone(), data.task.clone());
+        let read = cx.background_spawn(async move {
+            let project = loomfox_core::Project::open(project_path);
+            (task::chat(&project, &task), loomfox_core::usage::task_runs(&company_path, &project_id, &key), (project_id, key))
+        });
+        cx.spawn(async move |this, cx| {
+            let (chat, runs, target) = read.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.tp.target.as_ref() != Some(&target) {
+                    return;
+                }
+                let Some(data) = this.tp.data.as_mut() else { return };
+                if data.chat != chat || data.runs != runs {
+                    (data.chat, data.runs) = (chat, runs);
                     cx.notify();
                 }
             });
@@ -1825,6 +1932,8 @@ impl Shell {
                     .into_any_element(),
             ));
         }
+        let events: Vec<&loomfox_core::activity::Event> =
+            company.home.activity.iter().filter(|event| !id.is_empty() && event.task.as_deref() == Some(id.as_str())).collect();
         // Only a session the badge says works gets the live card.
         let state = shown_state(company, self.shown_task_row(company), data.task.status, now);
         let live_file = run.filter(|_| live_shown(&state) == LiveShown::Working).map(|run| run.file.clone());
@@ -1922,7 +2031,7 @@ impl Shell {
                             ))),
                     )
                     .child({
-                        let (glyph, word) = run_outcome(session);
+                        let (glyph, word) = if handed_in(session, &events) { (Glyph::Done, Glyph::Done.word().into()) } else { run_outcome(session) };
                         crate::shell::molecules::task_state::glyph_badge(glyph, word, format!("tp-act-run-{n}"), theme, cx)
                     })
                     .when(run_target(session).is_some(), |this| {
@@ -2074,7 +2183,19 @@ impl Shell {
             )));
         }
         let reassigning = to.is_some() && to != task.fox;
-        let hint = reply_hint(on_you, reassigning, to_fox.map(|fox| fox.name.as_str()));
+        let reaches = match to_fox {
+            Some(fox) if fox.paused_reason.is_some() => Reaches::Paused,
+            Some(fox) if company.home.runs.iter().any(|run| run.fox.as_deref() == Some(fox.id.as_str()) && run.reachable && matches!(run.state, TaskState::Working { .. })) => {
+                Reaches::AtTurnEnd
+            },
+            _ => Reaches::Wakes,
+        };
+        let hint = reply_hint(on_you, reassigning, to_fox.map(|fox| fox.name.as_str()), reaches);
+        let now = loomfox_core::time::now_secs();
+        let sent = self.tp.sent.as_ref().filter(|sent| sent.task == task.key).zip(self.tp.data.as_ref()).map(|(sent, data)| {
+            let name = company.profile(&sent.fox).map(|fox| fox.name.clone()).unwrap_or_else(|| sent.fox.clone());
+            sent_line(&name, sent, &data.chat, &data.runs, now)
+        });
         div()
             .flex()
             .flex_col()
@@ -2086,6 +2207,13 @@ impl Shell {
             .border_color(theme.border)
             .bg(brand::panel_raised())
             .text_sm()
+            // ↵ and ⌘↵ send, ⇧↵ breaks the line, as in a channel; an IME's Return is its own.
+            .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if this.tp.reply.read(cx).is_focused(window) && crate::ui::input::sends_message(&event.keystroke, this.tp.reply.read(cx).is_composing()) {
+                    cx.stop_propagation();
+                    this.send_task_reply(cx);
+                }
+            }))
             .child(probed("tp-reply", self.tp.reply.clone()))
             .child(
                 div()
@@ -2093,7 +2221,8 @@ impl Shell {
                     .items_center()
                     .gap_2()
                     .child(menu)
-                    .child(div().text_xs().text_color(gpui::rgb(0x6f6e72)).child(hint))
+                    .child(probed("tp-reply-hint", div().text_xs().text_color(gpui::rgb(0x6f6e72)).child(hint)))
+                    .children(sent.map(|line| probed("tp-sent", div().text_xs().text_color(theme.muted_foreground).child(format!("· {line}")))))
                     .child(div().flex_1())
                     .child(probed(
                         "tp-send",
@@ -2129,19 +2258,46 @@ impl Shell {
             company.home.runs.iter().find(|run| run.project == project && run.task_key.as_deref() == Some(info.key.as_str())).cloned()
         });
         let on_you = task.blocked.as_ref().is_some_and(|blocked| matches!(blocked.by.as_str(), "you" | GOD));
-        let result = task::post(&project, &task, GOD, &text)
-            .and_then(|_| match &to {
-                Some(fox) => task::assign(&project, &task, Some(fox)).map(|_| ()),
-                None => Ok(()),
-            })
+        // A plain question its session waits on is answered by typing it in; anything else (a
+        // permission, trust or choice prompt included) gets the message as mail.
+        let answering = run.filter(|run| run.needs_you && matches!(&run.state, TaskState::NeedsYou { question, .. } if may_type_answer(question)));
+        let company_path = company.path.clone();
+        let result = (|| -> Result<Option<(loomfox_core::Company, loomfox_core::decided::Reach)>, String> {
+            // A different bot picked takes the task first, so the message goes to them.
+            let task = match &to {
+                Some(fox) => task::assign(&project, &task, Some(fox))?,
+                None => task,
+            };
+            let reach = if answering.is_some() {
+                task::post(&project, &task, GOD, &text)?;
+                None
+            } else {
+                let company = loomfox_core::Company::open(&company_path).ok_or("The company is gone.")?;
+                let reach = loomfox_core::decided::task_message(&company, &project, &task, &text, &crate::shell::live_session_files())?;
+                Some((company, reach))
+            };
             // A reply is the answer it waited on.
-            .and_then(|_| if on_you { task::set_blocked(&project, &task, None).map(|_| ()) } else { Ok(()) });
+            if on_you {
+                task::set_blocked(&project, &task, None)?;
+            }
+            Ok(reach)
+        })();
         match result {
-            Ok(()) => {
+            Ok(reach) => {
                 self.tp.reply.update(cx, |input, cx| input.prefill("", cx));
                 self.tp.reply_to = None;
                 self.co.error = None;
-                self.tp.notice = run.filter(|run| run.needs_you).map(|run| deliver_answer(&run, &text));
+                self.tp.notice = answering.map(|run| deliver_answer(&run, &text));
+                if let Some((company, reach)) = reach.filter(|(_, reach)| reach.fox.is_some()) {
+                    let fox = reach.fox.clone().unwrap_or_default();
+                    let key = data.task.key.clone();
+                    self.tp.sent = Some(TaskSent { task: key.clone(), fox, at: loomfox_core::time::now_secs(), reached: None });
+                    self.reach_bot(company, reach, cx, move |this, words| {
+                        if let Some(sent) = this.tp.sent.as_mut().filter(|sent| sent.task == key) {
+                            sent.reached = Some(words);
+                        }
+                    });
+                }
             },
             Err(error) => self.co.error = Some(error),
         }
@@ -2314,11 +2470,16 @@ impl Shell {
         let linked: Vec<&Run> = runs.iter().filter(|run| loomfox_core::task_state::linked(&run.session)).collect();
         let count = linked.len();
         let task_title = data.task.title.clone();
+        let task_id = data.task.id.clone().unwrap_or_default();
+        let events: Vec<&loomfox_core::activity::Event> =
+            company.home.activity.iter().filter(|event| !task_id.is_empty() && event.task.as_deref() == Some(task_id.as_str())).collect();
         let run_rows = linked.iter().enumerate().rev().map(|(n, run)| {
             let session = &run.session;
             let running = live.contains(&session.file) && session.status.as_deref() != Some("needs_you");
             let open = company.home.sessions.iter().find(|open| open.session.file == session.file);
+            let handed = handed_in(session, &events) && !running;
             let (glyph, word) = match open {
+                _ if handed => (Glyph::Done, Glyph::Done.word().to_string()),
                 Some(open) => (Glyph::of(&open.state), open.state.face(now).label),
                 None if running => (Glyph::Working, Glyph::Working.word().to_string()),
                 None => run_outcome(session),
@@ -4192,10 +4353,12 @@ mod tests {
     fn the_reply_box_names_who_reads_it() {
         assert_eq!(reply_placeholder(Some("Sam")), "Reply to Sam");
         assert_eq!(reply_placeholder(None), "Reply, or @mention someone");
-        assert_eq!(reply_hint(false, false, Some("Sam")), "Sam reads it at the next step");
-        assert_eq!(reply_hint(true, false, Some("Sam")), "Sending a reply unblocks the task");
-        assert_eq!(reply_hint(false, true, Some("Reed")), "Sending gives the task to them");
-        assert_eq!(reply_hint(false, false, None), "They read it at their next step");
+        assert_eq!(reply_hint(false, false, Some("Nadia"), Reaches::Wakes), "Nadia is woken to answer");
+        assert_eq!(reply_hint(false, false, Some("Nadia"), Reaches::AtTurnEnd), "Nadia reads it when this turn ends");
+        assert_eq!(reply_hint(false, false, Some("Nadia"), Reaches::Paused), "Nadia is paused; resume to deliver");
+        assert_eq!(reply_hint(true, false, Some("Sam"), Reaches::Wakes), "Sending a reply unblocks the task");
+        assert_eq!(reply_hint(false, true, Some("Reed"), Reaches::Wakes), "Sending gives the task to them");
+        assert!(!reply_hint(false, false, None, Reaches::Wakes).contains("next step"));
     }
 
     #[test]
@@ -4602,5 +4765,95 @@ mod tests {
         assert!(task::get(&project, &[], &made.key).unwrap().archived, "the page still reads it, for Unarchive");
         task::unarchive(&project, &task::get(&project, &[], &made.key).unwrap()).unwrap();
         assert_eq!(shown(&root), (true, false));
+    }
+
+    /// OPN-2's real session log and activity (paths made generic): the run worked, its bot moved
+    /// the task to review, its turn ended (Stop). An "interrupted" line was logged two seconds in.
+    fn opn2() -> (tempfile::TempDir, loomfox_core::usage::Session, Vec<loomfox_core::activity::Event>) {
+        let log = r#"{"ts":"2026-12-12T23:40:46Z","event":"start","session":"2026-12-12-234046-f7ae69","agent":"claude","fox":"nadia","project":"forge","worktree":"/tmp/forge/work/2-write-a-reusable-pr-readiness-checklist","task":"2-write-a-reusable-pr-readiness-checklist"}
+{"ts":"2026-12-12T23:40:46Z","event":"status","status":"idle","detail":"SessionStart"}
+{"ts":"2026-12-12T23:40:46Z","event":"status","status":"working","detail":"UserPromptSubmit"}
+{"ts":"2026-12-12T23:41:27Z","event":"status","status":"working","detail":"PostToolUse"}
+{"ts":"2026-12-12T23:41:32Z","event":"status","status":"ready","detail":"Stop"}
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("2026-12-12-234046-f7ae69.jsonl");
+        std::fs::write(&file, log).unwrap();
+        let session = loomfox_core::usage::read_session(&file, "forge").unwrap();
+        let events = [
+            r#"{"ts":"2026-12-12T23:40:39Z","by":"reed","verb":"started","task":"OPN-2","title":"Write a reusable PR-readiness checklist","fox":"nadia"}"#,
+            r#"{"ts":"2026-12-12T23:40:48Z","by":"nadia","verb":"interrupted","task":"OPN-2","title":"Write a reusable PR-readiness checklist","fox":"nadia"}"#,
+            r#"{"ts":"2026-12-12T23:41:27Z","by":"nadia","verb":"review","task":"OPN-2","title":"Write a reusable PR-readiness checklist","fox":"nadia"}"#,
+        ]
+        .iter()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+        (dir, session, events)
+    }
+
+    /// The bug: OPN-2's Chat said "Interrupted · Nadia's run was cut off mid-work" and its run
+    /// card "Stopped", for a run that finished and sent the task for review.
+    #[test]
+    fn a_run_that_handed_its_task_in_reads_done_and_no_false_interruption() {
+        let (_dir, session, events) = opn2();
+        let refs: Vec<&loomfox_core::activity::Event> = events.iter().collect();
+        assert!(handed_in(&session, &refs), "its bot sent it for review while it ran");
+        // Before, the card said Stopped.
+        assert_eq!(run_outcome(&session).1, "Stopped");
+        // The interrupted line, two seconds in, is contradicted by the run that went on.
+        assert!(crate::data::false_interruption(&events[1], [&session]));
+        assert!(!crate::data::false_interruption(&events[2], [&session]), "only interrupted lines");
+        // Not handed in: you moved it, or it moved before the run.
+        let by_you: Vec<loomfox_core::activity::Event> =
+            events.iter().cloned().map(|event| loomfox_core::activity::Event { by: GOD.into(), ..event }).collect();
+        assert!(!handed_in(&session, &by_you.iter().collect::<Vec<_>>()));
+        assert!(!handed_in(&session, &refs[..2]));
+        // A run cut off mid-turn never reads Done.
+        let lost = loomfox_core::usage::Session { exited: true, exit_how: Some("host_lost".into()), status: Some("working".into()), ..session.clone() };
+        assert!(!handed_in(&lost, &refs));
+    }
+
+    /// A real host loss stays told: its session ended with the host.
+    #[test]
+    fn a_real_host_loss_keeps_its_interrupted_line() {
+        let (_dir, session, events) = opn2();
+        let lost = loomfox_core::usage::Session { exited: true, exit_how: Some("host_lost".into()), ..session.clone() };
+        assert!(!crate::data::false_interruption(&events[1], [&lost]));
+        // Logged long after the run started (past the spawn grace): a real interruption.
+        let late = loomfox_core::activity::Event { ts: "2026-12-12T23:41:20Z".into(), ..events[1].clone() };
+        assert!(!crate::data::false_interruption(&late, [&session]));
+    }
+
+    /// After Send, the line under the composer tells the truth as it happens.
+    #[test]
+    fn the_sent_line_follows_the_woken_run_to_its_answer() {
+        let at = 1_800_000_000;
+        let sent = TaskSent { task: "2-x".into(), fox: "nadia".into(), at, reached: None };
+        assert_eq!(sent_line("Nadia", &sent, &[], &[], at), "Reaching Nadia…");
+        let sent = TaskSent { reached: Some("Nadia was woken to read it".into()), ..sent };
+        assert_eq!(sent_line("Nadia", &sent, &[], &[], at + 1), "Nadia was woken to read it");
+        let session = loomfox_core::usage::Session {
+            fox: Some("nadia".into()),
+            started: at + 1,
+            last: at + 3,
+            turn_started: Some(at + 2),
+            status: Some("working".into()),
+            ..Default::default()
+        };
+        let runs = [Run { session, ..Default::default() }];
+        assert_eq!(sent_line("Nadia", &sent, &[], &runs, at + 7), "Nadia: Working for 5s");
+        let answer = Message { ts: loomfox_core::time::rfc3339(std::time::UNIX_EPOCH + std::time::Duration::from_secs(at + 9)), by: "nadia".into(), text: "Done.".into() };
+        assert_eq!(sent_line("Nadia", &sent, &[answer], &runs, at + 10), "Nadia answered");
+    }
+
+    /// Your chat message is typed into a session only as the answer to a plain question: never
+    /// into a permission, trust or choice prompt.
+    #[test]
+    fn a_message_is_never_typed_into_a_permission_or_trust_prompt() {
+        assert!(may_type_answer("Which tone: warm or formal?"));
+        assert!(!may_type_answer("Claude needs your permission to use Bash"));
+        assert!(!may_type_answer("Do you trust the files in this folder?"));
+        assert!(!may_type_answer(&format!("Claude Code{}", crate::host::wake::ASKING_SUFFIX)));
+        assert!(!may_type_answer(""));
     }
 }
