@@ -162,6 +162,15 @@ fn start_wake(
     let mut spec = agent(&wake.fox)?;
     let first = summon::trust_line(claude_json, company, &wake.project, &wake.fox, &spec)?;
     spec.args.splice(0..0, first);
+    // Going on with the bot's last conversation on the task, where its agent can resume one.
+    if let Some(conversation) = wake.resume.as_deref().filter(|id| !id.is_empty()) {
+        match spec.caps.resume {
+            loomfox_core::agents::Resume::Flag(word) | loomfox_core::agents::Resume::Subcommand(word) => {
+                spec.args.splice(0..0, [word.to_string(), conversation.to_string()]);
+            },
+            loomfox_core::agents::Resume::None => {},
+        }
+    }
     let host = connect()?;
     summon::start(&host, company, spec, Start {
         project: &wake.project,

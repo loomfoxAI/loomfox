@@ -280,6 +280,21 @@ pub(in crate::shell) struct TaskSent {
 
 /// The line under the composer after you sent: answered once the bot's answer is in the chat;
 /// while its run works on it, "Working for 5s" (#121's words); else how it reached the bot.
+/// How a task-chat message reached its bot, in one line under the composer: what happened, or
+/// exactly why nothing started and what to do.
+fn task_reached_words(name: &str, reached: &crate::host::decided::Reached) -> String {
+    use crate::host::decided::Reached;
+    match reached {
+        Reached::Typed => format!("Typed into {name}'s session on this task"),
+        Reached::AtTurnEnd => format!("{name} gets it when this turn ends"),
+        Reached::Woken(_) => format!("{name} was woken to answer"),
+        // The start's own words name the bot and the way out ("Mira waits for you to allow its
+        // folder in Needs you.").
+        Reached::Waits(why) if why.starts_with(name) => why.trim_end_matches('.').to_string(),
+        Reached::Waits(why) => format!("{name} wasn't woken: {}", why.trim_end_matches('.')),
+    }
+}
+
 fn sent_line(name: &str, sent: &TaskSent, chat: &[Message], runs: &[Run], now: u64) -> String {
     let answered = chat.iter().any(|message| message.by == sent.fox && loomfox_core::time::parse_rfc3339(&message.ts).is_some_and(|at| at >= sent.at));
     if answered {
@@ -294,7 +309,7 @@ fn sent_line(name: &str, sent: &TaskSent, chat: &[Message], runs: &[Run], now: u
     match (run.map(|session| session.status.as_deref()), &sent.reached) {
         (Some(Some("working")), _) => {
             let since = run.and_then(|session| session.turn_started).unwrap_or(sent.at).max(sent.at.min(now));
-            format!("{name}: Working for {}", duration(now.saturating_sub(since)))
+            format!("{name} · {} {}", Glyph::Working.word(), duration(now.saturating_sub(since)))
         },
         (Some(Some("needs_you")), _) => format!("{name} asks you something in its terminal"),
         (_, Some(reached)) => reached.clone(),
@@ -383,6 +398,12 @@ fn run_meta(who: &str, run: &loomfox_core::usage::Run) -> String {
         _ => "— tokens".into(),
     };
     format!("{who} · {} · {toks} · {cost}", duration(run.session.ran_for()))
+}
+
+/// A working run card's second line: "Mira · Working 5s", timed from its turn's start.
+fn working_line(who: &str, session: &loomfox_core::usage::Session, now: u64) -> String {
+    let since = session.turn_started.unwrap_or(session.started);
+    format!("{who} · {} {}", Glyph::Working.word(), duration(now.saturating_sub(since)))
 }
 
 /// Whether `session` handed its task in: its bot moved the task to review (or done) while it ran,
@@ -817,7 +838,8 @@ impl Shell {
     pub(in crate::shell) fn load_task_steps(&mut self, cx: &mut Context<Self>) {
         let Some((project, key)) = self.tp.target.clone() else { return };
         let Some(company) = self.current_company() else { return };
-        let Some(run) = company.home.runs.iter().find(|run| run.project == project && run.task_key.as_deref() == Some(key.as_str())) else {
+        // The task's newest run: the one woken with your message, not the one that handed it in.
+        let Some(run) = company.home.runs.iter().filter(|run| run.project == project && run.task_key.as_deref() == Some(key.as_str())).max_by_key(|run| run.started) else {
             return;
         };
         let file = run.file.clone();
@@ -2017,6 +2039,21 @@ impl Shell {
             }
             let summary = run_title(crate::shell::molecules::task_state::run_said(session).as_deref(), &data.task.title);
             let target = run_target(session);
+            // As the Activity tab says it: a run still open (one woken to answer in a task in
+            // review) says its own state, not how a run ended.
+            let running = company.home.runs.iter().any(|run| run.file == session.file && run.running(now)) && session.status.as_deref() != Some("needs_you");
+            let open = company.home.sessions.iter().find(|open| open.session.file == session.file);
+            let (glyph, word) = match open {
+                _ if handed_in(session, &events) && !running => (Glyph::Done, Glyph::Done.word().to_string()),
+                // The session's word ("Idle"), not the bot's ("Idle · no task").
+                Some(open) => (Glyph::of(&open.state), Glyph::of(&open.state).word().to_string()),
+                None if running => (Glyph::Working, Glyph::Working.word().to_string()),
+                None => run_outcome(session),
+            };
+            // While it works: "Mira · Working 5s", then what it does, from its transcript.
+            let working = running && glyph == Glyph::Working;
+            let meta = if working { working_line(&who, session, now) } else { run_meta(&who, item) };
+            let steps = working.then(|| self.tp.live.as_ref().filter(|(file, _)| *file == session.file).map(|(_, steps)| steps)).flatten();
             items.push((
                 session.started,
                 card()
@@ -2032,22 +2069,19 @@ impl Shell {
                             .flex_1()
                             .min_w_0()
                             .child(div().text_sm().truncate().child(format!("Run {} · {summary}", n + 1)))
-                            .child(div().text_xs().font_features(crate::tokens::fonts::numeric()).text_color(theme.muted_foreground).child(run_meta(&who, item))),
+                            .child(probed(
+                                format!("tp-run-meta-{n}"),
+                                div().text_xs().font_features(crate::tokens::fonts::numeric()).text_color(theme.muted_foreground).child(meta),
+                            ))
+                            .children(steps.iter().flat_map(|steps| {
+                                let shown = steps.calls.len().saturating_sub(LIVE_STEPS);
+                                steps.calls[shown..].iter().map(|step| step_line(step, session.worktree.as_deref()))
+                            }).map(|line| div().text_xs().font_family(mono.clone()).text_color(theme.muted_foreground).truncate().child(line)))
+                            .children(steps.and_then(|steps| steps.said.clone()).map(|said| {
+                                div().text_xs().text_color(theme.muted_foreground).italic().truncate().child(if said.ends_with(['.', '!', '?', ':', '…']) { said } else { format!("{said}…") })
+                            })),
                     )
-                    .child({
-                        // As the Activity tab says it: a run still open (one woken to answer
-                        // in a task in review) says its own state, not how a run ended.
-                        let running = company.home.runs.iter().any(|run| run.file == session.file && run.running(now)) && session.status.as_deref() != Some("needs_you");
-                        let open = company.home.sessions.iter().find(|open| open.session.file == session.file);
-                        let (glyph, word) = match open {
-                            _ if handed_in(session, &events) && !running => (Glyph::Done, Glyph::Done.word().to_string()),
-                            // The session's word ("Idle"), not the bot's ("Idle · no task").
-                            Some(open) => (Glyph::of(&open.state), Glyph::of(&open.state).word().to_string()),
-                            None if running => (Glyph::Working, Glyph::Working.word().to_string()),
-                            None => run_outcome(session),
-                        };
-                        crate::shell::molecules::task_state::glyph_badge(glyph, word, format!("tp-act-run-{n}"), theme, cx)
-                    })
+                    .child(crate::shell::molecules::task_state::glyph_badge(glyph, word, format!("tp-act-run-{n}"), theme, cx))
                     .when(run_target(session).is_some(), |this| {
                         this.child(probed(format!("tp-run-card-open-{n}"), icon(CHEVRON_RIGHT).size(px(14.0)).text_color(theme.muted_foreground)))
                     })
@@ -2199,7 +2233,12 @@ impl Shell {
         let reassigning = to.is_some() && to != task.fox;
         let reaches = match to_fox {
             Some(fox) if fox.paused_reason.is_some() => Reaches::Paused,
-            Some(fox) if company.home.runs.iter().any(|run| run.fox.as_deref() == Some(fox.id.as_str()) && run.reachable && matches!(run.state, TaskState::Working { .. })) => {
+            // Only this task's own run takes the message (never the bot's other sessions).
+            Some(fox)
+                if company.home.runs.iter().any(|run| {
+                    run.fox.as_deref() == Some(fox.id.as_str()) && run.task_key.as_deref() == Some(task.key.as_str()) && run.reachable && matches!(run.state, TaskState::Working { .. })
+                }) =>
+            {
                 Reaches::AtTurnEnd
             },
             _ => Reaches::Wakes,
@@ -2235,8 +2274,11 @@ impl Shell {
                     .items_center()
                     .gap_2()
                     .child(menu)
-                    .child(probed("tp-reply-hint", div().text_xs().text_color(gpui::rgb(0x6f6e72)).child(hint)))
-                    .children(sent.map(|line| probed("tp-sent", div().text_xs().text_color(theme.muted_foreground).child(format!("· {line}")))))
+                    // One line at a time: what your last message did, else what the next one will.
+                    .child(match sent {
+                        Some(line) => probed("tp-sent", div().text_xs().text_color(theme.muted_foreground).child(line)),
+                        None => probed("tp-reply-hint", div().text_xs().text_color(gpui::rgb(0x6f6e72)).child(hint)),
+                    })
                     .child(div().flex_1())
                     .child(probed(
                         "tp-send",
@@ -2304,11 +2346,13 @@ impl Shell {
                 self.tp.notice = answering.map(|run| deliver_answer(&run, &text));
                 if let Some((company, reach)) = reach.filter(|(_, reach)| reach.fox.is_some()) {
                     let fox = reach.fox.clone().unwrap_or_default();
+                    let fox_id = fox.clone();
                     let key = data.task.key.clone();
                     self.tp.sent = Some(TaskSent { task: key.clone(), fox, at: loomfox_core::time::now_secs(), reached: None });
-                    self.reach_bot(company, reach, cx, move |this, words| {
+                    let name = company.foxes().into_iter().find(|each| each.id == fox_id).map(|each| each.name).unwrap_or_else(|| fox_id.clone());
+                    self.reach_bot(company, reach, cx, move |this, _, reached| {
                         if let Some(sent) = this.tp.sent.as_mut().filter(|sent| sent.task == key) {
-                            sent.reached = Some(words);
+                            sent.reached = Some(task_reached_words(&name, reached));
                         }
                     });
                 }
@@ -4895,9 +4939,33 @@ mod tests {
             ..Default::default()
         };
         let runs = [Run { session, ..Default::default() }];
-        assert_eq!(sent_line("Nadia", &sent, &[], &runs, at + 7), "Nadia: Working for 5s");
+        assert_eq!(sent_line("Nadia", &sent, &[], &runs, at + 7), "Nadia · Working 5s");
         let answer = Message { ts: loomfox_core::time::rfc3339(std::time::UNIX_EPOCH + std::time::Duration::from_secs(at + 9)), by: "nadia".into(), text: "Done.".into() };
         assert_eq!(sent_line("Nadia", &sent, &[answer], &runs, at + 10), "Nadia answered");
+    }
+
+    /// OPN-4: under the composer it said "Mira reads it when this turn ends · Mira was woken to
+    /// read it", two lines that contradict each other, while Mira worked in another session.
+    /// Now one line says what happened, and a hold says why and what to do.
+    #[test]
+    fn a_sent_message_says_one_true_thing() {
+        use crate::host::decided::Reached;
+        assert_eq!(task_reached_words("Mira", &Reached::Woken(15)), "Mira was woken to answer");
+        assert_eq!(task_reached_words("Mira", &Reached::Typed), "Typed into Mira's session on this task");
+        assert_eq!(task_reached_words("Mira", &Reached::AtTurnEnd), "Mira gets it when this turn ends");
+        let held = format!("Mira {}.", crate::host::summon::HELD);
+        assert_eq!(task_reached_words("Mira", &Reached::Waits(held)), "Mira waits for you to allow its folder in Needs you");
+        assert_eq!(task_reached_words("Mira", &Reached::Waits("Mira is paused.".into())), "Mira is paused");
+        assert_eq!(task_reached_words("Mira", &Reached::Waits("the session host isn't running".into())), "Mira wasn't woken: the session host isn't running");
+        // The task's only run handed it in: nothing of it works, so the line is the wake's.
+        let at = 1_800_000_000;
+        let done = loomfox_core::usage::Session { fox: Some("mira".into()), started: at - 600, last: at - 300, status: Some("ready".into()), ..Default::default() };
+        let runs = [Run { session: done, ..Default::default() }];
+        let sent = TaskSent { task: "4-rank".into(), fox: "mira".into(), at, reached: Some(task_reached_words("Mira", &Reached::Woken(15))) };
+        assert_eq!(sent_line("Mira", &sent, &[], &runs, at + 2), "Mira was woken to answer");
+        // A working run card reads "Mira · Working 5s".
+        let working = loomfox_core::usage::Session { fox: Some("mira".into()), started: at + 1, last: at + 4, turn_started: Some(at + 2), status: Some("working".into()), ..Default::default() };
+        assert_eq!(working_line("Mira", &working, at + 7), "Mira · Working 5s");
     }
 
     /// Your chat message is typed into a session only as the answer to a plain question: never
