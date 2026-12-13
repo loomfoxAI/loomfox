@@ -338,6 +338,80 @@ fn parse_with(text: &str, chat: bool) -> Vec<Block> {
     }
 }
 
+/// Markdown text as plain words, one string per top-level block: no `#`, `**` or backticks,
+/// links as their text, whitespace collapsed. A list is one string of its items (ordered ones
+/// keep their numbers), a table one of its cells, a code block one of its lines. For a row,
+/// a bell line or a notification, where blocks can't be drawn.
+pub fn plain_blocks(text: &str) -> Vec<String> {
+    parse(text).iter().map(plain_block).filter(|line| !line.is_empty()).collect()
+}
+
+/// [`plain_blocks`] as one line: a block that ends a sentence runs on with a space, any other
+/// (a heading, a list) is set off with ` · `, so "Plan" and the paragraph under it don't read as
+/// one sentence.
+pub fn plain_line(text: &str) -> String {
+    let mut line = String::new();
+    for block in plain_blocks(text) {
+        if !line.is_empty() {
+            line.push_str(if line.ends_with(['.', '!', '?', ':', '…']) { " " } else { " · " });
+        }
+        line.push_str(&block);
+    }
+    line
+}
+
+/// The first block of [`plain_blocks`]: a title's words, without the paragraph after it.
+pub fn plain_first(text: &str) -> String {
+    plain_blocks(text).into_iter().next().unwrap_or_default()
+}
+
+/// `line` cut to `max` characters, with `…` when cut. Cut after stripping, so a cut never
+/// leaves half a `**`.
+pub fn clip(line: &str, max: usize) -> String {
+    if line.chars().count() <= max {
+        return line.to_string();
+    }
+    let mut cut: String = line.chars().take(max).collect::<String>().trim_end().to_string();
+    cut.push('…');
+    cut
+}
+
+fn collapse(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn plain_spans(spans: &[Span]) -> String {
+    collapse(&spans.iter().map(|span| span.text.as_str()).collect::<String>())
+}
+
+fn plain_block(block: &Block) -> String {
+    let joined = |parts: Vec<String>, by: &str| parts.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(by);
+    match block {
+        Block::Heading(_, spans) | Block::Paragraph(spans) => plain_spans(spans),
+        Block::Code { text, .. } => collapse(text),
+        Block::Quote(inner) => joined(inner.iter().map(plain_block).collect(), " "),
+        Block::List { start, items } => joined(
+            items
+                .iter()
+                .enumerate()
+                .map(|(n, item)| {
+                    let words = joined(item.iter().map(plain_block).collect(), " · ");
+                    match start {
+                        Some(first) if !words.is_empty() => format!("{}. {words}", first + n as u64),
+                        _ => words,
+                    }
+                })
+                .collect(),
+            " · ",
+        ),
+        Block::Rule => String::new(),
+        Block::Table { head, rows } => joined(
+            head.iter().chain(rows.iter().flatten()).map(|cell| plain_spans(cell)).collect(),
+            " · ",
+        ),
+    }
+}
+
 /// `untitled.md` in `dir`, or `untitled-2.md`, `untitled-3.md`, ... if taken.
 pub fn untitled_path(dir: &Path) -> PathBuf {
     let first = dir.join("untitled.md");
@@ -890,6 +964,39 @@ mod tests {
         assert_eq!(classify_link(&absolute, &docs, root), LinkTarget::Refused);
         assert_eq!(classify_link("missing.md", &docs, root), LinkTarget::Refused);
         assert_eq!(classify_link("//evil.example/x", &docs, root), LinkTarget::Refused);
+    }
+
+    #[test]
+    fn plain_text_drops_the_markdown_syntax() {
+        assert_eq!(plain_line("# Ranked fixable issues"), "Ranked fixable issues");
+        assert_eq!(plain_line("### Third"), "Third");
+        assert_eq!(plain_line("It is **15 commits behind** and _stale_"), "It is 15 commits behind and stale");
+        assert_eq!(plain_line("Run `git fetch` first"), "Run git fetch first");
+        assert_eq!(plain_line("See [the issue list](https://x.dev/issues) now"), "See the issue list now");
+        assert_eq!(plain_line("- one\n- two"), "one · two");
+        assert_eq!(plain_line("1. first\n2. second"), "1. first · 2. second");
+        assert_eq!(plain_line("- **Build**\n  - `forge build` fails\n    - root cause\n- Docs"), "Build · forge build fails · root cause · Docs");
+        assert_eq!(plain_line("```rust\nfn main() {\n    run();\n}\n```"), "fn main() { run(); }");
+        assert_eq!(plain_line("> quoted **words**"), "quoted words");
+        assert_eq!(plain_line("| a | b |\n|---|---|\n| 1 | 2 |"), "a · b · 1 · 2");
+        assert_eq!(plain_line("one\n   two\n\n---\n\nthree"), "one two · three");
+        assert_eq!(plain_line("# Plan\n\nShip it today.\n\nThen rest."), "Plan · Ship it today. Then rest.");
+        assert_eq!(plain_line("Plain words stay. #412 and snake_case_name too."), "Plain words stay. #412 and snake_case_name too.");
+        assert_eq!(plain_line(""), "");
+    }
+
+    #[test]
+    fn the_first_plain_block_is_a_title() {
+        assert_eq!(plain_first("# Ranked fixable issues in 0xtlt/forge (task 4)\n\nI went through **all** of them."), "Ranked fixable issues in 0xtlt/forge (task 4)");
+        assert_eq!(plain_first("\n\n  \n"), "");
+        assert_eq!(plain_blocks("# Head\n\nBody **bold**\n\n- a\n- b"), ["Head", "Body bold", "a · b"]);
+    }
+
+    #[test]
+    fn clipping_happens_after_stripping() {
+        assert_eq!(clip("short", 10), "short");
+        assert_eq!(clip(&plain_line("**15 commits behind** upstream"), 18), "15 commits behind…");
+        assert_eq!(clip("añb", 2), "añ…");
     }
 
     #[test]

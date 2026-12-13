@@ -139,6 +139,14 @@ pub(in crate::shell) fn pages(channels: &[String], projects: &[(String, String)]
     out
 }
 
+/// A hit's first line as plain words: a message's first line may be a bot's `# Heading`.
+fn hit_title(hit: &Hit) -> String {
+    match hit.kind {
+        Kind::Message => crate::shell::organisms::markdown::plain_first(&hit.title),
+        _ => hit.title.clone(),
+    }
+}
+
 /// What the search shows for `filter`: the hits (grouped, as [`find::find`] orders them) and the
 /// pages whose name contains `query` (every page for an empty query), pages last.
 pub(in crate::shell) fn rows(hits: &[Hit], pages: &[PageHit], query: &str, filter: Filter) -> Vec<FindRow> {
@@ -621,7 +629,8 @@ impl Shell {
             FindRow::Hit(hit) => {
                 let mut meta = hit.meta.join(" · ");
                 if let Some(snippet) = &hit.snippet {
-                    meta = if meta.is_empty() { snippet.clone() } else { format!("{meta} · {snippet}") };
+                    let snippet = crate::shell::organisms::markdown::plain_line(snippet);
+                    meta = if meta.is_empty() { snippet } else { format!("{meta} · {snippet}") };
                 }
                 // A task says its row's badge; a bot, its session's shape and word.
                 let mark = match (&hit.kind, &hit.target, hit.status) {
@@ -635,7 +644,7 @@ impl Shell {
                     }),
                     _ => None,
                 };
-                (hit.title.clone(), meta, mark)
+                (hit_title(hit), meta, mark)
             },
             FindRow::Page(page) => (page.label.clone(), page.meta.clone(), None),
         };
@@ -708,7 +717,7 @@ impl Shell {
         match row {
             FindRow::Hit(hit) => {
                 pane = pane
-                    .child(div().text_base().font_weight(FontWeight::SEMIBOLD).whitespace_normal().child(hit.title.clone()));
+                    .child(div().text_base().font_weight(FontWeight::SEMIBOLD).whitespace_normal().child(hit_title(hit)));
                 // The badge, then the line under it: the state's shape and words in its colour.
                 let state = match (&hit.target, hit.status) {
                     (Target::Task { project, key }, Some(status)) => {
@@ -737,8 +746,12 @@ impl Shell {
                     pane = pane.child(field("Updated", loomfox_core::time::ago(at, now)));
                 }
                 if !hit.body.is_empty() {
+                    // A message or report as task chat shows it: Markdown, not its syntax.
+                    let key = "co-find-body";
+                    let words = self.chat_text(key, &hit.body, Some(company), theme, cx);
                     pane = pane.child(
                         div()
+                            .min_w_0()
                             .p_3()
                             .rounded(px(8.0))
                             .border_1()
@@ -746,7 +759,7 @@ impl Shell {
                             .text_xs()
                             .whitespace_normal()
                             .text_color(theme.muted_foreground)
-                            .child(hit.body.clone()),
+                            .child(words),
                     );
                 }
                 let open_label = match hit.target {
