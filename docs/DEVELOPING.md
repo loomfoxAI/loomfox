@@ -249,7 +249,8 @@ Reads the `~/loomfox` folder described in `~/loomfox/README.md`:
     posted, under its newest post of the run; a run that posted nothing, in its summary card.
     Done work folds into one line ("Thought for 6s", "Ran `cargo build` 18s", "Read the
     project files · 4 steps", "Used 3 sources"); what runs or failed stays open, a failed
-    command with its output and its error lines in red. The plan reads "Plan: {task} · 2 of 4
+    command with its whole command (wrapped), its output, its error lines in red and a plain reason when the cause is obvious.
+    Every open step has Copy (its `$ command`, output, exit code and time) and the trace ends with Copy log (the run's whole log); both say Copied for a moment. The plan reads "Plan: {task} · 2 of 4
     done", the running step in its present tense. A call the agent asked you about shows as
     "Run `rm -rf dist`?" with Answer (the same Needs you entry and action as the session's
     question; Loomfox doesn't answer it for you), then "Ran … approved by you" or "Didn't run
@@ -261,7 +262,7 @@ Reads the `~/loomfox` folder described in `~/loomfox/README.md`:
     working on it · ALX-14 · from Wren" with Fern's last steps, then "Fern finished ALX-14"
     with a link to the task page. The name row has "11% context" (hover: tokens used of the
     window); a live run has "Working for 3m · step 3 of 4" with Stop (the run's stop), unless a
-    task card in the channel already shows that run. On hover a bot's post shows Copy and, once
+    task card in the channel already shows that run. On hover a bot's post shows Copy (the message's text; its tooltip says Copy message) and, once
     its run ended, "Run 3 · 14m · 41k tokens · $0.62"; a failed run has a Failed badge by its
     name. Fenced code in a post shows as a code block with its language and Copy.
   - Skill changes (`loomfox worker skill add|remove BOT NAME…`, `loomfox company skill
@@ -1298,7 +1299,7 @@ The screenshot run also understands these variables:
 - `LOOMFOX_SCREENSHOT_AGENTS=1` opens Agent settings.
 - `LOOMFOX_SCREENSHOT_SKILLS=<fox id>` opens that fox's Skills & memories sheet (`ss-…` names).
 - `LOOMFOX_SCREENSHOT_OPEN=<path>` opens a file as Files does.
-- `LOOMFOX_SCREENSHOT_PAGE=<page>` opens a Companies page: `inbox`, `approval:<n>` (approval n’s page), `workers`, `org`, `workflows`,
+- `LOOMFOX_SCREENSHOT_PAGE=<page>` opens a Companies page: `inbox` (Needs you; `inbox:<row>` selects the nth row, 0 first, `inbox:history` opens History, and `LOOMFOX_SCREENSHOT_COMPOSE` types into the selected question's answer box), `approval:<n>` (approval n’s page), `workers`, `org`, `workflows`,
   `skills`, `connectors`, `spend`, `storefront`, `discovery`, `activity`, `tasks[:<spec>]` (the Tasks page; the spec is comma-separated `list`, `bot`, `project`, `goal`, `mine`, `needs`, `hidden`, `done`, `project=<id>`, `bot=<id>`, `pick=<id>`, `focus=<id>`), `task:<id>`, `task-activity:<id>`, `task-related:<id>`, `task-browser:<id>` (that tab), or `project:<n>` (the
   nth shown project's page, 0 first; `project:<n>:bots` opens its Bots tab, likewise `tasks`,
   `runs` and `spend`), `channel:<name>`, `notes`, `direct:<worker id>`, `new-channel` (Home
@@ -1340,7 +1341,7 @@ The screenshot run also understands these variables:
   - `state` prints what is open (`co_page=` is the Companies page, `bots=` the Bots page's
     filter, grouping and search, `bot_tab=`, `bot_dirty=` and `bot_leave=` the bot page's
     tab, unsaved changes and leave question, `ch_thread=` the channel thread open and
-    `portrait_open=` the bot page's portrait picker);
+    `portrait_open=` the bot page's portrait picker, `clipboard=` the text on the clipboard);
   - `expect:text` fails the run (exit code 2) unless the state contains `text`.
 
   Names come from `src/probe.rs`. They include `plus`, `menu-row-N`, `menu-quick-N`,
@@ -1386,6 +1387,16 @@ address and title).
   version with the dark palette edited.
 
 ## Stubbed and known gaps
+
+- **Needs you page** (`shell/pages/needs_you.rs`): Open lists what holds work under "Waiting on
+  you" (approvals, access, questions; oldest first) and replies under "Replies to read"; the
+  sidebar badge counts only the first group (the bell, menu bar, fox menu and Home still count
+  every item). History holds decided approvals and read replies. J/K select, ↵ opens the full
+  page, ⌘↵ runs the main action, E marks a reply read (`mail::mark_read` moves it to `cur/`, so it
+  persists). Under 1100 px wide there is no preview pane and selecting opens the full page. Gaps:
+  option cards show only each option's label (questions carry no descriptions), Access has no
+  Undo line (no Settings access list exists yet) and no separate Deny (only Allow / Not now),
+  and "Let <bot> choose" sends a fixed line back to the asking session.
 
 - **Task panel edits in History**: core logs only status and assignee changes, so Reviewer,
   Goal, Labels, Waiting on and Agent edits don't show in the task's History.

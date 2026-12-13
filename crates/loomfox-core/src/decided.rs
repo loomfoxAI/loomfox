@@ -15,6 +15,7 @@ use crate::approval::{self, Approval, Kind, Status};
 use crate::fox::GOD;
 use crate::mail::{self, Mailbox};
 use crate::orchestrate::{self, Live, Message, Sender, Sent};
+use crate::platform::RealPath;
 use crate::task::{self, NewTask, Task};
 use crate::{Company, Project};
 
@@ -60,6 +61,9 @@ pub struct Wake {
     /// The task it is woken about, started (the run works in its folder and is one of its
     /// sessions). Waking never moves the task.
     pub task: Option<Task>,
+    /// The agent conversation to go on with (its resume flag), when the bot's last session on the
+    /// task has ended: it picks up where it stopped instead of starting cold.
+    pub resume: Option<String>,
 }
 
 /// What [`follow_up`] did, and what is left for the session host.
@@ -134,7 +138,7 @@ pub fn follow_up(company: &Company, item: &Approval, live: Live) -> Result<Follo
                     let prompt = format!(
                         "{text}\n\nThis is the user's decision on what you asked; the same message is in your mail. Do what follows from it."
                     );
-                    wake = Some(Wake { fox, project, prompt, channel, goal, task: None });
+                    wake = Some(Wake { fox, project, prompt, channel, goal, task: None, resume: None });
                 },
                 None => {
                     item = approval::set_not_started(&item, Some("There is no project or channel to wake them in; they read it at their next run"))?;
@@ -192,7 +196,7 @@ fn reach(company: &Company, posted: &[(Mailbox, mail::Mail)], about: Option<&App
     match place {
         Some((project, channel, goal)) => {
             let prompt = format!("{text}\n\nThe same message is in your mail. Read it and do what follows from it.");
-            out.wake = Some(Wake { fox, project, prompt, channel, goal, task: None });
+            out.wake = Some(Wake { fox, project, prompt, channel, goal, task: None, resume: None });
         },
         None => out.why = Some("there is no project or channel to wake them in".into()),
     }
@@ -284,30 +288,53 @@ pub fn task_message(company: &Company, project: &Project, task: &Task, text: &st
         task.title,
         task_say_line(project, &id)
     );
-    let message = Message {
-        to: &format!("worker:{fox}"),
+    let subject = format!("Task {id}: {}", task.title);
+    // Only this task's own live run: never the bot's other sessions (a channel's standing one
+    // would do the work outside the task, where its page can't show it). A run that handed the
+    // task in is over (`loomfox done` ended it), even while its program sits at its prompt.
+    let of_task = |run: &crate::dispatch::Run| run.worker.as_deref() == Some(fox.as_str()) && run.task.as_deref().is_some_and(|t| t == id || t == task.key);
+    let own = crate::dispatch::list(company).into_iter().filter(|run| of_task(run) && orchestrate::is_live(run, live)).map(|run| run.n).max();
+    let mut out = Reach { fox: Some(fox.clone()), ..Reach::default() };
+    if let Some(n) = own {
+        let message = Message { to: &format!("dispatch:{n}"), kind: mail::Kind::Message, subject, body, reply_to: None, task: Some(id.clone()), interrupt: false };
+        let Sent::Posted(posted) = orchestrate::send(company, &Sender::You, message, live)? else {
+            return Err("Your message was held for approval.".into());
+        };
+        out.runs = posted.iter().filter_map(|(mailbox, _)| if let Mailbox::Dispatch(n) = mailbox { Some(*n) } else { None }).collect();
+        return Ok(out);
+    }
+    // No run of the task is live: held in the bot's box, and a run of the task woken with it,
+    // going on with the bot's last conversation on the task when that session has ended.
+    mail::post(&company.path, &Mailbox::Worker(fox.clone()), mail::NewMail {
+        from: Sender::You.handle(),
+        from_name: Sender::You.name(company),
+        to: format!("worker:{fox}"),
         kind: mail::Kind::Message,
-        subject: format!("Task {id}: {}", task.title),
+        subject,
         body: body.clone(),
         reply_to: None,
         task: Some(id.clone()),
         interrupt: false,
-    };
-    let Sent::Posted(posted) = orchestrate::send(company, &Sender::You, message, live)? else {
-        return Err("Your message was held for approval.".into());
-    };
-    let mut out = Reach { fox: Some(fox.clone()), ..Reach::default() };
-    out.runs = posted.iter().filter_map(|(mailbox, _)| if let Mailbox::Dispatch(n) = mailbox { Some(*n) } else { None }).collect();
-    if posted.iter().any(|(mailbox, _)| matches!(mailbox, Mailbox::Worker(_))) {
-        out.wake = Some(Wake {
-            fox,
-            project: project.clone(),
-            prompt: format!("{body}\n\nThe same message is in your mail."),
-            channel: None,
-            goal: task.goal,
-            task: task.started().then(|| task.clone()),
-        });
-    }
+    })?;
+    let resume = crate::usage::task_runs(&company.path, &project.id, &task.key)
+        .into_iter()
+        .map(|run| run.session)
+        // Never a conversation whose program still runs (two agents in one conversation).
+        .filter(|session| {
+            let real = session.file.real_path().unwrap_or_else(|_| session.file.clone());
+            session.fox.as_deref() == Some(fox.as_str()) && !live.iter().any(|file| *file == session.file || file.real_path().is_ok_and(|file| file == real))
+        })
+        .max_by_key(|session| session.started)
+        .and_then(|session| session.conversation);
+    out.wake = Some(Wake {
+        fox,
+        project: project.clone(),
+        prompt: format!("{body}\n\nThe same message is in your mail."),
+        channel: None,
+        goal: task.goal,
+        task: task.started().then(|| task.clone()),
+        resume,
+    });
     Ok(out)
 }
 

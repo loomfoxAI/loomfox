@@ -363,7 +363,7 @@ impl Shell {
     }
 
     /// Decides approval `n` from its page, with the note.
-    fn decide_here(&mut self, n: u32, status: Status, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn decide_here(&mut self, n: u32, status: Status, cx: &mut Context<Self>) {
         let note = self.note_text(n, cx);
         if status == Status::ChangesRequested && note.is_none() {
             self.co.error = Some("Say what should change.".into());
@@ -400,7 +400,7 @@ impl Shell {
         self.step_need(&crate::shell::pages::reply_page::NeedItem::Approval(n), forward, cx);
     }
 
-    fn open_detail_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn open_detail_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((_, input)) = self.co.nyd.note.clone() else { return };
         self.co.nyd.changes = true;
         self.co.nyd.asking = false;
@@ -441,7 +441,7 @@ impl Shell {
                     input.update(cx, |input, cx| input.prefill("", cx));
                 }
                 self.close_detail_changes(window, cx);
-                self.reach_bot(company, reach, cx, move |this, words| {
+                self.reach_bot(company, reach, cx, move |this, words, _| {
                     this.co.nyd.reached.insert(n, words);
                 });
             },

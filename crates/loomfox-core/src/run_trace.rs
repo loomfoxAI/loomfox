@@ -85,6 +85,8 @@ impl Source {
 }
 
 /// One row of a run's trace.
+// A trace is a few dozen rows, most of them calls: boxing the call's fields would only add indirection.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Item {
     /// The agent thought: for `secs`, and what it wrote down (empty when it kept it to itself).
@@ -106,6 +108,11 @@ pub enum Item {
         ask: Option<Ask>,
         /// What a test command's output says ([`crate::test_output`]), when it is a runner's.
         tests: Option<crate::test_output::Run>,
+        /// Its whole result's text (the last [`LOG_LINES`] lines at most), for Copy log; `output`
+        /// keeps only what the row shows.
+        log: Option<Box<str>>,
+        /// Its exit code, when its result says one.
+        exit: Option<i32>,
     },
     /// Calls in a row that only read or only changed files, as one line: "Read 3 files".
     Files { verb: FilesVerb, targets: Vec<String>, state: State },
@@ -118,6 +125,9 @@ pub enum Item {
 /// A command's output keeps at most this many lines, its last.
 pub const OUTPUT_LINES: usize = 12;
 
+/// A command's copied log keeps at most this many lines, its last.
+pub const LOG_LINES: usize = 2000;
+
 impl Item {
     /// Whether the row shows what is under it at first: done work folds, running and failed work
     /// stays open.
@@ -125,7 +135,7 @@ impl Item {
         match self {
             Item::Thinking { state, text, .. } => *state == State::Running && !text.is_empty(),
             Item::Call { state, output, ask, .. } => match state {
-                State::Failed => output.is_some(),
+                State::Failed => true,
                 State::Running => output.is_some() || *ask == Some(Ask::Waiting),
                 State::Done | State::Stopped => false,
             },
@@ -139,10 +149,68 @@ impl Item {
     pub fn has_more(&self) -> bool {
         match self {
             Item::Thinking { text, .. } => !text.is_empty(),
-            Item::Call { output, .. } => output.as_deref().is_some_and(|text| !text.trim().is_empty()),
+            Item::Call { output, state, ask, .. } => {
+                output.as_deref().is_some_and(|text| !text.trim().is_empty()) || (*state == State::Failed && !matches!(ask, Some(Ask::Denied | Ask::Unanswered)))
+            },
             Item::Files { targets, .. } => !targets.is_empty(),
             Item::Plan { steps } => !steps.is_empty(),
             Item::Sources { sources } => !sources.is_empty(),
+        }
+    }
+
+    /// The step as plain text for Copy: a command as `$ <full command>`, then its whole output
+    /// (or `(no output)`), its exit code and how it ended with how long it took.
+    pub fn log(&self) -> String {
+        match self {
+            Item::Call { tool, target, secs, output, state, ask, log, exit, .. } => {
+                let mut out = if tool == "Bash" { format!("$ {target}") } else { format!("{tool} {target}").trim_end().to_string() };
+                let ran = !matches!(ask, Some(Ask::Denied | Ask::Unanswered));
+                if ran {
+                    let text = log.as_deref().or(output.as_deref()).map(str::trim_end).filter(|text| !text.trim().is_empty());
+                    out.push('\n');
+                    out.push_str(text.unwrap_or("(no output)"));
+                }
+                // Claude Code's result already starts with "Exit code N"; Codex's doesn't.
+                if let Some(code) = exit.filter(|_| !log.as_deref().or(output.as_deref()).is_some_and(|text| text.starts_with("Exit code"))) {
+                    out.push_str(&format!("\n[exit code {code}]"));
+                }
+                let how = match (state, ask) {
+                    (_, Some(Ask::Denied)) => "not run: denied by you",
+                    (_, Some(Ask::Unanswered)) => "not run: nobody answered",
+                    (State::Running, _) => "still running",
+                    (State::Failed, _) => "failed",
+                    (State::Stopped, _) => "did not finish",
+                    (State::Done, _) => "done",
+                };
+                match secs.filter(|secs| *secs > 0) {
+                    Some(secs) => out.push_str(&format!("\n[{how} in {secs}s]")),
+                    None => out.push_str(&format!("\n[{how}]")),
+                }
+                out
+            },
+            Item::Thinking { secs, text, .. } => {
+                let head = secs.map_or("Thought".to_string(), |secs| format!("Thought for {secs}s"));
+                if text.trim().is_empty() { head } else { format!("{head}\n{text}") }
+            },
+            Item::Files { verb, targets, .. } => {
+                let head = if *verb == FilesVerb::Read { "Read" } else { "Edited" };
+                std::iter::once(head.to_string()).chain(targets.iter().map(|target| format!("  {target}"))).collect::<Vec<_>>().join("\n")
+            },
+            Item::Plan { steps } => std::iter::once("Plan".to_string())
+                .chain(steps.iter().map(|step| {
+                    let mark = match step.state {
+                        PlanState::Completed => "[x]",
+                        PlanState::InProgress => "[~]",
+                        PlanState::Pending => "[ ]",
+                    };
+                    format!("  {mark} {}", step.text)
+                }))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            Item::Sources { sources } => std::iter::once("Sources".to_string())
+                .chain(sources.iter().map(|source| format!("  {}", source.url)))
+                .collect::<Vec<_>>()
+                .join("\n"),
         }
     }
 
@@ -236,6 +304,19 @@ impl Trace {
 
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
+    }
+
+    /// The run's whole log as plain text for Copy log: when it started and ended, then each step
+    /// in order ([`Item::log`]), blank lines between.
+    pub fn log(&self) -> String {
+        let at = |secs: u64| time::rfc3339(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs));
+        let mut parts = Vec::new();
+        let times: Vec<String> = [("Started", self.first), ("Last activity", self.last)].iter().filter_map(|(label, secs)| secs.map(|secs| format!("{label}: {}", at(secs)))).collect();
+        if !times.is_empty() {
+            parts.push(times.join("\n"));
+        }
+        parts.extend(self.items.iter().map(Item::log));
+        parts.join("\n\n")
     }
 }
 
@@ -333,7 +414,7 @@ pub fn read(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool) -> Trace 
                     let Some((row, asked_at)) = calls.get(id).copied() else { continue };
                     let secs = at.map(|at| at.saturating_sub(asked_at));
                     match trace.items.get_mut(row) {
-                        Some(Item::Call { secs: took, output: shown, state, ask, tool, tests, .. }) => {
+                        Some(Item::Call { secs: took, output: shown, state, ask, tool, tests, log, exit, .. }) => {
                             *took = secs;
                             *state = if failed && !denied { State::Failed } else { State::Done };
                             if denied {
@@ -342,6 +423,8 @@ pub fn read(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool) -> Trace 
                                 *ask = Some(Ask::Approved);
                             }
                             *shown = (!denied).then(|| last_lines(&output, OUTPUT_LINES)).filter(|text| !text.trim().is_empty());
+                            *log = (!denied).then(|| last_lines(&output, LOG_LINES)).filter(|text| !text.trim().is_empty()).map(String::into_boxed_str);
+                            *exit = exit_code(&output);
                             // Read from the whole output: the shown lines are only its last.
                             *tests = (tool == "Bash" && !denied).then(|| crate::test_output::parse(&output)).flatten();
                             if tool == "WebSearch" && let Some(row) = sources_at {
@@ -452,6 +535,8 @@ pub fn read(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool) -> Trace 
                                     state: State::Running,
                                     ask: None,
                                     tests: None,
+                                    log: None,
+                                    exit: None,
                                 });
                                 // Hidden in the app (the sources say it); kept so its result
                                 // has a row.
@@ -483,7 +568,7 @@ pub fn read(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool) -> Trace 
                                 continue;
                             }
                             let description = text_of(input, "description").filter(|_| tool == "Bash").map(str::to_string);
-                            trace.items.push(Item::Call { id: id.clone(), tool, target, description, secs: None, output: None, state: State::Running, ask: None, tests: None });
+                            trace.items.push(Item::Call { id: id.clone(), tool, target, description, secs: None, output: None, state: State::Running, ask: None, tests: None, log: None, exit: None });
                             calls.insert(id, (trace.items.len() - 1, asked));
                         },
                         _ => {},
@@ -522,6 +607,8 @@ pub fn read(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool) -> Trace 
                         state: State::Running,
                         ask: Some(Ask::Waiting),
                         tests: None,
+                        log: None,
+                        exit: None,
                     });
                 }
             },
@@ -841,7 +928,7 @@ pub fn read_codex(text: &str, live: bool) -> Option<Trace> {
                             },
                             _ => (name.to_string(), String::new()),
                         };
-                        trace.items.push(Item::Call { id: id.clone(), tool, target, description: None, secs: None, output: None, state: State::Running, ask: None, tests: None });
+                        trace.items.push(Item::Call { id: id.clone(), tool, target, description: None, secs: None, output: None, state: State::Running, ask: None, tests: None, log: None, exit: None });
                         calls.insert(id, (trace.items.len() - 1, asked));
                     },
                     Some("function_call_output" | "custom_tool_call_output") => {
@@ -851,10 +938,12 @@ pub fn read_codex(text: &str, live: bool) -> Option<Trace> {
                         let (output, exit, took) = codex_output(payload.get("output").unwrap_or(&Value::Null));
                         let failed = exit.is_some_and(|code| code != 0);
                         match trace.items.get_mut(row) {
-                            Some(Item::Call { secs, output: shown, state, tool, tests, .. }) => {
+                            Some(Item::Call { secs, output: shown, state, tool, tests, log, exit: code, .. }) => {
                                 *secs = took.or(at.map(|at| at.saturating_sub(asked_at)));
                                 *state = if failed { State::Failed } else { State::Done };
                                 *shown = Some(last_lines(&output, OUTPUT_LINES)).filter(|text| !text.trim().is_empty());
+                                *log = Some(last_lines(&output, LOG_LINES)).filter(|text| !text.trim().is_empty()).map(String::into_boxed_str);
+                                *code = exit.and_then(|code| i32::try_from(code).ok());
                                 *tests = (tool == "Bash").then(|| crate::test_output::parse(&output)).flatten();
                             },
                             Some(Item::Files { state, .. }) => {
@@ -942,6 +1031,11 @@ fn result_text(content: &Value) -> String {
         Value::Array(parts) => parts.iter().filter_map(|part| part.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join("\n"),
         _ => String::new(),
     }
+}
+
+/// The exit code a Claude Code result starts with (`Exit code 127`), when it does.
+fn exit_code(output: &str) -> Option<i32> {
+    output.lines().next()?.strip_prefix("Exit code")?.trim_start_matches(':').trim().parse().ok()
 }
 
 /// The last `n` lines of `text`, without trailing blank lines.
@@ -1085,6 +1179,39 @@ mod tests {
         assert_eq!(trace.items[0].state(), State::Failed);
         assert!(trace.items[0].open(), "failed work stays open");
         assert_eq!(trace.commands(), 1);
+    }
+
+    #[test]
+    fn copy_log_has_the_whole_command_output_and_exit_code() {
+        let long = "pnpm --filter @acme/checkout-service run test:integration -- --reporter=verbose --coverage --bail --maxWorkers=4 --testPathPattern=refunds";
+        let out: Vec<String> = (1..=30).map(|n| format!("line {n}")).collect();
+        let text = lines(&[
+            prompt(0, "go"),
+            bash(2, "t1", long),
+            result(5, "t1", &format!("Exit code 1\n{}", out.join("\n")), true),
+            bash(6, "t2", "true"),
+            result(7, "t2", "", false),
+        ]);
+        let trace = read(&text, &[], false);
+        let Item::Call { exit, output, log, .. } = &trace.items[0] else { panic!() };
+        assert_eq!(*exit, Some(1));
+        assert_eq!(output.as_deref().unwrap().lines().count(), OUTPUT_LINES, "the row keeps its last lines");
+        assert_eq!(log.as_deref().unwrap().lines().count(), 31, "the log keeps all of them");
+        let step = trace.items[0].log();
+        assert!(step.starts_with(&format!("$ {long}\nExit code 1\nline 1\n")), "{step}");
+        assert!(step.contains("line 30\n[failed in 3s]"), "{step}");
+        assert_eq!(trace.items[1].log(), "$ true\n(no output)\n[done in 1s]");
+        let all = trace.log();
+        assert!(all.contains(&step) && all.contains("$ true\n(no output)"), "{all}");
+        assert!(all.starts_with("Started: "), "{all}");
+    }
+
+    #[test]
+    fn a_failed_command_with_no_output_still_has_something_to_show() {
+        let text = lines(&[bash(0, "t1", "false"), result(1, "t1", "", true)]);
+        let trace = read(&text, &[], false);
+        assert!(trace.items[0].open() && trace.items[0].has_more());
+        assert_eq!(trace.items[0].log(), "$ false\n(no output)\n[failed in 1s]");
     }
 
     #[test]

@@ -53,6 +53,8 @@ screenshot = ["gpui/test-support", "gpui_platform/test-support"]
 
 [dev-dependencies]
 tempfile = "3"
+# TestAppContext, to click a button and read the clipboard.
+gpui = { workspace = true, features = ["test-support"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # The fox in the menu bar (status_item.rs); its clicks reach the app through a channel.

@@ -263,7 +263,13 @@ pub fn run(args: &[String], stdin: impl Read) -> Result<HookOutput, String> {
 /// Records the agent's conversation id in `session`, unless that is the one it has: the id a
 /// session cut off with the host resumes.
 fn note_conversation(session: &Path, id: &str) -> Result<(), String> {
-    if id.is_empty() || session::conversation(&session::read(session).unwrap_or_default()).as_deref() == Some(id) {
+    if !loomfox_core::agents::valid_conversation_id(id) {
+        if !id.is_empty() {
+            eprintln!("loomfox: ignoring a conversation id that isn't a plain token");
+        }
+        return Ok(());
+    }
+    if session::conversation(&session::read(session).unwrap_or_default()).as_deref() == Some(id) {
         return Ok(());
     }
     session::append(session, SessionEvent::Conversation { id: id.to_string() }).map_err(|error| format!("{}: {error}", session.display()))
