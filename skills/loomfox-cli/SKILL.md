@@ -119,6 +119,19 @@ loomfox task say KTS-5 --project website "The run wasn't cut off: I finished the
 Only answer. Don't move the task (a task in review stays in review) or change its work unless
 they ask you to. `task say` writes as the bot your session runs as (`LOOMFOX_FOX`).
 
+If they ask you to change the task itself (its title, description or format), edit it with
+`task edit`, then say what you changed with `task say`:
+
+```sh
+loomfox task edit KTS-5 --project website --body-file better.md      # replace the description
+loomfox task edit KTS-5 --project website --append "Also: cancellations."   # add to its end
+loomfox task edit KTS-5 --project website --title "Newsletter signup in the footer"
+loomfox task say KTS-5 --project website "Reformatted the description as a checklist."
+```
+
+`--body` takes the markdown itself, `--body-file` a file (`-` for stdin). `task edit` keeps the
+task's status and everything else, and shows in the chat as "you updated the description".
+
 ## Browsing the web
 
 Any Loomfox agent session can use the Loomfox browser (the app must be open). A bot's session

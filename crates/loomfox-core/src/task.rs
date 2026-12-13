@@ -505,7 +505,12 @@ pub fn create(project: &Project, new: &NewTask) -> Result<Task, String> {
 /// Changes a task's stored fields: re-reads its file, applies `change`, writes it back. A
 /// folder from before tasks gets a file first (taking it over, so it keeps its folder).
 fn update(project: &Project, task: &Task, change: impl FnOnce(&mut Meta)) -> Result<Task, String> {
-    let (n, stem, file, mut meta, body) = match &task.file {
+    update_with_body(project, task, |meta, _| change(meta))
+}
+
+/// [`update`], where `change` may also rewrite the description.
+fn update_with_body(project: &Project, task: &Task, change: impl FnOnce(&mut Meta, &mut String)) -> Result<Task, String> {
+    let (n, stem, file, mut meta, mut body) = match &task.file {
         Some(file) => {
             let (meta, body) = crate::read_regular(file)
                 .as_deref()
@@ -534,7 +539,7 @@ fn update(project: &Project, task: &Task, change: impl FnOnce(&mut Meta)) -> Res
         },
     };
     let (status, fox) = (meta.status, meta.fox.clone());
-    change(&mut meta);
+    change(&mut meta, &mut body);
     meta.updated = time::now();
     crate::write_atomic(&file, render(&meta, &body)?.as_bytes())
         .map_err(|error| format!("{}: {error}", file.display()))?;
@@ -739,6 +744,92 @@ pub fn set_blocked(project: &Project, task: &Task, blocked: Option<Blocked>) -> 
 /// Sets the company goal the task serves.
 pub fn set_goal(project: &Project, task: &Task, goal: Option<u32>) -> Result<Task, String> {
     update(project, task, |meta| meta.goal = goal)
+}
+
+/// One change to a task's own details (its title or description), kept so the chat can show
+/// what it was before.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Edit {
+    /// When it was made; the same as its activity line's.
+    pub ts: String,
+    /// A fox id, or GOD.
+    pub by: String,
+    /// `title` or `description`.
+    pub field: String,
+    pub before: String,
+    pub after: String,
+}
+
+/// `tasks/{stem}.edits.jsonl`: the task's detail changes, oldest first.
+pub fn edits_file(project: &Project, task: &Task) -> PathBuf {
+    tasks_dir(project).join(format!("{}.edits.jsonl", task.stem))
+}
+
+/// The task's detail changes, oldest first.
+pub fn edits(project: &Project, task: &Task) -> Vec<Edit> {
+    if task.file.is_none() {
+        return Vec::new();
+    }
+    crate::read_regular(&edits_file(project, task))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+/// Changes the task's title and/or description, as `by` (a fox id or GOD): `body` replaces the
+/// description, `append` adds to its end. The other fields stay and the status never moves. What
+/// changed is kept in [`edits`] and told in the activity log ("Mira updated the description").
+/// Nothing is written when nothing differs.
+pub fn edit(project: &Project, task: &Task, title: Option<&str>, body: Option<&str>, append: Option<&str>, by: &str) -> Result<Task, String> {
+    let title = title.map(str::trim);
+    if title == Some("") {
+        return Err("Give the task a title.".into());
+    }
+    if title.is_none() && body.is_none() && append.is_none() {
+        return Err("Say what to change: --title, --body, --body-file or --append.".into());
+    }
+    let (before_title, before_body) = (task.title.clone(), task.body.trim().to_string());
+    let mut after_body = body.map(|body| body.trim().to_string()).unwrap_or_else(|| before_body.clone());
+    if let Some(append) = append.map(str::trim).filter(|append| !append.is_empty()) {
+        after_body = if after_body.is_empty() { append.to_string() } else { format!("{after_body}\n\n{append}") };
+    }
+    let after_title = title.map(str::to_string).unwrap_or_else(|| before_title.clone());
+    let (title_changed, body_changed) = (after_title != before_title, after_body != before_body);
+    if !title_changed && !body_changed {
+        return Ok(task.clone());
+    }
+    let updated = update_with_body(project, task, |meta, text| {
+        meta.title = after_title.clone();
+        *text = after_body.clone();
+    })?;
+    let ts = time::now();
+    let mut made = Vec::new();
+    if title_changed {
+        made.push(Edit { ts: ts.clone(), by: by.to_string(), field: "title".into(), before: before_title, after: after_title });
+    }
+    if body_changed {
+        made.push(Edit { ts: ts.clone(), by: by.to_string(), field: "description".into(), before: before_body, after: after_body });
+    }
+    let path = edits_file(project, &updated);
+    for each in &made {
+        let mut line = serde_json::to_string(each).map_err(|error| error.to_string())?;
+        line.push('\n');
+        crate::fs::append_line(&path, line.as_bytes()).map_err(|error| format!("{}: {error}", path.display()))?;
+    }
+    if let Some(company) = company_of(project) {
+        let detail = match (title_changed, body_changed) {
+            (true, true) => "title and description",
+            (true, false) => "title",
+            _ => "description",
+        };
+        let id = updated.id.clone().or_else(|| updated.n.map(|n| n.to_string()));
+        let mut event = activity::Event::new(activity::verb::EDITED).task(id, &updated.title).fox(updated.fox.as_deref()).detail(detail);
+        event.by = by.to_string();
+        event.ts = ts;
+        activity::append(&company, &event);
+    }
+    Ok(updated)
 }
 
 /// A message on a task: from you or a worker, in the task's chat.
@@ -1073,6 +1164,7 @@ pub(crate) mod tests {
     }
 
     use super::*;
+    const GOD_ID: &str = crate::fox::GOD;
     use crate::project::{NewProject, Source, create_project};
 
     pub(crate) fn setup() -> (tempfile::TempDir, Project) {
@@ -1098,6 +1190,36 @@ pub(crate) mod tests {
 
     fn tasks(project: &Project) -> Vec<Task> {
         list(project, &[], &|fox| fox.to_string())
+    }
+
+    #[test]
+    fn editing_a_task_keeps_its_other_fields_and_tells_the_activity_log() {
+        let (_dir, project) = setup();
+        let company = company_of(&project).unwrap();
+        let made = create(&project, &NewTask { title: "Old title".into(), body: "First line.".into(), fox: Some("mira".into()), goal: Some(2), ..NewTask::default() }).unwrap();
+        let made = set_labels(&project, &made, &["ui".to_string()]).unwrap();
+        let made = set_status(&project, &made, TaskStatus::Review).unwrap();
+        let edited = edit(&project, &made, None, Some("# Better\n\nFormatted."), None, "mira").unwrap();
+        assert_eq!((edited.body.as_str(), edited.title.as_str()), ("# Better\n\nFormatted.", "Old title"));
+        assert_eq!((edited.status, edited.fox.as_deref(), edited.goal, edited.labels.clone()), (TaskStatus::Review, Some("mira"), Some(2), vec!["ui".to_string()]));
+        let again = get(&project, &[], &made.key).unwrap();
+        assert_eq!(again.body, "# Better\n\nFormatted.");
+        assert_eq!(again.id, made.id);
+        let appended = edit(&project, &again, Some("New title"), None, Some("More."), GOD_ID).unwrap();
+        assert_eq!((appended.title.as_str(), appended.body.as_str()), ("New title", "# Better\n\nFormatted.\n\nMore."));
+        let kept = edits(&project, &appended);
+        assert_eq!(kept.iter().map(|each| (each.by.as_str(), each.field.as_str())).collect::<Vec<_>>(), vec![("mira", "description"), ("GOD", "title"), ("GOD", "description")]);
+        assert_eq!((kept[0].before.as_str(), kept[0].after.as_str()), ("First line.", "# Better\n\nFormatted."));
+        let events = crate::activity::recent(&company, 2);
+        assert_eq!(events[0].verb, "edited");
+        assert_eq!((events[0].by.as_str(), events[0].detail.as_deref()), ("GOD", Some("title and description")));
+        assert_eq!((events[1].by.as_str(), events[1].detail.as_deref(), events[1].ts.as_str()), ("mira", Some("description"), kept[0].ts.as_str()));
+        // Nothing differs: nothing is written or told.
+        let same = edit(&project, &appended, Some("New title"), None, None, GOD_ID).unwrap();
+        assert_eq!(same, appended);
+        assert_eq!(crate::activity::recent(&company, 10).iter().filter(|event| event.verb == "edited").count(), 2);
+        assert!(edit(&project, &appended, Some("  "), None, None, GOD_ID).is_err());
+        assert!(edit(&project, &appended, None, None, None, GOD_ID).is_err());
     }
 
     #[test]

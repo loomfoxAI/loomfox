@@ -63,6 +63,8 @@ pub(in crate::shell) struct TaskPageData {
     pub project_id: String,
     pub task: Task,
     pub chat: Vec<Message>,
+    /// Changes to its title and description, oldest first, for "See change".
+    pub detail_edits: Vec<task::Edit>,
     pub runs: Vec<Run>,
     /// Its sub-tasks' runs, for the total with sub-tasks.
     pub child_runs: Vec<Run>,
@@ -128,6 +130,8 @@ pub(in crate::shell) struct TaskPageUi {
     /// Request changes: the note for its bot, being typed (Enter sends it back).
     pub send_back: Option<(Entity<TextInput>, gpui::Subscription)>,
     pub notice: Option<String>,
+    /// The edit line ("Mira updated the description", by its time) whose change is open.
+    pub change_open: Option<String>,
     /// The message you last sent from the chat, while the line under the composer tells of it.
     pub sent: Option<TaskSent>,
     pub focus: FocusHandle,
@@ -162,6 +166,7 @@ impl TaskPageUi {
             block: None,
             send_back: None,
             notice: None,
+            change_open: None,
             sent: None,
             files: Vec::new(),
             focus: cx.focus_handle(),
@@ -411,6 +416,102 @@ fn card_head(title: &str, count: Option<String>, theme: &Theme) -> gpui::Div {
 }
 
 /// The panel's This task line after the dollars: "· 3 runs · 11m" (no time before a run).
+/// What the page re-reads while it is shown (see [`Shell::refresh_task_chat`]).
+struct LiveRead {
+    task: Task,
+    chat: Vec<Message>,
+    edits: Vec<task::Edit>,
+    runs: Vec<Run>,
+    target: (String, String),
+}
+
+/// The task as its file now has it, with its chat, its detail changes and its runs. A task that
+/// can't be read for a moment (mid-write elsewhere) keeps what is shown.
+fn read_live(
+    project_path: &std::path::Path,
+    company_path: &std::path::Path,
+    foxes: &[String],
+    shown: &Task,
+    project_id: &str,
+    key: &str,
+) -> LiveRead {
+    let project = loomfox_core::Project::open(project_path.to_path_buf());
+    LiveRead {
+        task: task::get(&project, foxes, key).unwrap_or_else(|_| shown.clone()),
+        chat: task::chat(&project, shown),
+        edits: task::edits(&project, shown),
+        runs: loomfox_core::usage::task_runs(company_path, project_id, key),
+        target: (project_id.to_string(), key.to_string()),
+    }
+}
+
+/// A change as lines: `-` for what went, `+` for what came, ` ` for what stayed, by the longest
+/// run of lines both have.
+fn line_diff(before: &str, after: &str) -> Vec<(char, String)> {
+    let (a, b): (Vec<&str>, Vec<&str>) = (before.lines().collect(), after.lines().collect());
+    let mut same = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+    for i in (0..a.len()).rev() {
+        for j in (0..b.len()).rev() {
+            same[i][j] = if a[i] == b[j] { same[i + 1][j + 1] + 1 } else { same[i + 1][j].max(same[i][j + 1]) };
+        }
+    }
+    let (mut i, mut j, mut out) = (0, 0, Vec::new());
+    while i < a.len() || j < b.len() {
+        if i < a.len() && j < b.len() && a[i] == b[j] {
+            out.push((' ', a[i].to_string()));
+            (i, j) = (i + 1, j + 1);
+        } else if i < a.len() && (j == b.len() || same[i + 1][j] >= same[i][j + 1]) {
+            out.push(('-', a[i].to_string()));
+            i += 1;
+        } else {
+            out.push(('+', b[j].to_string()));
+            j += 1;
+        }
+    }
+    out
+}
+
+/// How many lines of a change "See change" shows.
+const CHANGE_LINES: usize = 80;
+
+/// What a bot changed in the task, as the lines that went and came.
+fn change_view(changes: &[&task::Edit], ix: usize, mono: &SharedString, theme: &Theme) -> AnyElement {
+    use crate::shell::organisms::diff_view::{added_bg, added_fg, removed_bg, removed_fg};
+    div()
+        .id(("tp-change", ix))
+        .flex()
+        .flex_col()
+        .gap_2()
+        .children(changes.iter().map(|edit| {
+            let lines = line_diff(&edit.before, &edit.after);
+            let more = lines.len().saturating_sub(CHANGE_LINES);
+            div()
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(theme.border)
+                .py_1()
+                .font_family(mono.clone())
+                .text_xs()
+                .children(lines.into_iter().take(CHANGE_LINES).map(|(mark, text)| {
+                    let (bg, fg) = match mark {
+                        '+' => (Some(added_bg()), added_fg()),
+                        '-' => (Some(removed_bg()), removed_fg()),
+                        _ => (None, theme.muted_foreground),
+                    };
+                    div()
+                        .flex()
+                        .gap_2()
+                        .px_2()
+                        .text_color(fg)
+                        .when_some(bg, |this, bg| this.bg(bg))
+                        .child(div().flex_none().w(px(10.0)).child(mark.to_string()))
+                        .child(div().min_w_0().flex_1().child(if text.is_empty() { " ".to_string() } else { text }))
+                }))
+                .when(more > 0, |this| this.child(div().px_2().text_color(theme.muted_foreground).child(format!("… {more} more lines"))))
+        }))
+        .into_any_element()
+}
+
 fn spend_line(runs: usize, runtime: u64) -> String {
     let runs = crate::shell::templates::companies::plural(runs, "run", "runs");
     if runtime == 0 { format!("· {runs}") } else { format!("· {runs} · {}", duration(runtime)) }
@@ -798,6 +899,7 @@ impl Shell {
             let project = loomfox_core::Project::open(project_path);
             let task = task::get(&project, &foxes, &key)?;
             let chat = task::chat(&project, &task);
+            let detail_edits = task::edits(&project, &task);
             let runs = loomfox_core::usage::task_runs(&company_path, &project_id, &key);
             let steps = loomfox_core::browser::task_steps(&company_path, &project_id, &key);
             // A task of yours browses under your rules.
@@ -868,6 +970,7 @@ impl Shell {
                 edits,
                 task,
                 chat,
+                detail_edits,
                 runs,
                 child_runs,
                 overlaps,
@@ -925,27 +1028,26 @@ impl Shell {
         .detach();
     }
 
-    /// The chat and the task's runs, read again on every refresh while the page is shown: a bot's
-    /// answer (`loomfox task say`) and the run woken with your message arrive from their own
+    /// The task itself (its title, description and properties), its chat and runs, read again on
+    /// every refresh while the page is shown: a bot's answer (`loomfox task say`), a change it
+    /// made (`loomfox task edit`) and the run woken with your message arrive from their own
     /// processes.
     pub(in crate::shell) fn refresh_task_chat(&mut self, cx: &mut Context<Self>) {
         let Some((project_id, key)) = self.tp.target.clone() else { return };
         let Some(data) = self.tp.data.as_ref().filter(|data| data.project_id == project_id && data.task.key == key) else { return };
-        let Some(project) = self.current_company().and_then(|company| company.projects.iter().find(|project| project.id == project_id)) else { return };
-        let (project_path, company_path, task) = (project.path.clone(), data.company.clone(), data.task.clone());
-        let read = cx.background_spawn(async move {
-            let project = loomfox_core::Project::open(project_path);
-            (task::chat(&project, &task), loomfox_core::usage::task_runs(&company_path, &project_id, &key), (project_id, key))
-        });
+        let Some(company) = self.current_company() else { return };
+        let Some(project) = company.projects.iter().find(|project| project.id == project_id) else { return };
+        let (project_path, company_path, task, foxes) = (project.path.clone(), data.company.clone(), data.task.clone(), company.foxes.clone());
+        let read = cx.background_spawn(async move { read_live(&project_path, &company_path, &foxes, &task, &project_id, &key) });
         cx.spawn(async move |this, cx| {
-            let (chat, runs, target) = read.await;
+            let live = read.await;
             let _ = this.update(cx, |this, cx| {
-                if this.tp.target.as_ref() != Some(&target) {
+                if this.tp.target.as_ref() != Some(&live.target) {
                     return;
                 }
                 let Some(data) = this.tp.data.as_mut() else { return };
-                if data.chat != chat || data.runs != runs {
-                    (data.chat, data.runs) = (chat, runs);
+                if data.task != live.task || data.chat != live.chat || data.detail_edits != live.edits || data.runs != live.runs {
+                    (data.task, data.chat, data.detail_edits, data.runs) = (live.task, live.chat, live.edits, live.runs);
                     cx.notify();
                 }
             });
@@ -2201,6 +2303,53 @@ impl Shell {
                                 .text_color(theme.muted_foreground)
                                 .child(format!("{words} · {}", ago(when, now))),
                         )
+                        .into_any_element(),
+                ));
+                continue;
+            }
+            if event.verb == verb::EDITED {
+                let what = match event.detail.as_deref() {
+                    Some("title") => "renamed the task".to_string(),
+                    Some(detail) => format!("updated the {detail}"),
+                    None => "updated the task".to_string(),
+                };
+                let changes: Vec<&task::Edit> = data.detail_edits.iter().filter(|edit| edit.ts == event.ts).collect();
+                let open = self.tp.change_open.as_deref() == Some(event.ts.as_str());
+                let at = event.ts.clone();
+                items.push((
+                    when,
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .text_xs()
+                                .font_features(crate::tokens::fonts::numeric())
+                                .text_color(theme.muted_foreground)
+                                .child(div().flex_none().size(px(6.0)).rounded_full().bg(theme.muted_foreground))
+                                .child(div().min_w_0().child(selectable_text::text(
+                                    &self.ch.select,
+                                    format!("tp-event-{ix}"),
+                                    StyledText::new(SharedString::from(format!("{} {what} · {}", name_of(&event.by), ago(when, now)))),
+                                )))
+                                .when(!changes.is_empty(), |this| {
+                                    this.child(probed(
+                                        format!("tp-see-change-{ix}"),
+                                        Button::new(("tp-see-change", ix), if open { "Hide change" } else { "See change" })
+                                            .variant(ButtonVariant::Outline)
+                                            .size(ButtonSize::Xs)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.tp.change_open = if this.tp.change_open.as_deref() == Some(at.as_str()) { None } else { Some(at.clone()) };
+                                                cx.notify();
+                                            })),
+                                    ))
+                                }),
+                        )
+                        .when(open, |this| this.child(change_view(&changes, ix, mono, theme)))
                         .into_any_element(),
                 ));
                 continue;
@@ -5314,6 +5463,47 @@ mod tests {
         // Logged long after the run started (past the spawn grace): a real interruption.
         let late = loomfox_core::activity::Event { ts: "2026-12-12T23:41:20Z".into(), ..events[1].clone() };
         assert!(!crate::data::false_interruption(&late, [&session]));
+    }
+
+    /// The open page re-reads the task file: a bot's `task edit` (here its core call, as the CLI
+    /// makes it) shows in the next read without opening the page again, and the chat has its
+    /// event with what changed.
+    #[test]
+    fn the_page_picks_up_a_task_edited_on_disk() {
+        let (_dir, _root, company, project, made) = flow_root();
+        let foxes = vec!["wren".to_string()];
+        let read = || read_live(&project.path, &company, &foxes, &made, "weekly-video", &made.key);
+        let before = read();
+        assert_eq!((before.task.title.as_str(), before.task.body.as_str()), ("Lower-thirds", ""));
+        assert!(before.edits.is_empty());
+        task::edit(&project, &made, Some("Lower-thirds, sharper"), Some("# Plan\n\n- [ ] draft"), None, "wren").unwrap();
+        let after = read();
+        assert_eq!((after.task.title.as_str(), after.task.body.as_str()), ("Lower-thirds, sharper", "# Plan\n\n- [ ] draft"));
+        assert_ne!(before.task, after.task);
+        assert_eq!(after.task.status, before.task.status);
+        // The event the chat draws and the change "See change" opens share a time.
+        let events = loomfox_core::activity::recent(&company, 5);
+        let event = events.iter().find(|event| event.verb == verb::EDITED).unwrap();
+        assert_eq!((event.by.as_str(), event.detail.as_deref()), ("wren", Some("title and description")));
+        let changes: Vec<&task::Edit> = after.edits.iter().filter(|edit| edit.ts == event.ts).collect();
+        assert_eq!(changes.iter().map(|edit| edit.field.as_str()).collect::<Vec<_>>(), vec!["title", "description"]);
+    }
+
+    #[test]
+    fn a_change_reads_as_lines_gone_and_come() {
+        let lines = line_diff("# Plan\n- one\n- two", "# Plan\n- one\n- 2\n- three");
+        assert_eq!(
+            lines,
+            vec![
+                (' ', "# Plan".to_string()),
+                (' ', "- one".to_string()),
+                ('-', "- two".to_string()),
+                ('+', "- 2".to_string()),
+                ('+', "- three".to_string())
+            ]
+        );
+        assert_eq!(line_diff("", "New."), vec![('+', "New.".to_string())]);
+        assert_eq!(line_diff("Old", "Better"), vec![('-', "Old".to_string()), ('+', "Better".to_string())]);
     }
 
     /// After Send, the line under the composer tells the truth as it happens.
