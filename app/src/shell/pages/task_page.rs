@@ -120,6 +120,8 @@ pub(in crate::shell) struct TaskPageUi {
     /// refresh while the page is shown.
     pub live: Option<(PathBuf, loomfox_core::usage::Steps)>,
     pub reply: Entity<TextInput>,
+    /// Files held in the chat box (picked, dropped or pasted), sent with the next message.
+    pub files: Vec<PathBuf>,
     pub subtask: Option<Entity<TextInput>>,
     /// Mark waiting on…: what it waits on you for, being typed.
     pub block: Option<Entity<TextInput>>,
@@ -161,6 +163,7 @@ impl TaskPageUi {
             send_back: None,
             notice: None,
             sent: None,
+            files: Vec::new(),
             focus: cx.focus_handle(),
         }
     }
@@ -357,6 +360,27 @@ fn sent_line(name: &str, sent: &TaskSent, chat: &[Message], runs: &[Run], now: u
         (Some(reached), _) => reached.clone(),
         (None, _) => format!("Reaching {name}…"),
     }
+}
+
+/// Copies `held` into the task's files folder (named so a message can name them) and gives the
+/// message with their names after what was typed, and their saved paths.
+fn save_attachments(project: &loomfox_core::Project, task: &Task, typed: &str, held: &[PathBuf]) -> Result<(String, Vec<PathBuf>), String> {
+    if held.is_empty() {
+        return Ok((typed.to_string(), Vec::new()));
+    }
+    let dir = task::files_dir(project, task);
+    let names = crate::shell::molecules::attachments::attach_into(&dir, held)?;
+    let gap = if typed.is_empty() { "" } else { "\n" };
+    let paths = names.iter().map(|name| dir.join(name)).collect();
+    Ok((format!("{typed}{gap}{}", names.join(" ")), paths))
+}
+
+/// `text` for a session that has no other way to learn where attachments are: with their paths.
+fn with_paths(text: &str, paths: &[PathBuf]) -> String {
+    if paths.is_empty() {
+        return text.to_string();
+    }
+    format!("{text}\n(Attached: {})", paths.iter().map(|path| path.display().to_string()).collect::<Vec<_>>().join(", "))
 }
 
 /// Whether a question a session waits on may get your chat message typed in as its answer: a
@@ -1993,8 +2017,15 @@ impl Shell {
                 _ => None,
             });
         let row_owns = |file: &std::path::PathBuf| working_file.as_ref() == Some(file);
+        // What a message names that you attached, in the task's files folder.
+        let files_dir = company.projects.iter().find(|project| project.id == data.project_id).map(|project| task::files_dir(&loomfox_core::Project::open(project.path.clone()), task));
         for (n, message) in data.chat.iter().enumerate() {
             let when = loomfox_core::time::parse_rfc3339(&message.ts).unwrap_or(0);
+            let named: Vec<PathBuf> = files_dir
+                .iter()
+                .flat_map(|dir| crate::shell::molecules::attachments::file_words(&message.text).into_iter().map(|word| dir.join(word)))
+                .filter(|path| path.is_file())
+                .collect();
             items.push((
                 when,
                 div()
@@ -2020,7 +2051,8 @@ impl Shell {
                                     ))
                                     .child(div().text_xs().font_features(crate::tokens::fonts::numeric()).text_color(gpui::rgb(0x6f6e72)).child(ago(when, now))),
                             )
-                            .child(div().text_sm().line_height(px(21.0)).child(self.chat_text(&format!("tp-msg-{n}"), &message.text, Some(company), theme, cx))),
+                            .child(div().text_sm().line_height(px(21.0)).child(self.chat_text(&format!("tp-msg-{n}"), &message.text, Some(company), theme, cx)))
+                            .when(!named.is_empty(), |this| this.child(self.message_files(n, &named, theme, cx))),
                     )
                     .into_any_element(),
             ));
@@ -2448,17 +2480,55 @@ impl Shell {
             .text_sm()
             // ↵ and ⌘↵ send, ⇧↵ breaks the line, as in a channel; an IME's Return is its own.
             .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                if this.tp.reply.read(cx).is_focused(window) && crate::ui::input::sends_message(&event.keystroke, this.tp.reply.read(cx).is_composing()) {
-                    cx.stop_propagation();
-                    this.send_task_reply(cx);
+                use crate::shell::molecules::attachments::{self, BoxKey};
+                let (composing, focused) = (this.tp.reply.read(cx).is_composing(), this.tp.reply.read(cx).is_focused(window));
+                match attachments::box_key(&event.keystroke, composing, focused, event.keystroke.modifiers.secondary(cx)) {
+                    Some(BoxKey::Send) => {
+                        cx.stop_propagation();
+                        this.send_task_reply(window, cx);
+                    },
+                    Some(BoxKey::PastePicture) => match attachments::clipboard_picture(cx) {
+                        None => {},
+                        Some(picture) => {
+                            cx.stop_propagation();
+                            match picture {
+                                Ok(path) => this.hold_files(vec![path], cx),
+                                Err(error) => this.co.error = Some(error),
+                            }
+                            cx.notify();
+                        },
+                    },
+                    Some(BoxKey::Leave) => {
+                        cx.stop_propagation();
+                        window.blur(cx);
+                    },
+                    None => {},
                 }
             }))
+            // Files dropped on the box attach as + does.
+            .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, _, cx| this.hold_files(paths.paths().to_vec(), cx)))
+            .drag_over::<gpui::ExternalPaths>(|style, _, _, _| style.border_color(brand::fox_orange()))
+            .when(!self.tp.files.is_empty(), |this| this.child(self.held_files(theme, cx)))
             .child(probed("tp-reply", self.tp.reply.clone()))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
+                    .child(probed(
+                        "tp-attach",
+                        div()
+                            .id("tp-attach")
+                            .flex_none()
+                            .px_1()
+                            .rounded_sm()
+                            .text_sm()
+                            .cursor_pointer()
+                            .text_color(theme.muted_foreground)
+                            .hover(|this| this.text_color(theme.foreground).bg(theme.accent))
+                            .child("+")
+                            .on_click(cx.listener(|this, _, _, cx| this.pick_files(cx))),
+                    ))
                     .child(menu)
                     // One line at a time: what your last message did, else what the next one will.
                     .child(match sent {
@@ -2468,9 +2538,114 @@ impl Shell {
                     .child(div().flex_1())
                     .child(probed(
                         "tp-send",
-                        crate::shell::pages::onboarding::pill_button("tp-send", "Send".into(), false, cx.listener(|this, _, _, cx| this.send_task_reply(cx))),
+                        crate::shell::pages::onboarding::pill_button("tp-send", "Send".into(), false, cx.listener(|this, _, window, cx| this.send_task_reply(window, cx))),
                     )),
             )
+            .into_any_element()
+    }
+
+    /// The files a chat message names: pictures as pictures, other files as chips that show
+    /// the file in its folder.
+    fn message_files(&self, n: usize, named: &[PathBuf], theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        use crate::shell::molecules::attachments::is_image;
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .mt_1()
+            .children(named.iter().enumerate().map(|(k, path)| {
+                let shown = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+                let key = format!("tp-msg-file-{n}-{k}");
+                let path = path.clone();
+                let tile = if is_image(&path) {
+                    div()
+                        .w(px(160.0))
+                        .h(px(120.0))
+                        .rounded_lg()
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(theme.border)
+                        .child(gpui::img(path.clone()).size_full().object_fit(gpui::ObjectFit::Cover))
+                } else {
+                    div().px_2().py_0p5().rounded_md().border_1().border_color(theme.border).bg(brand::panel_raised()).text_xs().child(shown)
+                };
+                probed(
+                    key.clone(),
+                    div().id(SharedString::from(key)).cursor_pointer().child(tile).on_click(cx.listener(move |_, _, _, cx| {
+                        cx.stop_propagation();
+                        crate::shell::organisms::projects::reveal(&path);
+                    })),
+                )
+            }))
+            .into_any_element()
+    }
+
+    /// Holds `paths` in the chat box, each once.
+    fn hold_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        crate::shell::molecules::attachments::add_unique(&mut self.tp.files, paths);
+        cx.notify();
+    }
+
+    /// + in the chat box: pick files to send with the message.
+    fn pick_files(&mut self, cx: &mut Context<Self>) {
+        #[cfg(feature = "screenshot")]
+        if let Some(paths) = std::env::var_os("LOOMFOX_PICK_FILES") {
+            self.hold_files(std::env::split_paths(&paths).filter(|path| !path.as_os_str().is_empty()).collect(), cx);
+            return;
+        }
+        let paths = cx.prompt_for_paths(gpui::PathPromptOptions { files: true, directories: false, multiple: true, prompt: Some("Attach".into()) });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else { return };
+            let _ = this.update(cx, |this, cx| this.hold_files(paths, cx));
+        })
+        .detach();
+    }
+
+    /// What the chat box holds, before send: a chip per file with ✕ to take it out.
+    fn held_files(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .children(self.tp.files.iter().enumerate().map(|(ix, file)| {
+                let name = file.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+                probed(
+                    format!("tp-file-{ix}"),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .max_w(px(260.0))
+                        .pl_2()
+                        .pr_1()
+                        .py_1()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.background)
+                        .text_xs()
+                        .child(div().min_w_0().truncate().child(name))
+                        .child(
+                            div()
+                                .id(("tp-file-remove", ix))
+                                .flex_none()
+                                .size(px(18.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_full()
+                                .cursor_pointer()
+                                .hover(|this| this.bg(theme.accent))
+                                .child(icon(crate::tokens::icons::X).size(px(12.0)).text_color(theme.muted_foreground))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if ix < this.tp.files.len() {
+                                        this.tp.files.remove(ix);
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            }))
             .into_any_element()
     }
 
@@ -2484,9 +2659,9 @@ impl Shell {
 
     /// Send: the message goes in the task's chat; a different worker picked takes the task; a
     /// task waiting on you gets the reply typed into its session, which unblocks it.
-    fn send_task_reply(&mut self, cx: &mut Context<Self>) {
-        let text = self.tp.reply.read(cx).text().trim().to_string();
-        if text.is_empty() {
+    fn send_task_reply(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let typed = self.tp.reply.read(cx).text().trim().to_string();
+        if typed.is_empty() && self.tp.files.is_empty() {
             return;
         }
         let Some(data) = &self.tp.data else { return };
@@ -2504,6 +2679,18 @@ impl Shell {
         // permission, trust or choice prompt included) gets the message as mail.
         let answering = run.filter(|run| run.needs_you && matches!(&run.state, TaskState::NeedsYou { question, .. } if may_type_answer(question)));
         let company_path = company.path.clone();
+        // Attached files go into the task's folder and the message names them, so the chat
+        // shows them and the bot, given their paths, can open them.
+        let held = self.tp.files.clone();
+        let saved = match save_attachments(&project, &task, &typed, &held) {
+            Ok(saved) => saved,
+            Err(error) => {
+                self.co.error = Some(error);
+                cx.notify();
+                return;
+            },
+        };
+        let (text, paths) = (saved.0, saved.1);
         let result = (|| -> Result<Option<(loomfox_core::Company, loomfox_core::decided::Reach)>, String> {
             // A different bot picked takes the task first, so the message goes to them.
             let task = match &to {
@@ -2515,7 +2702,7 @@ impl Shell {
                 None
             } else {
                 let company = loomfox_core::Company::open(&company_path).ok_or("The company is gone.")?;
-                let reach = loomfox_core::decided::task_message(&company, &project, &task, &text, &crate::shell::live_session_files())?;
+                let reach = loomfox_core::decided::task_message(&company, &project, &task, &text, &paths, &crate::shell::live_session_files())?;
                 Some((company, reach))
             };
             // A reply is the answer it waited on.
@@ -2527,9 +2714,10 @@ impl Shell {
         match result {
             Ok(reach) => {
                 self.tp.reply.update(cx, |input, cx| input.prefill("", cx));
+                self.tp.files.clear();
                 self.tp.reply_to = None;
                 self.co.error = None;
-                self.tp.notice = answering.map(|run| deliver_answer(&run, &text));
+                self.tp.notice = answering.map(|run| deliver_answer(&run, &with_paths(&text, &paths)));
                 if let Some((company, reach)) = reach.filter(|(_, reach)| reach.fox.is_some()) {
                     let fox = reach.fox.clone().unwrap_or_default();
                     let fox_id = fox.clone();
@@ -4683,6 +4871,25 @@ mod tests {
         assert_eq!(said, [(GOD.to_string(), "Use the brand font.".to_string())]);
         let events = loomfox_core::activity::recent(&company, 1);
         assert_eq!((events[0].verb.as_str(), events[0].task.as_deref()), (verb::STARTED, made.id.as_deref()));
+    }
+
+    /// Attached files are copied into the task's folder, the message names them after what was
+    /// typed, and their saved paths are what the bot is given.
+    #[test]
+    fn attachments_are_saved_into_the_task_and_named_in_the_message() {
+        let (dir, project, _company, made) = review_task();
+        let from = dir.path().join("Mock up (1).png");
+        std::fs::write(&from, b"png").unwrap();
+        assert_eq!(save_attachments(&project, &made, "Use this", &[]).unwrap(), ("Use this".to_string(), Vec::new()));
+        let (text, paths) = save_attachments(&project, &made, "Use this", std::slice::from_ref(&from)).unwrap();
+        assert_eq!(text, "Use this\nMock-up-1.png");
+        assert_eq!(paths, [task::files_dir(&project, &made).join("Mock-up-1.png")]);
+        assert_eq!(std::fs::read(&paths[0]).unwrap(), b"png");
+        // Nothing typed: the names alone are the message, and a message that names a file there shows it.
+        assert_eq!(save_attachments(&project, &made, "", &[from]).unwrap().0, "Mock-up-1-2.png");
+        assert_eq!(crate::shell::molecules::attachments::file_words(&text), ["Mock-up-1.png"]);
+        assert_eq!(with_paths("Hi", &paths), format!("Hi\n(Attached: {})", paths[0].display()));
+        assert_eq!(with_paths("Hi", &[]), "Hi");
     }
 
     #[test]

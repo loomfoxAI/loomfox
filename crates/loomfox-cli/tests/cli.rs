@@ -2896,7 +2896,7 @@ fn send_in_task_chat(env: &Env, id: &str, text: &str, spec: loomfox_agents::cata
     let task = loomfox_core::task::get(&project, &["ren".into(), "kit".into(), "sora".into()], id).unwrap();
     let host = loomfox_host::client::Host::connect(&env.host).unwrap();
     let live = loomfox_host::summon::live_files(&host);
-    let reach = loomfox_core::decided::task_message(&company, &project, &task, text, &live).unwrap();
+    let reach = loomfox_core::decided::task_message(&company, &project, &task, text, &[], &live).unwrap();
     assert_eq!(reach.fox.as_deref(), Some("ren"));
     let reached = loomfox_host::decided::reach(|| Ok(host.clone()), Some(&env.host), &env.home.join(".claude.json"), &company, reach, |_| Ok(spec.clone()));
     host.close();
@@ -3014,7 +3014,7 @@ while read -r line; do printf '%s\n' "$line" >> "$LOOMFOX_SESSION.typed"; done
     let task = loomfox_core::task::get(&project, &["ren".into()], &id).unwrap();
     let host = loomfox_host::client::Host::connect(&env.host).unwrap();
     let live = loomfox_host::summon::live_files(&host);
-    let reach = loomfox_core::decided::task_message(&company, &project, &task, "Where is the analysis?", &live).unwrap();
+    let reach = loomfox_core::decided::task_message(&company, &project, &task, "Where is the analysis?", &[], &live).unwrap();
     assert!(reach.runs.is_empty(), "not given to Ren's other session: {:?}", reach.runs);
     let wake = reach.wake.clone().expect("a run of the task is woken");
     assert_eq!(wake.task.as_ref().map(|task| task.key.clone()), Some(task.key.clone()));
@@ -3047,6 +3047,28 @@ exec sleep 60
     let typed = std::fs::read_to_string(other_file.with_extension("jsonl.typed")).unwrap_or_default();
     assert!(!typed.contains("wrote in the chat"), "typed into Ren's other session: {typed}");
     assert_eq!(env.json(&["task", "show", &id])["status"], "review", "answering never reopens the task");
+}
+
+/// An attachment in a task chat message reaches the bot as its saved path, in the prompt of the
+/// run woken with it, so the bot can open the file; the chat keeps the name.
+#[cfg(unix)]
+#[test]
+fn a_task_chat_attachment_reaches_the_bot_as_a_saved_path() {
+    let env = Env::new();
+    env.booking();
+    let made = env.json(&["task", "create", "--project", "booking", "--title", "Slots cache", "--fox", "ren"]);
+    let id = made["id"].as_str().unwrap().to_string();
+    let company = loomfox_core::Company::open(&env.company()).unwrap();
+    let project = loomfox_core::Project::open(env.company().join("projects/booking"));
+    let task = loomfox_core::task::get(&project, &["ren".into()], &id).unwrap();
+    let saved = loomfox_core::task::files_dir(&project, &task).join("mockup.png");
+    std::fs::create_dir_all(saved.parent().unwrap()).unwrap();
+    std::fs::write(&saved, b"png").unwrap();
+    let reach = loomfox_core::decided::task_message(&company, &project, &task, "Use this look\nmockup.png", std::slice::from_ref(&saved), &[]).unwrap();
+    let wake = reach.wake.expect("a run is woken with it");
+    assert!(wake.prompt.contains(&saved.display().to_string()), "the bot's prompt names the saved file: {}", wake.prompt);
+    let chat = loomfox_core::task::chat(&project, &task);
+    assert_eq!(chat.last().unwrap().text, "Use this look\nmockup.png");
 }
 
 /// Delivery never types into a trust prompt: a bot's live run that hasn't said anything yet (its

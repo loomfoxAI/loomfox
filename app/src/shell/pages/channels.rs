@@ -21,6 +21,7 @@ use loomfox_host::summon::{self, Woken};
 use crate::shell::Shell;
 use crate::shell::atoms::changes;
 use crate::shell::atoms::glyphs::Glyph;
+use crate::shell::molecules::attachments::{self, BoxKey, attach_into, attached_words, file_words, is_image};
 use crate::shell::molecules::chat::{self, CardTone};
 use crate::shell::molecules::chat_scroll::{ChatScroll, Frame};
 use crate::ui::motion;
@@ -110,29 +111,6 @@ pub(in crate::shell) fn started_at(events: &[loomfox_core::activity::Event], nam
         let Some(id) = event.task.as_ref().filter(|id| named.contains(*id)) else { continue };
         if let Some(at) = loomfox_core::time::parse_rfc3339(&event.ts) {
             out.entry(id.clone()).or_insert(at);
-        }
-    }
-    out
-}
-
-/// The words in `text` that read like a file name or path (`script-ep15.md`,
-/// `docs/plan.md`): a name, a dot and a short extension, no `://`, no leading `/` or `..`.
-fn file_words(text: &str) -> Vec<&str> {
-    let mut out: Vec<&str> = Vec::new();
-    for word in text.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '`' | '"' | '\'' | '<' | '>')) {
-        let word = word.trim_end_matches(['.', ':', '!', '?']);
-        let Some((stem, ext)) = word.rsplit_once('.') else { continue };
-        // A one-letter stem is an abbreviation ("e.g"), not a file.
-        let plain = stem.chars().count() > 1
-            && (1..=5).contains(&ext.len())
-            && ext.chars().all(|c| c.is_ascii_alphanumeric())
-            && ext.chars().any(|c| c.is_ascii_alphabetic())
-            && !word.contains("://")
-            && !word.starts_with('/')
-            && !word.split('/').any(|part| part == ".." || part.is_empty())
-            && word.chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | '/'));
-        if plain && !out.contains(&word) {
-            out.push(word);
         }
     }
     out
@@ -513,37 +491,6 @@ pub(in crate::shell) fn mention_ranges(text: &str, known: &[String]) -> Vec<Rang
     ranges
 }
 
-/// A file's name as a post can name it (see [`file_words`]): letters, digits, `.`, `-` and
-/// `_`, other characters as `-`. "My Report (1).pdf" is `My-Report-1.pdf`.
-fn attachable_name(name: &str) -> String {
-    let mut out = String::new();
-    for c in name.chars() {
-        let c = if c.is_alphanumeric() || matches!(c, '.' | '_') { c } else { '-' };
-        if c == '-' && (out.is_empty() || out.ends_with(['-', '.'])) {
-            continue;
-        }
-        if c == '.' && out.ends_with('-') {
-            out.pop();
-        }
-        out.push(c);
-    }
-    let out = out.trim_matches(['-', '.']).to_string();
-    let (stem, ext) = out.rsplit_once('.').map(|(stem, ext)| (stem.to_string(), Some(ext.to_string()))).unwrap_or((out.clone(), None));
-    // A one-letter stem reads as an abbreviation, not a file.
-    let stem = if stem.chars().count() < 2 { format!("file-{stem}").trim_end_matches('-').to_string() } else { stem };
-    match ext {
-        Some(ext) => format!("{stem}.{ext}"),
-        None => stem,
-    }
-}
-
-/// Whether an attached file shows as a picture (what the app can draw: no HEIC).
-fn is_image(path: &std::path::Path) -> bool {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp"))
-}
-
 /// "2.4 MB", "830 KB", "512 bytes".
 fn size_words(bytes: u64) -> String {
     match bytes {
@@ -564,68 +511,6 @@ fn image_facts(path: &std::path::Path) -> String {
         facts.push(format!("{} × {}", size.width, size.height));
     }
     facts.join(" · ")
-}
-
-/// A picture pasted into the box, saved as a file to attach like a picked one ("pasted-…png"
-/// in the temp folder; sending copies it into the channel's folder).
-fn save_pasted(image: &gpui::Image) -> Result<std::path::PathBuf, String> {
-    let dir = std::env::temp_dir().join("loomfox-pasted");
-    std::fs::create_dir_all(&dir).map_err(|error| format!("Couldn't keep the pasted picture: {error}"))?;
-    let stamp = loomfox_core::time::now_secs();
-    let path = dir.join(format!("pasted-{stamp}-{:x}.{}", image.id & 0xffff, image.format.extension()));
-    std::fs::write(&path, &image.bytes).map_err(|error| format!("Couldn't keep the pasted picture: {error}"))?;
-    Ok(path)
-}
-
-/// Copies `files` into `dir` (a channel's folder) under names a post can name, `-2`, `-3`…
-/// added when another file has the name; their names, in order.
-fn attach_into(dir: &std::path::Path, files: &[std::path::PathBuf]) -> Result<Vec<String>, String> {
-    std::fs::create_dir_all(dir).map_err(|error| format!("Couldn't make the channel's folder: {error}"))?;
-    let mut names = Vec::new();
-    for file in files {
-        let shown = file.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-        let name = attachable_name(&shown);
-        let (stem, ext) = match name.rsplit_once('.') {
-            Some((stem, ext)) => (stem.to_string(), format!(".{ext}")),
-            None => (name.clone(), String::new()),
-        };
-        // create_new: never write through something already there, a symlink a bot left
-        // included (it would point the copy outside the folder).
-        let mut target = dir.join(&name);
-        let mut n = 2;
-        let mut out = loop {
-            match std::fs::OpenOptions::new().write(true).create_new(true).open(&target) {
-                Ok(out) => break out,
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && n < 1000 => {
-                    target = dir.join(format!("{stem}-{n}{ext}"));
-                    n += 1;
-                },
-                Err(error) => return Err(format!("Couldn't attach {shown}: {error}")),
-            }
-        };
-        let copied = std::fs::File::open(file).and_then(|mut from| std::io::copy(&mut from, &mut out));
-        if let Err(error) = copied {
-            let _ = std::fs::remove_file(&target);
-            return Err(format!("Couldn't attach {shown}: {error}"));
-        }
-        names.push(target.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default());
-    }
-    Ok(names)
-}
-
-/// The line under the box once files are attached: "4 images · 1 file · drop more or paste ⌘V".
-fn attached_words(files: &[std::path::PathBuf]) -> String {
-    let images = files.iter().filter(|file| is_image(file)).count();
-    let others = files.len() - images;
-    let mut parts = Vec::new();
-    if images > 0 {
-        parts.push(format!("{images} {}", if images == 1 { "image" } else { "images" }));
-    }
-    if others > 0 {
-        parts.push(format!("{others} {}", if others == 1 { "file" } else { "files" }));
-    }
-    parts.push("drop more or paste ⌘V".into());
-    parts.join(" · ")
 }
 
 /// The box the preview fits a picture in (width, height): it shows whole, at most this big.
@@ -904,18 +789,19 @@ impl Shell {
     /// composing (Korean, Japanese…) every key is the IME's: ↵ there commits the syllable.
     fn composer_key(&mut self, in_thread: bool, event: &gpui::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let input = if in_thread { self.ch.reply.clone() } else { self.ch.composer.clone() };
-        if input.read(cx).is_composing() {
-            return;
-        }
         let keys = &event.keystroke;
         let key = keys.key.as_str();
+        let (composing, focused) = (input.read(cx).is_composing(), input.read(cx).is_focused(window));
+        if composing {
+            return;
+        }
         // A picture on the clipboard (and no text, which the box pastes itself) attaches.
-        if key == "v" && keys.modifiers.secondary(cx) && input.read(cx).is_focused(window) && self.paste_picture(in_thread, cx) {
+        if attachments::box_key(keys, composing, focused, keys.modifiers.secondary(cx)) == Some(BoxKey::PastePicture) && self.paste_picture(in_thread, cx) {
             cx.stop_propagation();
             return;
         }
         if key == "escape" {
-            if input.read(cx).is_focused(window) {
+            if focused {
                 cx.stop_propagation();
                 window.blur(cx);
             }
@@ -969,35 +855,24 @@ impl Shell {
 
     /// Adds `paths` to the composer's files (or the thread's box), each once.
     fn add_attachments(&mut self, in_thread: bool, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
-        let files = if in_thread { &mut self.ch.reply_files } else { &mut self.ch.files };
-        for path in paths.into_iter().filter(|path| path.is_file()) {
-            if !files.contains(&path) {
-                files.push(path);
-            }
-        }
+        attachments::add_unique(if in_thread { &mut self.ch.reply_files } else { &mut self.ch.files }, paths);
         cx.notify();
     }
 
     /// ⌘V with a picture on the clipboard and no text: it attaches. Whether it did.
     fn paste_picture(&mut self, in_thread: bool, cx: &mut Context<Self>) -> bool {
-        let Some(item) = cx.read_from_clipboard() else { return false };
-        if item.text().is_some() {
-            return false;
-        }
-        let Some(image) = item.entries().iter().find_map(|entry| match entry {
-            gpui::ClipboardEntry::Image(image) => Some(image.clone()),
-            _ => None,
-        }) else {
-            return false;
-        };
-        match save_pasted(&image) {
-            Ok(path) => self.add_attachments(in_thread, vec![path], cx),
-            Err(error) => {
+        match attachments::clipboard_picture(cx) {
+            None => false,
+            Some(Ok(path)) => {
+                self.add_attachments(in_thread, vec![path], cx);
+                true
+            },
+            Some(Err(error)) => {
                 self.ch.notice = Some(error);
                 cx.notify();
+                true
             },
         }
-        true
     }
 
     /// An attached picture in the box: its thumbnail and name, ✕ to take it out; a click (or
@@ -4927,6 +4802,7 @@ fn relay_line(select: &TextSelection, id: &str, words: String, arrived: bool, th
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shell::molecules::attachments::attachable_name;
 
     /// A company of Morgan (CEO), Piper and Wren under Morgan, and a project led by Piper.
     fn studio() -> CompanyView {
