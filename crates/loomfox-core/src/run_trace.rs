@@ -263,17 +263,83 @@ pub fn window(model: &str, used: u64) -> Option<u64> {
     model.starts_with("claude-").then_some(if used > STANDARD { LONG } else { STANDARD })
 }
 
+/// Where and when a row of the trace began: one per item, in the same order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Meta {
+    /// When the record that began it was written.
+    pub at: Option<u64>,
+    /// The turn it is part of: an index into [`Trace::turns`].
+    pub turn: usize,
+    /// The step of that turn's plan that was in progress when it began, by its place in the
+    /// plan; None without a plan or between steps.
+    pub step: Option<usize>,
+    /// For an edits row: the lines its edits added and removed, from what the calls sent.
+    pub lines: Option<(usize, usize)>,
+}
+
 /// A run's trace.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Trace {
     pub items: Vec<Item>,
+    /// Each item's [`Meta`], index for index.
+    pub meta: Vec<Meta>,
+    /// When each turn began (the prompt that started it), oldest first. A run that has rows has
+    /// at least one.
+    pub turns: Vec<u64>,
     pub context: Option<ContextUse>,
     /// When the agent's first and last records were written (Unix seconds).
     pub first: Option<u64>,
     pub last: Option<u64>,
 }
 
+/// Gives every item without one its [`Meta`] (`at`, `turn`, `step`), opening a first turn at `at`
+/// when there is none yet.
+fn fill_meta(trace: &mut Trace, at: Option<u64>, turn: usize, step: Option<usize>) {
+    if trace.meta.len() < trace.items.len() && trace.turns.is_empty() {
+        trace.turns.push(trace.first.or(at).unwrap_or(0));
+    }
+    while trace.meta.len() < trace.items.len() {
+        trace.meta.push(Meta { at, turn, step, lines: None });
+    }
+}
+
+/// The lines an edit adds and removes: what differs between `before` and `after` once the lines
+/// both start and end with are set aside.
+fn changed_lines(before: &str, after: &str) -> (usize, usize) {
+    let (old, new): (Vec<&str>, Vec<&str>) = (before.lines().collect(), after.lines().collect());
+    let head = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+    let tail = old[head..].iter().rev().zip(new[head..].iter().rev()).take_while(|(a, b)| a == b).count();
+    (new.len() - head - tail, old.len() - head - tail)
+}
+
+/// What an edit call (`Edit`, `MultiEdit`, `Write`) adds and removes.
+fn edit_lines(tool: &str, input: &Value) -> (usize, usize) {
+    let text = |value: &Value, key: &str| value.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
+    match tool {
+        "Edit" => changed_lines(&text(input, "old_string"), &text(input, "new_string")),
+        "MultiEdit" => input.get("edits").and_then(Value::as_array).into_iter().flatten().fold((0, 0), |(added, removed), edit| {
+            let (a, r) = changed_lines(&text(edit, "old_string"), &text(edit, "new_string"));
+            (added + a, removed + r)
+        }),
+        "Write" => (text(input, "content").lines().count(), 0),
+        _ => (0, 0),
+    }
+}
+
 impl Trace {
+    /// The items of turn `turn`, with their place in [`Trace::items`].
+    pub fn turn_items(&self, turn: usize) -> impl Iterator<Item = (usize, &Item, &Meta)> {
+        self.items.iter().zip(&self.meta).enumerate().filter(move |(_, (_, meta))| meta.turn == turn).map(|(ix, (item, meta))| (ix, item, meta))
+    }
+
+    /// The plan turn `turn` last wrote, when it wrote one.
+    pub fn turn_plan(&self, turn: usize) -> Option<&[PlanStep]> {
+        self.turn_items(turn).find_map(|(_, item, _)| match item {
+            Item::Plan { steps } => Some(steps.as_slice()),
+            _ => None,
+        })
+    }
+
     /// The plan's progress: (steps done, steps), and the step it is on (1-based) while one runs.
     pub fn progress(&self) -> Option<(usize, usize, Option<usize>)> {
         self.items.iter().rev().find_map(|item| match item {
@@ -378,7 +444,14 @@ pub fn read(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool) -> Trace 
     let mut input_at: Option<u64> = None;
     // The agent has said or done nothing since its last input.
     let mut waiting_on_agent = false;
+    // The turn under way, the plan step in progress in it, whether the agent answered since its
+    // prompt (a prompt after that starts the next turn), and when the last record was written.
+    let (mut turn, mut step, mut answered, mut line_at) = (0usize, None::<usize>, false, None::<u64>);
+    // The lines each edits row's calls added and removed, by row.
+    let mut edits: HashMap<usize, (usize, usize)> = HashMap::new();
     for line in text.lines() {
+        // Rows added by the last record began then, in the turn and step it was in.
+        fill_meta(&mut trace, line_at, turn, step);
         // Progress and summary lines are skipped before parsing.
         if !(line.contains("\"assistant\"") || line.contains("\"user\"")) {
             continue;
@@ -389,6 +462,7 @@ pub fn read(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool) -> Trace 
         }
         let kind = value.get("type").and_then(Value::as_str);
         let at = value.get("timestamp").and_then(Value::as_str).and_then(time::parse_rfc3339);
+        line_at = at.or(line_at);
         if let Some(at) = at {
             trace.first.get_or_insert(at);
             trace.last = Some(at);
@@ -403,6 +477,13 @@ pub fn read(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool) -> Trace 
                 if results.is_empty() && !meta {
                     input_at = at.or(input_at);
                     waiting_on_agent = true;
+                    // Your prompt after the agent answered the last one: a new turn, with its own
+                    // plan and sources.
+                    if trace.turns.is_empty() || answered {
+                        trace.turns.push(at.or(line_at).unwrap_or(0));
+                        turn = trace.turns.len() - 1;
+                        (step, answered, plan_at, sources_at) = (None, false, None, None);
+                    }
                 }
                 for result in results {
                     let id = result.get("tool_use_id").and_then(Value::as_str).unwrap_or_default();
@@ -453,6 +534,7 @@ pub fn read(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool) -> Trace 
             },
             Some("assistant") => {
                 waiting_on_agent = false;
+                answered = true;
                 if let Some(usage) = value.pointer("/message/usage") {
                     let model = value.pointer("/message/model").and_then(Value::as_str).unwrap_or_default();
                     if !model.is_empty() && model != "<synthetic>" {
@@ -501,6 +583,9 @@ pub fn read(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool) -> Trace 
                             input_at = at.or(input_at);
                             if tool == "TodoWrite" {
                                 let steps = plan(input);
+                                // Calls from here on are part of the step now in progress.
+                                fill_meta(&mut trace, line_at, turn, step);
+                                step = steps.iter().position(|step| step.state == PlanState::InProgress);
                                 match plan_at {
                                     Some(row) => trace.items[row] = Item::Plan { steps },
                                     None => {
@@ -564,6 +649,11 @@ pub fn read(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool) -> Trace 
                                 }
                                 let row = trace.items.len() - 1;
                                 *open_files.entry(row).or_default() += 1;
+                                if verb == FilesVerb::Edit {
+                                    let (added, removed) = edit_lines(&tool, input);
+                                    let lines = edits.entry(row).or_default();
+                                    *lines = (lines.0 + added, lines.1 + removed);
+                                }
                                 calls.insert(id, (row, asked));
                                 continue;
                             }
@@ -576,6 +666,12 @@ pub fn read(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool) -> Trace 
                 }
             },
             _ => {},
+        }
+    }
+    fill_meta(&mut trace, line_at, turn, step);
+    for (row, lines) in edits {
+        if let Some(meta) = trace.meta.get_mut(row) {
+            meta.lines = Some(lines);
         }
     }
     // Permission prompts: each to the call it was about, the latest one asked before it.
@@ -597,6 +693,8 @@ pub fn read(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool) -> Trace 
             None => {
                 if let Some(row) = trace.items.iter().rposition(|item| matches!(item, Item::Files { state: State::Running, .. })) {
                     let (tool, target) = prompt_words(&prompt.detail);
+                    let meta = Meta { lines: None, ..trace.meta[row].clone() };
+                    trace.meta.insert(row + 1, meta);
                     trace.items.insert(row + 1, Item::Call {
                         id: format!("prompt-{}", prompt.at),
                         tool,
@@ -623,8 +721,14 @@ pub fn read(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool) -> Trace 
             *ask = Ask::Approved;
         }
     }
-    trace.items.retain(|item| !matches!(item, Item::Call { id, ask: Some(Ask::Approved), state: State::Running, .. } if id.starts_with("prompt-")));
+    let keep: Vec<bool> =
+        trace.items.iter().map(|item| !matches!(item, Item::Call { id, ask: Some(Ask::Approved), state: State::Running, .. } if id.starts_with("prompt-"))).collect();
+    let mut kept = keep.iter();
+    trace.items.retain(|_| kept.next().copied().unwrap_or(true));
+    let mut kept = keep.iter();
+    trace.meta.retain(|_| kept.next().copied().unwrap_or(true));
     settle(&mut trace, live, waiting_on_agent, input_at);
+    fill_meta(&mut trace, input_at.or(line_at), turn, step);
     trace
 }
 
@@ -794,10 +898,14 @@ pub fn read_codex(text: &str, live: bool) -> Option<Trace> {
     let mut plan_at: Option<usize> = None;
     let mut input_at: Option<u64> = None;
     let mut waiting_on_agent = false;
+    // As in [`read`]: the turn under way, its plan step, whether the agent answered, and when.
+    let (mut turn, mut step, mut answered, mut line_at) = (0usize, None::<usize>, false, None::<u64>);
     for line in text.lines() {
+        fill_meta(&mut trace, line_at, turn, step);
         let Ok(value) = serde_json::from_str::<Value>(line) else { continue };
         let (Some(kind), Some(payload)) = (value.get("type").and_then(Value::as_str), value.get("payload")) else { continue };
         let at = value.get("timestamp").and_then(Value::as_str).and_then(time::parse_rfc3339);
+        line_at = at.or(line_at);
         let what = payload.get("type").and_then(Value::as_str);
         match kind {
             "session_meta" => known = true,
@@ -835,13 +943,22 @@ pub fn read_codex(text: &str, live: bool) -> Option<Trace> {
                             if !said.trim_start().starts_with('<') {
                                 input_at = at.or(input_at);
                                 waiting_on_agent = true;
+                                if trace.turns.is_empty() || answered {
+                                    trace.turns.push(at.or(line_at).unwrap_or(0));
+                                    turn = trace.turns.len() - 1;
+                                    (step, answered, plan_at) = (None, false, None);
+                                }
                             }
                         },
-                        Some("assistant") => waiting_on_agent = false,
+                        Some("assistant") => {
+                            waiting_on_agent = false;
+                            answered = true;
+                        },
                         _ => {},
                     },
                     Some("reasoning") => {
                         waiting_on_agent = false;
+                        answered = true;
                         let said = payload
                             .get("summary")
                             .and_then(Value::as_array)
@@ -862,6 +979,7 @@ pub fn read_codex(text: &str, live: bool) -> Option<Trace> {
                     },
                     Some("function_call" | "local_shell_call" | "custom_tool_call") => {
                         waiting_on_agent = false;
+                        answered = true;
                         let Some(id) = payload.get("call_id").and_then(Value::as_str).map(str::to_string) else { continue };
                         if calls.contains_key(&id) {
                             continue;
@@ -892,6 +1010,8 @@ pub fn read_codex(text: &str, live: bool) -> Option<Trace> {
                                         .collect()
                                 })
                                 .unwrap_or_default();
+                            fill_meta(&mut trace, line_at, turn, step);
+                            step = steps.iter().position(|step| step.state == PlanState::InProgress);
                             match plan_at {
                                 Some(row) => trace.items[row] = Item::Plan { steps },
                                 None => {
@@ -967,7 +1087,9 @@ pub fn read_codex(text: &str, live: bool) -> Option<Trace> {
     if !known {
         return None;
     }
+    fill_meta(&mut trace, line_at, turn, step);
     settle(&mut trace, live, waiting_on_agent, input_at);
+    fill_meta(&mut trace, input_at.or(line_at), turn, step);
     Some(trace)
 }
 
@@ -1141,6 +1263,75 @@ mod tests {
 
     fn lines(lines: &[String]) -> String {
         lines.join("\n")
+    }
+
+    #[test]
+    fn each_prompt_after_an_answer_starts_a_turn_with_its_own_rows() {
+        let text = lines(&[
+            prompt(0, "shortlist ten repos"),
+            bash(2, "t1", "gh search repos"),
+            result(5, "t1", "biome\noxc", false),
+            prompt(60, "check biome's tests"),
+            // A second line of the same prompt (an attachment, say) is the same turn.
+            prompt(60, "and its CONTRIBUTING.md"),
+            thinking(66, "Clone it first."),
+            bash(70, "t2", "cargo test"),
+            result(90, "t2", "ok", false),
+        ]);
+        let trace = read(&text, &[], false);
+        assert_eq!(trace.turns, vec![trace.turns[0], trace.turns[0] + 60]);
+        assert_eq!(trace.meta.len(), trace.items.len());
+        let turn = |n: usize| trace.turn_items(n).map(|(_, item, _)| item.log().lines().next().unwrap_or_default().to_string()).collect::<Vec<_>>();
+        assert_eq!(turn(0), ["$ gh search repos"]);
+        assert_eq!(turn(1), ["Thought for 6s", "$ cargo test"]);
+        let at = trace.turn_items(1).last().and_then(|(_, _, meta)| meta.at);
+        assert_eq!(at, Some(trace.turns[0] + 70), "a row began when its call was written");
+    }
+
+    #[test]
+    fn calls_are_tagged_with_the_plan_step_in_progress() {
+        let text = lines(&[
+            prompt(0, "ship it"),
+            todos(1, "p1", &["in_progress", "pending", "pending", "pending"]),
+            bash(2, "t1", "psql -c 'create table gift_cards'"),
+            result(3, "t1", "CREATE TABLE", false),
+            todos(4, "p2", &["completed", "in_progress", "pending", "pending"]),
+            bash(5, "t2", "cargo build"),
+            result(9, "t2", "Finished", false),
+            todos(10, "p3", &["completed", "completed", "pending", "pending"]),
+            bash(11, "t3", "git status"),
+            result(12, "t3", "clean", false),
+        ]);
+        let trace = read(&text, &[], false);
+        let steps: Vec<(String, Option<usize>)> = trace
+            .items
+            .iter()
+            .zip(&trace.meta)
+            .filter_map(|(item, meta)| match item {
+                Item::Call { target, .. } => Some((target.clone(), meta.step)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(steps, [("psql -c 'create table gift_cards'".to_string(), Some(0)), ("cargo build".to_string(), Some(1)), ("git status".to_string(), None)]);
+        assert_eq!(trace.turn_plan(0).map(<[PlanStep]>::len), Some(4));
+    }
+
+    #[test]
+    fn an_edits_row_counts_the_lines_its_calls_changed() {
+        let file = "/w/src/jsx/attribute.rs";
+        let text = lines(&[
+            prompt(0, "fix it"),
+            call(1, "e1", "Edit", json!({"file_path": file, "old_string": "a\nb\nc\nd", "new_string": "a\nB1\nB2\nB3\nd"})),
+            result(2, "e1", "ok", false),
+            call(3, "e2", "MultiEdit", json!({"file_path": file, "edits": [{"old_string": "x", "new_string": "x\ny\nz"}]})),
+            result(4, "e2", "ok", false),
+        ]);
+        let trace = read(&text, &[], false);
+        assert!(matches!(trace.items.as_slice(), [Item::Files { verb: FilesVerb::Edit, .. }]), "{:?}", trace.items);
+        // b, c → B1, B2, B3 is +3 −2; x → x, y, z is +2 −0.
+        assert_eq!(trace.meta[0].lines, Some((5, 2)));
+        assert_eq!(changed_lines("same", "same"), (0, 0));
+        assert_eq!(edit_lines("Write", &json!({"content": "one\ntwo"})), (2, 0));
     }
 
     #[test]

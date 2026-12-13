@@ -48,6 +48,9 @@ pub mod verb {
     /// A worker's manager changed (`fox`: the worker, `detail`: "{old}>{new}", worker ids or
     /// `GOD`).
     pub const REPORTS_TO: &str = "reports_to";
+    /// You marked a bot's answer on a task (`task`, `fox`: the bot, `detail`: "good <ts>",
+    /// "bad <ts>" or "cleared <ts>", `ts` the answer's in the task's chat).
+    pub const RATED: &str = "rated";
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

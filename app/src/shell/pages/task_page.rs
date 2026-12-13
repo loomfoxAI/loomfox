@@ -18,7 +18,7 @@ use crate::shell::templates::companies::{Page, dollars, limit_usd, quiet};
 use crate::shell::atoms::glyphs::Glyph;
 use crate::shell::organisms::home_work::row_state;
 use crate::shell::organisms::selectable_text;
-use crate::shell::molecules::task_state::{glyph_badge, glyph_word, run_outcome, state_badge};
+use crate::shell::molecules::task_state::{glyph_badge, run_outcome, state_badge};
 use loomfox_core::task_state::TaskState;
 use loomfox_core::time::{age, ago};
 use crate::shell::pages::onboarding::probed;
@@ -26,13 +26,13 @@ use crate::shell::Shell;
 use crate::shell::molecules::foxes::LinkLook;
 use crate::tokens::brand;
 use crate::data::{CompanyView, TaskRow, WorktreeRow};
-use crate::tokens::icons::{CHEVRON_DOWN, CHEVRON_RIGHT, COPY, ELLIPSIS, icon};
+use crate::tokens::icons::{CHEVRON_DOWN, CHEVRON_LEFT, CHEVRON_RIGHT, COPY, ELLIPSIS, icon};
+use crate::ui::scroll_area::ScrollArea;
 use crate::shell::organisms::terminal_view::Launch;
 use crate::tokens::theme::Theme;
 use crate::ui::button::{Button, ButtonSize, ButtonVariant};
 use crate::ui::dropdown_menu::{DropdownMenu, MenuItem};
 use crate::ui::input::{InputEvent, TextInput};
-use crate::ui::kbd::Kbd;
 use crate::ui::popover::Side;
 use crate::ui::textarea::Textarea;
 use crate::shell::organisms::browser::{BrowserView, Driver};
@@ -120,9 +120,6 @@ pub(in crate::shell) struct TaskPageUi {
     /// Who a reply goes to; None: the task's worker.
     pub reply_to: Option<String>,
     pub history: usize,
-    /// The live run's steps, from its transcript: (its session file, what it did), read on every
-    /// refresh while the page is shown.
-    pub live: Option<(PathBuf, loomfox_core::usage::Steps)>,
     pub reply: Entity<TextInput>,
     /// Files held in the chat box (picked, dropped or pasted), sent with the next message.
     pub files: Vec<PathBuf>,
@@ -132,10 +129,10 @@ pub(in crate::shell) struct TaskPageUi {
     /// Request changes: the note for its bot, being typed (Enter sends it back).
     pub send_back: Option<(Entity<TextInput>, gpui::Subscription)>,
     pub notice: Option<String>,
-    /// The edit line ("Mira updated the description", by its time) whose change is open.
-    pub change_open: Option<String>,
     /// The message you last sent from the chat, while the line under the composer tells of it.
     pub sent: Option<TaskSent>,
+    /// The thread's scroll: it follows what arrives while you are at the bottom.
+    pub thread: crate::shell::molecules::chat_scroll::ChatScroll,
     pub focus: FocusHandle,
 }
 
@@ -163,14 +160,13 @@ impl TaskPageUi {
             attach_menu: false,
             reply_to: None,
             history: 0,
-            live: None,
             reply: cx.new(|cx| Textarea::new(cx).bare().placeholder(reply_placeholder(None))),
             subtask: None,
             block: None,
             send_back: None,
             notice: None,
-            change_open: None,
             sent: None,
+            thread: Default::default(),
             files: Vec::new(),
             focus: cx.focus_handle(),
         }
@@ -296,7 +292,7 @@ pub(in crate::shell) struct TaskSent {
 /// bot's own signals: a prompt submitted in its session after the send (`turn_started`), or the
 /// run woken with it starting. Never from the mail being written.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Delivery {
+pub(in crate::shell) enum Delivery {
     /// Loomfox is still reaching the bot, or the bot hasn't shown it got the message.
     Sending,
     /// Its session is mid-turn: it reads the message when that turn ends.
@@ -311,7 +307,7 @@ enum Delivery {
     Answered,
 }
 
-fn delivery(sent: &TaskSent, chat: &[Message], runs: &[Run]) -> Delivery {
+pub(in crate::shell) fn delivery(sent: &TaskSent, chat: &[Message], runs: &[Run]) -> Delivery {
     use crate::host::decided::Reached;
     if chat.iter().any(|message| message.by == sent.fox && loomfox_core::time::parse_rfc3339(&message.ts).is_some_and(|at| at >= sent.at)) {
         return Delivery::Answered;
@@ -448,73 +444,6 @@ fn read_live(
     }
 }
 
-/// A change as lines: `-` for what went, `+` for what came, ` ` for what stayed, by the longest
-/// run of lines both have.
-fn line_diff(before: &str, after: &str) -> Vec<(char, String)> {
-    let (a, b): (Vec<&str>, Vec<&str>) = (before.lines().collect(), after.lines().collect());
-    let mut same = vec![vec![0usize; b.len() + 1]; a.len() + 1];
-    for i in (0..a.len()).rev() {
-        for j in (0..b.len()).rev() {
-            same[i][j] = if a[i] == b[j] { same[i + 1][j + 1] + 1 } else { same[i + 1][j].max(same[i][j + 1]) };
-        }
-    }
-    let (mut i, mut j, mut out) = (0, 0, Vec::new());
-    while i < a.len() || j < b.len() {
-        if i < a.len() && j < b.len() && a[i] == b[j] {
-            out.push((' ', a[i].to_string()));
-            (i, j) = (i + 1, j + 1);
-        } else if i < a.len() && (j == b.len() || same[i + 1][j] >= same[i][j + 1]) {
-            out.push(('-', a[i].to_string()));
-            i += 1;
-        } else {
-            out.push(('+', b[j].to_string()));
-            j += 1;
-        }
-    }
-    out
-}
-
-/// How many lines of a change "See change" shows.
-const CHANGE_LINES: usize = 80;
-
-/// What a bot changed in the task, as the lines that went and came.
-fn change_view(changes: &[&task::Edit], ix: usize, mono: &SharedString, theme: &Theme) -> AnyElement {
-    use crate::shell::organisms::diff_view::{added_bg, added_fg, removed_bg, removed_fg};
-    div()
-        .id(("tp-change", ix))
-        .flex()
-        .flex_col()
-        .gap_2()
-        .children(changes.iter().map(|edit| {
-            let lines = line_diff(&edit.before, &edit.after);
-            let more = lines.len().saturating_sub(CHANGE_LINES);
-            div()
-                .rounded(px(8.0))
-                .border_1()
-                .border_color(theme.border)
-                .py_1()
-                .font_family(mono.clone())
-                .text_xs()
-                .children(lines.into_iter().take(CHANGE_LINES).map(|(mark, text)| {
-                    let (bg, fg) = match mark {
-                        '+' => (Some(added_bg()), added_fg()),
-                        '-' => (Some(removed_bg()), removed_fg()),
-                        _ => (None, theme.muted_foreground),
-                    };
-                    div()
-                        .flex()
-                        .gap_2()
-                        .px_2()
-                        .text_color(fg)
-                        .when_some(bg, |this, bg| this.bg(bg))
-                        .child(div().flex_none().w(px(10.0)).child(mark.to_string()))
-                        .child(div().min_w_0().flex_1().child(if text.is_empty() { " ".to_string() } else { text }))
-                }))
-                .when(more > 0, |this| this.child(div().px_2().text_color(theme.muted_foreground).child(format!("… {more} more lines"))))
-        }))
-        .into_any_element()
-}
-
 fn spend_line(runs: usize, runtime: u64) -> String {
     let runs = crate::shell::templates::companies::plural(runs, "run", "runs");
     if runtime == 0 { format!("· {runs}") } else { format!("· {runs} · {}", duration(runtime)) }
@@ -541,39 +470,6 @@ fn ghost_pill(theme: &Theme) -> gpui::Div {
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme.foreground)
         .whitespace_nowrap()
-}
-
-/// A chat line for an event where the task's agent asked, stopped without reporting, was
-/// interrupted or failed: its task-state shape and the words after the shape's own word
-/// ("Needs you · Sam asked: Which tone?"). None for any other event.
-fn state_event(event: &str, worker: &str, detail: Option<&str>) -> Option<(Glyph, String)> {
-    let detail = detail.map(str::trim).filter(|detail| !detail.is_empty());
-    Some(match (event, detail) {
-        (verb::ASKED, Some(question)) => (Glyph::NeedsYou, format!("{worker} asked: {question}")),
-        (verb::ASKED, None) => (Glyph::NeedsYou, format!("{worker} asked you something")),
-        (verb::STOPPED, _) => (Glyph::Stopped, format!("{worker} stopped without reporting")),
-        (verb::INTERRUPTED, _) => (Glyph::Interrupted, format!("{worker}'s run was cut off mid-work")),
-        (verb::FAILED, Some(why)) => (Glyph::Failed, format!("{worker}'s run failed: {why}")),
-        (verb::FAILED, None) => (Glyph::Failed, format!("{worker}'s run failed")),
-        _ => return None,
-    })
-}
-
-/// A run card's second line: who ran it, how long (to the end of its last turn), its tokens
-/// and its cost, from the company's usage lines.
-fn run_meta(who: &str, run: &loomfox_core::usage::Run) -> String {
-    let cost = run.usd.map(dollars).unwrap_or_else(|| "—".into());
-    let toks = match (run.input, run.output) {
-        (Some(input), Some(output)) => format!("{} tokens", tokens(input + output + run.cached.unwrap_or(0))),
-        _ => "— tokens".into(),
-    };
-    format!("{who} · {} · {toks} · {cost}", duration(run.session.ran_for()))
-}
-
-/// A working run card's second line: "Mira · Working 5s", timed from its turn's start.
-fn working_line(who: &str, session: &loomfox_core::usage::Session, now: u64) -> String {
-    let since = session.turn_started.unwrap_or(session.started);
-    format!("{who} · {} {}", Glyph::Working.word(), duration(now.saturating_sub(since)))
 }
 
 /// Whether `session` handed its task in: its bot moved the task to review (or done) while it ran,
@@ -836,7 +732,6 @@ impl Shell {
         self.tp.target = Some((project.to_string(), key.to_string()));
         if !same {
             self.tp.data = None;
-            self.tp.live = None;
             self.tp.tab = TaskTab::Chat;
             self.tp.subtask = None;
             self.tp.reply_to = None;
@@ -849,7 +744,6 @@ impl Shell {
         self.co.error = None;
         window.focus(&self.tp.focus, cx);
         self.load_task_page(cx);
-        self.load_task_steps(cx);
         cx.notify();
     }
 
@@ -1000,32 +894,6 @@ impl Shell {
                     Err(error) => this.co.error = Some(error),
                 }
                 cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    /// Reads what the shown task's live run did from its transcript, off the UI thread. Kept
-    /// only while the page still shows that task.
-    pub(in crate::shell) fn load_task_steps(&mut self, cx: &mut Context<Self>) {
-        let Some((project, key)) = self.tp.target.clone() else { return };
-        let Some(company) = self.current_company() else { return };
-        // The task's newest run: the one woken with your message, not the one that handed it in.
-        let Some(run) = company.home.runs.iter().filter(|run| run.project == project && run.task_key.as_deref() == Some(key.as_str())).max_by_key(|run| run.started) else {
-            return;
-        };
-        let file = run.file.clone();
-        let read = cx.background_spawn({
-            let (file, project) = (file.clone(), project.clone());
-            async move { loomfox_core::usage::read_session(&file, &project).map(|session| loomfox_core::usage::session_steps(&session)) }
-        });
-        cx.spawn(async move |this, cx| {
-            let Some(steps) = read.await else { return };
-            let _ = this.update(cx, |this, cx| {
-                if this.tp.target.as_ref().is_some_and(|(p, k)| *p == project && *k == key) {
-                    this.tp.live = Some((file, steps));
-                    cx.notify();
-                }
             });
         })
         .detach();
@@ -1267,163 +1135,84 @@ impl Shell {
         };
         let id = task.id.clone().unwrap_or_else(|| format!("#{}", task.key));
 
-        // Top bar: breadcrumb, ‹ ›, Properties (its `]` key shown as a hint) and ⋯.
-        let goal = task.goal.and_then(|n| company.home.goals.iter().find(|goal| goal.n == n));
-        let crumb = |text: String, id: &'static str| {
-            div()
-                .id(id)
-                .text_color(theme.muted_foreground)
-                .cursor_pointer()
-                .hover(|this| this.text_color(theme.foreground))
-                .child(text)
-        };
-        let mut crumbs = div().flex().items_center().gap(px(6.0)).text_sm().text_color(theme.muted_foreground).min_w_0();
-        // A long company name gives way to the task's id, and never runs under the buttons.
-        crumbs = crumbs.overflow_hidden().child(
-            div()
-                .flex()
-                .min_w_0()
-                .overflow_hidden()
-                .on_children_prepainted(|bounds, _, _| {
-                    if let Some(bounds) = bounds.first() {
-                        crate::probe::record("tp-back".to_string(), *bounds);
-                    }
-                })
-                .child(
-                    crumb(company.name.clone(), "tp-back")
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .on_click(cx.listener(|this, _, _, cx| this.task_page_back(cx))),
-                ),
-        );
-        // The goal is on the line above the title, as on the board: the trail is company, parent, task.
-        if let Some(parent) = task.parent.clone() {
-            let target = parent.clone();
-            crumbs = crumbs.child("›").child(probed(
-                "tp-crumb-parent",
-                crumb(parent, "tp-crumb-parent")
-                    .font_family(mono.clone())
-                    .on_click(cx.listener(move |this, _, window, cx| this.open_task_id(&target, window, cx))),
-            ));
-        }
-        crumbs = crumbs.child(div().flex_none().child("›")).child(div().flex_none().whitespace_nowrap().text_color(theme.foreground).child(id.clone()));
+        // The header (the boards' Message header for a task): its id and title, who has it and
+        // with which agent; then ‹ › to the tasks beside it, Notify and ⋯ (Back, the panel,
+        // Activity, Related, Browser and the task's own actions).
         let order = Self::task_order(company);
         let at = order.iter().position(|(other, _, _)| Some(other) == task.id.as_ref());
         let neighbour = |offset: isize| -> Option<(String, String, String)> {
             let at = at? as isize + offset;
             (at >= 0).then(|| order.get(at as usize).cloned()).flatten()
         };
-        let arrow = |probe: &'static str, label: &'static str, target: Option<(String, String, String)>| {
-            let enabled = target.is_some();
+        let arrow = |probe: &'static str, glyph: &'static [u8], target: Option<(String, String, String)>| {
+            let tip = target.as_ref().map(|(other, _, _)| other.clone()).unwrap_or_default();
+            let button = crate::shell::organisms::ai::trace::icon_button(probe.into(), glyph, false)
+                .when(target.is_none(), |this| this.opacity(0.35).cursor_default())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if let Some((_, project, key)) = &target {
+                        this.open_task_page(project, key, window, cx);
+                    }
+                }));
+            probed(probe, crate::ui::tooltip::Tooltip::new(SharedString::from(format!("{probe}-tip")), tip).trigger(button))
+        };
+        let arrows = div().flex_none().flex().child(arrow("tp-prev", CHEVRON_LEFT, neighbour(-1))).child(arrow("tp-next", CHEVRON_RIGHT, neighbour(1)));
+        let assignee = task.fox.as_deref().and_then(|fox| company.profile(fox).map(|profile| (fox.to_string(), profile)));
+        let agent = data.runs.last().map(|run| run.session.agent.clone()).or_else(|| task.agent.clone()).map(|agent| self.agent_label(&agent));
+        let who = assignee.map(|(fox, profile)| {
+            let face = crate::shell::molecules::foxes::fox_avatar(&profile.name, profile.portrait.as_ref(), 20.0);
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .text_size(px(13.0))
+                .text_color(gpui::rgb(0xAAA9AD))
+                .child(self.bot_link("tp-who-face", &fox, LinkLook::Face, face, cx))
+                .child(self.bot_link("tp-who-name", &fox, LinkLook::Name, profile.name.clone(), cx))
+                .children(agent.clone().map(|agent| div().flex().gap(px(8.0)).child("·").child(agent)))
+        });
+        let asks = browser_asks(company, data, now).len();
+        let browser_pill = (asks > 0).then(|| {
             probed(
-                probe,
-                div()
-                    .id(probe)
-                    .px_1()
-                    .rounded_md()
-                    .text_xs()
-                    .font_family(mono.clone())
-                    .text_color(gpui::rgb(0x6f6e72))
-                    .when(enabled, |this| this.cursor_pointer().hover(|this| this.text_color(theme.foreground)))
-                    .when(!enabled, |this| this.opacity(0.35))
-                    .child(match &target {
-                        Some((other, _, _)) if label == "‹" => format!("{other} ‹"),
-                        Some((other, _, _)) => format!("› {other}"),
-                        None => label.to_string(),
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if let Some((_, project, key)) = &target {
-                            this.open_task_page(project, key, window, cx);
-                        }
+                "tp-browser-asks",
+                crate::shell::organisms::ai::trace::pill("tp-browser-asks".into(), "Browser waits on you", false, true)
+                    .border_color(brand::fox_orange().opacity(0.5))
+                    .text_color(brand::fox_orange())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.load_task_page(cx);
+                        this.tp.tab = TaskTab::Browser;
+                        cx.notify();
                     })),
             )
-        };
-        let panel_toggle = probed(
-            "tp-panel",
-            ghost_pill(theme)
-                .id("tp-panel")
-                .cursor_pointer()
-                .hover(|this| this.border_color(theme.ring))
-                .child("Properties")
-                .child(Kbd::new("]").radius(px(4.0)))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.tp.panel = !this.tp.panel;
-                    cx.notify();
-                })),
-        );
+        });
         let top = div()
             .flex_none()
+            .h(px(57.0))
             .flex()
             .items_center()
-            .gap_2()
-            .px(px(28.0))
-            .py(px(12.0))
+            .gap(px(12.0))
+            .px(px(24.0))
             .border_b_1()
-            .border_color(theme.border)
-            .child(div().flex_1().min_w(px(96.0)).child(crumbs))
-            .child(div().flex_none().flex().ml_2().child(arrow("tp-prev", "‹", neighbour(-1))).child(arrow("tp-next", "›", neighbour(1))))
-            .child(div().flex_none().child(panel_toggle))
+            .border_color(gpui::rgb(0x1f1f22))
+            .child(div().flex_none().font_family(mono.clone()).text_size(px(12.5)).text_color(gpui::rgb(0x8E8D91)).child(id.clone()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(16.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(gpui::rgb(0xF6F5F4))
+                    .child(selectable_text::text(&self.ch.select, "tp-title", StyledText::new(SharedString::from(task.title.clone())))),
+            )
+            .children(browser_pill)
+            .children(who)
+            .child(arrows)
             .children(self.tp.target.clone().map(|(project, key)| {
                 let id = task.id.clone().unwrap_or_else(|| key.clone());
                 self.task_notify_button(&company.path, &project, &key, &id, theme, cx)
             }))
-            .child(self.task_menu(task, run.cloned(), theme, cx));
-
-        // Title block.
-        // How long its session has worked, beside the badge ("Working · 4m"), while the badge
-        // says it works.
-        let is_live = run.is_some() && live_shown(&state) == LiveShown::Working;
-        let live = run.filter(|_| is_live).map(|run| {
-            div()
-                .text_size(px(12.5))
-                .font_weight(FontWeight::MEDIUM)
-                .child(glyph_word(Glyph::Working, format!("{} · {}", Glyph::Working.word(), age(run.turn_started(), now)), "tp-live", theme, cx))
-        });
-        let title_row = div()
-            .flex()
-            .items_center()
-            .gap(px(10.0))
-            .child(crate::shell::glyph_mark(Glyph::of(&state), 12.0, "tp-head", theme, cx))
-            .child(div().text_xs().font_family(mono.clone()).text_color(theme.muted_foreground).child(id.clone()))
-            .child(state_badge(&state, "tp-state", theme, cx))
-            .children(live)
-            .children(goal.map(|goal| {
-                div().min_w_0().truncate().text_xs().text_color(theme.muted_foreground).child(format!("Goal: {}", goal.title))
-            }))
-            .child(div().flex_1());
-        let made = match (&task.parent, &task.by) {
-            (Some(parent), Some(by)) => Some(format!("Created from {parent} by {}", name_of(by))),
-            (Some(parent), None) => Some(format!("Created from {parent}")),
-            (None, Some(by)) => Some(format!("Created by {}", name_of(by))),
-            (None, None) => None,
-        };
-        let assigned = match &task.fox {
-            Some(fox) => format!("assigned to {}", name_of(fox)),
-            None => "not assigned yet".into(),
-        };
-        let about_line = match made {
-            Some(made) => format!("{made} · {assigned}"),
-            None => {
-                let mut chars = assigned.chars();
-                chars.next().map(|first| first.to_uppercase().collect::<String>() + chars.as_str()).unwrap_or_default()
-            },
-        };
-        let header = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(title_row)
-            .child(
-                div()
-                    .font_family(crate::tokens::fonts::headline())
-                    .text_size(px(30.0))
-                    .line_height(px(34.0))
-                    .text_color(brand::cream())
-                    .child(task.title.clone()),
-            )
-            .child(div().text_sm().text_color(theme.muted_foreground).child(about_line));
+            .child(self.task_menu(task, run.cloned(), asks, data.steps.len(), theme, cx));
 
         let shown = live_shown(&state);
         // Waiting, not on a question in its session: on you (the flag), a bot or a task.
@@ -1775,113 +1564,6 @@ impl Shell {
             .children(sub_rows)
             .children(sub_input)
             .when(!has_rows, |this| this.child(div().px(px(14.0)).pb_3().child(quiet("None yet.", theme))));
-        let output = {
-            let branch = task.branch.clone();
-            let files = data.files.clone();
-            let changed = files.as_ref().map(Vec::len);
-            // Output, its files as pills, then its branch: one line that wraps, as on the board.
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .child(div().mr_1().font_weight(FontWeight::SEMIBOLD).text_size(px(13.0)).child("Output"))
-                .children(match (&files, &branch) {
-                    (Some(files), Some(_)) if !files.is_empty() => files
-                        .iter()
-                        .take(8)
-                        // Line counts are on the panel's Files tab.
-                        .map(|(path, _, _)| ghost_pill(theme).child(path.clone()).into_any_element())
-                        .collect::<Vec<_>>(),
-                    (_, None) if is_live => {
-                        let who = task.fox.as_deref().and_then(|fox| company.profile(fox)).map(|fox| fox.name.clone()).unwrap_or_else(|| "The bot".into());
-                        vec![quiet(&format!("Nothing yet: {who} is working on it."), theme)]
-                    },
-                    (_, None) => vec![quiet("Nothing yet: the task hasn't started.", theme)],
-                    _ => vec![quiet("No changes on its branch yet.", theme)],
-                })
-                .when_some(branch, |this, branch| {
-                    let count = match changed {
-                        Some(1) => " · 1 file changed".to_string(),
-                        Some(n) => format!(" · {n} files changed"),
-                        None => String::new(),
-                    };
-                    this.child(div().text_xs().font_family(mono.clone()).text_color(gpui::rgb(0x6f6e72)).child(format!("branch {branch}{count}")))
-                })
-        };
-
-        // Tabs.
-        let tab = |label: SharedString, which: TaskTab, ix: usize| {
-            let on = self.tp.tab == which;
-            probed(
-                format!("tp-tab-{ix}"),
-                div()
-                    .id(("tp-tab", ix))
-                    .py(px(9.0))
-                    .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
-                    .cursor_pointer()
-                    .text_color(if on { theme.foreground } else { theme.muted_foreground })
-                    .when(on, |this| this.border_b_2().border_color(theme.foreground))
-                    .child(label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        // Workers browse while the page is open: Browser reads their steps again.
-                        if which == TaskTab::Browser {
-                            this.load_task_page(cx);
-                        }
-                        this.tp.tab = which;
-                        cx.notify();
-                    })),
-            )
-        };
-        let tabs = div()
-            .flex()
-            .gap_5()
-            .border_b_1()
-            .border_color(theme.border)
-            .child(tab("Chat".into(), TaskTab::Chat, 0))
-            .child(tab("Activity".into(), TaskTab::Activity, 1))
-            .child(tab("Related".into(), TaskTab::Related, 2))
-            .child(tab(browser_tab_label(browser_asks(company, data, now).len(), data.steps.len()).into(), TaskTab::Browser, 3));
-        if self.tp.tab == TaskTab::Browser {
-            let browser = self.browser_tab(company, data, run, now, theme, cx);
-            let _ = window;
-            return div()
-                .id("task-page")
-                .track_focus(&self.tp.focus)
-                .size_full()
-                .flex()
-                .flex_col()
-                .child(top)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .flex()
-                        .flex_col()
-                        .gap_4()
-                        .px(px(28.0))
-                        .pt(px(22.0))
-                        .pb_5()
-                        .child(header)
-                        .when_some(self.co.error.clone(), |this, error| this.child(crate::shell::templates::companies::error_line(error, theme)))
-                        .children(review)
-                        .children(banner)
-                        .children(ended)
-                        .children(held)
-                        .child(tabs)
-                        .child(div().flex_1().min_h_0().flex().child(browser)),
-                )
-                .into_any_element();
-        }
-        let body = match self.tp.tab {
-            TaskTab::Chat => self.chat_tab(company, data, run, now, &mono, theme, cx),
-            TaskTab::Activity => self.activity_tab(company, data, now, theme, cx),
-            TaskTab::Related => self.related_tab(company, data, &mono, theme, cx),
-            TaskTab::Browser => div().into_any_element(),
-        };
-        let composer = (self.tp.tab == TaskTab::Chat).then(|| self.task_composer(company, task, on_you, theme, cx));
-
         // Archived: off the board until Unarchive.
         let archived_line = task.archived.then(|| {
             probed("tp-archived", quiet("Archived: it is off the board and its folder is gone. Unarchive in ⋯ brings it back.", theme))
@@ -1909,44 +1591,125 @@ impl Shell {
                 )))
         });
 
-        // The bar spans the column; under it the page scrolls, no wider than the board's 820.
-        let main = div().flex_1().min_w_0().h_full().flex().flex_col().child(top).child(
-            div().id("tp-main").flex_1().min_h_0().overflow_y_scroll().child(
+        // The middle column: the thread (or Activity, Related or Browser, from ⋯, with the way
+        // back), what waits on you under it, then the composer.
+        let column = |inner: gpui::Div| div().w_full().flex().justify_center().child(inner.w_full().max_w(px(720.0)));
+        let banners: Vec<AnyElement> = [
+            self.co.error.clone().map(|error| crate::shell::templates::companies::error_line(error, theme)),
+            self.tp.notice.clone().map(|notice| quiet(&notice, theme)),
+            archived_line,
+            archive_dirty.map(IntoElement::into_any_element),
+            crate::shell::atoms::changes::confirmation("task-copied", probed("tp-copied", quiet("Copied the task as markdown.", theme)), cx),
+            review,
+            banner.map(IntoElement::into_any_element),
+            ended,
+            held.map(IntoElement::into_any_element),
+            block_form.map(IntoElement::into_any_element),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let middle = if self.tp.tab == TaskTab::Chat {
+            let thread = self.task_thread(company, data, now, theme, cx);
+            let scroll = self.tp.thread.clone();
+            let mut rows = std::hash::DefaultHasher::new();
+            std::hash::Hash::hash(&(data.chat.len(), data.runs.len(), data.detail_edits.len(), self.tp.sent.as_ref().map(|sent| sent.at)), &mut rows);
+            let newest_yours = data.chat.last().is_some_and(|message| message.by == GOD);
+            let arrivals: Vec<u64> =
+                data.chat.iter().filter(|message| message.by != GOD).filter_map(|message| loomfox_core::time::parse_rfc3339(&message.ts)).collect();
+            scroll.frame(&format!("tp-{}-{}", data.project_id, task.key), std::hash::Hasher::finish(&rows), newest_yours, &arrivals, now, now);
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .flex_col()
+                .child(
+                    ScrollArea::new("tp-thread").track_scroll(&scroll.handle).flex_1().min_h_0().child(
+                        div()
+                            .min_h_full()
+                            .flex()
+                            .flex_col()
+                            .justify_end()
+                            .pt(px(24.0))
+                            .px(px(32.0))
+                            .pb(px(8.0))
+                            .child(column(div().child(selectable_text::area(&self.ch.select, "tp-chat", thread, cx)))),
+                    ),
+                )
+                .when(!banners.is_empty(), |this| this.child(div().px(px(32.0)).pb(px(8.0)).child(column(div().flex().flex_col().gap(px(8.0)).children(banners)))))
+                .child(div().flex_none().px(px(32.0)).pt(px(8.0)).pb(px(20.0)).child(column(div().child(self.task_composer(company, task, on_you, theme, cx)))))
+                .into_any_element()
+        } else {
+            let (title, body) = match self.tp.tab {
+                TaskTab::Activity => ("Activity", self.activity_tab(company, data, now, theme, cx)),
+                TaskTab::Related => ("Related", self.related_tab(company, data, &mono, theme, cx)),
+                _ => ("Browser", self.browser_tab(company, data, run, now, theme, cx)),
+            };
+            let back = probed(
+                "tp-back-chat",
+                crate::shell::organisms::ai::trace::pill("tp-back-chat".into(), "Back to chat", false, true)
+                    .child(icon(CHEVRON_LEFT).size(px(12.0)))
+                    .flex_row_reverse()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.tp.tab = TaskTab::Chat;
+                        cx.notify();
+                    })),
+            );
+            let bar = div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(12.0))
+                .child(back)
+                .child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).child(title));
+            let inner = if self.tp.tab == TaskTab::Browser {
+                div().flex_1().min_h_0().flex().child(body).into_any_element()
+            } else {
+                div().id("tp-tab-scroll").flex_1().min_h_0().overflow_y_scroll().child(body).into_any_element()
+            };
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .flex_col()
+                .gap(px(16.0))
+                .px(px(32.0))
+                .pt(px(20.0))
+                .pb(px(20.0))
+                .child(bar)
+                .when(!banners.is_empty(), |this| this.child(div().flex().flex_col().gap(px(8.0)).children(banners)))
+                .child(inner)
+                .into_any_element()
+        };
+        let edited = data.detail_edits.iter().rev().find(|edit| edit.field == "description").map(|edit| {
+            let when = loomfox_core::time::parse_rfc3339(&edit.ts).map(|at| ago(at, now)).unwrap_or_default();
+            format!("Edited by {} · {when}", name_of(&edit.by))
+        });
+        let description = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
                 div()
-                    .w_full()
-                    .max_w(px(820.0))
                     .flex()
-                    .flex_col()
-                    .gap_4()
-                    .px(px(28.0))
-                    .pt(px(22.0))
-                    .pb_6()
-                    .child(header)
-                    .when_some(self.co.error.clone(), |this, error| this.child(crate::shell::templates::companies::error_line(error, theme)))
-                    .when_some(self.tp.notice.clone(), |this, notice| this.child(quiet(&notice, theme)))
-                    .children(archived_line)
-                    .children(archive_dirty)
-                    .children(crate::shell::atoms::changes::confirmation("task-copied", probed("tp-copied", quiet("Copied the task as markdown.", theme)), cx))
-                    .children(review)
-                    .children(banner)
-                    .children(ended)
-                    .children(held)
-                    .children(block_form)
-                    .child(description)
-                    .child(subtasks)
-                    .child(output)
-                    .child(tabs)
-                    .child(body)
-                    .children(composer),
-            ),
-        );
-        let panel = self.tp.panel.then(|| self.task_panel(company, data, run, now, &mono, theme, cx));
+                    .items_baseline()
+                    .gap(px(8.0))
+                    .child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).child("Description"))
+                    .children(edited.map(|edited| div().text_size(px(12.0)).text_color(gpui::rgb(0x8E8D91)).child(edited))),
+            )
+            .child(description)
+            .into_any_element();
+        let sections: Vec<AnyElement> = [Some(description), self.task_sessions(company, data, now, theme, cx), Some(subtasks.into_any_element())].into_iter().flatten().collect();
+        let panel = self.tp.panel.then(|| self.task_panel(company, data, run, now, sections, &mono, theme, cx));
         let _ = window;
         div()
             .id("task-page")
             .track_focus(&self.tp.focus)
             .size_full()
             .flex()
+            .flex_col()
             .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 // `]` shows or hides the panel, unless a text box is taking the keys.
                 if event.keystroke.key == "]" && !event.keystroke.modifiers.modified() && this.tp.focus.is_focused(window) {
@@ -1955,13 +1718,16 @@ impl Shell {
                     cx.notify();
                 }
             }))
-            .child(main)
-            .children(panel)
+            .child(top)
+            .child(div().flex_1().min_h_0().flex().child(middle).children(panel))
             .into_any_element()
     }
 
-    /// ⋯: Pause or Resume, Cancel, Add sub-task, Copy as markdown.
-    fn task_menu(&self, task: &Task, run: Option<crate::data::RunView>, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    /// ⋯: Back, the panel, Activity, Related and Browser (each in the middle column, with the
+    /// way back to the chat), then Pause or Resume, Cancel, Add sub-task, Copy as markdown and
+    /// Archive. `asks`: what its browser waits on you for; `steps`: its browser steps.
+    #[allow(clippy::too_many_arguments)]
+    fn task_menu(&self, task: &Task, run: Option<crate::data::RunView>, asks: usize, steps: usize, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let trigger = ghost_pill(theme)
             .id("tp-more")
             .h(px(26.0))
@@ -1981,6 +1747,30 @@ impl Shell {
                 this.tp.menu = *open;
                 cx.notify();
             }));
+        let panel = self.tp.panel;
+        menu = menu
+            .item(MenuItem::new("Back").on_select(cx.listener(|this, _, _, cx| {
+                this.tp.menu = false;
+                this.task_page_back(cx);
+            })))
+            .item(MenuItem::new(if panel { "Hide properties" } else { "Show properties" }).shortcut("]").on_select(cx.listener(move |this, _, _, cx| {
+                this.tp.menu = false;
+                this.tp.panel = !panel;
+                cx.notify();
+            })))
+            .separator();
+        for (label, which) in [("Activity".to_string(), TaskTab::Activity), ("Related".to_string(), TaskTab::Related), (browser_tab_label(asks, steps), TaskTab::Browser)] {
+            menu = menu.item(MenuItem::new(label).on_select(cx.listener(move |this, _, _, cx| {
+                this.tp.menu = false;
+                // Workers browse while the page is open: Browser reads their steps again.
+                if which == TaskTab::Browser {
+                    this.load_task_page(cx);
+                }
+                this.tp.tab = which;
+                cx.notify();
+            })));
+        }
+        menu = menu.separator();
         if run.is_some() {
             let path = path.clone();
             menu = menu.item(MenuItem::new(if paused { "Resume" } else { "Pause" }).on_select(cx.listener(move |this, _, _, cx| {
@@ -2087,471 +1877,6 @@ impl Shell {
         self.reload(cx);
         self.load_task_page(cx);
         cx.notify();
-    }
-
-    /// Chat: messages, runs, status changes and sub-tasks, oldest first.
-    #[allow(clippy::too_many_arguments)]
-    fn chat_tab(
-        &self,
-        company: &CompanyView,
-        data: &TaskPageData,
-        run: Option<&crate::data::RunView>,
-        now: u64,
-        mono: &SharedString,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let name_of = |id: &str| -> String {
-            if id == GOD {
-                self.user_label()
-            } else {
-                company.profile(id).map(|fox| fox.name.clone()).unwrap_or_else(|| id.to_string())
-            }
-        };
-        let face = |id: &str| -> AnyElement {
-            if id == GOD {
-                self.user_avatar(28.0, theme)
-            } else {
-                let fox = company.profile(id);
-                crate::shell::molecules::foxes::fox_avatar(&name_of(id), fox.and_then(|fox| fox.portrait.as_ref()), 28.0)
-            }
-        };
-        let task = &data.task;
-        let id = task.id.clone().unwrap_or_default();
-        let subs: Vec<&TaskRow> =
-            company.task_rows().filter_map(|row| row.task.as_ref()).filter(|child| task.id.is_some() && child.parent == task.id).collect();
-        let subs_done = subs.iter().filter(|child| child.status == TaskStatus::Done).count();
-        let card = || {
-            div().flex().items_center().gap_3().px(px(14.0)).py(px(10.0)).rounded(px(12.0)).border_1().border_color(theme.border).bg(brand::panel_raised())
-        };
-        // (time, element) pairs, sorted.
-        let mut items: Vec<(u64, AnyElement)> = Vec::new();
-        // The row under your message shows the steps of the run working on it; its run card then doesn't.
-        let working_file = self
-            .tp
-            .sent
-            .as_ref()
-            .filter(|sent| sent.task == task.key)
-            .and_then(|sent| match delivery(sent, &data.chat, &data.runs) {
-                Delivery::Working { file, .. } => Some(file),
-                _ => None,
-            });
-        let row_owns = |file: &std::path::PathBuf| working_file.as_ref() == Some(file);
-        // What a message names that you attached, in the task's files folder.
-        let files_dir = company.projects.iter().find(|project| project.id == data.project_id).map(|project| task::files_dir(&loomfox_core::Project::open(project.path.clone()), task));
-        for (n, message) in data.chat.iter().enumerate() {
-            let when = loomfox_core::time::parse_rfc3339(&message.ts).unwrap_or(0);
-            let named: Vec<PathBuf> = files_dir
-                .iter()
-                .flat_map(|dir| crate::shell::molecules::attachments::file_words(&message.text).into_iter().map(|word| dir.join(word)))
-                .filter(|path| path.is_file())
-                .collect();
-            items.push((
-                when,
-                div()
-                    .flex()
-                    .items_start()
-                    .gap_3()
-                    .child(self.bot_link(format!("tp-msg-face-{n}"), &message.by, LinkLook::Face, face(&message.by), cx))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_baseline()
-                                    .gap_2()
-                                    .child(self.bot_link(
-                                        format!("tp-msg-name-{n}"),
-                                        &message.by,
-                                        LinkLook::Name,
-                                        div().text_sm().font_weight(FontWeight::SEMIBOLD).child(name_of(&message.by)),
-                                        cx,
-                                    ))
-                                    .child(div().text_xs().font_features(crate::tokens::fonts::numeric()).text_color(gpui::rgb(0x6f6e72)).child(ago(when, now))),
-                            )
-                            .child(div().text_sm().line_height(px(21.0)).child(self.chat_text(&format!("tp-msg-{n}"), &message.text, Some(company), theme, cx)))
-                            .when(!named.is_empty(), |this| this.child(self.message_files(n, &named, theme, cx))),
-                    )
-                    .into_any_element(),
-            ));
-        }
-        let events: Vec<&loomfox_core::activity::Event> =
-            company.home.activity.iter().filter(|event| !id.is_empty() && event.task.as_deref() == Some(id.as_str())).collect();
-        // Only a session the badge says works gets the live card.
-        let state = shown_state(company, self.shown_task_row(company), data.task.status, now);
-        let live_file = run.filter(|_| live_shown(&state) == LiveShown::Working).map(|run| run.file.clone());
-        for (n, item) in data.runs.iter().enumerate() {
-            let session = &item.session;
-            let who = session.fox.as_deref().map(name_of).unwrap_or_else(|| session.agent.clone());
-            let agent = self.agent_label(&session.agent);
-            // The row under your message is the live view of the run working on it.
-            if live_file.as_ref() == Some(&session.file) && !row_owns(&session.file) {
-                let stop_run = run.cloned().expect("live run");
-                let glyph = Glyph::of(&state);
-                // What its transcript says it did; agents without one (Codex, Devin) keep the
-                // one line their hooks report.
-                let steps = self.tp.live.as_ref().filter(|(file, steps)| *file == session.file && !steps.calls.is_empty()).map(|(_, steps)| steps);
-                let mut live_line: Vec<String> = Vec::new();
-                if let Some(usd) = item.usd {
-                    live_line.push(format!("{} so far", dollars(usd)));
-                }
-                if !subs.is_empty() {
-                    live_line.push(format!("Sub-tasks {subs_done} of {} done", subs.len()));
-                }
-                // The live terminal is in Code, which only the top bar switches to.
-                live_line.push("Its terminal is in Code (top bar).".into());
-                items.push((
-                    session.started,
-                    card()
-                        .border_color(glyph.color(theme).opacity(0.4))
-                        .child(probed("tp-live", crate::shell::glyph_mark(glyph, 14.0, "tp-live", theme, cx)))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(div().text_sm().child(match &steps {
-                                    Some(steps) => format!(
-                                        "{} for {} · {} · {agent}",
-                                        glyph.word(),
-                                        duration(now.saturating_sub(session.started)),
-                                        crate::shell::templates::companies::plural(steps.calls.len(), "step", "steps")
-                                    ),
-                                    None => format!("{} for {} · {agent}", glyph.word(), duration(now.saturating_sub(session.started))),
-                                }))
-                                .children(steps.iter().flat_map(|steps| {
-                                    let shown = steps.calls.len().saturating_sub(LIVE_STEPS);
-                                    steps.calls[shown..].iter().map(|step| step_line(step, session.worktree.as_deref()))
-                                }).map(|line| {
-                                    div().text_xs().font_family(mono.clone()).text_color(theme.muted_foreground).truncate().child(line)
-                                }))
-                                .children(steps.and_then(|steps| steps.said.clone()).map(|said| {
-                                    div().text_xs().text_color(theme.muted_foreground).italic().truncate().child(if said.ends_with(['.', '!', '?', ':', '…']) { said } else { format!("{said}…") })
-                                }))
-                                .when(steps.is_none(), |this| {
-                                    this.when_some(session.detail.clone(), |this, detail| {
-                                        this.child(div().text_xs().font_family(mono.clone()).text_color(theme.muted_foreground).truncate().child(format!("{detail}…")))
-                                    })
-                                })
-                                .child(div().text_xs().text_color(theme.muted_foreground).child(live_line.join(" · "))),
-                        )
-                        .child(probed(
-                            "tp-stop",
-                            Button::new("tp-stop", "Stop").variant(ButtonVariant::Outline).size(ButtonSize::Xs).on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.co.stop = Some(stop_run.clone());
-                                    cx.notify();
-                                },
-                            )),
-                        ))
-                        .into_any_element(),
-                ));
-                continue;
-            }
-            let summary = run_title(crate::shell::molecules::task_state::run_said(session).as_deref(), &data.task.title);
-            let target = run_target(session);
-            // As the Activity tab says it: a run still open (one woken to answer in a task in
-            // review) says its own state, not how a run ended.
-            let running = company.home.runs.iter().any(|run| run.file == session.file && run.running(now)) && session.status.as_deref() != Some("needs_you");
-            let open = company.home.sessions.iter().find(|open| open.session.file == session.file);
-            let (glyph, word) = match open {
-                _ if handed_in(session, &events) && !running => (Glyph::Done, Glyph::Done.word().to_string()),
-                // The session's word ("Idle"), not the bot's ("Idle · no task").
-                Some(open) => (Glyph::of(&open.state), Glyph::of(&open.state).word().to_string()),
-                None if running => (Glyph::Working, Glyph::Working.word().to_string()),
-                None => run_outcome(session),
-            };
-            // While it works: "Mira · Working 5s", then what it does, from its transcript.
-            let working = running && glyph == Glyph::Working;
-            let meta = if working { working_line(&who, session, now) } else { run_meta(&who, item) };
-            let steps = working.then(|| self.tp.live.as_ref().filter(|(file, _)| *file == session.file && !row_owns(&session.file)).map(|(_, steps)| steps)).flatten();
-            items.push((
-                session.started,
-                card()
-                    .id(("tp-run-card", n))
-                    .when_some(target, |this, (fox, file)| {
-                        this.cursor_pointer().hover(|this| this.bg(theme.accent)).on_click(cx.listener(move |this, _, _, cx| {
-                            this.open_run_on_bot_page(&fox, file.clone(), cx);
-                        }))
-                    })
-                    .child(face(session.fox.as_deref().unwrap_or(GOD)))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(div().text_sm().truncate().child(format!("Run {} · {summary}", n + 1)))
-                            .child(probed(
-                                format!("tp-run-meta-{n}"),
-                                div().text_xs().font_features(crate::tokens::fonts::numeric()).text_color(theme.muted_foreground).child(meta),
-                            ))
-                            .children(steps.iter().flat_map(|steps| {
-                                let shown = steps.calls.len().saturating_sub(LIVE_STEPS);
-                                steps.calls[shown..].iter().map(|step| step_line(step, session.worktree.as_deref()))
-                            }).map(|line| div().text_xs().font_family(mono.clone()).text_color(theme.muted_foreground).truncate().child(line)))
-                            .children(steps.and_then(|steps| steps.said.clone()).map(|said| {
-                                div().text_xs().text_color(theme.muted_foreground).italic().truncate().child(if said.ends_with(['.', '!', '?', ':', '…']) { said } else { format!("{said}…") })
-                            })),
-                    )
-                    .child(crate::shell::molecules::task_state::glyph_badge(glyph, word, format!("tp-act-run-{n}"), theme, cx))
-                    .when(run_target(session).is_some(), |this| {
-                        this.child(probed(format!("tp-run-card-open-{n}"), icon(CHEVRON_RIGHT).size(px(14.0)).text_color(theme.muted_foreground)))
-                    })
-                    .into_any_element(),
-            ));
-        }
-        for (ix, event) in company.home.activity.iter().filter(|event| !id.is_empty() && event.task.as_deref() == Some(id.as_str())).enumerate() {
-            let when = loomfox_core::time::parse_rfc3339(&event.ts).unwrap_or(0);
-            // Asked, stopped, interrupted, failed: the state's shape and word, in its colour.
-            let worker = event.fox.as_deref().map(name_of).unwrap_or_else(|| name_of(&event.by));
-            if let Some((glyph, words)) = state_event(&event.verb, &worker, event.detail.as_deref()) {
-                items.push((
-                    when,
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .text_xs()
-                        .font_features(crate::tokens::fonts::numeric())
-                        .child(probed(format!("tp-event-{ix}"), glyph_word(glyph, glyph.word(), format!("tp-event-{ix}"), theme, cx)))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_color(theme.muted_foreground)
-                                .child(format!("{words} · {}", ago(when, now))),
-                        )
-                        .into_any_element(),
-                ));
-                continue;
-            }
-            if event.verb == verb::EDITED {
-                let what = match event.detail.as_deref() {
-                    Some("title") => "renamed the task".to_string(),
-                    Some(detail) => format!("updated the {detail}"),
-                    None => "updated the task".to_string(),
-                };
-                let changes: Vec<&task::Edit> = data.detail_edits.iter().filter(|edit| edit.ts == event.ts).collect();
-                let open = self.tp.change_open.as_deref() == Some(event.ts.as_str());
-                let at = event.ts.clone();
-                items.push((
-                    when,
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .text_xs()
-                                .font_features(crate::tokens::fonts::numeric())
-                                .text_color(theme.muted_foreground)
-                                .child(div().flex_none().size(px(6.0)).rounded_full().bg(theme.muted_foreground))
-                                .child(div().min_w_0().child(selectable_text::text(
-                                    &self.ch.select,
-                                    format!("tp-event-{ix}"),
-                                    StyledText::new(SharedString::from(format!("{} {what} · {}", name_of(&event.by), ago(when, now)))),
-                                )))
-                                .when(!changes.is_empty(), |this| {
-                                    this.child(probed(
-                                        format!("tp-see-change-{ix}"),
-                                        Button::new(("tp-see-change", ix), if open { "Hide change" } else { "See change" })
-                                            .variant(ButtonVariant::Outline)
-                                            .size(ButtonSize::Xs)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.tp.change_open = if this.tp.change_open.as_deref() == Some(at.as_str()) { None } else { Some(at.clone()) };
-                                                cx.notify();
-                                            })),
-                                    ))
-                                }),
-                        )
-                        .when(open, |this| this.child(change_view(&changes, ix, mono, theme)))
-                        .into_any_element(),
-                ));
-                continue;
-            }
-            let words = match event.verb.as_str() {
-                // A move you made says so; it isn't the bot starting or sending it.
-                verb::STARTED if event.by == GOD => "You moved this to In progress".to_string(),
-                verb::STARTED => format!("{} started this", event.fox.as_deref().map(name_of).unwrap_or_else(|| name_of(&event.by))),
-                verb::REVIEW if event.by == GOD => "You moved this to In review".to_string(),
-                verb::REVIEW => "Sent for your review".to_string(),
-                verb::DONE => "Done".to_string(),
-                verb::TODO => "Moved back to To do".to_string(),
-                verb::DISCARDED => "Cancelled".to_string(),
-                verb::ASSIGNED => match event.fox.as_deref() {
-                    Some(fox) => format!("{} assigned this to {}", name_of(&event.by), name_of(fox)),
-                    None => format!("{} took this off everyone", name_of(&event.by)),
-                },
-                verb::CREATED => format!("{} created this", name_of(&event.by)),
-                _ => continue,
-            };
-            items.push((
-                when,
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .text_xs()
-                    .font_features(crate::tokens::fonts::numeric())
-                    .text_color(theme.muted_foreground)
-                    .child(div().flex_none().size(px(6.0)).rounded_full().bg(theme.muted_foreground))
-                    .child(div().min_w_0().child(selectable_text::text(
-                        &self.ch.select,
-                        format!("tp-event-{ix}"),
-                        StyledText::new(SharedString::from(format!("{words} · {}", ago(when, now)))),
-                    )))
-                    .into_any_element(),
-            ));
-        }
-        for (ix, child) in company
-            .task_rows()
-            .filter_map(|row| row.task.as_ref())
-            .filter(|child| task.id.is_some() && child.parent == task.id)
-            .enumerate()
-        {
-            let created = company
-                .home
-                .activity
-                .iter()
-                .find(|event| event.verb == verb::CREATED && event.task == child.id)
-                .and_then(|event| loomfox_core::time::parse_rfc3339(&event.ts))
-                .unwrap_or_else(|| loomfox_core::time::parse_rfc3339(&child.updated).unwrap_or(0));
-            let target = child.id.clone().unwrap_or_default();
-            items.push((
-                created,
-                card()
-                    .child(div().text_color(theme.muted_foreground).child("↳"))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(div().text_sm().truncate().child(format!("Sub-task {} {}", target, child.title)))
-                            .child({
-                                let state = row_state(company, child, now);
-                                div().text_xs().child(glyph_word(Glyph::of(&state), state.badge_word(), format!("tp-act-sub-{ix}"), theme, cx))
-                            }),
-                    )
-                    .child(probed(
-                        format!("tp-sub-open-{ix}"),
-                        Button::new(("tp-sub-open", ix), "Open").variant(ButtonVariant::Outline).size(ButtonSize::Xs).on_click(
-                            cx.listener(move |this, _, window, cx| this.open_task_id(&target, window, cx)),
-                        ),
-                    ))
-                    .into_any_element(),
-            ));
-        }
-        // Right under your message: the bot has it, or why not (see [`delivery`]).
-        if let Some(sent) = self.tp.sent.as_ref().filter(|sent| sent.task == task.key) {
-            let state = delivery(sent, &data.chat, &data.runs);
-            if state != Delivery::Answered {
-                items.push((sent.at, self.delivery_row(company, data, run, sent, &state, now, mono, theme, cx)));
-            }
-        }
-        items.sort_by_key(|(when, _)| *when);
-        if items.is_empty() {
-            return quiet("No messages yet. Write below to give the bot a note.", theme);
-        }
-        selectable_text::area(&self.ch.select, "tp-chat", div().flex().flex_col().gap_4().children(items.into_iter().map(|(_, item)| item)), cx)
-    }
-
-    /// The row under a message you sent the task's bot: its portrait and name, and where the
-    /// message stands ([`Delivery`]), in the channels' own pieces: dots while it is on its way, the
-    /// Working card with its live steps and Stop, why it was held with the way out. The bot's
-    /// answer replaces it.
-    #[allow(clippy::too_many_arguments)]
-    fn delivery_row(
-        &self,
-        company: &CompanyView,
-        data: &TaskPageData,
-        run: Option<&crate::data::RunView>,
-        sent: &TaskSent,
-        state: &Delivery,
-        now: u64,
-        mono: &SharedString,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        use crate::shell::molecules::chat::{self, CardTone};
-        let fox = company.profile(&sent.fox);
-        let name = fox.map(|fox| fox.name.clone()).unwrap_or_else(|| sent.fox.clone());
-        let face = self.bot_link("tp-sent-face", &sent.fox, LinkLook::Face, crate::shell::molecules::foxes::fox_avatar(&name, fox.and_then(|fox| fox.portrait.as_ref()), 28.0), cx);
-        let title = self.bot_link("tp-sent-name", &sent.fox, LinkLook::Name, name.clone(), cx);
-        let plain = |words: String| div().flex().items_center().gap_2().text_sm().text_color(theme.muted_foreground).child(words);
-        let line = match state {
-            Delivery::Sending => plain(format!("Sending to {name}…")).child(chat::dots("tp-sent", theme, cx)).into_any_element(),
-            Delivery::Received => plain(format!("{name} got your message")).child(chat::dots("tp-sent", theme, cx)).into_any_element(),
-            // Waiting its turn: quieter than the dots, which move.
-            Delivery::Queued => plain(format!("{name} gets it when the current turn ends"))
-                .child(div().flex().gap(px(3.0)).children((0..3).map(|_| div().size(px(5.0)).rounded_full().bg(theme.muted_foreground).opacity(0.3))))
-                .into_any_element(),
-            Delivery::Held(why) => {
-                let words = if why.starts_with(&name) { why.trim_end_matches('.').to_string() } else { format!("{name} wasn't woken: {}", why.trim_end_matches('.')) };
-                let way_out = why.contains(crate::host::summon::HELD) || why.to_lowercase().contains("budget");
-                chat::card(CardTone::Live, theme)
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(div().flex_1().min_w_0().text_sm().child(words))
-                    .when(way_out, |this| {
-                        this.child(probed(
-                            "tp-sent-held-open",
-                            Button::new("tp-sent-held-open", "Open Needs you").variant(ButtonVariant::Outline).size(ButtonSize::Xs).rounded_full().on_click(cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.go(Page::Inbox, cx);
-                            })),
-                        ))
-                    })
-                    .into_any_element()
-            },
-            Delivery::Working { file, since } => {
-                let session = data.runs.iter().map(|item| &item.session).find(|session| session.file == *file);
-                let steps = self.tp.live.as_ref().filter(|(live, _)| live == file).map(|(_, steps)| steps);
-                // A hook with nothing to say writes its event's name ("PreToolUse"): not words.
-                let detail = session.and_then(|session| session.detail.clone()).filter(|detail| detail.trim().contains(' '));
-                let stop = run.filter(|run| run.file == *file).cloned();
-                let head = chat::card(CardTone::Live, theme)
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(chat::spin("tp-sent-spin", theme, cx))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .gap_1()
-                            .text_sm()
-                            .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).text_color(brand::working()).child(format!("Working for {}", chat::short_elapsed(now.saturating_sub(*since)))))
-                            .children(detail.map(|detail| div().min_w_0().truncate().text_color(theme.muted_foreground).child(format!("· {detail}")))),
-                    )
-                    .children(stop.map(|stop| {
-                        probed(
-                            "tp-sent-stop",
-                            Button::new("tp-sent-stop", "Stop").variant(ButtonVariant::Outline).size(ButtonSize::Xs).rounded_full().on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.co.stop = Some(stop.clone());
-                                cx.notify();
-                            })),
-                        )
-                    }));
-                let worktree = session.and_then(|session| session.worktree.clone());
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(head)
-                    .children(steps.iter().flat_map(|steps| {
-                        let shown = steps.calls.len().saturating_sub(LIVE_STEPS);
-                        steps.calls[shown..].iter().map(|step| step_line(step, worktree.as_deref()))
-                    }).map(|line| div().pl_3().text_xs().font_family(mono.clone()).text_color(theme.muted_foreground).truncate().child(line)))
-                    .into_any_element()
-            },
-            Delivery::Answered => div().into_any_element(),
-        };
-        probed("tp-sent-row", chat::bot_row(face, title, line, theme)).into_any_element()
     }
 
     /// For screenshots: the shown task's chat as after Send to its bot at `<epoch>`:
@@ -2792,7 +2117,7 @@ impl Shell {
 
     /// The files a chat message names: pictures as pictures, other files as chips that show
     /// the file in its folder.
-    fn message_files(&self, n: usize, named: &[PathBuf], theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    pub(in crate::shell) fn message_files(&self, n: usize, named: &[PathBuf], theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         use crate::shell::molecules::attachments::is_image;
         div()
             .flex()
@@ -2935,6 +2260,18 @@ impl Shell {
         self.reload(cx);
         self.load_task_page(cx);
         cx.notify();
+    }
+
+    /// Retry under an answer: `text` (your message before it) sent to the task's bot again, as
+    /// Send would; what you were typing stays in the box.
+    pub(in crate::shell) fn retry_task_message(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // What you were writing, and the files held with it, stay in the box for later.
+        let draft = self.tp.reply.read(cx).text().to_string();
+        let held = std::mem::take(&mut self.tp.files);
+        self.tp.reply.update(cx, |input, cx| input.prefill(text.to_string(), cx));
+        self.send_task_reply(window, cx);
+        self.tp.reply.update(cx, |input, cx| input.prefill(draft, cx));
+        self.tp.files = held;
     }
 
     /// Request changes: a box for the note to its bot; Enter or Send back sends it.
@@ -3482,6 +2819,7 @@ impl Shell {
         data: &TaskPageData,
         run: Option<&crate::data::RunView>,
         now: u64,
+        sections: Vec<AnyElement>,
         mono: &SharedString,
         theme: &Theme,
         cx: &mut Context<Self>,
@@ -4211,6 +3549,8 @@ impl Shell {
             )
         };
         let count = |label: &str, n: usize| if n == 0 { label.to_string() } else { format!("{label} {n}") };
+        // Plan, Files and Tasks have tabs only when one of them has something.
+        let has_tabs = !plan.is_empty() || !files.is_empty() || tasks_count > 0;
         let tabs = div()
             .flex()
             .items_center()
@@ -4223,24 +3563,32 @@ impl Shell {
             .child(tab(count("Plan", plan.len() - plan_done), PanelTab::Plan, 1))
             .child(tab(count("Files", files.len()), PanelTab::Files, 2))
             .child(tab(count("Tasks", tasks_count), PanelTab::Tasks, 3));
+        let shown = if has_tabs { shown } else { PanelTab::Properties };
         let body = match shown {
-            PanelTab::Properties => {
-                div().child(work).child(links).child(place).child(spend).child(about).into_any_element()
-            },
+            // The board's order: the task's properties, its description, its sessions, then the
+            // rest of what it has.
+            PanelTab::Properties => div()
+                .child(work)
+                .child(div().flex().flex_col().gap(px(22.0)).px_4().py(px(18.0)).border_b_1().border_color(theme.border).children(sections))
+                .child(links)
+                .child(place)
+                .child(spend)
+                .child(about)
+                .into_any_element(),
             PanelTab::Plan => plan_body,
             PanelTab::Files => files_body,
             PanelTab::Tasks => tasks_body,
         };
         div()
             .id("tp-panel-body")
-            .w(px(340.0))
+            .w(px(320.0))
             .flex_none()
             .h_full()
             .overflow_y_scroll()
             .border_l_1()
             .border_color(theme.border)
-            .bg(gpui::rgb(0x0f0f10))
-            .child(tabs)
+            .bg(gpui::rgb(0x0d0d0e))
+            .when(has_tabs, |this| this.child(tabs))
             .child(body)
             .into_any_element()
     }
@@ -4647,9 +3995,6 @@ fn may_do(rules: &loomfox_core::browser::Browser, host: &str) -> Vec<(&'static s
         .collect()
 }
 
-/// How many of the live run's latest steps its card shows.
-const LIVE_STEPS: usize = 3;
-
 /// A run's title: what its agent last said when that is a sentence, else the task's title.
 /// A bare hook event name ("SessionStart", "Stop") says nothing, as on the bot page.
 fn run_title(detail: Option<&str>, task_title: &str) -> String {
@@ -4660,30 +4005,6 @@ fn run_title(detail: Option<&str>, task_title: &str) -> String {
 /// stays in Companies. A run of yours has no bot page, so its row does nothing.
 fn run_target(session: &loomfox_core::usage::Session) -> Option<(String, PathBuf)> {
     session.fox.clone().filter(|fox| fox != GOD && !fox.is_empty()).map(|fox| (fox, session.file.clone()))
-}
-
-/// A step as the live card shows it: "edit  shop/about.md  +18", its path inside the worktree.
-fn step_line(step: &loomfox_core::usage::Step, worktree: Option<&std::path::Path>) -> String {
-    let verb = match step.tool.as_str() {
-        "Read" => "read".to_string(),
-        "Edit" | "MultiEdit" | "NotebookEdit" => "edit".to_string(),
-        "Write" => "write".to_string(),
-        "Bash" => "run".to_string(),
-        "Grep" | "Glob" | "WebSearch" => "search".to_string(),
-        "WebFetch" => "fetch".to_string(),
-        "TodoWrite" => "plan".to_string(),
-        "Task" | "Agent" => "hand off".to_string(),
-        other => other.to_lowercase(),
-    };
-    let mut line = verb;
-    if let Some(target) = step.target.as_deref().filter(|_| step.tool != "TodoWrite") {
-        line.push_str("  ");
-        line.push_str(&in_worktree(target, worktree));
-    }
-    if step.added > 0 {
-        line.push_str(&format!("  +{}", step.added));
-    }
-    line
 }
 
 /// `path` inside `worktree` when it is there, else as it is.
@@ -4833,38 +4154,6 @@ mod tests {
         assert_eq!(run_target(&session(Some("bram"))), Some(("bram".into(), PathBuf::from("/s/2026-12-12-r2.jsonl"))));
         assert_eq!(run_target(&session(Some(GOD))), None);
         assert_eq!(run_target(&session(None)), None);
-    }
-
-    #[test]
-    fn steps_read_as_short_lines_inside_the_worktree() {
-        use loomfox_core::usage::Step;
-        let worktree = std::path::Path::new("/w/sam");
-        let step = |tool: &str, target: &str, added: usize| Step { tool: tool.into(), target: Some(target.into()), added, ..Step::default() };
-        assert_eq!(step_line(&step("Read", "/w/sam/shop/notes/studio.md", 0), Some(worktree)), "read  shop/notes/studio.md");
-        assert_eq!(step_line(&step("Edit", "/w/sam/shop/about.md", 18), Some(worktree)), "edit  shop/about.md  +18");
-        assert_eq!(step_line(&step("Bash", "cargo test", 0), Some(worktree)), "run  cargo test");
-        assert_eq!(step_line(&step("Read", "/elsewhere/a.md", 0), Some(worktree)), "read  /elsewhere/a.md");
-        assert_eq!(step_line(&step("TodoWrite", "x", 0), None), "plan");
-        assert_eq!(step_line(&step("mcp__github__get_issue", "42", 0), None), "mcp__github__get_issue  42");
-    }
-
-    /// Asked, stopped, interrupted and failed show in the chat with their shape and word.
-    #[test]
-    fn session_events_get_their_state_shape() {
-        assert_eq!(state_event(verb::ASKED, "Sam", Some("Which tone?")), Some((Glyph::NeedsYou, "Sam asked: Which tone?".into())));
-        assert_eq!(state_event(verb::ASKED, "Sam", Some("  ")), Some((Glyph::NeedsYou, "Sam asked you something".into())));
-        assert_eq!(state_event(verb::STOPPED, "Sam", None), Some((Glyph::Stopped, "Sam stopped without reporting".into())));
-        assert_eq!(state_event(verb::INTERRUPTED, "Sam", None).map(|(glyph, _)| glyph), Some(Glyph::Interrupted));
-        assert_eq!(state_event(verb::FAILED, "Sam", Some("exit 1")), Some((Glyph::Failed, "Sam's run failed: exit 1".into())));
-        assert_eq!(state_event(verb::STARTED, "Sam", None), None);
-        assert_eq!(state_event(verb::DONE, "Sam", None), None);
-        // The word before each line is the token's own.
-        let words: Vec<&str> = [verb::ASKED, verb::STOPPED, verb::INTERRUPTED, verb::FAILED]
-            .iter()
-            .filter_map(|event| state_event(event, "Sam", None))
-            .map(|(glyph, _)| glyph.word())
-            .collect();
-        assert_eq!(words, ["Needs you", "Stopped", "Interrupted", "Failed"]);
     }
 
     /// A run that ended without finishing gets a banner naming what happened; a stopped one
@@ -5444,32 +4733,6 @@ mod tests {
         (dir, session, events)
     }
 
-    /// The user's OPN-2 card read "46s · 415k tokens · $0.42": its run's usage line (copied from
-    /// the real one) and its turn's end, even after the host went and it was resumed at its prompt.
-    #[test]
-    fn a_run_card_shows_its_real_time_tokens_and_cost() {
-        let dir = tempfile::tempdir().unwrap();
-        let company = dir.path();
-        let sessions = company.join("projects/forge/sessions");
-        std::fs::create_dir_all(&sessions).unwrap();
-        std::fs::create_dir_all(company.join("usage")).unwrap();
-        let log = r#"{"ts":"2026-12-12T23:40:46Z","event":"start","session":"2026-12-12-234046-f7ae69","agent":"claude","fox":"nadia","project":"forge","task":"2"}
-{"ts":"2026-12-12T23:40:46Z","event":"status","status":"working","detail":"UserPromptSubmit"}
-{"ts":"2026-12-12T23:41:32Z","event":"status","status":"ready","detail":"Stop"}
-{"ts":"2026-12-12T23:50:36Z","event":"status","status":"idle","detail":"SessionEnd"}
-{"ts":"2026-12-12T23:50:37Z","event":"exit","code":null,"how":"host_lost"}
-{"ts":"2026-12-12T23:50:38Z","event":"resumed","restored":true}
-{"ts":"2026-12-12T23:50:38Z","event":"status","status":"idle","detail":"Recovered"}
-{"ts":"2026-12-13T00:08:52Z","event":"exit","code":null,"how":"host_lost"}
-"#;
-        std::fs::write(sessions.join("2026-12-12-234046-f7ae69.jsonl"), log).unwrap();
-        let usage = r#"{"fox":"nadia","session":"2026-12-12-234046-f7ae69","project":"forge","agent":"claude","model":"claude-opus-5-5","day":12,"input":14,"output":3687,"cache_write":34372,"cache_read":376445,"usd":0.4241}"#;
-        std::fs::write(company.join("usage/2026-12.jsonl"), format!("{usage}\n")).unwrap();
-        let runs = loomfox_core::usage::task_runs(company, "forge", "2");
-        assert_eq!(runs.len(), 1);
-        assert_eq!(run_meta("Nadia", &runs[0]), "Nadia · 46s · 415k tokens · $0.42");
-    }
-
     /// The bug: OPN-2's Chat said "Interrupted · Nadia's run was cut off mid-work" and its run
     /// card "Stopped", for a run that finished and sent the task for review.
     #[test]
@@ -5538,23 +4801,6 @@ mod tests {
         assert_eq!(changes.iter().map(|edit| edit.field.as_str()).collect::<Vec<_>>(), vec!["title", "description"]);
     }
 
-    #[test]
-    fn a_change_reads_as_lines_gone_and_come() {
-        let lines = line_diff("# Plan\n- one\n- two", "# Plan\n- one\n- 2\n- three");
-        assert_eq!(
-            lines,
-            vec![
-                (' ', "# Plan".to_string()),
-                (' ', "- one".to_string()),
-                ('-', "- two".to_string()),
-                ('+', "- 2".to_string()),
-                ('+', "- three".to_string())
-            ]
-        );
-        assert_eq!(line_diff("", "New."), vec![('+', "New.".to_string())]);
-        assert_eq!(line_diff("Old", "Better"), vec![('-', "Old".to_string()), ('+', "Better".to_string())]);
-    }
-
     /// After Send, the line under the composer tells the truth as it happens.
     #[test]
     fn the_sent_line_follows_the_woken_run_to_its_answer() {
@@ -5596,9 +4842,6 @@ mod tests {
         let runs = [Run { session: done, ..Default::default() }];
         let sent = TaskSent { task: "4-rank".into(), fox: "mira".into(), at, reached: Some(task_reached_words("Mira", &Reached::Woken(15))), kind: Some(Reached::Woken(15)) };
         assert_eq!(sent_line("Mira", &sent, &[], &runs, at + 2), "Mira was woken to answer");
-        // A working run card reads "Mira · Working 5s".
-        let working = loomfox_core::usage::Session { fox: Some("mira".into()), started: at + 1, last: at + 4, turn_started: Some(at + 2), status: Some("working".into()), ..Default::default() };
-        assert_eq!(working_line("Mira", &working, at + 7), "Mira · Working 5s");
     }
 
     /// The row under your message moves Sending, Received, Working, Answered only on the bot's
