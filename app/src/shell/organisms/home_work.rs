@@ -330,6 +330,8 @@ pub(in crate::shell) fn event_words(event: &Event, name_of: &dyn Fn(&str) -> Str
             Some(fox) => (String::new(), task, format!(" went to {fox}")),
             None => (String::new(), task, " has no one on it now".into()),
         },
+        verb::EDITED if detail == "title" => (format!("{by} renamed "), task, String::new()),
+        verb::EDITED => (format!("{by} updated the {detail} of "), task, String::new()),
         verb::ASKED => (format!("{worker} asked on "), task, String::new()),
         verb::STOPPED => (format!("{worker} stopped "), task, " without reporting".into()),
         verb::INTERRUPTED => (format!("{worker}'s "), task, " was interrupted".into()),
