@@ -215,7 +215,7 @@ impl Shell {
                     let head = self.turn_head(company, &message.by, at(&message.ts), &format!("tp-said-{ix}"), now, cx);
                     let body = ai::answer(self.message_body(company, data, *ix, theme, cx));
                     let actions = self.turn_actions(company, data, &format!("tp-said-{ix}"), &message.by, &[message], None, last_bot == Some(n), theme, cx);
-                    self.bot_message(&format!("tp-said-{ix}"), head, vec![body, actions], last_bot == Some(n))
+                    self.bot_message(&format!("tp-said-{ix}"), head, vec![body, actions])
                 },
                 Entry::Edit(ix) => {
                     let event = &company.home.activity[*ix];
@@ -226,7 +226,7 @@ impl Shell {
                     let fox = ask.access.as_ref().map(|access| access.fox.clone()).unwrap_or_default();
                     let head = self.turn_head(company, &fox, at(&ask.created), &format!("tp-ask-{ix}"), now, cx);
                     let rows = self.ask_rows(company, ask, &format!("tp-ask-{ix}"), now, theme, cx);
-                    self.bot_message(&format!("tp-ask-{ix}"), head, rows, true)
+                    self.bot_message(&format!("tp-ask-{ix}"), head, rows)
                 },
             };
             shown.push(element);
@@ -242,10 +242,9 @@ impl Shell {
         div().w_full().flex().flex_col().gap(px(24.0)).children(shown).into_any_element()
     }
 
-    /// A bot message: its head, then what it holds indented to its name. `actions_shown`: the
-    /// actions row stays visible (the latest answer); otherwise it shows on hover.
-    fn bot_message(&self, key: &str, head: AnyElement, body: Vec<AnyElement>, actions_shown: bool) -> AnyElement {
-        let _ = actions_shown;
+    /// A bot message: its head, then what it holds indented to its name. It is the hover group
+    /// that shows an earlier answer's actions row.
+    fn bot_message(&self, key: &str, head: AnyElement, body: Vec<AnyElement>) -> AnyElement {
         probed(
             key.to_string(),
             div()
@@ -372,7 +371,7 @@ impl Shell {
             body.push(self.turn_actions(company, data, &key, &turn.fox, &answers, Some(turn.start), last_bot, theme, cx));
         }
         let head = self.turn_head(company, &turn.fox, turn.start, &key, now, cx);
-        self.bot_message(&key, head, body, last_bot)
+        self.bot_message(&key, head, body)
     }
 
     /// An expanded turn's rows, by time: Received, then its items (a plan step's under it),
