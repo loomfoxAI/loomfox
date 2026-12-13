@@ -3,14 +3,16 @@
 //! (portrait, name, role, manager, instructions, agent and model, what it may do, Pause or
 //! remove) and the Browser tab.
 
-use gpui::{AnyElement, App, Context, Entity, FontWeight, Window, div, img, prelude::*, px};
-use loomfox_core::fox::GOD;
+use std::path::{Path, PathBuf};
 
-use crate::data::{CompanyView, FoxView};
+use gpui::{AnyElement, App, Context, Entity, FontWeight, Window, div, img, prelude::*, px};
+use loomfox_core::fox::{GOD, Portrait};
+
+use crate::data::{self, CompanyView, FoxView};
 use crate::shell::Shell;
 use crate::shell::molecules::foxes::{fox_badge, you_avatar};
 use crate::shell::molecules::portraits::{Choice, Picker, SAMPLES};
-use crate::shell::pages::hire_onboard::tinted;
+use crate::shell::pages::hire_onboard::{tint_thumb, tinted_png};
 use crate::shell::organisms::worker_settings::{agent_choice, model_typed, models, select_trigger};
 use crate::shell::pages::bot_draft::{self, BotDraft, Values};
 use crate::shell::pages::bot_page::BotTab;
@@ -24,6 +26,57 @@ use crate::ui::dialog::Dialog;
 use crate::ui::dropdown_menu::{DropdownMenu, MenuItem};
 use crate::ui::input::TextInput;
 use crate::ui::popover::Side;
+
+/// What a portrait write saves: a sample on its tint (made when written, off the UI thread), or
+/// the upload's bytes.
+pub(in crate::shell) enum PortraitSource {
+    Sample { fox: usize, tint: usize },
+    Upload(Portrait),
+}
+
+impl PortraitSource {
+    fn portrait(self) -> Portrait {
+        match self {
+            Self::Sample { fox, tint } => Portrait { ext: "png".into(), bytes: tinted_png(fox, tint) },
+            Self::Upload(portrait) => portrait,
+        }
+    }
+}
+
+/// One portrait to write to a bot's folder.
+pub(in crate::shell) struct PortraitJob {
+    company: PathBuf,
+    fox: String,
+    source: PortraitSource,
+}
+
+/// The open bot's portrait writes: one at a time, and the newest pick waits behind the running
+/// one, so clicking through samples ends on the last one clicked.
+#[derive(Default)]
+pub(in crate::shell) struct PortraitWrites {
+    running: bool,
+    next: Option<PortraitJob>,
+}
+
+impl PortraitWrites {
+    /// The job to start now, or None when one is running (this one then waits, replacing an
+    /// older one that was waiting).
+    fn submit(&mut self, job: PortraitJob) -> Option<PortraitJob> {
+        if self.running {
+            self.next = Some(job);
+            return None;
+        }
+        self.running = true;
+        Some(job)
+    }
+
+    /// A write ended: the one waiting to start next, if any.
+    fn finish(&mut self) -> Option<PortraitJob> {
+        let next = self.next.take();
+        self.running = next.is_some();
+        next
+    }
+}
 
 /// Where you were going when you left a bot with unsaved changes: done once Save or Discard
 /// is picked, dropped by Cancel.
@@ -362,11 +415,69 @@ impl Shell {
             .into_any_element()
     }
 
-    /// A sample portrait, or an upload, becomes the bot's portrait now.
+    /// A sample portrait, or an upload, becomes the bot's portrait now: the pick shows at once
+    /// and the file is written off the UI thread. Nothing is read again: only this bot's face
+    /// is swapped in the loaded data when the write lands.
     fn bot_portrait(&mut self, choice: Choice, cx: &mut Context<Self>) {
         self.ws.picker.choice = choice;
-        let Some(portrait) = self.ws.picker.portrait() else { return };
-        self.bot_save("the portrait", cx, move |co, id| loomfox_core::fox::set_portrait(co, id, &portrait).map(|_| ()));
+        self.ws.picker.error = None;
+        let source = match &self.ws.picker.choice {
+            Choice::Sample(ix) => PortraitSource::Sample { fox: *ix, tint: self.ws.picker.tint },
+            Choice::Upload { portrait, .. } => PortraitSource::Upload(portrait.clone()),
+            Choice::Current { .. } => return,
+        };
+        let Some(company) = self.current_company().map(|company| company.path.clone()) else { return };
+        let job = PortraitJob { company, fox: self.co.bot.fox.clone(), source };
+        if let Some(job) = self.co.bot.portrait_writes.submit(job) {
+            self.write_portrait(job, cx);
+        }
+        cx.notify();
+    }
+
+    /// Writes one portrait on the background executor; the newest pick waiting behind it
+    /// (clicks in a row) is written after, so the last one clicked is the one that stays.
+    fn write_portrait(&mut self, job: PortraitJob, cx: &mut Context<Self>) {
+        let PortraitJob { company, fox, source } = job;
+        let task = {
+            let (company, fox) = (company.clone(), fox.clone());
+            cx.background_executor().spawn(async move { loomfox_core::fox::set_portrait(&company, &fox, &source.portrait()) })
+        };
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.portrait_written(&company, &fox, result, cx);
+                if let Some(next) = this.co.bot.portrait_writes.finish() {
+                    this.write_portrait(next, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// A portrait file landed: that bot's face is read from the file alone and drawn again
+    /// wherever it shows (the header, the sidebar, posts); the company is not loaded again.
+    fn portrait_written(&mut self, company: &Path, fox: &str, result: Result<PathBuf, String>, cx: &mut Context<Self>) {
+        match result {
+            Ok(path) => {
+                let stamp = data::portrait_stamp(&path);
+                let profile = self.companies.iter_mut().find(|each| each.path == company).and_then(|each| each.profiles.iter_mut().find(|profile| profile.id == fox));
+                if let Some(profile) = profile {
+                    profile.portrait = Some(path.clone());
+                    profile.portrait_stamp = stamp;
+                }
+                // Images are cached by path: a face saved over the same file is read again.
+                gpui::ImageSource::from(path).remove_asset(cx);
+                if self.co.bot.fox == fox {
+                    self.co.error = None;
+                    self.co.bot.notice = Some("Saved the portrait.".into());
+                }
+            },
+            Err(error) => {
+                self.co.bot.notice = None;
+                self.co.error = Some(error);
+            },
+        }
+        cx.notify();
     }
 
     /// Generate on an empty soul: one no-tools call (the hire Generate path) from the bot's
@@ -544,6 +655,7 @@ impl Shell {
                 .size(ButtonSize::Xs)
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.co.bot.portrait_open = !this.co.bot.portrait_open;
+                    this.warm_tints(this.ws.picker.tint, cx);
                     cx.notify();
                 })),
         );
@@ -563,7 +675,7 @@ impl Shell {
                     .cursor_pointer()
                     .border_2()
                     .border_color(if on { brand::fox_orange() } else { gpui::transparent_black() })
-                    .child(img(tinted(ix, self.ws.picker.tint).0).size_full().rounded_full())
+                    .child(img(tint_thumb(ix, self.ws.picker.tint)).size_full().rounded_full())
                     .on_click(cx.listener(move |this, _, _, cx| this.bot_portrait(Choice::Sample(ix), cx)))
             });
             let upload = matches!(self.ws.picker.choice, Choice::Upload { .. }).then(|| {
@@ -859,6 +971,53 @@ fn boxed(title: impl IntoElement, right: Option<AnyElement>, body: impl IntoElem
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+
+    fn job(company: &Path, fox: usize) -> PortraitJob {
+        PortraitJob { company: company.into(), fox: "wren".into(), source: PortraitSource::Sample { fox, tint: 0 } }
+    }
+
+    /// Clicking through samples fast: one write runs, the newest waits behind it and replaces
+    /// older waiting ones, and the file ends as the last click chose.
+    #[test]
+    fn clicking_through_samples_writes_the_last_one_clicked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let company = tmp.path();
+        std::fs::create_dir_all(company.join("foxes/wren")).unwrap();
+        std::fs::write(company.join("foxes/wren/fox.toml"), "name = \"Wren\"\n").unwrap();
+        let mut writes = PortraitWrites::default();
+        let mut started = Vec::new();
+        for ix in [1, 2, 3, 4] {
+            started.extend(writes.submit(job(company, ix)).map(|job| job.source.portrait().bytes));
+        }
+        assert_eq!(started, [SAMPLES[1].to_vec()], "only the first click starts a write");
+        let mut order = Vec::new();
+        while let Some(next) = writes.finish() {
+            order.push(next.source.portrait().bytes);
+        }
+        assert_eq!(order, [SAMPLES[4].to_vec()], "the clicks between are dropped");
+        assert!(writes.submit(job(company, 5)).is_some(), "idle again");
+        loomfox_core::fox::set_portrait(company, "wren", &PortraitSource::Sample { fox: 4, tint: 0 }.portrait()).unwrap();
+        assert_eq!(std::fs::read(company.join("foxes/wren/portrait.png")).unwrap(), SAMPLES[4]);
+    }
+
+    /// A tint is made once and shared: the grid never waits for it (it shows the art as drawn
+    /// until it is ready), and the file saved is the same image the grid shows.
+    #[test]
+    fn a_tint_is_made_once_and_the_grid_does_not_wait_for_it() {
+        // Tint 7 is used by no other test.
+        let tint = 7;
+        let drawn = crate::shell::molecules::portraits::sample_image(2);
+        assert!(!crate::shell::pages::hire_onboard::tint_warm(tint));
+        assert!(Arc::ptr_eq(&tint_thumb(2, tint), &drawn), "not made yet: the art as drawn");
+        crate::shell::pages::hire_onboard::warm_tint(tint);
+        assert!(crate::shell::pages::hire_onboard::tint_warm(tint));
+        let shown = tint_thumb(2, tint);
+        assert!(!Arc::ptr_eq(&shown, &drawn));
+        assert!(Arc::ptr_eq(&shown, &tint_thumb(2, tint)), "the same image every draw: never decoded twice");
+        assert_eq!(shown.bytes(), tinted_png(2, tint).as_slice());
+        assert_ne!(tinted_png(2, tint), SAMPLES[2]);
+    }
 
     #[test]
     fn every_old_settings_section_opens_its_tab() {

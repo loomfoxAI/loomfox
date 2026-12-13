@@ -100,6 +100,8 @@ pub(in crate::shell) struct BotPage {
     pub tab: Cell<BotTab>,
     /// Profile's portrait picker is open.
     pub portrait_open: bool,
+    /// Portrait files being written, off the UI thread.
+    pub portrait_writes: crate::shell::pages::bot_edit::PortraitWrites,
     pub tasks: TaskFilter,
     /// The connector whose access menu is open.
     pub access_open: Option<String>,
@@ -1348,7 +1350,7 @@ impl Shell {
                     .gap_3()
                     .px_4()
                     .py_2p5()
-                    .child(crate::shell::atoms::logos::connector_mark(&connector.catalog, &connector.name, 28.0))
+                    .child(crate::shell::atoms::logos::connector_logo(connector, 28.0))
                     .child(
                         div()
                             .flex_1()
@@ -1384,7 +1386,7 @@ impl Shell {
                     .gap_3()
                     .px_4()
                     .py_2p5()
-                    .child(crate::shell::atoms::logos::connector_mark(&connector.catalog, &connector.name, 28.0).opacity(0.6))
+                    .child(crate::shell::atoms::logos::connector_logo(connector, 28.0).opacity(0.6))
                     .child(
                         div()
                             .flex_1()

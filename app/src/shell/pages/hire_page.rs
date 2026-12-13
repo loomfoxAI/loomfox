@@ -922,7 +922,7 @@ impl Shell {
     fn hire_connectors(&self, company: &crate::data::CompanyView, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let have = worker::connectors(&company.path);
         let mut items: Vec<(String, String, String, bool)> =
-            have.iter().map(|c| (c.id.clone(), c.name.clone(), c.catalog.clone(), true)).collect();
+            have.iter().map(|c| (c.id.clone(), c.name.clone(), worker::entry_for(c).map_or(c.catalog.clone(), |entry| entry.id.clone()), true)).collect();
         for entry in worker::catalog() {
             if !items.iter().any(|(id, ..)| *id == entry.id) {
                 items.push((entry.id.clone(), entry.name.clone(), entry.id.clone(), false));
