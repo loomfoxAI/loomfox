@@ -245,7 +245,6 @@ pub fn effort_args(caps: &crate::agents::Caps, effort: &str) -> Vec<String> {
     }
     match caps.effort {
         Effort::Flag(flag) => vec![flag.to_string(), effort.to_string()],
-        Effort::Config(key) => vec!["-c".to_string(), format!("{key}=\"{effort}\"")],
         Effort::None => Vec::new(),
     }
 }
@@ -399,7 +398,7 @@ mod tests {
     #[test]
     fn effort_becomes_the_agents_own_flag_only_when_it_has_one() {
         assert_eq!(effort_args(&crate::agents::CLAUDE, "high"), ["--effort", "high"]);
-        assert_eq!(effort_args(&crate::agents::CODEX, "low"), ["-c", "model_reasoning_effort=\"low\""]);
+        assert!(effort_args(&crate::agents::CODEX, "low").is_empty(), "Codex's levels aren't known");
         assert!(effort_args(&crate::agents::CLAUDE, "").is_empty());
         assert!(effort_args(&crate::agents::CLAUDE, "turbo").is_empty());
         assert!(effort_args(&crate::agents::GEMINI, "high").is_empty());

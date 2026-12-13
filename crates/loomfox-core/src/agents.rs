@@ -179,8 +179,6 @@ pub struct Caps {
 pub enum Effort {
     /// `{flag} <level>` (Claude Code's `--effort high`).
     Flag(&'static str),
-    /// `-c {key}="<level>"` (Codex's `model_reasoning_effort`).
-    Config(&'static str),
     /// It has no such setting.
     #[default]
     None,
@@ -315,9 +313,9 @@ pub const CLAUDE: Caps = Caps {
 pub const CODEX: Caps = Caps {
     model_flag: Some("-m"),
     models: &[],
-    // `codex exec --help`: `-c model_reasoning_effort` is the reasoning effort config key.
-    effort: Effort::Config("model_reasoning_effort"),
-    efforts: &["low", "medium", "high"],
+    // `codex exec --help` names `-c model_reasoning_effort` but lists no levels, so none is offered.
+    effort: Effort::None,
+    efforts: &[],
     globe_model: true,
     instructions: Instructions::CodexDeveloper,
     mcp: Mcp::CodexOverrides,

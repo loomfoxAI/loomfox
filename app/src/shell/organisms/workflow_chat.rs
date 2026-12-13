@@ -59,8 +59,6 @@ pub(in crate::shell) struct DirectUi {
     pub who_menu: Option<usize>,
     /// Why the last change by hand didn't take.
     pub step_error: Option<String>,
-    /// What each bot's DM asked its next turn to use, by company and bot.
-    pub picks: std::collections::HashMap<String, crate::shell::organisms::dm_model::Pick>,
     /// The model or effort pill whose menu is open.
     pub menu: Option<crate::shell::organisms::dm_model::Menu>,
     /// The conversation's scroll: it follows the answers down while you are at the bottom.
@@ -109,7 +107,6 @@ impl DirectUi {
             add_input,
             who_menu: None,
             step_error: None,
-            picks: std::collections::HashMap::new(),
             menu: None,
             scroll: ChatScroll::default(),
         }

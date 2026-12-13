@@ -15,14 +15,7 @@ use crate::tokens::theme::Theme;
 use crate::ui::dropdown_menu::{DropdownMenu, MenuItem};
 use crate::ui::popover::Side;
 
-/// What one bot's DM asks its next turn to use; None: what the bot is set to.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(in crate::shell) struct Pick {
-    /// A model (`""`: the agent's own default).
-    pub model: Option<String>,
-    /// An effort level (`""`: the agent's own).
-    pub effort: Option<String>,
-}
+pub(in crate::shell) use crate::ui_state::DmPick as Pick;
 
 /// Which pill's menu is open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,7 +67,7 @@ pub(in crate::shell) fn effective_model(saved: &str, pick: &Pick) -> String {
 }
 
 /// Remembers an edit to the choice of conversation `key`.
-fn remember(picks: &mut std::collections::HashMap<String, Pick>, key: &str, edit: impl FnOnce(&mut Pick)) {
+fn remember(picks: &mut std::collections::BTreeMap<String, Pick>, key: &str, edit: impl FnOnce(&mut Pick)) {
     edit(picks.entry(key.to_string()).or_default());
 }
 
@@ -91,14 +84,9 @@ fn label_of(choices: &[(String, String)], value: &str) -> String {
 }
 
 impl Shell {
-    /// This conversation's key in the choices: per company and bot.
-    fn dm_key(&self) -> Option<String> {
-        Some(format!("{}|{}", self.current_company()?.path.display(), self.direct.fox))
-    }
-
     /// What this DM's next turn was asked to use.
     pub(in crate::shell) fn dm_pick(&self) -> Pick {
-        self.dm_key().and_then(|key| self.direct.picks.get(&key).cloned()).unwrap_or_default()
+        self.company_ui().dm_picks.get(&self.direct.fox).cloned().unwrap_or_default()
     }
 
     /// The writer for this DM's next turn, with its model and effort as chosen.
@@ -110,11 +98,9 @@ impl Shell {
     }
 
     fn dm_choose(&mut self, edit: impl FnOnce(&mut Pick), cx: &mut Context<Self>) {
-        if let Some(key) = self.dm_key() {
-            remember(&mut self.direct.picks, &key, edit);
-        }
+        let fox = self.direct.fox.clone();
         self.direct.menu = None;
-        cx.notify();
+        self.update_company_ui(|ui| remember(&mut ui.dm_picks, &fox, edit), cx);
     }
 
     /// Writes the model this DM is using as `fox`'s own, and drops the choice (it is the bot's now).
@@ -123,9 +109,8 @@ impl Shell {
         let mut pick = self.dm_pick();
         match make_default(&path, fox, &mut pick) {
             Ok(()) => {
-                if let Some(key) = self.dm_key() {
-                    remember(&mut self.direct.picks, &key, |kept| kept.model = pick.model);
-                }
+                let fox = fox.to_string();
+                self.update_company_ui(|ui| remember(&mut ui.dm_picks, &fox, |kept| kept.model = pick.model), cx);
             },
             Err(error) => self.direct.error = Some(error),
         }
@@ -146,7 +131,7 @@ impl Shell {
         let models = model_choices(spec.caps, &saved);
         if !models.is_empty() {
             let current = effective_model(&saved, &pick);
-            let mut menu = self.dm_menu("dm-model", label_of(&models, &current), self.direct.menu == Some(Menu::Model), Menu::Model, theme, cx).label(spec.name.clone()).separator();
+            let mut menu = self.dm_menu("dm-model", (None, if current.is_empty() { "Default model".into() } else { label_of(&models, &current) }), self.direct.menu == Some(Menu::Model), Menu::Model, theme, cx).label(spec.name.clone()).separator();
             for (value, label) in models {
                 let selected = value == current;
                 menu = menu.item(MenuItem::new(label).radio(selected).on_select(cx.listener(move |this, _, _, cx| {
@@ -166,7 +151,7 @@ impl Shell {
         let efforts = effort_choices(spec.caps);
         if !efforts.is_empty() {
             let current = pick.effort.clone().unwrap_or_default();
-            let mut menu = self.dm_menu("dm-effort", label_of(&efforts, &current), self.direct.menu == Some(Menu::Effort), Menu::Effort, theme, cx).label("Effort").separator();
+            let mut menu = self.dm_menu("dm-effort", (Some("Effort"), label_of(&efforts, &current)), self.direct.menu == Some(Menu::Effort), Menu::Effort, theme, cx).label("Effort").separator();
             for (value, label) in efforts {
                 let selected = value == current;
                 menu = menu.item(MenuItem::new(label).radio(selected).on_select(cx.listener(move |this, _, _, cx| {
@@ -180,7 +165,7 @@ impl Shell {
     }
 
     /// A pill and its menu, opening above it, left-aligned.
-    fn dm_menu(&self, id: &'static str, value: String, open: bool, which: Menu, theme: &Theme, cx: &mut Context<Self>) -> DropdownMenu {
+    fn dm_menu(&self, id: &'static str, (name, value): (Option<&'static str>, String), open: bool, which: Menu, theme: &Theme, cx: &mut Context<Self>) -> DropdownMenu {
         let pill = div()
             .id(SharedString::from(format!("{id}-pill")))
             .h(px(32.0))
@@ -196,7 +181,8 @@ impl Shell {
             .text_color(theme.muted_foreground)
             .cursor_pointer()
             .hover(|this| this.bg(theme.accent))
-            .child(value)
+            .children(name.map(|name| div().text_color(theme.muted_foreground).child(name)))
+            .child(div().text_color(theme.foreground).child(value))
             .child(icon(CHEVRON_DOWN).size(px(14.0)).text_color(theme.muted_foreground));
         DropdownMenu::new(SharedString::from(format!("{id}-menu")), open)
             .side(Side::Top)
@@ -235,6 +221,7 @@ mod tests {
         assert!(model_choices(&NONE, "").is_empty());
         assert!(model_choices(&QWEN, "opus").is_empty());
         assert!(effort_choices(&GEMINI).is_empty());
+        assert!(effort_choices(&CODEX).is_empty());
         assert_eq!(values(&effort_choices(&CLAUDE)), ["", "low", "medium", "high", "xhigh", "max"]);
     }
 
@@ -255,11 +242,11 @@ mod tests {
     /// A choice is kept for its own bot's DM, not another's.
     #[test]
     fn the_choice_is_remembered_per_dm() {
-        let mut picks = std::collections::HashMap::new();
-        remember(&mut picks, "co|wren", |pick| pick.model = Some("haiku".into()));
-        remember(&mut picks, "co|wren", |pick| pick.effort = Some("low".into()));
-        assert_eq!(picks["co|wren"], Pick { model: Some("haiku".into()), effort: Some("low".into()) });
-        assert!(!picks.contains_key("co|fern"));
+        let mut picks = std::collections::BTreeMap::new();
+        remember(&mut picks, "wren", |pick| pick.model = Some("haiku".into()));
+        remember(&mut picks, "wren", |pick| pick.effort = Some("low".into()));
+        assert_eq!(picks["wren"], Pick { model: Some("haiku".into()), effort: Some("low".into()) });
+        assert!(!picks.contains_key("fern"));
     }
 
     /// A choice leaves the bot's saved model alone; only "Make default" writes it.
@@ -274,5 +261,14 @@ mod tests {
         make_default(co, "wren", &mut pick).unwrap();
         assert_eq!(worker::model(co, "wren"), "haiku");
         assert_eq!(pick, Pick { model: None, effort: Some("high".into()) });
+    }
+
+    /// The choice survives a restart: it is saved with the company's view state.
+    #[test]
+    fn the_choice_is_saved_with_the_company_state() {
+        let mut ui = crate::ui_state::CompanyUi::default();
+        remember(&mut ui.dm_picks, "wren", |pick| pick.model = Some("sonnet".into()));
+        let again: crate::ui_state::CompanyUi = serde_json::from_str(&serde_json::to_string(&ui).unwrap()).unwrap();
+        assert_eq!(again.dm_picks["wren"].model.as_deref(), Some("sonnet"));
     }
 }
