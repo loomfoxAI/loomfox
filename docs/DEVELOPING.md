@@ -1430,7 +1430,7 @@ address and title).
   and count are the bots an untagged post goes to (every hired bot), never 0, and the details
   panel names them. In the main column each top-level post shows, under it, each bot's first
   answer in its thread and Loomfox's ask for your OK while a bot waits on it (with Allow), then
-  the chips; the rest (follow-ups, your replies, later answers) sits behind "N more in thread".
+  then "N more in thread" for the rest (follow-ups, your replies, later answers), then the chips.
   The thread panel shows the same Messages and everything after them. Nothing about routing
   changed: the answers still live in the post's thread.
 - **Direct message turns** (`organisms/ai/dm.rs`): a DM is the same thread in a centred 720px

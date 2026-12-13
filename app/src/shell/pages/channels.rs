@@ -2225,6 +2225,8 @@ impl Shell {
                     )
                 })
             };
+            // With answers shown under the post, "N more in thread" follows them.
+            let (replies_line, more_line) = if inline.is_empty() { (replies_line, None) } else { (None, replies_line) };
             let footer = (draft_chip.is_some() || replies_line.is_some())
                 .then(|| div().flex().flex_col().gap_1().children(replies_line).children(draft_chip.map(|chip| div().mt_1().child(chip))).into_any_element());
             body.push(self.post_row(company, post, ix, open, &owners, footer, theme, cx));
@@ -2233,6 +2235,7 @@ impl Shell {
                 for (n, answer) in inline.iter().enumerate() {
                     body.push(self.post_row(company, answer, 20_000 + ix * 64 + n, open, &owners, None, theme, cx));
                 }
+                body.extend(more_line.map(|more| div().pl(px(52.0)).child(more).into_any_element()));
                 body.extend(self.answer_chips(company, name, &post.id, &thread, cx).map(|chips| div().pl(px(40.0)).child(chips).into_any_element()));
             }
         }
