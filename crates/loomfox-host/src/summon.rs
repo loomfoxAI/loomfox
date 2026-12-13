@@ -1299,7 +1299,7 @@ mod tests {
         let before = channel::posts(&channel).len();
         let workers: Vec<String> = ["mira", "nadia", "reed2"].map(String::from).to_vec();
         answer_all(|| Err("no host".into()), tmp.path(), &company, &channel, &posted.post, &workers, &claude_json);
-        let mut note = channel::posts(&channel).into_iter().skip(before).next().unwrap();
+        let mut note = channel::posts(&channel).into_iter().nth(before).unwrap();
         note.needs_ok = Some(channel::NeedsOk { post: posted.post.id.clone(), bots: vec!["nadia".into()] });
         allow(|| Err("no host".into()), tmp.path(), &company, &channel, &note, &claude_json).unwrap();
         let after = Company::open(&company.path).unwrap();
