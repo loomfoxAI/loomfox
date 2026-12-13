@@ -55,11 +55,14 @@ const TURN: Duration = Duration::from_millis(150);
 const RISE_BY: f32 = 10.0;
 const RISE: Duration = Duration::from_millis(260);
 
+/// A list's messages drawn so far, and when the new ones began rising.
+type Risen = (Vec<String>, HashMap<String, Instant>);
+
 thread_local! {
     /// When each chevron was last turned, while its turn plays.
     static TURNED: RefCell<HashMap<String, Instant>> = RefCell::default();
-    /// Messages already drawn, so only a new one rises in (never the ones a page opens with).
-    static RISEN: RefCell<HashMap<String, Vec<String>>> = RefCell::default();
+    /// Each list's messages drawn so far, and when the new ones began rising (see [`rising`]).
+    static RISEN: RefCell<HashMap<String, Risen>> = RefCell::default();
 }
 
 /// A trace line's words: the bold part, a command or path in mono after it, then the dim part.
@@ -196,33 +199,43 @@ pub(in crate::shell) fn answer(body: AnyElement) -> AnyElement {
     div().max_w(px(640.0)).text_size(px(14.0)).line_height(px(22.75)).text_color(ink()).child(body).into_any_element()
 }
 
-/// Rises `element` 10px while it fades in over 260ms, the first time `key` is drawn in `list`
-/// (a list's first draw shows still). Under Reduce Motion it only fades.
-pub(in crate::shell) fn rise_in(list: &str, key: &str, element: AnyElement, cx: &App) -> AnyElement {
-    let new = RISEN.with(|risen| {
+/// Which of `keys` (a list's messages, as drawn this frame) rise in now, and since when: one
+/// that was not there last time starts rising, and keeps rising for [`RISE`]. The first draw of
+/// a list rises nothing.
+pub(in crate::shell) fn rising(list: &str, keys: &[String]) -> HashMap<String, Instant> {
+    RISEN.with(|risen| {
         let mut risen = risen.borrow_mut();
-        match risen.get_mut(list) {
-            None => {
-                risen.insert(list.to_string(), vec![key.to_string()]);
-                false
-            },
-            Some(seen) if seen.iter().any(|seen| seen == key) => false,
-            Some(seen) => {
-                seen.push(key.to_string());
-                true
-            },
+        let Some(seen) = risen.get_mut(list) else {
+            risen.insert(list.to_string(), (keys.to_vec(), HashMap::new()));
+            return HashMap::new();
+        };
+        let (known, started) = seen;
+        for key in keys {
+            if !known.contains(key) {
+                known.push(key.clone());
+                started.insert(key.clone(), Instant::now());
+            }
         }
-    });
-    if !new {
+        started.retain(|_, at| at.elapsed() < RISE);
+        started.clone()
+    })
+}
+
+/// Rises `element` 10px while it fades in over 260ms from `since` (see [`rising`]); under Reduce
+/// Motion it only fades, briefly.
+pub(in crate::shell) fn rise_in(key: &str, since: Option<Instant>, element: AnyElement, cx: &App) -> AnyElement {
+    let Some(since) = since else { return element };
+    let reduced = motion::reduced(cx);
+    let length = if reduced { motion::REDUCED } else { RISE };
+    if since.elapsed() >= length {
         return element;
     }
-    let reduced = motion::reduced(cx);
     div()
         .relative()
         .child(element)
         .with_animation(
-            SharedString::from(format!("rise-{list}-{key}")),
-            Animation::new(if reduced { motion::REDUCED } else { RISE }).with_easing(|t| cubic_bezier(0.16, 1.0, 0.3, 1.0, t)),
+            SharedString::from(format!("rise-{key}-{since:?}")),
+            Animation::new(length).with_easing(|t| cubic_bezier(0.16, 1.0, 0.3, 1.0, t)),
             move |this, t| this.top(px(motion::slide(RISE_BY, t, reduced))).opacity(t),
         )
         .into_any_element()

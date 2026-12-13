@@ -348,6 +348,14 @@ pub(in crate::shell) fn event_words(event: &Event, name_of: &dyn Fn(&str) -> Str
             None,
             String::new(),
         ),
+        verb::RATED => {
+            let word = match detail.split_once(' ').map(|(word, _)| word) {
+                Some("good") => " as good",
+                Some("bad") => " as bad",
+                _ => " as unrated",
+            };
+            (format!("{by} marked {worker}'s answer on "), task, word.into())
+        },
         other => (format!("{by} {other} "), task, String::new()),
     }
 }

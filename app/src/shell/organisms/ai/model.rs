@@ -10,11 +10,24 @@ use loomfox_core::run_trace::{Ask, FilesVerb, Item, PlanState, State, Trace};
 pub(in crate::shell) fn elapsed(secs: u64) -> String {
     match secs {
         0..60 => format!("{secs}s"),
-        60..3600 if secs % 60 == 0 => format!("{}m", secs / 60),
+        60..3600 if secs.is_multiple_of(60) => format!("{}m", secs / 60),
         60..3600 => format!("{}m {}s", secs / 60, secs % 60),
         _ if secs % 3600 / 60 == 0 => format!("{}h", secs / 3600),
         _ => format!("{}h {}m", secs / 3600, secs % 3600 / 60),
     }
+}
+
+/// A count with thousands marked: "1,086".
+pub(in crate::shell) fn thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (ix, digit) in digits.chars().enumerate() {
+        if ix > 0 && (digits.len() - ix).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
 }
 
 /// Whether a row shows in a turn at all: a plan is drawn as the groups it makes, and a search's
@@ -110,16 +123,28 @@ pub(in crate::shell) fn turn_took(trace: &Trace, turn: usize, answered: Option<u
     Some(end.saturating_sub(start)).filter(|secs| *secs > 0)
 }
 
-/// A finished turn folded to one line: "Ran 6 steps" and "3m 40s"; "Ran 1 step"; with nothing
-/// run, "Thought for 6s" or "Answered". Running: "Running 2 steps".
-pub(in crate::shell) fn summary(steps: usize, took: Option<u64>, state: State) -> (String, Option<String>) {
+/// A turn folded to one line: "Ran 6 steps" and "3m 40s"; "Ran 1 step"; with nothing run,
+/// "Thought for 6s" when it thought, "Answered" when it answered, else "Worked". Running:
+/// "Running 2 steps", or "Working" before its first step.
+pub(in crate::shell) fn summary(steps: usize, took: Option<u64>, state: State, answered: bool, thought: Option<u64>) -> (String, Option<String>) {
+    let plural = crate::shell::templates::companies::plural;
     let label = match (state, steps) {
         (State::Running, 0) => "Working".to_string(),
-        (State::Running, n) => format!("Running {}", crate::shell::templates::companies::plural(n, "step", "steps")),
-        (_, 0) => "Answered".to_string(),
-        (_, n) => format!("Ran {}", crate::shell::templates::companies::plural(n, "step", "steps")),
+        (State::Running, n) => format!("Running {}", plural(n, "step", "steps")),
+        (_, 0) => match thought.filter(|secs| *secs > 0) {
+            Some(secs) => format!("Thought for {}", elapsed(secs)),
+            None if answered => "Answered".to_string(),
+            None => "Worked".to_string(),
+        },
+        (_, n) => format!("Ran {}", plural(n, "step", "steps")),
     };
     (label, took.map(elapsed))
+}
+
+/// Which of `starts` (ascending) an event at `at` falls after: the last one at or before it.
+/// None before the first.
+pub(in crate::shell) fn window_of(starts: &[u64], at: u64) -> Option<usize> {
+    starts.iter().rposition(|start| *start <= at)
 }
 
 /// Whether a row opens by itself: running work with something to show and every failure open,
@@ -359,9 +384,16 @@ mod tests {
         // To its answer when it has one, else to its last call's end (10s in, ran 72s).
         assert_eq!(turn_took(&t, 0, Some(1220)), Some(220));
         assert_eq!(turn_took(&t, 0, None), Some(82));
-        assert_eq!(summary(6, Some(220), State::Done), ("Ran 6 steps".to_string(), Some("3m 40s".to_string())));
-        assert_eq!(summary(1, None, State::Done).0, "Ran 1 step");
-        assert_eq!(summary(2, Some(22), State::Running), ("Running 2 steps".to_string(), Some("22s".to_string())));
+        assert_eq!(summary(6, Some(220), State::Done, true, None), ("Ran 6 steps".to_string(), Some("3m 40s".to_string())));
+        assert_eq!(summary(1, None, State::Done, true, None).0, "Ran 1 step");
+        assert_eq!(summary(2, Some(22), State::Running, false, None), ("Running 2 steps".to_string(), Some("22s".to_string())));
+        assert_eq!(summary(0, None, State::Done, true, Some(6)).0, "Thought for 6s");
+        assert_eq!(summary(0, None, State::Done, true, None).0, "Answered");
+        assert_eq!(summary(0, None, State::Done, false, None).0, "Worked", "no answer in the chat: never Answered");
+        // A message or edit goes to the turn it came after.
+        assert_eq!(window_of(&[100, 200, 300], 250), Some(1));
+        assert_eq!(window_of(&[100, 200, 300], 300), Some(2));
+        assert_eq!(window_of(&[100, 200, 300], 50), None);
         // A failure anywhere makes the group failed; a running row makes it running.
         let failed = [call("a", State::Done), call("b", State::Failed)];
         assert_eq!(state_of(failed.iter()), State::Failed);
@@ -435,5 +467,8 @@ mod tests {
         assert_eq!(elapsed(72), "1m 12s");
         assert_eq!(elapsed(120), "2m");
         assert_eq!(elapsed(3900), "1h 5m");
+        assert_eq!(thousands(1086), "1,086");
+        assert_eq!(thousands(214), "214");
+        assert_eq!(thousands(1_234_567), "1,234,567");
     }
 }
