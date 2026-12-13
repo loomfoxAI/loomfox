@@ -699,6 +699,10 @@ impl Shell {
         if let Page::Worker(id) = &page {
             self.open_bot_page(id, cx);
         }
+        // Every way to a DM loads it: its turns, and the bot's mail among them.
+        if let Page::Direct(id) = &page {
+            self.direct_prepare(id, cx);
+        }
         // What arrived while the page was open, and the page opened, are read. What you had
         // read of the page opened is kept first, for its New line and new-messages bar.
         let left = self.co.page.clone();
@@ -731,6 +735,8 @@ impl Shell {
             Page::Connectors => self.load_connectors(cx),
             Page::Activity => self.load_activity_log(cx),
             Page::Task => self.refresh_task_chat(cx),
+            // What the DM shows of the bot's mail is read, and mail that comes while it is open joins it.
+            Page::Direct(_) => self.direct_mail_sync(cx),
             _ => {},
         }
     }
@@ -2068,18 +2074,20 @@ impl Shell {
         if self.mode == crate::shell::COMPANIES_MODE && unread_key(&self.co.page).as_deref() == Some(key) {
             return 0;
         }
-        let Some(times) = company.arrivals.get(key) else { return 0 };
         let ui = self.company_ui();
-        loomfox_core::unread::count(times, ui.read.get(key).copied().unwrap_or(ui.read_since))
+        let read = ui.read.get(key).copied().unwrap_or(ui.read_since);
+        let posts = company.arrivals.get(key).map_or(0, |times| loomfox_core::unread::count(times, read));
+        // A bot's mail counts until it is read, wherever: its DM shows it and reads it.
+        posts + company.waiting_mail.get(key).map_or(0, Vec::len)
     }
 
     /// For the screenshot checks: each unread count shown, by key, as `[key:n|key:n]`.
     #[cfg_attr(not(feature = "screenshot"), allow(dead_code))]
     pub(in crate::shell) fn unread_state(&self) -> String {
         let Some(company) = self.current_company() else { return String::new() };
-        let counts: Vec<String> = company
-            .arrivals
-            .keys()
+        let keys: std::collections::BTreeSet<&String> = company.arrivals.keys().chain(company.waiting_mail.keys()).collect();
+        let counts: Vec<String> = keys
+            .into_iter()
             .map(|key| (key, self.unread(company, key)))
             .filter(|(_, n)| *n > 0)
             .map(|(key, n)| format!("{key}:{n}"))
