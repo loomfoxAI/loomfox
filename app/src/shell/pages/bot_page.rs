@@ -1596,7 +1596,7 @@ impl Shell {
                     .cursor_pointer()
                     .hover(|this| this.bg(theme.accent))
                     .on_click(cx.listener(move |this, _, window, cx| this.open_task_page(&open_project, &open_key, window, cx)))
-                    .child(cell(64.0).child(mono_text(task.id.clone().unwrap_or_else(|| task.key.clone()), theme, cx)))
+                    .child(cell(64.0).child(crate::shell::atoms::task_key::task_key(task.id.clone().unwrap_or_else(|| task.key.clone()), px(12.0)).text_color(theme.muted_foreground)))
                     .child(
                         div()
                             .flex_1()
@@ -2137,7 +2137,7 @@ impl Shell {
                     .gap_3()
                     .px_4()
                     .h(px(40.0))
-                    .child(cell(64.0).child(mono_text(id.clone(), theme, cx)))
+                    .child(cell(64.0).child(crate::shell::atoms::task_key::task_key(id.clone(), px(12.0)).text_color(theme.muted_foreground)))
                     .child(div().flex_1().min_w_0().text_sm().truncate().child(title.clone()))
                     // Where the task stands, in a column of its own as on the board.
                     .child(cell(16.0).flex().justify_center().when_some(state.as_ref(), |this, state| {

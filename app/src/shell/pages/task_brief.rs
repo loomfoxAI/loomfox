@@ -175,7 +175,7 @@ impl Shell {
     /// The header's left: "forge / OPN-2" while the brief's title shows, else the strip's id,
     /// title and status chip, which slide in (150ms, a 4px rise). The title scrolls back up.
     #[allow(clippy::too_many_arguments)]
-    pub(in crate::shell) fn task_header_lead(&self, company: &CompanyView, data: &TaskPageData, state: &TaskState, condensed: bool, mono: &SharedString, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    pub(in crate::shell) fn task_header_lead(&self, company: &CompanyView, data: &TaskPageData, state: &TaskState, condensed: bool, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let task = &data.task;
         let id = task.id.clone().unwrap_or_else(|| format!("#{}", task.key));
         if !condensed {
@@ -194,7 +194,7 @@ impl Shell {
                     .child(icon(FOLDER).size(px(14.0)).text_color(gpui::rgb(0x8E8D91)))
                     .child(div().min_w_0().truncate().child(project))
                     .child(div().flex_none().text_color(gpui::rgb(0x3A3A3D)).child("/"))
-                    .child(div().flex_none().font_family(mono.clone()).text_size(px(12.5)).text_color(gpui::rgb(0xAAA9AD)).child(id)),
+                    .child(crate::shell::atoms::task_key::task_key(id, px(12.5)).text_color(gpui::rgb(0xAAA9AD))),
             ))
             .into_any_element();
         }
@@ -215,7 +215,7 @@ impl Shell {
             .items_center()
             .gap(px(8.0))
             .whitespace_nowrap()
-            .child(div().flex_none().font_family(mono.clone()).text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(gpui::rgb(0xAAA9AD)).child(id))
+            .child(crate::shell::atoms::task_key::task_key(id, px(12.5)).text_color(gpui::rgb(0xAAA9AD)))
             .child(probed_shrink("tp-strip-title", title))
             .child(div().flex_none().child(state_badge(state, "tp-strip-state", theme, cx)));
         div().flex_1().min_w(px(180.0)).overflow_hidden().child(probed_shrink(

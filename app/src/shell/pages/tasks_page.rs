@@ -1245,7 +1245,7 @@ impl Shell {
         let key = format!("{list}-{uid}");
         let mono = crate::tokens::fonts::mono(cx);
         let focused = self.tk.sel.focus.as_deref() == Some(uid.as_str());
-        let id = div().flex_none().font_family(mono.clone()).text_size(px(11.5)).text_color(theme.muted_foreground).child(item.label());
+        let id = crate::shell::atoms::task_key::task_key(item.label(), px(12.0)).text_color(theme.muted_foreground);
         let title = div().text_size(px(13.5)).font_weight(FontWeight::MEDIUM).text_color(theme.foreground);
         let pr = self.tasks_pr(item, theme).map(|(words, color)| {
             div().flex_none().flex().items_center().gap(px(4.0)).text_size(px(12.0)).text_color(color).child(icon(GIT_PULL_REQUEST).size(px(12.0)).text_color(color)).child(words)
@@ -1681,7 +1681,7 @@ impl Shell {
                 .cursor_pointer()
                 .hover(|this| this.bg(hex(0x17171a)))
                 .child(tick)
-                .child(cell(ID_W).font_family(mono.clone()).text_size(px(11.5)).text_color(theme.muted_foreground).child(item.label()))
+                .child(cell(ID_W).child(crate::shell::atoms::task_key::task_key(item.label(), px(12.0)).text_color(theme.muted_foreground)))
                 .child(div().flex_1().min_w_0().overflow_hidden().flex().items_center().gap(px(8.0)).child(div().flex_shrink(1.0).min_w_0().overflow_hidden().truncate().child(item.task.title.clone())).children(tag))
                 .child(who)
                 .child(div().w(px(PROJECT_W)).flex_none().min_w_0().child(chip(theme).child(icon(FOLDER).size(px(11.0)).text_color(theme.muted_foreground)).child(item.project_name.to_string())))

@@ -632,7 +632,7 @@ impl Shell {
                     .border_color(theme.border)
                     .cursor_pointer()
                     .hover(|this| this.bg(theme.accent))
-                    .child(div().w(px(52.0)).flex_none().text_xs().font_family(mono.clone()).text_color(theme.muted_foreground).child(id))
+                    .child(crate::shell::atoms::task_key::task_key(id, px(12.0)).w(px(52.0)).text_color(theme.muted_foreground))
                     .child(face)
                     .child(
                         div()
@@ -1151,7 +1151,7 @@ impl Shell {
     /// Recent activity: the latest events, newest first, and Full log → to all of them.
     pub(in crate::shell) fn activity_card(&self, company: &CompanyView, now: u64, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let events: Vec<&Event> = company.home.activity.iter().take(6).collect();
-        let rows = self.activity_rows(company, &events, "home-event", now, theme, cx);
+        let rows = self.activity_rows(company, &events, "home-event", now, theme);
         let full_log = probed(
             "home-full-log",
             div()
@@ -1188,8 +1188,7 @@ impl Shell {
     }
 
     /// One row per event: when, then who did what to which task.
-    fn activity_rows(&self, company: &CompanyView, events: &[&Event], probe: &str, now: u64, theme: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let mono: SharedString = crate::tokens::fonts::mono(cx);
+    fn activity_rows(&self, company: &CompanyView, events: &[&Event], probe: &str, now: u64, theme: &Theme) -> Vec<AnyElement> {
         let you = self.user_label();
         let name_of = |id: &str| {
             if id == GOD {
@@ -1225,7 +1224,7 @@ impl Shell {
                                 .gap(px(4.0))
                                 .overflow_hidden()
                                 .when(!head.trim().is_empty(), |this| this.child(div().flex_none().child(head.trim().to_string())))
-                                .children(task.map(|task| div().flex_none().font_family(mono.clone()).child(task)))
+                                .children(task.map(|task| crate::shell::atoms::task_key::task_key(task, px(13.0))))
                                 .when(!tail.trim().is_empty(), |this| {
                                     this.child(div().min_w_0().truncate().child(tail.trim().to_string()))
                                 }),
@@ -1236,7 +1235,7 @@ impl Shell {
     }
 
     /// Full log: every event in the company's `activity.jsonl`, newest first, as last read.
-    pub(in crate::shell) fn activity_page(&self, company: &CompanyView, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    pub(in crate::shell) fn activity_page(&self, company: &CompanyView, theme: &Theme) -> AnyElement {
         let now = loomfox_core::time::now_secs();
         let log = self.co.activity_log.as_ref().filter(|(path, _)| *path == company.path).map(|(_, events)| events);
         let header = div()
@@ -1250,7 +1249,7 @@ impl Shell {
             Some(events) if events.is_empty() => div().px_4().py_3().child(quiet("What your team does shows here.", theme)).into_any_element(),
             Some(events) => {
                 let events: Vec<&Event> = events.iter().collect();
-                div().children(self.activity_rows(company, &events, "activity-event", now, theme, cx)).into_any_element()
+                div().children(self.activity_rows(company, &events, "activity-event", now, theme)).into_any_element()
             },
         };
         crate::shell::templates::companies::page_scroll(

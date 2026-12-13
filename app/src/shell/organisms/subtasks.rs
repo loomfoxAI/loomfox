@@ -839,7 +839,7 @@ impl Shell {
                         .child(done_toggle(done))
                         .on_click(cx.listener(move |this, _, _, cx| this.toggle_subtask_done(&toggle_row, cx))),
                 ))
-                .child(div().flex_none().w(px(54.0)).font_family(self.mono.clone()).text_size(px(12.0)).font_weight(FontWeight::MEDIUM).text_color(rgb(0x8E8D91)).child(row.id.clone()))
+                .child(crate::shell::atoms::task_key::task_key(row.id.clone(), px(12.0)).min_w(px(54.0)).whitespace_nowrap().text_color(rgb(0x8E8D91)))
                 .child(div().flex_1().min_w_0().truncate().when(done, |this| this.text_color(rgb(0x8E8D91))).child(row.title.clone()))
                 .child(div().flex_none().text_size(px(12.0)).child(if words {
                     glyph_word(Glyph::of(&state), word, format!("tp-sub-{ix}"), theme, cx)

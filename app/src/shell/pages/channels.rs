@@ -2598,7 +2598,7 @@ impl Shell {
                         .border_color(theme.border)
                         .cursor_pointer()
                         .hover(|this| this.bg(theme.accent))
-                        .child(div().flex_none().text_xs().font_family(mono.clone()).text_color(theme.muted_foreground).child(id.clone()))
+                        .child(crate::shell::atoms::task_key::task_key(id.clone(), px(12.0)).text_color(theme.muted_foreground))
                         .child(div().flex_1().min_w_0().text_sm().truncate().child(task.title.clone()))
                         .child(task_badge(company, task, format!("ch-panel-task-{ix}"), theme, cx))
                         .on_click(cx.listener(move |this, _, window, cx| this.open_task_id(&id, window, cx))),
@@ -3950,7 +3950,6 @@ impl Shell {
         let started = started.filter(|_| task.status == loomfox_core::task::TaskStatus::Doing);
         let line = card_line(who, started, task.branch.as_deref());
         let open = id.to_string();
-        let mono = self.mono.clone();
         let project = company.projects.get(row.project).map(|project| project.id.as_str());
         let run = company
             .home
@@ -4020,7 +4019,7 @@ impl Shell {
             .flex()
             .items_center()
             .gap_3()
-            .child(div().flex_none().text_xs().font_family(mono.clone()).text_color(theme.muted_foreground).child(id.to_string()))
+            .child(crate::shell::atoms::task_key::task_key(id.to_string(), px(12.0)).text_color(theme.muted_foreground))
             .child(chat::card_text(
                 selectable_text::text(&self.ch.select, format!("card-{key}"), StyledText::new(SharedString::from(task.title.clone()))),
                 (!line.is_empty()).then(|| {
