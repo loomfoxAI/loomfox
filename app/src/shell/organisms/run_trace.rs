@@ -122,12 +122,52 @@ pub(in crate::shell) fn error_lines(text: &str) -> Vec<std::ops::Range<usize>> {
     out
 }
 
+/// A plain-words reason for a failed command, when its output makes the cause obvious.
+fn plain_reason(output: &str) -> Option<&'static str> {
+    let output = output.to_lowercase();
+    [
+        ("no such file or directory", "A file or folder it named doesn't exist."),
+        ("command not found", "That command isn't installed, or isn't on the PATH."),
+        ("permission denied", "It isn't allowed to read or change that."),
+        ("timed out", "It took too long and was stopped."),
+    ]
+    .into_iter()
+    .find_map(|(mark, why)| output.contains(mark).then_some(why))
+}
+
+/// A text button that puts `text` on the clipboard and says Copied for a moment. `name` is
+/// its element, its probe and its confirmation's key.
+pub(in crate::shell) fn copy_button<V: 'static>(name: String, label: &'static str, text: String, theme: &Theme, cx: &mut Context<V>) -> AnyElement {
+    let shown = crate::shell::atoms::changes::confirm_label(&name, label, "Copied", cx);
+    let mark = name.clone();
+    probed(
+        name.clone(),
+        div()
+            .id(SharedString::from(name))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_1()
+            .text_size(px(12.0))
+            .text_color(theme.muted_foreground)
+            .cursor_pointer()
+            .hover(|this| this.text_color(theme.foreground))
+            .child(icon(if shown == label { COPY } else { CIRCLE_CHECK }).size(px(13.0)))
+            .child(shown)
+            .on_click(cx.listener(move |_, _, _, cx| {
+                cx.stop_propagation();
+                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                crate::shell::atoms::changes::mark(&mark);
+                cx.notify();
+            })),
+    )
+}
+
 impl Shell {
     /// A code block from a post: its language and Copy over the code, in mono. Copy says
-    /// Copied while what it copied is still on the clipboard.
+    /// Copied for a moment.
     pub(in crate::shell) fn code_block(&self, key: &str, lang: Option<&str>, code: &str, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let copied = cx.read_from_clipboard().and_then(|item| item.text()).is_some_and(|text| text == code);
-        let text = code.to_string();
+        let copy = copy_button(format!("{key}-copy"), "Copy", code.to_string(), theme, cx);
         probed(
             key.to_string(),
             div()
@@ -150,23 +190,7 @@ impl Shell {
                         .text_size(px(12.0))
                         .text_color(theme.muted_foreground)
                         .child(div().font_family(self.mono.clone()).child(lang.unwrap_or("code").to_string()))
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("{key}-copy")))
-                                .ml_auto()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .cursor_pointer()
-                                .hover(|this| this.text_color(theme.foreground))
-                                .child(icon(COPY).size(px(13.0)))
-                                .child(if copied { "Copied" } else { "Copy" })
-                                .on_click(cx.listener(move |_, _, _, cx| {
-                                    cx.stop_propagation();
-                                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-                                    cx.notify();
-                                })),
-                        ),
+                        .child(div().ml_auto().child(copy))
                 )
                 .child(
                     div()
@@ -388,6 +412,18 @@ impl Shell {
         div().pl(px(24.0)).pt(px(2.0)).pb_1().flex().flex_col().gap(px(2.0)).children(children).into_any_element()
     }
 
+    /// One selectable line under a step: "No output", its exit code, why it failed.
+    fn trace_note(&self, key: String, text: String, theme: &Theme, mono: bool) -> AnyElement {
+        div()
+            .max_w(px(620.0))
+            .when(mono, |this| this.font_family(self.mono.clone()).text_color(theme.foreground.opacity(0.85)))
+            .text_size(px(12.0))
+            .line_height(px(19.5))
+            .when(!mono, |this| this.text_color(theme.muted_foreground))
+            .child(selectable_text::text(&self.ch.select, key, StyledText::new(SharedString::from(text))))
+            .into_any_element()
+    }
+
     /// A command's output, in mono, in its own well; red when it failed.
     fn trace_output(&self, key: &str, text: &str, failed: bool, theme: &Theme) -> AnyElement {
         div()
@@ -439,6 +475,10 @@ impl Shell {
             rows.extend(self.trace_item(company, run, item, &row_key, worktree.as_deref(), theme, cx));
         }
         rows.extend(self.handed_out(company, run, key, theme, cx));
+        // The whole run's log, always there (not only on hover), so a failure can be copied.
+        if !rows.is_empty() {
+            rows.push(div().pl(px(24.0)).py_1().child(copy_button(format!("{key}-copylog"), "Copy log", trace.log(), theme, cx)).into_any_element());
+        }
         (!rows.is_empty()).then(|| div().mt_1().max_w(px(640.0)).flex().flex_col().children(rows).into_any_element())
     }
 
@@ -481,7 +521,7 @@ impl Shell {
                     ]));
                 }
             },
-            Item::Call { tool, target, secs, output, state, ask, tests, .. } => {
+            Item::Call { tool, target, secs, output, state, ask, tests, exit, .. } => {
                 let command = tool == "Bash";
                 // A test command whose output a runner wrote: its tests, not its output.
                 if let Some(tests) = tests.as_ref().filter(|_| matches!(state, State::Done | State::Failed) && *ask != Some(Ask::Denied)) {
@@ -510,8 +550,28 @@ impl Shell {
                 let unrun = matches!(ask, Some(Ask::Denied | Ask::Unanswered));
                 let more = more && !unrun;
                 out.push(self.trace_row(key, more, open, mark, if unrun { State::Done } else { *state }, words(label, Some(shown), dim), theme, cx));
-                if open && more && let Some(output) = output {
-                    out.push(Self::trace_nest(vec![self.trace_output(key, output, *state == State::Failed, theme)]));
+                if open && more {
+                    let failed = *state == State::Failed;
+                    // The row cuts a long command short; here it is whole, wrapped.
+                    let mut nest = Vec::new();
+                    if command {
+                        nest.push(self.trace_note(format!("{key}-cmd"), format!("$ {target}"), theme, true));
+                    }
+                    match output {
+                        Some(output) => nest.push(self.trace_output(key, output, failed, theme)),
+                        None => nest.push(self.trace_note(format!("{key}-none"), "No output".to_string(), theme, false)),
+                    }
+                    if failed {
+                        // Claude Code's result already says its exit code; Codex's doesn't.
+                        if let Some(code) = exit.filter(|_| !output.as_deref().is_some_and(|text| text.starts_with("Exit code"))) {
+                            nest.push(self.trace_note(format!("{key}-exit"), format!("Exit code {code}"), theme, false));
+                        }
+                        if let Some(why) = output.as_deref().and_then(plain_reason) {
+                            nest.push(self.trace_note(format!("{key}-why"), why.to_string(), theme, false));
+                        }
+                    }
+                    nest.push(copy_button(format!("{key}-copy"), "Copy", item.log(), theme, cx));
+                    out.push(Self::trace_nest(nest));
                 }
             },
             Item::Files { verb, targets, state } => {
@@ -904,12 +964,15 @@ impl Shell {
             .into_any_element()
     }
 
-    /// Copy under a bot's post on hover: its text to the clipboard.
+    /// Copy under a bot's post on hover: its text (not its run's log: Copy log has that) to the
+    /// clipboard, the icon a check for a moment.
     pub(in crate::shell) fn post_copy(&self, key: &str, text: &str, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let text = text.to_string();
+        let name = format!("{key}-copy");
+        let done = crate::shell::atoms::changes::confirm_label(&name, "Copy", "Copied", cx) == "Copied";
         probed(
-            format!("{key}-copy"),
-            crate::ui::tooltip::Tooltip::new(SharedString::from(format!("{key}-copy-tip")), "Copy").trigger(div()
+            name.clone(),
+            crate::ui::tooltip::Tooltip::new(SharedString::from(format!("{key}-copy-tip")), "Copy message").trigger(div()
                 .id(SharedString::from(format!("{key}-copy")))
                 .flex_none()
                 .size(px(28.0))
@@ -919,10 +982,12 @@ impl Shell {
                 .justify_center()
                 .cursor_pointer()
                 .hover(|this| this.bg(theme.accent))
-                .child(icon(COPY).size(px(14.0)).text_color(theme.muted_foreground))
+                .child(icon(if done { CIRCLE_CHECK } else { COPY }).size(px(14.0)).text_color(theme.muted_foreground))
                 .on_click(cx.listener(move |_, _, _, cx| {
                     cx.stop_propagation();
                     cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                    crate::shell::atoms::changes::mark(&name);
+                    cx.notify();
                 }))),
         )
     }
@@ -931,6 +996,35 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::{Context, IntoElement, Render, TestAppContext, Window, point};
+
+    /// A window holding one Copy button over `text`.
+    struct Copying(&'static str);
+
+    impl Render for Copying {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(copy_button("test-copy".to_string(), "Copy log", self.0.to_string(), &Theme::dark(), cx))
+        }
+    }
+
+    #[gpui::test]
+    fn clicking_copy_log_puts_the_log_on_the_clipboard(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| Copying("$ cat missing.json\nExit code 1\ncat: missing.json: No such file or directory"));
+        cx.write_to_clipboard(ClipboardItem::new_string("before".to_string()));
+        cx.run_until_parked();
+        cx.simulate_click(point(gpui::px(300.0), gpui::px(300.0)), gpui::Modifiers::default());
+        assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()).as_deref(), Some("before"), "a click beside the button copies nothing");
+        cx.simulate_click(point(gpui::px(12.0), gpui::px(8.0)), gpui::Modifiers::default());
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(copied.as_deref(), Some("$ cat missing.json\nExit code 1\ncat: missing.json: No such file or directory"));
+    }
+
+    #[test]
+    fn a_missing_file_gets_a_plain_reason() {
+        assert_eq!(plain_reason("cat: x.json: No such file or directory"), Some("A file or folder it named doesn't exist."));
+        assert_eq!(plain_reason("zsh: command not found: pnpm"), Some("That command isn't installed, or isn't on the PATH."));
+        assert_eq!(plain_reason("Exit code 1"), None);
+    }
 
     #[test]
     fn a_failed_commands_error_lines_are_red() {
