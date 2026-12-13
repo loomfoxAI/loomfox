@@ -1427,8 +1427,16 @@ address and title).
   this a task" for the newest finished answer (a queued task for you in the channel's project,
   noted in the thread). No row while no bot has finished an answer; nothing like "Ask Mira for
   the full ranking", which nothing in the data supports. With no bot members the header's faces
-  and count are the bots an untagged post goes to (every hired bot), never 0. Your post and the
-  bots' answers stay in the thread panel; the main column shows the post with its replies line.
+  and count are the bots an untagged post goes to (every hired bot), never 0, and the details
+  panel names them. In the main column each top-level post shows, under it, each bot's first
+  answer in its thread and Loomfox's ask for your OK while a bot waits on it (with Allow), then
+  then "N more in thread" for the rest (follow-ups, your replies, later answers), or "Reply in thread" when
+  there is nothing more, so the thread is always one click away, then the chips. Your own posts
+  are the board's end-aligned bubble, in the channel and its threads, with their pictures, file
+  chips and task cards under it and "Sent to Mira, Nadia, Reed and Theo · 4 answering" (bots that
+  answered in its thread or are reading it) or "{lead} will hand this out".
+  The thread panel shows the same Messages and everything after them. Nothing about routing
+  changed: the answers still live in the post's thread.
 - **Direct message turns** (`organisms/ai/dm.rs`): a DM is the same thread in a centred 720px
   column: your messages as bubbles ("Retried", "Answered in 9s" under the newest), each answer a
   Message (face, name, role, time) with Copy, Good, Bad and Retry (hover-revealed, always on the
