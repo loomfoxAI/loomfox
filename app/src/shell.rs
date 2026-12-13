@@ -325,6 +325,7 @@ impl Shell {
             co: templates::companies::CompaniesUi {
                 org_focus: Some(cx.focus_handle()),
                 nyd: pages::approval_detail::DetailUi { focus: Some(cx.focus_handle()), ..Default::default() },
+                ny: pages::needs_you::NyUi { focus: Some(cx.focus_handle()), ..Default::default() },
                 ..Default::default()
             },
             rp: pages::reply_page::ReplyUi { focus: Some(cx.focus_handle()), ..Default::default() },
@@ -1602,7 +1603,14 @@ impl Shell {
             },
             _ => {
                 let page = match kind {
-                    "inbox" => Page::Inbox,
+                    // `inbox:<row>` selects a row of Needs you (from 0), `inbox:history` opens History.
+                    "inbox" => {
+                        self.co.ny.tab = if arg == "history" { pages::needs_you::NyTab::History } else { pages::needs_you::NyTab::Open };
+                        if let Ok(row) = arg.parse::<usize>() {
+                            self.ny_select_row(row, cx);
+                        }
+                        Page::Inbox
+                    },
                     // `approval:<n>` opens approval n's page.
                     "approval" => arg.parse().map(Page::Approval).unwrap_or(Page::Inbox),
                     "workers" => Page::Workers,
@@ -1627,6 +1635,14 @@ impl Shell {
                     _ => Page::Home,
                 };
                 self.go(page, cx);
+                // The selected item's answer box, with `LOOMFOX_SCREENSHOT_COMPOSE` typed in.
+                if kind == "inbox"
+                    && let Ok(text) = std::env::var("LOOMFOX_SCREENSHOT_COMPOSE")
+                    && let Some((_, input)) = self.co.ny.input.borrow().clone()
+                {
+                    input.update(cx, |input, cx| input.set_text(text, window, cx));
+                    window.focus(&gpui::Focusable::focus_handle(&input, cx), cx);
+                }
             },
         }
     }

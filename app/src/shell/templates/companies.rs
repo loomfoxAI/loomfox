@@ -346,39 +346,12 @@ impl Page {
     }
 }
 
-/// What the Needs you inbox lists.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(in crate::shell) enum InboxFilter {
-    #[default]
-    All,
-    Approvals,
-    Questions,
-    Budgets,
-    Decided,
-    /// Mail to you and the task chats: read and unread, newest first.
-    Messages,
-}
-
-impl InboxFilter {
-    pub(in crate::shell) const ALL: [Self; 6] = [Self::All, Self::Approvals, Self::Questions, Self::Budgets, Self::Decided, Self::Messages];
-
-    pub(in crate::shell) fn label(self) -> &'static str {
-        match self {
-            Self::All => "All",
-            Self::Approvals => "Approvals",
-            Self::Questions => "Questions",
-            Self::Budgets => "Budgets",
-            Self::Decided => "Decided",
-            Self::Messages => "Messages",
-        }
-    }
-}
-
 /// Companies mode's state.
 #[derive(Default)]
 pub(in crate::shell) struct CompaniesUi {
     pub page: Page,
-    pub inbox: InboxFilter,
+    /// Needs you's own state: its tab, selection and answer box.
+    pub ny: crate::shell::pages::needs_you::NyUi,
     /// A live run waiting for you to confirm Stop.
     pub stop: Option<RunView>,
     /// Request changes: the approval and its note.
@@ -607,16 +580,6 @@ pub(in crate::shell) fn needs(company: &CompanyView, now: u64) -> Vec<Need<'_>> 
     out
 }
 
-impl Need<'_> {
-    pub(in crate::shell) fn filter(&self) -> InboxFilter {
-        match self {
-            Need::Approval(_) => InboxFilter::Approvals,
-            Need::Question(_) | Need::Mail(_) | Need::Memory(_) | Need::Setup(_) => InboxFilter::Questions,
-            Need::Budget(_) => InboxFilter::Budgets,
-        }
-    }
-}
-
 impl Shell {
     /// [`needs`], and after them each failed Setup tab of the company's worktrees.
     pub(in crate::shell) fn all_needs<'a>(&self, company: &'a CompanyView, now: u64, cx: &App) -> Vec<Need<'a>> {
@@ -646,7 +609,7 @@ impl Shell {
         let page = match &self.co.page {
             Page::Home => self.company_home(company, theme, cx),
             Page::Tasks => self.tasks_page(company, theme, window, cx),
-            Page::Inbox => self.inbox(company, theme, cx),
+            Page::Inbox => self.needs_you_page(company, theme, window, cx),
             Page::Approval(n) => {
                 self.focus_approval_detail(window, cx);
                 self.approval_page(company, *n, theme, cx)
@@ -740,6 +703,7 @@ impl Shell {
             return;
         }
         match self.co.page {
+            Page::Inbox => self.ny_sync(cx),
             Page::Connectors => self.load_connectors(cx),
             Page::Activity => self.load_activity_log(cx),
             Page::Task => {
@@ -754,7 +718,8 @@ impl Shell {
         let home = &company.home;
         let now = loomfox_core::time::now_secs();
         let subtitle = companies_subtitle(company);
-        let need_count = self.all_needs(company, now, cx).len();
+        // Only what holds work counts: replies to read are quieter and have no badge.
+        let need_count = self.all_needs(company, now, cx).iter().filter(|need| need.holds()).count();
         let page = self.co.page.clone();
         let nav = |id: &'static str, glyph: &'static [u8], label: String, target: Page, extra: Option<AnyElement>, cx: &mut Context<Self>| {
             let selected = page == target
@@ -1941,7 +1906,7 @@ pub(in crate::shell) fn mail_about(mail: &loomfox_core::mail::Mail) -> String {
 /// The first line of `text`, cut to a row's length.
 /// What a mail says, for its Needs you row: its first line, or the line after it when that is
 /// only a heading ("Fern in #shop-launch (thread):"), so the row shows the words themselves.
-fn mail_excerpt(body: &str) -> String {
+pub(in crate::shell) fn mail_excerpt(body: &str) -> String {
     let mut lines = body.lines().map(str::trim).filter(|line| !line.is_empty());
     match (lines.next(), lines.next()) {
         (Some(heading), Some(next)) if heading.ends_with(':') => first_line(next),
@@ -1974,24 +1939,6 @@ pub(in crate::shell) fn list_row(badge: AnyElement, title: &str, line: &str, the
             .child(div().truncate().child(SharedString::from(title.to_string())))
             .child(div().text_xs().text_color(theme.muted_foreground).truncate().child(line.to_string())),
     )
-}
-
-/// [`card`] whose rows come, go and move with motion (see `list_motion`), by key.
-pub(in crate::shell) fn motion_card(list: &str, rows: Vec<(String, AnyElement)>, theme: &Theme, cx: &App) -> AnyElement {
-    let last = rows.len().saturating_sub(1);
-    let rows = rows
-        .into_iter()
-        .enumerate()
-        .map(|(ix, (key, row))| (key, div().when(ix < last, |this| this.border_b_1().border_color(theme.border)).child(row).into_any_element()))
-        .collect();
-    div()
-        .rounded_lg()
-        .border_1()
-        .border_color(theme.border)
-        .bg(brand::panel_raised())
-        .overflow_hidden()
-        .child(crate::shell::atoms::list_motion::motion_list(list, rows, cx))
-        .into_any_element()
 }
 
 pub(in crate::shell) fn card(rows: Vec<AnyElement>, theme: &Theme) -> AnyElement {
