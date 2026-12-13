@@ -375,12 +375,11 @@ fn state_event(event: &str, worker: &str, detail: Option<&str>) -> Option<(Glyph
 }
 
 /// Whether `session` handed its task in: its bot moved the task to review (or done) while it ran,
-/// and its turn ended cleanly after. Such a run is Done, not Stopped, whatever its program does
-/// after. `events`: the task's activity.
+/// and its turn ended cleanly after (its last word isn't working, asking or failed). Such a run
+/// is Done, not Stopped, whatever happened to its program after (closed, or lost with the host
+/// at its prompt and resumed). `events`: the task's activity.
 fn handed_in(session: &loomfox_core::usage::Session, events: &[&loomfox_core::activity::Event]) -> bool {
-    let clean = !matches!(session.status.as_deref(), Some("failed" | "working" | "needs_you"))
-        && !matches!(session.exit_how.as_deref(), Some("host_lost" | "folder_gone"))
-        && session.exit_code.is_none_or(|code| code == 0);
+    let clean = !matches!(session.status.as_deref(), Some("failed" | "working" | "needs_you")) && session.exit_code.is_none_or(|code| code == 0);
     let by_bot = |event: &&&loomfox_core::activity::Event| event.by != GOD && matches!(event.verb.as_str(), verb::REVIEW | verb::DONE);
     clean
         && session.fox.is_some()
@@ -2031,7 +2030,17 @@ impl Shell {
                             ))),
                     )
                     .child({
-                        let (glyph, word) = if handed_in(session, &events) { (Glyph::Done, Glyph::Done.word().into()) } else { run_outcome(session) };
+                        // As the Activity tab says it: a run still open (one woken to answer
+                        // in a task in review) says its own state, not how a run ended.
+                        let running = company.home.runs.iter().any(|run| run.file == session.file && run.running(now)) && session.status.as_deref() != Some("needs_you");
+                        let open = company.home.sessions.iter().find(|open| open.session.file == session.file);
+                        let (glyph, word) = match open {
+                            _ if handed_in(session, &events) && !running => (Glyph::Done, Glyph::Done.word().to_string()),
+                            // The session's word ("Idle"), not the bot's ("Idle · no task").
+                            Some(open) => (Glyph::of(&open.state), Glyph::of(&open.state).word().to_string()),
+                            None if running => (Glyph::Working, Glyph::Working.word().to_string()),
+                            None => run_outcome(session),
+                        };
                         crate::shell::molecules::task_state::glyph_badge(glyph, word, format!("tp-act-run-{n}"), theme, cx)
                     })
                     .when(run_target(session).is_some(), |this| {
@@ -4808,17 +4817,28 @@ mod tests {
             events.iter().cloned().map(|event| loomfox_core::activity::Event { by: GOD.into(), ..event }).collect();
         assert!(!handed_in(&session, &by_you.iter().collect::<Vec<_>>()));
         assert!(!handed_in(&session, &refs[..2]));
-        // A run cut off mid-turn never reads Done.
+        // A run cut off mid-turn never reads Done; one lost at its prompt after handing in does.
         let lost = loomfox_core::usage::Session { exited: true, exit_how: Some("host_lost".into()), status: Some("working".into()), ..session.clone() };
         assert!(!handed_in(&lost, &refs));
+        let after = loomfox_core::usage::Session { exited: true, exit_how: Some("host_lost".into()), status: Some("idle".into()), ..session.clone() };
+        assert!(handed_in(&after, &refs));
     }
 
-    /// A real host loss stays told: its session ended with the host.
+    /// A real host loss stays told: its session's hooks said nothing more before it ended with
+    /// the host. A loss long after (the app restarted later) doesn't make the early line true.
     #[test]
     fn a_real_host_loss_keeps_its_interrupted_line() {
-        let (_dir, session, events) = opn2();
-        let lost = loomfox_core::usage::Session { exited: true, exit_how: Some("host_lost".into()), ..session.clone() };
-        assert!(!crate::data::false_interruption(&events[1], [&lost]));
+        let (dir, session, events) = opn2();
+        let later = dir.path().join("later.jsonl");
+        let text = std::fs::read_to_string(&session.file).unwrap();
+        std::fs::write(&later, format!("{text}{{\"ts\":\"2026-12-13T00:08:52Z\",\"event\":\"exit\",\"code\":null,\"how\":\"host_lost\"}}\n")).unwrap();
+        let later = loomfox_core::usage::read_session(&later, "forge").unwrap();
+        assert!(crate::data::false_interruption(&events[1], [&later]), "lost long after it handed in");
+        let cut = dir.path().join("cut.jsonl");
+        let head: String = text.lines().take(3).map(|line| format!("{line}\n")).collect();
+        std::fs::write(&cut, format!("{head}{{\"ts\":\"2026-12-12T23:41:20Z\",\"event\":\"exit\",\"code\":null,\"how\":\"host_lost\"}}\n")).unwrap();
+        let cut = loomfox_core::usage::read_session(&cut, "forge").unwrap();
+        assert!(!crate::data::false_interruption(&events[1], [&cut]), "cut off before saying anything more");
         // Logged long after the run started (past the spawn grace): a real interruption.
         let late = loomfox_core::activity::Event { ts: "2026-12-12T23:41:20Z".into(), ..events[1].clone() };
         assert!(!crate::data::false_interruption(&late, [&session]));

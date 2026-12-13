@@ -1355,8 +1355,9 @@ fn runs_today(sessions: &[usage::Session], by_session: &HashMap<String, f64>, no
 
 /// Whether `event` is an "interrupted" line that the run it was about contradicts: logged
 /// within [`SPAWN_GRACE`](loomfox_core::run_end::SPAWN_GRACE) of a session of its task starting
-/// (the host's list didn't have the new program yet), by a session that went on reporting after
-/// it and didn't end with the host. Such lines were written before that grace existed.
+/// (the host's list didn't have the new program yet), by a session whose hooks went on reporting
+/// after it, before any exit line: its program was alive then. A later loss (an exit line after
+/// that, a resume) doesn't make it true. Such lines were written before that grace existed.
 pub fn false_interruption<'a>(event: &loomfox_core::activity::Event, of_task: impl IntoIterator<Item = &'a usage::Session>) -> bool {
     if event.verb != loomfox_core::activity::verb::INTERRUPTED {
         return false;
@@ -1364,9 +1365,23 @@ pub fn false_interruption<'a>(event: &loomfox_core::activity::Event, of_task: im
     let Some(at) = loomfox_core::time::parse_rfc3339(&event.ts) else { return false };
     of_task.into_iter().any(|session| {
         let young = session.started <= at && at < session.started + loomfox_core::run_end::SPAWN_GRACE;
-        let lost = matches!(session.exit_how.as_deref(), Some("host_lost" | "folder_gone"));
-        young && session.last > at && !lost
+        young && session.last > at && reported_after(&session.file, at)
     })
+}
+
+/// Whether the session file has a hook's status after `at` (Unix seconds), before its first exit
+/// line.
+fn reported_after(file: &std::path::Path, at: u64) -> bool {
+    let Some(text) = loomfox_core::read_regular(file) else { return false };
+    for line in text.lines() {
+        let Ok(record) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        match record["event"].as_str() {
+            Some("exit") => return false,
+            Some("status") if record["ts"].as_str().and_then(loomfox_core::time::parse_rfc3339).is_some_and(|ts| ts > at) => return true,
+            _ => {},
+        }
+    }
+    false
 }
 
 /// Evidence from before this app started is told as such; screenshot builds have no host to ask.
