@@ -633,7 +633,15 @@ pub fn allow_folder(
     });
     Ok(match woken {
         Some((channel, post)) => answer_all(|| host, globe, &company, &channel, &post, std::slice::from_ref(&ask.fox), claude_json),
-        None => Answered { each: Vec::new(), notes: Vec::new() },
+        // Not a channel post's run (a task's, say): its next start works there; this one ended.
+        None => {
+            let name = name_of(&company, &ask.fox);
+            let note = match &ask.session {
+                Some(_) => format!("{name} can work there now. The run stopped at the question has ended: start it again from its task."),
+                None => format!("{name} can work there now."),
+            };
+            Answered { each: Vec::new(), notes: vec![note] }
+        },
     })
 }
 

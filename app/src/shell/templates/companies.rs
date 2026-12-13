@@ -1481,6 +1481,7 @@ impl Shell {
                     crate::host::summon::Woken::Waiting(why) => why.clone(),
                 })
                 .collect();
+            said.extend(answered.notes);
             if said.is_empty() {
                 said.push(format!("{name} can work there now."));
             }

@@ -1417,7 +1417,7 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$HOME/typed-$LOOMFOX_FOX";
     assert!(asked.iter().all(|item| item["folder"]["post"] == again_id.as_str()), "{asked:?}");
     // Not now on Sora's: out of Needs you, still not allowed; a bot can't answer it.
     let sora = asked.iter().find(|item| item["requested_by"] == "sora").unwrap()["number"].to_string();
-    let refused = env.cmd(&["approval", "approve", &sora]).env("LOOMFOX_SESSION", &env.home.join("nowhere.jsonl")).output().unwrap();
+    let refused = env.cmd(&["approval", "approve", &sora]).env("LOOMFOX_SESSION", env.home.join("nowhere.jsonl")).output().unwrap();
     assert!(!refused.status.success(), "a bot allowed its own folder");
     env.ok(&["approval", "decline", &sora]);
     let waiting: Vec<Value> = env.json(&["approval", "list"]).as_array().unwrap().iter().filter(|item| item["kind"] == "folder").cloned().collect();

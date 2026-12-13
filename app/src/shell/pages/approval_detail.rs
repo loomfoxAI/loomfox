@@ -1059,7 +1059,8 @@ impl Shell {
         if item.status.decided() {
             return self.approval_outcome(company, item, now, theme, cx);
         }
-        let note = self.co.nyd.note.as_ref().filter(|(at, _)| *at == n).map(|(_, input)| input.clone());
+        // Folder access has nothing to say back: no note.
+        let note = self.co.nyd.note.as_ref().filter(|(at, _)| *at == n && item.kind != Kind::Folder).map(|(_, input)| input.clone());
         let changes = self.co.nyd.changes;
         let asking = self.co.nyd.asking;
         let note_box = note.map(|input| {
