@@ -1310,6 +1310,9 @@ The screenshot run also understands these variables:
   thread (starting up, or thinking for 12s; `reed:6` reads dispatch run 6 and its live session,
   for Working with Stop) and `LOOMFOX_SCREENSHOT_PENDING=<text>` your post
   sending there (`!<text>`: not sent); neither runs or posts anything.
+  `LOOMFOX_SCREENSHOT_TASK_SENT=<sending|queued|woken|typed|held>:<epoch>` shows the shown task's chat as
+  after Send to its bot at that time; the row under your message follows its session's own
+  signals (`typed`) and writes nothing.
   `LOOMFOX_SCREENSHOT_LOAD_DELAY=<ms>` holds a channel's read back to show its loading rows.
   `LOOMFOX_SCREENSHOT_THREAD=<post id>` opens that post's thread beside the channel.
   `LOOMFOX_SCREENSHOT_CHAT_BOTTOM=1`
