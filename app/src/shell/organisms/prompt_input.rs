@@ -71,13 +71,62 @@ pub(in crate::shell) struct AttachMenu {
     pub screenshot: Action,
 }
 
+/// Who answers, for the footer: their faces, then the words ("Fern answers"). When the footer
+/// is too tight for the words beside the pills, only the faces show (the words as the tip).
+pub(in crate::shell) struct WhoLine {
+    pub faces: Vec<AnyElement>,
+    pub words: String,
+}
+
+thread_local! {
+    /// Per box (its `id`): whether its who line shows only faces, and how wide its words were
+    /// when last shown (to know when they fit again).
+    static TIGHT: std::cell::RefCell<std::collections::HashMap<&'static str, (bool, f32)>> = Default::default();
+}
+
+/// Whether box `id`'s who line shows only faces.
+fn faces_only(id: &'static str) -> bool {
+    TIGHT.with(|tight| tight.borrow().get(id).is_some_and(|(only, _)| *only))
+}
+
+/// After a frame: from the footer's parts (attach, who, the pills' group, and the pills
+/// themselves), whether the words still fit. Too tight (the pills wrapped, or under 12px to
+/// spare) hides them; room for them again with 24px to spare shows them. A change redraws.
+fn settle(id: &'static str, who_words: Option<f32>, group: gpui::Bounds<gpui::Pixels>, pills: &[gpui::Bounds<gpui::Pixels>], window: &mut Window) {
+    let Some(first) = pills.first() else { return };
+    let wrapped = pills.iter().any(|pill| pill.origin.y > first.origin.y + px(4.0));
+    let used = pills.iter().filter(|pill| pill.origin.y <= first.origin.y + px(4.0)).map(|pill| pill.right()).fold(first.left(), |a, b| a.max(b)) - first.left();
+    let spare = f32::from(group.size.width - used);
+    let changed = TIGHT.with(|tight| {
+        let mut tight = tight.borrow_mut();
+        let (only, words) = tight.get(id).copied().unwrap_or((false, 0.0));
+        let words = who_words.unwrap_or(words);
+        let now = if only { wrapped || spare < words + 24.0 } else { wrapped || spare < 12.0 };
+        tight.insert(id, (now, words));
+        now != only
+    });
+    if changed {
+        window.refresh();
+    }
+}
+
+thread_local! {
+    /// Per box: the width its pills' group had last frame.
+    static GROUP: std::cell::RefCell<std::collections::HashMap<&'static str, f32>> = Default::default();
+}
+
+/// The width of box `id`'s pills' group (last frame's, else what the pills span).
+fn window_group_width(id: &'static str, spanned: gpui::Bounds<gpui::Pixels>) -> gpui::Pixels {
+    GROUP.with(|width| width.borrow().get(id).copied()).map(px).unwrap_or(spanned.size.width)
+}
+
 /// The box: `id` prefixes its probes (`{id}-attach`, `{id}-send`, `{id}-file-{n}`, `{id}-mic`).
 /// `who` is the line naming who answers; `busy` disables sending while an answer is on its way.
 /// Built from the shared composer parts (molecules::composer).
 pub(in crate::shell) fn prompt_input(
     id: &'static str,
     input: &PromptInput,
-    who: Option<AnyElement>,
+    who: Option<WhoLine>,
     busy: bool,
     actions: PromptActions,
     theme: &Theme,
@@ -196,14 +245,50 @@ pub(in crate::shell) fn prompt_input(
         })
         .children(chips)
         .child(composer::text_area(format!("{id}-text"), input.text.clone()))
-        .child(
+        .child({
+            // Who answers on the left; the pills, mic and send on the right, wrapping onto more
+            // rows (right-aligned) when they don't fit. A tight footer shows only the faces.
+            // A line with no faces keeps its words.
+            let only = faces_only(id) && who.as_ref().is_some_and(|who| !who.faces.is_empty());
+            let who = who.map(|who| {
+                let words = who.words.clone();
+                let line = composer::who_line(who.faces, if only { String::new() } else { who.words }, theme);
+                let line = if only { Tooltip::new((id, 4usize), words).trigger(line).into_any_element() } else { line.into_any_element() };
+                probed(format!("{id}-who"), line)
+            });
+            let count = pickers.len() + 2;
             composer::footer()
                 .children(attach)
-                .child(div().min_w_0().flex().children(who))
-                .child(div().flex_1())
-                .children(pickers)
-                .child(mic)
-                .child(send),
-        )
+                .child(div().flex_none().flex().children(who))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_wrap()
+                        .justify_end()
+                        .items_center()
+                        .gap_2()
+                        .children(pickers)
+                        .child(mic)
+                        .child(send)
+                        .on_children_prepainted(move |bounds, window, _| {
+                            if bounds.len() == count {
+                                let group = bounds.iter().fold(bounds[0], |a, b| a.union(b));
+                                // The group's own width: what it spans plus what its row leaves.
+                                settle(id, None, gpui::Bounds { origin: group.origin, size: gpui::size(window_group_width(id, group), group.size.height) }, &bounds, window);
+                            }
+                        }),
+                )
+                .on_children_prepainted(move |bounds, _, _| {
+                    // [attach?, who?, group]: the group's real width, for the pills' prepaint next frame.
+                    if let Some(group) = bounds.last() {
+                        GROUP.with(|width| width.borrow_mut().insert(id, f32::from(group.size.width)));
+                    }
+                    if let Some(who) = bounds.len().checked_sub(2).and_then(|at| bounds.get(at)).filter(|_| !only) {
+                        TIGHT.with(|tight| tight.borrow_mut().entry(id).or_insert((false, 0.0)).1 = f32::from(who.size.width));
+                    }
+                })
+        })
         .into_any_element()
 }

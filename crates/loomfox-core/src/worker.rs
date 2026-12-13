@@ -442,6 +442,7 @@ pub fn carried(home: &Path) -> Carried {
 
 /// The model its sessions start with (empty: the agent's default).
 pub fn set_model(company: &Path, id: &str, model: &str) -> Result<(), String> {
+    crate::hire::check_model(model.trim())?;
     set_top_level_value(&fox_dir(company, id)?.join("fox.toml"), "model", toml::Value::String(model.trim().into()))
 }
 
@@ -882,7 +883,9 @@ pub fn session_args(
         .get("model")
         .and_then(|v| v.as_str())
         .map(|model| model.trim().to_string())
-        .filter(|model| !model.is_empty());
+        .filter(|model| !model.is_empty())
+        // One that could read as a flag (hand-edited fox.toml) is left out: the agent's default.
+        .filter(|model| crate::hire::check_model(model).is_ok());
     let mut args = Vec::new();
     // Codex's interactive CLI reads the user's ~/.codex/config.toml, whose model may not start
     // for this account: a model of Loomfox's choosing when there is one.

@@ -420,22 +420,21 @@ impl Shell {
             Ok(writer) => writer,
             Err(error) => return fail(self, error, cx),
         };
-        let mut args = match loomfox_core::hire::one_shot_args(writer.caps, &writer.model, &writer.system) {
-            Ok(args) => args,
-            Err(error) => return fail(self, error, cx),
-        };
         let name = self.current_company().map(|company| company.name.clone()).unwrap_or_default();
         let taken: Vec<String> = self
             .current_company()
             .map(|company| company.profiles.iter().map(|fox| fox.name.clone()).collect())
             .unwrap_or_default();
-        let prompt = loomfox_core::hire::full_prompt(writer.caps, &writer.system, &company_new::kickoff_prompt(&name, &goal, &taken));
-        let prompt = loomfox_core::hire::place_prompt(writer.caps, &mut args, prompt);
         let scratch = loomfox_core::hire::scratch_dir(&crate::ui_state::state_dir().unwrap_or_else(std::env::temp_dir));
+        let prompt = company_new::kickoff_prompt(&name, &goal, &taken);
+        let call = match loomfox_core::hire::one_shot_call(writer.caps, &writer.model, "", &writer.system, &prompt, None, &scratch) {
+            Ok(call) => call,
+            Err(error) => return fail(self, error, cx),
+        };
         let command = writer.command.clone();
         let task = cx.background_executor().spawn(async move {
             let (program, path) = crate::shell::pages::hire_page::agent_program(&command)?;
-            let reply = loomfox_core::hire::run(&program, &args, &prompt, &path, &scratch, crate::shell::pages::hire_page::DRAFT_TIMEOUT)?;
+            let reply = loomfox_core::hire::run_call(&program, &call, &path, crate::shell::pages::hire_page::DRAFT_TIMEOUT)?;
             let kickoff = company_new::parse_kickoff(&reply)?;
             let channel = company_new::first_channel(&company);
             let trash = loomfox_core::project::trash_dir();

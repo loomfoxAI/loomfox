@@ -69,7 +69,9 @@ fn capitalised(word: &str) -> String {
 /// Puts `pick`'s model and effort on `spec`'s command line, after the bot's own (the agent takes
 /// the last): a run woken by a message in a task's chat or a reply starts with what was chosen.
 pub(in crate::shell) fn apply_pick(spec: &mut loomfox_agents::catalog::AgentSpec, pick: &Pick) {
-    if let (Some(flag), Some(model)) = (spec.caps.model_flag, pick.model.as_deref().filter(|model| !model.is_empty())) {
+    // A model that could read as a flag is never put on the line ([`loomfox_core::hire::check_model`]).
+    let model = pick.model.as_deref().filter(|model| !model.is_empty() && loomfox_core::hire::check_model(model).is_ok());
+    if let (Some(flag), Some(model)) = (spec.caps.model_flag, model) {
         spec.args.extend([flag.to_string(), model.to_string()]);
     }
     spec.args.extend(loomfox_core::hire::effort_args(spec.caps, pick.effort.as_deref().unwrap_or_default()));
@@ -153,6 +155,8 @@ fn use_from_now_on(company: &std::path::Path, fox: &str, own: &str, pick: &mut P
 /// Why an agent in the DM's menu can't be chosen: not on this machine.
 pub(in crate::shell) const NOT_INSTALLED: &str = "Not installed";
 /// Why an installed agent can't be chosen: it has no one-shot mode, which a DM answer is.
+/// The reason on an agent whose print mode can't be held to a DM's limits ([`loomfox_core::agents::OneShot::Unconfined`]).
+pub(in crate::shell) const NOT_SAFE: &str = "Can't answer DMs safely";
 pub(in crate::shell) const NO_DMS: &str = "Can't answer DMs";
 
 /// An agent in the DM's menu: its id, name and capabilities, and why it can't be chosen.
@@ -176,7 +180,7 @@ pub(in crate::shell) fn agent_rows(specs: &[loomfox_agents::catalog::AgentSpec],
             if !mine && (!spec.enabled || spec.variant_of.is_some() || spec.id == loomfox_agents::catalog::DEVIN_CLOUD) {
                 return None;
             }
-            let answers = spec.caps.one_shot != loomfox_core::agents::OneShot::None;
+            let answers = spec.caps.one_shot.answers();
             let found = installed(spec);
             // An agent that can't answer a DM shows only when it is here (or the bot's own).
             if !answers && !mine && found != Some(true) {
@@ -184,6 +188,7 @@ pub(in crate::shell) fn agent_rows(specs: &[loomfox_agents::catalog::AgentSpec],
             }
             let why = match found {
                 Some(false) => Some(NOT_INSTALLED),
+                _ if spec.caps.one_shot == loomfox_core::agents::OneShot::Unconfined => Some(NOT_SAFE),
                 _ if !answers => Some(NO_DMS),
                 _ => None,
             };
@@ -264,7 +269,13 @@ impl Shell {
 
     /// What `fox`'s DM runs its next turn on.
     pub(in crate::shell) fn dm_choice_of(&self, company: &std::path::Path, fox: &FoxView) -> DmChoice {
-        dm_choice(&self.agents.worker_agent(&fox.agent), &worker::model(company, &fox.id), &self.pick_of(&fox.id))
+        let mut pick = self.pick_of(&fox.id);
+        // A pick of another agent that can no longer answer DMs (one an older build offered)
+        // falls back to the bot's own.
+        if pick.other.as_ref().is_some_and(|other| self.agents.spec(&other.agent).is_some_and(|spec| !spec.caps.one_shot.answers())) {
+            pick.other = None;
+        }
+        dm_choice(&self.agents.worker_agent(&fox.agent), &worker::model(company, &fox.id), &pick)
     }
 
     /// The writer for `fox`'s DM's next turn: the agent chosen there with its model and effort,
@@ -347,7 +358,7 @@ impl Shell {
 
         // Agent.
         let lead = agent_mark(&chosen.id, &chosen.name, 18.0).into_any_element();
-        let mut menu = self.pill_menu(SURFACE, Some(lead), (None, chosen.name.clone()), Menu::Agent, theme, cx).width(px(256.0));
+        let mut menu = self.pill_menu(SURFACE, Some(lead), (None, chosen.name.clone()), Menu::Agent, theme, cx).width(px(320.0));
         for row in &rows {
             let mark = agent_mark(&row.id, &row.name, 16.0);
             if let Some(why) = row.why {
@@ -551,7 +562,8 @@ mod tests {
     #[test]
     fn a_chip_says_which_agent_cant_open_it() {
         let png = std::path::Path::new("/f/shot.png");
-        assert_eq!(file_note(&loomfox_core::agents::GROK, "Grok", png).as_deref(), Some("Grok can't see pictures yet"));
+        assert_eq!(file_note(&loomfox_core::agents::GROK, "Grok", png).as_deref(), Some("Grok can't answer here"));
+        assert_eq!(file_note(&loomfox_core::agents::GEMINI, "Gemini CLI", png), None);
         assert_eq!(file_note(&CODEX, "Codex", png), None);
         assert_eq!(file_note(&CLAUDE, "Claude Code", std::path::Path::new("/f/a.txt")), None);
     }
@@ -585,9 +597,9 @@ mod tests {
     fn the_choice_becomes_flags_on_the_next_launch() {
         let pick = Pick { model: Some("haiku".into()), effort: Some("high".into()), other: None };
         let model = effective_model("opus", &pick);
-        let mut args = loomfox_core::hire::one_shot_args(&CLAUDE, &model, "").unwrap();
+        let mut args = loomfox_core::hire::one_shot_args(&CLAUDE, &model).unwrap();
         args.extend(loomfox_core::hire::effort_args(&CLAUDE, pick.effort.as_deref().unwrap_or_default()));
-        assert!(args.windows(2).any(|w| w == ["--model", "haiku"]));
+        assert!(args.iter().any(|arg| arg == "--model=haiku"));
         assert!(args.windows(2).any(|w| w == ["--effort", "high"]));
         assert_eq!(effective_model("opus", &Pick::default()), "opus");
         // "Default" is a choice too: the agent's own, not the bot's.
@@ -658,13 +670,13 @@ mod tests {
         let both = agent_rows(&specs, here(&["claude", "claude-teams", "codex"]), "claude");
         assert_eq!(
             ids(&both),
-            [("claude", None), ("codex", None), ("gemini", MISSING), ("cursor-agent", MISSING), ("grok", MISSING)]
+            [("claude", None), ("codex", None), ("gemini", MISSING)]
         );
         let all = agent_rows(&specs, here(&["claude", "codex", "gemini", "cursor-agent", "grok", "devin"]), "claude");
         assert_eq!(
             ids(&all),
-            [("claude", None), ("codex", None), ("gemini", None), ("cursor-agent", None), ("grok", None), ("devin", Some(NO_DMS))],
-            "Devin CLI has no read-only print mode"
+            [("claude", None), ("codex", None), ("gemini", None), ("cursor-agent", Some(NOT_SAFE)), ("grok", Some(NOT_SAFE)), ("devin", Some(NOT_SAFE))],
+            "Cursor, Grok and Devin can't be held to a DM's limits"
         );
         // The bot's own agent always shows, even a mode of another or one that can't answer.
         let teams = agent_rows(&specs, here(&["claude", "claude-teams", "codex"]), "claude-teams");
@@ -749,14 +761,14 @@ mod tests {
     fn each_agent_gets_its_own_one_shot_call() {
         let dir = tempfile::tempdir().unwrap();
         let files = loomfox_core::platform::real_path(dir.path()).unwrap();
-        let claude = loomfox_core::hire::one_shot_args_reading(&CLAUDE, "haiku", "Be Mira.", Some(&files)).unwrap();
-        assert!(claude.windows(2).any(|w| w == ["--model", "haiku"]));
-        assert!(claude.windows(2).any(|w| w[0] == "--add-dir" && std::path::Path::new(&w[1]) == files));
-        let codex = loomfox_core::hire::one_shot_args_reading(&CODEX, "", "Be Mira.", Some(&files)).unwrap();
-        assert_eq!(codex[..6], ["exec", "--ephemeral", "--skip-git-repo-check", "--ignore-user-config", "-s", "read-only"]);
-        assert!(!codex.iter().any(|arg| arg == "--model"));
-        // Codex has no flag for the soul: it comes first in the prompt.
-        assert!(loomfox_core::hire::full_prompt(&CODEX, "Be Mira.", "hi").starts_with("<instructions>\nBe Mira."));
+        let claude = loomfox_core::hire::one_shot_args_reading(&CLAUDE, "haiku", Some(&files)).unwrap();
+        assert!(claude.iter().any(|arg| arg == "--model=haiku"));
+        assert!(claude.contains(&format!("--add-dir={}", files.display())));
+        let codex = loomfox_core::hire::one_shot_args_reading(&CODEX, "", Some(&files)).unwrap();
+        assert_eq!(codex[..5], ["exec", "--ephemeral", "--skip-git-repo-check", "--ignore-user-config", "--sandbox=read-only"]);
+        assert!(!codex.iter().any(|arg| arg.starts_with("--model")));
+        let gemini = loomfox_core::hire::one_shot_args_reading(&GEMINI, "", Some(&files)).unwrap();
+        assert!(gemini.contains(&format!("--include-directories={}", files.display())) && gemini.iter().any(|arg| arg == "--approval-mode=plan"));
         assert!(loomfox_core::hire::effort_args(&CODEX, "high").is_empty());
     }
 
@@ -767,7 +779,7 @@ mod tests {
     fn a_dm_answer_runs_the_chosen_agents_program() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        for name in ["claude", "codex"] {
+        for name in ["claude", "codex", "gemini"] {
             let stub = dir.path().join(name);
             std::fs::write(&stub, format!("#!/bin/sh\necho {name} \"$@\"\ncat\n")).unwrap();
             std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -775,15 +787,16 @@ mod tests {
         let scratch = dir.path().join("scratch");
         let path = format!("{}:/usr/bin:/bin", dir.path().display());
         let timeout = std::time::Duration::from_secs(10);
-        for (caps, name, model) in [(&CLAUDE, "claude", "haiku"), (&CODEX, "codex", "")] {
-            let args = loomfox_core::hire::one_shot_args_reading(caps, model, "Be Mira.", None).unwrap();
-            let prompt = loomfox_core::hire::full_prompt(caps, "Be Mira.", "How is it going?");
-            let out = loomfox_core::hire::run(&dir.path().join(name), &args, &prompt, &path, &scratch, timeout).unwrap();
-            assert!(out.starts_with(&format!("{name} ")), "{out}");
-            assert!(out.contains("How is it going?"), "{out}");
+        for (caps, name, model) in [(&CLAUDE, "claude", "haiku"), (&CODEX, "codex", ""), (&GEMINI, "gemini", "")] {
+            let call = loomfox_core::hire::one_shot_call(caps, model, "", "Be Mira.", "How is it going?", None, &scratch).unwrap();
+            let out = loomfox_core::hire::run_call(&dir.path().join(name), &call, &path, timeout).unwrap();
+            let (argv, stdin) = out.split_once('\n').unwrap();
+            assert!(argv.starts_with(&format!("{name} ")), "{out}");
+            assert!(stdin.contains("How is it going?") && !argv.contains("How is it going?") && !argv.contains("Be Mira."), "{out}");
             match name {
-                "codex" => assert!(out.contains("-s read-only") && out.contains("<instructions>"), "{out}"),
-                _ => assert!(out.contains("--model haiku") && out.contains("--append-system-prompt"), "{out}"),
+                "codex" => assert!(argv.contains("--sandbox=read-only") && stdin.contains("<instructions>"), "{out}"),
+                "gemini" => assert!(argv.contains("--approval-mode=plan") && stdin.contains("<instructions>"), "{out}"),
+                _ => assert!(argv.contains("--model=haiku") && argv.contains("--append-system-prompt-file="), "{out}"),
             }
         }
     }

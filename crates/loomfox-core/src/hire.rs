@@ -200,97 +200,118 @@ pub fn cant_write_as(worker: &str, agent: &str, able: &[String]) -> String {
     format!("{worker} runs {agent}, which can't answer one-shot calls, so it can't write this. {switch}")
 }
 
-/// How the call is made: an agent's one-shot arguments, before its prompt (sent on stdin).
-/// `system`: instructions to run with (the CEO's). An agent with no one-shot mode
-/// ([`crate::agents::Caps::one_shot`]) can't be asked.
-pub fn one_shot_args(caps: &crate::agents::Caps, model: &str, system: &str) -> Result<Vec<String>, String> {
-    one_shot_args_reading(caps, model, system, None)
+/// Why a model id is refused: one starting with `-` would read as a flag, and anything beyond
+/// letters, digits and `._:/-` isn't a model id. Empty is the agent's own default. Every agent's
+/// model goes through this before it reaches a command line.
+pub fn check_model(model: &str) -> Result<(), String> {
+    let fits = model.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | ':' | '/' | '-'));
+    if model.starts_with('-') || !fits {
+        return Err(format!("\"{model}\" isn't a model name this app will pass on. Pick another in the model menu."));
+    }
+    Ok(())
 }
 
-/// [`one_shot_args`] that may also open the files under `reading` (a DM's attachments folder):
-/// Claude Code gets its Read tool and nothing else, allowed for that folder only, the rest
-/// refused (`dontAsk`), so no write, no shell and no search. Codex already runs in its read-only
-/// sandbox, which lets it read them and write nothing. Pass [`crate::platform::safe_read_grant`]'s
-/// answer; a path with glob characters is refused.
-pub fn one_shot_args_reading(caps: &crate::agents::Caps, model: &str, system: &str, reading: Option<&std::path::Path>) -> Result<Vec<String>, String> {
+/// The name an allowlist names so no MCP server matches it (Gemini CLI loads only the servers its
+/// `--allowed-mcp-server-names` names; an empty list would mean all).
+const NO_MCP_SERVER: &str = "loomfox-no-mcp-servers";
+
+/// Gemini CLI's built-in tools a one-shot call never gets (its `*_TOOL_NAME`s, 0.72.0): the web,
+/// the shell, writes, memory, subagents, skills and the browser.
+const GEMINI_NEVER: &[&str] = &[
+    "web_fetch",
+    "google_web_search",
+    "run_shell_command",
+    "write_file",
+    "replace",
+    "save_memory",
+    "write_todos",
+    "invoke_agent",
+    "activate_skill",
+    "take_snapshot",
+];
+
+/// An agent's one-shot arguments (the prompt goes on stdin: [`one_shot_call`]). An agent that
+/// can't be held to a one-shot call's limits ([`crate::agents::OneShot::answers`]) can't be asked.
+pub fn one_shot_args(caps: &crate::agents::Caps, model: &str) -> Result<Vec<String>, String> {
+    one_shot_args_reading(caps, model, None)
+}
+
+/// [`one_shot_args`] that may also open the files under `reading` (a DM's private copy folder),
+/// and nothing else:
+/// - Claude Code gets its Read tool alone, allowed for that folder only, the rest refused
+///   (`dontAsk`); no MCP servers but none, no hooks.
+/// - Codex runs in its read-only sandbox, without the user's config (hooks, MCP servers);
+///   pictures are handed over with `--image`.
+/// - Gemini CLI runs in plan mode (read-only), its workspace the empty run folder plus `reading`,
+///   no MCP servers, no extensions; its settings ([`one_shot_call`]) add no hooks, no skills and
+///   no web, shell or write tools.
+///
+/// Pass [`crate::platform::safe_read_grant`]'s answer; a path with glob characters is refused.
+/// Each value is joined to its flag (`--model=…`), and the model is checked ([`check_model`]).
+pub fn one_shot_args_reading(caps: &crate::agents::Caps, model: &str, reading: Option<&std::path::Path>) -> Result<Vec<String>, String> {
     use crate::agents::OneShot;
     // Defence in depth: callers hand over [`crate::platform::safe_read_grant`]'s answer.
     if let Some(dir) = reading.filter(|dir| crate::platform::has_glob_chars(dir)) {
         return Err(format!("{} can't be shared: its path has characters a permission rule would read as a pattern.", dir.display()));
     }
+    check_model(model)?;
+    let reading = reading.map(|dir| dir.to_str().filter(|dir| dir.starts_with('/')).ok_or("The files' folder can't be shared: its path isn't a plain absolute path.")).transpose()?;
     let mut args: Vec<String> = Vec::new();
     match caps.one_shot {
         OneShot::Claude => {
             // Not saved as a Claude Code session: one-shot calls stay out of the user's history.
-            args.extend(
-                ["-p", "--no-session-persistence", "--output-format", "text"].map(String::from),
-            );
-            match reading.and_then(|dir| dir.to_str()).filter(|dir| dir.starts_with('/')) {
+            args.extend(["-p", "--no-session-persistence", "--output-format=text"].map(String::from));
+            match reading {
                 // A rule's leading `//` is the filesystem's root; the folder is added so it is in reach.
-                Some(dir) => args.extend(
-                    ["--tools", "Read", "--allowedTools", &format!("Read(/{dir}/**)"), "--add-dir", dir].map(String::from),
-                ),
-                None => args.extend(["--tools", ""].map(String::from)),
+                Some(dir) => {
+                    args.push("--tools=Read".into());
+                    args.push(format!("--allowedTools=Read(/{dir}/**)"));
+                    args.push(format!("--add-dir={dir}"));
+                },
+                None => args.push("--tools=".into()),
             }
-            args.extend(["--permission-mode", "dontAsk", "--strict-mcp-config"].map(String::from));
-            args.extend(["--settings".to_string(), r#"{"disableAllHooks":true}"#.to_string()]);
+            args.extend(["--permission-mode=dontAsk", "--strict-mcp-config", r#"--settings={"disableAllHooks":true}"#].map(String::from));
             if !model.is_empty() {
-                args.extend(["--model".to_string(), model.to_string()]);
-            }
-            if !system.trim().is_empty() {
-                args.extend(["--append-system-prompt".to_string(), system.trim().to_string()]);
+                args.push(format!("--model={model}"));
             }
         },
         OneShot::Codex => {
             // The user's ~/.codex/config.toml (hooks, MCP servers, default model) stays out; the
             // login still comes from CODEX_HOME. The model is the worker's or Codex's own default.
-            args.extend(
-                ["exec", "--ephemeral", "--skip-git-repo-check", "--ignore-user-config", "-s", "read-only"].map(String::from),
-            );
+            args.extend(["exec", "--ephemeral", "--skip-git-repo-check", "--ignore-user-config", "--sandbox=read-only"].map(String::from));
             if !model.is_empty() {
-                args.extend(["--model".to_string(), model.to_string()]);
+                args.push(format!("--model={model}"));
             }
             // Its sandbox reads the files' text; pictures it sees only when handed over as images.
-            for image in reading.map(images_in).unwrap_or_default() {
+            // It splits the value at commas: a picture whose path has one is read as text only.
+            for image in reading.map(|dir| images_in(Path::new(dir))).unwrap_or_default().into_iter().filter(|image| !image.to_string_lossy().contains(',')) {
                 args.push(format!("--image={}", image.display()));
             }
         },
         OneShot::Gemini => {
-            // Plan mode is its read-only mode; the scratch folder it runs in is trusted for this
-            // call only. The files' folder is added to its workspace so it may read them.
-            args.extend(["--approval-mode", "plan", "--skip-trust", "--output-format", "text"].map(String::from));
+            // Plan mode is its read-only mode, kept only in a trusted folder, so the empty run
+            // folder [`one_shot_call`] makes is trusted for this call (`--skip-trust`); nothing
+            // is in it to trust. A fixed line asks for the answer: the prompt itself is on stdin.
+            args.extend([
+                "--approval-mode=plan",
+                "--skip-trust",
+                "--output-format=text",
+                "--extensions=none",
+                "--prompt=Answer as the instructions above ask.",
+            ].map(String::from));
             if !model.is_empty() {
-                args.extend(["-m".to_string(), model.to_string()]);
+                args.push(format!("--model={model}"));
             }
-            if let Some(dir) = reading.and_then(|dir| dir.to_str()) {
-                args.extend(["--include-directories".to_string(), dir.to_string()]);
+            args.push(format!("--allowed-mcp-server-names={NO_MCP_SERVER}"));
+            if let Some(dir) = reading {
+                // It splits the value at commas.
+                if dir.contains(',') {
+                    return Err("The files' folder can't be shared: its path has a comma.".into());
+                }
+                args.push(format!("--include-directories={dir}"));
             }
         },
-        OneShot::Cursor => {
-            // Ask mode is read-only Q&A, in its sandbox. Its workspace is the files' private
-            // copy folder when there is one (it has no flag to add a second folder).
-            args.extend(["-p", "--output-format", "text", "--mode", "ask", "--sandbox", "enabled"].map(String::from));
-            if !model.is_empty() {
-                args.extend(["--model".to_string(), model.to_string()]);
-            }
-            if let Some(dir) = reading.and_then(|dir| dir.to_str()) {
-                args.extend(["--workspace".to_string(), dir.to_string()]);
-            }
-        },
-        OneShot::Grok => {
-            // Plan permission mode makes no edits; no web and no subagents in a one-shot answer.
-            args.extend(["--permission-mode", "plan", "--output-format", "plain", "--disable-web-search", "--no-subagents"].map(String::from));
-            if !model.is_empty() {
-                args.extend(["-m".to_string(), model.to_string()]);
-            }
-            if !system.trim().is_empty() {
-                args.extend(["--rules".to_string(), system.trim().to_string()]);
-            }
-            if let Some(dir) = reading.and_then(|dir| dir.to_str()) {
-                args.extend(["--add-dir".to_string(), dir.to_string()]);
-            }
-        },
-        OneShot::None => return Err(CANT_GENERATE.into()),
+        OneShot::Unconfined | OneShot::None => return Err(CANT_GENERATE.into()),
     }
     Ok(args)
 }
@@ -308,18 +329,97 @@ pub fn effort_args(caps: &crate::agents::Caps, effort: &str) -> Vec<String> {
     }
 }
 
-/// Where the prompt goes: what to add to `args`, and what to send on stdin. Claude Code and
-/// Codex read it on stdin; Gemini CLI, Grok and Cursor Agent take it on their command line
-/// (`--prompt=`, `--single=`, after `--`), so a prompt starting with `-` is never a flag.
-pub fn place_prompt(caps: &crate::agents::Caps, args: &mut Vec<String>, prompt: String) -> String {
-    use crate::agents::OneShot;
-    match caps.one_shot {
-        OneShot::Gemini => args.push(format!("--prompt={prompt}")),
-        OneShot::Grok => args.push(format!("--single={prompt}")),
-        OneShot::Cursor => args.extend(["--".to_string(), prompt]),
-        OneShot::Claude | OneShot::Codex | OneShot::None => return prompt,
+/// A one-shot call ready to run: its arguments, the prompt for its stdin, its environment, and
+/// its private folder (mode 0700: the instructions and settings files, mode 0600, and the empty
+/// folder it runs in), removed when this is dropped. No prompt or instructions are on its
+/// command line, where any local user could read them.
+#[derive(Debug)]
+pub struct OneShotCall {
+    pub args: Vec<String>,
+    pub stdin: String,
+    pub env: Vec<(String, String)>,
+    dir: tempfile::TempDir,
+}
+
+impl OneShotCall {
+    /// The folder it runs in: empty, inside its private folder.
+    pub fn cwd(&self) -> PathBuf {
+        self.dir.path().join("run")
     }
-    String::new()
+}
+
+/// The whole call to `caps`'s agent: [`one_shot_args_reading`], the effort, the CEO's `system`
+/// instructions and `prompt`. Its private folder goes under `scratch`.
+/// - Claude Code reads the instructions from a 0600 file (`--append-system-prompt-file`).
+/// - Codex and Gemini CLI, with no such flag, get them at the head of the prompt.
+/// - Gemini CLI reads its settings from a 0600 file (`GEMINI_CLI_SYSTEM_SETTINGS_PATH`, its
+///   system settings, which override the user's): hooks and skills off, the tools in
+///   [`GEMINI_NEVER`] excluded.
+pub fn one_shot_call(
+    caps: &crate::agents::Caps,
+    model: &str,
+    effort: &str,
+    system: &str,
+    prompt: &str,
+    reading: Option<&Path>,
+    scratch: &Path,
+) -> Result<OneShotCall, String> {
+    use crate::agents::OneShot;
+    let mut args = one_shot_args_reading(caps, model, reading)?;
+    args.extend(effort_args(caps, effort));
+    std::fs::create_dir_all(scratch).map_err(|error| format!("{}: {error}", scratch.display()))?;
+    let dir = tempfile::Builder::new().prefix("call-").tempdir_in(scratch).map_err(|error| error.to_string())?;
+    private_dir(dir.path())?;
+    std::fs::create_dir(dir.path().join("run")).map_err(|error| error.to_string())?;
+    let mut env = Vec::new();
+    let system = system.trim();
+    match caps.one_shot {
+        OneShot::Claude if !system.is_empty() => {
+            let file = private_file(dir.path(), "instructions.md", system)?;
+            args.push(format!("--append-system-prompt-file={}", file.display()));
+        },
+        OneShot::Gemini => {
+            let settings = serde_json::json!({
+                "hooksConfig": { "enabled": false },
+                "skills": { "enabled": false },
+                "tools": { "exclude": GEMINI_NEVER },
+            });
+            let file = private_file(dir.path(), "settings.json", &settings.to_string())?;
+            env.push(("GEMINI_CLI_SYSTEM_SETTINGS_PATH".to_string(), file.display().to_string()));
+        },
+        _ => {},
+    }
+    Ok(OneShotCall { args, stdin: full_prompt(caps, system, prompt), env, dir })
+}
+
+/// Runs `call` with `program` (on `path`), in its empty run folder, and returns its answer.
+pub fn run_call(program: &Path, call: &OneShotCall, path: &str, timeout: Duration) -> Result<String, String> {
+    run_in(program, &call.args, &call.stdin, path, &call.cwd(), &call.env, timeout)
+}
+
+/// Makes `dir` the owner's alone (0700).
+fn private_dir(dir: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(|error| format!("{}: {error}", dir.display()))?;
+    }
+    Ok(())
+}
+
+/// Writes `text` to a new file `name` in `dir`, readable by its owner alone (0600).
+fn private_file(dir: &Path, name: &str, text: &str) -> Result<PathBuf, String> {
+    let path = dir.join(name);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+    file.write_all(text.as_bytes()).map_err(|error| format!("{}: {error}", path.display()))?;
+    Ok(path)
 }
 
 /// Pictures by extension, as an agent takes them.
@@ -350,23 +450,18 @@ fn walk(dir: &Path, depth: usize) -> Vec<PathBuf> {
     found
 }
 
-/// Why an agent's one-shot call can't open `file` sent with a message (None: it can). Grok and
-/// Cursor Agent read text files but take no pictures on their command line (only Codex has
-/// `--image`; Claude Code and Gemini CLI read pictures with their own Read tools).
-pub fn cant_read(caps: &crate::agents::Caps, file: &Path) -> Option<&'static str> {
-    use crate::agents::OneShot;
-    match caps.one_shot {
-        OneShot::Grok | OneShot::Cursor if is_picture(file) => Some("can't see pictures yet"),
-        OneShot::None => Some("can't answer here"),
-        _ => None,
-    }
+/// Why an agent's one-shot call can't open `file` sent with a message (None: it can). Claude
+/// Code and Gemini CLI read pictures with their own read tools, Codex is handed them; an agent
+/// that makes no one-shot calls opens nothing.
+pub fn cant_read(caps: &crate::agents::Caps, _file: &Path) -> Option<&'static str> {
+    (!caps.one_shot.answers()).then_some("can't answer here")
 }
 
 /// The prompt as sent: an agent whose one-shot mode has no flag for extra instructions (Codex,
-/// Gemini CLI, Cursor Agent) gets the CEO's first.
-pub fn full_prompt(caps: &crate::agents::Caps, system: &str, prompt: &str) -> String {
+/// Gemini CLI) gets the CEO's first.
+fn full_prompt(caps: &crate::agents::Caps, system: &str, prompt: &str) -> String {
     match (caps.one_shot, system.trim()) {
-        (crate::agents::OneShot::Claude | crate::agents::OneShot::Grok, _) | (_, "") => prompt.to_string(),
+        (crate::agents::OneShot::Claude, _) | (_, "") => prompt.to_string(),
         (_, system) => format!("<instructions>\n{system}\n</instructions>\n\n{prompt}"),
     }
 }
@@ -377,17 +472,18 @@ pub fn full_prompt(caps: &crate::agents::Caps, system: &str, prompt: &str) -> St
 pub fn run(program: &Path, args: &[String], prompt: &str, path: &str, scratch: &Path, timeout: Duration) -> Result<String, String> {
     std::fs::create_dir_all(scratch).map_err(|error| format!("{}: {error}", scratch.display()))?;
     let cwd = tempfile::Builder::new().prefix("hire-").tempdir_in(scratch).map_err(|error| error.to_string())?;
-    run_in(program, args, prompt, path, cwd.path(), timeout)
+    run_in(program, args, prompt, path, cwd.path(), &[], timeout)
 }
 
 /// [`run`], in `cwd` itself.
-fn run_in(program: &Path, args: &[String], prompt: &str, path: &str, cwd: &Path, timeout: Duration) -> Result<String, String> {
+fn run_in(program: &Path, args: &[String], prompt: &str, path: &str, cwd: &Path, env: &[(String, String)], timeout: Duration) -> Result<String, String> {
     let agent = program.file_name().map(|name| name.to_string_lossy().to_string()).unwrap_or_default();
     let mut command = crate::platform::command(program);
     command
         .args(args)
         .current_dir(cwd)
         .env("PATH", path)
+        .envs(env.iter().map(|(key, value)| (key, value)))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -513,78 +609,125 @@ mod tests {
         assert!(error.contains("model not found") && !is_signed_out(&error), "{error}");
     }
 
-    /// Gemini CLI, Cursor Agent and Grok answer one-shot calls held to reading (their own
-    /// `--help`: plan / ask / plan modes), with the prompt on the command line, never a flag.
+    /// Gemini CLI answers held to the same limits as Claude Code and Codex: plan mode (its
+    /// read-only mode), no MCP servers, no extensions, hooks, skills or web tools (its settings
+    /// file), reading only the files' copy. Cursor Agent, Grok and Devin CLI can't be held to
+    /// them, so they make no one-shot calls.
     #[test]
-    fn gemini_cursor_and_grok_answer_read_only() {
-        use crate::agents::{CURSOR, GEMINI, GROK};
+    fn gemini_is_confined_like_the_others_and_the_rest_are_refused() {
+        use crate::agents::{CURSOR, DEVIN, GEMINI, GROK};
+        let dir = tempfile::tempdir().unwrap();
+        let files = crate::platform::real_path(dir.path()).unwrap();
+        let gemini = one_shot_args_reading(&GEMINI, "gemini-2.5-pro", Some(&files)).unwrap();
+        for flag in ["--approval-mode=plan", "--extensions=none", "--allowed-mcp-server-names=loomfox-no-mcp-servers", "--model=gemini-2.5-pro"] {
+            assert!(gemini.iter().any(|arg| arg == flag), "{flag} in {gemini:?}");
+        }
+        assert!(gemini.contains(&format!("--include-directories={}", files.display())));
+        assert!(!gemini.iter().any(|arg| arg.contains("yolo") || arg == "-y" || arg == "--sandbox=false"));
+
+        let scratch = dir.path().join("scratch");
+        let call = one_shot_call(&GEMINI, "", "", "Be Mira.", "hi", None, &scratch).unwrap();
+        let (key, settings) = &call.env[0];
+        assert_eq!(key, "GEMINI_CLI_SYSTEM_SETTINGS_PATH");
+        let settings: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(settings).unwrap()).unwrap();
+        assert_eq!(settings["hooksConfig"]["enabled"], false);
+        assert_eq!(settings["skills"]["enabled"], false);
+        let excluded: Vec<&str> = settings["tools"]["exclude"].as_array().unwrap().iter().filter_map(|tool| tool.as_str()).collect();
+        for tool in ["web_fetch", "google_web_search", "run_shell_command", "write_file", "replace"] {
+            assert!(excluded.contains(&tool), "{tool}");
+        }
+        assert!(call.stdin.starts_with("<instructions>\nBe Mira.") && call.stdin.ends_with("hi"));
+        assert!(std::fs::read_dir(call.cwd()).unwrap().next().is_none(), "it runs in an empty folder");
+
+        for caps in [&CURSOR, &GROK, &DEVIN] {
+            assert_eq!(one_shot_args(caps, "").unwrap_err(), CANT_GENERATE);
+        }
+    }
+
+    /// No prompt or instructions on any command line (other local users can read it in `ps`):
+    /// the prompt goes on stdin, Claude Code's instructions in a file only its owner can read.
+    #[test]
+    fn no_prompt_or_instructions_reach_the_command_line() {
+        use crate::agents::{CLAUDE, CODEX, GEMINI};
+        let dir = tempfile::tempdir().unwrap();
+        let scratch = dir.path().join("scratch");
+        for caps in [&CLAUDE, &CODEX, &GEMINI] {
+            let call = one_shot_call(caps, "", "", "SECRET SOUL", "SECRET PROMPT", None, &scratch).unwrap();
+            assert!(!call.args.iter().any(|arg| arg.contains("SECRET")), "{:?}", call.args);
+            assert!(call.stdin.contains("SECRET PROMPT"));
+        }
+        let call = one_shot_call(&CLAUDE, "", "", "SECRET SOUL", "SECRET PROMPT", None, &scratch).unwrap();
+        let file = call.args.iter().find_map(|arg| arg.strip_prefix("--append-system-prompt-file=")).unwrap();
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "SECRET SOUL");
+        assert!(!call.stdin.contains("SECRET SOUL"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(file).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(std::fs::metadata(Path::new(file).parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        // The private folder goes with the call.
+        let folder = Path::new(file).parent().unwrap().to_path_buf();
+        drop(call);
+        assert!(!folder.exists());
+    }
+
+    /// A model id that would read as a flag, or isn't a model id, is refused for every agent.
+    #[test]
+    fn a_model_that_could_be_a_flag_is_refused() {
+        use crate::agents::{CLAUDE, CODEX, GEMINI};
+        for caps in [&CLAUDE, &CODEX, &GEMINI] {
+            for bad in ["-x", "--foo", "--model=evil", "a b", "x;rm", "a\nb", "é"] {
+                assert!(one_shot_args(caps, bad).is_err(), "{bad}");
+            }
+            for good in ["", "sonnet", "gpt-5-codex", "gemini-2.5-pro", "openai/gpt-4.1:free", "o4-mini"] {
+                let args = one_shot_args(caps, good).unwrap();
+                assert!(good.is_empty() || args.contains(&format!("--model={good}")), "{good}: {args:?}");
+            }
+        }
+        assert!(check_model("-m").is_err() && check_model("claude-opus-4-1").is_ok());
+    }
+
+    /// Codex is handed the pictures as images; a text file it reads in its sandbox.
+    #[test]
+    fn codex_is_handed_the_pictures() {
         let dir = tempfile::tempdir().unwrap();
         let files = crate::platform::real_path(dir.path()).unwrap();
         std::fs::write(files.join("shot.png"), b"png").unwrap();
         std::fs::write(files.join("notes.txt"), b"hi").unwrap();
-
-        let mut gemini = one_shot_args_reading(&GEMINI, "gemini-2.5-pro", "Be Mira.", Some(&files)).unwrap();
-        assert!(gemini.windows(2).any(|w| w == ["--approval-mode", "plan"]), "{gemini:?}");
-        assert!(gemini.windows(2).any(|w| w == ["-m", "gemini-2.5-pro"]));
-        assert!(gemini.windows(2).any(|w| w[0] == "--include-directories" && Path::new(&w[1]) == files));
-        assert!(!gemini.iter().any(|arg| arg == "--yolo" || arg.starts_with("--approval-mode=yolo")));
-        let stdin = place_prompt(&GEMINI, &mut gemini, "-rf all".into());
-        assert_eq!((gemini.last().unwrap().as_str(), stdin.as_str()), ("--prompt=-rf all", ""));
-        assert!(full_prompt(&GEMINI, "Be Mira.", "hi").starts_with("<instructions>\nBe Mira."));
-
-        let mut cursor = one_shot_args_reading(&CURSOR, "sonnet-4", "", Some(&files)).unwrap();
-        assert!(cursor.windows(2).any(|w| w == ["--mode", "ask"]) && cursor.contains(&"-p".to_string()), "{cursor:?}");
-        assert!(cursor.windows(2).any(|w| w[0] == "--workspace" && Path::new(&w[1]) == files));
-        assert!(!cursor.iter().any(|arg| arg == "--force" || arg == "-f"));
-        place_prompt(&CURSOR, &mut cursor, "--force".into());
-        assert_eq!(cursor[cursor.len() - 2..], ["--", "--force"]);
-
-        let mut grok = one_shot_args_reading(&GROK, "", "Be Mira.", Some(&files)).unwrap();
-        assert!(grok.windows(2).any(|w| w == ["--permission-mode", "plan"]), "{grok:?}");
-        assert!(grok.windows(2).any(|w| w == ["--rules", "Be Mira."]));
-        assert!(grok.windows(2).any(|w| w[0] == "--add-dir" && Path::new(&w[1]) == files));
-        assert!(!grok.iter().any(|arg| arg == "--always-approve"));
-        place_prompt(&GROK, &mut grok, "hi".into());
-        assert_eq!(grok.last().unwrap(), "--single=hi");
-        assert_eq!(full_prompt(&GROK, "Be Mira.", "hi"), "hi", "its --rules carry the soul");
-
-        // Codex is handed the pictures as images; Claude Code and Codex read the prompt on stdin.
-        let codex = one_shot_args_reading(&crate::agents::CODEX, "", "", Some(&files)).unwrap();
+        let codex = one_shot_args_reading(&crate::agents::CODEX, "", Some(&files)).unwrap();
         assert!(codex.contains(&format!("--image={}", files.join("shot.png").display())), "{codex:?}");
         assert!(!codex.iter().any(|arg| arg.contains("notes.txt")));
-        let mut claude = one_shot_args(&crate::agents::CLAUDE, "", "").unwrap();
-        assert_eq!(place_prompt(&crate::agents::CLAUDE, &mut claude, "hi".into()), "hi");
     }
 
     /// Which attached files an agent can't open, in words for its chip.
     #[test]
     fn each_agent_says_which_files_it_cant_open() {
-        use crate::agents::{CLAUDE, CODEX, CURSOR, GEMINI, GROK};
+        use crate::agents::{CLAUDE, CODEX, GEMINI, GROK};
         let (picture, text) = (Path::new("/f/shot.PNG"), Path::new("/f/notes.txt"));
         for caps in [&CLAUDE, &CODEX, &GEMINI] {
             assert_eq!((cant_read(caps, picture), cant_read(caps, text)), (None, None));
         }
-        assert_eq!(cant_read(&GROK, picture), Some("can't see pictures yet"));
-        assert_eq!(cant_read(&GROK, text), None);
-        assert_eq!((cant_read(&CURSOR, picture), cant_read(&CURSOR, text)), (Some("can't see pictures yet"), None));
+        assert_eq!(cant_read(&GROK, text), Some("can't answer here"));
     }
 
-    /// Stub agents (no real ones): the prompt reaches each on the command line, and the stub
-    /// sees the read-only mode it was given.
+    /// Stub agents (no real ones): each gets the prompt on stdin, its settings in its
+    /// environment, and runs in its empty folder.
     #[cfg(unix)]
     #[test]
-    fn stub_gemini_cursor_and_grok_get_the_prompt() {
+    fn stub_agents_get_the_prompt_on_stdin() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let scratch = dir.path().join("scratch");
-        for (caps, name, mode) in [(&crate::agents::GEMINI, "gemini", "plan"), (&crate::agents::CURSOR, "cursor-agent", "ask"), (&crate::agents::GROK, "grok", "plan")] {
+        for (caps, name) in [(&crate::agents::CLAUDE, "claude"), (&crate::agents::CODEX, "codex"), (&crate::agents::GEMINI, "gemini")] {
             let stub = dir.path().join(name);
-            std::fs::write(&stub, "#!/bin/sh\nfor a in \"$@\"; do echo \"[$a]\"; done\n").unwrap();
+            std::fs::write(&stub, "#!/bin/sh\nfor a in \"$@\"; do echo \"[$a]\"; done\necho \"settings=$GEMINI_CLI_SYSTEM_SETTINGS_PATH\"\necho \"in=$(ls -A)\"\ncat\n").unwrap();
             std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let mut args = one_shot_args_reading(caps, "", "", None).unwrap();
-            let stdin = place_prompt(caps, &mut args, full_prompt(caps, "", "How is it going?"));
-            let out = run(&stub, &args, &stdin, "/usr/bin:/bin", &scratch, Duration::from_secs(10)).unwrap();
-            assert!(out.contains("How is it going?]") && out.contains(&format!("[{mode}]")), "{name}: {out}");
+            let call = one_shot_call(caps, "", "", "Be Mira.", "How is it going?", None, &scratch).unwrap();
+            let out = run_call(&stub, &call, "/usr/bin:/bin", Duration::from_secs(10)).unwrap();
+            assert!(out.trim_end().ends_with("How is it going?") && out.contains("in=\n"), "{name}: {out}");
+            assert!(!out.contains("How is it going?]"), "{name}: the prompt isn't an argument");
+            assert_eq!(out.contains("settings=/"), name == "gemini", "{name}: {out}");
         }
     }
 
@@ -638,44 +781,43 @@ mod tests {
 
     #[test]
     fn one_shot_arguments_use_no_tools_and_carry_the_ceos_setup() {
-        let claude = one_shot_args(&crate::agents::CLAUDE, "sonnet", "Be brief.").unwrap();
-        assert!(claude.windows(2).any(|w| w == ["--tools", ""]));
+        let claude = one_shot_args(&crate::agents::CLAUDE, "sonnet").unwrap();
+        assert!(claude.iter().any(|arg| arg == "--tools="));
         assert_eq!(claude[..2], ["-p", "--no-session-persistence"]);
-        assert!(claude.windows(2).any(|w| w == ["--model", "sonnet"]));
-        assert!(claude.windows(2).any(|w| w == ["--append-system-prompt", "Be brief."]));
-        let codex = one_shot_args(&crate::agents::CODEX, "", "Be brief.").unwrap();
-        assert!(!codex.iter().any(|arg| arg.contains("Be brief.")));
+        for flag in ["--model=sonnet", "--strict-mcp-config", r#"--settings={"disableAllHooks":true}"#, "--permission-mode=dontAsk"] {
+            assert!(claude.iter().any(|arg| arg == flag), "{flag}");
+        }
         assert!(full_prompt(&crate::agents::CODEX, "Be brief.", "Go.").starts_with("<instructions>\nBe brief."));
         assert_eq!(full_prompt(&crate::agents::CLAUDE, "Be brief.", "Go."), "Go.");
-        assert_eq!(codex[..6], ["exec", "--ephemeral", "--skip-git-repo-check", "--ignore-user-config", "-s", "read-only"]);
-        assert!(one_shot_args(&crate::agents::DEVIN, "", "").is_err());
+        let codex = one_shot_args(&crate::agents::CODEX, "").unwrap();
+        assert_eq!(codex[..5], ["exec", "--ephemeral", "--skip-git-repo-check", "--ignore-user-config", "--sandbox=read-only"]);
     }
 
     #[test]
     fn a_call_with_files_may_read_that_folder_and_nothing_else() {
         let dir = std::path::Path::new("/co/direct/mira/files");
-        let claude = one_shot_args_reading(&crate::agents::CLAUDE, "", "", Some(dir)).unwrap();
-        let after = |flag: &str| claude.iter().position(|arg| arg == flag).map(|at| claude[at + 1].as_str());
-        assert_eq!(after("--tools"), Some("Read"));
-        assert_eq!(after("--allowedTools"), Some("Read(//co/direct/mira/files/**)"));
-        assert_eq!(after("--add-dir"), Some("/co/direct/mira/files"));
-        assert_eq!(after("--permission-mode"), Some("dontAsk"));
-        assert!(!claude.iter().any(|arg| arg == "Bash" || arg == "Write" || arg == "Edit"));
+        let claude = one_shot_args_reading(&crate::agents::CLAUDE, "", Some(dir)).unwrap();
+        for flag in ["--tools=Read", "--allowedTools=Read(//co/direct/mira/files/**)", "--add-dir=/co/direct/mira/files", "--permission-mode=dontAsk"] {
+            assert!(claude.iter().any(|arg| arg == flag), "{flag} in {claude:?}");
+        }
+        assert!(!claude.iter().any(|arg| arg.contains("Bash") || arg.contains("Write") || arg.contains("Edit")));
         // With no files it is the no-tools call, as before.
-        assert_eq!(one_shot_args_reading(&crate::agents::CLAUDE, "", "", None).unwrap(), one_shot_args(&crate::agents::CLAUDE, "", "").unwrap());
+        assert_eq!(one_shot_args_reading(&crate::agents::CLAUDE, "", None).unwrap(), one_shot_args(&crate::agents::CLAUDE, "").unwrap());
         // Codex's sandbox is read-only either way.
-        let codex = one_shot_args_reading(&crate::agents::CODEX, "", "", Some(dir)).unwrap();
-        assert!(codex.windows(2).any(|w| w == ["-s", "read-only"]));
+        let codex = one_shot_args_reading(&crate::agents::CODEX, "", Some(dir)).unwrap();
+        assert!(codex.iter().any(|arg| arg == "--sandbox=read-only"));
+        // A relative folder, or one Gemini CLI would split at a comma, is refused.
+        assert!(one_shot_args_reading(&crate::agents::CLAUDE, "", Some(Path::new("files"))).is_err());
+        assert!(one_shot_args_reading(&crate::agents::GEMINI, "", Some(Path::new("/co/a,b"))).is_err());
     }
 
     #[test]
     fn a_folder_with_glob_characters_is_refused_and_no_folder_means_no_read_tool() {
         let odd = std::path::Path::new("/co/direct/mira/files/*");
-        assert!(one_shot_args_reading(&crate::agents::CLAUDE, "", "", Some(odd)).is_err());
-        let none = one_shot_args_reading(&crate::agents::CLAUDE, "", "", None).unwrap();
-        let at = none.iter().position(|arg| arg == "--tools").unwrap();
-        assert_eq!(none[at + 1], "");
-        assert!(!none.iter().any(|arg| arg == "Read" || arg.starts_with("Read(") || arg == "--add-dir"));
+        assert!(one_shot_args_reading(&crate::agents::CLAUDE, "", Some(odd)).is_err());
+        let none = one_shot_args_reading(&crate::agents::CLAUDE, "", None).unwrap();
+        assert!(none.iter().any(|arg| arg == "--tools="));
+        assert!(!none.iter().any(|arg| arg.contains("Read") || arg.starts_with("--add-dir")));
     }
 
     /// A stand-in `claude` that records what it was started with: the DM call's real argv.
@@ -689,17 +831,16 @@ mod tests {
         let stub = dir.path().join("claude");
         std::fs::write(&stub, format!("#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > '{}'\ncat > /dev/null\necho ok\n", record.display())).unwrap();
         std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let args = one_shot_args_reading(&crate::agents::CLAUDE, "", "", Some(&crate::platform::real_path(&files).unwrap())).unwrap();
-        let out = run(&stub, &args, "hi", "/usr/bin:/bin", &dir.path().join("scratch"), Duration::from_secs(10)).unwrap();
+        let real = crate::platform::real_path(&files).unwrap();
+        let call = one_shot_call(&crate::agents::CLAUDE, "", "", "", "hi", Some(&real), &dir.path().join("scratch")).unwrap();
+        let out = run_call(&stub, &call, "/usr/bin:/bin", Duration::from_secs(10)).unwrap();
         assert_eq!(out.trim(), "ok");
         let seen = std::fs::read_to_string(&record).unwrap();
-        let real = crate::platform::real_path(&files).unwrap();
         let lines: Vec<&str> = seen.lines().collect();
-        let after = |flag: &str| lines.iter().position(|line| *line == flag).map(|at| lines[at + 1].to_string());
-        assert_eq!(after("--tools").as_deref(), Some("Read"));
-        assert_eq!(after("--allowedTools"), Some(format!("Read(/{}/**)", real.display())));
-        assert_eq!(after("--add-dir"), Some(real.display().to_string()));
-        assert!(!lines.iter().any(|line| matches!(*line, "Bash" | "Write" | "Edit" | "Grep" | "Glob")));
+        assert!(lines.contains(&"--tools=Read"));
+        assert!(lines.contains(&format!("--allowedTools=Read(/{}/**)", real.display()).as_str()));
+        assert!(lines.contains(&format!("--add-dir={}", real.display()).as_str()));
+        assert!(!lines.iter().any(|line| ["Bash", "Write", "Edit", "Grep", "Glob"].iter().any(|tool| line.contains(tool))));
     }
 
     #[test]

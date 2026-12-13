@@ -781,7 +781,7 @@ impl Shell {
             menu: None,
             note: None,
         };
-        let who = self.hire_writer().ok().map(|writer| crate::shell::molecules::composer::who_line(Vec::new(), writer.who, theme).into_any_element());
+        let who = self.hire_writer().ok().map(|writer| crate::shell::organisms::prompt_input::WhoLine { faces: Vec::new(), words: writer.who });
         let status = match (&self.wf.busy, &self.wf.gen_error) {
             (Some(busy), _) => Some(probed("wf-busy", div().text_sm().text_color(brand::apricot()).child(busy.clone()))),
             (None, Some(error)) => Some(probed(
