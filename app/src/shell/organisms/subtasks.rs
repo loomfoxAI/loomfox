@@ -55,6 +55,31 @@ pub(in crate::shell) struct SubtasksUi {
     pub unfolded: bool,
     /// Sub-tasks being made, so a second Enter doesn't race the first.
     pub making: usize,
+    /// The section's width as last laid out: narrow rows give their title the room.
+    pub width: std::rc::Rc<std::cell::Cell<f32>>,
+}
+
+/// Under this column width a row shows its status as the glyph alone (the word in a tooltip).
+const STATUS_WORDS_W: f32 = 560.0;
+/// A row's parts besides its title, without the status word and agent mark: grip, done toggle,
+/// id, glyph, face, open button, the gaps between them and the row's padding.
+const ROW_FIXED_W: f32 = 16.0 + 18.0 + 54.0 + 12.0 + 18.0 + 24.0 + 6.0 * 10.0 + 10.0;
+/// The agent mark and the gap before it.
+const ROW_MARK_W: f32 = 14.0 + 4.0;
+/// The share of the row the title keeps before the agent mark gives way.
+const TITLE_SHARE: f32 = 0.6;
+
+/// What a row of a section `width` wide shows beside its title: (the status word, the agent
+/// mark). Unknown width (0, before the first layout): everything.
+pub(in crate::shell) fn row_extras(width: f32) -> (bool, bool) {
+    if width <= 0.0 {
+        return (true, true);
+    }
+    let words = width >= STATUS_WORDS_W;
+    // A status word is about as wide as "Done"–"Working 3m"; reckon its widest.
+    let word_w = if words { 84.0 + 6.0 } else { 0.0 };
+    let title_with_mark = width - ROW_FIXED_W - word_w - ROW_MARK_W;
+    (words, title_with_mark >= width * TITLE_SHARE)
 }
 
 /// One sub-task as its row shows it.
@@ -604,13 +629,22 @@ impl Shell {
                 )
         });
 
+        let width = self.tp.subs.width.clone();
         div()
-            .id("tp-subtasks")
             .w_full()
             .min_w_0()
             .flex()
             .flex_col()
             .gap(px(6.0))
+            // The head spans the section: its width decides what the rows show beside titles.
+            .on_children_prepainted(move |bounds, window, _| {
+                let Some(head) = bounds.first() else { return };
+                let was = width.replace(f32::from(head.size.width));
+                if row_extras(was) != row_extras(f32::from(head.size.width)) {
+                    window.refresh();
+                }
+            })
+            .id("tp-subtasks")
             .child(head)
             .child(div().w_full().min_w_0().flex().flex_col().children(row_els))
             .children(adding.map(|add| div().pt(px(2.0)).child(add)))
@@ -634,6 +668,7 @@ impl Shell {
             .map(|run| run.session.turn_started.unwrap_or(run.started))
             .min();
         let word = status_word(&state, row.status, since, now);
+        let (words, with_mark) = row_extras(self.tp.subs.width.get());
         let id = row.id.clone();
         let faint = rgb(0x6f6e72);
 
@@ -806,8 +841,19 @@ impl Shell {
                 ))
                 .child(div().flex_none().w(px(54.0)).font_family(self.mono.clone()).text_size(px(12.0)).font_weight(FontWeight::MEDIUM).text_color(rgb(0x8E8D91)).child(row.id.clone()))
                 .child(div().flex_1().min_w_0().truncate().when(done, |this| this.text_color(rgb(0x8E8D91))).child(row.title.clone()))
-                .child(div().flex_none().text_size(px(12.0)).child(glyph_word(Glyph::of(&state), word, format!("tp-sub-{ix}"), theme, cx)))
-                .child(div().flex_none().w(px(38.0)).flex().items_center().gap(px(4.0)).child(who).children(mark))
+                .child(div().flex_none().text_size(px(12.0)).child(if words {
+                    glyph_word(Glyph::of(&state), word, format!("tp-sub-{ix}"), theme, cx)
+                } else {
+                    // Narrow: the glyph, its word in a tooltip.
+                    let glyph = Glyph::of(&state);
+                    probed(
+                        format!("tp-sub-glyph-{ix}"),
+                        Tooltip::new(SharedString::from(format!("tp-sub-state-tip-{ix}")), word).trigger(
+                            div().flex().items_center().child(probed(format!("mark-tp-sub-{ix}-{}", glyph.name()), crate::shell::glyph_mark(glyph, 12.0, format!("mark-tp-sub-{ix}"), theme, cx))),
+                        ),
+                    )
+                }))
+                .child(div().flex_none().flex().items_center().gap(px(4.0)).child(who).children(mark.filter(|_| with_mark)))
                 .child(probed(
                     format!("tp-sub-open-{ix}"),
                     div()
@@ -831,6 +877,24 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A narrow column gives the title the room: the status shrinks to its glyph under 560px,
+    /// and the agent mark goes before the title would take under 60% of the row.
+    #[test]
+    fn narrow_rows_give_their_title_the_room() {
+        assert_eq!(row_extras(0.0), (true, true), "before the first layout: everything");
+        assert_eq!(row_extras(900.0), (true, true));
+        let (words, _) = row_extras(559.0);
+        assert!(!words, "under 560px the status is its glyph");
+        assert_eq!(row_extras(320.0), (false, false), "a 1000-wide window's column: glyph, no mark");
+        for width in [320.0_f32, 450.0, 559.0, 560.0, 700.0, 900.0] {
+            let (words, mark) = row_extras(width);
+            if mark {
+                let title = width - ROW_FIXED_W - if words { 90.0 } else { 0.0 } - ROW_MARK_W;
+                assert!(title >= width * TITLE_SHARE, "{width}: the mark never squeezes the title under 60%");
+            }
+        }
+    }
 
     fn row(id: &str, n: u32, status: TaskStatus) -> SubRow {
         SubRow {

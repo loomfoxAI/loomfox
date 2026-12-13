@@ -1212,6 +1212,21 @@ impl Shell {
         let condensed = self.tp.tab == TaskTab::Chat && self.tp_condensed(data);
         let who = assignee.filter(|_| !(compact && condensed)).map(|(fox, profile)| {
             let face = crate::shell::molecules::foxes::fox_avatar(&profile.name, profile.portrait.as_ref(), 20.0);
+            // Narrow: the face and the agent's mark, the names in a tooltip.
+            if compact {
+                let words = match &agent {
+                    Some((label, _)) => format!("{} · {label}", profile.name),
+                    None => profile.name.clone(),
+                };
+                let marks = div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(self.bot_link("tp-who-face", &fox, LinkLook::Face, face, cx))
+                    .children(agent.clone().map(|(label, agent)| crate::shell::atoms::logos::agent_glyph(&agent, &label, 14.0)));
+                return probed("tp-who-compact", crate::ui::tooltip::Tooltip::new("tp-who-tip", words).trigger(marks));
+            }
             // It gives way (the agent's name, then the bot's, end in …) before ‹ ›, Notify or ⋯
             // would leave the window.
             div()
@@ -1234,6 +1249,7 @@ impl Shell {
                         .child(div().flex_none().child(crate::shell::atoms::logos::agent_glyph(&agent, &label, 14.0)))
                         .child(div().min_w_0().truncate().ml(px(-3.0)).child(label))
                 }))
+                .into_any_element()
         });
         let asks = browser_asks(company, data, now).len();
         let browser_pill = (asks > 0).then(|| {

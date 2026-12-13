@@ -330,6 +330,8 @@ impl Render for SubtaskAdd {
             .child(
                 div()
                     .flex()
+                    // A narrow column wraps the hints instead of running them under the panel.
+                    .flex_wrap()
                     .gap(px(14.0))
                     .pl(px(12.0))
                     .text_size(px(12.0))
