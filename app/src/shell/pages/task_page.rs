@@ -179,6 +179,12 @@ pub(in crate::shell) struct TaskPageUi {
     pub session: Option<crate::shell::organisms::ai::task_sessions::SessionKey>,
     /// The open session's conversation, as read for it.
     pub session_data: Option<TaskPageData>,
+    /// The model the open session last ran with, when its trace says (Claude Code's transcript,
+    /// Codex's rollout).
+    pub session_ran: Option<String>,
+    /// The model and effort picked in each session's composer, by session: a session runs on its
+    /// own agent, never the bot's DM or task-chat choice.
+    pub session_picks: std::collections::HashMap<String, crate::shell::organisms::dm_model::Pick>,
     /// The other sessions' drafts (box and held files), by session: the shown one's is `reply`.
     pub drafts: std::collections::HashMap<String, (Entity<TextInput>, Vec<PathBuf>)>,
     /// The page's scroll per task and session: a task opens at its brief, and one you come
@@ -232,6 +238,8 @@ impl TaskPageUi {
             focus: cx.focus_handle(),
             session: None,
             session_data: None,
+            session_ran: None,
+            session_picks: Default::default(),
             drafts: Default::default(),
             scrolls: Default::default(),
             title_h: Default::default(),
@@ -253,6 +261,8 @@ const RUN_END_W: f32 = 56.0;
 const PANEL_W: f32 = 320.0;
 /// The narrowest the chat gets beside the panel; narrower, the panel shows over the chat.
 const CHAT_MIN_W: f32 = 340.0;
+/// The page's width under which the header's Notify button shows only its bell.
+const HEADER_WORDS_W: f32 = 820.0;
 /// The narrowest a banner's words get before its buttons wrap under them.
 const BANNER_WORDS_MIN: f32 = 200.0;
 /// The narrowest the composer's who-answers chip gets: its face (the reassign menu).
@@ -1195,7 +1205,12 @@ impl Shell {
         let arrows = div().flex_none().flex().child(arrow("tp-prev", CHEVRON_LEFT, neighbour(-1))).child(arrow("tp-next", CHEVRON_RIGHT, neighbour(1)));
         let assignee = task.fox.as_deref().and_then(|fox| company.profile(fox).map(|profile| (fox.to_string(), profile)));
         let agent = data.runs.last().map(|run| run.session.agent.clone()).or_else(|| task.agent.clone()).map(|agent| (self.agent_label(&agent), agent));
-        let who = assignee.map(|(fox, profile)| {
+        // Below [`HEADER_WORDS_W`], Notify shows only its bell, and the condensed strip drops who
+        // (the panel names them) so the title keeps some room.
+        let header_w = self.tp.body_w.get();
+        let compact = header_w > 0.0 && header_w < HEADER_WORDS_W;
+        let condensed = self.tp.tab == TaskTab::Chat && self.tp_condensed(data);
+        let who = assignee.filter(|_| !(compact && condensed)).map(|(fox, profile)| {
             let face = crate::shell::molecules::foxes::fox_avatar(&profile.name, profile.portrait.as_ref(), 20.0);
             // It gives way (the agent's name, then the bot's, end in …) before ‹ ›, Notify or ⋯
             // would leave the window.
@@ -1247,13 +1262,13 @@ impl Shell {
             .border_b_1()
             .border_color(gpui::rgb(0x1f1f22))
             // "forge / OPN-2" over the brief; the strip (id, title, status) once its title scrolls away.
-            .child(self.task_header_lead(company, data, &state, self.tp.tab == TaskTab::Chat && self.tp_condensed(data), &mono, theme, cx))
+            .child(self.task_header_lead(company, data, &state, condensed, &mono, theme, cx))
             .children(browser_pill)
             .children(who)
             .child(arrows)
             .children(self.tp.target.clone().map(|(project, key)| {
                 let id = task.id.clone().unwrap_or_else(|| key.clone());
-                self.task_notify_button(&company.path, &project, &key, &id, theme, cx)
+                self.task_notify_button(&company.path, &project, &key, &id, compact, theme, cx)
             }))
             // The task's one action, between rules: Approve while in review, Reopen once done.
             .children(self.task_action_slot(task.status, cx).map(|action| {
@@ -1903,10 +1918,18 @@ impl Shell {
             .filter(|fox| fox.paused_reason.is_none())
             .map(|fox| {
                 let mut pills = Vec::new();
-                if session.is_none() {
-                    pills.extend(self.context_of(company, fox, "tp", Some((task.key.as_str(), task.id.as_deref().unwrap_or(task.key.as_str()))), theme));
+                match session.as_ref() {
+                    // A session resumes on its own agent and the model it ran with.
+                    Some(session) => {
+                        let slot = session.key.as_ref().map(|key| key.slot()).unwrap_or_default();
+                        let ran = self.tp.session_ran.clone().unwrap_or_default();
+                        pills.extend(self.session_pickers(&session.agent, &slot, &ran, theme, cx));
+                    },
+                    None => {
+                        pills.extend(self.context_of(company, fox, "tp", Some((task.key.as_str(), task.id.as_deref().unwrap_or(task.key.as_str()))), theme));
+                        pills.extend(self.bot_pickers(fox, "tp", theme, cx));
+                    },
                 }
-                pills.extend(self.bot_pickers(fox, "tp", theme, cx));
                 pills
             })
             .unwrap_or_default();

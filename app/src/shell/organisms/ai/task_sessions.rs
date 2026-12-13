@@ -265,6 +265,7 @@ impl Shell {
         self.tp.drafts.insert(from, (old_input, old_files));
         self.tp.session = key;
         self.tp.session_data = None;
+        self.tp.session_ran = None;
         self.tp.reply_to = None;
         self.tp.sent = None;
         self.tp.notice = None;
@@ -303,13 +304,20 @@ impl Shell {
             let mut events: Vec<loomfox_core::activity::Event> =
                 loomfox_core::activity::recent(&company_path, usize::MAX).into_iter().filter(|event| event.task.as_deref() == Some(id.as_str())).collect();
             events.reverse();
-            Some(TaskPageData::of_session(read_key.project.clone(), task, chat, runs, events, company_path))
+            // The model its newest run went on with: the default a resume offers.
+            let ran = runs
+                .iter()
+                .max_by_key(|run| run.session.started)
+                .and_then(|run| crate::shell::organisms::run_trace::trace_of_session(&run.session, false).model);
+            Some((TaskPageData::of_session(read_key.project.clone(), task, chat, runs, events, company_path), ran))
         });
         cx.spawn(async move |this, cx| {
-            let data = job.await;
+            let read = job.await;
             let _ = this.update(cx, |this, cx| {
                 if this.tp.session.as_ref() == Some(&key) {
+                    let (data, ran) = read.unzip();
                     this.tp.session_data = data;
+                    this.tp.session_ran = ran.flatten();
                     cx.notify();
                 }
             });
@@ -549,7 +557,14 @@ impl Shell {
                 self.tp.files.clear();
                 self.co.error = None;
                 if reach.fox.is_some() {
-                    self.reach_bot(company, reach, cx, |_, _, _| {});
+                    // It resumes on the session's own agent, with the model it ran with unless
+                    // another was picked in this box.
+                    let mut pick = self.tp.session_picks.get(&key.slot()).cloned().unwrap_or_default();
+                    if pick.model.is_none() {
+                        pick.model = self.tp.session_ran.clone();
+                    }
+                    let agent = self.agents.spec(&session.agent).cloned();
+                    self.reach_bot_on(company, reach, agent, pick, cx, |_, _, _| {});
                 }
             },
             Err(error) => self.co.error = Some(error),

@@ -261,7 +261,8 @@ impl Shell {
             return Vec::new();
         }
         let mut known: Vec<String> = self.agents.file.entry(agent).and_then(|entry| entry.model.clone()).filter(|model| !model.trim().is_empty()).into_iter().collect();
-        if let Some(home) = std::env::var_os("HOME") {
+        // Tests never read your Codex folder.
+        if let Some(home) = std::env::var_os("HOME").filter(|_| !cfg!(test)) {
             known.extend(loomfox_core::agents::codex_models(std::path::Path::new(&home)));
         }
         known
@@ -514,6 +515,58 @@ impl Shell {
             pills.push(probed(format!("{surface}-effort"), menu.into_any_element()));
         }
         pills
+    }
+
+    /// The model and effort pills in a session's composer: that session's agent (a Codex session
+    /// offers only Codex's models), its model defaulting to the one the session ran with (`ran`,
+    /// `""` when unknown). The choice is the session's alone; nothing here changes the bot.
+    pub(in crate::shell) fn session_pickers(&self, agent: &str, slot: &str, ran: &str, theme: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let Some(spec) = self.agents.spec(agent) else { return Vec::new() };
+        let pick = self.tp.session_picks.get(slot).cloned().unwrap_or_default();
+        let surface = "tp";
+        let open = |which: Menu| self.direct.menu == Some((surface, which));
+        let mut pills = Vec::new();
+        let known = if open(Menu::Model) { self.known_models(agent) } else { Vec::new() };
+        let models = with_known(model_choices(spec.caps, ran), &known);
+        if !models.is_empty() {
+            let current = effective_model(ran, &pick);
+            let shown = if current.is_empty() { "Default".into() } else { label_of(&models, &current) };
+            let lead = crate::shell::atoms::logos::model_mark(agent, &spec.name, &current, 14.0, theme.foreground);
+            let lead = probed(format!("tp-model-mark-{agent}"), lead);
+            let mut menu = self.pill_menu(surface, Some(lead), (None, shown), Menu::Model, theme, cx).label(spec.name.clone());
+            for (value, label) in models {
+                let selected = value == current;
+                let slot = slot.to_string();
+                let mark = crate::shell::atoms::logos::model_mark(agent, &spec.name, &value, 14.0, theme.muted_foreground);
+                menu = menu.item(MenuItem::new(label).icon(mark).radio(selected).on_select(cx.listener(move |this, _, _, cx| {
+                    let value = value.clone();
+                    this.session_choose(&slot, move |pick| pick.model = Some(value), cx);
+                })));
+            }
+            pills.push(probed("tp-model", menu.into_any_element()));
+        }
+        let efforts = effort_choices(spec.caps);
+        if !efforts.is_empty() {
+            let current = pick.effort.clone().unwrap_or_default();
+            let shown = if current.is_empty() { "Default".to_string() } else { label_of(&efforts, &current) };
+            let mut menu = self.pill_menu(surface, None, (Some("Effort"), shown), Menu::Effort, theme, cx).label("Effort");
+            for (value, label) in efforts {
+                let selected = value == current;
+                let slot = slot.to_string();
+                menu = menu.item(MenuItem::new(label).radio(selected).on_select(cx.listener(move |this, _, _, cx| {
+                    let value = value.clone();
+                    this.session_choose(&slot, move |pick| pick.effort = Some(value), cx);
+                })));
+            }
+            pills.push(probed("tp-effort", menu.into_any_element()));
+        }
+        pills
+    }
+
+    fn session_choose(&mut self, slot: &str, edit: impl FnOnce(&mut Pick), cx: &mut Context<Self>) {
+        self.direct.menu = None;
+        edit(self.tp.session_picks.entry(slot.to_string()).or_default());
+        cx.notify();
     }
 
     /// A pill and its menu, opening above it, left-aligned.

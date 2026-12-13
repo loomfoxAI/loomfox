@@ -216,7 +216,7 @@ impl Shell {
             .gap(px(8.0))
             .whitespace_nowrap()
             .child(div().flex_none().font_family(mono.clone()).text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(gpui::rgb(0xAAA9AD)).child(id))
-            .child(probed("tp-strip-title", title))
+            .child(probed_shrink("tp-strip-title", title))
             .child(div().flex_none().child(state_badge(state, "tp-strip-state", theme, cx)));
         div().flex_1().min_w(px(180.0)).overflow_hidden().child(probed_shrink(
             "tp-strip",
@@ -808,11 +808,14 @@ mod tests {
         assert_eq!(shell.read_with(cx, |shell, cx| shell.tp.reply.read(cx).text()), "", "Theo's session has its own draft");
         assert_eq!(shell.read_with(cx, |shell, cx| shell.tp.reply.read(cx).placeholder_text()), "Message Theo: resumes this session");
         assert!(shown(cx, "tp-approve"), "Approve doesn't change in a session view");
+        // Theo's session ran on Codex: its box offers Codex, never the bot's other agent.
+        assert!(shown(cx, "tp-model-mark-codex") && !shown(cx, "tp-model-mark-claude"), "a Codex session's model pill is Codex's");
 
         // Back to Nadia's chat: her draft is where it was.
         click(cx, "tp-session-back");
         assert!(shell.read_with(cx, |shell, _| shell.tp.session.is_none()));
         assert_eq!(shell.read_with(cx, |shell, cx| shell.tp.reply.read(cx).text()), "for Nadia");
+        assert!(!shown(cx, "tp-model-mark-codex"), "Nadia's chat uses her own pickers");
     }
 
     #[gpui::test]
