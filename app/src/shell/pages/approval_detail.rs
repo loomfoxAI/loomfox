@@ -1721,7 +1721,7 @@ impl Shell {
             None => rows.push(kv_row("Asked in", ask.place.clone(), theme)),
         }
         let waiting = if item.status == Status::Approved { "Nothing".to_string() } else { ask.why.clone() };
-        rows.push(kv_row("Waiting", waiting, theme));
+        rows.push(kv_row("Waiting", div().flex_1().min_w_0().child(waiting), theme));
         let note = if ask.agent == "Codex" {
             "Claude Code gets the same question answered in its own settings file, for this one folder."
         } else {

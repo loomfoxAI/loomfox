@@ -343,14 +343,12 @@ impl Shell {
                         None => ("Open".into(), Act::OpenNeed(co.clone(), parts.open.clone(), parts.act.clone())),
                     });
                     let at = approval.questions.iter().rev().find_map(|asked| asked.answered_at.as_deref()).and_then(loomfox_core::time::parse_rfc3339).map_or(at, |at| at as i64);
-                    // An access request says what waits on your answer.
-                    let quote = answer.or_else(|| {
-                        approval.access.as_ref().filter(|_| approval.kind == Kind::Access && approval.status != loomfox_core::approval::Status::Approved).map(|ask| {
-                            let waits = if ask.post.is_some() { "Your message waits until you answer." } else { "Its run waits until you answer." };
-                            format!("{} asks once per folder. {waits}", ask.agent)
-                        })
-                    });
-                    Item { text, quote, place, task_id, task, at, actions, ..base }
+                    // An access request: under it, what waits on your answer.
+                    if let Some(ask) = approval.access.as_ref().filter(|_| approval.kind == Kind::Access) {
+                        let waits = if ask.post.is_some() { "your message waits" } else { "its run is held" };
+                        place = vec![format!("{} asks once per folder; {waits}.", ask.agent)];
+                    }
+                    Item { text, quote: answer, place, task_id, task, at, actions, ..base }
                 },
                 Need::Question(run) => {
                     if failure(&run.state) {
@@ -588,7 +586,7 @@ impl Shell {
         let (title, body) = match item.level {
             // An access request: "Mira needs your OK to work in #contribution".
             Level::NeedsYou if !item.who.is_empty() && item.text.starts_with("needs your OK") => {
-                (format!("{} {}", item.who, item.text), sentence(&item.quote.clone().unwrap_or_default()))
+                (format!("{} {}", item.who, item.text), sentence(&item.place.join(" ")))
             },
             Level::NeedsYou if !item.who.is_empty() => {
                 let what = item.quote.clone().unwrap_or_else(|| capitalized(&item.text));
