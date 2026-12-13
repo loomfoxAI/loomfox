@@ -692,8 +692,8 @@ pub fn allow(
     allow_folder(host, globe, company, &item, claude_json, &Scope::Folder(ask.bots.clone()))
 }
 
-/// You pressed Allow on a folder-trust access request in Needs you: its bot may work in the
-/// company's channel folders from now on ([`folder_trust::grant`]), or, for a project run, in
+/// You pressed Allow on a folder-trust access request in Needs you: its bot may work in that
+/// folder from now on ([`folder_trust::grant_folder`]), or, for a project run, in
 /// that project's folders (`trust_projects`), and in the folder it asked about (Claude Code's
 /// record of it). A session sitting at the agent's prompt is ended, never typed into; then the
 /// bot is woken again for the post it was called for, or its held project run starts. The
