@@ -1215,7 +1215,11 @@ impl Shell {
 
     /// The task page's "Notify me": how much this task tells you, always showing the current
     /// choice so it is never a hidden mute. A task never set follows Settings.
-    pub(in crate::shell) fn task_notify_button(&self, company: &std::path::Path, project: &str, key: &str, id: &str, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    ///
+    /// `compact`: only the bell and the chevron, where the header is too narrow for the words
+    /// beside the task's title; a muted task keeps its words.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::shell) fn task_notify_button(&self, company: &std::path::Path, project: &str, key: &str, id: &str, compact: bool, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let task = notify::task_key(company, project, key);
         let settings = self.notification_settings();
         let mode = settings.tasks.get(&task).copied();
@@ -1254,7 +1258,7 @@ impl Shell {
             .text_color(theme.foreground)
             .hover(|style| style.border_color(theme.ring))
             .child(icon(if muted { BELL } else { BELL_FILLED }).size(px(13.0)).text_color(if muted { theme.muted_foreground } else { brand::fox_orange() }))
-            .child(label)
+            .when(!compact || muted, |this| this.child(label))
             .child(icon(CHEVRON_DOWN).size(px(12.0)).text_color(theme.muted_foreground));
         let option = |ix: usize, title: &'static str, line: &'static str, on: bool, choose: Option<notify::TaskMode>, cx: &mut Context<Self>| {
             let task = task.clone();

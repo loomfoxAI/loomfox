@@ -182,13 +182,9 @@ pub(in crate::shell) fn delivery_line(mark: AnyElement, words: String, color: Hs
         .into_any_element()
 }
 
-/// A bot's turn's head: its portrait, its name, its role, and when the turn began in mono.
-pub(in crate::shell) fn message_head(face: AnyElement, name: AnyElement, role: Option<String>, time: Option<String>, mono: &SharedString) -> AnyElement {
-    message_head_by(face, name, role, None, time, mono)
-}
-
-/// [`message_head`] with who wrote it after the role: the agent's mark, then its words
-/// ("Fern  Engineer  [mark] Codex · gpt-5-codex").
+/// A bot's turn's head: its portrait, its name, its role, who wrote it after the role (the
+/// agent's mark, then its words: "Fern  Engineer  [mark] Codex · gpt-5-codex"), and when the
+/// turn began in mono.
 pub(in crate::shell) fn message_head_by(face: AnyElement, name: AnyElement, role: Option<String>, by: Option<(AnyElement, String)>, time: Option<String>, mono: &SharedString) -> AnyElement {
     let role = role.filter(|role| !role.is_empty());
     // The agent's mark separates the role from its words, on one row or two.

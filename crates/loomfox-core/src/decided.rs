@@ -286,9 +286,52 @@ pub fn task_say_line(project: &Project, id: &str) -> String {
 /// [`task_say_line`]. Nothing moves the task: a task in review stays in review. Returns what
 /// reaches the bot; with nobody on the task, only the chat has it.
 pub fn task_message(company: &Company, project: &Project, task: &Task, text: &str, files: &[std::path::PathBuf], live: Live) -> Result<Reach, String> {
+    message_in_task(company, project, task, text, files, live, None)
+}
+
+/// One session of a task, picked on its page to go on with: its bot, its agent's conversation id
+/// and its session files (a resumed conversation can have several).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionPick {
+    pub fox: String,
+    pub conversation: Option<String>,
+    pub files: Vec<std::path::PathBuf>,
+}
+
+/// Your message to one session of `task` (its page's session view): in the task's chat as
+/// [`task_message`] puts it, then to that session's run while it is live, else to a run woken
+/// with it that resumes that session's conversation ([`Wake::resume`]). It never starts a fresh
+/// conversation: without a conversation id to resume (the agent keeps none) it refuses, and
+/// nothing is posted.
+pub fn session_message(company: &Company, project: &Project, task: &Task, pick: &SessionPick, text: &str, files: &[std::path::PathBuf], live: Live) -> Result<Reach, String> {
+    let resumable = pick.conversation.as_deref().is_some_and(crate::agents::valid_conversation_id);
+    if !resumable && own_live_run(company, task, &pick.fox, Some(pick), live).is_none() {
+        return Err("This session can't be resumed: its agent kept no conversation id.".into());
+    }
+    if !company.foxes().iter().any(|each| each.id == pick.fox) {
+        return Err(format!("There is no bot {} any more.", pick.fox));
+    }
+    message_in_task(company, project, task, text, files, live, Some(pick))
+}
+
+/// The newest live run of `fox` on `task` (one of `pick`'s session files when a session is
+/// picked). A run that handed the task in is over (`loomfox done` ended it), even while its
+/// program sits at its prompt.
+fn own_live_run(company: &Company, task: &Task, fox: &str, pick: Option<&SessionPick>, live: Live) -> Option<u32> {
+    let id = task.id.clone().unwrap_or_else(|| task.key.clone());
+    let of_task = |run: &crate::dispatch::Run| run.worker.as_deref() == Some(fox) && run.task.as_deref().is_some_and(|t| t == id || t == task.key);
+    let picked = |run: &crate::dispatch::Run| pick.is_none_or(|pick| pick.files.contains(&run.session_file));
+    crate::dispatch::list(company).into_iter().filter(|run| of_task(run) && picked(run) && orchestrate::is_live(run, live)).map(|run| run.n).max()
+}
+
+fn message_in_task(company: &Company, project: &Project, task: &Task, text: &str, files: &[std::path::PathBuf], live: Live, pick: Option<&SessionPick>) -> Result<Reach, String> {
     let text = text.trim();
     task::post(project, task, GOD, text)?;
-    let Some(fox) = task.fox.clone().filter(|fox| company.foxes().iter().any(|each| each.id == *fox)) else {
+    let fox = match pick {
+        Some(pick) => Some(pick.fox.clone()),
+        None => task.fox.clone(),
+    };
+    let Some(fox) = fox.filter(|fox| company.foxes().iter().any(|each| each.id == *fox)) else {
         return Ok(Reach { why: Some("nobody has the task".into()), ..Reach::default() });
     };
     let id = task.id.clone().unwrap_or_else(|| task.key.clone());
@@ -307,10 +350,8 @@ pub fn task_message(company: &Company, project: &Project, task: &Task, text: &st
     );
     let subject = format!("Task {id}: {}", task.title);
     // Only this task's own live run: never the bot's other sessions (a channel's standing one
-    // would do the work outside the task, where its page can't show it). A run that handed the
-    // task in is over (`loomfox done` ended it), even while its program sits at its prompt.
-    let of_task = |run: &crate::dispatch::Run| run.worker.as_deref() == Some(fox.as_str()) && run.task.as_deref().is_some_and(|t| t == id || t == task.key);
-    let own = crate::dispatch::list(company).into_iter().filter(|run| of_task(run) && orchestrate::is_live(run, live)).map(|run| run.n).max();
+    // would do the work outside the task, where its page can't show it).
+    let own = own_live_run(company, task, &fox, pick, live);
     let mut out = Reach { fox: Some(fox.clone()), ..Reach::default() };
     if let Some(n) = own {
         let message = Message { to: &format!("dispatch:{n}"), kind: mail::Kind::Message, subject, body, reply_to: None, task: Some(id.clone()), interrupt: false };
@@ -333,16 +374,11 @@ pub fn task_message(company: &Company, project: &Project, task: &Task, text: &st
         task: Some(id.clone()),
         interrupt: false,
     })?;
-    let resume = crate::usage::task_runs(&company.path, &project.id, &task.key)
-        .into_iter()
-        .map(|run| run.session)
-        // Never a conversation whose program still runs (two agents in one conversation).
-        .filter(|session| {
-            let real = session.file.real_path().unwrap_or_else(|_| session.file.clone());
-            session.fox.as_deref() == Some(fox.as_str()) && !live.iter().any(|file| *file == session.file || file.real_path().is_ok_and(|file| file == real))
-        })
-        .max_by_key(|session| session.started)
-        .and_then(|session| session.conversation);
+    let resume = match pick {
+        // The picked session's own conversation (checked to be a plain token above).
+        Some(pick) => pick.conversation.clone(),
+        None => newest_ended_conversation(company, project, task, &fox, live),
+    };
     out.wake = Some(Wake {
         fox,
         project: project.clone(),
@@ -353,6 +389,20 @@ pub fn task_message(company: &Company, project: &Project, task: &Task, text: &st
         resume,
     });
     Ok(out)
+}
+
+/// The conversation of `fox`'s newest session on `task` whose program no longer runs.
+fn newest_ended_conversation(company: &Company, project: &Project, task: &Task, fox: &str, live: Live) -> Option<String> {
+    crate::usage::task_runs(&company.path, &project.id, &task.key)
+        .into_iter()
+        .map(|run| run.session)
+        // Never a conversation whose program still runs (two agents in one conversation).
+        .filter(|session| {
+            let real = session.file.real_path().unwrap_or_else(|_| session.file.clone());
+            session.fox.as_deref() == Some(fox) && !live.iter().any(|file| *file == session.file || file.real_path().is_ok_and(|file| file == real))
+        })
+        .max_by_key(|session| session.started)
+        .and_then(|session| session.conversation)
 }
 
 /// What the one who asked is told about your decision; None when there is nothing to say (you

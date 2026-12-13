@@ -83,6 +83,10 @@ pub(in crate::shell) fn trace_of_session(session: &loomfox_core::usage::Session,
 /// Codex's rollout for conversation `thread`, looked up at most every [`LOOK_AGAIN`] seconds
 /// while there is none.
 fn codex_rollout(thread: &str) -> Option<std::path::PathBuf> {
+    // Tests never read your Codex folder.
+    if cfg!(test) {
+        return None;
+    }
     let now = loomfox_core::time::now_secs();
     let mut known = ROLLOUTS.lock().ok()?;
     match known.get(thread) {

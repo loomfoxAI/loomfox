@@ -164,6 +164,12 @@ impl TextInput {
         self
     }
 
+    /// The placeholder it shows while empty.
+    #[cfg(test)]
+    pub fn placeholder_text(&self) -> SharedString {
+        self.placeholder.clone()
+    }
+
     /// Changes the placeholder after the input is made.
     pub fn set_placeholder(&mut self, placeholder: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.placeholder = placeholder.into();
