@@ -439,7 +439,6 @@ impl Shell {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mono: SharedString = crate::tokens::fonts::mono(cx);
         let head = |text: &'static str| div().text_xs().text_color(theme.muted_foreground).child(text);
         let header = div()
             .flex()
@@ -492,7 +491,7 @@ impl Shell {
                         // A row whose bot is at work on it is warmed, as on the board.
                         .when(live, |this| this.bg(gpui::rgb(0x1A1612)))
                         .hover(|this| this.bg(theme.accent))
-                        .child(div().w(px(ID_W)).flex_none().truncate().text_xs().font_family(mono.clone()).text_color(theme.muted_foreground).child(line.label))
+                        .child(div().w(px(ID_W)).flex_none().truncate().text_xs().font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).text_color(theme.muted_foreground).child(line.label))
                         .child(
                             div()
                                 .flex_1()

@@ -491,7 +491,7 @@ impl Shell {
                         .text_xs()
                         .text_color(theme.muted_foreground)
                         .child("Only the display name changes; the bot's folder, branch and sessions stay the same.")
-                        .child(div().font_family(self.mono.clone()).child(format!("id: {id}"))),
+                        .child(div().font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).child(format!("id: {id}"))),
                 )
                 .child(field(
                     "Portrait",

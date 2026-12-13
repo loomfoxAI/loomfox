@@ -175,7 +175,7 @@ impl Shell {
     /// The header's left: "forge / OPN-2" while the brief's title shows, else the strip's id,
     /// title and status chip, which slide in (150ms, a 4px rise). The title scrolls back up.
     #[allow(clippy::too_many_arguments)]
-    pub(in crate::shell) fn task_header_lead(&self, company: &CompanyView, data: &TaskPageData, state: &TaskState, condensed: bool, mono: &SharedString, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    pub(in crate::shell) fn task_header_lead(&self, company: &CompanyView, data: &TaskPageData, state: &TaskState, condensed: bool, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let task = &data.task;
         let id = task.id.clone().unwrap_or_else(|| format!("#{}", task.key));
         if !condensed {
@@ -194,7 +194,7 @@ impl Shell {
                     .child(icon(FOLDER).size(px(14.0)).text_color(gpui::rgb(0x8E8D91)))
                     .child(div().min_w_0().truncate().child(project))
                     .child(div().flex_none().text_color(gpui::rgb(0x3A3A3D)).child("/"))
-                    .child(div().flex_none().font_family(mono.clone()).text_size(px(12.5)).text_color(gpui::rgb(0xAAA9AD)).child(id)),
+                    .child(crate::shell::atoms::task_key::task_key(id, px(12.5)).text_color(gpui::rgb(0xAAA9AD))),
             ))
             .into_any_element();
         }
@@ -215,7 +215,7 @@ impl Shell {
             .items_center()
             .gap(px(8.0))
             .whitespace_nowrap()
-            .child(div().flex_none().font_family(mono.clone()).text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(gpui::rgb(0xAAA9AD)).child(id))
+            .child(crate::shell::atoms::task_key::task_key(id, px(12.5)).text_color(gpui::rgb(0xAAA9AD)))
             .child(probed_shrink("tp-strip-title", title))
             .child(div().flex_none().child(state_badge(state, "tp-strip-state", theme, cx)));
         div().flex_1().min_w(px(180.0)).overflow_hidden().child(probed_shrink(
@@ -434,7 +434,6 @@ impl Shell {
                 .text_color(gpui::rgb(0xE8E7EA))
                 .child(icon(glyph).size(px(14.0)).text_color(gpui::rgb(0xAAA9AD)))
         };
-        let mono = crate::tokens::fonts::mono(cx);
         if let Some(n) = task.pr {
             let name = match &data.github {
                 Some(repo) => format!("{repo} #{n}"),
@@ -462,7 +461,7 @@ impl Shell {
             rows.push(probed(
                 "tp-dv-branch",
                 row("tp-dv-branch", GIT_BRANCH)
-                    .child(div().min_w_0().truncate().font_family(mono.clone()).text_size(px(12.5)).child(branch.clone()))
+                    .child(div().min_w_0().truncate().font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).text_size(px(12.5)).child(branch.clone()))
                     .child(div().flex_1())
                     .children(ahead.map(|ahead| div().flex_none().font_weight(FontWeight::NORMAL).text_size(px(12.5)).text_color(gpui::rgb(0x8E8D91)).child(ahead))),
             ));
@@ -479,7 +478,7 @@ impl Shell {
                 .when(*removed > 0, |this| this.child(div().text_color(gpui::rgb(0xF26D6D)).child(format!("−{removed}"))));
             rows.push(probed(
                 format!("tp-dv-file-{ix}"),
-                row(&format!("tp-dv-file-{ix}"), FILE).child(div().min_w_0().truncate().font_family(mono.clone()).text_size(px(12.5)).child(path.clone())).child(div().flex_1()).child(counts),
+                row(&format!("tp-dv-file-{ix}"), FILE).child(div().min_w_0().truncate().font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).text_size(px(12.5)).child(path.clone())).child(div().flex_1()).child(counts),
             ));
         }
         if files.len() > FILES_SHOWN {
@@ -519,7 +518,7 @@ impl Shell {
                 .children(name.clone().map(|name| div().flex_none().font_weight(FontWeight::SEMIBOLD).text_color(gpui::rgb(0xF6F5F4)).child(name)))
                 .child(div().min_w_0().truncate().child(if name.is_some() { "sent this for your review" } else { "Sent for your review" }))
                 .child(div().flex_1())
-                .children(when.map(|when| div().flex_none().font_family(mono.clone()).text_size(px(11.5)).child(when)))
+                .children(when.map(|when| div().flex_none().font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).text_size(px(11.5)).child(when)))
         };
         let title = report.title.clone().unwrap_or_else(|| format!("{id}: {}", task.title));
         let footer = (task.status == TaskStatus::Done).then(|| {

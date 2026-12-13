@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
-use gpui::{AnyElement, App, Context, Entity, FontWeight, SharedString, Window, div, img, prelude::*, px};
+use gpui::{AnyElement, App, Context, Entity, FontWeight, Window, div, img, prelude::*, px};
 use loomfox_core::fox::{GOD, Portrait};
 
 use crate::data::{self, CompanyView, FoxView};
@@ -933,11 +933,10 @@ impl Shell {
     /// passwords and safety. Choices go into the draft; sites and sign-ins are added and
     /// removed at once.
     pub(in crate::shell) fn bot_browser_tab(&self, fox: &FoxView, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let mono: SharedString = crate::tokens::fonts::mono(cx);
         let rules = self.co.bot.draft.edit.browser.clone();
         div()
             .max_w(px(760.0))
-            .child(self.ws_browser(&fox.name, &fox.name, &rules, &mono, theme, cx))
+            .child(self.ws_browser(&fox.name, &fox.name, &rules, theme, cx))
             .into_any_element()
     }
 }

@@ -811,7 +811,6 @@ impl Shell {
     /// ("working for 6m", from its session's turn), with its state. It opens the task.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::shell) fn task_card(&self, probe: &'static str, company: &CompanyView, project: &str, row: &WorktreeRow, task: &TaskRow, now: u64, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let mono: SharedString = crate::tokens::fonts::mono(cx);
         // The live state every other view of this task shows (row_state), and its session.
         let state = crate::shell::organisms::home_work::row_state(company, task, now);
         let item = crate::shell::organisms::home_work::home_tasks(company, now).into_iter().find(|item| item.row.path == row.path);
@@ -839,7 +838,7 @@ impl Shell {
                 .bg(brand::panel())
                 .cursor_pointer()
                 .hover(|this| this.bg(theme.accent))
-                .child(div().flex_none().text_xs().font_family(mono).text_color(theme.muted_foreground).child(id))
+                .child(crate::shell::atoms::task_key::task_key(id, px(12.0)).text_color(theme.muted_foreground))
                 .child(
                     div()
                         .flex_1()

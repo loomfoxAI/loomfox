@@ -492,7 +492,6 @@ impl Shell {
         let hired = company.profiles.iter().filter(|fox| !fox.pending).count();
         let working = company.profiles.iter().filter(|fox| bot_working(fox, company, now)).count();
         let budget = company.home.budget.map(|budget| budget.monthly_usd);
-        let mono: SharedString = crate::tokens::fonts::mono(cx);
         let spend_label = match budget {
             Some(budget) => format!("spent this month · of {}", limit_money(budget)),
             None => "spent this month".into(),
@@ -650,7 +649,7 @@ impl Shell {
             }
             for (n, fox) in members.into_iter().enumerate() {
                 let state = standings.iter().find(|(other, _)| other.id == fox.id).map(|(_, s)| *s).unwrap_or(Standing::Idle);
-                table = table.child(self.bot_row(ix, n > 0, company, fox, state, now, &mono, theme, cx));
+                table = table.child(self.bot_row(ix, n > 0, company, fox, state, now, theme, cx));
                 ix += 1;
             }
         }
@@ -660,8 +659,8 @@ impl Shell {
                 .flex()
                 .gap_3()
                 .items_start()
-                .child(self.waiting_card(company, &mono, theme, cx))
-                .child(self.recent_card(company, now, &mono, theme)),
+                .child(self.waiting_card(company, theme, cx))
+                .child(self.recent_card(company, now, theme)),
         );
         page_scroll("bots-scroll", page)
     }
@@ -677,7 +676,6 @@ impl Shell {
         fox: &FoxView,
         state: Standing,
         now: u64,
-        mono: &SharedString,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -782,7 +780,7 @@ impl Shell {
                     .gap(px(5.0))
                     .min_w_0()
                     .text_size(px(13.5))
-                    .children(line.id.map(|id| div().flex_none().text_color(theme.muted_foreground).font_family(mono.clone()).text_size(px(12.5)).child(id)))
+                    .children(line.id.map(|id| crate::shell::atoms::task_key::task_key(id, px(12.5)).text_color(theme.muted_foreground)))
                     .child(div().min_w_0().truncate().child(match line.tail {
                         Some(tail) => format!("{} · {tail}", line.title),
                         None => line.title,
@@ -975,7 +973,7 @@ impl Shell {
     }
 
     /// Waiting for a bot: to-do tasks nobody owns, each with Assign (a bot, or Hire a bot).
-    fn waiting_card(&self, company: &CompanyView, mono: &SharedString, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn waiting_card(&self, company: &CompanyView, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let tasks = unowned(company);
         let bots: Vec<&FoxView> = company.profiles.iter().filter(|fox| !fox.pending && fox.blocked.is_none()).collect();
         let n = tasks.len();
@@ -1038,7 +1036,7 @@ impl Shell {
                     .items_center()
                     .gap(px(10.0))
                     .text_size(px(13.0))
-                    .child(div().flex_none().font_family(mono.clone()).text_color(brand::idle()).child(task.id.clone().unwrap_or_else(|| task.key.clone())))
+                    .child(crate::shell::atoms::task_key::task_key(task.id.clone().unwrap_or_else(|| task.key.clone()), px(13.0)).text_color(brand::idle()))
                     .child(div().flex_1().min_w_0().flex().child(probed(
                         format!("bots-task-{ix}"),
                         div()
@@ -1078,7 +1076,7 @@ impl Shell {
     }
 
     /// Last 24 hours: what the bots did, newest first.
-    fn recent_card(&self, company: &CompanyView, now: u64, mono: &SharedString, theme: &Theme) -> AnyElement {
+    fn recent_card(&self, company: &CompanyView, now: u64, theme: &Theme) -> AnyElement {
         let you = self.user_label();
         let name_of = |id: &str| {
             if id == GOD { you.clone() } else { company.profile(id).map(|fox| fox.name.clone()).unwrap_or_else(|| id.to_string()) }
@@ -1128,7 +1126,7 @@ impl Shell {
                             .gap(px(4.0))
                             .overflow_hidden()
                             .when(!head.trim().is_empty(), |this| this.child(div().flex_none().child(head.trim().to_string())))
-                            .children(task.map(|task| div().flex_none().font_family(mono.clone()).text_color(theme.muted_foreground).child(task)))
+                            .children(task.map(|task| crate::shell::atoms::task_key::task_key(task, px(13.0)).text_color(theme.muted_foreground)))
                             .when(!tail.trim().is_empty(), |this| this.child(div().min_w_0().truncate().child(tail.trim().to_string()))),
                     )
                     .child(div().flex_none().text_color(brand::idle()).child(when)),

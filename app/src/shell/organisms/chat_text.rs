@@ -344,16 +344,14 @@ impl Shell {
         let bot = |word: &str| lookup.bot(word);
         let is_task = |id: &str| lookup.tasks.iter().any(|task| task == id);
         let inline = inline(spans, &Names { known: &lookup.known, bot: &bot, is_task: &is_task });
-        let (highlights, code) = styles(&inline, theme.muted_foreground);
+        let (highlights, _) = styles(&inline, theme.muted_foreground);
         let links = inline.links();
         let underlines: Vec<(Range<usize>, Hsla)> = links
             .iter()
             .map(|(range, target)| (range.clone(), if matches!(target, Target::Bot(_)) { brand::fox_orange() } else { brand::apricot() }))
             .collect();
-        let mono = self.mono.clone();
         let styled = StyledText::new(SharedString::from(inline.text))
-            .with_highlights(highlights)
-            .with_font_family_overrides(code.into_iter().map(|range| (range, mono.clone())));
+            .with_highlights(highlights);
         let shell = cx.entity().downgrade();
         let targets: Vec<Target> = links.into_iter().map(|(_, target)| target).collect();
         selectable_text::text(&self.ch.select, key, styled)

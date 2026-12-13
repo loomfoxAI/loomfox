@@ -1156,7 +1156,6 @@ impl Shell {
 
     /// The task page.
     pub(in crate::shell) fn task_page(&self, company: &CompanyView, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let mono: SharedString = crate::tokens::fonts::mono(cx);
         let Some(data) = &self.tp.data else {
             let line = if self.tp.loading { "Loading the task…" } else { "This task can't be found any more." };
             return div().p_8().child(quiet(line, theme)).into_any_element();
@@ -1278,7 +1277,7 @@ impl Shell {
             .border_b_1()
             .border_color(gpui::rgb(0x1f1f22))
             // "forge / OPN-2" over the brief; the strip (id, title, status) once its title scrolls away.
-            .child(self.task_header_lead(company, data, &state, condensed, &mono, theme, cx))
+            .child(self.task_header_lead(company, data, &state, condensed, theme, cx))
             .children(browser_pill)
             .children(who)
             .child(arrows)
@@ -1525,7 +1524,7 @@ impl Shell {
         } else {
             let (title, body) = match self.tp.tab {
                 TaskTab::Activity => ("Activity", self.activity_tab(company, data, now, theme, cx)),
-                TaskTab::Related => ("Related", self.related_tab(company, data, &mono, theme, cx)),
+                TaskTab::Related => ("Related", self.related_tab(company, data, theme, cx)),
                 _ => ("Browser", self.browser_tab(company, data, run, now, theme, cx)),
             };
             let back = probed(
@@ -1568,7 +1567,7 @@ impl Shell {
         // The description lives in the brief now: the panel keeps properties and sessions.
         let sections: Vec<AnyElement> = self.task_sessions(company, data, now, theme, cx).into_iter().collect();
         let narrow = self.tp_narrow();
-        let panel = self.tp_panel_shown().then(|| self.task_panel(company, data, run, now, sections, &mono, theme, cx)).map(|panel| self.tp_panel_with_edge(panel, cx));
+        let panel = self.tp_panel_shown().then(|| self.task_panel(company, data, run, now, sections, theme, cx)).map(|panel| self.tp_panel_with_edge(panel, cx));
         // Narrow, the panel lies over the chat's right edge instead of squeezing it.
         let panel = panel.map(|panel| match narrow {
             true => div().absolute().top_0().right_0().bottom_0().shadow_lg().child(panel).into_any_element(),
@@ -2505,7 +2504,7 @@ impl Shell {
     /// Related: what waits for it, the same goal, mentions, and branches touching its files.
     /// The bots' browser steps for the task, newest first: what, where, how it went, and the
     /// approval it waited on.
-    fn related_tab(&self, company: &CompanyView, data: &TaskPageData, mono: &SharedString, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn related_tab(&self, company: &CompanyView, data: &TaskPageData, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let Some(id) = data.task.id.clone() else {
             return quiet("Nothing links to this task yet.", theme);
         };
@@ -2534,7 +2533,7 @@ impl Shell {
                     .border_color(theme.border)
                     .cursor_pointer()
                     .hover(|this| this.bg(theme.accent))
-                    .child(div().flex_none().text_xs().font_family(mono.clone()).text_color(gpui::rgb(0x6f6e72)).child(target.clone()))
+                    .child(crate::shell::atoms::task_key::task_key(target.clone(), px(12.0)).text_color(gpui::rgb(0x6f6e72)))
                     .children(fox.map(|fox| crate::shell::molecules::foxes::fox_avatar(&fox.name, fox.portrait.as_ref(), 18.0)))
                     .child(
                         div()
@@ -2617,7 +2616,7 @@ impl Shell {
                         .border_color(theme.border)
                         .cursor_pointer()
                         .hover(|this| this.bg(theme.accent))
-                        .child(div().flex_none().text_xs().font_family(mono.clone()).text_color(gpui::rgb(0x6f6e72)).child(other.clone()))
+                        .child(crate::shell::atoms::task_key::task_key(other.clone(), px(12.0)).text_color(gpui::rgb(0x6f6e72)))
                         .child(div().flex_1().min_w_0().truncate().text_size(px(13.5)).child(format!("{who}: “{text}”")))
                         .child(div().text_xs().font_features(crate::tokens::fonts::numeric()).text_color(theme.muted_foreground).child(when))
                         .on_click(cx.listener(move |this, _, window, cx| this.open_task_id(&target, window, cx))),
@@ -2682,7 +2681,6 @@ impl Shell {
         run: Option<&crate::data::RunView>,
         now: u64,
         sections: Vec<AnyElement>,
-        mono: &SharedString,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -2917,7 +2915,7 @@ impl Shell {
                 .text_sm()
                 .cursor_pointer()
                 .hover(|this| this.bg(theme.accent))
-                .children(lead.map(|lead| div().flex_none().text_xs().font_family(mono.clone()).text_color(theme.muted_foreground).child(lead)))
+                .children(lead.map(|lead| crate::shell::atoms::task_key::task_key(lead, px(12.0)).text_color(theme.muted_foreground)))
                 .child(div().min_w_0().truncate().child(line))
         };
         let add_box = |input: Entity<TextInput>, probe: &'static str, rows: Vec<AnyElement>, close: fn(&mut Shell), cx: &mut Context<Self>| {
@@ -3246,7 +3244,7 @@ impl Shell {
                     .items_center()
                     .gap_2()
                     .min_w_0()
-                    .child(div().min_w_0().truncate().text_xs().font_family(mono.clone()).child(branch.clone()))
+                    .child(div().min_w_0().truncate().text_xs().font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).child(branch.clone()))
                     .child(probed(
                         "tp-branch-copy",
                         crate::ui::tooltip::Tooltip::new("tp-branch-copy-tip", "Copy the branch name").trigger(
@@ -3352,12 +3350,12 @@ impl Shell {
                         .gap_2()
                         .py(px(4.0))
                         .text_xs()
-                        .font_family(mono.clone())
+                        .font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric())
                         .child(div().flex_1().min_w_0().truncate().child(path.clone()))
                         .child(div().flex_none().text_color(brand::working()).child(format!("+{added}")))
                         .child(div().flex_none().text_color(gpui::rgb(0xF07A6A)).child(format!("−{removed}")))
                 }))
-                .child(div().pt_2().text_xs().font_family(mono.clone()).text_color(theme.muted_foreground).truncate().child(format!("branch {branch}")))
+                .child(div().pt_2().text_xs().font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).text_color(theme.muted_foreground).truncate().child(format!("branch {branch}")))
                 .into_any_element(),
         };
 
@@ -3384,7 +3382,7 @@ impl Shell {
                             .rounded(px(6.0))
                             .cursor_pointer()
                             .hover(|this| this.bg(theme.accent))
-                            .child(div().w(px(52.0)).flex_none().text_xs().font_family(mono.clone()).text_color(theme.muted_foreground).child(other.clone()))
+                            .child(crate::shell::atoms::task_key::task_key(other.clone(), px(12.0)).w(px(52.0)).text_color(theme.muted_foreground))
                             .child(div().flex_1().min_w_0().truncate().text_sm().child(row.map(|row| row.title.clone()).unwrap_or_default()))
                             .children(row.map(|row| state_badge(&row_state(company, row, now), format!("tp-ptask-{ix}"), theme, cx)))
                             .on_click(cx.listener(move |this, _, window, cx| this.open_task_id(&target, window, cx))),

@@ -569,7 +569,7 @@ impl Focusable for MarkdownView {
 }
 
 /// Inline spans as one text element with a run per span; links are clickable.
-fn spans_element(id: impl Into<gpui::ElementId>, spans: &[Span], colors: &Colors, mono: &SharedString) -> AnyElement {
+fn spans_element(id: impl Into<gpui::ElementId>, spans: &[Span], colors: &Colors) -> AnyElement {
     let (base, code_bg) = (colors.fg, colors.code_bg);
     let mut text = String::new();
     let mut runs = Vec::new();
@@ -580,7 +580,7 @@ fn spans_element(id: impl Into<gpui::ElementId>, spans: &[Span], colors: &Colors
         }
         let start = text.len();
         text.push_str(&span.text);
-        let mut font = gpui::font(if span.code { mono.clone() } else { crate::tokens::fonts::SANS.into() });
+        let mut font = gpui::font(crate::tokens::fonts::SANS);
         if span.bold {
             font.weight = FontWeight::SEMIBOLD;
         }
@@ -679,7 +679,7 @@ fn render_blocks(blocks: &[Block], prefix: &str, colors: &Colors, mono: &SharedS
         .enumerate()
         .map(|(ix, block)| {
             let id = SharedString::from(format!("{prefix}-{ix}"));
-            let inline = |spans: &[Span]| spans_element(id.clone(), spans, colors, mono);
+            let inline = |spans: &[Span]| spans_element(id.clone(), spans, colors);
             match block {
                 Block::Heading(level, spans) => {
                     let size = match (colors.compact, level) {
@@ -755,7 +755,7 @@ fn render_blocks(blocks: &[Block], prefix: &str, colors: &Colors, mono: &SharedS
                             .px_2()
                             .py_1()
                             .when(bold, |this| this.font_weight(FontWeight::SEMIBOLD))
-                            .child(spans_element(key, spans, colors, mono))
+                            .child(spans_element(key, spans, colors))
                     };
                     div()
                         .flex()

@@ -406,7 +406,7 @@ impl Shell {
                     .border_1()
                     .border_color(theme.border)
                     .cursor_pointer()
-                    .font_family(self.mono.clone())
+                    .font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric())
                     .text_size(px(12.0))
                     .hover(|style| style.bg(brand::panel_raised()))
                     .child(icon(GIT_BRANCH).size(px(12.0)).text_color(theme.muted_foreground))
