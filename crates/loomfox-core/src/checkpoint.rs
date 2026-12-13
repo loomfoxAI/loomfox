@@ -2,7 +2,8 @@
 //!
 //! Restore never loses anything: work not committed is stashed (named with the time), the
 //! commit it stood at gets a branch `loomfox/before-restore-<yyyymmdd-hhmmss>`, and only then
-//! is the worktree reset to the commit. [`undo`] resets to that branch and puts the stash back.
+//! is the worktree reset to the commit. [`undo`] saves what happened since the same way, then
+//! resets to that branch and puts the stash back.
 
 use std::path::Path;
 
@@ -76,13 +77,23 @@ pub fn restore(worktree: &Path, sha: &str, stamp: &str, live: Option<&str>) -> R
 }
 
 /// Takes a restore back: `worktree` to `saved.branch` again, the stashed work put back (and its
-/// stash entry dropped). `live` refuses as [`restore`] does.
-pub fn undo(worktree: &Path, saved: &Saved, live: Option<&str>) -> Result<(), String> {
+/// stash entry dropped). What happened in the folder since the restore is saved first, as
+/// restore saves: work not committed in a stash, and new commits on
+/// `loomfox/before-undo-<stamp>`. `live` refuses as [`restore`] does.
+pub fn undo(worktree: &Path, saved: &Saved, stamp: &str, live: Option<&str>) -> Result<(), String> {
     if let Some(name) = live {
         return Err(format!("{name} is working in this folder now. Stop the run first, then undo."));
     }
     let to = git(worktree, &["rev-parse", "--verify", "--quiet", &format!("{}^{{commit}}", saved.branch)])
         .map_err(|_| format!("The saved branch {} is gone, so there is nothing to go back to.", saved.branch))?;
+    let restored = git(worktree, &["rev-parse", "--verify", "--quiet", &format!("{}^{{commit}}", saved.sha)]).unwrap_or_default();
+    let head = git(worktree, &["rev-parse", "HEAD"])?;
+    if head.trim() != restored.trim() {
+        git(worktree, &["branch", &undo_branch_for(stamp), head.trim()])?;
+    }
+    if !git(worktree, &["status", "--porcelain", "--untracked-files=all"])?.trim().is_empty() {
+        git(worktree, &["stash", "push", "--include-untracked", "--message", &format!("Loomfox: before undoing the restore to {} at {stamp}", saved.sha)])?;
+    }
     git(worktree, &["reset", "--hard", to.trim()])?;
     if let Some(stash) = &saved.stash {
         git(worktree, &["stash", "apply", "--index", stash])?;
@@ -92,6 +103,11 @@ pub fn undo(worktree: &Path, saved: &Saved, live: Option<&str>) -> Result<(), St
         }
     }
     Ok(())
+}
+
+/// The branch an undo at `stamp` keeps commits made after the restore on.
+pub fn undo_branch_for(stamp: &str) -> String {
+    format!("loomfox/before-undo-{stamp}")
 }
 
 /// git in `dir` with the repository's hooks off: stdout, or stderr as the error.
@@ -152,7 +168,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(repo.join("f.txt")).unwrap(), "1\n");
         assert_eq!(saved.stash, None);
         assert_eq!(run(repo, &["rev-parse", &saved.branch]), before, "the old state is kept on its branch");
-        undo(repo, &saved, None).unwrap();
+        undo(repo, &saved, "20261213-070000", None).unwrap();
         assert_eq!(run(repo, &["rev-parse", "HEAD"]), before);
         assert_eq!(std::fs::read_to_string(repo.join("f.txt")).unwrap(), "2\n");
     }
@@ -168,10 +184,30 @@ mod tests {
         assert!(run(repo, &["stash", "list"]).contains("Loomfox: before restoring to"));
         assert_eq!(std::fs::read_to_string(repo.join("f.txt")).unwrap(), "1\n");
         assert!(!repo.join("new.txt").exists());
-        undo(repo, &saved, None).unwrap();
+        undo(repo, &saved, "20261213-070000", None).unwrap();
         assert_eq!(std::fs::read_to_string(repo.join("f.txt")).unwrap(), "2 and more\n");
         assert_eq!(std::fs::read_to_string(repo.join("new.txt")).unwrap(), "fresh\n");
         assert_eq!(run(repo, &["stash", "list"]), "", "its stash entry is dropped once back");
+    }
+
+    #[test]
+    fn undo_keeps_what_happened_after_the_restore() {
+        let (dir, first) = repo();
+        let repo = dir.path();
+        let before = run(repo, &["rev-parse", "HEAD"]);
+        let saved = restore(repo, &first, "20261213-061000", None).unwrap();
+        // After the restore: a new commit, then work not committed.
+        std::fs::write(repo.join("later.txt"), "later\n").unwrap();
+        run(repo, &["add", "later.txt"]);
+        run(repo, &["commit", "-q", "-m", "later"]);
+        let later = run(repo, &["rev-parse", "HEAD"]);
+        std::fs::write(repo.join("f.txt"), "1 and an edit\n").unwrap();
+        undo(repo, &saved, "20261213-070000", None).unwrap();
+        assert_eq!(run(repo, &["rev-parse", "HEAD"]), before);
+        assert_eq!(run(repo, &["rev-parse", &undo_branch_for("20261213-070000")]), later, "the new commit is kept on its branch");
+        let stashed = run(repo, &["stash", "list"]);
+        assert!(stashed.contains("Loomfox: before undoing the restore to"), "{stashed}");
+        assert!(run(repo, &["stash", "show", "-p", "stash@{0}"]).contains("+1 and an edit"), "the edit is kept in the stash");
     }
 
     #[test]
@@ -186,5 +222,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(repo.join("f.txt")).unwrap(), "mid-edit\n");
         assert_eq!(run(repo, &["stash", "list"]), "");
         assert_eq!(run(repo, &["branch", "--list", "loomfox/*"]), "");
+        let saved = Saved { sha: first.clone(), branch: branch_for("20261213-061000"), stash: None };
+        assert_eq!(undo(repo, &saved, "20261213-062000", Some("Theo")).unwrap_err(), "Theo is working in this folder now. Stop the run first, then undo.");
     }
 }

@@ -295,6 +295,37 @@ impl Action {
     }
 }
 
+/// A chip under the bots' answers that sends in one click: only from what they said.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::shell) enum Suggestion {
+    /// A task an answer names that hasn't started: start it with its bot (`fox`).
+    Start { id: String, fox: String },
+    /// The newest answer (post `post`) made into a task.
+    MakeTask { post: String },
+}
+
+/// The chips under a thread's answers (`(post id, text)` of each bot answer, oldest first):
+/// "Start OPN-1 with Theo" for each task they name that `unstarted` knows (its bot, while it
+/// hasn't started), first named first, at most two; then "Make this a task" for the newest.
+/// Nothing when there are no answers.
+pub(in crate::shell) fn suggestions(answers: &[(&str, &str)], unstarted: &dyn Fn(&str) -> Option<String>) -> Vec<Suggestion> {
+    let mut out: Vec<Suggestion> = Vec::new();
+    for (_, text) in answers {
+        for id in loomfox_core::channel::task_ids(text) {
+            if out.len() < 2
+                && !out.iter().any(|chip| matches!(chip, Suggestion::Start { id: named, .. } if *named == id))
+                && let Some(fox) = unstarted(&id)
+            {
+                out.push(Suggestion::Start { id, fox });
+            }
+        }
+    }
+    if let Some((post, _)) = answers.last() {
+        out.push(Suggestion::MakeTask { post: post.to_string() });
+    }
+    out
+}
+
 /// The newest rating of the answer at `answer` among `events` (oldest first): a `rated` line's
 /// detail is "good <ts> [session]", "bad …" or "cleared …"; cleared is none.
 pub(in crate::shell) fn rating<'a>(events: impl DoubleEndedIterator<Item = &'a loomfox_core::activity::Event>, answer: &str) -> Option<bool> {
@@ -508,6 +539,18 @@ mod tests {
         assert_eq!(thousands(1086), "1,086");
         assert_eq!(thousands(214), "214");
         assert_eq!(thousands(1_234_567), "1,234,567");
+    }
+
+    #[test]
+    fn chips_come_only_from_what_the_bots_said() {
+        let unstarted = |id: &str| (id == "OPN-1").then(|| "theo".to_string());
+        assert_eq!(suggestions(&[], &unstarted), []);
+        let answers = [("p2", "OPN-1 first, then OPN-2."), ("p3", "I can start OPN-1 now.")];
+        assert_eq!(
+            suggestions(&answers, &unstarted),
+            [Suggestion::Start { id: "OPN-1".into(), fox: "theo".into() }, Suggestion::MakeTask { post: "p3".into() }]
+        );
+        assert_eq!(suggestions(&[("p2", "Nothing to start.")], &unstarted), [Suggestion::MakeTask { post: "p2".into() }]);
     }
 
     #[test]
