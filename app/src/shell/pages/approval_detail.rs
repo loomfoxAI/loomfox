@@ -430,7 +430,7 @@ impl Shell {
                     input.update(cx, |input, cx| input.prefill("", cx));
                 }
                 self.close_detail_changes(window, cx);
-                self.reach_bot(company, reach, cx, move |this, words| {
+                self.reach_bot(company, reach, cx, move |this, words, _| {
                     this.co.nyd.reached.insert(n, words);
                 });
             },

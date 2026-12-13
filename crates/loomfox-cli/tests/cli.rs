@@ -2974,6 +2974,81 @@ fn a_task_chat_wake_into_an_untrusted_folder_is_held_for_access() {
     assert_eq!(env.json(&["task", "show", &id])["status"], "review");
 }
 
+/// OPN-4: Mira handed her task in with `loomfox done` (its run over) while her other session (a channel's standing one) sat idle. Your message in the
+/// task's chat went to that other session: she worked there, outside the task, and the task's
+/// page showed nothing. Now only the task's own live run takes it; with none, a run of the task
+/// is woken with it, going on with her last conversation on the task, and her answer lands in
+/// the chat. The other session never gets it.
+#[cfg(unix)]
+#[test]
+fn a_task_chat_message_wakes_the_task_never_the_bots_other_session() {
+    let env = Env::new();
+    // The first run of `claude` hands its task in and stays at its prompt; the second (Ren's
+    // other work) waits at its prompt and keeps whatever is typed into it.
+    let (n, file) = start_one(&env, r#"
+marker="$(dirname "$LOOMFOX_SESSION")/handed-in"
+if [ ! -e "$marker" ]; then
+  touch "$marker"
+  "$LOOMFOX_TEST_CLI" hook --session "$LOOMFOX_SESSION" --status working --detail UserPromptSubmit
+  printf 'Ranked the issues.' > "$LOOMFOX_SESSION.report"
+  "$LOOMFOX_TEST_CLI" done --report "$LOOMFOX_SESSION.report"
+  "$LOOMFOX_TEST_CLI" hook --session "$LOOMFOX_SESSION" --status ready --detail Stop
+  exit 0
+fi
+"$LOOMFOX_TEST_CLI" hook --session "$LOOMFOX_SESSION" --status ready --detail Stop
+while read -r line; do printf '%s\n' "$line" >> "$LOOMFOX_SESSION.typed"; done
+"#);
+    let id = run_record(&env, n).task.unwrap();
+    wait_until("the run handed the task in", || run_record(&env, n).ended.is_some());
+    assert_eq!(env.json(&["task", "show", &id])["status"], "review");
+    let other = env.json(&["task", "create", "--project", "booking", "--title", "Slots cache", "--fox", "ren"]);
+    let other = env.json(&["task", "start", other["id"].as_str().unwrap(), "--agent", "claude"]);
+    let other_file = PathBuf::from(other["session_file"].as_str().unwrap());
+    wait_until("Ren's other session at its prompt", || {
+        loomfox_core::usage::read_session(&other_file, "booking").is_some_and(|session| session.status.as_deref() == Some("ready"))
+    });
+    wait_until("Ren's other session in the host", || hosted(&env, &other_file).is_some());
+
+    let company = loomfox_core::Company::open(&env.company()).unwrap();
+    let project = loomfox_core::Project::open(env.company().join("projects/booking"));
+    let task = loomfox_core::task::get(&project, &["ren".into()], &id).unwrap();
+    let host = loomfox_host::client::Host::connect(&env.host).unwrap();
+    let live = loomfox_host::summon::live_files(&host);
+    let reach = loomfox_core::decided::task_message(&company, &project, &task, "Where is the analysis?", &live).unwrap();
+    assert!(reach.runs.is_empty(), "not given to Ren's other session: {:?}", reach.runs);
+    let wake = reach.wake.clone().expect("a run of the task is woken");
+    assert_eq!(wake.task.as_ref().map(|task| task.key.clone()), Some(task.key.clone()));
+    let first = loomfox_core::usage::read_session(&file, "booking").unwrap();
+    assert!(first.conversation.is_some());
+    assert_eq!(wake.resume, first.conversation, "it goes on with its last conversation on the task");
+    let answer = r#"
+while read -r line; do
+  case "$line" in
+    *"wrote in the chat"*)
+      "$LOOMFOX_TEST_CLI" hook --session "$LOOMFOX_SESSION" --status working --detail UserPromptSubmit
+      "$LOOMFOX_TEST_CLI" task say "$LOOMFOX_TASK" --project booking "Here it is: 12 issues, ranked."
+      "$LOOMFOX_TEST_CLI" hook --session "$LOOMFOX_SESSION" --status ready --detail Stop
+      break ;;
+  esac
+done
+exec sleep 60
+"#;
+    let spec = stub_spec(&env, "answerer", answer);
+    let reached = loomfox_host::decided::reach(|| Ok(host.clone()), Some(&env.host), &env.home.join(".claude.json"), &company, reach, |_| Ok(spec.clone()));
+    host.close();
+    let loomfox_host::decided::Reached::Woken(woken) = reached else { panic!("not woken: {reached:?}") };
+    wait_until("Ren's answer in the task's chat", || loomfox_core::task::chat(&project, &task).iter().any(|message| message.by == "ren"));
+    assert_eq!(loomfox_core::task::chat(&project, &task).last().unwrap().text, "Here it is: 12 issues, ranked.");
+    // The woken run is the task's: its page shows it at work.
+    let run = run_record(&env, u64::from(woken));
+    assert_eq!(run.task.as_deref(), Some(id.as_str()));
+    let session = loomfox_core::usage::read_session(&run.session_file, "booking").unwrap();
+    assert_eq!(session.task.as_deref(), Some(task.key.as_str()));
+    let typed = std::fs::read_to_string(other_file.with_extension("jsonl.typed")).unwrap_or_default();
+    assert!(!typed.contains("wrote in the chat"), "typed into Ren's other session: {typed}");
+    assert_eq!(env.json(&["task", "show", &id])["status"], "review", "answering never reopens the task");
+}
+
 /// Delivery never types into a trust prompt: a bot's live run that hasn't said anything yet (its
 /// agent shows "Do you trust the files in this folder?" before any hook runs) keeps your message
 /// in its mail, and its screen never gets it.

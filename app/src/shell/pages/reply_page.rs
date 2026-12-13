@@ -359,7 +359,7 @@ impl Shell {
                     input.update(cx, |input, cx| input.prefill("", cx));
                 }
                 let id = id.to_string();
-                self.reach_bot(company, reach, cx, move |this, words| {
+                self.reach_bot(company, reach, cx, move |this, words, _| {
                     if let Some(sent) = this.rp.sent.get_mut(&id) {
                         sent.reached = Some(words);
                     }
@@ -398,7 +398,7 @@ impl Shell {
         company: loomfox_core::Company,
         reach: loomfox_core::decided::Reach,
         cx: &mut Context<Self>,
-        done: impl FnOnce(&mut Self, String) + 'static,
+        done: impl FnOnce(&mut Self, String, &crate::host::decided::Reached) + 'static,
     ) {
         let name = reach.fox.as_deref().and_then(|id| company.foxes().into_iter().find(|fox| fox.id == id)).map(|fox| fox.name).unwrap_or_else(|| "The bot".into());
         let job = cx.background_executor().spawn(async move {
@@ -412,7 +412,7 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             let reached = job.await;
             let _ = this.update(cx, |this, cx| {
-                done(this, reached_words(&name, &reached));
+                done(this, reached_words(&name, &reached), &reached);
                 this.reload(cx);
                 cx.notify();
             });

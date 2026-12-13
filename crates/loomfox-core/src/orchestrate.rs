@@ -43,7 +43,7 @@ pub const UNREGISTERED: &str = "agent (unregistered)";
 pub const RATE_PER_MINUTE: usize = 20;
 
 impl Sender {
-    fn handle(&self) -> String {
+    pub(crate) fn handle(&self) -> String {
         match self {
             Sender::Run(run) => run.handle(),
             Sender::Unregistered => UNREGISTERED_HANDLE.into(),
