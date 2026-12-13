@@ -776,6 +776,7 @@ impl Shell {
             send: Rc::new(move |window, cx| {
                 let _ = send.update(cx, |this, cx| this.wf_generate(window, cx));
             }),
+            pickers: Vec::new(),
         };
         let who = self.hire_writer().ok().map(|writer| writer.who);
         let status = match (&self.wf.busy, &self.wf.gen_error) {

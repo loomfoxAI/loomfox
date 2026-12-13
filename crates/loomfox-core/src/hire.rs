@@ -236,6 +236,20 @@ pub fn one_shot_args(caps: &crate::agents::Caps, model: &str, system: &str) -> R
     Ok(args)
 }
 
+/// The flags that set `effort` for a one-shot call: none for an empty level, or one the agent's
+/// catalog entry doesn't list.
+pub fn effort_args(caps: &crate::agents::Caps, effort: &str) -> Vec<String> {
+    use crate::agents::Effort;
+    if !caps.efforts.contains(&effort) {
+        return Vec::new();
+    }
+    match caps.effort {
+        Effort::Flag(flag) => vec![flag.to_string(), effort.to_string()],
+        Effort::Config(key) => vec!["-c".to_string(), format!("{key}=\"{effort}\"")],
+        Effort::None => Vec::new(),
+    }
+}
+
 /// The prompt as sent: an agent whose one-shot mode has no flag for extra instructions (Codex)
 /// gets the CEO's first.
 pub fn full_prompt(caps: &crate::agents::Caps, system: &str, prompt: &str) -> String {
@@ -380,6 +394,15 @@ mod tests {
         assert_eq!(full_prompt(&crate::agents::CLAUDE, "Be brief.", "Go."), "Go.");
         assert_eq!(codex[..6], ["exec", "--ephemeral", "--skip-git-repo-check", "--ignore-user-config", "-s", "read-only"]);
         assert!(one_shot_args(&crate::agents::GEMINI, "", "").is_err());
+    }
+
+    #[test]
+    fn effort_becomes_the_agents_own_flag_only_when_it_has_one() {
+        assert_eq!(effort_args(&crate::agents::CLAUDE, "high"), ["--effort", "high"]);
+        assert_eq!(effort_args(&crate::agents::CODEX, "low"), ["-c", "model_reasoning_effort=\"low\""]);
+        assert!(effort_args(&crate::agents::CLAUDE, "").is_empty());
+        assert!(effort_args(&crate::agents::CLAUDE, "turbo").is_empty());
+        assert!(effort_args(&crate::agents::GEMINI, "high").is_empty());
     }
 
     #[cfg(unix)]

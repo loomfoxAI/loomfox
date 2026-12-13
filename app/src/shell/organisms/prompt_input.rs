@@ -45,6 +45,8 @@ pub(in crate::shell) struct PromptActions {
     pub attach: Option<Action>,
     pub remove: Remove,
     pub send: Action,
+    /// Pills before the mic and send, such as a DM's model and effort.
+    pub pickers: Vec<AnyElement>,
 }
 
 /// The box: `id` prefixes its probes (`{id}-attach`, `{id}-send`, `{id}-file-{n}`, `{id}-mic`).
@@ -161,6 +163,7 @@ pub(in crate::shell) fn prompt_input(
     });
 
     let on_enter = actions.send.clone();
+    let pickers = actions.pickers;
     let text = input.text.clone();
     div()
         .w_full()
@@ -194,6 +197,7 @@ pub(in crate::shell) fn prompt_input(
                 .children(attach)
                 .child(div().flex_1())
                 .children(who)
+                .children(pickers)
                 .child(probed(format!("{id}-mic"), mic))
                 .child(probed(format!("{id}-send"), send)),
         )
