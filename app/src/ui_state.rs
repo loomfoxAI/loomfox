@@ -336,6 +336,14 @@ pub struct AppView {
     /// restores it; None until one is made, when the path chosen at setup decides.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_mode: Option<String>,
+    /// The company shown (its folder), the page open in Companies mode (`Page::key`) and the
+    /// row selected in Code mode (its folder): where launch puts you back.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_company: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_page: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_row: Option<String>,
 }
 
 impl Default for AppView {
@@ -349,6 +357,9 @@ impl Default for AppView {
             recent: Vec::new(),
             globe: None,
             last_mode: None,
+            last_company: None,
+            last_page: None,
+            last_row: None,
         }
     }
 }

@@ -573,6 +573,7 @@ impl Shell {
             shell.select_company(first, window, cx);
         }
         shell.mode = launch_mode(shell.projects.state.view.last_mode.as_deref(), shell.saved_path());
+        shell.restore_last_place(window, cx);
         crate::ui::motion::prime();
         pages::onboarding::prime_default_company_name();
         shell.check_setup(cx);
@@ -1956,7 +1957,7 @@ impl Render for Shell {
         }
         self.save_layouts(cx);
         self.save_open_sessions(cx);
-        self.save_last_mode();
+        self.save_last_place();
         if std::mem::take(&mut self.refocus) {
             if self.mode == CODE_MODE && self.active_tab().is_some() {
                 self.focus_active(window, cx);
