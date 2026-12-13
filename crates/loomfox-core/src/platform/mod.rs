@@ -164,12 +164,9 @@ pub fn has_glob_chars(path: &Path) -> bool {
     path.to_string_lossy().contains(GLOB_CHARS)
 }
 
-/// The path to hand an agent a read grant for `dir`, or None when sharing it isn't safe: `dir`
-/// must lie under `company_root`, with no link in `dir` or any folder between, its real path
-/// must stay inside the company's real path, and that path must have no glob characters. The
-/// answer is the real path, never `dir` as given: a caller that gets None makes the call
-/// without the grant.
-pub fn safe_read_grant(company_root: &Path, dir: &Path) -> Option<PathBuf> {
+/// The real path of `dir` when it lies under `company_root` with no link in `dir` or any folder
+/// between and its real path stays inside the company's real path; None otherwise.
+pub fn real_dir_inside(company_root: &Path, dir: &Path) -> Option<PathBuf> {
     let below = dir.strip_prefix(company_root).ok()?;
     let mut walk = company_root.to_path_buf();
     for part in below.components() {
@@ -181,7 +178,17 @@ pub fn safe_read_grant(company_root: &Path, dir: &Path) -> Option<PathBuf> {
         }
     }
     let (real, root) = (real_path(dir).ok()?, real_path(company_root).ok()?);
-    (real.starts_with(&root) && !has_glob_chars(&real)).then_some(real)
+    real.starts_with(&root).then_some(real)
+}
+
+/// The path to hand an agent a read grant for `dir`, or None when sharing it isn't safe: `dir`
+/// must pass [`real_dir_inside`] (under `company_root`, no link on the way) and its real path
+/// must have no glob characters. The answer is the real path, never `dir` as given: a caller
+/// that gets None makes the call without the grant. This checks the path TO the folder only;
+/// entries inside it can still be links, so a folder others write into is copied first
+/// ([`crate::dm_read`]).
+pub fn safe_read_grant(company_root: &Path, dir: &Path) -> Option<PathBuf> {
+    real_dir_inside(company_root, dir).filter(|real| !has_glob_chars(real))
 }
 
 /// [`real_path`] as a method, in place of `Path::canonicalize`.

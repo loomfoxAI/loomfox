@@ -290,10 +290,10 @@ impl Shell {
             .map(|writer| self.dm_chosen(writer))
             .and_then(|writer| {
                 let offer = self.wf_offer();
-                let prompt = workflow_chat::prompt(&offer, &writer.who, &self.direct.turns, self.direct.draft.as_ref());
-                let reading = Self::attached_dir(&path, &fox, &self.direct.turns);
-                refused = reading.is_err().then(|| Self::unsafe_files_line(&writer.who));
-                Self::ask_as_reading(writer, prompt, reading.ok().flatten().as_deref(), cx).map(|(who, task)| (who, task, offer))
+                let (turns, reading, line) = Self::dm_files(&path, &fox, &self.direct.turns, &writer.who);
+                refused = line;
+                let prompt = workflow_chat::prompt(&offer, &writer.who, &turns, self.direct.draft.as_ref());
+                Self::ask_as_reading(writer, prompt, reading, cx).map(|(who, task)| (who, task, offer))
             });
         let (who, task, offer) = match started {
             Ok(started) => started,
@@ -344,19 +344,21 @@ impl Shell {
         .detach();
     }
 
-    /// The folder of the DM's attachments when any turn carries files: the call may read there
-    /// and nowhere else. `Ok(None)` keeps it a no-tools call; `Err` is files whose folder isn't
-    /// safe to share ([`loomfox_core::platform::safe_read_grant`]), also a no-tools call.
-    fn attached_dir(company: &std::path::Path, fox: &str, turns: &[Turn]) -> Result<Option<std::path::PathBuf>, ()> {
-        if !turns.iter().any(|turn| !turn.files.is_empty()) {
-            return Ok(None);
+    /// What a DM call with attachments is made from: the turns with their files' paths pointing
+    /// at private copies, the guard of the folder holding them (the call may read there and
+    /// nowhere else; it is removed when the guard drops), and the line to show when a file
+    /// couldn't be copied. The shared `files/` folder is never granted: it may hold links
+    /// ([`loomfox_core::dm_read`]). Without files the call has no tools.
+    fn dm_files(company: &std::path::Path, fox: &str, turns: &[Turn], who: &str) -> (Vec<Turn>, Option<loomfox_core::dm_read::DmRead>, Option<String>) {
+        let state = crate::ui_state::state_dir().unwrap_or_else(std::env::temp_dir);
+        match loomfox_core::dm_read::prepare(&state, company, fox, turns) {
+            Ok(None) => (turns.to_vec(), None, None),
+            Ok(Some(prepared)) => {
+                let line = prepared.skipped_line(who);
+                (prepared.turns, prepared.read, line)
+            },
+            Err(_) => (turns.to_vec(), None, Some(format!("{who} can't open these files: their folder isn't safe to share (it's a link or has unusual characters)."))),
         }
-        loomfox_core::platform::safe_read_grant(company, &workflow_chat::files_dir(company, fox)).map(Some).ok_or(())
-    }
-
-    /// The line shown when [`Self::attached_dir`] refused the folder.
-    fn unsafe_files_line(who: &str) -> String {
-        format!("{who} can't open these files: their folder isn't safe to share (it's a link or has unusual characters).")
     }
 
     /// A worker's answer (not the lead's): one call with its soul and instructions, with no
@@ -373,10 +375,10 @@ impl Shell {
             .and_then(|worker| self.writer_for(&path, worker))
             .map(|writer| self.dm_chosen(writer))
             .and_then(|writer| {
-                let prompt = workflow_chat::chat_prompt(&name, &writer.who, &self.direct.turns);
-                let reading = Self::attached_dir(&path, &fox, &self.direct.turns);
-                refused = reading.is_err().then(|| Self::unsafe_files_line(&writer.who));
-                Self::ask_as_reading(writer, prompt, reading.ok().flatten().as_deref(), cx)
+                let (turns, reading, line) = Self::dm_files(&path, &fox, &self.direct.turns, &writer.who);
+                refused = line;
+                let prompt = workflow_chat::chat_prompt(&name, &writer.who, &turns);
+                Self::ask_as_reading(writer, prompt, reading, cx)
             });
         let (who, task) = match started {
             Ok(started) => started,

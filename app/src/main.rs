@@ -101,6 +101,10 @@ fn main() {
         cx.activate(true);
     });
     app.run(|cx: &mut App| {
+        // Copies of a DM's attachments that a crash left behind (a call removes its own).
+        if let Some(state) = ui_state::state_dir() {
+            loomfox_core::dm_read::sweep(&state, loomfox_core::dm_read::STALE_AFTER);
+        }
         theme::init(cx);
         tokens::fonts::load(cx);
         shell::bind_keys(cx);

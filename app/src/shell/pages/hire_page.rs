@@ -331,19 +331,22 @@ impl Shell {
     }
 
     /// [`Self::ask_as`] that may also open the files under `reading` (read-only: see
-    /// [`hire::one_shot_args_reading`]); `reading` is [`loomfox_core::platform::safe_read_grant`]'s answer.
+    /// [`hire::one_shot_args_reading`]); `reading` is a private copy of the files
+    /// ([`loomfox_core::dm_read`]), removed when the call ends.
     pub(in crate::shell) fn ask_as_reading(
         writer: Writer,
         prompt: String,
-        reading: Option<&std::path::Path>,
+        reading: Option<loomfox_core::dm_read::DmRead>,
         cx: &mut Context<Self>,
     ) -> Result<(String, gpui::Task<Result<String, String>>), String> {
-        let mut args = hire::one_shot_args_reading(writer.caps, &writer.model, &writer.system, reading)?;
+        let mut args = hire::one_shot_args_reading(writer.caps, &writer.model, &writer.system, reading.as_ref().map(|read| read.dir()))?;
         args.extend(hire::effort_args(writer.caps, &writer.effort));
         let prompt = hire::full_prompt(writer.caps, &writer.system, &prompt);
         let scratch = hire::scratch_dir(&crate::ui_state::state_dir().unwrap_or_else(std::env::temp_dir));
         let command = writer.command.clone();
         let task = cx.background_executor().spawn(async move {
+            // Held until the call ends, even when it is dropped: then the copies go.
+            let _reading = reading;
             let (program, path) = agent_program(&command)?;
             hire::run(&program, &args, &prompt, &path, &scratch, DRAFT_TIMEOUT)
         });
