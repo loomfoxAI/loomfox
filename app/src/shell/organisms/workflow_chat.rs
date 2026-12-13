@@ -669,7 +669,7 @@ impl Shell {
                                 place,
                                 // One centred column, as the board's (720 wide); beside a channel, the side's width.
                                 div().w_full().min_w_0().px(px(pad * 4.0)).py_4().child(
-                                    div().w_full().max_w(px(720.0)).mx_auto().flex().flex_col().gap(px(24.0)).children(body),
+                                    div().w_full().min_w_0().max_w(px(720.0)).mx_auto().flex().flex_col().gap(px(24.0)).children(body),
                                 ),
                                 cx,
                             )),

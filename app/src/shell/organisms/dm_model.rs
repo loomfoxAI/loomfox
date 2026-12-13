@@ -183,6 +183,21 @@ pub(in crate::shell) fn dm_models(caps: &Caps, saved: &str) -> Vec<(String, Stri
     if choices.is_empty() { vec![(String::new(), "Default".into())] } else { choices }
 }
 
+/// `choices` and then the `known` models they don't have yet, each named as it is: an agent
+/// with no list of its own (Codex) still offers the models its setup names. None when the agent
+/// can't be given a model.
+pub(in crate::shell) fn with_known(mut choices: Vec<(String, String)>, known: &[String]) -> Vec<(String, String)> {
+    if choices.is_empty() {
+        return choices;
+    }
+    for model in known {
+        if !choices.iter().any(|(value, _)| value == model) {
+            choices.push((model.clone(), model.clone()));
+        }
+    }
+    choices
+}
+
 /// "Default", or the model's label from its agent's list.
 pub(in crate::shell) fn model_words(caps: &Caps, model: &str) -> String {
     if model.is_empty() { "Default".into() } else { label_of(&dm_models(caps, model), model) }
@@ -215,6 +230,20 @@ impl Shell {
     /// What this DM's next turn was asked to use.
     pub(in crate::shell) fn dm_pick(&self) -> Pick {
         self.pick_of(&self.direct.fox)
+    }
+
+    /// Models Loomfox knows for `agent` beyond its catalog list: for Codex, which publishes none,
+    /// the one set in Settings › Agents and those your Codex config names (read-only).
+    pub(in crate::shell) fn known_models(&self, agent: &str) -> Vec<String> {
+        let Some(spec) = self.agents.spec(agent) else { return Vec::new() };
+        if spec.caps.one_shot != loomfox_core::agents::OneShot::Codex {
+            return Vec::new();
+        }
+        let mut known: Vec<String> = self.agents.file.entry(agent).and_then(|entry| entry.model.clone()).filter(|model| !model.trim().is_empty()).into_iter().collect();
+        if let Some(home) = std::env::var_os("HOME") {
+            known.extend(loomfox_core::agents::codex_models(std::path::Path::new(&home)));
+        }
+        known
     }
 
     /// What `fox`'s DM runs its next turn on.
@@ -294,12 +323,14 @@ impl Shell {
                 menu = menu.separator();
             }
             if let Some(why) = row.why {
-                menu = menu.item(MenuItem::new(row.name.clone()).shortcut(why).disabled(true));
+                // The reason in the row's own words, plain and greyed ("Codex · Not installed").
+                menu = menu.item(MenuItem::new(format!("{} · {why}", row.name)).disabled(true));
                 continue;
             }
             menu = menu.label(row.name.clone());
             let row_saved = if row.id == own { saved.as_str() } else { "" };
-            for (value, label) in dm_models(row.caps, row_saved) {
+            let known = if open(Menu::Model) { self.known_models(&row.id) } else { Vec::new() };
+            for (value, label) in with_known(dm_models(row.caps, row_saved), &known) {
                 let selected = row.id == choice.agent && value == choice.model;
                 let (id, agent, own) = (fox.id.clone(), row.id.clone(), own.clone());
                 menu = menu.item(MenuItem::new(label).radio(selected).on_select(cx.listener(move |this, _, _, cx| {
@@ -384,7 +415,8 @@ impl Shell {
         let open = |which: Menu| self.direct.menu == Some((surface, which));
         let mut pills = Vec::new();
 
-        let models = model_choices(spec.caps, &saved);
+        let known = if open(Menu::Model) { self.known_models(&agent) } else { Vec::new() };
+        let models = with_known(model_choices(spec.caps, &saved), &known);
         if !models.is_empty() {
             let current = effective_model(&saved, &pick);
             let shown = if current.is_empty() { "Default".into() } else { label_of(&models, &current) };
@@ -672,5 +704,16 @@ mod tests {
                 _ => assert!(out.contains("--model haiku") && out.contains("--append-system-prompt"), "{out}"),
             }
         }
+    }
+
+    /// Codex lists the models its setup names after its default; an agent that can't be given a
+    /// model gets none, and a model already listed isn't repeated.
+    #[test]
+    fn codex_offers_the_models_its_setup_names() {
+        let known = ["gpt-5-codex".to_string(), "gpt-5-mini".to_string(), String::new()];
+        assert_eq!(values(&with_known(dm_models(&CODEX, ""), &known)), ["", "gpt-5-codex", "gpt-5-mini"]);
+        assert_eq!(values(&with_known(model_choices(&CODEX, "gpt-5-codex"), &known)), ["", "gpt-5-codex", "gpt-5-mini"]);
+        assert!(with_known(model_choices(&QWEN, ""), &known).is_empty());
+        assert_eq!(model_words(&CODEX, "gpt-5-mini"), "gpt-5-mini");
     }
 }

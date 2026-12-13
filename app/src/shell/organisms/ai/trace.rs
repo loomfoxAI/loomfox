@@ -199,7 +199,7 @@ pub(in crate::shell) fn message_head(face: AnyElement, name: AnyElement, role: O
 
 /// A paragraph of a bot's answer: 14 on a 22.75 line.
 pub(in crate::shell) fn answer(body: AnyElement) -> AnyElement {
-    div().max_w(px(640.0)).text_size(px(14.0)).line_height(px(22.75)).text_color(ink()).child(body).into_any_element()
+    div().w_full().min_w_0().max_w(px(640.0)).text_size(px(14.0)).line_height(px(22.75)).text_color(ink()).child(body).into_any_element()
 }
 
 /// Which of `keys` (a list's messages, as drawn this frame) rise in now, and since when: one

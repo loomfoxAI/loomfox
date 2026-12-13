@@ -66,7 +66,8 @@ impl Shell {
         let mut body = vec![ai::answer(div().flex().flex_col().gap_2().child(text).children(files).into_any_element())];
         body.extend(extra);
         body.push(self.dm_actions(bot, ix, &key, latest, theme, cx));
-        probed(format!("dm-turn-{ix}"), self.bot_message(&key, head, body))
+        // Shrinkable, so the answer wraps inside the column instead of running under the draft.
+        crate::shell::pages::onboarding::probed_shrink(format!("dm-turn-{ix}"), self.bot_message(&key, head, body))
     }
 
     /// Copy, Good, Bad and Retry under answer `ix`. Good and Bad are `rated` lines (no task,
