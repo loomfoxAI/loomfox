@@ -290,7 +290,8 @@ impl Shell {
             .and_then(|writer| {
                 let offer = self.wf_offer();
                 let prompt = workflow_chat::prompt(&offer, &writer.who, &self.direct.turns, self.direct.draft.as_ref());
-                Self::ask_as(writer, prompt, cx).map(|(who, task)| (who, task, offer))
+                let reading = Self::attached_dir(&path, &fox, &self.direct.turns);
+                Self::ask_as_reading(writer, prompt, reading.as_deref(), cx).map(|(who, task)| (who, task, offer))
             });
         let (who, task, offer) = match started {
             Ok(started) => started,
@@ -341,7 +342,14 @@ impl Shell {
         .detach();
     }
 
-    /// A worker's answer (not the lead's): one no-tools call with its soul and instructions,
+    /// The folder of the DM's attachments when any turn carries files: the call may read there
+    /// and nowhere else. None keeps it a no-tools call.
+    fn attached_dir(company: &std::path::Path, fox: &str, turns: &[Turn]) -> Option<std::path::PathBuf> {
+        turns.iter().any(|turn| !turn.files.is_empty()).then(|| workflow_chat::files_dir(company, fox))
+    }
+
+    /// A worker's answer (not the lead's): one call with its soul and instructions, with no
+    /// tools unless the chat has files (then Read, in their folder only),
     /// read as plain text.
     fn direct_ask_worker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(company) = self.current_company() else { return };
@@ -354,7 +362,8 @@ impl Shell {
             .map(|writer| self.dm_chosen(writer))
             .and_then(|writer| {
                 let prompt = workflow_chat::chat_prompt(&name, &writer.who, &self.direct.turns);
-                Self::ask_as(writer, prompt, cx)
+                let reading = Self::attached_dir(&path, &fox, &self.direct.turns);
+                Self::ask_as_reading(writer, prompt, reading.as_deref(), cx)
             });
         let (who, task) = match started {
             Ok(started) => started,
@@ -546,7 +555,7 @@ impl Shell {
                     lead.name
                 )
             } else {
-                format!("Ask {} anything about their work. Each message gets one answer, with no tools: nothing runs here.", lead.name)
+                format!("Ask {} anything about their work. Each message gets one answer, it can read files you attach and nothing else: nothing runs here.", lead.name)
             };
             vec![div().text_sm().text_color(theme.muted_foreground).child(hint).into_any_element()]
         } else {
