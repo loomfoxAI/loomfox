@@ -240,15 +240,31 @@ pub enum Mcp {
     None,
 }
 
-/// How a one-shot call is made: its arguments before a prompt sent on stdin.
+/// How a one-shot call is made: its arguments, then the prompt on stdin ([`crate::hire::one_shot_call`]).
+/// Each is held to the same limits: reading only (and only the files' private copy), no user MCP
+/// servers, hooks, extensions or web tools.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OneShot {
     /// `claude -p`.
     Claude,
     /// `codex exec`.
     Codex,
+    /// `gemini --approval-mode plan` (`gemini --help`, 0.72.0: "-p, --prompt  Run in
+    /// non-interactive (headless) mode… Appended to input on stdin"; "--approval-mode … plan
+    /// (read-only mode)").
+    Gemini,
+    /// A print mode exists, but nothing on its command line holds it to those limits (its user
+    /// MCP servers, hooks or web tools can't be turned off), so it makes no one-shot calls.
+    Unconfined,
     #[default]
     None,
+}
+
+impl OneShot {
+    /// Whether it answers one-shot calls.
+    pub fn answers(self) -> bool {
+        matches!(self, OneShot::Claude | OneShot::Codex | OneShot::Gemini)
+    }
 }
 
 /// An agent's own folder: `$env` when that is set, else `{home}/{dir}`.
@@ -362,23 +378,34 @@ pub const CODEX: Caps = Caps {
 /// Gemini CLI (`gemini --help`, 0.72.0): `-m, --model`. No system-prompt or MCP flag (servers
 /// only through `gemini mcp` and its settings files), so its instructions come with the first
 /// prompt, as Paperclip's gemini adapter does.
-pub const GEMINI: Caps = Caps { model_flag: Some("-m"), ..NONE };
+pub const GEMINI: Caps = Caps { model_flag: Some("-m"), one_shot: OneShot::Gemini, ..NONE };
 
 /// Cursor Agent (`cursor-agent --help`, 2026.01.23): `--model`. No system-prompt or MCP flag
 /// (servers only through `cursor-agent mcp`), so the first prompt, as Paperclip's cursor adapter.
 /// `--resume [chatId]` resumes a chat; no flag sets its id, so one cut off starts fresh.
-pub const CURSOR: Caps = Caps { model_flag: Some("--model"), resume: Resume::Flag("--resume"), ..NONE };
+/// It has a print mode (`-p, --print`, "Has access to all tools, including write and bash"),
+/// but no flag turns off its MCP servers, hooks or web search: [`OneShot::Unconfined`].
+pub const CURSOR: Caps = Caps { model_flag: Some("--model"), one_shot: OneShot::Unconfined, resume: Resume::Flag("--resume"), ..NONE };
 
 /// Grok (`grok --help`, 1.0.89): `-m, --model` and `--rules` ("Extra rules to append to the
 /// system prompt"). No MCP flag (servers only through `grok mcp`).
 /// `--resume <id>` resumes a session; no flag sets its id.
-pub const GROK: Caps = Caps { model_flag: Some("-m"), instructions: Instructions::AppendFlag("--rules"), resume: Resume::Flag("--resume"), ..NONE };
+pub const GROK: Caps = Caps {
+    model_flag: Some("-m"),
+    instructions: Instructions::AppendFlag("--rules"),
+    // `-p, --single` exists, but no flag turns off its MCP servers, plugins or hooks.
+    one_shot: OneShot::Unconfined,
+    resume: Resume::Flag("--resume"),
+    ..NONE
+};
 
 /// Qwen Code (its docs and source): `--resume <id>`, and `--session-id` sets the id at launch.
 pub const QWEN: Caps = Caps { resume: Resume::Flag("--resume"), session_id_flag: Some("--session-id"), ..NONE };
 
 /// Devin CLI (`devin --help`): `--resume <id>`; the id is the `session_id` its hooks report.
-pub const DEVIN: Caps = Caps { resume: Resume::Flag("--resume"), ..NONE };
+/// It has a print mode (`-p, --print`), but none of its permission modes (normal, accept-edits,
+/// smart, dangerous, autonomous) holds it to reading, so it makes no one-shot calls.
+pub const DEVIN: Caps = Caps { one_shot: OneShot::Unconfined, resume: Resume::Flag("--resume"), ..NONE };
 
 /// Factory Droid (its docs): `--resume <id>`; no flag sets its id.
 pub const DROID: Caps = Caps { resume: Resume::Flag("--resume"), ..NONE };

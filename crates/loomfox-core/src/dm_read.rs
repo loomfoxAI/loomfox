@@ -313,11 +313,10 @@ mod tests {
         let (_scratch, state, company) = setup();
         let prepared = prepare(&state, &company, "mira", &[turn_with(&company, &["a.txt"])]).unwrap().unwrap();
         let dir = prepared.read.as_ref().unwrap().dir();
-        let args = crate::hire::one_shot_args_reading(&crate::agents::CLAUDE, "", "", Some(dir)).unwrap();
+        let args = crate::hire::one_shot_args_reading(&crate::agents::CLAUDE, "", Some(dir)).unwrap();
         let shared = crate::platform::real_path(workflow_chat::files_dir(&company, "mira")).unwrap();
-        let after = |flag: &str| args.iter().position(|arg| arg == flag).map(|at| args[at + 1].clone());
-        assert_eq!(after("--add-dir"), Some(dir.display().to_string()));
-        assert_eq!(after("--allowedTools"), Some(format!("Read(/{}/**)", dir.display())));
+        assert!(args.contains(&format!("--add-dir={}", dir.display())));
+        assert!(args.contains(&format!("--allowedTools=Read(/{}/**)", dir.display())));
         assert!(!args.iter().any(|arg| arg.contains(shared.to_str().unwrap())));
         let prompt = workflow_chat::chat_prompt("Acme", "Mira", &prepared.turns);
         assert!(prompt.contains(dir.to_str().unwrap()) && !prompt.contains(shared.to_str().unwrap()), "{prompt}");

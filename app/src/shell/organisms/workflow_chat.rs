@@ -610,6 +610,7 @@ impl Shell {
                 let _ = send.update(cx, |this, cx| this.direct_send(window, cx));
             }),
             pickers: self.bot_pickers(lead, "dm", theme, cx),
+            note: self.dm_file_note(lead),
             add: Some(Rc::new(move |paths, _, cx| {
                 let _ = add.update(cx, |this, cx| this.direct_hold(paths, cx));
             })),
@@ -627,12 +628,10 @@ impl Shell {
                 }),
             }),
         };
-        let who = crate::shell::molecules::composer::who_line(
-            vec![crate::shell::molecules::foxes::fox_avatar(&lead.name, lead.portrait.as_ref(), 18.0)],
-            format!("{} answers", lead.name),
-            theme,
-        )
-        .into_any_element();
+        let who = crate::shell::organisms::prompt_input::WhoLine {
+            faces: vec![crate::shell::molecules::foxes::fox_avatar(&lead.name, lead.portrait.as_ref(), 18.0)],
+            words: format!("{} answers", lead.name),
+        };
         let pad = if narrow { 3.0 } else { 6.0 };
         let frame = {
             use std::hash::{Hash, Hasher};
