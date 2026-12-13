@@ -350,6 +350,10 @@ pub struct AppView {
     /// A task page's panel (properties, description, sessions) beside its chat: ] or the
     /// header's panel button. Kept across tasks and launches; nothing else turns it off.
     pub task_panel: bool,
+    /// The width the user dragged a task page's panel to, for every task and the next launch.
+    /// None: [`TASK_PANEL_WIDTH`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_panel_width: Option<f32>,
 }
 
 impl Default for AppView {
@@ -368,7 +372,57 @@ impl Default for AppView {
             last_row: None,
             thread_width: None,
             task_panel: true,
+            task_panel_width: None,
         }
+    }
+}
+
+/// A task page's panel: its default width (double-click or Home resets to it), the least and
+/// most it is dragged to, the narrowest the centre column gets beside it, and how far ←/→ move
+/// its edge.
+pub const TASK_PANEL_WIDTH: f32 = 320.0;
+pub const TASK_PANEL_MIN: f32 = 280.0;
+pub const TASK_PANEL_MAX: f32 = 560.0;
+pub const TASK_CENTRE_MIN: f32 = 480.0;
+pub const TASK_PANEL_STEP: f32 = 16.0;
+
+/// Where a dragged task panel's width stopped, when it did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanelLimit {
+    Min,
+    Max,
+}
+
+/// The panel's most in a chat-and-panel row `row` wide: [`TASK_PANEL_MAX`], less on a narrow
+/// window so the centre keeps [`TASK_CENTRE_MIN`]; never under [`TASK_PANEL_MIN`]. Over the chat
+/// (`over`, a row too narrow for both) it may take the row.
+pub fn task_panel_max(row: f32, over: bool) -> f32 {
+    let room = if over { row } else { row - TASK_CENTRE_MIN };
+    room.min(TASK_PANEL_MAX).max(TASK_PANEL_MIN)
+}
+
+/// `width` kept between the least and the most [`task_panel_max`] allows, with the limit it hit.
+/// A row not laid out yet (0) only applies the fixed limits.
+pub fn clamp_task_panel_width(width: f32, row: f32, over: bool) -> (f32, Option<PanelLimit>) {
+    let width = if width.is_finite() { width } else { TASK_PANEL_WIDTH };
+    let max = if row > 0.0 { task_panel_max(row, over) } else { TASK_PANEL_MAX };
+    if width <= TASK_PANEL_MIN {
+        (TASK_PANEL_MIN, Some(PanelLimit::Min))
+    } else if width >= max {
+        (max, Some(if max <= TASK_PANEL_MIN { PanelLimit::Min } else { PanelLimit::Max }))
+    } else {
+        (width, None)
+    }
+}
+
+/// The readout beside a dragged panel edge: "384 px", or "280 px · min" / "560 px · max" at a
+/// limit.
+pub fn panel_readout(width: f32, limit: Option<PanelLimit>) -> String {
+    let px = width.round() as i32;
+    match limit {
+        Some(PanelLimit::Min) => format!("{px} px · min"),
+        Some(PanelLimit::Max) => format!("{px} px · max"),
+        None => format!("{px} px"),
     }
 }
 
@@ -736,6 +790,38 @@ mod tests {
         assert_eq!(clamp_thread_width(1100.0, 1200.0), 720.0);
         assert_eq!(clamp_thread_width(900.0, 500.0), THREAD_MIN_WIDTH, "a narrow page keeps the least");
         assert_eq!(clamp_thread_width(f32::NAN, 1200.0), THREAD_WIDTH);
+    }
+
+    #[test]
+    fn the_task_panel_keeps_its_limits_and_the_centre_its_480() {
+        // 1440 wide: the row is about 1114, so the most is 560.
+        assert_eq!(clamp_task_panel_width(384.0, 1114.0, false), (384.0, None));
+        assert_eq!(clamp_task_panel_width(900.0, 1114.0, false), (560.0, Some(PanelLimit::Max)));
+        assert_eq!(clamp_task_panel_width(100.0, 1114.0, false), (280.0, Some(PanelLimit::Min)));
+        // A narrower window: the most shrinks so the centre keeps 480.
+        assert_eq!(clamp_task_panel_width(560.0, 900.0, false), (420.0, Some(PanelLimit::Max)));
+        // 1000 wide (row ~674, still beside the chat at 660+): only the least fits.
+        assert_eq!(clamp_task_panel_width(320.0, 674.0, false), (280.0, Some(PanelLimit::Min)));
+        assert_eq!(clamp_task_panel_width(320.0, 660.0, false).0, 280.0);
+        // Over the chat (a row under 660) it may take more of the row.
+        assert_eq!(clamp_task_panel_width(480.0, 620.0, true), (480.0, None));
+        assert_eq!(clamp_task_panel_width(900.0, 620.0, true), (560.0, Some(PanelLimit::Max)));
+        assert_eq!(clamp_task_panel_width(f32::NAN, 1114.0, false), (TASK_PANEL_WIDTH, None));
+        assert_eq!(clamp_task_panel_width(500.0, 0.0, false), (500.0, None), "not laid out yet");
+        assert_eq!(panel_readout(383.6, None), "384 px");
+        assert_eq!(panel_readout(280.0, Some(PanelLimit::Min)), "280 px · min");
+        assert_eq!(panel_readout(560.0, Some(PanelLimit::Max)), "560 px · max");
+    }
+
+    #[test]
+    fn the_task_panel_width_round_trips_through_ui_json_and_is_absent_until_dragged() {
+        let mut state = UiState::default();
+        assert!(!serde_json::to_string(&state).unwrap().contains("task_panel_width"));
+        state.view.task_panel_width = Some(480.0);
+        let back: UiState = serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+        assert_eq!(back.view.task_panel_width, Some(480.0));
+        let old: UiState = serde_json::from_str(r#"{"view":{"task_panel":true}}"#).unwrap();
+        assert_eq!(old.view.task_panel_width, None);
     }
 
     #[test]
