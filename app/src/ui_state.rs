@@ -456,6 +456,21 @@ pub struct DmPick {
     pub model: Option<String>,
     /// An effort level (`""`: the agent's own).
     pub effort: Option<String>,
+    /// Another agent than the bot's own, chosen in its DM only, with its model and effort (task
+    /// chats and replies run on their session's agent and never read it).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub other: Option<OtherAgent>,
+}
+
+/// A DM's choice of an agent other than the bot's own: its id, model and effort.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OtherAgent {
+    pub agent: String,
+    /// A model (`""`: the agent's own default).
+    pub model: String,
+    /// An effort level (`""`: the agent's own).
+    pub effort: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

@@ -287,12 +287,14 @@ impl Shell {
         let path = company.path.clone();
         let fox = self.direct.fox.clone();
         let mut refused = None;
+        let mut written = None;
         let started = company
             .profile(&fox)
             .ok_or_else(|| "they aren't in this company any more".to_string())
-            .and_then(|lead| self.writer_for(&path, lead))
-            .map(|writer| self.dm_chosen(writer))
-            .and_then(|writer| {
+            .and_then(|lead| self.dm_writer(&path, lead))
+            .and_then(|(writer, by)| {
+                // Which agent and model this answer is from, as it starts: a switch meanwhile waits.
+                written = Some(by);
                 let offer = self.wf_offer();
                 let (turns, reading, line) = Self::dm_files(&path, &fox, &self.direct.turns, &writer.who);
                 refused = line;
@@ -327,7 +329,7 @@ impl Shell {
                 let read = reply
                     .map_err(|error| error.lines().next().unwrap_or_default().chars().take(160).collect::<String>())
                     .and_then(|reply| workflow_chat::parse_reply(&reply, &offer))
-                    .and_then(|reply| workflow_chat::answer(&path, &fox, &reply));
+                    .and_then(|reply| workflow_chat::answer(&path, &fox, &reply, written.as_ref()));
                 match read {
                     Ok(turn) => {
                         this.direct.turns.push(turn);
@@ -373,12 +375,13 @@ impl Shell {
         let (path, name) = (company.path.clone(), company.name.clone());
         let fox = self.direct.fox.clone();
         let mut refused = None;
+        let mut written = None;
         let started = company
             .profile(&fox)
             .ok_or_else(|| "they aren't in this company any more".to_string())
-            .and_then(|worker| self.writer_for(&path, worker))
-            .map(|writer| self.dm_chosen(writer))
-            .and_then(|writer| {
+            .and_then(|worker| self.dm_writer(&path, worker))
+            .and_then(|(writer, by)| {
+                written = Some(by);
                 let (turns, reading, line) = Self::dm_files(&path, &fox, &self.direct.turns, &writer.who);
                 refused = line;
                 let prompt = workflow_chat::chat_prompt(&name, &writer.who, &turns);
@@ -409,7 +412,7 @@ impl Shell {
                 this.direct.busy = None;
                 let read = reply
                     .map_err(|error| error.lines().next().unwrap_or_default().chars().take(160).collect::<String>())
-                    .and_then(|reply| workflow_chat::answer_text(&path, &fox, &reply));
+                    .and_then(|reply| workflow_chat::answer_text(&path, &fox, &reply, written.as_ref()));
                 match read {
                     Ok(turn) => this.direct.turns.push(turn),
                     Err(why) => this.direct.error = Some(format!("{who} couldn't answer that: {}.", why.trim().trim_end_matches('.'))),
