@@ -2226,7 +2226,31 @@ impl Shell {
                 })
             };
             // With answers shown under the post, "N more in thread" follows them.
-            let (replies_line, more_line) = if inline.is_empty() { (replies_line, None) } else { (None, replies_line) };
+            // With nothing more, "Reply in thread", so the thread is always one click away.
+            let (replies_line, more_line) = if inline.is_empty() {
+                (replies_line, None)
+            } else {
+                let more = replies_line.unwrap_or_else(|| {
+                    probed(
+                        format!("ch-replies-{ix}"),
+                        div().flex().mt_1().child(
+                            div()
+                                .id(("ch-replies", ix))
+                                .px_2()
+                                .py_0p5()
+                                .rounded_md()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .cursor_pointer()
+                                .text_color(brand::fox_orange())
+                                .hover(|this| this.bg(theme.accent))
+                                .child("Reply in thread")
+                                .on_click(cx.listener(open_thread(root.clone()))),
+                        ),
+                    )
+                });
+                (None, Some(more))
+            };
             let footer = (draft_chip.is_some() || replies_line.is_some())
                 .then(|| div().flex().flex_col().gap_1().children(replies_line).children(draft_chip.map(|chip| div().mt_1().child(chip))).into_any_element());
             body.push(self.post_row(company, post, ix, open, &owners, footer, theme, cx));
@@ -2235,8 +2259,9 @@ impl Shell {
                 for (n, answer) in inline.iter().enumerate() {
                     body.push(self.post_row(company, answer, 20_000 + ix * 64 + n, open, &owners, None, theme, cx));
                 }
-                body.extend(more_line.map(|more| div().pl(px(52.0)).child(more).into_any_element()));
-                body.extend(self.answer_chips(company, name, &post.id, &thread, cx).map(|chips| div().pl(px(40.0)).child(chips).into_any_element()));
+                // Lined up with the answers' words (the link has its own 8px inset).
+                body.extend(more_line.map(|more| div().pl(px(40.0)).child(more).into_any_element()));
+                body.extend(self.answer_chips(company, name, &post.id, &thread, cx).map(|chips| div().pl(px(48.0)).child(chips).into_any_element()));
             }
         }
         card_rows(None, &mut body, &mut last_day, cx);
@@ -3767,60 +3792,108 @@ impl Shell {
                     div().text_xs().font_features(crate::tokens::fonts::numeric()).text_color(theme.muted_foreground).child(crate::shell::organisms::chat_cards::run_line(run))
                 }))
         });
-        let row = div()
-            .id(("ch-post", ix))
-            .group(group.clone())
-            .flex()
-            .items_start()
-            .gap_3()
-            .px_2()
-            .py_1()
-            .rounded_md()
-            .when(open, |this| this.bg(brand::panel_raised()))
-            .child(face)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .flex()
-                            .items_baseline()
-                            .gap_2()
-                            .child(self.bot_link(format!("ch-name-{ix}"), &post.by, crate::shell::molecules::foxes::LinkLook::Name, div().text_sm().font_weight(FontWeight::SEMIBOLD).child(name), cx))
-                            .when(!you, |this| {
-                                this.child(div().text_xs().px_1().rounded_sm().border_1().border_color(theme.border).text_color(theme.muted_foreground).child("AI"))
-                            })
-                            .children(session.map(|n| div().text_xs().font_features(crate::tokens::fonts::numeric()).text_color(theme.muted_foreground).child(format!("session {n}"))))
-                            .child(div().text_xs().font_features(crate::tokens::fonts::numeric()).text_color(theme.muted_foreground).child(clock(when)))
-                            .children(pill)
-                            .children(failed),
-                    )
-                    .when(!run_line.is_empty(), |this| this.child(div().mt_1().mb_1().flex().flex_col().children(run_line)))
-                    // Markdown, fenced code with Copy, and @mentions, task ids and links that open.
-                    .child(div().text_sm().line_height(px(21.0)).child(self.chat_text(&format!("post-{}", post.id), &post.text, Some(company), theme, cx)))
-                    .when(!checkpoints.is_empty(), |this| this.child(div().mt_2().flex().flex_col().gap_1().children(checkpoints)))
-                    .when(!pictures.is_empty(), |this| this.child(div().mt_2().flex().flex_wrap().gap_2().children(pictures)))
-                    .when(!chips.is_empty(), |this| this.child(div().mt_2().flex().flex_wrap().gap_2().children(chips)))
-                    .children(cards)
-                    .children(self.ask_box(company, post, ix, theme, cx))
-                    // Named nobody: it went to the lead (see `channel::lead`).
-                    .when_some(post.lead.as_ref(), |this, lead| {
-                        let lead = company.profile(lead).map(|fox| fox.name.clone()).unwrap_or_else(|| lead.clone());
-                        this.child(probed(format!("ch-lead-{ix}"), relay_line(&self.ch.select, &format!("lead-{}", post.id), format!("{lead} will hand this out"), arrived, theme, cx)))
-                    })
-                    // Named nobody: it went to every bot in the channel.
-                    .when(post.to_all, |this| {
-                        let names: Vec<String> = post.mentions.iter().map(|id| company.profile(id).map(|fox| fox.name.clone()).unwrap_or_else(|| id.clone())).collect();
-                        this.child(probed(format!("ch-all-{ix}"), relay_line(&self.ch.select, &format!("sent-{}", post.id), format!("Sent to {}", and_list(&names)), arrived, theme, cx)))
-                    })
-                    .children(copy)
-                    .children(footer),
-            )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.ch.thread = Some(root.clone());
-                cx.notify();
-            }));
+        // Yours: the board's end-aligned bubble, what it carries under it, and who it went to.
+        let row = if you {
+            let sent = post.lead.as_ref().map(|lead| {
+                let lead = company.profile(lead).map(|fox| fox.name.clone()).unwrap_or_else(|| lead.clone());
+                format!("{lead} will hand this out")
+            });
+            let sent = sent.or_else(|| {
+                post.to_all.then(|| {
+                    let names: Vec<String> = post.mentions.iter().map(|id| company.profile(id).map(|fox| fox.name.clone()).unwrap_or_else(|| id.clone())).collect();
+                    // Bots that answered in its thread, or are reading it now.
+                    let mut answering: BTreeSet<&str> = data
+                        .map(|data| data.posts.iter().filter(|reply| reply.thread.as_deref() == Some(post.id.as_str()) && company.profile(&reply.by).is_some()).map(|reply| reply.by.as_str()).collect())
+                        .unwrap_or_default();
+                    answering.extend(self.ch.reading.iter().filter(|item| item.thread == post.id).map(|item| item.worker.as_str()));
+                    match answering.len() {
+                        0 => format!("Sent to {}", and_list(&names)),
+                        n => format!("Sent to {} · {n} answering", and_list(&names)),
+                    }
+                })
+            });
+            let line = sent.map(|words| {
+                let mark = icon(crate::tokens::icons::CHECK).size(px(12.0)).text_color(gpui::rgb(0xAAA9AD)).into_any_element();
+                probed(format!("ch-sent-{ix}"), crate::shell::organisms::ai::trace::delivery_line(mark, words, gpui::rgb(0x8E8D91).into()))
+            });
+            let text = div().child(self.chat_text(&format!("post-{}", post.id), &post.text, Some(company), theme, cx)).into_any_element();
+            div()
+                .id(("ch-post", ix))
+                .group(group.clone())
+                .flex()
+                .flex_col()
+                .items_end()
+                .gap(px(6.0))
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .when(open, |this| this.bg(brand::panel_raised()))
+                .child(crate::shell::organisms::ai::trace::bubble(text, None))
+                .when(!pictures.is_empty(), |this| this.child(div().flex().flex_wrap().justify_end().gap_2().children(pictures)))
+                .when(!chips.is_empty(), |this| this.child(div().flex().flex_wrap().justify_end().gap_2().children(chips)))
+                .children(cards)
+                .children(line)
+                .children(footer)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.ch.thread = Some(root.clone());
+                    cx.notify();
+                }))
+        } else {
+            div()
+                .id(("ch-post", ix))
+                .group(group.clone())
+                .flex()
+                .items_start()
+                .gap_3()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .when(open, |this| this.bg(brand::panel_raised()))
+                .child(face)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex()
+                                .items_baseline()
+                                .gap_2()
+                                .child(self.bot_link(format!("ch-name-{ix}"), &post.by, crate::shell::molecules::foxes::LinkLook::Name, div().text_sm().font_weight(FontWeight::SEMIBOLD).child(name), cx))
+                                .when(!you, |this| {
+                                    this.child(div().text_xs().px_1().rounded_sm().border_1().border_color(theme.border).text_color(theme.muted_foreground).child("AI"))
+                                })
+                                .children(session.map(|n| div().text_xs().font_features(crate::tokens::fonts::numeric()).text_color(theme.muted_foreground).child(format!("session {n}"))))
+                                .child(div().text_xs().font_features(crate::tokens::fonts::numeric()).text_color(theme.muted_foreground).child(clock(when)))
+                                .children(pill)
+                                .children(failed),
+                        )
+                        .when(!run_line.is_empty(), |this| this.child(div().mt_1().mb_1().flex().flex_col().children(run_line)))
+                        // Markdown, fenced code with Copy, and @mentions, task ids and links that open.
+                        .child(div().text_sm().line_height(px(21.0)).child(self.chat_text(&format!("post-{}", post.id), &post.text, Some(company), theme, cx)))
+                        .when(!checkpoints.is_empty(), |this| this.child(div().mt_2().flex().flex_col().gap_1().children(checkpoints)))
+                        .when(!pictures.is_empty(), |this| this.child(div().mt_2().flex().flex_wrap().gap_2().children(pictures)))
+                        .when(!chips.is_empty(), |this| this.child(div().mt_2().flex().flex_wrap().gap_2().children(chips)))
+                        .children(cards)
+                        .children(self.ask_box(company, post, ix, theme, cx))
+                        // Named nobody: it went to the lead (see `channel::lead`).
+                        .when_some(post.lead.as_ref(), |this, lead| {
+                            let lead = company.profile(lead).map(|fox| fox.name.clone()).unwrap_or_else(|| lead.clone());
+                            this.child(probed(format!("ch-lead-{ix}"), relay_line(&self.ch.select, &format!("lead-{}", post.id), format!("{lead} will hand this out"), arrived, theme, cx)))
+                        })
+                        // Named nobody: it went to every bot in the channel.
+                        .when(post.to_all, |this| {
+                            let names: Vec<String> = post.mentions.iter().map(|id| company.profile(id).map(|fox| fox.name.clone()).unwrap_or_else(|| id.clone())).collect();
+                            this.child(probed(format!("ch-all-{ix}"), relay_line(&self.ch.select, &format!("sent-{}", post.id), format!("Sent to {}", and_list(&names)), arrived, theme, cx)))
+                        })
+                        .children(copy)
+                        .children(footer),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.ch.thread = Some(root.clone());
+                    cx.notify();
+                }))
+        };
         if !arrived {
             return row.into_any_element();
         }
