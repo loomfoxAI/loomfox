@@ -337,10 +337,50 @@ fn run_in(program: &Path, args: &[String], prompt: &str, path: &str, cwd: &Path,
     let text = reader.join().unwrap_or_default();
     let errors = errors.join().unwrap_or_default();
     if !status.success() {
+        if signed_out(&errors) || signed_out(&text) {
+            return Err(signed_out_line(&agent));
+        }
         let why = errors.lines().chain(text.lines()).map(str::trim).find(|line| !line.is_empty()).unwrap_or("no reason given");
         return Err(format!("{agent} stopped without an answer ({why}). Check it's signed in, then try again."));
     }
     Ok(text)
+}
+
+/// What an agent prints when it has no login to use: Claude Code's "Not logged in · Please run
+/// /login" and "Invalid API key", Codex's 401 and "codex login", and the like.
+fn signed_out(output: &str) -> bool {
+    const SIGNS: [&str; 10] = [
+        "not logged in",
+        "not signed in",
+        "please run /login",
+        "codex login",
+        "invalid api key",
+        "401 unauthorized",
+        "status 401",
+        "authentication_error",
+        "login required",
+        "oauth token has expired",
+    ];
+    let output = output.to_lowercase();
+    SIGNS.iter().any(|sign| output.contains(sign))
+}
+
+/// What [`run`] says when `program`'s agent isn't signed in: its name and how to sign in, by
+/// hand in Terminal (Loomfox never types into an agent or signs in for you).
+pub fn signed_out_line(program: &str) -> String {
+    let (name, how) = match program {
+        "codex" => ("Codex", "Run `codex login` in Terminal".to_string()),
+        "claude" => ("Claude Code", "Run `claude` in Terminal and sign in with /login".to_string()),
+        other => (other, format!("Run `{other}` in Terminal and sign in")),
+    };
+    format!("{name}{SIGNED_OUT} {how}, then Try again.")
+}
+
+const SIGNED_OUT: &str = " isn't signed in.";
+
+/// The error is [`signed_out_line`]'s: it is shown as it is, with Try again.
+pub fn is_signed_out(error: &str) -> bool {
+    error.contains(SIGNED_OUT)
 }
 
 /// Where scratch folders go: under the state folder's `hire/`.
@@ -351,6 +391,34 @@ pub fn scratch_dir(state: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An agent with no login (stubs print what Claude Code and Codex do) is named with the way
+    /// to sign in; another failure keeps its own reason.
+    #[cfg(unix)]
+    #[test]
+    fn a_signed_out_agent_says_how_to_sign_in() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let stub = |name: &str, script: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let path = format!("{}:/usr/bin:/bin", dir.path().display());
+        let scratch = dir.path().join("scratch");
+        let timeout = Duration::from_secs(10);
+        let codex = stub("codex", "echo 'ERROR: unexpected status 401 Unauthorized: Please run `codex login`' >&2; exit 1");
+        let error = run(&codex, &[], "hi", &path, &scratch, timeout).unwrap_err();
+        assert_eq!(error, "Codex isn't signed in. Run `codex login` in Terminal, then Try again.");
+        assert!(is_signed_out(&error));
+        let claude = stub("claude", "echo 'Not logged in · Please run /login'; exit 1");
+        let error = run(&claude, &[], "hi", &path, &scratch, timeout).unwrap_err();
+        assert_eq!(error, "Claude Code isn't signed in. Run `claude` in Terminal and sign in with /login, then Try again.");
+        let broken = stub("codex", "echo 'model not found' >&2; exit 1");
+        let error = run(&broken, &[], "hi", &path, &scratch, timeout).unwrap_err();
+        assert!(error.contains("model not found") && !is_signed_out(&error), "{error}");
+    }
 
     #[test]
     fn a_writer_without_one_shot_calls_is_told_what_to_switch_to() {
@@ -493,7 +561,7 @@ mod tests {
         let path = "/usr/bin:/bin";
         assert_eq!(run(&ok, &[], "hello", path, &scratch, Duration::from_secs(5)).unwrap(), "hello");
         let error = run(&bad, &[], "", path, &scratch, Duration::from_secs(5)).unwrap_err();
-        assert!(error.contains("not signed in"), "{error}");
+        assert!(error.contains("signed in"), "{error}");
         let error = run(&slow, &[], "", path, &scratch, Duration::from_millis(300)).unwrap_err();
         assert!(error.contains("longer"), "{error}");
         assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0, "scratch folders are removed");

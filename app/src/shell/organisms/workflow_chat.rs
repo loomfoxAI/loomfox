@@ -342,7 +342,7 @@ impl Shell {
                             this.direct.dry = false;
                         }
                     },
-                    Err(why) => this.direct.error = Some(format!("{who} couldn't answer that: {}.", why.trim().trim_end_matches('.'))),
+                    Err(why) => this.direct.error = Some(dm_error(&who, &why)),
                 }
                 cx.notify();
             });
@@ -415,7 +415,7 @@ impl Shell {
                     .and_then(|reply| workflow_chat::answer_text(&path, &fox, &reply, written.as_ref()));
                 match read {
                     Ok(turn) => this.direct.turns.push(turn),
-                    Err(why) => this.direct.error = Some(format!("{who} couldn't answer that: {}.", why.trim().trim_end_matches('.'))),
+                    Err(why) => this.direct.error = Some(dm_error(&who, &why)),
                 }
                 cx.notify();
             });
@@ -1028,6 +1028,15 @@ fn strip_mention(text: &str, id: &str, name: &str) -> String {
     out
 }
 
+/// The line under a DM whose answer failed: an agent that isn't signed in says how to sign in
+/// (Try again is beside it); anything else is why it couldn't answer.
+fn dm_error(who: &str, why: &str) -> String {
+    if loomfox_core::hire::is_signed_out(why) {
+        return why.to_string();
+    }
+    format!("{who} couldn't answer that: {}.", why.trim().trim_end_matches('.'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1054,5 +1063,14 @@ mod tests {
     fn short_titles_read_in_capitals() {
         assert_eq!(role_label("ceo"), "CEO");
         assert_eq!(role_label("backend"), "backend");
+    }
+
+    /// A DM answer from an agent that isn't signed in shows how to sign in, as it is; any other
+    /// failure says who couldn't answer and why.
+    #[test]
+    fn a_signed_out_agent_shows_how_to_sign_in() {
+        let line = loomfox_core::hire::signed_out_line("codex");
+        assert_eq!(super::dm_error("Mira", &line), "Codex isn't signed in. Run `codex login` in Terminal, then Try again.");
+        assert_eq!(super::dm_error("Mira", "codex took longer than 600s. Try again."), "Mira couldn't answer that: codex took longer than 600s. Try again.");
     }
 }
