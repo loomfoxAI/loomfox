@@ -1545,17 +1545,18 @@ impl Shell {
             let host = || crate::host::shared().ok_or_else(|| "The session host isn't running".to_string());
             let answered = crate::host::summon::allow_folder(host, &globe, &view, &item, &claude_json)?;
             let name = item.access.as_ref().and_then(|ask| view.foxes().into_iter().find(|fox| fox.id == ask.fox)).map(|fox| fox.name).unwrap_or_default();
+            let folder = folder_words(item.access.as_ref().map(|ask| ask.place.as_str()).unwrap_or_default());
             let mut said: Vec<String> = answered
                 .each
                 .iter()
                 .map(|(_, woken)| match woken {
-                    crate::host::summon::Woken::Started(_) => format!("{name} can work there now and is answering."),
+                    crate::host::summon::Woken::Started(_) => format!("{name} can work in {folder} now and is answering."),
                     crate::host::summon::Woken::Waiting(why) => why.clone(),
                 })
                 .collect();
             said.extend(answered.notes);
             if said.is_empty() {
-                said.push(format!("{name} can work there now."));
+                said.push(format!("{name} can work in {folder} now."));
             }
             Ok::<_, String>(said.join(" "))
         });
@@ -1563,10 +1564,7 @@ impl Shell {
             let result = job.await;
             let _ = this.update(cx, |this, cx| {
                 match result {
-                    Ok(said) => {
-                        this.bar.notice = Some(("Folder allowed".to_string(), said));
-                        this.bar.notice_link = None;
-                    },
+                    Ok(said) => this.flash(said, cx),
                     Err(error) => this.co.error = Some(error),
                 }
                 this.reload(cx);
@@ -2131,10 +2129,26 @@ pub(in crate::shell) fn unread_badge(n: usize, probe: String, cx: &App) -> Optio
     (n > 0).then(|| crate::shell::pages::onboarding::probed(probe.clone(), ticking_badge(&probe, n, cx)))
 }
 
+/// The folder an access ask is about, in words: "#contribution’s folder", else "that folder".
+pub(in crate::shell) fn folder_words(place: &str) -> String {
+    match place.trim() {
+        "" => "that folder".to_string(),
+        place => format!("{place}\u{2019}s folder"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::data::{CompanyView, FoxView};
-    use super::Page;
+    use super::{Page, folder_words};
+
+    /// The confirmation names the folder it is about, not "there".
+    #[test]
+    fn an_allowed_folder_is_named() {
+        assert_eq!(folder_words("#contribution"), "#contribution\u{2019}s folder");
+        assert_eq!(folder_words("shop-site"), "shop-site\u{2019}s folder");
+        assert_eq!(folder_words("  "), "that folder");
+    }
 
     #[test]
     fn a_saved_page_comes_back_and_a_gone_one_is_home() {
