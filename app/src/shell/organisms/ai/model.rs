@@ -295,6 +295,24 @@ impl Action {
     }
 }
 
+/// The newest rating of the answer at `answer` among `events` (oldest first): a `rated` line's
+/// detail is "good <ts> [session]", "bad …" or "cleared …"; cleared is none.
+pub(in crate::shell) fn rating<'a>(events: impl DoubleEndedIterator<Item = &'a loomfox_core::activity::Event>, answer: &str) -> Option<bool> {
+    let word = events.rev().find_map(|event| {
+        if event.verb != loomfox_core::activity::verb::RATED {
+            return None;
+        }
+        let mut words = event.detail.as_deref()?.split_whitespace();
+        let (word, ts) = (words.next()?, words.next()?);
+        (ts == answer).then_some(word)
+    })?;
+    match word {
+        "good" => Some(true),
+        "bad" => Some(false),
+        _ => None,
+    }
+}
+
 /// The commits a turn's own `git commit` calls made, oldest first: (short sha, subject).
 pub(in crate::shell) fn checkpoints<'a>(items: impl IntoIterator<Item = &'a Item>) -> Vec<(String, String)> {
     items

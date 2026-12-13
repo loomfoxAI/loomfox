@@ -1,6 +1,7 @@
 //! A bot's turn, after hyuskui's AI Elements: [`model`] works out what a turn shows from its run's
-//! records, [`trace`] draws the pieces, [`task_chat`] puts a task's thread together.
+//! records, [`trace`] draws the pieces, [`task_chat`] puts a task's thread together, [`dm`] a direct message conversation.
 
+pub(in crate::shell) mod dm;
 pub(in crate::shell) mod model;
 pub(in crate::shell) mod task_chat;
 pub(in crate::shell) mod trace;

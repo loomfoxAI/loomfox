@@ -50,13 +50,15 @@ pub mod verb {
     pub const REPORTS_TO: &str = "reports_to";
     /// You marked a bot's answer on a task (`task`, `fox`: the bot, `detail`: "good <ts>
     /// <session>", "bad …" or "cleared …", `ts` the answer's in the task's chat, `session` the
-    /// id of the session that gave it, when it came from one).
+    /// id of the session that gave it, when it came from one). For an answer in a direct
+    /// message: no `task`, `fox` the bot, `ts` the answer's in the conversation.
     pub const RATED: &str = "rated";
     /// You reset a task's worktree to a commit its bot made (`task`, `fox`: the bot, `detail`:
     /// [`crate::checkpoint::Saved::detail`]).
     pub const RESTORED: &str = "restored";
     /// You sent your message on a task again with Retry (`task`, `detail`: the time of the
-    /// message it sent, as the task's chat has it).
+    /// message it sent, as the task's chat has it). In a direct message: no `task`, `fox` the
+    /// bot, `detail` the time of the message it sent there.
     pub const RETRIED: &str = "retried";
     /// You took a restore back (`task`, `detail`: the same as its `restored` line's).
     pub const UNRESTORED: &str = "unrestored";

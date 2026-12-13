@@ -61,22 +61,9 @@ enum Entry {
     Ask(usize),
 }
 
-/// A rating's activity detail: "good <ts> <session>", "bad …" or "cleared …", `ts` the answer's
-/// (the session's id may be missing). The newest for that answer counts; cleared is none.
+/// The newest rating of the answer at `answer` among task `task`'s `rated` lines.
 fn rated(events: &[activity::Event], task: &str, answer: &str) -> Option<bool> {
-    let last = events.iter().rev().find_map(|event| {
-        if event.verb != verb::RATED || event.task.as_deref() != Some(task) {
-            return None;
-        }
-        let mut words = event.detail.as_deref()?.split_whitespace();
-        let (word, ts) = (words.next()?, words.next()?);
-        (ts == answer).then_some(word)
-    })?;
-    match last {
-        "good" => Some(true),
-        "bad" => Some(false),
-        _ => None,
-    }
+    model::rating(events.iter().filter(|event| event.task.as_deref() == Some(task)), answer)
 }
 
 /// Whether your message at `ts` was sent again with Retry (a `retried` line names it).
@@ -261,7 +248,7 @@ impl Shell {
 
     /// A bot message: its head, then what it holds indented to its name. It is the hover group
     /// that shows an earlier answer's actions row.
-    fn bot_message(&self, key: &str, head: AnyElement, body: Vec<AnyElement>) -> AnyElement {
+    pub(in crate::shell) fn bot_message(&self, key: &str, head: AnyElement, body: Vec<AnyElement>) -> AnyElement {
         probed(
             key.to_string(),
             div()
