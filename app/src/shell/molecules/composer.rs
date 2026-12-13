@@ -131,6 +131,33 @@ pub(in crate::shell) fn chips(id: &str, files: &[PathBuf], theme: &Theme, open: 
     chips_row(files.iter().enumerate().map(|(ix, file)| chip(format!("{id}-file-{ix}"), file, theme, open(ix), remove(ix))).collect())
 }
 
+/// The files a sent message came with: pictures as pictures, other files as chips, each
+/// showing the file in its folder when clicked.
+pub(in crate::shell) fn message_files(id: &str, files: &[PathBuf], theme: &Theme) -> Option<AnyElement> {
+    (!files.is_empty()).then(|| {
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .mt_1()
+            .children(files.iter().enumerate().map(|(k, path)| {
+                let key = format!("{id}-file-{k}");
+                let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+                let reveal = path.clone();
+                let tile = if is_image(path) {
+                    div().w(px(160.0)).h(px(120.0)).rounded_lg().overflow_hidden().border_1().border_color(theme.border).child(gpui::img(path.clone()).size_full().object_fit(gpui::ObjectFit::Cover))
+                } else {
+                    div().px_2().py_0p5().rounded_md().border_1().border_color(theme.border).bg(brand::panel_raised()).text_xs().child(name)
+                };
+                probed(
+                    key.clone(),
+                    div().id(SharedString::from(key)).cursor_pointer().child(tile).on_click(move |_, _, _| crate::shell::organisms::projects::reveal(&reveal)),
+                )
+            }))
+            .into_any_element()
+    })
+}
+
 /// The send circle: 32px in the app's orange, dimmed while there is nothing to send.
 pub(in crate::shell) fn send_circle(id: &'static str, enabled: bool, on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> AnyElement {
     probed(
@@ -426,5 +453,47 @@ mod tests {
         assert!(context_pill("tp", &known, "Mira's Claude Code session for OPN-1.".into(), &theme).is_some());
         let unknown = ContextUse { window: None, ..known };
         assert!(context_pill("tp", &unknown, String::new(), &theme).is_none());
+    }
+
+    /// A window holding only the + menu, open or closed as its own state says.
+    struct Attaching {
+        open: bool,
+    }
+
+    impl gpui::Render for Attaching {
+        fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+            let this = cx.entity().downgrade();
+            let noop: Handler = Rc::new(|_, _| {});
+            div().size_full().p_4().pt(px(300.0)).child(attach_menu(
+                "test",
+                self.open,
+                &Theme::dark(),
+                move |open, _, cx| {
+                    let open = *open;
+                    let _ = this.update(cx, |this, cx| {
+                        this.open = open;
+                        cx.notify();
+                    });
+                },
+                noop.clone(),
+                noop,
+                None,
+            ))
+        }
+    }
+
+    /// Esc closes the + menu when focus is still on the + that was clicked (the menu panel takes
+    /// focus only a couple of frames after it opens).
+    #[gpui::test]
+    fn escape_closes_the_attach_menu(cx: &mut gpui::TestAppContext) {
+        cx.update(crate::tokens::theme::init);
+        let (view, cx) = cx.add_window_view(|_, _| Attaching { open: false });
+        cx.run_until_parked();
+        cx.simulate_click(gpui::point(px(32.0), px(316.0)), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, _| view.open), "a click on + opens the menu");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(!view.read_with(cx, |view, _| view.open), "Esc closes it");
     }
 }

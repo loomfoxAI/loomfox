@@ -448,7 +448,7 @@ mod tests {
         }
 
         fn wait_for(what: &str, done: impl Fn() -> bool) {
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + Duration::from_secs(30);
             while !done() {
                 assert!(Instant::now() < deadline, "timed out waiting for {what}");
                 std::thread::sleep(Duration::from_millis(20));
@@ -738,23 +738,30 @@ mod tests {
         }
 
         #[test]
-        fn a_trust_prompt_drawn_in_pieces_after_much_output_is_seen_soon() {
+        fn a_trust_prompt_drawn_in_pieces_after_much_output_is_seen() {
             let (tmp, dir) = host();
             let app = connect(&dir);
             let record = tmp.path().join("s.jsonl");
             std::fs::write(&record, "").unwrap();
             // 3 MB first (more than the saved 2 MB), then the prompt over three reads.
-            let script = "yes 'compiling foo \x1b[32mok\x1b[0m' | head -c 3000000; \
+            // It stays alive until the test has seen the prompt: a fixed sleep let a slow reader
+            // (a loaded machine) lose the session before it had read the prompt.
+            let seen = tmp.path().join("seen");
+            let script = format!(
+                "yes 'compiling foo \x1b[32mok\x1b[0m' | head -c 3000000; \
                 printf '\x1b[2J Quick safety check\r\n \x1b[36m❯\x1b[0m 1. Yes,'; sleep 0.3; \
-                printf '\x1b[1C I\x1b[1Ctrust'; sleep 0.3; printf ' this\x1b[3;5Hfolder\r\n'; sleep 5";
-            let (spec, meta) = sh(script, json!({ "session": record.to_string_lossy() }));
-            let started = Instant::now();
+                printf '\x1b[1C I\x1b[1Ctrust'; sleep 0.3; printf ' this\x1b[3;5Hfolder\r\n'; \
+                while [ ! -e '{}' ]; do sleep 0.05; done",
+                seen.display()
+            );
+            let (spec, meta) = sh(&script, json!({ "session": record.to_string_lossy() }));
             app.spawn(&spec, GridSize::default(), meta).unwrap();
+            // That it is seen at all; how much each read scans is pinned without a clock by
+            // server::tests (the window is the new bytes and a short tail, whatever was saved).
             wait_for("Needs you for the trust prompt", || {
                 std::fs::read_to_string(&record).unwrap_or_default().contains(server::TRUST_DETAIL)
             });
-            // Scanning the whole saved output after every read took over 8 s here.
-            assert!(started.elapsed() < Duration::from_secs(4), "seen after {:?}", started.elapsed());
+            std::fs::write(&seen, "").unwrap();
         }
 
         #[test]

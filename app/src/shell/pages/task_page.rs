@@ -1901,11 +1901,36 @@ impl Shell {
         cx.notify();
     }
 
-    /// For screenshots: holds the files at `paths` (separated like PATH) in the chat box, as
-    /// picking them with + would.
+    /// The screenshot harness: types `text` into the box of the page shown (a task's chat, a DM,
+    /// a channel, the notes) and holds `files` there, as typing and + would. Nothing is sent.
     #[cfg(feature = "screenshot")]
-    pub(crate) fn screenshot_task_files(&mut self, paths: &str, cx: &mut Context<Self>) {
-        self.hold_files(std::env::split_paths(paths).filter(|path| !path.as_os_str().is_empty()).collect(), cx);
+    pub(crate) fn screenshot_composer(&mut self, text: Option<&str>, files: Option<&str>, cx: &mut Context<Self>) {
+        use crate::shell::templates::companies::Page;
+        let paths: Vec<PathBuf> = files.map(|paths| std::env::split_paths(paths).filter(|path| !path.as_os_str().is_empty()).collect()).unwrap_or_default();
+        let input = match &self.co.page {
+            Page::Task => {
+                self.hold_files(paths, cx);
+                self.tp.reply.clone()
+            },
+            Page::Direct(_) => {
+                self.direct.input.files.extend(paths);
+                self.direct.input.text.clone()
+            },
+            Page::Reply(id) => {
+                let id = id.clone();
+                let who = self.current_company().and_then(|company| Self::mail_by_id(company, &id)).map(crate::shell::templates::companies::mail_sender).unwrap_or_else(|| "them".into());
+                self.rp.files.extend(paths);
+                self.reply_input(&id, &who, cx)
+            },
+            _ => {
+                self.ch.files.extend(paths);
+                self.ch.composer.clone()
+            },
+        };
+        if let Some(text) = text {
+            input.update(cx, |input, cx| input.prefill(text.to_string(), cx));
+        }
+        cx.notify();
     }
 
     /// The reply box: who it goes to, the hint, Send.
