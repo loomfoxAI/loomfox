@@ -163,14 +163,7 @@ fn start_wake(
     let first = summon::trust_line(claude_json, company, &wake.project, &wake.fox, &spec)?;
     spec.args.splice(0..0, first);
     // Going on with the bot's last conversation on the task, where its agent can resume one.
-    if let Some(conversation) = wake.resume.as_deref().filter(|id| !id.is_empty()) {
-        match spec.caps.resume {
-            loomfox_core::agents::Resume::Flag(word) | loomfox_core::agents::Resume::Subcommand(word) => {
-                spec.args.splice(0..0, [word.to_string(), conversation.to_string()]);
-            },
-            loomfox_core::agents::Resume::None => {},
-        }
-    }
+    resume_conversation(&mut spec, wake.resume.as_deref());
     let host = connect()?;
     summon::start(&host, company, spec, Start {
         project: &wake.project,
@@ -184,6 +177,22 @@ fn start_wake(
         post: None,
         claude_json,
     })
+}
+
+/// Puts the agent's resume arguments first, for a conversation id that is a plain token: any
+/// other id (it comes from session files and hook data) starts fresh, never reaches argv.
+fn resume_conversation(spec: &mut AgentSpec, conversation: Option<&str>) {
+    let Some(conversation) = conversation.filter(|id| !id.is_empty()) else { return };
+    if !loomfox_core::agents::valid_conversation_id(conversation) {
+        eprintln!("loomfox: starting fresh: the conversation id isn't a plain token");
+        return;
+    }
+    match spec.caps.resume {
+        loomfox_core::agents::Resume::Flag(word) | loomfox_core::agents::Resume::Subcommand(word) => {
+            spec.args.splice(0..0, [word.to_string(), conversation.to_string()]);
+        },
+        loomfox_core::agents::Resume::None => {},
+    }
 }
 
 #[cfg(test)]
@@ -381,5 +390,18 @@ mod tests {
         assert_eq!(decided.not_started.as_deref(), Some("Reed needs your OK to work in this channel's folder; the message waits for their next run"));
         assert_eq!(std::fs::read_to_string(&claude_json).unwrap(), "{\"numStartups\": 3}");
         assert_eq!(mail::waiting(&company.path, &Mailbox::Worker("reed".into())).len(), 1, "the decision waits in Reed's mail");
+    }
+
+    #[test]
+    fn a_resume_id_that_is_not_a_plain_token_starts_fresh() {
+        let claude = loomfox_agents::catalog::builtins().into_iter().find(|spec| spec.id == "claude").unwrap();
+        let mut good = claude.clone();
+        resume_conversation(&mut good, Some("47ce54bd-0000-4000-8000-000000000001"));
+        assert_eq!(good.args[..2], ["--resume".to_string(), "47ce54bd-0000-4000-8000-000000000001".to_string()]);
+        for bad in ["--dangerously-skip-permissions", "-x", "a b", "a;rm", "$(id)", "a\nb", "ü"] {
+            let mut spec = claude.clone();
+            resume_conversation(&mut spec, Some(bad));
+            assert_eq!(spec.args, claude.args, "{bad:?} must not reach argv");
+        }
     }
 }

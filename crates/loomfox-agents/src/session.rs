@@ -137,6 +137,10 @@ pub fn latest_status(records: &[Record]) -> Option<SessionStatus> {
 /// start: chosen then, or given as `--session-id` in its arguments or command line (files from
 /// before the start kept it).
 pub fn conversation(records: &[Record]) -> Option<String> {
+    newest_conversation(records).filter(|id| loomfox_core::agents::valid_conversation_id(id))
+}
+
+fn newest_conversation(records: &[Record]) -> Option<String> {
     for record in records.iter().rev() {
         match &record.event {
             SessionEvent::Conversation { id } => return Some(id.clone()),

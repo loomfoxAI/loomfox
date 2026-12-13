@@ -468,9 +468,11 @@ pub fn read_session(file: &Path, project: &str) -> Option<Session> {
                 session.agent = str_of("agent").unwrap_or_default();
                 session.task = str_of("task");
                 session.worktree = str_of("worktree").map(PathBuf::from);
-                session.conversation = str_of("conversation");
+                session.conversation = str_of("conversation").filter(|id| crate::agents::valid_conversation_id(id));
             },
-            Some("conversation") => session.conversation = str_of("id").or(session.conversation.take()),
+            Some("conversation") => {
+                session.conversation = str_of("id").filter(|id| crate::agents::valid_conversation_id(id)).or(session.conversation.take());
+            },
             Some("status") => {
                 let before = session.status.take();
                 session.status = str_of("status");

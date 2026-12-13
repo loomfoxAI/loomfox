@@ -126,8 +126,6 @@ pub struct HomeView {
     /// Mail to you not yet read, oldest first, and the latest read, newest first.
     pub mail: Vec<loomfox_core::mail::Mail>,
     pub read_mail: Vec<loomfox_core::mail::Mail>,
-    /// The latest lines of the task chats, newest first.
-    pub chats: Vec<ChatLine>,
     /// Runs whose memory changes clash with another's, waiting for you to settle.
     pub conflicts: Vec<loomfox_core::dispatch::Run>,
     /// When each bot last took a browser step, in seconds.
@@ -136,45 +134,11 @@ pub struct HomeView {
     pub runs_today: HashMap<String, DayRuns>,
 }
 
-/// A line from a task's chat (`tasks/{stem}.chat.jsonl`), for the Inbox's Messages.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ChatLine {
-    pub project: String,
-    /// The task file's stem (`3-fix-auth`).
-    pub task: String,
-    pub at: String,
-    /// A worker id, or GOD.
-    pub by: String,
-    pub text: String,
-}
-
 /// How many of the latest activity events the top bar's notifications read.
 const FEED_EVENTS: usize = 120;
 
 /// How many read messages and chat lines the Inbox's Messages shows.
 const MESSAGES_SHOWN: usize = 60;
-
-/// The task chats' latest lines, newest first.
-fn chat_lines(company: &std::path::Path) -> Vec<ChatLine> {
-    let mut lines = Vec::new();
-    let projects = loomfox_core::Company::open(company).map(|view| view.projects()).unwrap_or_default();
-    for project in projects {
-        let (project, path) = (project.id, project.path);
-        for entry in loomfox_core::list_dir(&path.join("tasks")) {
-            let file = entry.path.clone();
-            let Some(name) = file.file_name().and_then(|name| name.to_str()) else { continue };
-            let Some(stem) = name.strip_suffix(".chat.jsonl") else { continue };
-            for line in loomfox_core::read_regular(&file).unwrap_or_default().lines() {
-                if let Ok(message) = serde_json::from_str::<loomfox_core::task::Message>(line) {
-                    lines.push(ChatLine { project: project.clone(), task: stem.to_string(), at: message.ts, by: message.by, text: message.text });
-                }
-            }
-        }
-    }
-    lines.sort_by(|a, b| b.at.cmp(&a.at));
-    lines.truncate(MESSAGES_SHOWN);
-    lines
-}
 
 /// A run woken by a channel's post, once it ended: what its summary card says.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1329,7 +1293,6 @@ fn home(
             read.truncate(MESSAGES_SHOWN);
             read
         },
-        chats: chat_lines(company),
         conflicts: loomfox_core::Company::open(company).map(|view| loomfox_core::dispatch::conflicts(&view)).unwrap_or_default(),
         browsing: loomfox_core::browser::last_steps(company),
         runs_today: runs_today(&sessions, &by_session, now),

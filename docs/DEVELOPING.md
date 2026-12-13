@@ -1299,7 +1299,7 @@ The screenshot run also understands these variables:
 - `LOOMFOX_SCREENSHOT_AGENTS=1` opens Agent settings.
 - `LOOMFOX_SCREENSHOT_SKILLS=<fox id>` opens that fox's Skills & memories sheet (`ss-…` names).
 - `LOOMFOX_SCREENSHOT_OPEN=<path>` opens a file as Files does.
-- `LOOMFOX_SCREENSHOT_PAGE=<page>` opens a Companies page: `inbox`, `approval:<n>` (approval n’s page), `workers`, `org`, `workflows`,
+- `LOOMFOX_SCREENSHOT_PAGE=<page>` opens a Companies page: `inbox` (Needs you; `inbox:<row>` selects the nth row, 0 first, `inbox:history` opens History, and `LOOMFOX_SCREENSHOT_COMPOSE` types into the selected question's answer box), `approval:<n>` (approval n’s page), `workers`, `org`, `workflows`,
   `skills`, `connectors`, `spend`, `storefront`, `discovery`, `activity`, `tasks[:<spec>]` (the Tasks page; the spec is comma-separated `list`, `bot`, `project`, `goal`, `mine`, `needs`, `hidden`, `done`, `project=<id>`, `bot=<id>`, `pick=<id>`, `focus=<id>`), `task:<id>`, `task-activity:<id>`, `task-related:<id>`, `task-browser:<id>` (that tab), or `project:<n>` (the
   nth shown project's page, 0 first; `project:<n>:bots` opens its Bots tab, likewise `tasks`,
   `runs` and `spend`), `channel:<name>`, `notes`, `direct:<worker id>`, `new-channel` (Home
@@ -1390,6 +1390,16 @@ address and title).
   version with the dark palette edited.
 
 ## Stubbed and known gaps
+
+- **Needs you page** (`shell/pages/needs_you.rs`): Open lists what holds work under "Waiting on
+  you" (approvals, access, questions; oldest first) and replies under "Replies to read"; the
+  sidebar badge counts only the first group (the bell, menu bar, fox menu and Home still count
+  every item). History holds decided approvals and read replies. J/K select, ↵ opens the full
+  page, ⌘↵ runs the main action, E marks a reply read (`mail::mark_read` moves it to `cur/`, so it
+  persists). Under 1100 px wide there is no preview pane and selecting opens the full page. Gaps:
+  option cards show only each option's label (questions carry no descriptions), Access has no
+  Undo line (no Settings access list exists yet) and no separate Deny (only Allow / Not now),
+  and "Let <bot> choose" sends a fixed line back to the asking session.
 
 - **Task panel edits in History**: core logs only status and assignee changes, so Reviewer,
   Goal, Labels, Waiting on and Agent edits don't show in the task's History.

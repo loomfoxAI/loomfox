@@ -283,7 +283,7 @@ impl Shell {
     }
 
     /// The bot a message is from (by its run, else its box), when it is a bot of the company.
-    fn mail_bot<'a>(company: &'a CompanyView, mail: &Mail) -> Option<&'a crate::data::FoxView> {
+    pub(in crate::shell) fn mail_bot<'a>(company: &'a CompanyView, mail: &Mail) -> Option<&'a crate::data::FoxView> {
         let id = match mail.from.strip_prefix("dispatch:").and_then(|n| n.parse::<u32>().ok()) {
             Some(n) => company.home.dispatches.iter().find(|run| run.n == n).and_then(|run| run.worker.clone()),
             None => mail.from.strip_prefix("worker:").map(str::to_string),
@@ -299,7 +299,7 @@ impl Shell {
     }
 
     /// The composer for message `id`, made fresh when it was another's.
-    fn reply_input(&mut self, id: &str, who: &str, cx: &mut Context<Self>) -> Entity<TextInput> {
+    pub(in crate::shell) fn reply_input(&mut self, id: &str, who: &str, cx: &mut Context<Self>) -> Entity<TextInput> {
         if let Some((at, input)) = &self.rp.input
             && at == id
         {

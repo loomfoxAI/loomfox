@@ -184,6 +184,13 @@ pub enum Effort {
     None,
 }
 
+/// Whether `id` may go into an agent's argv as a conversation id: a UUID or a short token of
+/// `[A-Za-z0-9_-]`, at most 128 characters, never starting with `-` (it would read as a flag).
+/// Ids come from session files and agent hook data, so nothing else is passed through.
+pub fn valid_conversation_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 128 && !id.starts_with('-') && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
 /// How an agent resumes a conversation by its id. Only what its own `--help` or docs say.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Resume {
@@ -395,6 +402,17 @@ pub fn agent_id(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn conversation_ids_are_plain_tokens() {
+        assert!(super::valid_conversation_id("47ce54bd-0000-4000-8000-000000000001"));
+        assert!(super::valid_conversation_id("thread_1-a"));
+        assert!(super::valid_conversation_id(&"a".repeat(128)));
+        assert!(!super::valid_conversation_id(&"a".repeat(129)));
+        for bad in ["", "-r", "--resume", "a b", "a;b", "a&&b", "$(id)", "`id`", "a'b", "a\"b", "a/b", "a=b", "a\nb", "ü"] {
+            assert!(!super::valid_conversation_id(bad), "{bad:?}");
+        }
+    }
+
     use super::*;
 
     #[test]
