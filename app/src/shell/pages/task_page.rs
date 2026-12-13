@@ -374,6 +374,17 @@ fn state_event(event: &str, worker: &str, detail: Option<&str>) -> Option<(Glyph
     })
 }
 
+/// A run card's second line: who ran it, how long (to the end of its last turn), its tokens
+/// and its cost, from the company's usage lines.
+fn run_meta(who: &str, run: &loomfox_core::usage::Run) -> String {
+    let cost = run.usd.map(dollars).unwrap_or_else(|| "—".into());
+    let toks = match (run.input, run.output) {
+        (Some(input), Some(output)) => format!("{} tokens", tokens(input + output + run.cached.unwrap_or(0))),
+        _ => "— tokens".into(),
+    };
+    format!("{who} · {} · {toks} · {cost}", duration(run.session.ran_for()))
+}
+
 /// Whether `session` handed its task in: its bot moved the task to review (or done) while it ran,
 /// and its turn ended cleanly after (its last word isn't working, asking or failed). Such a run
 /// is Done, not Stopped, whatever happened to its program after (closed, or lost with the host
@@ -2002,11 +2013,6 @@ impl Shell {
                 ));
                 continue;
             }
-            let cost = item.usd.map(dollars).unwrap_or_else(|| "—".into());
-            let toks = match (item.input, item.output) {
-                (Some(input), Some(output)) => format!("{} tokens", tokens(input + output + item.cached.unwrap_or(0))),
-                _ => "— tokens".into(),
-            };
             let summary = run_title(session.detail.as_deref(), &data.task.title);
             let target = run_target(session);
             items.push((
@@ -2024,10 +2030,7 @@ impl Shell {
                             .flex_1()
                             .min_w_0()
                             .child(div().text_sm().truncate().child(format!("Run {} · {summary}", n + 1)))
-                            .child(div().text_xs().font_features(crate::tokens::fonts::numeric()).text_color(theme.muted_foreground).child(format!(
-                                "{who} · {} · {toks} · {cost}",
-                                duration(session.last.saturating_sub(session.started))
-                            ))),
+                            .child(div().text_xs().font_features(crate::tokens::fonts::numeric()).text_color(theme.muted_foreground).child(run_meta(&who, item))),
                     )
                     .child({
                         // As the Activity tab says it: a run still open (one woken to answer
@@ -2439,7 +2442,7 @@ impl Shell {
         let input = known(runs.iter().map(|run| run.input).collect());
         let output = known(runs.iter().map(|run| run.output).collect());
         let cached = known(runs.iter().map(|run| run.cached).collect());
-        let runtime: u64 = runs.iter().map(|run| run.session.last.saturating_sub(run.session.started)).sum();
+        let runtime: u64 = runs.iter().map(|run| run.session.ran_for()).sum();
         let all: Vec<Run> = runs.iter().chain(data.child_runs.iter()).cloned().collect();
         let stat = |label: &str, value: String, line: String, first: bool| {
             div()
@@ -2503,7 +2506,7 @@ impl Shell {
             };
             let status = glyph_badge(glyph, word, format!("tp-run-{n}"), theme, cx);
             let cost = run.usd.map(dollars).unwrap_or_else(|| "—".into());
-            let length = if running { now.saturating_sub(session.started) } else { session.last.saturating_sub(session.started) };
+            let length = if running { now.saturating_sub(session.started) } else { session.ran_for() };
             let stop = running.then(|| company.home.runs.iter().find(|live| live.file == session.file).cloned()).flatten();
             let target = run_target(session);
             // Run n, what it did · its agent, how it ended, how long, what it cost, then Stop
@@ -3331,7 +3334,7 @@ impl Shell {
             .child(prop("Blocking", link_chips(blocking_ids, "tp-link-blocking")))
             .when(!sub_ids.is_empty(), |this| this.child(prop("Sub-tasks", link_chips(sub_ids, "tp-link-sub"))));
         let per_task = data.bot.as_ref().and_then(|bot| bot.per_task_usd);
-        let runtime: u64 = data.runs.iter().map(|run| run.session.last.saturating_sub(run.session.started)).sum();
+        let runtime: u64 = data.runs.iter().map(|run| run.session.ran_for()).sum();
 
         let spent: Option<f64> = if data.runs.is_empty() { None } else { data.runs.iter().try_fold(0.0, |sum, run| run.usd.map(|usd| sum + usd)) };
         let fox = task.fox.as_deref().and_then(|id| company.profile(id));
@@ -4798,6 +4801,32 @@ mod tests {
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
         (dir, session, events)
+    }
+
+    /// The user's OPN-2 card read "46s · 415k tokens · $0.42": its run's usage line (copied from
+    /// the real one) and its turn's end, even after the host went and it was resumed at its prompt.
+    #[test]
+    fn a_run_card_shows_its_real_time_tokens_and_cost() {
+        let dir = tempfile::tempdir().unwrap();
+        let company = dir.path();
+        let sessions = company.join("projects/forge/sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::create_dir_all(company.join("usage")).unwrap();
+        let log = r#"{"ts":"2026-12-12T23:40:46Z","event":"start","session":"2026-12-12-234046-f7ae69","agent":"claude","fox":"nadia","project":"forge","task":"2"}
+{"ts":"2026-12-12T23:40:46Z","event":"status","status":"working","detail":"UserPromptSubmit"}
+{"ts":"2026-12-12T23:41:32Z","event":"status","status":"ready","detail":"Stop"}
+{"ts":"2026-12-12T23:50:36Z","event":"status","status":"idle","detail":"SessionEnd"}
+{"ts":"2026-12-12T23:50:37Z","event":"exit","code":null,"how":"host_lost"}
+{"ts":"2026-12-12T23:50:38Z","event":"resumed","restored":true}
+{"ts":"2026-12-12T23:50:38Z","event":"status","status":"idle","detail":"Recovered"}
+{"ts":"2026-12-13T00:08:52Z","event":"exit","code":null,"how":"host_lost"}
+"#;
+        std::fs::write(sessions.join("2026-12-12-234046-f7ae69.jsonl"), log).unwrap();
+        let usage = r#"{"fox":"nadia","session":"2026-12-12-234046-f7ae69","project":"forge","agent":"claude","model":"claude-opus-5-5","day":12,"input":14,"output":3687,"cache_write":34372,"cache_read":376445,"usd":0.4241}"#;
+        std::fs::write(company.join("usage/2026-12.jsonl"), format!("{usage}\n")).unwrap();
+        let runs = loomfox_core::usage::task_runs(company, "forge", "2");
+        assert_eq!(runs.len(), 1);
+        assert_eq!(run_meta("Nadia", &runs[0]), "Nadia · 46s · 415k tokens · $0.42");
     }
 
     /// The bug: OPN-2's Chat said "Interrupted · Nadia's run was cut off mid-work" and its run
