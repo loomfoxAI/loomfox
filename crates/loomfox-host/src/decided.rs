@@ -167,7 +167,7 @@ fn start_wake(
         project: &wake.project,
         worker: &wake.fox,
         prompt: wake.prompt.clone(),
-        task: None,
+        task: wake.task.as_ref(),
         by: Some(loomfox_core::fox::GOD.to_string()),
         goal: wake.goal,
         channel: wake.channel.as_deref(),

@@ -57,6 +57,9 @@ pub struct Wake {
     pub prompt: String,
     pub channel: Option<String>,
     pub goal: Option<u32>,
+    /// The task it is woken about, started (the run works in its folder and is one of its
+    /// sessions). Waking never moves the task.
+    pub task: Option<Task>,
 }
 
 /// What [`follow_up`] did, and what is left for the session host.
@@ -131,7 +134,7 @@ pub fn follow_up(company: &Company, item: &Approval, live: Live) -> Result<Follo
                     let prompt = format!(
                         "{text}\n\nThis is the user's decision on what you asked; the same message is in your mail. Do what follows from it."
                     );
-                    wake = Some(Wake { fox, project, prompt, channel, goal });
+                    wake = Some(Wake { fox, project, prompt, channel, goal, task: None });
                 },
                 None => {
                     item = approval::set_not_started(&item, Some("There is no project or channel to wake them in; they read it at their next run"))?;
@@ -189,7 +192,7 @@ fn reach(company: &Company, posted: &[(Mailbox, mail::Mail)], about: Option<&App
     match place {
         Some((project, channel, goal)) => {
             let prompt = format!("{text}\n\nThe same message is in your mail. Read it and do what follows from it.");
-            out.wake = Some(Wake { fox, project, prompt, channel, goal });
+            out.wake = Some(Wake { fox, project, prompt, channel, goal, task: None });
         },
         None => out.why = Some("there is no project or channel to wake them in".into()),
     }
@@ -256,6 +259,56 @@ pub fn reply_from_you(company: &Company, id: &str, text: &str, live: Live) -> Re
     let about = approval::about_mail(&approvals, &original).map(|(item, _)| item);
     let what = if original.subject.trim().is_empty() { String::new() } else { format!(" \"{}\"", original.subject.trim()) };
     Ok(reach(company, &posted, about, from.as_ref(), &format!("The user replied to your message{what}: {text}")))
+}
+
+/// How a bot answers you in a task's chat: `loomfox task say`, which puts its answer there.
+pub fn task_say_line(project: &Project, id: &str) -> String {
+    format!("loomfox task say {id} --project {} \"<your answer>\"", project.id)
+}
+
+/// Your message in task `task`'s chat, for the bot that has it: kept in the chat (as
+/// [`task::post`] keeps it) and mailed to the bot the way `loomfox send` mails it (to its live
+/// run, typed in where it sits idle or read when its turn ends; else held in its box for a run
+/// woken with it, in the task's folder, linked to the task). The bot answers in the chat with
+/// [`task_say_line`]. Nothing moves the task: a task in review stays in review. Returns what
+/// reaches the bot; with nobody on the task, only the chat has it.
+pub fn task_message(company: &Company, project: &Project, task: &Task, text: &str, live: Live) -> Result<Reach, String> {
+    let text = text.trim();
+    task::post(project, task, GOD, text)?;
+    let Some(fox) = task.fox.clone().filter(|fox| company.foxes().iter().any(|each| each.id == *fox)) else {
+        return Ok(Reach { why: Some("nobody has the task".into()), ..Reach::default() });
+    };
+    let id = task.id.clone().unwrap_or_else(|| task.key.clone());
+    let body = format!(
+        "The user wrote in the chat of task {id} (\"{}\"): {text}\n\nAnswer them in the task's chat with: {}. Only answer: don't move the task or change its work unless they ask you to.",
+        task.title,
+        task_say_line(project, &id)
+    );
+    let message = Message {
+        to: &format!("worker:{fox}"),
+        kind: mail::Kind::Message,
+        subject: format!("Task {id}: {}", task.title),
+        body: body.clone(),
+        reply_to: None,
+        task: Some(id.clone()),
+        interrupt: false,
+    };
+    let Sent::Posted(posted) = orchestrate::send(company, &Sender::You, message, live)? else {
+        return Err("Your message was held for approval.".into());
+    };
+    let mut out = Reach { fox: Some(fox.clone()), ..Reach::default() };
+    out.runs = posted.iter().filter_map(|(mailbox, _)| if let Mailbox::Dispatch(n) = mailbox { Some(*n) } else { None }).collect();
+    if posted.iter().any(|(mailbox, _)| matches!(mailbox, Mailbox::Worker(_))) {
+        out.wake = Some(Wake {
+            fox,
+            project: project.clone(),
+            prompt: format!("{body}\n\nThe same message is in your mail."),
+            channel: None,
+            goal: task.goal,
+            task: task.started().then(|| task.clone()),
+        });
+    }
+    Ok(out)
 }
 
 /// What the one who asked is told about your decision; None when there is nothing to say (you

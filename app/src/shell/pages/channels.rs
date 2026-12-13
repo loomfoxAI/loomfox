@@ -951,7 +951,7 @@ impl Shell {
             }
         }
         // ↵ sends (⌘↵ too); Shift-↵ and ⌥↵ reach the box, which breaks the line.
-        if key == "enter" && !keys.modifiers.shift && !keys.modifiers.alt && !keys.modifiers.control {
+        if crate::ui::input::sends_message(keys, false) {
             cx.stop_propagation();
             self.send_channel_post(in_thread, window, cx);
         }

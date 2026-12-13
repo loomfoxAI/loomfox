@@ -294,6 +294,58 @@ pub(in crate::shell) enum Page {
     Activity,
 }
 
+impl Page {
+    /// The page as saved for the next launch; None for one that has no place to come back to
+    /// (an approval, a reply, a workflow being made, a task: those are kept by `Shell`).
+    pub(in crate::shell) fn key(&self) -> Option<String> {
+        Some(match self {
+            Page::Inbox => "inbox".into(),
+            Page::Home => "home".into(),
+            Page::Tasks => "tasks".into(),
+            Page::Workers => "workers".into(),
+            Page::Worker(id) => format!("worker:{id}"),
+            Page::Org => "org".into(),
+            Page::Workflows => "workflows".into(),
+            Page::Spend => "spend".into(),
+            Page::Skills => "skills".into(),
+            Page::Skill(name) => format!("skill:{name}"),
+            Page::Connectors => "connectors".into(),
+            Page::Storefront => "storefront".into(),
+            Page::Channel(name) => format!("channel:{name}"),
+            Page::Notes => "notes".into(),
+            Page::Direct(id) => format!("direct:{id}"),
+            Page::Project(id) => format!("project:{id}"),
+            Page::Activity => "activity".into(),
+            Page::Approval(_) | Page::Reply(_) | Page::Workflow | Page::Task | Page::Discovery => return None,
+        })
+    }
+
+    /// The saved page, or Home when it is gone from `company` (a bot, channel, project or skill
+    /// that no longer exists) or not known.
+    pub(in crate::shell) fn from_key(key: &str, company: &CompanyView) -> Page {
+        let (kind, arg) = key.split_once(':').unwrap_or((key, ""));
+        match kind {
+            "inbox" => Page::Inbox,
+            "tasks" => Page::Tasks,
+            "workers" => Page::Workers,
+            "worker" if company.profile(arg).is_some() => Page::Worker(arg.into()),
+            "org" => Page::Org,
+            "workflows" => Page::Workflows,
+            "spend" => Page::Spend,
+            "skills" => Page::Skills,
+            "skill" if company.library.iter().any(|skill| skill.name == arg) => Page::Skill(arg.into()),
+            "connectors" => Page::Connectors,
+            "storefront" => Page::Storefront,
+            "channel" if company.channels.iter().any(|channel| channel.name == arg) => Page::Channel(arg.into()),
+            "notes" => Page::Notes,
+            "direct" if company.profile(arg).is_some() => Page::Direct(arg.into()),
+            "project" if company.projects.iter().any(|project| project.id == arg) => Page::Project(arg.into()),
+            "activity" => Page::Activity,
+            _ => Page::Home,
+        }
+    }
+}
+
 /// What the Needs you inbox lists.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::shell) enum InboxFilter {
@@ -690,7 +742,10 @@ impl Shell {
         match self.co.page {
             Page::Connectors => self.load_connectors(cx),
             Page::Activity => self.load_activity_log(cx),
-            Page::Task => self.load_task_steps(cx),
+            Page::Task => {
+                self.load_task_steps(cx);
+                self.refresh_task_chat(cx);
+            },
             _ => {},
         }
     }
@@ -2078,6 +2133,42 @@ pub(in crate::shell) fn unread_badge(n: usize, probe: String, cx: &App) -> Optio
 
 #[cfg(test)]
 mod tests {
+    use crate::data::{CompanyView, FoxView};
+    use super::Page;
+
+    #[test]
+    fn a_saved_page_comes_back_and_a_gone_one_is_home() {
+        let mut company = CompanyView::default();
+        company.profiles.push(FoxView { id: "wren".into(), ..FoxView::default() });
+        company.channels.push(loomfox_core::channel::Channel { name: "general".into(), ..Default::default() });
+        let pages = [
+            Page::Inbox,
+            Page::Home,
+            Page::Tasks,
+            Page::Workers,
+            Page::Worker("wren".into()),
+            Page::Org,
+            Page::Workflows,
+            Page::Spend,
+            Page::Skills,
+            Page::Connectors,
+            Page::Storefront,
+            Page::Channel("general".into()),
+            Page::Notes,
+            Page::Direct("wren".into()),
+            Page::Activity,
+        ];
+        for page in pages {
+            let key = page.key().expect("a page with a place");
+            assert_eq!(Page::from_key(&key, &company), page, "{key}");
+        }
+        for gone in ["worker:old", "channel:old", "direct:old", "project:old", "skill:old", "nonsense", ""] {
+            assert_eq!(Page::from_key(gone, &company), Page::Home, "{gone}");
+        }
+        assert_eq!(Page::Approval(3).key(), None);
+        assert_eq!(Page::Task.key(), None, "a task is kept with its project and key by the shell");
+    }
+
     use std::collections::{HashMap, HashSet};
     use std::path::PathBuf;
 
