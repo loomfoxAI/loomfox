@@ -1899,7 +1899,7 @@ impl Shell {
                 (Some(input), Some(output)) => format!("{} tokens", tokens(input + output + item.cached.unwrap_or(0))),
                 _ => "— tokens".into(),
             };
-            let summary = run_title(session.detail.as_deref(), &data.task.title);
+            let summary = run_title(crate::shell::molecules::task_state::run_said(session).as_deref(), &data.task.title);
             let target = run_target(session);
             items.push((
                 session.started,
@@ -2363,7 +2363,7 @@ impl Shell {
                         .min_w_0()
                         .flex()
                         .gap_1()
-                        .child(div().min_w_0().truncate().child(run_title(session.detail.as_deref(), &task_title)))
+                        .child(div().min_w_0().truncate().child(run_title(crate::shell::molecules::task_state::run_said(session).as_deref(), &task_title)))
                         .child(div().flex_none().text_color(gpui::rgb(0x6f6e72)).child(format!("· {}", self.agent_label(&session.agent)))),
                 )
                 .child(div().min_w(px(RUN_STATUS_W)).flex_none().flex().text_xs().child(status))
@@ -3981,6 +3981,9 @@ pub(in crate::shell) fn deliver_answer(run: &crate::data::RunView, text: &str) -
     let Some(info) = found else {
         return "Saved in the chat. Its session has ended, so the answer wasn't typed in.".into();
     };
+    if info.at_trust {
+        return "Saved in the chat. Its agent is at its folder-trust question, which only you answer: allow the folder in Needs you first.".into();
+    }
     let mut bytes = b"\x1b[200~".to_vec();
     bytes.extend_from_slice(pasteable(text).as_bytes());
     bytes.extend_from_slice(b"\x1b[201~\r");

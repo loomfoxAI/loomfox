@@ -315,6 +315,8 @@ impl Shell {
                 Need::Approval(approval) => {
                     let mut text = match approval.kind {
                         Kind::Publish | Kind::Hire | Kind::Connector | Kind::Browser => format!("wants to {}", lower_first(&approval.title)),
+                        // "Mira wants to work in #contribution's folder": the title says it.
+                        Kind::Folder => approval.title.split_once(" wants ").map(|(_, rest)| format!("wants {rest}")).unwrap_or_else(|| approval.title.clone()),
                         Kind::Budget | Kind::Decision => format!("needs your decision: {}", approval.title),
                     };
                     // Answered what you asked: the same item, with the answer.

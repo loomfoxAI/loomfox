@@ -18,7 +18,7 @@ use loomfox_core::agents::{AgentsFile, FolderTrust};
 use loomfox_core::folder_trust;
 use loomfox_core::channel::{self, Channel, Post};
 use loomfox_core::project::ProjectKind;
-use loomfox_core::{Company, Project, dispatch};
+use loomfox_core::{Company, Project, approval, dispatch};
 use loomfox_term::GridSize;
 
 use crate::client::Host;
@@ -221,6 +221,7 @@ pub fn wake(host: &Arc<Host>, company: &Company, channel: &Channel, post: &Post,
         goal: channel.goal,
         channel: Some(&channel.name),
         thread: Some(post.thread.clone().unwrap_or_else(|| post.id.clone())),
+        post: Some(post.id.clone()),
     })
 }
 
@@ -238,13 +239,15 @@ pub struct Start<'a> {
     pub channel: Option<&'a str>,
     /// The thread of that post, where Loomfox says why the run stopped short.
     pub thread: Option<String>,
+    /// That post: what the bot is woken for again once you allow its folder.
+    pub post: Option<String>,
 }
 
 /// Starts a worker's run, as every launch does: the worker's model, instructions and skills
 /// before the prompt, a dispatch record, Loomfox's hooks and env. Returns the run's number, or
 /// why it couldn't start (nothing is left running or recorded as live).
 pub fn start(host: &Arc<Host>, company: &Company, spec: AgentSpec, start: Start) -> Result<u32, String> {
-    let Start { project, worker, prompt, task, by, goal, channel, thread } = start;
+    let Start { project, worker, prompt, task, by, goal, channel, thread, post } = start;
     let folder: PathBuf = match task {
         Some(task) => task.dir.clone(),
         None if project.kind == ProjectKind::Code => project.repo().ok_or_else(|| format!("{} has no repository.", project.name))?,
@@ -321,6 +324,9 @@ pub fn start(host: &Arc<Host>, company: &Company, spec: AgentSpec, start: Start)
     if let Some(thread) = thread {
         meta["thread"] = thread.into();
     }
+    if let Some(post) = post {
+        meta["post"] = post.into();
+    }
     let info = match host.spawn(&plan.spec, GridSize::default(), meta) {
         Ok((_terminal, info)) => info,
         Err(error) => return fail(run, format!("Could not start {}: {error}", spec.name)),
@@ -330,11 +336,20 @@ pub fn start(host: &Arc<Host>, company: &Company, spec: AgentSpec, start: Start)
         let mut bytes = b"\x1b[200~".to_vec();
         bytes.extend_from_slice(loomfox_term::sanitize_paste(&text).as_bytes());
         bytes.extend_from_slice(b"\x1b[201~");
-        let _ = host.inject(info.id, &bytes);
-        std::thread::sleep(Duration::from_millis(50));
-        let _ = host.inject(info.id, b"\r");
+        // At its agent's trust prompt the host holds it (Enter would answer the prompt): it goes
+        // in once you have answered, or the run starts again when you allow the folder.
+        if !at_trust(host, info.id) {
+            let _ = host.inject(info.id, &bytes);
+            std::thread::sleep(Duration::from_millis(50));
+            let _ = host.inject(info.id, b"\r");
+        }
     }
     Ok(run.n)
+}
+
+/// Whether session `id` is at its agent's folder-trust prompt now, as the host sees it.
+pub fn at_trust(host: &Host, id: u64) -> bool {
+    host.list().ok().into_iter().flatten().any(|info| info.id == id && info.at_trust)
 }
 
 /// Starts a workflow run's next step when it is a worker's: its task (started, so it has its
@@ -366,6 +381,7 @@ pub fn step(
             goal: found.goal,
             channel: None,
             thread: None,
+            post: None,
         })
     })();
     match started {
@@ -474,6 +490,8 @@ pub fn answer_all(
     {
         let _ = folder_trust::trust_claude(claude_json, &place.path);
     }
+    let thread = post.thread.clone().unwrap_or_else(|| post.id.clone());
+    let folder = place.path.to_string_lossy().into_owned();
     for worker in workers {
         // The checks that need no session host come first, so a refusal never starts one.
         let started = (|| {
@@ -482,7 +500,28 @@ pub fn answer_all(
             }
             let refuse = |why| Refusal { name: name_of(company, worker), why };
             let mut spec = agent_of(globe, company, worker).map_err(refuse)?;
-            let first = trust_for(claude_json, company, &place, worker, &spec).map_err(refuse)?;
+            let first = trust_for(claude_json, company, &place, worker, &spec).map_err(|why| {
+                if why == Why::NeedsOk {
+                    // One Needs you item per bot and folder, with the post Allow wakes it for.
+                    let ask = approval::FolderAsk {
+                        fox: worker.clone(),
+                        agent: spec.name.clone(),
+                        path: folder.clone(),
+                        post: Some(post.id.clone()),
+                        thread: Some(thread.clone()),
+                        session: None,
+                    };
+                    let new = approval::NewFolderAsk { ask, name: name_of(company, worker), channel: Some(channel.name.clone()) };
+                    if let Err(error) = approval::ask_folder(&company.path, &new) {
+                        eprintln!("loomfox: could not ask for folder access for {worker}: {error}");
+                    }
+                }
+                refuse(why)
+            })?;
+            // Allowed (here or another way): an item asking for it is answered.
+            if place.id.is_empty() {
+                approval::folder_allowed(&company.path, Some(worker), &folder);
+            }
             spec.args.splice(0..0, first);
             if got.is_none() {
                 got = host.take().map(|host| host());
@@ -508,7 +547,6 @@ pub fn answer_all(
             },
         }
     }
-    let thread = post.thread.clone().unwrap_or_else(|| post.id.clone());
     let mut notes = Vec::new();
     if !waiting_ok.is_empty() {
         let who: Vec<String> = waiting_ok.iter().map(|(_, name)| name.clone()).collect();
@@ -547,11 +585,89 @@ pub fn allow(
         return Err("Already allowed.".into());
     }
     let post = channel::posts(channel).into_iter().find(|item| item.id == ask.post).ok_or("The post it was for is gone.")?;
+    let folder = project_for(company, channel).path.to_string_lossy().into_owned();
     for bot in &ask.bots {
         folder_trust::grant(&company.path, bot, claude_json)?;
+        approval::folder_allowed(&company.path, Some(bot), &folder);
     }
     let company = Company::open(&company.path).ok_or("The company's folder is gone.")?;
     Ok(answer_all(host, globe, &company, channel, &post, &ask.bots, claude_json))
+}
+
+/// You pressed Allow on a folder-access item in Needs you: its bot may work in the company's
+/// channel folders from now on ([`folder_trust::grant`]), and in the folder it asked about
+/// (Claude Code's record of it). A session sitting at the agent's prompt is ended, never typed
+/// into; then the bot is woken again for the post it was called for. The channel's Allow card
+/// ([`allow`]) answers the same item.
+pub fn allow_folder(
+    host: impl FnOnce() -> Result<Arc<Host>, String>,
+    globe: &Path,
+    company: &Company,
+    item: &approval::Approval,
+    claude_json: &Path,
+) -> Result<Answered, String> {
+    let ask = item.folder.clone().ok_or("That item doesn't ask for folder access.")?;
+    if !company.foxes().iter().any(|fox| fox.id == ask.fox) {
+        return Err(format!("{} is no longer in the company.", name_of(company, &ask.fox)));
+    }
+    folder_trust::grant(&company.path, &ask.fox, claude_json)?;
+    let path = Path::new(&ask.path);
+    let claude = agent_of(globe, company, &ask.fox).is_ok_and(|spec| spec.caps.folder_trust == FolderTrust::ClaudeJson);
+    if claude && path.is_dir() && !folder_trust::claude_trusted(claude_json, path) {
+        folder_trust::trust_claude(claude_json, path)?;
+    }
+    approval::folder_allowed(&company.path, Some(&ask.fox), &ask.path);
+    let company = Company::open(&company.path).ok_or("The company's folder is gone.")?;
+    let host = host();
+    // Stopped at the prompt: ended (it never started its conversation, so there is nothing to
+    // resume), and the bot starts again below.
+    if let (Some(file), Ok(host)) = (&ask.session, &host) {
+        let stuck = host.list().unwrap_or_default().into_iter().filter(|info| info.exited.is_none() && info.meta["session"].as_str() == Some(file.as_str()));
+        for info in stuck {
+            host.kill_session(info.id).map_err(|error| format!("Could not end the session stopped at the prompt: {error}"))?;
+        }
+    }
+    let woken = item.channel.as_deref().and_then(|name| channel::get(&company.path, name)).and_then(|channel| {
+        let post = channel::posts(&channel).into_iter().find(|post| Some(&post.id) == ask.post.as_ref())?;
+        Some((channel, post))
+    });
+    Ok(match woken {
+        Some((channel, post)) => answer_all(|| host, globe, &company, &channel, &post, std::slice::from_ref(&ask.fox), claude_json),
+        // Not a channel post's run (a task's, say): its next start works there; this one ended.
+        None => {
+            let name = name_of(&company, &ask.fox);
+            let note = match &ask.session {
+                Some(_) => format!("{name} can work there now. The run stopped at the question has ended: start it again from its task."),
+                None => format!("{name} can work there now."),
+            };
+            Answered { each: Vec::new(), notes: vec![note] }
+        },
+    })
+}
+
+/// A bot's live session (`meta` its host description, `session_file` its record) came to its
+/// agent's trust prompt (`agent`: "Claude Code", "Codex"): a folder-access item in Needs you asks
+/// you about the folder it runs in. Your own sessions (no bot) ask nothing: you see their tab.
+pub fn trust_prompt_seen(session_file: &Path, meta: &serde_json::Value, agent: &str) {
+    let Some(fox) = meta["fox"].as_str().filter(|fox| !fox.is_empty() && *fox != loomfox_core::fox::GOD) else { return };
+    let Some(path) = meta["worktree"].as_str().filter(|path| !path.is_empty()) else { return };
+    let Some(company) = session_file.ancestors().find(|dir| dir.join("company.toml").is_file()).and_then(Company::open) else { return };
+    if !company.foxes().iter().any(|bot| bot.id == fox) {
+        return;
+    }
+    let text = |key: &str| meta[key].as_str().map(str::to_string);
+    let ask = approval::FolderAsk {
+        fox: fox.to_string(),
+        agent: agent.to_string(),
+        path: path.to_string(),
+        post: text("post"),
+        thread: text("thread"),
+        session: Some(session_file.to_string_lossy().into_owned()),
+    };
+    let new = approval::NewFolderAsk { ask, name: name_of(&company, fox), channel: text("channel") };
+    if let Err(error) = approval::ask_folder(&company.path, &new) {
+        eprintln!("loomfox host: could not ask for folder access for {fox}: {error}");
+    }
 }
 
 /// A channel run ended by itself at its agent's trust prompt (nobody answered it, and Loomfox
@@ -562,7 +678,7 @@ pub fn trust_stop_note(session_file: &Path, channel: &str, thread: &str) {
     let Some(company) = session_file.ancestors().find(|dir| dir.join("company.toml").is_file()) else { return };
     let Some(channel) = channel::get(company, channel) else { return };
     let text = format!(
-        "A bot woken here stopped at its agent's prompt to trust #{}'s folder, so it didn't answer. Loomfox never answers that prompt: post again to try once more.",
+        "A bot woken here stopped at its agent's question about trusting #{}'s folder, so it didn't answer. Loomfox never answers that for you: allow the folder in Needs you and it answers then.",
         channel.name
     );
     let _held = ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -809,6 +925,12 @@ mod tests {
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert_eq!(notes[0].needs_ok, Some(channel::NeedsOk { post: posted.post.id.clone(), bots: workers.clone() }));
         assert_eq!(notes[0].thread.as_deref(), Some(posted.post.id.as_str()));
+        // And one Folder access item each in Needs you, for the channel's folder and this post.
+        let asks: Vec<approval::Approval> = approval::list(&company.path).into_iter().filter(|item| item.kind == approval::Kind::Folder).collect();
+        assert_eq!(asks.len(), 3, "{asks:?}");
+        let folder = channel.dir.to_string_lossy().into_owned();
+        assert!(asks.iter().all(|item| item.folder.as_ref().is_some_and(|ask| ask.path == folder && ask.post.as_deref() == Some(posted.post.id.as_str()))));
+        assert_eq!(asks.iter().find(|item| item.requested_by == "nadia").and_then(|item| item.folder.as_ref()).map(|ask| ask.agent.as_str()), Some("Codex"));
         // Nothing started, nothing written for them, and no mail: Allow wakes them for this post.
         assert!(!nowhere.exists());
         assert_eq!(std::fs::read_to_string(&claude_json).unwrap(), "{\"numStartups\": 3}");
@@ -853,7 +975,8 @@ mod tests {
         }
         let notes: Vec<Post> = channel::posts(&channel).into_iter().filter(|post| post.by == channel::LOOMFOX).collect();
         assert_eq!(notes.len(), 1, "{notes:?}");
-        assert!(notes[0].text.contains("stopped at its agent's prompt to trust #contribution's folder"), "{}", notes[0].text);
+        assert!(notes[0].text.contains("stopped at its agent's question about trusting #contribution's folder"), "{}", notes[0].text);
+        assert!(notes[0].text.contains("allow the folder in Needs you"), "{}", notes[0].text);
     }
 
     #[test]
@@ -906,7 +1029,7 @@ mod tests {
         let sleeper = AgentSpec { args: vec!["-c".into(), "sleep 30".into()], ..stub() };
         let home = company.projects().into_iter().find(|candidate| candidate.id == project).unwrap();
         let found = loomfox_core::task::start(&home, &loomfox_core::orchestrate::find_task(&home, &[], &task).unwrap()).unwrap();
-        let start_with = Start { project: &home, worker: &worker, prompt, task: Some(&found), by: None, goal: None, channel: None, thread: None };
+        let start_with = Start { project: &home, worker: &worker, prompt, task: Some(&found), by: None, goal: None, channel: None, thread: None, post: None };
         let n = start(&host, &company, sleeper, start_with).unwrap();
         workflow_run::record_dispatch(&mut run, n).unwrap();
         let file = dispatch::get(&company, n).unwrap().session_file;
