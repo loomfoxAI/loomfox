@@ -557,10 +557,7 @@ fn pump(state: &Shared, id: u64, lane: &Lane, mut output: Box<dyn PtyOutput>) {
         let file = session.info.meta["session"].as_str().map(PathBuf::from);
         // Only the new bytes and what came just before them: a prompt drawn over several reads
         // is still whole, and the cost no longer grows with the saved output.
-        let window: Option<Vec<u8>> = (!session.trust_asked && file.is_some()).then(|| {
-            let start = session.ring.len().saturating_sub(n + TRUST_TAIL);
-            session.ring.range(start..).copied().collect()
-        });
+        let window: Option<Vec<u8>> = (!session.trust_asked && file.is_some()).then(|| trust_window(&session.ring, n));
         drop(guard);
         let asked = window.as_deref().and_then(asks_trust);
         if let Some(detail) = asked {
@@ -613,6 +610,13 @@ const HELD_AFTER: Duration = Duration::from_millis(1500);
 
 /// How much earlier output the trust scan looks at with each read.
 const TRUST_TAIL: usize = 16 << 10;
+
+/// What to look for a trust prompt in after a read of `new` bytes: those and the tail before
+/// them, never the whole saved output.
+fn trust_window(ring: &std::collections::VecDeque<u8>, new: usize) -> Vec<u8> {
+    let start = ring.len().saturating_sub(new + TRUST_TAIL);
+    ring.range(start..).copied().collect()
+}
 
 /// What a session at Claude Code's trust prompt says it needs.
 pub const TRUST_DETAIL: &str = "Claude Code asks you to trust this folder once";
@@ -868,7 +872,29 @@ pub(crate) fn mark_choice(file: &Path, screen: &str) {
 
 #[cfg(test)]
 mod trust_tests {
-    use super::{CODEX_TRUST_DETAIL, TRUST_DETAIL, answers_prompt, asks_trust};
+    use super::{CODEX_TRUST_DETAIL, TRUST_DETAIL, TRUST_TAIL, answers_prompt, asks_trust, trust_window};
+
+    #[test]
+    fn a_trust_prompt_is_looked_for_in_the_new_bytes_and_a_short_tail_only() {
+        // The scan cost must not grow with the saved output: 3 MB saved, 100 bytes new.
+        let ring: std::collections::VecDeque<u8> = std::iter::repeat_n(b'x', 3_000_000).collect();
+        assert_eq!(trust_window(&ring, 100).len(), 100 + TRUST_TAIL);
+        // A short ring is taken whole.
+        let short: std::collections::VecDeque<u8> = b"abc".iter().copied().collect();
+        assert_eq!(trust_window(&short, 2), b"abc");
+    }
+
+    #[test]
+    fn a_prompt_drawn_over_several_reads_is_whole_in_the_window_after_the_last() {
+        let drawn = " Quick safety check\r\n \x1b[36m❯\x1b[0m 1. Yes, I trust this folder\r\n";
+        let mut ring: std::collections::VecDeque<u8> = std::iter::repeat_n(b'y', 3_000_000).collect();
+        let mut seen = None;
+        for piece in [&drawn[..30], &drawn[30..45], &drawn[45..]] {
+            ring.extend(piece.as_bytes());
+            seen = asks_trust(&trust_window(&ring, piece.len()));
+        }
+        assert_eq!(seen, Some(TRUST_DETAIL));
+    }
 
     #[test]
     fn only_an_answer_you_type_answers_a_trust_prompt() {
