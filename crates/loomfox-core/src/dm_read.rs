@@ -144,7 +144,14 @@ fn copy_plain(from: &Path, to: &Path) -> io::Result<()> {
         open.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let mut source: File = open.open(from)?;
-    if !source.metadata()?.file_type().is_file() {
+    let meta = source.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(refuse());
+    }
+    // A hard link to a file elsewhere (a secret) looks like a plain file; app-saved attachments
+    // are fresh copies with one link. Unix only: std has no stable link count on Windows.
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::nlink(&meta) > 1 {
         return Err(refuse());
     }
     let mut create = OpenOptions::new();
@@ -229,6 +236,21 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[cfg(unix)]
+    #[test]
+    fn a_hard_linked_file_is_skipped_and_a_normal_one_still_copied() {
+        let (scratch, state, company) = setup();
+        let files = workflow_chat::files_dir(&company, "mira");
+        let secret = scratch.path().join("secret.txt");
+        std::fs::write(&secret, "s3cret").unwrap();
+        std::fs::hard_link(&secret, files.join("hard.txt")).unwrap();
+        let prepared = prepare(&state, &company, "mira", &[turn_with(&company, &["hard.txt", "a.txt"])]).unwrap().unwrap();
+        assert_eq!(prepared.turns[0].files.len(), 1, "only the normal file is copied");
+        assert_eq!(std::fs::read_to_string(&prepared.turns[0].files[0]).unwrap(), "hello");
+        let line = prepared.skipped_line("Mira").unwrap();
+        assert!(line.contains("hard.txt") && line.contains("isn't a plain file"), "{line}");
+    }
+
     #[test]
     fn a_link_to_a_plain_file_is_refused_and_a_listed_path_elsewhere_is_ignored() {
         let (scratch, state, company) = setup();
