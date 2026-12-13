@@ -100,6 +100,8 @@ pub(in crate::shell) struct BotPage {
     pub tab: Cell<BotTab>,
     /// Profile's portrait picker is open.
     pub portrait_open: bool,
+    /// Portrait files being written, off the UI thread.
+    pub portrait_writes: crate::shell::pages::bot_edit::PortraitWrites,
     pub tasks: TaskFilter,
     /// The connector whose access menu is open.
     pub access_open: Option<String>,

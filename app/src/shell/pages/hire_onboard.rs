@@ -6,7 +6,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui::{
     AnyElement, Context, Entity, ExternalPaths, FontWeight, Hsla, Image, ImageFormat, ObjectFit, Subscription,
@@ -157,27 +157,79 @@ pub(in crate::shell) fn template_tile(t: &Template, size: f32) -> gpui::Div {
 /// A tinted sample: the image shown, and its PNG.
 type Tinted = (Arc<Image>, Vec<u8>);
 
-thread_local! {
-    /// Sample foxes on another tint: the image, and its PNG to save as the portrait.
-    static TINTED: RefCell<HashMap<(usize, usize), Tinted>> = RefCell::new(HashMap::new());
+/// Sample foxes on another tint: the image, and its PNG to save as the portrait. Shared across
+/// threads so a tint is made once, off the UI thread, and every view reads the same image.
+static TINTED: Mutex<Option<HashMap<(usize, usize), Tinted>>> = Mutex::new(None);
+
+fn cached_tint(fox: usize, tint: usize) -> Option<Tinted> {
+    TINTED.lock().ok()?.as_ref()?.get(&(fox, tint)).cloned()
 }
 
 /// Sample `fox` with its paper swapped for tint `tint`: each channel scaled so the paper becomes
-/// the tint and the ink stays dark. Tint 0 is the art as drawn.
+/// the tint and the ink stays dark. Tint 0 is the art as drawn. Made on the first ask, then kept.
 pub(in crate::shell) fn tinted(fox: usize, tint: usize) -> Tinted {
     if tint == 0 {
         return (sample_image(fox), SAMPLES[fox].to_vec());
     }
-    TINTED.with(|cache| {
-        cache
-            .borrow_mut()
-            .entry((fox, tint))
-            .or_insert_with(|| {
-                let bytes = tint_png(SAMPLES[fox], TINTS[0].1, TINTS[tint].1).unwrap_or_else(|| SAMPLES[fox].to_vec());
-                (Arc::new(Image::from_bytes(ImageFormat::Png, bytes.clone())), bytes)
-            })
-            .clone()
+    if let Some(made) = cached_tint(fox, tint) {
+        return made;
+    }
+    // Made outside the lock: two threads may both make it, and the first one stored wins.
+    let bytes = tint_png(SAMPLES[fox], TINTS[0].1, TINTS[tint].1).unwrap_or_else(|| SAMPLES[fox].to_vec());
+    let made = (Arc::new(Image::from_bytes(ImageFormat::Png, bytes.clone())), bytes);
+    TINTED.lock().map(|mut cache| cache.get_or_insert_with(HashMap::new).entry((fox, tint)).or_insert(made).clone()).unwrap_or_else(|_| {
+        let bytes = SAMPLES[fox].to_vec();
+        (Arc::new(Image::from_bytes(ImageFormat::Png, bytes.clone())), bytes)
     })
+}
+
+/// The PNG of sample `fox` on tint `tint`: what a portrait file holds. Safe off the UI thread
+/// (it touches no thread-local image).
+pub(in crate::shell) fn tinted_png(fox: usize, tint: usize) -> Vec<u8> {
+    if tint == 0 {
+        return SAMPLES[fox].to_vec();
+    }
+    if let Some((_, bytes)) = cached_tint(fox, tint) {
+        return bytes;
+    }
+    let bytes = tint_png(SAMPLES[fox], TINTS[0].1, TINTS[tint].1).unwrap_or_else(|| SAMPLES[fox].to_vec());
+    let made = (Arc::new(Image::from_bytes(ImageFormat::Png, bytes.clone())), bytes.clone());
+    if let Ok(mut cache) = TINTED.lock() {
+        cache.get_or_insert_with(HashMap::new).entry((fox, tint)).or_insert(made);
+    }
+    bytes
+}
+
+/// What a thumbnail of sample `fox` on tint `tint` shows right now, never waiting for the tint:
+/// the tinted image once made ([`warm_tint`]), else the art as drawn.
+pub(in crate::shell) fn tint_thumb(fox: usize, tint: usize) -> Arc<Image> {
+    if tint == 0 {
+        return sample_image(fox);
+    }
+    cached_tint(fox, tint).map(|(image, _)| image).unwrap_or_else(|| sample_image(fox))
+}
+
+/// Every sample's PNG on tint `tint` is made. Heavy: run it on the background executor.
+pub(in crate::shell) fn warm_tint(tint: usize) {
+    static WARMING: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+    // A click on the same tint again while it is being made waits for the first, not a second pass.
+    if let Ok(mut warming) = WARMING.lock() {
+        if warming.contains(&tint) {
+            return;
+        }
+        warming.push(tint);
+    }
+    for fox in 0..SAMPLES.len() {
+        tinted_png(fox, tint);
+    }
+    if let Ok(mut warming) = WARMING.lock() {
+        warming.retain(|each| *each != tint);
+    }
+}
+
+/// Whether every sample is made on tint `tint`.
+pub(in crate::shell) fn tint_warm(tint: usize) -> bool {
+    tint == 0 || (0..SAMPLES.len()).all(|fox| cached_tint(fox, tint).is_some())
 }
 
 fn tint_png(png: &[u8], paper: u32, tint: u32) -> Option<Vec<u8>> {
