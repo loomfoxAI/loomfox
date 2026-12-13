@@ -92,6 +92,16 @@ pub fn bind_keys(cx: &mut App) {
 const MODES: [&str; 3] = ["Companies", "Code", "Market"];
 const COMPANIES_MODE: usize = 0;
 const CODE_MODE: usize = 1;
+
+/// The mode Loomfox opens in: the one you were last in; before there is one (the first launch
+/// after setup), the path picked at setup; else Code. Nothing else decides it.
+fn launch_mode(last: Option<&str>, path: Option<pages::onboarding::SetupPath>) -> usize {
+    match last {
+        Some("companies") => COMPANIES_MODE,
+        Some("code") => CODE_MODE,
+        _ => path.map_or(CODE_MODE, |path| path.mode()),
+    }
+}
 const MARKET_MODE: usize = 2;
 const RAIL: f32 = 72.0;
 const SIDEBAR: f32 = 260.0;
@@ -562,10 +572,8 @@ impl Shell {
                 shell.companies.iter().position(|company| company.code_projects().next().is_some()).unwrap_or(0);
             shell.select_company(first, window, cx);
         }
-        // The path picked at setup decides the mode Loomfox opens in; none keeps Code.
-        if let Some(path) = shell.saved_path() {
-            shell.mode = path.mode();
-        }
+        shell.mode = launch_mode(shell.projects.state.view.last_mode.as_deref(), shell.saved_path());
+        shell.restore_last_place(window, cx);
         crate::ui::motion::prime();
         pages::onboarding::prime_default_company_name();
         shell.check_setup(cx);
@@ -1949,6 +1957,7 @@ impl Render for Shell {
         }
         self.save_layouts(cx);
         self.save_open_sessions(cx);
+        self.save_last_place();
         if std::mem::take(&mut self.refocus) {
             if self.mode == CODE_MODE && self.active_tab().is_some() {
                 self.focus_active(window, cx);
@@ -2294,5 +2303,38 @@ impl Shell {
             self.projects.state.window = Some(saved);
             self.projects.state.save();
         }
+    }
+}
+
+#[cfg(test)]
+mod launch_tests {
+    use super::*;
+    use pages::onboarding::SetupPath;
+
+    #[test]
+    fn the_mode_you_left_in_is_the_mode_it_opens_in() {
+        for path in [None, Some(SetupPath::Entrepreneur), Some(SetupPath::Coder)] {
+            assert_eq!(launch_mode(Some("code"), path), CODE_MODE, "the setup path never overrides it");
+            assert_eq!(launch_mode(Some("companies"), path), COMPANIES_MODE);
+        }
+    }
+
+    #[test]
+    fn the_first_launch_uses_the_setup_path() {
+        assert_eq!(launch_mode(None, Some(SetupPath::Entrepreneur)), COMPANIES_MODE);
+        assert_eq!(launch_mode(None, Some(SetupPath::Coder)), CODE_MODE);
+        assert_eq!(launch_mode(None, None), CODE_MODE, "no path, no last mode: Code");
+        assert_eq!(launch_mode(Some("market"), None), CODE_MODE, "an unknown value counts as none");
+    }
+
+    /// Opening is decided by `launch_mode` alone: Needs you items, toasts, banners and access
+    /// requests that are pending at launch are not inputs to it, and `Shell::new` assigns the
+    /// mode only from it.
+    #[test]
+    fn nothing_but_launch_mode_sets_the_mode_while_opening() {
+        let source = include_str!("shell.rs");
+        let new = source.split("pub fn new(").nth(1).unwrap().split("\n    }\n").next().unwrap();
+        assert_eq!(new.matches(".mode = ").count(), 1, "Shell::new sets the mode once, from launch_mode");
+        assert!(new.contains("shell.mode = launch_mode("));
     }
 }

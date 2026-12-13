@@ -579,6 +579,74 @@ impl Shell {
         cx.notify();
     }
 
+    /// Writes where you are (the mode, the company, its page, Code's selected row), so the next
+    /// launch opens there. Called while drawing: every way to a place is a user's, since nothing
+    /// at launch moves you.
+    pub(in crate::shell) fn save_last_place(&mut self) {
+        let mode = match self.mode {
+            COMPANIES_MODE => "companies",
+            CODE_MODE => "code",
+            _ => return,
+        };
+        let company = self.current_company().map(|company| company.path.to_string_lossy().into_owned());
+        let page = match (&self.co.page, &self.tp.target) {
+            (Page::Task, Some((project, key))) => Some(format!("task:{project}|{key}")),
+            (page, _) => page.key(),
+        };
+        let row = self.selected.as_ref().map(|row| row.to_string_lossy().into_owned());
+        let view = &self.projects.state.view;
+        let unchanged = view.last_mode.as_deref() == Some(mode)
+            && view.last_company == company
+            && view.last_page == page
+            && view.last_row == row;
+        if !unchanged {
+            let view = &mut self.projects.state.view;
+            view.last_mode = Some(mode.into());
+            view.last_company = company;
+            view.last_page = page;
+            view.last_row = row;
+            self.projects.state.save();
+        }
+    }
+
+    /// Puts you back where the last run left you: the company, its page (Home if that is
+    /// gone), and Code's row. Only at launch, before anything is drawn.
+    pub(in crate::shell) fn restore_last_place(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = self.projects.state.view.clone();
+        let Some(ix) = view
+            .last_company
+            .as_deref()
+            .and_then(|saved| self.companies.iter().position(|company| company.path.to_string_lossy() == saved))
+        else {
+            return;
+        };
+        if ix != self.company {
+            self.select_company(ix, window, cx);
+        }
+        if let Some(row) = view.last_row.as_deref().map(std::path::PathBuf::from)
+            && self.rows().iter().any(|candidate| candidate.path == row)
+        {
+            self.select_worktree(Some(row), window, cx);
+        }
+        let Some(saved) = view.last_page.as_deref() else { return };
+        if let Some((project, key)) = saved.strip_prefix("task:").and_then(|rest| rest.split_once('|')) {
+            let found = self.current_company().is_some_and(|company| {
+                company.task_rows().any(|row| {
+                    row.task.as_ref().is_some_and(|task| task.key == key)
+                        && company.projects.get(row.project).is_some_and(|p| p.id == project)
+                })
+            });
+            if found {
+                self.open_task_page(project, key, window, cx);
+            }
+            return;
+        }
+        if let Some(company) = self.current_company() {
+            let page = Page::from_key(saved, company);
+            self.go(page, cx);
+        }
+    }
+
     fn company_page(&mut self, page: Page, cx: &mut Context<Self>) {
         self.mode = COMPANIES_MODE;
         self.go(page, cx);
