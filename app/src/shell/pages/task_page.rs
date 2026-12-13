@@ -1149,10 +1149,11 @@ impl Shell {
                 .child(text)
         };
         let mut crumbs = div().flex().items_center().gap(px(6.0)).text_sm().text_color(theme.muted_foreground).min_w_0();
-        crumbs = crumbs.child(probed(
+        // A long company name gives way to the task's id, and never runs under the buttons.
+        crumbs = crumbs.overflow_hidden().child(div().flex().min_w_0().overflow_hidden().child(probed(
             "tp-back",
-            crumb(company.name.clone(), "tp-back").on_click(cx.listener(|this, _, _, cx| this.task_page_back(cx))),
-        ));
+            crumb(company.name.clone(), "tp-back").whitespace_nowrap().on_click(cx.listener(|this, _, _, cx| this.task_page_back(cx))),
+        )));
         // The goal is on the line above the title, as on the board: the trail is company, parent, task.
         if let Some(parent) = task.parent.clone() {
             let target = parent.clone();
@@ -1163,7 +1164,7 @@ impl Shell {
                     .on_click(cx.listener(move |this, _, window, cx| this.open_task_id(&target, window, cx))),
             ));
         }
-        crumbs = crumbs.child("›").child(div().text_color(theme.foreground).child(id.clone()));
+        crumbs = crumbs.child(div().flex_none().child("›")).child(div().flex_none().whitespace_nowrap().text_color(theme.foreground).child(id.clone()));
         let order = Self::task_order(company);
         let at = order.iter().position(|(other, _, _)| Some(other) == task.id.as_ref());
         let neighbour = |offset: isize| -> Option<(String, String, String)> {
@@ -1182,6 +1183,7 @@ impl Shell {
                     .font_family(mono.clone())
                     .text_color(gpui::rgb(0x6f6e72))
                     .when(enabled, |this| this.cursor_pointer().hover(|this| this.text_color(theme.foreground)))
+                    .when(!enabled, |this| this.opacity(0.35))
                     .child(match &target {
                         Some((other, _, _)) if label == "‹" => format!("{other} ‹"),
                         Some((other, _, _)) => format!("› {other}"),
@@ -1217,9 +1219,8 @@ impl Shell {
             .border_b_1()
             .border_color(theme.border)
             .child(div().flex_1().min_w_0().child(crumbs))
-            .child(arrow("tp-prev", "‹", neighbour(-1)))
-            .child(arrow("tp-next", "›", neighbour(1)))
-            .child(panel_toggle)
+            .child(div().flex_none().flex().ml_2().child(arrow("tp-prev", "‹", neighbour(-1))).child(arrow("tp-next", "›", neighbour(1))))
+            .child(div().flex_none().child(panel_toggle))
             .children(self.tp.target.clone().map(|(project, key)| {
                 let id = task.id.clone().unwrap_or_else(|| key.clone());
                 self.task_notify_button(&company.path, &project, &key, &id, theme, cx)
@@ -1229,7 +1230,8 @@ impl Shell {
         // Title block.
         // How long its session has worked, beside the badge ("Working · 4m"), while the badge
         // says it works.
-        let live = run.filter(|_| live_shown(&state) == LiveShown::Working).map(|run| {
+        let is_live = run.is_some() && live_shown(&state) == LiveShown::Working;
+        let live = run.filter(|_| is_live).map(|run| {
             div()
                 .text_size(px(12.5))
                 .font_weight(FontWeight::MEDIUM)
@@ -1647,6 +1649,10 @@ impl Shell {
                         // Line counts are on the panel's Files tab.
                         .map(|(path, _, _)| ghost_pill(theme).child(path.clone()).into_any_element())
                         .collect::<Vec<_>>(),
+                    (_, None) if is_live => {
+                        let who = task.fox.as_deref().and_then(|fox| company.profile(fox)).map(|fox| fox.name.clone()).unwrap_or_else(|| "The bot".into());
+                        vec![quiet(&format!("Nothing yet: {who} is working on it."), theme)]
+                    },
                     (_, None) => vec![quiet("Nothing yet: the task hasn't started.", theme)],
                     _ => vec![quiet("No changes on its branch yet.", theme)],
                 })
