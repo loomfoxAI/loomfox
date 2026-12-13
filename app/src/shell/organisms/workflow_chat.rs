@@ -282,6 +282,7 @@ impl Shell {
         let Some(company) = self.current_company() else { return };
         let path = company.path.clone();
         let fox = self.direct.fox.clone();
+        let mut refused = None;
         let started = company
             .profile(&fox)
             .ok_or_else(|| "they aren't in this company any more".to_string())
@@ -291,7 +292,8 @@ impl Shell {
                 let offer = self.wf_offer();
                 let prompt = workflow_chat::prompt(&offer, &writer.who, &self.direct.turns, self.direct.draft.as_ref());
                 let reading = Self::attached_dir(&path, &fox, &self.direct.turns);
-                Self::ask_as_reading(writer, prompt, reading.as_deref(), cx).map(|(who, task)| (who, task, offer))
+                refused = reading.is_err().then(|| Self::unsafe_files_line(&writer.who));
+                Self::ask_as_reading(writer, prompt, reading.ok().flatten().as_deref(), cx).map(|(who, task)| (who, task, offer))
             });
         let (who, task, offer) = match started {
             Ok(started) => started,
@@ -307,7 +309,7 @@ impl Shell {
         crate::platform::play_sent_sound();
         self.direct.busy_since = Some(loomfox_core::time::now_secs());
         self.tick_while_live(cx);
-        self.direct.error = None;
+        self.direct.error = refused;
         self.direct.created = None;
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
@@ -343,9 +345,18 @@ impl Shell {
     }
 
     /// The folder of the DM's attachments when any turn carries files: the call may read there
-    /// and nowhere else. None keeps it a no-tools call.
-    fn attached_dir(company: &std::path::Path, fox: &str, turns: &[Turn]) -> Option<std::path::PathBuf> {
-        turns.iter().any(|turn| !turn.files.is_empty()).then(|| workflow_chat::files_dir(company, fox))
+    /// and nowhere else. `Ok(None)` keeps it a no-tools call; `Err` is files whose folder isn't
+    /// safe to share ([`loomfox_core::platform::safe_read_grant`]), also a no-tools call.
+    fn attached_dir(company: &std::path::Path, fox: &str, turns: &[Turn]) -> Result<Option<std::path::PathBuf>, ()> {
+        if !turns.iter().any(|turn| !turn.files.is_empty()) {
+            return Ok(None);
+        }
+        loomfox_core::platform::safe_read_grant(company, &workflow_chat::files_dir(company, fox)).map(Some).ok_or(())
+    }
+
+    /// The line shown when [`Self::attached_dir`] refused the folder.
+    fn unsafe_files_line(who: &str) -> String {
+        format!("{who} can't open these files: their folder isn't safe to share (it's a link or has unusual characters).")
     }
 
     /// A worker's answer (not the lead's): one call with its soul and instructions, with no
@@ -355,6 +366,7 @@ impl Shell {
         let Some(company) = self.current_company() else { return };
         let (path, name) = (company.path.clone(), company.name.clone());
         let fox = self.direct.fox.clone();
+        let mut refused = None;
         let started = company
             .profile(&fox)
             .ok_or_else(|| "they aren't in this company any more".to_string())
@@ -363,7 +375,8 @@ impl Shell {
             .and_then(|writer| {
                 let prompt = workflow_chat::chat_prompt(&name, &writer.who, &self.direct.turns);
                 let reading = Self::attached_dir(&path, &fox, &self.direct.turns);
-                Self::ask_as_reading(writer, prompt, reading.as_deref(), cx)
+                refused = reading.is_err().then(|| Self::unsafe_files_line(&writer.who));
+                Self::ask_as_reading(writer, prompt, reading.ok().flatten().as_deref(), cx)
             });
         let (who, task) = match started {
             Ok(started) => started,
@@ -379,7 +392,7 @@ impl Shell {
         crate::platform::play_sent_sound();
         self.direct.busy_since = Some(loomfox_core::time::now_secs());
         self.tick_while_live(cx);
-        self.direct.error = None;
+        self.direct.error = refused;
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             let reply = task.await;
