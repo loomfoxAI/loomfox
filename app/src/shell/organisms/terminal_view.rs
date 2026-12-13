@@ -407,7 +407,8 @@ impl TerminalView {
             name,
             focus: cx.focus_handle(),
             screen: cx.new(|_| Screen),
-            mono,
+            // The grid needs equal-width cells: the one place the app keeps a monospace font.
+            mono: { let _ = mono; crate::tokens::fonts::code(cx) },
             palette: Palette::loomfox(),
             scroll_remainder: 0.0,
             grid: Rc::default(),
