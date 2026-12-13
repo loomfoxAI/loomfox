@@ -189,15 +189,20 @@ impl Shell {
                         .child(div().font_family(self.mono.clone()).child(lang.unwrap_or("code").to_string()))
                         .child(div().ml_auto().child(copy))
                 )
+                // Lines stay whole and scroll sideways inside the box; they never widen it.
                 .child(
-                    div()
-                        .px(px(12.0))
-                        .py(px(10.0))
-                        .font_family(self.mono.clone())
-                        .text_size(px(12.0))
-                        .line_height(px(19.5))
-                        .text_color(theme.foreground.opacity(0.85))
-                        .child(selectable_text::text(&self.ch.select, format!("{key}-code"), StyledText::new(SharedString::from(code.to_string())))),
+                    div().id(SharedString::from(format!("{key}-code-scroll"))).overflow_x_scroll().flex().child(
+                        div()
+                            .flex_none()
+                            .px(px(12.0))
+                            .py(px(10.0))
+                            .whitespace_nowrap()
+                            .font_family(self.mono.clone())
+                            .text_size(px(12.0))
+                            .line_height(px(19.5))
+                            .text_color(theme.foreground.opacity(0.85))
+                            .child(selectable_text::text(&self.ch.select, format!("{key}-code"), StyledText::new(SharedString::from(code.to_string())))),
+                    ),
                 )
                 .into_any_element(),
         )

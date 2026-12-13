@@ -383,19 +383,24 @@ impl Shell {
         } else {
             Vec::new()
         };
+        // Lines stay whole: the panel scrolls down and sideways, and never widens the column.
         div()
             .id(SharedString::from(format!("{key}-out")))
             .w_full()
             .max_h(px(256.0))
-            .overflow_y_scroll()
-            .p(px(12.0))
+            .overflow_scroll()
+            .flex()
             .rounded(px(14.0))
             .bg(well())
             .font_family(self.mono.clone())
             .text_size(px(12.0))
             .line_height(px(19.5))
             .text_color(gpui::rgb(0xCFCFD2))
-            .child(selectable_text::text(&self.ch.select, format!("{key}-out"), StyledText::new(SharedString::from(text.to_string())).with_highlights(highlights)))
+            .child(div().flex_none().p(px(12.0)).whitespace_nowrap().child(selectable_text::text(
+                &self.ch.select,
+                format!("{key}-out"),
+                StyledText::new(SharedString::from(text.to_string())).with_highlights(highlights),
+            )))
             .into_any_element()
     }
 

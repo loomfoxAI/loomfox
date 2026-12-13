@@ -26,7 +26,7 @@ use crate::shell::Shell;
 use crate::shell::molecules::foxes::LinkLook;
 use crate::tokens::brand;
 use crate::data::{CompanyView, TaskRow, WorktreeRow};
-use crate::tokens::icons::{CHEVRON_DOWN, CHEVRON_LEFT, CHEVRON_RIGHT, COPY, ELLIPSIS, icon};
+use crate::tokens::icons::{CHEVRON_DOWN, CHEVRON_LEFT, CHEVRON_RIGHT, COPY, ELLIPSIS, PANEL_RIGHT, icon};
 use crate::ui::scroll_area::ScrollArea;
 use crate::shell::organisms::terminal_view::Launch;
 use crate::tokens::theme::Theme;
@@ -102,7 +102,11 @@ pub(in crate::shell) struct TaskPageUi {
     pub data: Option<TaskPageData>,
     pub loading: bool,
     pub tab: TaskTab,
-    pub panel: bool,
+    /// In a column too narrow for the panel beside the chat, the panel shows over the chat
+    /// while this is on (the header's panel button, ]). Wide, the saved view decides.
+    pub panel_over: bool,
+    /// The width of the chat and panel's row, as last laid out (0 before the first frame).
+    pub body_w: std::rc::Rc<std::cell::Cell<f32>>,
     pub panel_tab: PanelTab,
     pub menu: bool,
     pub status_menu: bool,
@@ -147,7 +151,8 @@ impl TaskPageUi {
             data: None,
             loading: false,
             tab: TaskTab::Chat,
-            panel: true,
+            panel_over: false,
+            body_w: Default::default(),
             panel_tab: PanelTab::Properties,
             menu: false,
             status_menu: false,
@@ -185,10 +190,14 @@ const RUN_STATUS_W: f32 = 132.0;
 const RUN_TIME_W: f32 = 64.0;
 const RUN_COST_W: f32 = 56.0;
 const RUN_END_W: f32 = 56.0;
+/// The panel's width beside the chat.
+const PANEL_W: f32 = 320.0;
+/// The narrowest the chat gets beside the panel; narrower, the panel shows over the chat.
+const CHAT_MIN_W: f32 = 340.0;
 /// The narrowest a banner's words get before its buttons wrap under them.
 const BANNER_WORDS_MIN: f32 = 200.0;
-/// The narrowest the composer's who-answers chip gets: its face and a little of its words.
-const WHO_MIN_W: f32 = 64.0;
+/// The narrowest the composer's who-answers chip gets: its face (the reassign menu).
+const WHO_MIN_W: f32 = 30.0;
 
 /// A banner's line (mark, words, buttons): in a narrow column its buttons wrap under the words
 /// instead of squeezing them to one letter a line.
@@ -1235,6 +1244,7 @@ impl Shell {
                 let id = task.id.clone().unwrap_or_else(|| key.clone());
                 self.task_notify_button(&company.path, &project, &key, &id, theme, cx)
             }))
+            .child(self.task_panel_button(cx))
             .child(self.task_menu(task, run.cloned(), asks, data.steps.len(), theme, cx));
 
         let shown = live_shown(&state);
@@ -1713,9 +1723,25 @@ impl Shell {
             .child(description)
             .into_any_element();
         let sections: Vec<AnyElement> = [Some(description), self.task_sessions(company, data, now, theme, cx), Some(subtasks.into_any_element())].into_iter().flatten().collect();
-        let panel = self.tp.panel.then(|| self.task_panel(company, data, run, now, sections, &mono, theme, cx));
+        let narrow = self.tp_narrow();
+        let panel = self.tp_panel_shown().then(|| self.task_panel(company, data, run, now, sections, &mono, theme, cx));
+        // Narrow, the panel lies over the chat's right edge instead of squeezing it.
+        let panel = panel.map(|panel| match narrow {
+            true => div().absolute().top_0().right_0().bottom_0().shadow_lg().child(panel).into_any_element(),
+            false => panel,
+        });
+        let body_w = self.tp.body_w.clone();
         let _ = window;
         div()
+            // The row's width decides beside or over; a frame that crosses it draws again.
+            .on_children_prepainted(move |bounds, window, _| {
+                let Some(row) = bounds.get(1) else { return };
+                let width = f32::from(row.size.width);
+                let was = body_w.replace(width);
+                if (was < PANEL_W + CHAT_MIN_W) != (width < PANEL_W + CHAT_MIN_W) {
+                    window.refresh();
+                }
+            })
             .id("task-page")
             .track_focus(&self.tp.focus)
             .size_full()
@@ -1724,16 +1750,51 @@ impl Shell {
             .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 // `]` shows or hides the panel, unless a text box is taking the keys.
                 if event.keystroke.key == "]" && !event.keystroke.modifiers.modified() && this.tp.focus.is_focused(window) {
-                    this.tp.panel = !this.tp.panel;
+                    let shown = this.tp_panel_shown();
+                    this.set_task_panel(!shown, cx);
                     cx.stop_propagation();
-                    cx.notify();
                 }
             }))
             .child(top)
             // min_w_0 and the clip: nothing in the thread may widen the page and push the
             // panel out of the window.
-            .child(div().flex_1().min_h_0().min_w_0().overflow_hidden().flex().child(middle).children(panel))
+            .child(div().relative().flex_1().min_h_0().min_w_0().overflow_hidden().flex().child(middle).children(panel))
             .into_any_element()
+    }
+
+    /// Whether the chat and panel's row is too narrow for the panel beside the chat.
+    fn tp_narrow(&self) -> bool {
+        let width = self.tp.body_w.get();
+        width > 0.0 && width < PANEL_W + CHAT_MIN_W
+    }
+
+    /// Whether the task page shows its panel: over the chat when narrow (until closed), else
+    /// beside it as the saved view says.
+    pub(in crate::shell) fn tp_panel_shown(&self) -> bool {
+        if self.tp_narrow() { self.tp.panel_over } else { self.projects.state.view.task_panel }
+    }
+
+    /// Shows or hides the task page's panel. Wide, the choice is saved for every task and the
+    /// next launch; narrow, it only opens or closes the panel over the chat.
+    pub(in crate::shell) fn set_task_panel(&mut self, shown: bool, cx: &mut Context<Self>) {
+        if self.tp_narrow() {
+            self.tp.panel_over = shown;
+            cx.notify();
+        } else {
+            self.save_view(|view| view.task_panel = shown, cx);
+        }
+    }
+
+    /// The header's panel button, always shown: lit while the panel is.
+    fn task_panel_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let shown = self.tp_panel_shown();
+        let button = crate::shell::organisms::ai::trace::icon_button("tp-panel-toggle".into(), PANEL_RIGHT, shown).on_click(cx.listener(move |this, _, _, cx| {
+            this.set_task_panel(!shown, cx);
+        }));
+        probed(
+            "tp-panel-toggle",
+            crate::ui::tooltip::Tooltip::new("tp-panel-toggle-tip", if shown { "Hide properties  ]" } else { "Show properties  ]" }).trigger(button),
+        )
     }
 
     /// ⋯: Back, the panel, Activity, Related and Browser (each in the middle column, with the
@@ -1760,7 +1821,7 @@ impl Shell {
                 this.tp.menu = *open;
                 cx.notify();
             }));
-        let panel = self.tp.panel;
+        let panel = self.tp_panel_shown();
         menu = menu
             .item(MenuItem::new("Back").on_select(cx.listener(|this, _, _, cx| {
                 this.tp.menu = false;
@@ -1768,8 +1829,7 @@ impl Shell {
             })))
             .item(MenuItem::new(if panel { "Hide properties" } else { "Show properties" }).shortcut("]").on_select(cx.listener(move |this, _, _, cx| {
                 this.tp.menu = false;
-                this.tp.panel = !panel;
-                cx.notify();
+                this.set_task_panel(!panel, cx);
             })))
             .separator();
         for (label, which) in [("Activity".to_string(), TaskTab::Activity), ("Related".to_string(), TaskTab::Related), (browser_tab_label(asks, steps), TaskTab::Browser)] {
@@ -3628,7 +3688,7 @@ impl Shell {
         };
         div()
             .id("tp-panel-body")
-            .w(px(320.0))
+            .w(px(PANEL_W))
             .flex_none()
             .h_full()
             .overflow_y_scroll()

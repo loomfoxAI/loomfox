@@ -347,6 +347,9 @@ pub struct AppView {
     /// The width the user dragged a channel's thread panel to. None: [`THREAD_WIDTH`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thread_width: Option<f32>,
+    /// A task page's panel (properties, description, sessions) beside its chat: ] or the
+    /// header's panel button. Kept across tasks and launches; nothing else turns it off.
+    pub task_panel: bool,
 }
 
 impl Default for AppView {
@@ -364,6 +367,7 @@ impl Default for AppView {
             last_page: None,
             last_row: None,
             thread_width: None,
+            task_panel: true,
         }
     }
 }
