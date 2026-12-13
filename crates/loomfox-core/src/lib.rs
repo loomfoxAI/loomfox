@@ -29,6 +29,7 @@ pub mod channel;
 pub mod decided;
 pub mod dm_read;
 pub mod checks;
+pub mod checkpoint;
 pub mod notes_skill;
 pub mod cleanup;
 pub mod devin_cloud;

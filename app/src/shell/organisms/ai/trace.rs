@@ -175,8 +175,10 @@ pub(in crate::shell) fn delivery_line(mark: AnyElement, words: String, color: Hs
         .font_weight(FontWeight::MEDIUM)
         .font_features(crate::tokens::fonts::numeric())
         .text_color(color)
-        .child(mark)
-        .child(words)
+        .max_w_full()
+        .child(div().flex_none().child(mark))
+        // A long reason (held: why) wraps in the column instead of running past its edge.
+        .child(div().min_w_0().child(words))
         .into_any_element()
 }
 
@@ -268,7 +270,7 @@ pub(in crate::shell) fn tip(id: String, words: &'static str, trigger: impl IntoE
 }
 
 /// A pill button: 28 tall (24 for `small`), rounded, a hairline border; `primary` fills it orange.
-pub(in crate::shell) fn pill(id: String, label: &'static str, primary: bool, small: bool) -> gpui::Stateful<gpui::Div> {
+pub(in crate::shell) fn pill(id: String, label: impl Into<SharedString>, primary: bool, small: bool) -> gpui::Stateful<gpui::Div> {
     div()
         .id(SharedString::from(id))
         .flex_none()
@@ -287,7 +289,7 @@ pub(in crate::shell) fn pill(id: String, label: &'static str, primary: bool, sma
         .when(!primary, |this| {
             this.border_color(gpui::rgb(0x303032)).text_color(if small { gpui::rgb(0xAAA9AD) } else { gpui::rgb(0xF6F5F4) }).hover(|this| this.bg(muted_fill()))
         })
-        .child(label)
+        .child(label.into())
 }
 
 impl Shell {
@@ -440,13 +442,15 @@ impl Shell {
     }
 
     /// An Item card (Confirmation): the mark in its tile, the title and its line, then actions;
-    /// orange-edged while it waits on you.
+    /// orange-edged while it waits on you. Its actions wrap under the words where it is narrow.
     pub(in crate::shell) fn ai_item_card(&self, key: &str, glyph: &'static [u8], title: String, line: String, actions: Vec<AnyElement>) -> AnyElement {
         probed(
             key.to_string(),
             div()
                 .max_w(px(600.0))
+                .min_w_0()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(px(12.0))
                 .py(px(12.0))
@@ -470,7 +474,7 @@ impl Shell {
                 .child(
                     div()
                         .flex_1()
-                        .min_w_0()
+                        .min_w(px(160.0))
                         .flex()
                         .flex_col()
                         .child(div().text_size(px(14.0)).line_height(px(20.0)).font_weight(FontWeight::SEMIBOLD).text_color(gpui::rgb(0xF6F5F4)).child(selectable_text::text(

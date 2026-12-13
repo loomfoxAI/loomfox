@@ -276,6 +276,10 @@ pub(in crate::shell) struct ChannelUi {
     pub select: TextSelection,
     /// A run's trace rows you opened or folded, by row key: over what their state says.
     pub trace_open: std::collections::HashMap<String, bool>,
+    /// Why a task thread's Restore or Undo didn't happen, by its row's key.
+    pub restore_said: std::collections::HashMap<String, String>,
+    /// Restore lines outside any task, for a channel's checkpoint rows (oldest first).
+    pub restores: Vec<loomfox_core::activity::Event>,
 }
 
 impl ChannelUi {
@@ -326,6 +330,8 @@ impl ChannelUi {
             invite_menu: false,
             select: TextSelection::new(),
             trace_open: std::collections::HashMap::new(),
+            restore_said: std::collections::HashMap::new(),
+            restores: Vec::new(),
             more_menu: false,
             pinned_only: false,
             ticking: false,
@@ -594,6 +600,8 @@ impl Shell {
     /// Reads the shown channel's posts off the UI thread, if they changed since last time.
     pub(in crate::shell) fn load_channel(&mut self, cx: &mut Context<Self>) {
         let Some(key) = self.shown_key() else { return };
+        // What its checkpoint rows read: restores outside any task.
+        self.ch.restores = self.current_company().map(|company| crate::shell::organisms::ai::task_chat::channel_restores(&company.path)).unwrap_or_default();
         let Some(company) = self.current_company() else { return };
         let channel = if key == NOTES {
             channel::notes(&company.path)
@@ -1942,7 +1950,12 @@ impl Shell {
         if item.project.is_some() {
             link = link.item(MenuItem::new("Unlink").on_select(cx.listener(|this, _, _, cx| this.link_channel(None, cx))));
         }
-        let members: Vec<&crate::data::FoxView> = item.members.iter().filter_map(|id| company.profile(id)).collect();
+        // Its bot members; with none, the bots an untagged post goes to (every hired bot).
+        let answering = match (item.members.is_empty(), who_answers(company, item, &[], None, "")) {
+            (true, Answers::Bots(ids)) => ids,
+            _ => item.members.clone(),
+        };
+        let members: Vec<&crate::data::FoxView> = answering.iter().filter_map(|id| company.profile(id)).collect();
         let toggle = cx.listener(|this, _, _, cx| {
             this.ch.panel = (this.ch.panel != Some(ChannelPanel::Details)).then_some(ChannelPanel::Details);
             this.ch.thread = None;
@@ -3083,6 +3096,40 @@ impl Shell {
         .detach();
     }
 
+    /// Make this a task, for a bot's answer in channel `channel`: a queued task for you in the
+    /// channel's project (the first project when it has none), its title the answer's first
+    /// line and its description the whole answer. Loomfox notes it in the answer's thread.
+    pub(in crate::shell) fn task_from_answer(&mut self, channel: &str, answer: &Post, cx: &mut Context<Self>) {
+        let Some(company) = self.current_company() else { return };
+        let Some(item) = company.channels.iter().find(|item| item.name == channel).cloned() else { return };
+        let own = item.project.as_deref().and_then(|id| company.projects.iter().find(|project| project.id == id));
+        let Some(project) = own.or_else(|| self.listed_projects().first().and_then(|ix| company.projects.get(*ix))) else {
+            self.ch.notice = Some("Add a project first: a task is made in one.".to_string());
+            cx.notify();
+            return;
+        };
+        let project_path = project.path.clone();
+        let title: String = answer.text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default().chars().take(80).collect();
+        let new = loomfox_core::task::NewTask { title, body: answer.text.trim().to_string(), ..Default::default() };
+        let root = answer.thread.clone().unwrap_or_else(|| answer.id.clone());
+        let job = cx.background_executor().spawn(async move {
+            let made = loomfox_core::task::create(&loomfox_core::Project::open(project_path), &new)?;
+            let id = made.id.clone().unwrap_or_else(|| made.key.clone());
+            channel::note(&item, &root, &format!("Made {id} from this answer"))?;
+            Ok::<_, String>(())
+        });
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.ch.notice = result.err();
+                this.reload(cx);
+                this.load_channel(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// [`busy_line`] under the box it was posted from (the thread's, or the channel's).
     fn heads_up(&self, in_thread: bool, theme: &Theme) -> Option<AnyElement> {
         let (posted_in_thread, line) = self.ch.heads_up.clone()?;
@@ -3675,15 +3722,17 @@ impl Shell {
         let failed = ended.filter(|run| run.failed()).map(|_| {
             crate::shell::molecules::task_state::glyph_badge(crate::shell::atoms::glyphs::Glyph::Failed, "Failed", format!("{trace_key}-failed"), theme, cx)
         });
-        let live_trace = trace_run.filter(|_| !trace.is_empty()).map(|run| {
-            div()
-                .flex()
-                .flex_col()
-                .children(self.trace_view(company, run, &trace, &trace_key, theme, cx))
-                // A task card in the channel already says how long its task's run works, with Stop.
-                .when(!task_card_shows(company, run, owners), |this| this.children(self.turn_card(&trace, run, &trace_key, theme, cx)))
-                .into_any_element()
+        // Its run folded to one line over the answer (Stop on it while it works, unless a task
+        // card in the channel already has it); its commits as checkpoint rows under it.
+        let run_line: Vec<AnyElement> = trace_run.map(|run| self.answer_trace(company, run, &trace, Some(when), !task_card_shows(company, run, owners), &trace_key, theme, cx)).unwrap_or_default();
+        let place = self.ch.data.as_ref().and_then(|data| company.channels.iter().find(|channel| channel.name == data.name)).map(|channel| {
+            let project = channel.project.as_deref().and_then(|id| company.projects.iter().find(|project| project.id == id)).map(|project| project.name.clone());
+            (channel.name.clone(), project.unwrap_or_else(|| format!("#{}", channel.name)))
         });
+        let checkpoints: Vec<AnyElement> = trace_run
+            .zip(place.as_ref())
+            .map(|(run, (channel, project))| self.answer_checkpoints(company, run, &trace, channel, project, &trace_key, cx))
+            .unwrap_or_default();
         let group = SharedString::from(format!("ch-post-{}", post.id));
         // On hover: Copy, and how its run went once it ended ("Run 3 · 14m · 41k tokens · $0.62").
         let copy = (!you).then(|| {
@@ -3728,8 +3777,10 @@ impl Shell {
                             .children(pill)
                             .children(failed),
                     )
+                    .when(!run_line.is_empty(), |this| this.child(div().mt_1().mb_1().flex().flex_col().children(run_line)))
                     // Markdown, fenced code with Copy, and @mentions, task ids and links that open.
                     .child(div().text_sm().line_height(px(21.0)).child(self.chat_text(&format!("post-{}", post.id), &post.text, Some(company), theme, cx)))
+                    .when(!checkpoints.is_empty(), |this| this.child(div().mt_2().flex().flex_col().gap_1().children(checkpoints)))
                     .when(!pictures.is_empty(), |this| this.child(div().mt_2().flex().flex_wrap().gap_2().children(pictures)))
                     .when(!chips.is_empty(), |this| this.child(div().mt_2().flex().flex_wrap().gap_2().children(chips)))
                     .children(cards)
@@ -3744,7 +3795,6 @@ impl Shell {
                         let names: Vec<String> = post.mentions.iter().map(|id| company.profile(id).map(|fox| fox.name.clone()).unwrap_or_else(|| id.clone())).collect();
                         this.child(probed(format!("ch-all-{ix}"), relay_line(&self.ch.select, &format!("sent-{}", post.id), format!("Sent to {}", and_list(&names)), arrived, theme, cx)))
                     })
-                    .children(live_trace)
                     .children(copy)
                     .children(footer),
             )
@@ -4031,6 +4081,7 @@ impl Shell {
         }
         rows.extend(self.pending_rows(company, &item.name, Some(&first.id), theme, cx));
         rows.extend(self.waking_rows(company, &item.name, Some(&first.id), theme, cx));
+        rows.extend(self.answer_chips(company, &item.name, &first.id, replies, cx));
         let width = self.projects.state.view.thread_width.unwrap_or(crate::ui_state::THREAD_WIDTH);
         div()
             .relative()

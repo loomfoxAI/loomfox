@@ -29,7 +29,7 @@ use crate::shell::pages::onboarding::probed;
 use crate::shell::pages::task_page::{Delivery, TaskPageData, delivery};
 use crate::tokens::brand;
 use crate::tokens::icons::{
-    CHECK, CIRCLE_CHECK, CIRCLE_DASHED, CIRCLE_DOT, CIRCLE_X, CLOCK, COPY, FILE_TEXT, INBOX, LIST, LOCK, PENCIL, REFRESH_CCW, THUMBS_DOWN,
+    CHECK, CIRCLE_CHECK, CIRCLE_DASHED, CIRCLE_DOT, CIRCLE_X, CLOCK, COPY, FILE_TEXT, GIT_COMMIT_VERTICAL, INBOX, LIST, LOCK, PENCIL, REFRESH_CCW, THUMBS_DOWN,
     THUMBS_DOWN_FILLED, THUMBS_UP, THUMBS_UP_FILLED, icon,
 };
 use crate::tokens::theme::Theme;
@@ -61,16 +61,57 @@ enum Entry {
     Ask(usize),
 }
 
-/// A rating's activity detail: "good <ts>", "bad <ts>" or "cleared <ts>", `ts` the answer's.
+/// The newest rating of the answer at `answer` among task `task`'s `rated` lines.
 fn rated(events: &[activity::Event], task: &str, answer: &str) -> Option<bool> {
-    let last = events.iter().rev().find(|event| {
-        event.verb == verb::RATED && event.task.as_deref() == Some(task) && event.detail.as_deref().is_some_and(|detail| detail.ends_with(answer))
-    })?;
-    match last.detail.as_deref()?.split_once(' ')?.0 {
-        "good" => Some(true),
-        "bad" => Some(false),
-        _ => None,
-    }
+    model::rating(events.iter().filter(|event| event.task.as_deref() == Some(task)), answer)
+}
+
+/// Where checkpoint rows are and what they read: the restore lines (`events`, oldest first),
+/// the task they are about (None in a channel), the title a line keeps and the folder's name
+/// in the confirm card ("OPN-1's folder").
+pub(in crate::shell) struct RestoreAt {
+    pub events: Vec<activity::Event>,
+    pub task: Option<String>,
+    pub title: String,
+    pub folder: String,
+}
+
+/// The restore lines outside any task (a channel's checkpoints), oldest first.
+pub(in crate::shell) fn channel_restores(company: &std::path::Path) -> Vec<activity::Event> {
+    let mut events: Vec<activity::Event> = activity::recent(company, usize::MAX)
+        .into_iter()
+        .filter(|event| event.task.is_none() && (event.verb == verb::RESTORED || event.verb == verb::UNRESTORED))
+        .collect();
+    events.reverse();
+    events
+}
+
+/// The bot whose agent works in `worktree` now, by name: any live session or dispatch run of
+/// the company there, whatever its task (a folder project's runs all share one folder).
+pub(in crate::shell) fn live_in(company: &CompanyView, worktree: &std::path::Path) -> Option<String> {
+    let fox = company
+        .home
+        .runs
+        .iter()
+        .find(|run| run.reachable && run.worktree.as_deref() == Some(worktree))
+        .map(|run| run.fox.clone())
+        .or_else(|| {
+            company.home.dispatches.iter().find(|run| run.live && run.session.as_ref().and_then(|session| session.worktree.as_deref()) == Some(worktree)).map(|run| run.worker.clone())
+        })?;
+    let fox = fox.unwrap_or_default();
+    Some(company.profile(&fox).map(|profile| profile.name.clone()).unwrap_or(if fox.is_empty() { "A bot".into() } else { fox }))
+}
+
+/// Now as `yyyymmdd-hhmmss` (UTC), for the branches Restore and Undo save to.
+fn restore_stamp() -> String {
+    let digits: String = loomfox_core::time::now().chars().filter(char::is_ascii_digit).take(14).collect();
+    let (day, time) = digits.split_at(8.min(digits.len()));
+    format!("{day}-{time}")
+}
+
+/// Whether your message at `ts` was sent again with Retry (a `retried` line names it).
+fn retried(events: &[activity::Event], task: &str, ts: &str) -> bool {
+    events.iter().any(|event| event.verb == verb::RETRIED && event.task.as_deref() == Some(task) && event.detail.as_deref() == Some(ts))
 }
 
 impl Shell {
@@ -132,7 +173,7 @@ impl Shell {
                 entries.push((when, Entry::Said(ix)));
             }
         }
-        for (ix, event) in company.home.activity.iter().enumerate() {
+        for (ix, event) in data.events.iter().enumerate() {
             if event.verb != verb::EDITED || event.task.as_deref() != Some(id.as_str()) {
                 continue;
             }
@@ -200,7 +241,13 @@ impl Shell {
             let element = match entry {
                 Entry::Yours(ix) => {
                     let message = &data.chat[*ix];
-                    let line = self.your_line(company, data, &turns, &traces, &views, *ix, now, theme, cx);
+                    let mut line = self.your_line(company, data, &turns, &traces, &views, *ix, now, theme, cx);
+                    if retried(&data.events, &id, &message.ts) {
+                        let dim_text: gpui::Hsla = gpui::rgb(0xAAA9AD).into();
+                        let mark = icon(REFRESH_CCW).size(px(12.0)).text_color(dim_text).into_any_element();
+                        let said = ai::delivery_line(mark, "Retried".into(), dim_text);
+                        line = Some(div().flex().items_center().gap(px(10.0)).child(said).children(line).into_any_element());
+                    }
                     let body = self.message_body(company, data, *ix, theme, cx);
                     let key = format!("y{}", message.ts);
                     let bubble = probed(format!("tp-you-{ix}"), ai::bubble(body, line));
@@ -214,11 +261,11 @@ impl Shell {
                     let message = &data.chat[*ix];
                     let head = self.turn_head(company, &message.by, at(&message.ts), &format!("tp-said-{ix}"), now, cx);
                     let body = ai::answer(self.message_body(company, data, *ix, theme, cx));
-                    let actions = self.turn_actions(company, data, &format!("tp-said-{ix}"), &message.by, &[message], None, last_bot == Some(n), theme, cx);
+                    let actions = self.turn_actions(company, data, &format!("tp-said-{ix}"), &message.by, None, &[message], None, last_bot == Some(n), theme, cx);
                     self.bot_message(&format!("tp-said-{ix}"), head, vec![body, actions])
                 },
                 Entry::Edit(ix) => {
-                    let event = &company.home.activity[*ix];
+                    let event = &data.events[*ix];
                     self.edit_row(company, data, event, &format!("tp-edit-{ix}"), now, cx)
                 },
                 Entry::Ask(ix) => {
@@ -244,7 +291,7 @@ impl Shell {
 
     /// A bot message: its head, then what it holds indented to its name. It is the hover group
     /// that shows an earlier answer's actions row.
-    fn bot_message(&self, key: &str, head: AnyElement, body: Vec<AnyElement>) -> AnyElement {
+    pub(in crate::shell) fn bot_message(&self, key: &str, head: AnyElement, body: Vec<AnyElement>) -> AnyElement {
         probed(
             key.to_string(),
             div()
@@ -363,15 +410,187 @@ impl Shell {
             let log = items.iter().map(|item| item.log()).collect::<Vec<_>>().join("\n\n");
             let mut buttons = Vec::new();
             if !text.is_empty() {
-                buttons.push(self.copy_pill(&format!("{key}-copy"), "Copy", COPY, text, cx));
+                buttons.push(self.copy_pill(&format!("{key}-copy"), "Copy", COPY, text, false, cx));
             }
-            buttons.push(self.copy_pill(&format!("{key}-copylog"), "Copy log", FILE_TEXT, log, cx));
+            buttons.push(self.copy_pill(&format!("{key}-copylog"), "Copy log", FILE_TEXT, log, false, cx));
             body.push(div().flex().items_center().gap(px(8.0)).children(buttons).into_any_element());
         } else if !answers.is_empty() {
-            body.push(self.turn_actions(company, data, &key, &turn.fox, &answers, Some(turn.start), last_bot, theme, cx));
+            body.push(self.turn_actions(company, data, &key, &turn.fox, view.session.as_ref().map(|session| session.id.clone()), &answers, Some(turn.start), last_bot, theme, cx));
+        }
+        if !running && let Some(worktree) = view.session.as_ref().and_then(|session| session.worktree.clone()) {
+            let id = data.task.id.clone().unwrap_or_else(|| data.task.key.clone());
+            let at = RestoreAt { events: data.events.clone(), task: Some(id.clone()), title: data.task.title.clone(), folder: format!("{id}'s folder") };
+            for (sha, subject) in model::checkpoints(items.iter().copied()) {
+                body.extend(self.checkpoint_rows(company, &at, &turn.fox, &worktree, &sha, &subject, &format!("{key}-c{sha}"), cx));
+            }
         }
         let head = self.turn_head(company, &turn.fox, turn.start, &key, now, cx);
         self.bot_message(&key, head, body)
+    }
+
+    /// After a Restore or Undo: the company, the task page's lines and a channel's restores again.
+    fn after_restore(&mut self, cx: &mut Context<Self>) {
+        self.reload(cx);
+        self.refresh_task_chat(cx);
+        if let Some(company) = self.current_company().map(|company| company.path.clone()) {
+            self.ch.restores = channel_restores(&company);
+        }
+    }
+
+    /// A commit the bot made in its folder this turn: "Theo committed Add the failing test ·
+    /// a3f9c21" with Restore and Copy sha. Restore asks first, then saves the folder's state (a
+    /// branch, and a stash for work not committed) and resets it to the commit; the row then
+    /// reads "Restored to a3f9c21" with Undo. Neither happens while a run works there. `at`
+    /// says where the row is (a task's thread or a channel) and holds its restore lines.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::shell) fn checkpoint_rows(
+        &self,
+        company: &CompanyView,
+        at: &RestoreAt,
+        fox: &str,
+        worktree: &std::path::Path,
+        sha: &str,
+        subject: &str,
+        key: &str,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        use loomfox_core::checkpoint::{self, Saved};
+        let name = company.profile(fox).map(|fox| fox.name.clone()).unwrap_or_else(|| fox.to_string());
+        let live = live_in(company, worktree);
+        // Restored to this commit, and not taken back nor restored elsewhere since.
+        let restores: Vec<(&activity::Event, Saved)> = at
+            .events
+            .iter()
+            .filter(|event| event.task == at.task && (event.verb == verb::RESTORED || event.verb == verb::UNRESTORED))
+            .filter_map(|event| Some((event, Saved::parse(event.detail.as_deref()?)?)))
+            .collect();
+        let restored = restores.last().filter(|(event, saved)| event.verb == verb::RESTORED && saved.sha == sha).map(|(_, saved)| saved.clone());
+        let (event_task, title, folder) = (at.task.clone(), at.title.clone(), at.folder.clone());
+        let dim_text: gpui::Hsla = gpui::rgb(0xAAA9AD).into();
+        let mark = icon(GIT_COMMIT_VERTICAL).size(px(14.0)).text_color(dim_text).into_any_element();
+        let line = |said: AnyElement, actions: Vec<AnyElement>| {
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(10.0))
+                .min_h(px(24.0))
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(dim_text)
+                // The mark stays with its words when the actions wrap under them (a narrow thread).
+                .child(div().min_w_0().max_w_full().flex().items_center().gap(px(10.0)).child(mark).child(said))
+                .children(actions)
+                .child(div().flex_1().min_w(px(12.0)).h(px(1.0)).bg(gpui::rgb(0x232326)))
+                .into_any_element()
+        };
+        let sha_word = |sha: &str| div().font_family(self.mono.clone()).text_size(px(11.5)).child(sha.to_string()).into_any_element();
+        let mut rows = Vec::new();
+        let (company_path, path) = (company.path.clone(), worktree.to_path_buf());
+        let event_of = move |verb: &str, fox: Option<&str>, detail: String| activity::Event { task: event_task.clone(), title: Some(title.clone()), ..activity::Event::new(verb).fox(fox).detail(detail) };
+        if let Some(saved) = restored {
+            let said = div().flex().items_center().gap(px(4.0)).child("Restored to").child(sha_word(sha)).into_any_element();
+            let (key_undo, live) = (key.to_string(), live.clone());
+            let undo = probed(
+                format!("{key}-undo"),
+                ai::pill(format!("{key}-undo"), "Undo", false, true).on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    let stamp = restore_stamp();
+                    match checkpoint::undo(&path, &saved, &stamp, live.as_deref()) {
+                        Ok(()) => {
+                            this.ch.restore_said.remove(&key_undo);
+                            activity::append(&company_path, &event_of(verb::UNRESTORED, None, saved.detail()));
+                            this.after_restore(cx);
+                        },
+                        Err(why) => {
+                            this.ch.restore_said.insert(key_undo.clone(), why);
+                        },
+                    }
+                    cx.notify();
+                })),
+            );
+            rows.push(line(said, vec![undo]));
+        } else {
+            let said = div().flex().items_center().gap(px(4.0)).min_w_0().child(div().min_w_0().truncate().child(format!("{name} committed {subject} ·"))).child(div().flex_none().child(sha_word(sha))).into_any_element();
+            let ask = format!("{key}-ask");
+            let asking = self.ai_open(&ask, false);
+            let (busy, key_busy) = (live.clone(), key.to_string());
+            let restore = probed(
+                format!("{key}-restore"),
+                ai::pill(format!("{key}-restore"), "Restore", false, true).on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    // A run working in the folder now: said at once, before any question.
+                    match &busy {
+                        Some(name) => {
+                            this.ch.restore_said.insert(key_busy.clone(), format!("{name} is working in this folder now. Stop the run first, then restore."));
+                        },
+                        None => {
+                            this.ch.restore_said.remove(&key_busy);
+                            this.ch.trace_open.insert(ask.clone(), true);
+                        },
+                    }
+                    cx.notify();
+                })),
+            );
+            let copy = self.copy_pill(&format!("{key}-copy"), "Copy sha", COPY, sha.to_string(), true, cx);
+            rows.push(line(said, vec![restore, copy]));
+            if asking {
+                let ask = format!("{key}-ask");
+                let cancel = {
+                    let ask = ask.clone();
+                    probed(
+                        format!("{key}-cancel"),
+                        ai::pill(format!("{key}-cancel"), "Cancel", false, false).on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.ch.trace_open.insert(ask.clone(), false);
+                            cx.notify();
+                        })),
+                    )
+                };
+                let (key_go, sha_go, fox_go, live) = (key.to_string(), sha.to_string(), fox.to_string(), live.clone());
+                let go = probed(
+                    format!("{key}-confirm"),
+                    ai::pill(format!("{key}-confirm"), "Restore", true, false).on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.ch.trace_open.insert(ask.clone(), false);
+                        let stamp = restore_stamp();
+                        match checkpoint::restore(&path, &sha_go, &stamp, live.as_deref()) {
+                            Ok(saved) => {
+                                this.ch.restore_said.remove(&key_go);
+                                activity::append(&company_path, &event_of(verb::RESTORED, Some(&fox_go), saved.detail()));
+                                this.after_restore(cx);
+                            },
+                            Err(why) => {
+                                this.ch.restore_said.insert(key_go.clone(), why);
+                            },
+                        }
+                        cx.notify();
+                    })),
+                );
+                rows.push(self.ai_item_card(
+                    &format!("{key}-card"),
+                    GIT_COMMIT_VERTICAL,
+                    format!("Reset {folder} to {sha}?"),
+                    "Your current state is saved and can be brought back.".into(),
+                    vec![cancel, go],
+                ));
+            }
+        }
+        if let Some(why) = self.ch.restore_said.get(key) {
+            rows.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(brand::fox_orange())
+                    .child(icon(CIRCLE_DOT).size(px(12.0)).flex_none().text_color(brand::fox_orange()))
+                    .child(div().min_w_0().child(why.clone()))
+                    .into_any_element(),
+            );
+        }
+        rows
     }
 
     /// An expanded turn's rows, by time: Received, then its items (a plan step's under it),
@@ -430,7 +649,7 @@ impl Shell {
             }
         }
         for ix in &turn.edits {
-            let event = &company.home.activity[*ix];
+            let event = &data.events[*ix];
             let when = loomfox_core::time::parse_rfc3339(&event.ts).unwrap_or(turn.start);
             rows.push((when, vec![self.edit_row(company, data, event, &format!("{key}-e{ix}"), now, cx)]));
         }
@@ -672,6 +891,7 @@ impl Shell {
         data: &TaskPageData,
         key: &str,
         fox: &str,
+        session: Option<String>,
         answers: &[&Message],
         start: Option<u64>,
         latest: bool,
@@ -689,7 +909,7 @@ impl Shell {
             .rev()
             .find(|message| message.by == GOD && loomfox_core::time::parse_rfc3339(&message.ts).is_some_and(|at| at <= before + 2))
             .map(|message| message.text.clone());
-        let rating = rated(&company.home.activity, &id, &first);
+        let rating = rated(&data.events, &id, &first);
         let mut row: Vec<AnyElement> = Vec::new();
         for action in model::actions(!text.is_empty(), false, latest, retry.is_some()) {
             let name = format!("{key}-{}", action.tip().to_lowercase().replace(' ', "-"));
@@ -704,13 +924,18 @@ impl Shell {
                         (false, true) => THUMBS_DOWN_FILLED,
                         (false, false) => THUMBS_DOWN,
                     };
-                    let (company_path, id, title, fox, first) = (company.path.clone(), id.clone(), task.title.clone(), fox.to_string(), first.clone());
+                    let (company_path, id, title, fox) = (company.path.clone(), id.clone(), task.title.clone(), fox.to_string());
+                    let said = match &session {
+                        Some(session) => format!("{first} {session}"),
+                        None => first.clone(),
+                    };
                     let button = ai::icon_button(name.clone(), glyph, on).on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         let word = if on { "cleared" } else if good { "good" } else { "bad" };
-                        let event = activity::Event::new(verb::RATED).task(Some(id.clone()), &title).fox(Some(&fox)).detail(format!("{word} {first}"));
+                        let event = activity::Event::new(verb::RATED).task(Some(id.clone()), &title).fox(Some(&fox)).detail(format!("{word} {said}"));
                         activity::append(&company_path, &event);
                         this.reload(cx);
+                        this.refresh_task_chat(cx);
                         cx.notify();
                     }));
                     probed(name.clone(), ai::tip(format!("{name}-tip"), action.tip(), button))
@@ -813,13 +1038,13 @@ impl Shell {
     }
 
     /// A pill that copies `text`, saying Copied for a moment.
-    fn copy_pill(&self, name: &str, label: &'static str, glyph: &'static [u8], text: String, cx: &mut Context<Self>) -> AnyElement {
+    fn copy_pill(&self, name: &str, label: &'static str, glyph: &'static [u8], text: String, small: bool, cx: &mut Context<Self>) -> AnyElement {
         let done = crate::shell::atoms::changes::confirm_label(name, label, "Copied", cx) == "Copied";
         let mark = name.to_string();
         probed(
             name.to_string(),
-            ai::pill(name.to_string(), if done { "Copied" } else { label }, false, false)
-                .child(icon(if done { CIRCLE_CHECK } else { glyph }).size(px(14.0)).text_color(gpui::rgb(0xE8E7EA)))
+            ai::pill(name.to_string(), if done { "Copied" } else { label }, false, small)
+                .child(icon(if done { CIRCLE_CHECK } else { glyph }).size(px(if small { 12.0 } else { 14.0 })).text_color(if small { gpui::rgb(0xAAA9AD) } else { gpui::rgb(0xE8E7EA) }))
                 .flex_row_reverse()
                 .on_click(cx.listener(move |_, _, _, cx| {
                     cx.stop_propagation();
@@ -844,7 +1069,7 @@ mod tests {
         let answer = "2026-12-13T06:05:00Z";
         let events = vec![rating(&format!("good {answer}"), "1"), rating("bad 2026-12-13T05:00:00Z", "2")];
         assert_eq!(rated(&events, "OPN-3", answer), Some(true));
-        let events = vec![rating(&format!("good {answer}"), "1"), rating(&format!("bad {answer}"), "2")];
+        let events = vec![rating(&format!("good {answer} 2026-12-13-060200-0ab1c2"), "1"), rating(&format!("bad {answer} 2026-12-13-060200-0ab1c2"), "2")];
         assert_eq!(rated(&events, "OPN-3", answer), Some(false));
         let events = vec![rating(&format!("good {answer}"), "1"), rating(&format!("cleared {answer}"), "2")];
         assert_eq!(rated(&events, "OPN-3", answer), None);

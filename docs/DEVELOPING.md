@@ -1412,10 +1412,27 @@ address and title).
   Codex has no permission-prompt hook, so its runs show no confirmation; compressed old rollouts
   (`.jsonl.zst`) aren't read. Agents write a command's output only once it finished, so a
   running command has no output to open. Test results come only from `cargo test`, Jest,
-  Vitest and pytest output. Left out of the design because nothing records them: checkpoints
-  and Restore, suggested replies, and a reasoning token count. An agent's permission prompt has
+  Vitest and pytest output. Left out of the design because nothing records them: suggested
+  replies other than the two below, and a reasoning token count. An agent's permission prompt has
   Answer (it opens where you answer it) rather than Approve / Deny in the channel. Direct chats
   don't show traces: their runs are one-shot lead runs without a transcript Loomfox reads.
+- **Channel answers** (`organisms/ai/channel.rs`): a bot's post in a channel is one Message with
+  its run folded to one line above the answer ("Ran 4 steps · 38s"; "Running 2 steps · 22s" with
+  Stop while it works, unless a task card in the channel already has Stop), its rows under it
+  when opened, and a checkpoint row for each commit the run made (as on the task page; the
+  confirm card names the channel's project folder, and restores outside any task are
+  `restored`/`unrestored` events with no task). Under a thread's answers, chips that act in one
+  click, only from what the bots said: "Start OPN-1 with Theo" for a To do task with a bot that
+  a finished answer names (at most two; it posts "@Theo start OPN-1" in the thread) and "Make
+  this a task" for the newest finished answer (a queued task for you in the channel's project,
+  noted in the thread). No row while no bot has finished an answer; nothing like "Ask Mira for
+  the full ranking", which nothing in the data supports. With no bot members the header's faces
+  and count are the bots an untagged post goes to (every hired bot), never 0. Your post and the
+  bots' answers stay in the thread panel; the main column shows the post with its replies line.
+- **Direct message turns** (`organisms/ai/dm.rs`): a DM is the same thread in a centred 720px
+  column: your messages as bubbles ("Retried", "Answered in 9s" under the newest), each answer a
+  Message (face, name, role, time) with Copy, Good, Bad and Retry (hover-revealed, always on the
+  newest). Ratings and retries are `rated` / `retried` events with no task and the bot as `fox`.
 - **Task chat turns** (`organisms/ai`): the task page's Chat is the AI Elements thread. Your
   messages are end-aligned muted bubbles that rise in (10px, 260ms, none under Reduce Motion),
   with one line under the newest: Sending…, "{bot} gets it when this turn ends", "{bot} got your
@@ -1428,9 +1445,27 @@ address and title).
   or more, the bot's own description edits with their diff, folder asks); earlier ones and a
   turn you wrote after fold to "Ran 6 steps · 3m 40s". A live turn ends with "Working 1m 48s ·
   step 3 of 4" and Stop; a failed one with Copy and Copy log; an answered one with Copy, Good,
-  Bad and Retry (always shown on the newest answer, on hover elsewhere). Good and Bad are kept
-  as `rated` activity events ("good <ts>" / "bad <ts>" / "cleared <ts>" for that answer); Retry
-  sends your message before it again, keeping your draft and held files. A failed test run
+  Bad and Retry (always shown on the newest answer, on hover elsewhere; Retry only on the bot's
+  last turn). Good and Bad are kept as `rated` activity events ("good <ts> <session>" / "bad …"
+  / "cleared …", `ts` the answer's, `session` the id of the session that gave it; pressing the
+  lit one again clears it). Retry sends your message before it again to the same bot, keeping
+  your draft and held files; the bubble it sent reads "Retried" (a `retried` event names its
+  time). The thread reads the task's own activity lines (`TaskPageData::events`, all of them,
+  oldest first). What your last message did reads only under its bubble; the line under the
+  composer says what the next one will do.
+  A commit the bot made in the task's folder that turn (a `git commit` call in its transcript,
+  sha and subject from git's `[branch sha] subject` line) is a checkpoint row: "Theo committed
+  Add the failing test · a3f9c21" with Restore and Copy sha. Restore asks first ("Reset OPN-1's
+  folder to a3f9c21? Your current state is saved and can be brought back.") and then
+  (`loomfox_core::checkpoint::restore`) stashes work not committed (named with the time),
+  creates `loomfox/before-restore-<yyyymmdd-hhmmss>` at the current commit and runs `git reset
+  --hard <sha>` in that worktree only; a `restored` event keeps sha, branch and stash. The row
+  then reads "Restored to a3f9c21" with Undo, which resets to that branch, applies the stash and
+  drops it (`unrestored`). Undo first saves what happened since the restore the same way: work
+  not committed in a stash, and commits made since on `loomfox/before-undo-<stamp>`. Both refuse,
+  changing nothing, while any run or session of the company works in that folder, whatever its
+  task (folder projects share one folder): Restore says so at once ("Theo is working in this
+  folder now. Stop the run first, then restore."). A failed test run
   opens by default to the failing case, its error and its app frames, framework frames folded.
   A waiting folder ask is the card "Let Mira work in contribution's folder?" with Not now and
   Allow (the same decision as Needs you; nothing grants it for you), placed in the live turn it

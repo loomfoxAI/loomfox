@@ -28,6 +28,8 @@ pub(in crate::shell) struct DirectUi {
     /// Whose conversation is loaded (a worker id).
     pub fox: String,
     pub turns: Vec<Turn>,
+    /// Your `rated` and `retried` lines about this conversation's answers, oldest first.
+    pub events: Vec<loomfox_core::activity::Event>,
     pub draft: Option<Workflow>,
     /// The steps the last reply changed.
     pub changed: Vec<usize>,
@@ -92,6 +94,7 @@ impl DirectUi {
         Self {
             fox: String::new(),
             turns: Vec::new(),
+            events: Vec::new(),
             draft: None,
             changed: Vec::new(),
             budget_changed: false,
@@ -148,6 +151,7 @@ impl Shell {
             self.direct.dry = false;
         }
         self.direct.turns = workflow_chat::turns(&path, fox);
+        self.direct.events = crate::shell::organisms::ai::dm::dm_events(&path, fox);
         self.direct.draft = workflow_chat::draft(&path, fox);
         self.direct.fox = fox.to_string();
     }
@@ -208,7 +212,7 @@ impl Shell {
 
     /// Writes `text` down as your message, with `held` files saved in the conversation's folder
     /// (the bot's prompt names them), and asks the lead; false when it wasn't sent.
-    fn direct_say(&mut self, text: String, held: &[std::path::PathBuf], window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(in crate::shell) fn direct_say(&mut self, text: String, held: &[std::path::PathBuf], window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.direct.busy.is_some() {
             return false;
         }
@@ -496,65 +500,31 @@ impl Shell {
             .iter()
             .enumerate()
             .map(|(ix, turn)| {
-                let yours = turn.yours();
-                let (face, name) = if yours {
-                    (self.user_avatar(24.0, theme), div().child(self.user_label()).into_any_element())
-                } else {
-                    (
-                        self.bot_link(
-                            format!("dm-turn-face-{ix}"),
-                            &lead.id,
-                            LinkLook::Face,
-                            crate::shell::molecules::foxes::fox_avatar(&lead.name, lead.portrait.as_ref(), 24.0),
-                            cx,
-                        ),
-                        self.bot_link(format!("dm-turn-name-{ix}"), &lead.id, LinkLook::Name, lead.name.clone(), cx),
-                    )
-                };
-                let chips = (!yours && ix == last && dm.busy.is_none() && !turn.questions.is_empty()).then(|| {
-                    div().flex().flex_wrap().gap_2().pt_1().children(turn.questions.iter().enumerate().map(|(n, question)| {
-                        let text = question.clone();
-                        probed(
-                            format!("dm-q-{n}"),
-                            Button::new(("dm-q", n), question.clone()).variant(ButtonVariant::Outline).size(ButtonSize::Xs).on_click(cx.listener(
-                                move |this, _, window, cx| {
-                                    this.direct_say(text.clone(), &[], window, cx);
-                                },
-                            )),
-                        )
-                    }))
-                });
-                probed(
-                    format!("dm-turn-{ix}"),
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .flex()
-                        .items_start()
-                        .gap_3()
-                        .child(face)
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap_0p5()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_baseline()
-                                        .gap_2()
-                                        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(name))
-                                        .when(turn.drafted, |this| {
-                                            this.child(div().text_xs().text_color(brand::apricot()).child("updated the draft"))
-                                        }),
+                let mut extra: Vec<AnyElement> = Vec::new();
+                if turn.drafted {
+                    extra.push(div().text_xs().text_color(brand::apricot()).child("updated the draft").into_any_element());
+                }
+                if !turn.yours() && ix == last && dm.busy.is_none() && !turn.questions.is_empty() {
+                    extra.push(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .children(turn.questions.iter().enumerate().map(|(n, question)| {
+                                let text = question.clone();
+                                probed(
+                                    format!("dm-q-{n}"),
+                                    Button::new(("dm-q", n), question.clone()).variant(ButtonVariant::Outline).size(ButtonSize::Xs).on_click(cx.listener(
+                                        move |this, _, window, cx| {
+                                            this.direct_say(text.clone(), &[], window, cx);
+                                        },
+                                    )),
                                 )
-                                .child(div().w_full().min_w_0().text_sm().line_height(px(21.0)).child(self.chat_text(&format!("turn-{ix}"), &turn.text, self.current_company(), theme, cx)))
-                                .children(crate::shell::molecules::composer::message_files(&format!("dm-turn-{ix}"), &turn.files, theme))
-                                .children(chips),
-                        ),
-                )
+                            }))
+                            .into_any_element(),
+                    );
+                }
+                self.dm_turn(lead, ix, extra, theme, cx)
             })
             .collect();
         // Loomfox's budget warning, among the turns at the time the bot passed its alert.
@@ -694,7 +664,10 @@ impl Shell {
                             .child(crate::shell::organisms::selectable_text::area(
                                 &self.ch.select,
                                 place,
-                                div().w_full().min_w_0().flex().flex_col().gap_4().px(px(pad * 4.0)).py_4().children(body),
+                                // One centred column, as the board's (720 wide); beside a channel, the side's width.
+                                div().w_full().min_w_0().px(px(pad * 4.0)).py_4().child(
+                                    div().w_full().max_w(px(720.0)).mx_auto().flex().flex_col().gap(px(24.0)).children(body),
+                                ),
                                 cx,
                             )),
                     )
@@ -703,6 +676,9 @@ impl Shell {
             .child(
                 div()
                     .flex_none()
+                    .w_full()
+                    .max_w(px(720.0 + pad * 8.0))
+                    .mx_auto()
                     .px(px(pad * 4.0))
                     .pb_4()
                     .flex()
