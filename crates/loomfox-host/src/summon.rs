@@ -106,7 +106,7 @@ pub fn trust_line(claude_json: &Path, company: &Company, place: &Project, worker
 /// reasons; nothing is written to ~/.codex. Without either, [`Why::NeedsOk`]: the run is held
 /// and an access request asks you. Returns arguments to put first.
 pub fn project_trust(claude_json: &Path, company: &Company, project: &Project, folder: &Path, worker: &str, spec: &AgentSpec) -> Result<Vec<String>, Why> {
-    let allowed = company.foxes().iter().any(|fox| fox.id == worker && fox.trust_projects.iter().any(|id| *id == project.id));
+    let allowed = company.foxes().iter().any(|fox| fox.id == worker && fox.trust_projects.contains(&project.id));
     let switched = project.repo().is_some_and(|repo| loomfox_core::git::trusted(&repo));
     match spec.caps.folder_trust {
         FolderTrust::ClaudeJson if folder_trust::claude_trusted(claude_json, folder) => Ok(Vec::new()),
