@@ -190,10 +190,10 @@ pub(in crate::shell) fn message_head(face: AnyElement, name: AnyElement, role: O
         .gap(px(8.0))
         .text_size(px(12.5))
         .text_color(dim())
-        .child(face)
-        .child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).text_color(gpui::rgb(0xF6F5F4)).child(name))
-        .children(role.filter(|role| !role.is_empty()))
-        .children(time.map(|time| div().font_family(mono.clone()).text_size(px(11.5)).child(time)))
+        .child(div().flex_none().child(face))
+        .child(div().flex_none().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).text_color(gpui::rgb(0xF6F5F4)).child(name))
+        .children(role.filter(|role| !role.is_empty()).map(|role| div().min_w_0().truncate().child(role)))
+        .children(time.map(|time| div().flex_none().font_family(mono.clone()).text_size(px(11.5)).child(time)))
         .into_any_element()
 }
 
@@ -368,7 +368,8 @@ impl Shell {
         } else {
             row
         };
-        probed(key.to_string(), row)
+        // Shrinkable, so a long command ends in … beside a Stop pill instead of pushing it out.
+        crate::shell::pages::onboarding::probed_shrink(key.to_string(), row)
     }
 
     /// A command's output in its panel: mono 12 on 19.5, at most 256 tall, 14px corners; the

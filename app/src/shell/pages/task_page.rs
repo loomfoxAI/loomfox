@@ -185,6 +185,21 @@ const RUN_STATUS_W: f32 = 132.0;
 const RUN_TIME_W: f32 = 64.0;
 const RUN_COST_W: f32 = 56.0;
 const RUN_END_W: f32 = 56.0;
+/// The narrowest a banner's words get before its buttons wrap under them.
+const BANNER_WORDS_MIN: f32 = 200.0;
+/// The narrowest the composer's who-answers chip gets: its face and a little of its words.
+const WHO_MIN_W: f32 = 64.0;
+
+/// A banner's line (mark, words, buttons): in a narrow column its buttons wrap under the words
+/// instead of squeezing them to one letter a line.
+fn banner_line(line: gpui::Div) -> gpui::Div {
+    line.flex().flex_wrap().items_center().gap_3()
+}
+
+/// A banner's words: they take the room its buttons leave, and no less than BANNER_WORDS_MIN.
+fn banner_words(words: gpui::Div) -> gpui::Div {
+    words.flex_1().min_w(px(BANNER_WORDS_MIN))
+}
 
 /// The shown task's state for its badge: its row's (see `home_work::task_state`), else what its
 /// status says when the company's rows don't have it (yet).
@@ -1161,16 +1176,21 @@ impl Shell {
         let agent = data.runs.last().map(|run| run.session.agent.clone()).or_else(|| task.agent.clone()).map(|agent| self.agent_label(&agent));
         let who = assignee.map(|(fox, profile)| {
             let face = crate::shell::molecules::foxes::fox_avatar(&profile.name, profile.portrait.as_ref(), 20.0);
+            // It gives way (the agent's name, then the bot's, end in …) before ‹ ›, Notify or ⋯
+            // would leave the window.
             div()
-                .flex_none()
+                .min_w_0()
+                .overflow_hidden()
                 .flex()
                 .items_center()
                 .gap(px(8.0))
                 .text_size(px(13.0))
                 .text_color(gpui::rgb(0xAAA9AD))
-                .child(self.bot_link("tp-who-face", &fox, LinkLook::Face, face, cx))
-                .child(self.bot_link("tp-who-name", &fox, LinkLook::Name, profile.name.clone(), cx))
-                .children(agent.clone().map(|agent| div().flex().gap(px(8.0)).child("·").child(agent)))
+                .child(div().flex_none().child(self.bot_link("tp-who-face", &fox, LinkLook::Face, face, cx)))
+                .child(div().min_w_0().truncate().child(self.bot_link("tp-who-name", &fox, LinkLook::Name, profile.name.clone(), cx)))
+                .children(agent.clone().map(|agent| {
+                    div().min_w_0().flex().gap(px(8.0)).child(div().flex_none().child("·")).child(div().min_w_0().truncate().child(agent))
+                }))
         });
         let asks = browser_asks(company, data, now).len();
         let browser_pill = (asks > 0).then(|| {
@@ -1189,6 +1209,8 @@ impl Shell {
         let top = div()
             .flex_none()
             .h(px(57.0))
+            .min_w_0()
+            .overflow_hidden()
             .flex()
             .items_center()
             .gap(px(12.0))
@@ -1222,10 +1244,7 @@ impl Shell {
         let held = (!run.is_some_and(|run| run.needs_you)).then_some(()).and(waits.clone()).map(|words| {
             let on_you = task.blocked.as_ref().is_some_and(|blocked| matches!(blocked.by.as_str(), "you" | GOD));
             let flagged = task.blocked.is_some();
-            div()
-                .flex()
-                .items_center()
-                .gap_3()
+            banner_line(div())
                 .px_4()
                 .py(px(10.0))
                 .rounded(px(12.0))
@@ -1233,13 +1252,11 @@ impl Shell {
                 .when(on_you, |this| this.border_color(gpui::rgb(0x4a2a26)).bg(gpui::rgb(0x1d1311)))
                 .when(!on_you, |this| this.border_color(theme.border).bg(brand::panel_raised()))
                 .child(crate::shell::glyph_mark(Glyph::of(&state), 14.0, "tp-held", theme, cx))
-                .child(
+                .child(banner_words(
                     div()
-                        .flex_1()
-                        .min_w_0()
                         .child(div().font_weight(FontWeight::SEMIBOLD).child(if on_you { "Waiting on you." } else { "Waiting on other work." }))
                         .child(div().text_sm().text_color(theme.muted_foreground).child(words)),
-                )
+                ))
                 .when(flagged, |this| {
                     this.child(probed(
                         "tp-unblock",
@@ -1320,21 +1337,16 @@ impl Shell {
                     .border_color(gpui::rgba(0x8ab4ff73))
                     .bg(gpui::rgb(0x11151f))
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
+                        banner_line(div())
                             .child(crate::shell::glyph_mark(Glyph::of(&state), 14.0, "tp-review-mark", theme, cx))
-                            .child(
+                            .child(banner_words(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
                                     .child(div().font_weight(FontWeight::SEMIBOLD).child("Ready for your review."))
                                     .child(div().text_sm().text_color(theme.muted_foreground).child(words))
                                     .children(files.map(|line| {
                                         div().mt_1().text_xs().font_family(mono.clone()).text_color(theme.muted_foreground).child(line)
                                     })),
-                            )
+                            ))
                             .when(!asking, |this| {
                                 this.child(banner_button("tp-request-changes", "Request changes", false, cx.listener(|this, _, window, cx| {
                                     this.start_send_back(window, cx)
@@ -1360,10 +1372,7 @@ impl Shell {
                     .unwrap_or_else(|| format!("{worker} is waiting for your answer.")),
             };
             let answer = run.clone();
-            div()
-                .flex()
-                .items_center()
-                .gap_3()
+            banner_line(div())
                 .px_4()
                 .py(px(10.0))
                 .rounded(px(12.0))
@@ -1371,13 +1380,11 @@ impl Shell {
                 .border_color(gpui::rgb(0x4a2a26))
                 .bg(gpui::rgb(0x1d1311))
                 .child(crate::shell::glyph_mark(Glyph::of(&run.state), 14.0, "tp-asking", theme, cx))
-                .child(
+                .child(banner_words(
                     div()
-                        .flex_1()
-                        .min_w_0()
                         .child(div().font_weight(FontWeight::SEMIBOLD).child("Waiting on you."))
                         .child(div().text_sm().text_color(theme.muted_foreground).child(ask)),
-                )
+                ))
                 .child(probed(
                     "tp-answer",
                     crate::shell::pages::onboarding::pill_button(
@@ -1578,12 +1585,9 @@ impl Shell {
         // Archive refused for uncommitted changes: they are lost if it goes ahead.
         let archive_dirty = self.tp.archive_dirty.clone().map(|files| {
             let live = run.is_some();
-            div()
-                .flex()
-                .items_center()
-                .gap_3()
+            banner_line(div())
                 .text_sm()
-                .child(div().flex_1().min_w_0().child(format!("Its folder has uncommitted changes, lost if it is archived: {}", files.join(", "))))
+                .child(banner_words(div()).child(format!("Its folder has uncommitted changes, lost if it is archived: {}", files.join(", "))))
                 .child(probed(
                     "tp-archive-anyway",
                     Button::new("tp-archive-anyway", "Archive anyway").variant(ButtonVariant::Destructive).size(ButtonSize::Sm).on_click(
@@ -1726,7 +1730,9 @@ impl Shell {
                 }
             }))
             .child(top)
-            .child(div().flex_1().min_h_0().flex().child(middle).children(panel))
+            // min_w_0 and the clip: nothing in the thread may widen the page and push the
+            // panel out of the window.
+            .child(div().flex_1().min_h_0().min_w_0().overflow_hidden().flex().child(middle).children(panel))
             .into_any_element()
     }
 
@@ -1960,11 +1966,25 @@ impl Shell {
             },
             theme,
         );
-        let chip = div().id("tp-assign").flex().items_center().gap_1().h(px(32.0)).px_1().rounded_full().cursor_pointer().hover(|this| this.bg(theme.accent)).child(who);
+        // It gives way ("Mira ans…") to the pills beside it instead of running under them.
+        let chip = div()
+            .id("tp-assign")
+            .min_w_0()
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .gap_1()
+            .h(px(32.0))
+            .px_1()
+            .rounded_full()
+            .cursor_pointer()
+            .hover(|this| this.bg(theme.accent))
+            .child(who);
         let mut menu = DropdownMenu::new("tp-assign-menu", self.tp.reply_to_menu)
+            .full_width(true)
             .side(Side::Top)
             .width(px(220.0))
-            .trigger(probed("tp-assign", chip))
+            .trigger(crate::shell::pages::onboarding::probed_shrink("tp-assign", chip))
             .on_open_change(cx.listener(|this, open: &bool, _, cx| {
                 this.tp.reply_to_menu = *open;
                 cx.notify();
@@ -2079,12 +2099,14 @@ impl Shell {
             .children(chips)
             .child(composer::text_area("tp-reply".into(), self.tp.reply.clone()))
             .child(
+                // In a narrow column the pills and Send wrap to a second line; who answers keeps
+                // at least its face (the reassign menu) and its words end in ….
                 composer::footer()
+                    .flex_wrap()
                     .child(attach)
-                    .child(div().min_w_0().flex().child(menu))
-                    .child(div().flex_1())
+                    .child(div().flex_1().min_w(px(WHO_MIN_W)).overflow_hidden().flex().child(menu))
                     .children(pills)
-                    .child(composer::send_circle("tp-send", can_send, cx.listener(|this, _, window, cx| this.send_task_reply(window, cx)))),
+                    .child(div().ml_auto().child(composer::send_circle("tp-send", can_send, cx.listener(|this, _, window, cx| this.send_task_reply(window, cx))))),
             );
         div()
             .flex()
@@ -2932,6 +2954,8 @@ impl Shell {
             }))
             .child(icon(CHEVRON_DOWN).size(px(12.0)).text_color(theme.muted_foreground));
         let mut assignee_menu = DropdownMenu::new("tp-assignee-menu", self.tp.assignee_menu)
+            // The role gives way (… ) so Open profile stays inside the panel.
+            .full_width(true)
             .side(Side::Bottom)
             .width(px(200.0))
             .trigger(probed("tp-assignee", assignee_trigger))
@@ -3148,7 +3172,13 @@ impl Shell {
         let approver = (!asks.is_empty()).then(|| prop("Approver", text(format!("You, before {}", asks.join(", ")))));
         // The picker reassigns; Open profile beside it opens the bot's page.
         let open_profile = task.fox.as_deref().filter(|fox| company.profile(fox).is_some()).map(|fox| {
-            self.bot_link("tp-assignee-open", fox, LinkLook::Name, div().text_xs().text_color(theme.muted_foreground).child("Open profile"), cx)
+            div().flex_none().child(self.bot_link(
+                "tp-assignee-open",
+                fox,
+                LinkLook::Name,
+                div().whitespace_nowrap().text_xs().text_color(theme.muted_foreground).child("Open profile"),
+                cx,
+            ))
         });
         let assignee_row = div().flex().items_center().gap_2().min_w_0().child(assignee_menu).children(open_profile).into_any_element();
         // Work.
@@ -4147,6 +4177,45 @@ fn task_driver(company: &CompanyView, fox: Option<&str>, key: &str) -> Driver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A banner in a column too narrow for its words and its buttons side by side; where each
+    /// piece was laid out goes in `drawn`.
+    struct NarrowBanner {
+        drawn: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<&'static str, gpui::Bounds<gpui::Pixels>>>>,
+    }
+
+    impl gpui::Render for NarrowBanner {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let probe = |name: &'static str, element: gpui::Div| {
+                let drawn = self.drawn.clone();
+                div().on_children_prepainted(move |bounds, _, _| {
+                    drawn.borrow_mut().insert(name, bounds[0]);
+                }).child(element)
+            };
+            div().size_full().child(
+                banner_line(div().w(px(300.0)))
+                    .child(div().flex_none().size(px(14.0)))
+                    .child(probe("words", banner_words(div().h(px(40.0)))))
+                    .child(probe("request", div().flex_none().w(px(140.0)).h(px(32.0))))
+                    .child(probe("approve", div().flex_none().w(px(180.0)).h(px(32.0)))),
+            )
+        }
+    }
+
+    /// The bug where a review banner's words became one letter a line (its buttons took the
+    /// column): the words keep BANNER_WORDS_MIN, and the buttons wrap under them.
+    #[gpui::test]
+    fn a_narrow_banners_buttons_wrap_under_its_words(cx: &mut gpui::TestAppContext) {
+        let drawn = std::rc::Rc::new(std::cell::RefCell::new(std::collections::HashMap::new()));
+        let shared = drawn.clone();
+        let (_, cx) = cx.add_window_view(move |_, _| NarrowBanner { drawn: shared });
+        cx.run_until_parked();
+        let drawn = drawn.borrow();
+        let (words, request, approve) = (drawn["words"], drawn["request"], drawn["approve"]);
+        assert!(f32::from(words.size.width) >= BANNER_WORDS_MIN, "words {:?}", words.size);
+        assert!(request.origin.y >= words.origin.y + words.size.height, "Request changes {request:?} sits under the words {words:?}");
+        assert!(f32::from(approve.origin.x + approve.size.width) <= 300.0, "Approve {approve:?} stays inside the banner");
+    }
 
     /// A run's title is what its agent said when that is a sentence; a bare hook event name,
     /// or nothing, falls back to the task's title.
