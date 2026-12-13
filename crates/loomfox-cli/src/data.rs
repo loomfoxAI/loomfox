@@ -932,6 +932,21 @@ pub fn task(global: &Global, command: TaskCommand) -> Result<Out> {
                 json!({ "task": id, "project": project.id, "by": said.by, "ts": said.ts, "text": said.text }),
             ))
         },
+        TaskCommand::Edit { task, project, title, body, body_file, append } => {
+            let (project, item) = find_task(&here, project.as_deref(), &task)?;
+            // A session running as a bot edits as that bot; anyone else, as you.
+            let by = std::env::var("LOOMFOX_FOX")
+                .ok()
+                .filter(|id| here.company.foxes().iter().any(|each| each.id == *id))
+                .unwrap_or_else(|| fox::GOD.to_string());
+            let body = if body.is_some() || body_file.is_some() { Some(body_text(body, body_file)?) } else { None };
+            let edited = task::edit(&project, &item, title.as_deref(), body.as_deref(), append.as_deref(), &by)?;
+            let id = edited.id.clone().unwrap_or_else(|| edited.key.clone());
+            let text = if edited == item { format!("Task {id} already reads that way.") } else { format!("Edited task {id}.") };
+            let mut value = task_json(&here, &edited);
+            value["project"] = project.id.into();
+            Ok(Out::new(text, value))
+        },
         TaskCommand::Diff { task, project } => {
             let (project, item) = find_task(&here, project.as_deref(), &task)?;
             let files = task::diff(&project, &item)?;

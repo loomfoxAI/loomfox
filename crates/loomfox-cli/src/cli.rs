@@ -747,6 +747,25 @@ pub enum TaskCommand {
         #[arg(long)]
         project: Option<String>,
     },
+    /// Change the task's title or description, as the bot this session runs as (LOOMFOX_FOX),
+    /// else as you. Everything else about the task stays, and it never moves the task.
+    Edit {
+        task: String,
+        #[arg(long)]
+        project: Option<String>,
+        /// The new title.
+        #[arg(long)]
+        title: Option<String>,
+        /// The new description, in markdown (replaces the old one).
+        #[arg(long, conflicts_with = "body_file", allow_hyphen_values = true)]
+        body: Option<String>,
+        /// Read the new description from this file (`-` for stdin).
+        #[arg(long, value_name = "FILE")]
+        body_file: Option<PathBuf>,
+        /// Add this markdown to the end of the description.
+        #[arg(long, allow_hyphen_values = true)]
+        append: Option<String>,
+    },
     /// The task's changes against its base, as a unified diff.
     Diff {
         task: String,

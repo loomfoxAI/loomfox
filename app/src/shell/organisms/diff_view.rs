@@ -277,16 +277,16 @@ fn file_name(path: &str) -> &str {
 }
 
 // Colours of the board's diff: green and red washes under light text, blue hunk headers.
-fn added_bg() -> Hsla {
+pub(in crate::shell) fn added_bg() -> Hsla {
     Hsla { a: 0.09, ..brand::success() }
 }
-fn removed_bg() -> Hsla {
+pub(in crate::shell) fn removed_bg() -> Hsla {
     Hsla { a: 0.09, ..rgb(0xf07a6a).into() }
 }
-fn added_fg() -> Hsla {
+pub(in crate::shell) fn added_fg() -> Hsla {
     rgb(0xb9f0cf).into()
 }
-fn removed_fg() -> Hsla {
+pub(in crate::shell) fn removed_fg() -> Hsla {
     rgb(0xf8b7ad).into()
 }
 fn number_fg() -> Hsla {
