@@ -226,6 +226,13 @@ pub fn connector_mark(catalog: &str, name: &str, size: f32) -> Div {
         .child(svg().data(entry.logo_svg.as_bytes()).size(px(size * 0.6)).text_color(color))
 }
 
+/// A connector's mark: its list entry's, found by [`loomfox_core::worker::entry_for`] when it was
+/// added by hand, else a letter tile.
+pub fn connector_logo(connector: &loomfox_core::worker::Connector, size: f32) -> Div {
+    let catalog = loomfox_core::worker::entry_for(connector).map_or(connector.catalog.as_str(), |entry| entry.id.as_str());
+    connector_mark(catalog, &connector.name, size)
+}
+
 /// The first letter of a name's first two words, skipping marks: "Devin (cloud)" is "DC".
 fn letters(name: &str) -> String {
     name.split_whitespace().filter_map(|word| word.chars().find(|c| c.is_alphanumeric())).take(2).collect()

@@ -341,13 +341,14 @@ impl FileViewer {
                     .min_w_0()
                     .flex()
                     .overflow_hidden()
-                    .font_family(self.mono.clone())
+                    .font_family(crate::tokens::fonts::SANS)
+                    .font_features(crate::tokens::fonts::numeric())
                     .whitespace_nowrap()
                     .child(div().flex_shrink(1.0).min_w_0().truncate().child(folder))
                     .child(div().flex_none().font_weight(gpui::FontWeight::SEMIBOLD).text_color(theme.foreground).child(name)),
             )
             .when_some(self.letter, |this, (letter, color)| {
-                this.child(div().font_family(self.mono.clone()).text_color(color).child(letter)).child("·")
+                this.child(div().font_family(crate::tokens::fonts::SANS).text_color(color).child(letter)).child("·")
             })
             // An image says its size; text that it is read only.
             .child(div().mr_1().child(match (&self.content, self.size) {

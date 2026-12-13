@@ -19,7 +19,7 @@ use crate::shell::Shell;
 use crate::shell::pages::onboarding::{chalk_button, pill_button, probed};
 use crate::shell::pages::settings_page::SettingsSection;
 use crate::shell::organisms::worker_settings::{
-    agent_choice, field, field_row, initials_tile, model_typed, models, pill_chip, row, section, select_trigger, suggested, tag, text_row,
+    agent_choice, field, field_row, initials_tile, model_typed, models, pill_chip, section, select_trigger, suggested, tag, text_row,
 };
 use crate::tokens::brand;
 use crate::tokens::icons::{SPARKLES, icon};
@@ -537,7 +537,6 @@ impl Shell {
     /// The Hire page.
     pub(in crate::shell) fn hire_page(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let Some(company) = self.current_company() else { return div().into_any_element() };
-        let mono: SharedString = crate::tokens::fonts::mono(cx);
         let busy = self.hire.busy.is_some();
         let describe = div()
             .flex()
@@ -643,7 +642,7 @@ impl Shell {
                 .gap_8()
                 .child(self.hire_identity(company, theme, cx))
                 .child(self.hire_agent(theme, cx))
-                .child(self.hire_skills(&mono, theme, cx))
+                .child(self.hire_skills(theme, cx))
                 .child(self.hire_connectors(company, theme, cx))
                 .child(
                     section("First memory", None, theme)
@@ -834,18 +833,17 @@ impl Shell {
             .into_any_element()
     }
 
-    fn hire_skills(&self, mono: &SharedString, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn hire_skills(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let library = library();
         let wanted = suggested(&self.new_fox.role.read(cx).text());
         let required = loomfox_core::agent_skill::SKILLS.iter().enumerate().map(|(ix, skill)| {
-            row(
+            text_row(
                 initials_tile(skill.name, theme),
                 div().flex().items_center().gap_2().child(div().text_sm().child(skill.name)).child(tag("required", theme)),
                 "installed by Loomfox".into(),
                 Switch::new(if ix == 0 { "hire-skill-cli".into() } else { SharedString::from(format!("hire-skill-req-{ix}")) }, true)
                     .disabled(true)
                     .into_any_element(),
-                mono,
                 theme,
             )
         });
@@ -924,7 +922,7 @@ impl Shell {
     fn hire_connectors(&self, company: &crate::data::CompanyView, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let have = worker::connectors(&company.path);
         let mut items: Vec<(String, String, String, bool)> =
-            have.iter().map(|c| (c.id.clone(), c.name.clone(), c.catalog.clone(), true)).collect();
+            have.iter().map(|c| (c.id.clone(), c.name.clone(), worker::entry_for(c).map_or(c.catalog.clone(), |entry| entry.id.clone()), true)).collect();
         for entry in worker::catalog() {
             if !items.iter().any(|(id, ..)| *id == entry.id) {
                 items.push((entry.id.clone(), entry.name.clone(), entry.id.clone(), false));

@@ -63,7 +63,7 @@ impl Shell {
             (crate::shell::atoms::logos::agent_mark(&agent, &name, 14.0).into_any_element(), words)
         });
         let role = bot.role.as_deref().map(crate::shell::organisms::workflow_chat::role_label);
-        let head = ai::message_head_by(face, name, role, wrote, at(turn).map(|when| clock(when, now)), &self.mono);
+        let head = ai::message_head_by(face, name, role, wrote, at(turn).map(|when| clock(when, now)));
         let latest = !dm.turns[ix + 1..].iter().any(|later| !later.yours()) && dm.busy.is_none();
         let mut body = vec![ai::answer(div().flex().flex_col().gap_2().child(text).children(files).into_any_element())];
         body.extend(extra);

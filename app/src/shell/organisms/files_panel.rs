@@ -1055,7 +1055,7 @@ impl FilesPanel {
                     .min_w_0()
                     .truncate()
                     .ml_1()
-                    .font_family(crate::tokens::fonts::mono(cx))
+                    .font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric())
                     .text_size(px(12.5))
                     .text_color(name_color)
                     .child(if row.is_dir { format!("{}/", shown(&row.name)) } else { shown(&row.name).to_string() }),

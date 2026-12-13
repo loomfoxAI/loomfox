@@ -2190,7 +2190,7 @@ impl Shell {
             .children(rows.into_iter().enumerate().map(|(ix, row)| {
                 div().when(ix > 0, |this| this.border_t_1().border_color(theme.border)).child(row)
             }));
-        let mono = |text: String| div().font_family(self.mono.clone()).text_color(theme.foreground).child(text);
+        let mono = |text: String| div().font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).text_color(theme.foreground).child(text);
         // The startup file named is the one Connect writes to; with none found, Settings › Setup
         // has the PATH line.
         let rc = status.rc.as_ref().map(|_| status.rc_name());
@@ -2387,7 +2387,7 @@ impl Shell {
                         "Loomfox runs this in a terminal you can watch, then connects {}.",
                         agent.name
                     )))
-                    .child(div().text_xs().font_family(self.mono.clone()).child(format!("$ {}", method.command)))
+                    .child(div().text_xs().font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).child(format!("$ {}", method.command)))
                     .child(
                         div()
                             .flex()
@@ -2569,7 +2569,7 @@ impl Shell {
                             div()
                                 .truncate()
                                 .text_xs()
-                                .font_family(self.mono.clone())
+                                .font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric())
                                 .text_color(theme.muted_foreground)
                                 .child(source.shown.clone()),
                         ),
@@ -2719,7 +2719,7 @@ impl Shell {
                                 .flex_col()
                                 .items_start()
                                 .gap_2()
-                                .child(code_line(&status.line, self.mono.clone(), theme))
+                                .child(code_line(&status.line, theme))
                                 .child(div().flex().flex_wrap().items_center().gap_2().child(probed(
                                     "setup-copy-line",
                                     Button::new(
@@ -2908,7 +2908,7 @@ impl Shell {
                         .child(
                             div()
                                 .truncate()
-                                .font_family(self.mono.clone())
+                                .font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric())
                                 .text_xs()
                                 .text_color(if failed { theme.destructive } else { theme.muted_foreground.opacity(0.8) })
                                 .child(match &phase {
@@ -2920,7 +2920,7 @@ impl Shell {
                 )
                 .when(current, |line| {
                     line.child(
-                        div().flex_none().font_family(self.mono.clone()).text_xs().text_color(theme.muted_foreground).child(version.clone()),
+                        div().flex_none().font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).text_xs().text_color(theme.muted_foreground).child(version.clone()),
                     )
                 })
                 .children(action.map(|action| div().flex_none().child(action)));
@@ -3135,7 +3135,7 @@ impl Shell {
                 this.onboarding.needs_focus = !*open;
                 cx.notify();
             }))
-            .child(code_line(&format!("{}\n{line}", setup::RC_MARK), self.mono.clone(), theme))
+            .child(code_line(&format!("{}\n{line}", setup::RC_MARK), theme))
             .footer(
                 div()
                     .flex()
@@ -3828,7 +3828,7 @@ fn appear_check(id: String, reduced: bool) -> AnyElement {
     .into_any_element()
 }
 
-fn code_line(text: &str, mono: SharedString, theme: &Theme) -> Div {
+fn code_line(text: &str, theme: &Theme) -> Div {
     div()
         .px_2()
         .py_1()
@@ -3836,7 +3836,7 @@ fn code_line(text: &str, mono: SharedString, theme: &Theme) -> Div {
         .bg(brand::panel_raised())
         .border_1()
         .border_color(theme.border)
-        .font_family(mono)
+        .font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric())
         .text_xs()
         .flex()
         .flex_col()

@@ -309,7 +309,7 @@ impl Shell {
                 .pt_1()
                 .pb_2()
                 .text_xs()
-                .font_family(self.mono.clone())
+                .font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric())
                 .text_color(theme.muted_foreground)
                 .truncate()
                 .child(self.globe_folder_text(&account))
