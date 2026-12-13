@@ -238,8 +238,9 @@ pub fn ask(company: &Company, item: &Approval, text: &str, live: Live) -> Result
 }
 
 /// Your reply to mail `id` from a bot: sent the way `loomfox reply` sends it (to the run that
-/// wrote it while it runs, else to its bot's box) and kept in your DM with that bot, its
-/// message first, so the conversation is in one place. `files` are what you attached, already
+/// wrote it while it runs, else to its bot's box) and, when it is about no task, kept in your
+/// DM with that bot, its message first, so the conversation is in one place. A task's message
+/// ([`crate::unread::task_of`]) and your answer stay out of the DM. `files` are what you attached, already
 /// saved in the DM's folder (full paths): the bot is told where to read them. Returns what
 /// reaches them.
 pub fn reply_from_you(company: &Company, id: &str, text: &str, files: &[std::path::PathBuf], live: Live) -> Result<Reach, String> {
@@ -260,8 +261,10 @@ pub fn reply_from_you(company: &Company, id: &str, text: &str, files: &[std::pat
         return Err("Your reply was held for approval.".into());
     };
     let fox = from.as_ref().and_then(|run| run.worker.clone()).or_else(|| original.from.strip_prefix("worker:").map(str::to_string));
-    // The reply went out; the DM is its copy, so failing to write it doesn't undo the send.
-    if let Some(fox) = fox.filter(|fox| company.foxes().iter().any(|each| each.id == *fox)) {
+    // The reply went out; the DM is its copy, so failing to write it doesn't undo the send. A
+    // task's message and your answer stay with the task: the DM is for talk outside any task.
+    let about_task = crate::unread::task_of(&original, |_| from.as_ref().and_then(|run| run.task.clone())).is_some();
+    if let Some(fox) = fox.filter(|fox| !about_task && company.foxes().iter().any(|each| each.id == *fox)) {
         let turns = crate::workflow_chat::turns(&company.path, &fox);
         if !turns.iter().any(|turn| turn.by == fox && turn.text == original.body.trim()) {
             let _ = crate::workflow_chat::record(&company.path, &fox, &fox, &original.body);
@@ -606,6 +609,35 @@ mod tests {
         assert_eq!((wake.fox.as_str(), wake.project.id.as_str(), wake.channel.as_deref()), ("reed", "contribution", None));
         assert!(wake.prompt.contains("Local is fine. Go ahead."));
         assert!(reach.runs.is_empty());
+    }
+
+    /// Your reply to a task's message (Mira's "OPN-4 is ready for review", from her run on
+    /// OPN-4) goes to her, and neither side lands in your DM with her: that is for talk outside
+    /// any task.
+    #[test]
+    fn a_reply_to_a_tasks_message_stays_out_of_the_dm() {
+        let (_dir, company) = company();
+        let run_file = company.path.join("projects/contribution/sessions/runs/14.toml");
+        std::fs::create_dir_all(run_file.parent().unwrap()).unwrap();
+        // The run names its task; the mail itself doesn't (a sender that left `task` out).
+        std::fs::write(&run_file, "n = 14\nproject = \"contribution\"\ntask = \"OPN-4\"\nworker = \"reed\"\nagent = \"claude\"\nsession_id = \"s14\"\nsession_file = \"/nowhere/s14.jsonl\"\nstarted = \"2026-12-12T21:00:00Z\"\nended = \"2026-12-12T22:03:00Z\"\n").unwrap();
+        let ready = mail::post(&company.path, &Mailbox::God, mail::NewMail {
+            from: "dispatch:14".into(),
+            from_name: "Reed".into(),
+            to: GOD.into(),
+            kind: mail::Kind::Done,
+            subject: "OPN-4 is ready for review".into(),
+            body: "Ranked.".into(),
+            reply_to: None,
+            task: None,
+            interrupt: false,
+        })
+        .unwrap();
+        assert_eq!(crate::unread::task_of_in(&company, &ready).as_deref(), Some("OPN-4"));
+        reply_from_you(&company, &ready.id, "Merging.", &[], &[]).unwrap();
+        assert!(waiting(&company.path, &Mailbox::God).is_empty(), "answered: it leaves Needs you");
+        assert!(waiting(&company.path, &Mailbox::Worker("reed".into())).iter().any(|mail| mail.body == "Merging."), "delivered to Reed");
+        assert!(crate::workflow_chat::turns(&company.path, "reed").is_empty(), "nothing about the task in the DM");
     }
 
     /// Got it, no reply: Reed's reply is read and leaves Needs you, and nothing goes to Reed.

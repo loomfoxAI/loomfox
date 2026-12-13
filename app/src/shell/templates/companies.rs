@@ -796,8 +796,13 @@ impl Shell {
         };
         let spend =
             spend.map(|spend| div().flex_none().text_xs().text_color(theme.muted_foreground).child(spend).into_any_element());
-        let open_tasks = Some(Shell::open_task_count(company)).filter(|n| *n > 0).map(|n| {
-            div().flex_none().text_xs().text_color(theme.muted_foreground).child(n.to_string()).into_any_element()
+        // Bots' unread messages about tasks count here (and on their tasks), never on a DM row;
+        // without any, the open tasks.
+        let task_mail = crate::shell::organisms::task_mail::unread_in_tasks(company);
+        let open_tasks = unread_badge(task_mail, "co-unread-tasks".to_string(), cx).or_else(|| {
+            Some(Shell::open_task_count(company)).filter(|n| *n > 0).map(|n| {
+                div().flex_none().text_xs().text_color(theme.muted_foreground).child(n.to_string()).into_any_element()
+            })
         });
         let projects =
             company.projects.iter().enumerate().filter(|(_, project)| !project.hidden).map(|(ix, project)| {
@@ -2091,6 +2096,7 @@ impl Shell {
             .map(|key| (key, self.unread(company, key)))
             .filter(|(_, n)| *n > 0)
             .map(|(key, n)| format!("{key}:{n}"))
+            .chain(Some(crate::shell::organisms::task_mail::unread_in_tasks(company)).filter(|n| *n > 0).map(|n| format!("tasks:{n}")))
             .collect();
         format!("[{}]", counts.join("|"))
     }

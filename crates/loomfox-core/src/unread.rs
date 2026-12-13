@@ -58,6 +58,24 @@ pub fn arrivals(company: &Company) -> BTreeMap<String, Vec<u64>> {
     out
 }
 
+/// The task a message to you is about: the one it names, else the one the run that wrote it
+/// (`dispatch:<n>`) works on; `run_task` gives a run's. Every message is one task's or none:
+/// a task's counts on the task and in Needs you, never on the bot's Direct row or in its DM,
+/// so a sender that leaves `task` out still lands on its task.
+pub fn task_of(mail: &crate::mail::Mail, run_task: impl Fn(u32) -> Option<String>) -> Option<String> {
+    if let Some(task) = mail.task.as_deref().map(str::trim).filter(|task| !task.is_empty()) {
+        return Some(task.to_string());
+    }
+    let n: u32 = mail.from.strip_prefix("dispatch:")?.parse().ok()?;
+    run_task(n).filter(|task| !task.trim().is_empty())
+}
+
+/// [`task_of`], with the company's runs read from its files.
+pub fn task_of_in(company: &Company, mail: &crate::mail::Mail) -> Option<String> {
+    let n: Option<u32> = mail.from.strip_prefix("dispatch:").and_then(|n| n.parse().ok());
+    task_of(mail, |_| n.and_then(|n| crate::dispatch::get(company, n)).and_then(|run| run.task))
+}
+
 /// How many of `times` came after `read` (when it was last opened).
 pub fn count(times: &[u64], read: u64) -> usize {
     times.iter().filter(|at| **at > read).count()
@@ -132,6 +150,32 @@ mod tests {
         // The mail waits for you where Needs you and the bell read it, and for its task.
         let waiting = crate::mail::waiting(&path, &crate::mail::Mailbox::God);
         assert_eq!(waiting.iter().map(|mail| mail.task.as_deref()).collect::<Vec<_>>(), [Some("SHP-1")]);
+    }
+
+    #[test]
+    fn a_message_is_the_task_it_names_else_its_runs() {
+        let mail = |from: &str, task: Option<&str>| crate::mail::Mail {
+            id: "m1".into(),
+            from: from.into(),
+            from_name: "Mira".into(),
+            to: GOD.into(),
+            kind: crate::mail::Kind::Message,
+            subject: String::new(),
+            body: String::new(),
+            reply_to: None,
+            task: task.map(str::to_string),
+            interrupt: false,
+            answered: false,
+            at: String::new(),
+            file: Default::default(),
+        };
+        let runs = |n: u32| (n == 14).then(|| "OPN-4".to_string());
+        assert_eq!(task_of(&mail("worker:mira", Some("OPN-5")), runs).as_deref(), Some("OPN-5"));
+        assert_eq!(task_of(&mail("dispatch:14", Some("OPN-5")), runs).as_deref(), Some("OPN-5"), "what it names wins");
+        assert_eq!(task_of(&mail("dispatch:14", None), runs).as_deref(), Some("OPN-4"), "its run's task");
+        assert_eq!(task_of(&mail("dispatch:14", Some("  ")), runs).as_deref(), Some("OPN-4"));
+        assert_eq!(task_of(&mail("dispatch:9", None), runs), None, "a run on no task");
+        assert_eq!(task_of(&mail("worker:mira", None), runs), None);
     }
 
     #[test]

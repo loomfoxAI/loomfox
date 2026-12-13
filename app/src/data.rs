@@ -115,6 +115,9 @@ pub struct HomeView {
     /// Every dispatch run a channel woke or a bot handed out, with its session: what its trace
     /// in chat is read from.
     pub dispatches: Vec<DispatchView>,
+    /// The task each dispatch run works on, by its number: every run's, yours too. A message a
+    /// run sends you is that task's ([`loomfox_core::unread::task_of`]).
+    pub run_tasks: HashMap<u32, String>,
     /// Tasks in progress (Doing) and waiting for review, over all projects.
     pub doing: usize,
     pub review: usize,
@@ -1295,6 +1298,7 @@ fn home(
         sessions: open_sessions,
         ended,
         channel_runs,
+        run_tasks: dispatched.iter().filter_map(|run| Some((run.n, run.task.clone()?))).collect(),
         dispatches,
         doing: tasks().filter(|task| task.status == TaskStatus::Doing).count(),
         review: tasks().filter(|task| task.status == TaskStatus::Review).count(),

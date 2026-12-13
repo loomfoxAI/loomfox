@@ -26,14 +26,30 @@ pub(in crate::shell) struct TaskMailUi {
     pub shown: Vec<Mail>,
 }
 
-/// Whether `mail` is about the task with short id `id` and key `key` (its `task` names either).
-pub(in crate::shell) fn about(mail: &Mail, id: Option<&str>, key: &str) -> bool {
-    mail.task.as_deref().is_some_and(|task| Some(task) == id || task == key)
+/// Whether a message about task `named` ([`loomfox_core::unread::task_of`]) is about the task
+/// with short id `id` and key `key`.
+pub(in crate::shell) fn names(named: Option<&str>, id: Option<&str>, key: &str) -> bool {
+    named.is_some_and(|task| Some(task) == id || task == key)
+}
+
+/// The task `mail` is about: the one it names, else its run's.
+pub(in crate::shell) fn task_of(company: &CompanyView, mail: &Mail) -> Option<String> {
+    loomfox_core::unread::task_of(mail, |n| company.home.run_tasks.get(&n).cloned())
+}
+
+/// Whether `mail` is about `task`.
+pub(in crate::shell) fn about(company: &CompanyView, mail: &Mail, task: &TaskRow) -> bool {
+    names(task_of(company, mail).as_deref(), task.id.as_deref(), &task.key)
 }
 
 /// How many of your waiting messages are about `task`: its row's count.
 pub(in crate::shell) fn unread(company: &CompanyView, task: &TaskRow) -> usize {
-    company.home.mail.iter().filter(|mail| about(mail, task.id.as_deref(), &task.key)).count()
+    company.home.mail.iter().filter(|mail| about(company, mail, task)).count()
+}
+
+/// How many of your waiting messages are about a task of the company's: the Tasks count.
+pub(in crate::shell) fn unread_in_tasks(company: &CompanyView) -> usize {
+    company.home.mail.iter().filter(|mail| company.task_rows().filter_map(|row| row.task.as_ref()).any(|task| about(company, mail, task))).count()
 }
 
 impl Shell {
@@ -43,7 +59,7 @@ impl Shell {
         let target = (project.to_string(), task.key.clone());
         let kept: &[Mail] = if self.task_mail.target.as_ref() == Some(&target) { &self.task_mail.shown } else { &[] };
         let waiting: Vec<&Mail> =
-            company.home.mail.iter().filter(|mail| about(mail, task.id.as_deref(), &task.key) && !kept.iter().any(|seen| seen.id == mail.id)).collect();
+            company.home.mail.iter().filter(|mail| about(company, mail, task) && !kept.iter().any(|seen| seen.id == mail.id)).collect();
         if !waiting.is_empty() {
             let ids: Vec<String> = waiting.iter().map(|mail| mail.id.clone()).collect();
             let target = target.clone();
@@ -138,9 +154,10 @@ mod tests {
 
     #[test]
     fn a_message_belongs_to_the_task_it_names_by_id_or_key() {
-        assert!(about(&mail("m1", Some("OPN-4")), Some("OPN-4"), "4"));
-        assert!(about(&mail("m1", Some("4")), Some("OPN-4"), "4"));
-        assert!(!about(&mail("m1", Some("OPN-5")), Some("OPN-4"), "4"));
-        assert!(!about(&mail("m1", None), Some("OPN-4"), "4"), "mail about no task is no task's");
+        let named = |mail: &Mail| loomfox_core::unread::task_of(mail, |_| None);
+        assert!(names(named(&mail("m1", Some("OPN-4"))).as_deref(), Some("OPN-4"), "4"));
+        assert!(names(named(&mail("m1", Some("4"))).as_deref(), Some("OPN-4"), "4"));
+        assert!(!names(named(&mail("m1", Some("OPN-5"))).as_deref(), Some("OPN-4"), "4"));
+        assert!(!names(named(&mail("m1", None)).as_deref(), Some("OPN-4"), "4"), "mail about no task is no task's");
     }
 }
