@@ -128,6 +128,22 @@ pub fn inline(spans: &[Span], names: &Names) -> Inline {
     out
 }
 
+/// A table cell's narrowest and widest: a cell keeps short words whole, and a long one wraps
+/// within this rather than stretching its row.
+const TABLE_CELL_MIN: f32 = 120.0;
+const TABLE_CELL_MAX: f32 = 360.0;
+
+/// A document heading's text size by its level: a title (H1) above a section (H2) above a
+/// subsection (H3); deeper levels are a bold line at body size (`None`).
+pub(in crate::shell) fn heading_size(level: u8) -> Option<f32> {
+    match level {
+        1 => Some(19.0),
+        2 => Some(16.5),
+        3 => Some(15.0),
+        _ => None,
+    }
+}
+
 /// Where `text` has bare web addresses (`https://…`, `http://…`) as words: up to a space or a
 /// character that isn't ASCII, without the punctuation that ends a sentence or a bracket the
 /// address didn't open.
@@ -234,20 +250,35 @@ impl Shell {
     /// `text`, a message of `company`'s, as Markdown with links. `key` names its pieces in the
     /// selection; they are `{key}-…`.
     pub(in crate::shell) fn chat_text(&self, key: &str, text: &str, company: Option<&CompanyView>, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let lookup = Lookup::new(company, text);
-        let blocks = markdown::parse_chat(text);
-        div().flex().flex_col().gap_1().min_w_0().children(self.chat_blocks(&blocks, key, &lookup, theme, cx)).into_any_element()
+        self.markdown_text(key, text, company, false, theme, cx)
     }
 
-    fn chat_blocks(&self, blocks: &[Block], key: &str, lookup: &Lookup, theme: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    /// [`Shell::chat_text`] for a document (a task's description): headings by their level,
+    /// a title above its sections (see [`heading_size`]), the rest as in chat.
+    pub(in crate::shell) fn doc_text(&self, key: &str, text: &str, company: Option<&CompanyView>, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        self.markdown_text(key, text, company, true, theme, cx)
+    }
+
+    fn markdown_text(&self, key: &str, text: &str, company: Option<&CompanyView>, sized: bool, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let lookup = Lookup::new(company, text);
+        let blocks = markdown::parse_chat(text);
+        div().flex().flex_col().gap_1().min_w_0().children(self.chat_blocks(&blocks, key, &lookup, sized, theme, cx)).into_any_element()
+    }
+
+    fn chat_blocks(&self, blocks: &[Block], key: &str, lookup: &Lookup, sized: bool, theme: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
         blocks
             .iter()
             .enumerate()
             .map(|(ix, block)| {
                 let key = format!("{key}-{ix}");
                 match block {
-                    // Body size: a heading in a message is a bold line.
-                    Block::Heading(_, spans) => div().font_weight(FontWeight::SEMIBOLD).child(self.chat_piece(key, spans, lookup, theme, cx)).into_any_element(),
+                    // In chat, body size: a heading in a message is a bold line. In a document,
+                    // sized by level.
+                    Block::Heading(level, spans) => div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .when_some(heading_size(*level).filter(|_| sized), |this, size| this.mt_1().text_size(px(size)).line_height(px(size * 1.3)))
+                        .child(self.chat_piece(key, spans, lookup, theme, cx))
+                        .into_any_element(),
                     Block::Paragraph(spans) => div().child(self.chat_piece(key, spans, lookup, theme, cx)).into_any_element(),
                     Block::Code { lang, text } => self.code_block(&key, Some(lang.as_str()).filter(|lang| !lang.is_empty()), text, theme, cx),
                     Block::Quote(inner) => div()
@@ -258,7 +289,7 @@ impl Shell {
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .children(self.chat_blocks(inner, &key, lookup, theme, cx))
+                        .children(self.chat_blocks(inner, &key, lookup, sized, theme, cx))
                         .into_any_element(),
                     Block::List { start, items } => div()
                         .flex()
@@ -273,13 +304,23 @@ impl Shell {
                                 .flex()
                                 .gap_2()
                                 .child(div().flex_none().min_w(px(14.0)).text_color(theme.muted_foreground).child(marker))
-                                .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5().children(self.chat_blocks(item, &format!("{key}-{n}"), lookup, theme, cx)))
+                                .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5().children(self.chat_blocks(item, &format!("{key}-{n}"), lookup, sized, theme, cx)))
                         }))
                         .into_any_element(),
                     Block::Rule => div().my_1().h(px(1.0)).bg(theme.border).into_any_element(),
                     Block::Table { head, rows } => {
+                        // Cells keep their words whole; a table wider than its column scrolls
+                        // inside its own box rather than widening the column.
                         let cell = |spans: &[Span], key: String, bold: bool, cx: &mut Context<Self>| {
-                            div().flex_1().min_w_0().px_2().py_1().when(bold, |this| this.font_weight(FontWeight::SEMIBOLD)).child(self.chat_piece(key, spans, lookup, theme, cx))
+                            div()
+                                .flex_1()
+                                .flex_shrink_0()
+                                .min_w(px(TABLE_CELL_MIN))
+                                .max_w(px(TABLE_CELL_MAX))
+                                .px_2()
+                                .py_1()
+                                .when(bold, |this| this.font_weight(FontWeight::SEMIBOLD))
+                                .child(self.chat_piece(key, spans, lookup, theme, cx))
                         };
                         let head = div().flex().bg(brand::panel_raised()).children(head.iter().enumerate().map(|(c, spans)| cell(spans, format!("{key}-h{c}"), true, cx)).collect::<Vec<_>>());
                         let rows: Vec<AnyElement> = rows
@@ -290,7 +331,8 @@ impl Shell {
                                 div().flex().border_t_1().border_color(theme.border).children(cells).into_any_element()
                             })
                             .collect();
-                        div().flex().flex_col().border_1().border_color(theme.border).rounded(px(6.0)).child(head).children(rows).into_any_element()
+                        let table = div().flex_none().min_w_full().flex().flex_col().border_1().border_color(theme.border).rounded(px(6.0)).child(head).children(rows);
+                        div().id(SharedString::from(format!("{key}-table"))).w_full().min_w_0().overflow_x_scroll().child(table).into_any_element()
                     },
                 }
             })
@@ -341,6 +383,14 @@ mod tests {
 
     fn names_for<'a>(known: &'a [String], bot: &'a dyn Fn(&str) -> Option<String>, is_task: &'a dyn Fn(&str) -> bool) -> Names<'a> {
         Names { known, bot, is_task }
+    }
+
+    #[test]
+    fn a_documents_headings_step_down_by_level() {
+        let body = 14.0;
+        let sizes: Vec<f32> = (1..=4).map(|level| heading_size(level).unwrap_or(body)).collect();
+        assert!(sizes[0] > sizes[1] && sizes[1] > sizes[2] && sizes[2] > sizes[3], "{sizes:?}");
+        assert_eq!(heading_size(6), None);
     }
 
     fn paragraph(text: &str) -> Vec<Span> {

@@ -783,11 +783,18 @@ impl Shell {
                     access_heading(item, who).unwrap_or_else(|| crate::shell::pages::reply_page::full_title(item, step_task(company, item).map(|(_, task)| task))),
                 ),
             ))
+            // What the bot wrote, as task chat shows it: Markdown, selectable.
             .when(!item.summary.is_empty(), |this| {
-                this.child(div().text_size(px(15.5)).line_height(px(25.0)).max_w(px(640.0)).child(item.summary.clone()))
+                let key = format!("approval-summary-{}", item.n);
+                let words = self.chat_text(&key, &item.summary, Some(company), theme, cx);
+                let words = crate::shell::organisms::selectable_text::area(&self.ch.select, key, words, cx);
+                this.child(div().min_w_0().text_size(px(15.5)).line_height(px(25.0)).max_w(px(640.0)).child(words))
             })
             .when(!item.body.trim().is_empty(), |this| {
-                this.child(div().text_sm().text_color(theme.muted_foreground).max_w(px(640.0)).child(item.body.trim().to_string()))
+                let key = format!("approval-body-{}", item.n);
+                let words = self.chat_text(&key, item.body.trim(), Some(company), theme, cx);
+                let words = crate::shell::organisms::selectable_text::area(&self.ch.select, key, words, cx);
+                this.child(div().min_w_0().text_sm().text_color(theme.muted_foreground).max_w(px(640.0)).child(words))
             })
             .into_any_element()
     }
