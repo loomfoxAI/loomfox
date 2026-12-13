@@ -344,6 +344,9 @@ pub struct AppView {
     pub last_page: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_row: Option<String>,
+    /// The width the user dragged a channel's thread panel to. None: [`THREAD_WIDTH`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thread_width: Option<f32>,
 }
 
 impl Default for AppView {
@@ -360,8 +363,24 @@ impl Default for AppView {
             last_company: None,
             last_page: None,
             last_row: None,
+            thread_width: None,
         }
     }
+}
+
+/// A channel's thread panel at its default width, and the least it is dragged to.
+pub const THREAD_WIDTH: f32 = 400.0;
+pub const THREAD_MIN_WIDTH: f32 = 360.0;
+/// The most of the page a dragged thread panel takes; the channel keeps the rest.
+const THREAD_MAX_SHARE: f32 = 0.6;
+
+/// `width` kept between the least and 60% of `page` (the channel's page), so the channel is
+/// never squeezed out. A page too narrow for the least keeps the least.
+pub fn clamp_thread_width(width: f32, page: f32) -> f32 {
+    if !width.is_finite() {
+        return THREAD_WIDTH;
+    }
+    width.clamp(THREAD_MIN_WIDTH, (page * THREAD_MAX_SHARE).max(THREAD_MIN_WIDTH))
 }
 
 /// Zoom steps: View › Zoom In / Zoom Out move along these. Zoom scales text and rem-sized
@@ -689,6 +708,27 @@ pub struct ActivityOptions {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn the_thread_width_is_kept_between_the_least_and_sixty_percent_of_the_page() {
+        assert_eq!(clamp_thread_width(200.0, 1200.0), THREAD_MIN_WIDTH);
+        assert_eq!(clamp_thread_width(500.0, 1200.0), 500.0);
+        assert_eq!(clamp_thread_width(1100.0, 1200.0), 720.0);
+        assert_eq!(clamp_thread_width(900.0, 500.0), THREAD_MIN_WIDTH, "a narrow page keeps the least");
+        assert_eq!(clamp_thread_width(f32::NAN, 1200.0), THREAD_WIDTH);
+    }
+
+    #[test]
+    fn the_thread_width_round_trips_through_ui_json_and_is_absent_until_dragged() {
+        let mut state = UiState::default();
+        assert!(!serde_json::to_string(&state).unwrap().contains("thread_width"));
+        state.view.thread_width = Some(540.0);
+        let back: UiState = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        assert_eq!(back.view.thread_width, Some(540.0));
+        let old: UiState = serde_json::from_str(r#"{"view":{"zoom":1.1}}"#).unwrap();
+        assert_eq!(old.view.thread_width, None);
+    }
 
     #[test]
     fn a_group_is_made_moved_into_and_kept_until_ungrouped() {
@@ -712,8 +752,6 @@ mod tests {
         ui.ungroup(7);
         assert_eq!(ui.groups.len(), 1, "a group that isn't there is no change");
     }
-
-    use super::*;
 
     #[test]
     fn the_last_mode_is_kept_and_an_old_file_has_none() {
