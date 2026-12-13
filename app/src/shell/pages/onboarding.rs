@@ -3554,6 +3554,22 @@ pub(in crate::shell) fn probed(name: impl Into<String>, element: impl IntoElemen
         .into_any_element()
 }
 
+/// [`probed`] for an element that gives way in a row: the wrapper may shrink below its
+/// content's width, so the element's own `min_w_0` and truncation take effect.
+pub(in crate::shell) fn probed_shrink(name: impl Into<String>, element: impl IntoElement) -> AnyElement {
+    let name = name.into();
+    div()
+        .flex()
+        .min_w_0()
+        .on_children_prepainted(move |bounds, _, _| {
+            if let Some(bounds) = bounds.first() {
+                crate::probe::record(name.clone(), *bounds);
+            }
+        })
+        .child(element)
+        .into_any_element()
+}
+
 /// Each step's illustration and its size, none used twice. The name step and the path step
 /// have none (the path cards carry their own), nor the skill shown on its own.
 fn step_art(kind: usize) -> Option<(Art, f32, f32)> {
