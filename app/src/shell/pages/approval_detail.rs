@@ -13,7 +13,6 @@ use std::cell::Cell;
 use gpui::{AnyElement, Context, Div, Entity, FocusHandle, Focusable, FontWeight, Hsla, Window, div, prelude::*, px};
 use loomfox_core::approval::{Approval, Kind, Status};
 use loomfox_core::fox::GOD;
-use loomfox_core::task::TaskStatus;
 
 use crate::data::{CompanyView, FoxView, TaskRow};
 use crate::shell::Shell;
@@ -185,17 +184,6 @@ pub(in crate::shell) fn step_order(approvals: &[Approval], current: u32, now: u6
 pub(in crate::shell) fn neighbour<T: PartialEq + Clone>(order: &[T], current: &T, forward: bool) -> Option<T> {
     let at = order.iter().position(|each| each == current)?;
     if forward { order.get(at + 1).cloned() } else { at.checked_sub(1).and_then(|at| order.get(at).cloned()) }
-}
-
-/// A task's board status as a shape and its word.
-pub(in crate::shell) fn task_glyph(status: TaskStatus) -> (Glyph, &'static str) {
-    match status {
-        TaskStatus::Todo => (Glyph::Queued, "To do"),
-        TaskStatus::Doing => (Glyph::Working, "Doing"),
-        TaskStatus::Review => (Glyph::Review, "Review"),
-        TaskStatus::Done => (Glyph::Done, "Done"),
-        TaskStatus::Discarded => (Glyph::Idle, "Discarded"),
-    }
 }
 
 /// The approval's status as a shape and its word, for its pill.
@@ -967,23 +955,25 @@ impl Shell {
             let fox = step.assignee.as_deref().and_then(|id| company.profile(id));
             let task = step_task(company, step);
             let title = crate::shell::pages::reply_page::full_title(step, task.as_ref().map(|(_, task)| *task));
-            let (glyph, word, words): (Glyph, &str, String) = match step.status {
-                _ if step.waiting(now) && current => (Glyph::NeedsYou, "Waiting for you", "becomes a task when you approve".into()),
-                _ if step.waiting(now) => (Glyph::NeedsYou, "Waiting for you", "also waiting for you".into()),
+            let (glyph, word, words): (Glyph, String, String) = match step.status {
+                _ if step.waiting(now) && current => (Glyph::NeedsYou, "Waiting for you".into(), "becomes a task when you approve".into()),
+                _ if step.waiting(now) => (Glyph::NeedsYou, "Waiting for you".into(), "also waiting for you".into()),
                 Status::Approved => match &task {
+                    // The task's live state, as its card and Home show it (never its bare
+                    // board status: "To do" beside "Queued" for one task).
                     Some((_, task)) => {
-                        let (glyph, word) = task_glyph(task.status);
-                        (glyph, word, task.id.clone().unwrap_or_else(|| task.title.clone()))
+                        let state = crate::shell::organisms::home_work::row_state(company, task, now);
+                        (Glyph::of(&state), state.badge_word(), task.id.clone().unwrap_or_else(|| task.title.clone()))
                     },
                     None => {
                         let when = step.decided_at.as_deref().and_then(loomfox_core::time::parse_rfc3339).map(|at| format!(" {}", loomfox_core::time::ago(at, now))).unwrap_or_default();
-                        (Glyph::Done, "Approved", format!("you approved this{when}"))
+                        (Glyph::Done, "Approved".into(), format!("you approved this{when}"))
                     },
                 },
-                Status::ChangesRequested => (Glyph::Review, "Changes asked", "you asked for changes".into()),
-                Status::Declined => (Glyph::Idle, "Declined", "you declined this".into()),
-                Status::Snoozed => (Glyph::Paused, "Snoozed", "snoozed".into()),
-                Status::Pending => (Glyph::NeedsYou, "Waiting for you", "also waiting for you".into()),
+                Status::ChangesRequested => (Glyph::Review, "Changes asked".into(), "you asked for changes".into()),
+                Status::Declined => (Glyph::Idle, "Declined".into(), "you declined this".into()),
+                Status::Snoozed => (Glyph::Paused, "Snoozed".into(), "snoozed".into()),
+                Status::Pending => (Glyph::NeedsYou, "Waiting for you".into(), "also waiting for you".into()),
             };
             let sub = match fox {
                 Some(fox) => format!("{} · {words}", fox.name),

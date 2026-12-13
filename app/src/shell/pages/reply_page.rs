@@ -696,8 +696,9 @@ impl Shell {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::shell) fn task_card(&self, probe: &'static str, company: &CompanyView, project: &str, row: &WorktreeRow, task: &TaskRow, now: u64, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let mono: SharedString = crate::tokens::fonts::mono(cx);
+        // The live state every other view of this task shows (row_state), and its session.
+        let state = crate::shell::organisms::home_work::row_state(company, task, now);
         let item = crate::shell::organisms::home_work::home_tasks(company, now).into_iter().find(|item| item.row.path == row.path);
-        let state = item.as_ref().map(|item| item.state.clone()).unwrap_or_else(|| crate::shell::organisms::home_work::row_state(company, task, now));
         let fox = row.fox.as_deref().and_then(|id| company.profile(id));
         let agent = fox.map(|fox| self.runs_on_label(fox));
         let doing = match (&state, item.as_ref().and_then(|item| item.run)) {
