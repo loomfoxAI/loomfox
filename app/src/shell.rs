@@ -432,6 +432,7 @@ impl Shell {
         });
         shell._subscriptions.push(group_named);
         shell.wire_workflows(cx);
+        shell.wire_task_panel_edge(cx);
         shell.start_workflow_ticks(cx);
         shell.watch_front_agents(cx);
         shell.watch_pull_requests(cx);

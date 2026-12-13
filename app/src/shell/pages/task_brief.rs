@@ -7,23 +7,22 @@
 //! with the title and status; clicking the title scrolls back up. Everything shown is what the
 //! task has: a row with nothing to say is left out.
 
-use gpui::{AnimationExt, AnyElement, Context, FontWeight, ScrollHandle, SharedString, div, point, prelude::*, px, relative};
+use gpui::{AnimationExt, AnyElement, Context, FontWeight, ScrollHandle, SharedString, div, point, prelude::*, px};
 use loomfox_core::activity::verb;
 use loomfox_core::fox::GOD;
 use loomfox_core::task::TaskStatus;
 use loomfox_core::task_state::TaskState;
 
-use crate::data::{CompanyView, RunView, TaskRow};
+use crate::data::{CompanyView, RunView};
 use crate::shell::Shell;
 use crate::shell::atoms::glyphs::Glyph;
 use crate::shell::molecules::foxes::fox_avatar;
 use crate::shell::molecules::task_state::state_badge;
 use crate::shell::organisms::ai::task_sessions::SWITCHER_FROM;
-use crate::shell::organisms::home_work::row_state;
 use crate::shell::organisms::selectable_text;
 use crate::shell::pages::approval_detail::clock;
 use crate::shell::pages::onboarding::{probed, probed_shrink};
-use crate::shell::pages::task_page::{TaskPageData, TaskScroll, ghost_pill};
+use crate::shell::pages::task_page::{TaskPageData, TaskScroll};
 use crate::shell::templates::companies::quiet;
 use crate::tokens::brand;
 use crate::tokens::icons::{CHECK, EXTERNAL_LINK, FILE, FOLDER, GIT_BRANCH, GIT_PULL_REQUEST, ROTATE_CCW, icon};
@@ -297,7 +296,32 @@ impl Shell {
             .children(self.live_line(company, data, run, now, theme, cx))
             .children(description)
             .children(self.delivered_card(company, data, now, theme, cx))
-            .child(self.task_subtasks(company, data, now, theme, cx))
+            .child(self.brief_subtasks(company, data, now, theme, cx))
+            .into_any_element()
+    }
+
+    /// The sub-tasks section (tdc-panel's), which scrolls itself into view when its add row opens
+    /// (S, the dashed row or + Add) so the row and its hint line show.
+    fn brief_subtasks(&self, company: &CompanyView, data: &TaskPageData, now: u64, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let open = self.tp.subs.add.is_some();
+        let opened = open && !self.tp.sub_add_open.get();
+        self.tp.sub_add_open.set(open);
+        let handle = self.tp.scrolls.borrow().get(&self.tp_slot(data)).map(|scroll| scroll.handle.clone());
+        div()
+            .w_full()
+            .when_some(handle.filter(|_| opened), |this, handle| {
+                this.on_children_prepainted(move |bounds, window, _| {
+                    let (Some(section), view) = (bounds.first(), handle.bounds()) else { return };
+                    // Its bottom (the add row and hint) 24px above the scroll's bottom edge.
+                    let below = section.bottom() + px(24.0) - view.bottom();
+                    if below > px(0.0) {
+                        let offset = handle.offset();
+                        handle.set_offset(point(offset.x, offset.y - below));
+                        window.refresh();
+                    }
+                })
+            })
+            .child(self.task_subtasks(company, now, theme, cx))
             .into_any_element()
     }
 
@@ -635,120 +659,6 @@ impl Shell {
             "tp-approved-row",
             div().text_size(px(12.5)).text_color(gpui::rgb(0x8E8D91)).child(format!("You approved {id} · {}", clock(at, now))),
         ))
-    }
-
-    /// The brief's sub-tasks.
-    pub(in crate::shell) fn task_subtasks(&self, company: &CompanyView, data: &TaskPageData, now: u64, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let task = &data.task;
-        let mono: SharedString = crate::tokens::fonts::mono(cx);
-        let children: Vec<&TaskRow> = company
-            .task_rows()
-            .filter_map(|row| row.task.as_ref())
-            .filter(|child| task.id.is_some() && child.parent == task.id)
-            .collect();
-        let children_done = children.iter().filter(|child| child.status == TaskStatus::Done).count();
-        let add_sub = probed(
-            "tp-add-sub",
-            ghost_pill(theme)
-                .id("tp-add-sub")
-                .cursor_pointer()
-                .hover(|this| this.border_color(theme.ring))
-                .child("+ Sub-task")
-                .on_click(cx.listener(|this, _, window, cx| this.start_subtask(window, cx))),
-        );
-        let sub_rows = children.iter().enumerate().map(|(ix, child)| {
-            let target = child.id.clone().unwrap_or_default();
-            let child_state = row_state(company, child, now);
-            let done = child.status == TaskStatus::Done;
-            probed(
-                format!("tp-sub-{ix}"),
-                div()
-                    .id(("tp-sub", ix))
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .px(px(14.0))
-                    .py(px(8.0))
-                    .when(ix > 0, |this| this.border_t_1())
-                    .border_color(theme.border)
-                    .cursor_pointer()
-                    .hover(|this| this.bg(theme.accent))
-                    .child(crate::shell::glyph_mark(Glyph::of(&child_state), 12.0, format!("tp-sub-mark-{ix}"), theme, cx))
-                    .child(div().flex_none().text_xs().font_family(mono.clone()).text_color(gpui::rgb(0x6f6e72)).child(target.clone()))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(13.5))
-                                    .when(done, |this| this.text_color(gpui::rgb(0x6f6e72)).line_through())
-                                    .child(child.title.clone()),
-                            )
-                            .child(crate::shell::molecules::task_state::state_line(&child_state, None, format!("tp-sub-{ix}"), now, theme, cx)),
-                    )
-                    .when(!done, |this| this.child(state_badge(&child_state, format!("tp-sub-{ix}"), theme, cx)))
-                    .on_click(cx.listener(move |this, _, window, cx| this.open_task_id(&target, window, cx))),
-            )
-        });
-        let sub_input = self.tp.subtask.clone().map(|input| {
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .px(px(14.0))
-                .py_2()
-                .when(!children.is_empty(), |this| this.border_t_1())
-                .border_color(theme.border)
-                .child(div().flex_1().child(probed("tp-sub-title", input)))
-                .child(probed(
-                    "tp-sub-add",
-                    Button::new("tp-sub-add", "Add").size(ButtonSize::Sm).on_click(cx.listener(|this, _, _, cx| this.add_subtask(cx))),
-                ))
-        });
-        let progress = (!children.is_empty()).then(|| {
-            div().flex_1().max_w(px(120.0)).h(px(4.0)).rounded(px(4.0)).bg(gpui::rgb(0x232326)).child(
-                div().h_full().w(relative(children_done as f32 / children.len() as f32)).rounded(px(4.0)).bg(theme.foreground),
-            )
-        });
-        let has_rows = !children.is_empty() || self.tp.subtask.is_some();
-        let subtasks = div()
-            .flex()
-            .flex_col()
-            .rounded(px(12.0))
-            .border_1()
-            .border_color(theme.border)
-            .bg(brand::panel_raised())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .px(px(14.0))
-                    .py(px(10.0))
-                    .when(has_rows, |this| this.border_b_1().border_color(theme.border))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(13.0)).child("Sub-tasks"))
-                    .when(!children.is_empty(), |this| {
-                        this.child(
-                            div().text_xs().font_features(crate::tokens::fonts::numeric()).text_color(theme.muted_foreground).child(format!(
-                                "{children_done} of {}",
-                                children.len()
-                            )),
-                        )
-                    })
-                    .children(progress)
-                    .child(div().flex_1())
-                    .child(add_sub),
-            )
-            .children(sub_rows)
-            .children(sub_input)
-            .when(!has_rows, |this| this.child(div().px(px(14.0)).pb_3().child(quiet("None yet.", theme))));
-        subtasks.into_any_element()
     }
 }
 

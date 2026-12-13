@@ -246,6 +246,8 @@ fn agent_context_is_json_covering_every_command() {
         "task pr",
         "task archive",
         "task unarchive",
+        "task parent",
+        "task order",
         "goal list",
         "goal create",
         "goal done",
@@ -277,7 +279,7 @@ fn agent_context_is_json_covering_every_command() {
     ] {
         assert!(commands.contains(&format!("loomfox {expected}").as_str()), "agent-context lacks {expected}");
     }
-    assert_eq!(commands.len(), 95, "a command was added: list it above too");
+    assert_eq!(commands.len(), 97, "a command was added: list it above too");
     let merge = context["commands"].as_array().unwrap().iter().find(|c| c["command"] == "loomfox task merge").unwrap();
     assert!(merge["args"].as_array().unwrap().iter().any(|arg| arg["long"] == "--commit-all"));
     assert!(context["global_options"].as_array().unwrap().iter().any(|arg| arg["long"] == "--json"));
@@ -576,6 +578,14 @@ fn tasks_from_creation_to_merge_and_discard() {
     assert_eq!(env.json(&["task", "assign", "1", "--worker", "kit"])["fox"], "kit");
     assert_eq!(env.json(&["task", "assign", "1", "--you"])["fox"], Value::Null);
     assert!(!env.cmd(&["task", "assign", "1"]).output().unwrap().status.success(), "--worker or --you is needed");
+    // Sub-tasks: link, order and unlink; the task itself always stays.
+    let one = env.json(&["task", "show", "1"])["id"].as_str().unwrap().to_string();
+    let two = env.json(&["task", "show", "2"])["id"].as_str().unwrap().to_string();
+    assert_eq!(env.json(&["task", "parent", "2", "--to", "1"])["parent"], one.as_str());
+    assert_eq!(env.json(&["task", "order", "1", "--subtasks", "2"])["subtasks"], serde_json::json!([two]));
+    assert_eq!(env.json(&["task", "parent", "2", "--none"])["parent"], Value::Null);
+    assert!(!env.cmd(&["task", "parent", "2"]).output().unwrap().status.success(), "--to or --none is needed");
+    assert!(env.fails(&["task", "parent", "1", "--to", "1"], 1).contains("own sub-task"));
     assert_eq!(env.json(&["task", "move", "1", "--status", "review"])["status"], "review");
     env.fails(&["task", "move", "1", "--status", "done"], 1);
     assert!(env.ok(&["task", "show", "1"]).contains("Store UTC."));

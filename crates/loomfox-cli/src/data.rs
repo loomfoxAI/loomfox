@@ -912,6 +912,33 @@ pub fn task(global: &Global, command: TaskCommand) -> Result<Out> {
             let who = if by == "you" { "you".to_string() } else { here.fox_name(&by) };
             Ok(Out::new(format!("Task {} is blocked on {who}.", blocked.key), task_json(&here, &blocked)))
         },
+        TaskCommand::Parent { task, to, none, project } => {
+            let (project, item) = find_task(&here, project.as_deref(), &task)?;
+            let parent = match (to, none) {
+                (Some(to), false) => {
+                    let (_, found) = find_task(&here, None, to.trim())?;
+                    Some(found.id.clone().unwrap_or(found.key.clone()))
+                },
+                _ => None,
+            };
+            let linked = task::set_parent(&project, &item, parent.as_deref())?;
+            let text = match &linked.parent {
+                Some(parent) => format!("Task {} is now a sub-task of {parent}.", linked.key),
+                None => format!("Task {} is no longer a sub-task.", linked.key),
+            };
+            Ok(Out::new(text, task_json(&here, &linked)))
+        },
+        TaskCommand::Order { task, subtasks, project } => {
+            let (project, item) = find_task(&here, project.as_deref(), &task)?;
+            let order = subtasks
+                .iter()
+                .filter(|key| !key.trim().is_empty())
+                .map(|key| find_task(&here, None, key.trim()).map(|(_, found)| found.id.clone().unwrap_or(found.key.clone())))
+                .collect::<Result<Vec<_>>>()?;
+            let ordered = task::set_subtask_order(&project, &item, &order)?;
+            let order = task::subtask_order(&ordered);
+            Ok(Out::new(format!("Task {}'s sub-tasks go {}.", ordered.key, order.join(", ")), json!({ "task": ordered.id, "subtasks": order })))
+        },
         TaskCommand::Unblock { task, project } => {
             let (project, item) = find_task(&here, project.as_deref(), &task)?;
             let cleared = task::set_blocked(&project, &item, None)?;
