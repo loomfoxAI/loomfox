@@ -530,7 +530,7 @@ fn run_row(company: &CompanyView, run: &RunView, parts: NeedParts, now: u64) -> 
     let replies = crate::shell::pages::task_page::quick_replies(&asked);
     let ask = match (&replies, asked.trim().is_empty()) {
         (Some((plain, _)), _) => plain.to_string(),
-        (None, false) => asked.trim().to_string(),
+        (None, false) => crate::shell::organisms::markdown::plain_line(&asked),
         (None, true) => run_need_title(run, &who, now),
     };
     let task = run.task_key.as_deref().and_then(|key| task_named(company, key)).or_else(|| run.task.as_deref().and_then(|name| task_named(company, name)));
@@ -1373,7 +1373,13 @@ impl Shell {
                     theme,
                 ))
             },
-            Card::Said { text } => Some(self.ny_card(div().text_size(px(14.0)).line_height(px(22.0)).child(text.clone()), theme)),
+            // A bot's words as task chat shows them: Markdown, links and mentions, selectable.
+            Card::Said { text } => {
+                let key = format!("ny-said-{}", row.key);
+                let words = self.chat_text(&key, text, Some(company), theme, cx);
+                let words = crate::shell::organisms::selectable_text::area(&self.ch.select, key, words, cx);
+                Some(self.ny_card(div().min_w_0().text_size(px(14.0)).line_height(px(22.0)).child(words), theme))
+            },
         };
         let quote = row.quote.clone().map(|(label, text)| {
             self.ny_card(
@@ -1390,7 +1396,7 @@ impl Shell {
                             .gap(px(2.0))
                             .text_size(px(13.5))
                             .child(div().text_size(px(12.5)).text_color(theme.muted_foreground).child(label))
-                            .child(div().child(format!("“{text}”"))),
+                            .child(div().child(format!("“{}”", crate::shell::organisms::markdown::plain_line(&text)))),
                     ),
                 theme,
             )
@@ -1407,10 +1413,14 @@ impl Shell {
         };
         let held = row.held_now.clone().map(|text| line(crate::shell::glyph_mark(Glyph::Paused, 13.0, "ny-pv-held", theme, cx), "Held now", text));
         let behind = row.behind.clone().map(|(label, text)| line(icon(LINK).size(px(13.0)).text_color(brand::fox_orange()).into_any_element(), label, text));
+        // A long message scrolls here; the buttons below stay put.
         let mut column = div()
+            // Keyed per item, so the next one opens at its top.
+            .id(SharedString::from(format!("ny-pv-column-{}", row.key)))
             .flex_1()
             .min_h_0()
-            .overflow_hidden()
+            .min_w_0()
+            .overflow_y_scroll()
             .px(px(28.0))
             .pt(px(24.0))
             .pb(px(20.0))
@@ -1419,7 +1429,12 @@ impl Shell {
             .gap(px(20.0))
             .child(head)
             .child(probed_wide("ny-pv-title", div().text_size(px(22.0)).line_height(px(29.0)).font_weight(FontWeight::SEMIBOLD).child(row.ask.clone())))
-            .when(!row.body.is_empty(), |this| this.child(div().text_size(px(14.5)).line_height(px(23.0)).max_w(px(620.0)).child(row.body.clone())))
+            .when(!row.body.is_empty(), |this| {
+                let key = format!("ny-body-{}", row.key);
+                let words = self.chat_text(&key, &row.body, Some(company), theme, cx);
+                let words = crate::shell::organisms::selectable_text::area(&self.ch.select, key, words, cx);
+                this.child(div().min_w_0().text_size(px(14.5)).line_height(px(23.0)).max_w(px(620.0)).child(words))
+            })
             .children(card)
             .children(quote);
         // A question: its options as cards, then the answer box.
