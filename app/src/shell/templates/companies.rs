@@ -19,6 +19,7 @@ use loomfox_core::fox::{self, GOD};
 
 use crate::shell::atoms::changes;
 use crate::shell::molecules::foxes::fox_badge;
+use crate::shell::organisms::markdown;
 use crate::ui::motion;
 use crate::shell::pages::onboarding::probed;
 use crate::shell::{CODE_MODE, SIDEBAR, Shell};
@@ -699,10 +700,6 @@ impl Shell {
         if let Page::Worker(id) = &page {
             self.open_bot_page(id, cx);
         }
-        // Every way to a DM loads it: its turns, and the bot's mail among them.
-        if let Page::Direct(id) = &page {
-            self.direct_prepare(id, cx);
-        }
         // What arrived while the page was open, and the page opened, are read. What you had
         // read of the page opened is kept first, for its New line and new-messages bar.
         let left = self.co.page.clone();
@@ -735,8 +732,6 @@ impl Shell {
             Page::Connectors => self.load_connectors(cx),
             Page::Activity => self.load_activity_log(cx),
             Page::Task => self.refresh_task_chat(cx),
-            // What the DM shows of the bot's mail is read, and mail that comes while it is open joins it.
-            Page::Direct(_) => self.direct_mail_sync(cx),
             _ => {},
         }
     }
@@ -1449,7 +1444,10 @@ impl Shell {
                             .text_color(theme.muted_foreground)
                             .max_h(px(160.0))
                             .overflow_hidden()
-                            .child(if mail.subject.is_empty() { mail.body.clone() } else { format!("{}\n\n{}", mail.subject, mail.body) })
+                            .child({
+                                let body = markdown::plain_line(&mail.body);
+                                if mail.subject.is_empty() { body } else { format!("{}\n\n{body}", markdown::plain_line(&mail.subject)) }
+                            })
                     }))
                     .children(input.map(|input| probed("answer-text", input))),
             )
@@ -1892,7 +1890,7 @@ pub(in crate::shell) fn run_need_title(run: &RunView, who: &str, now: u64) -> St
     use loomfox_core::task_state::TaskState;
     let what = run.task.clone().unwrap_or_else(|| who.to_string());
     match &run.state {
-        TaskState::NeedsYou { question, .. } if !question.is_empty() => format!("{who} asks: {question}"),
+        TaskState::NeedsYou { question, .. } if !question.is_empty() => format!("{who} asks: {}", markdown::plain_line(question)),
         TaskState::NeedsYou { .. } => format!("{who} is waiting for your answer"),
         TaskState::StoppedNoReport { .. } => format!("{what} stopped without reporting"),
         TaskState::Interrupted { since } => format!("{what} was interrupted {}", loomfox_core::time::ago(*since, now)),
@@ -1937,19 +1935,23 @@ pub(in crate::shell) fn mail_sender(mail: &loomfox_core::mail::Mail) -> String {
     name.chars().take(60).collect()
 }
 
-/// A message's subject, else its first line.
+/// A message's subject, else its first block, as plain words: a bot's "# Plan" is "Plan".
 pub(in crate::shell) fn mail_about(mail: &loomfox_core::mail::Mail) -> String {
-    if mail.subject.trim().is_empty() { first_line(&mail.body) } else { first_line(&mail.subject) }
+    let text = if mail.subject.trim().is_empty() { &mail.body } else { &mail.subject };
+    first_line(&markdown::plain_first(text))
 }
 
 /// The first line of `text`, cut to a row's length.
 /// What a mail says, for its Needs you row: its first line, or the line after it when that is
 /// only a heading ("Fern in #shop-launch (thread):"), so the row shows the words themselves.
+/// Markdown is stripped first, so the row never shows `#`, `**` or backticks.
 pub(in crate::shell) fn mail_excerpt(body: &str) -> String {
-    let mut lines = body.lines().map(str::trim).filter(|line| !line.is_empty());
-    match (lines.next(), lines.next()) {
+    let blocks = markdown::plain_blocks(body);
+    let mut blocks = blocks.iter();
+    match (blocks.next(), blocks.next()) {
         (Some(heading), Some(next)) if heading.ends_with(':') => first_line(next),
-        _ => first_line(body),
+        (Some(first), _) => first_line(first),
+        _ => String::new(),
     }
 }
 
@@ -1964,7 +1966,7 @@ pub(in crate::shell) fn first_line(text: &str) -> String {
 
 /// "Fix the signup form's time zones · 4 min · $0.38 so far".
 pub(in crate::shell) fn run_line(run: &RunView, now: u64) -> String {
-    let what = run.task.clone().or_else(|| run.detail.clone()).unwrap_or_else(|| run.project.clone());
+    let what = run.task.clone().or_else(|| run.detail.as_deref().map(crate::shell::organisms::markdown::plain_line)).unwrap_or_else(|| run.project.clone());
     format!("{what} · {} · {} so far", elapsed(run.started, now), dollars(run.usd))
 }
 
@@ -2074,20 +2076,18 @@ impl Shell {
         if self.mode == crate::shell::COMPANIES_MODE && unread_key(&self.co.page).as_deref() == Some(key) {
             return 0;
         }
+        let Some(times) = company.arrivals.get(key) else { return 0 };
         let ui = self.company_ui();
-        let read = ui.read.get(key).copied().unwrap_or(ui.read_since);
-        let posts = company.arrivals.get(key).map_or(0, |times| loomfox_core::unread::count(times, read));
-        // A bot's mail counts until it is read, wherever: its DM shows it and reads it.
-        posts + company.waiting_mail.get(key).map_or(0, Vec::len)
+        loomfox_core::unread::count(times, ui.read.get(key).copied().unwrap_or(ui.read_since))
     }
 
     /// For the screenshot checks: each unread count shown, by key, as `[key:n|key:n]`.
     #[cfg_attr(not(feature = "screenshot"), allow(dead_code))]
     pub(in crate::shell) fn unread_state(&self) -> String {
         let Some(company) = self.current_company() else { return String::new() };
-        let keys: std::collections::BTreeSet<&String> = company.arrivals.keys().chain(company.waiting_mail.keys()).collect();
-        let counts: Vec<String> = keys
-            .into_iter()
+        let counts: Vec<String> = company
+            .arrivals
+            .keys()
             .map(|key| (key, self.unread(company, key)))
             .filter(|(_, n)| *n > 0)
             .map(|(key, n)| format!("{key}:{n}"))
@@ -2381,6 +2381,8 @@ mod tests {
         assert_eq!(mail_excerpt(body), "Need your OK since it changes the terms page.");
         assert_eq!(mail_excerpt("Ship it today?"), "Ship it today?");
         assert_eq!(mail_excerpt("Heading only:"), "Heading only:");
+        assert_eq!(mail_excerpt("# Ranked **fixable** issues\n\nThe repo is `15 commits` behind."), "Ranked fixable issues");
+        assert_eq!(mail_excerpt("**Fern** in #shop:\n\n- ship `v2` today"), "ship v2 today");
     }
 
     #[test]

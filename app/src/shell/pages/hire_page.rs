@@ -242,7 +242,7 @@ impl Shell {
             return self.writer_for(&company.path, ceo);
         }
         let installed: Vec<AgentSpec> =
-            self.installed_agents().into_iter().filter(|spec| spec.caps.one_shot != loomfox_core::agents::OneShot::None).collect();
+            self.installed_agents().into_iter().filter(|spec| spec.caps.one_shot.answers()).collect();
         let default = self.agents.default_agent().map(|spec| spec.id);
         let spec = installed
             .iter()
@@ -276,7 +276,7 @@ impl Shell {
         self.agents
             .specs
             .iter()
-            .filter(|spec| spec.caps.one_shot != loomfox_core::agents::OneShot::None)
+            .filter(|spec| spec.caps.one_shot.answers())
             .filter(|spec| {
                 let first = !programs.contains(&spec.command.as_str());
                 programs.push(&spec.command);
@@ -289,19 +289,26 @@ impl Shell {
     /// `fox` as the writer: its agent, model and instructions. A bot on an agent with no
     /// one-shot mode can't be one: the message names its agent and the ones to switch to.
     pub(in crate::shell) fn writer_for(&self, company: &std::path::Path, fox: &crate::data::FoxView) -> Result<Writer, String> {
-        let agent = self.agents.worker_agent(&fox.agent);
+        self.writer_on(company, fox, &self.agents.worker_agent(&fox.agent))
+    }
+
+    /// [`Self::writer_for`] on `agent` (a DM may pick another agent than the bot's own): the
+    /// same soul and instructions, that agent's one-shot call, and the bot's model only on its
+    /// own agent.
+    pub(in crate::shell) fn writer_on(&self, company: &std::path::Path, fox: &crate::data::FoxView, agent: &str) -> Result<Writer, String> {
         if agent.is_empty() {
             return Err(self.agents.no_agent());
         }
-        let spec = self.agents.spec(&agent).ok_or_else(|| format!("{} runs an agent Loomfox doesn't know.", fox.name))?;
-        if spec.caps.one_shot == loomfox_core::agents::OneShot::None {
+        let spec = self.agents.spec(agent).ok_or_else(|| format!("{} runs an agent Loomfox doesn't know.", fox.name))?;
+        if !spec.caps.one_shot.answers() {
             return Err(hire::cant_write_as(&fox.name, &spec.name, &self.one_shot_agents()));
         }
+        let own = self.agents.worker_agent(&fox.agent) == agent;
         Ok(Writer {
             who: fox.name.clone(),
             caps: spec.caps,
             command: spec.command.clone(),
-            model: worker::model(company, &fox.id),
+            model: if own { worker::model(company, &fox.id) } else { String::new() },
             effort: String::new(),
             // Who it is first, then how it works: the same order its sessions get.
             system: worker::settings(company, &fox.id)
@@ -331,7 +338,7 @@ impl Shell {
     }
 
     /// [`Self::ask_as`] that may also open the files under `reading` (read-only: see
-    /// [`hire::one_shot_args_reading`]); `reading` is a private copy of the files
+    /// [`hire::one_shot_call`]); `reading` is a private copy of the files
     /// ([`loomfox_core::dm_read`]), removed when the call ends.
     pub(in crate::shell) fn ask_as_reading(
         writer: Writer,
@@ -339,16 +346,14 @@ impl Shell {
         reading: Option<loomfox_core::dm_read::DmRead>,
         cx: &mut Context<Self>,
     ) -> Result<(String, gpui::Task<Result<String, String>>), String> {
-        let mut args = hire::one_shot_args_reading(writer.caps, &writer.model, &writer.system, reading.as_ref().map(|read| read.dir()))?;
-        args.extend(hire::effort_args(writer.caps, &writer.effort));
-        let prompt = hire::full_prompt(writer.caps, &writer.system, &prompt);
         let scratch = hire::scratch_dir(&crate::ui_state::state_dir().unwrap_or_else(std::env::temp_dir));
+        let call = hire::one_shot_call(writer.caps, &writer.model, &writer.effort, &writer.system, &prompt, reading.as_ref().map(|read| read.dir()), &scratch)?;
         let command = writer.command.clone();
         let task = cx.background_executor().spawn(async move {
             // Held until the call ends, even when it is dropped: then the copies go.
             let _reading = reading;
             let (program, path) = agent_program(&command)?;
-            hire::run(&program, &args, &prompt, &path, &scratch, DRAFT_TIMEOUT)
+            hire::run_call(&program, &call, &path, DRAFT_TIMEOUT)
         });
         Ok((writer.who, task))
     }

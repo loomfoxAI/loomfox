@@ -549,7 +549,6 @@ mod tests {
             home: Default::default(),
             channels: Vec::new(),
             arrivals: Default::default(),
-            waiting_mail: Default::default(),
             runs: Default::default(),
             workflows: Vec::new(),
             reviewers: Default::default(),

@@ -36,7 +36,6 @@ pub(super) mod projects;
 pub(super) mod recovery;
 pub(super) mod review_changes;
 pub(super) mod right_panel;
-pub(super) mod dm_mail;
 pub(super) mod dm_model;
 pub(super) mod prompt_input;
 pub(super) mod selectable_text;

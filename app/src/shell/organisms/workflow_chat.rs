@@ -28,13 +28,6 @@ pub(in crate::shell) struct DirectUi {
     /// Whose conversation is loaded (a worker id).
     pub fox: String,
     pub turns: Vec<Turn>,
-    /// Everything the bot sent you, read or not, oldest first: shown among the turns at the
-    /// time each came ([`crate::shell::organisms::dm_mail`]).
-    pub mails: Vec<loomfox_core::mail::Mail>,
-    /// The message the box answers (a task's): sent as Needs you sends a reply, not as a DM turn.
-    pub reply_to: Option<String>,
-    /// How your last reply to a message reached the bot, in words.
-    pub reached: Option<String>,
     /// Your `rated` and `retried` lines about this conversation's answers, oldest first.
     pub events: Vec<loomfox_core::activity::Event>,
     pub draft: Option<Workflow>,
@@ -101,9 +94,6 @@ impl DirectUi {
         Self {
             fox: String::new(),
             turns: Vec::new(),
-            mails: Vec::new(),
-            reply_to: None,
-            reached: None,
             events: Vec::new(),
             draft: None,
             changed: Vec::new(),
@@ -159,10 +149,8 @@ impl Shell {
             self.direct.budget_changed = false;
             self.direct.created = None;
             self.direct.dry = false;
-            self.direct.reached = None;
         }
         self.direct.turns = workflow_chat::turns(&path, fox);
-        self.direct_mail_load(&path, fox);
         self.direct.events = crate::shell::organisms::ai::dm::dm_events(&path, fox);
         self.direct.draft = workflow_chat::draft(&path, fox);
         self.direct.fox = fox.to_string();
@@ -175,27 +163,21 @@ impl Shell {
 
     /// Direct › a worker: its page. The lead's drafts a workflow; anyone else's is a conversation.
     pub(in crate::shell) fn open_direct(&mut self, fox: String, cx: &mut Context<Self>) {
-        self.go(crate::shell::templates::companies::Page::Direct(fox), cx);
-    }
-
-    /// Loads Direct › `fox` for its page, from every way there (its row, a bot's Message, the
-    /// org chart): the conversation and the bot's mail, and the box's hint.
-    pub(in crate::shell) fn direct_prepare(&mut self, fox: &str, cx: &mut Context<Self>) {
-        self.direct_load(fox);
-        self.direct_pick_reply();
+        self.direct_load(&fox);
         let hint = if self.direct_is_lead() {
-            match (&self.direct.draft, self.current_company().and_then(|company| company.profile(fox))) {
+            match (&self.direct.draft, self.current_company().and_then(|company| company.profile(&fox))) {
                 (Some(_), Some(lead)) => format!("Tell {} what to change, or edit the steps on the right", lead.name),
                 _ => "What should happen, and when?".to_string(),
             }
         } else {
-            let name = self.current_company().and_then(|company| company.profile(fox)).map(|fox| fox.name.clone()).unwrap_or_default();
+            let name = self.current_company().and_then(|company| company.profile(&fox)).map(|fox| fox.name.clone()).unwrap_or_default();
             format!("Message {name}")
         };
         self.direct.input.text.update(cx, |input, cx| input.set_placeholder(hint, cx));
         self.direct.side = None;
         self.ch.notice = None;
         self.load_skills();
+        self.go(crate::shell::templates::companies::Page::Direct(fox), cx);
     }
 
     /// Draft a workflow under a channel post: the conversation opens at the side of the channel,
@@ -222,13 +204,7 @@ impl Shell {
         if held.is_empty() && self.send_slash_from(&text, input, cx) {
             return;
         }
-        // Answering a task's message: it goes to the task's run, as Needs you sends it.
-        let reply = self.direct.side.is_none().then(|| self.direct_reply_target().map(|mail| mail.id.clone())).flatten();
-        let sent = match reply {
-            Some(id) => self.direct_send_reply(&id, text, &held, cx),
-            None => self.direct_say(text, &held, window, cx),
-        };
-        if sent {
+        if self.direct_say(text, &held, window, cx) {
             self.direct.input.text.update(cx, |input, cx| input.set_text("", window, cx));
             self.direct.input.files.clear();
         }
@@ -311,12 +287,14 @@ impl Shell {
         let path = company.path.clone();
         let fox = self.direct.fox.clone();
         let mut refused = None;
+        let mut written = None;
         let started = company
             .profile(&fox)
             .ok_or_else(|| "they aren't in this company any more".to_string())
-            .and_then(|lead| self.writer_for(&path, lead))
-            .map(|writer| self.dm_chosen(writer))
-            .and_then(|writer| {
+            .and_then(|lead| self.dm_writer(&path, lead))
+            .and_then(|(writer, by)| {
+                // Which agent and model this answer is from, as it starts: a switch meanwhile waits.
+                written = Some(by);
                 let offer = self.wf_offer();
                 let (turns, reading, line) = Self::dm_files(&path, &fox, &self.direct.turns, &writer.who);
                 refused = line;
@@ -351,7 +329,7 @@ impl Shell {
                 let read = reply
                     .map_err(|error| error.lines().next().unwrap_or_default().chars().take(160).collect::<String>())
                     .and_then(|reply| workflow_chat::parse_reply(&reply, &offer))
-                    .and_then(|reply| workflow_chat::answer(&path, &fox, &reply));
+                    .and_then(|reply| workflow_chat::answer(&path, &fox, &reply, written.as_ref()));
                 match read {
                     Ok(turn) => {
                         this.direct.turns.push(turn);
@@ -364,7 +342,7 @@ impl Shell {
                             this.direct.dry = false;
                         }
                     },
-                    Err(why) => this.direct.error = Some(format!("{who} couldn't answer that: {}.", why.trim().trim_end_matches('.'))),
+                    Err(why) => this.direct.error = Some(dm_error(&who, &why)),
                 }
                 cx.notify();
             });
@@ -397,12 +375,13 @@ impl Shell {
         let (path, name) = (company.path.clone(), company.name.clone());
         let fox = self.direct.fox.clone();
         let mut refused = None;
+        let mut written = None;
         let started = company
             .profile(&fox)
             .ok_or_else(|| "they aren't in this company any more".to_string())
-            .and_then(|worker| self.writer_for(&path, worker))
-            .map(|writer| self.dm_chosen(writer))
-            .and_then(|writer| {
+            .and_then(|worker| self.dm_writer(&path, worker))
+            .and_then(|(writer, by)| {
+                written = Some(by);
                 let (turns, reading, line) = Self::dm_files(&path, &fox, &self.direct.turns, &writer.who);
                 refused = line;
                 let prompt = workflow_chat::chat_prompt(&name, &writer.who, &turns);
@@ -433,10 +412,10 @@ impl Shell {
                 this.direct.busy = None;
                 let read = reply
                     .map_err(|error| error.lines().next().unwrap_or_default().chars().take(160).collect::<String>())
-                    .and_then(|reply| workflow_chat::answer_text(&path, &fox, &reply));
+                    .and_then(|reply| workflow_chat::answer_text(&path, &fox, &reply, written.as_ref()));
                 match read {
                     Ok(turn) => this.direct.turns.push(turn),
-                    Err(why) => this.direct.error = Some(format!("{who} couldn't answer that: {}.", why.trim().trim_end_matches('.'))),
+                    Err(why) => this.direct.error = Some(dm_error(&who, &why)),
                 }
                 cx.notify();
             });
@@ -517,57 +496,46 @@ impl Shell {
     /// The conversation: the messages, quick replies under the lead's last one, what is going on,
     /// and the box to write in. `narrow` is the side panel on a channel page.
     pub(in crate::shell) fn direct_chat(&self, lead: &FoxView, narrow: bool, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        use crate::shell::organisms::dm_mail::{DmRow, dm_rows};
         let dm = &self.direct;
         let last = dm.turns.len().saturating_sub(1);
-        let company = self.current_company();
-        let at = |ts: &str| loomfox_core::time::parse_rfc3339(ts).unwrap_or(0);
-        // Each row and when it came: the turns, and the bot's mail to you among them.
-        let mut rows: Vec<(u64, AnyElement)> = Vec::new();
-        for row in dm_rows(&dm.turns, &dm.mails, &lead.id) {
-            let ix = match row {
-                DmRow::Mail(n) => {
-                    if let Some(company) = company {
-                        rows.push((at(&dm.mails[n].at), self.dm_mail_row(company, lead, n, theme, cx)));
-                    }
-                    continue;
-                },
-                DmRow::Turn(ix) => ix,
-            };
-            let turn = &dm.turns[ix];
-            let mut extra: Vec<AnyElement> = Vec::new();
-            if turn.drafted {
-                extra.push(div().text_xs().text_color(brand::apricot()).child("updated the draft").into_any_element());
-            }
-            if !turn.yours() && ix == last && dm.busy.is_none() && !turn.questions.is_empty() {
-                extra.push(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .children(turn.questions.iter().enumerate().map(|(n, question)| {
-                            let text = question.clone();
-                            probed(
-                                format!("dm-q-{n}"),
-                                Button::new(("dm-q", n), question.clone()).variant(ButtonVariant::Outline).size(ButtonSize::Xs).on_click(cx.listener(
-                                    move |this, _, window, cx| {
-                                        this.direct_say(text.clone(), &[], window, cx);
-                                    },
-                                )),
-                            )
-                        }))
-                        .into_any_element(),
-                );
-            }
-            rows.push((at(&turn.ts), self.dm_turn(lead, ix, extra, theme, cx)));
-        }
-        // Loomfox's budget warning, among the rows at the time the bot passed its alert.
+        let mut rows: Vec<AnyElement> = dm
+            .turns
+            .iter()
+            .enumerate()
+            .map(|(ix, turn)| {
+                let mut extra: Vec<AnyElement> = Vec::new();
+                if turn.drafted {
+                    extra.push(div().text_xs().text_color(brand::apricot()).child("updated the draft").into_any_element());
+                }
+                if !turn.yours() && ix == last && dm.busy.is_none() && !turn.questions.is_empty() {
+                    extra.push(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .children(turn.questions.iter().enumerate().map(|(n, question)| {
+                                let text = question.clone();
+                                probed(
+                                    format!("dm-q-{n}"),
+                                    Button::new(("dm-q", n), question.clone()).variant(ButtonVariant::Outline).size(ButtonSize::Xs).on_click(cx.listener(
+                                        move |this, _, window, cx| {
+                                            this.direct_say(text.clone(), &[], window, cx);
+                                        },
+                                    )),
+                                )
+                            }))
+                            .into_any_element(),
+                    );
+                }
+                self.dm_turn(lead, ix, extra, theme, cx)
+            })
+            .collect();
+        // Loomfox's budget warning, among the turns at the time the bot passed its alert.
         if let Some(card) = self.budget_post(lead, theme, cx) {
-            let alert = lead.budget_alert.unwrap_or(0);
-            let ix = rows.iter().position(|(when, _)| *when > alert).unwrap_or(rows.len());
-            rows.insert(ix, (alert, card));
+            let at = lead.budget_alert.unwrap_or(0);
+            let ix = dm.turns.iter().position(|turn| loomfox_core::time::parse_rfc3339(&turn.ts).is_some_and(|ts| ts > at)).unwrap_or(rows.len());
+            rows.insert(ix, card);
         }
-        let rows: Vec<AnyElement> = rows.into_iter().map(|(_, row)| row).collect();
         let body: Vec<AnyElement> = if rows.is_empty() {
             let hint = if self.direct_is_lead() {
                 format!(
@@ -605,21 +573,14 @@ impl Shell {
                     .items_center()
                     .gap_2()
                     .child(div().flex_1().min_w_0().text_sm().text_color(theme.destructive).child(error.clone()))
-                    // A reply to a message that didn't go is sent again with Send, not asked again.
-                    .when(dm.reply_to.is_none(), |this| {
-                        this.child(probed(
-                            "dm-retry",
-                            Button::new("dm-retry", "Try again")
-                                .variant(ButtonVariant::Outline)
-                                .size(ButtonSize::Sm)
-                                .on_click(cx.listener(|this, _, window, cx| this.direct_ask(window, cx))),
-                        ))
-                    }),
+                    .child(probed(
+                        "dm-retry",
+                        Button::new("dm-retry", "Try again")
+                            .variant(ButtonVariant::Outline)
+                            .size(ButtonSize::Sm)
+                            .on_click(cx.listener(|this, _, window, cx| this.direct_ask(window, cx))),
+                    )),
             )),
-            // How your reply to a task's message reached the bot.
-            (None, None) if dm.reached.is_some() && !narrow => {
-                dm.reached.clone().map(|words| probed("dm-reached", div().text_xs().text_color(theme.muted_foreground).child(words)))
-            },
             // Why a `/name` wasn't run (beside a channel, its page shows this).
             _ if !narrow => self.ch.notice.clone().map(|notice| probed("dm-notice", div().text_sm().text_color(brand::fox_orange()).child(notice))),
             _ => None,
@@ -628,6 +589,7 @@ impl Shell {
         let waits = (dm.busy.is_some() && self.dm_pick() != Default::default())
             .then(|| probed("dm-model-hint", div().text_xs().text_color(theme.muted_foreground).child(format!("Applies from {}’s next turn", lead.name))));
         let typed = dm.input.text.read(cx).text().to_string();
+        let company = self.current_company();
         let skills = company.and_then(|company| self.skills_picker(company, &dm.input.text, &typed, if narrow { "dm-side" } else { "dm" }, theme, cx));
         let send = cx.entity().downgrade();
         let weak = cx.entity().downgrade();
@@ -648,6 +610,7 @@ impl Shell {
                 let _ = send.update(cx, |this, cx| this.direct_send(window, cx));
             }),
             pickers: self.bot_pickers(lead, "dm", theme, cx),
+            note: self.dm_file_note(lead),
             add: Some(Rc::new(move |paths, _, cx| {
                 let _ = add.update(cx, |this, cx| this.direct_hold(paths, cx));
             })),
@@ -665,21 +628,15 @@ impl Shell {
                 }),
             }),
         };
-        // Answering a task's message, the line says where it goes ("Sends to Mira in OPN-4").
-        let reply = if narrow { None } else { self.direct_reply_line(lead, theme, cx) };
-        let who = reply.unwrap_or_else(|| {
-            crate::shell::molecules::composer::who_line(
-                vec![crate::shell::molecules::foxes::fox_avatar(&lead.name, lead.portrait.as_ref(), 18.0)],
-                format!("{} answers", lead.name),
-                theme,
-            )
-            .into_any_element()
-        });
+        let who = crate::shell::organisms::prompt_input::WhoLine {
+            faces: vec![crate::shell::molecules::foxes::fox_avatar(&lead.name, lead.portrait.as_ref(), 18.0)],
+            words: format!("{} answers", lead.name),
+        };
         let pad = if narrow { 3.0 } else { 6.0 };
         let frame = {
             use std::hash::{Hash, Hasher};
             let mut rows = std::collections::hash_map::DefaultHasher::new();
-            (dm.turns.len(), dm.mails.len(), dm.busy.is_some(), dm.error.is_some()).hash(&mut rows);
+            (dm.turns.len(), dm.busy.is_some(), dm.error.is_some()).hash(&mut rows);
             let newest_yours = dm.turns.last().is_some_and(Turn::yours);
             let now = loomfox_core::time::now_secs();
             // No bar here: a conversation has one answer on its way at a time, shown as it comes.
@@ -711,7 +668,7 @@ impl Shell {
                                 place,
                                 // One centred column, as the board's (720 wide); beside a channel, the side's width.
                                 div().w_full().min_w_0().px(px(pad * 4.0)).py_4().child(
-                                    div().w_full().max_w(px(720.0)).mx_auto().flex().flex_col().gap(px(24.0)).children(body),
+                                    div().w_full().min_w_0().max_w(px(720.0)).mx_auto().flex().flex_col().gap(px(24.0)).children(body),
                                 ),
                                 cx,
                             )),
@@ -1070,6 +1027,15 @@ fn strip_mention(text: &str, id: &str, name: &str) -> String {
     out
 }
 
+/// The line under a DM whose answer failed: an agent that isn't signed in says how to sign in
+/// (Try again is beside it); anything else is why it couldn't answer.
+fn dm_error(who: &str, why: &str) -> String {
+    if loomfox_core::hire::is_signed_out(why) {
+        return why.to_string();
+    }
+    format!("{who} couldn't answer that: {}.", why.trim().trim_end_matches('.'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1096,5 +1062,14 @@ mod tests {
     fn short_titles_read_in_capitals() {
         assert_eq!(role_label("ceo"), "CEO");
         assert_eq!(role_label("backend"), "backend");
+    }
+
+    /// A DM answer from an agent that isn't signed in shows how to sign in, as it is; any other
+    /// failure says who couldn't answer and why.
+    #[test]
+    fn a_signed_out_agent_shows_how_to_sign_in() {
+        let line = loomfox_core::hire::signed_out_line("codex");
+        assert_eq!(super::dm_error("Mira", &line), "Codex isn't signed in. Run `codex login` in Terminal, then Try again.");
+        assert_eq!(super::dm_error("Mira", "codex took longer than 600s. Try again."), "Mira couldn't answer that: codex took longer than 600s. Try again.");
     }
 }

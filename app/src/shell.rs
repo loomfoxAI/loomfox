@@ -1896,7 +1896,7 @@ impl Shell {
                 _ => "none".into(),
             },
             self.tp.tab,
-            self.tp.panel,
+            self.tp_panel_shown(),
             self.new_co.as_ref().map(|new| new.step),
             self.wf_state(),
             self.mode,

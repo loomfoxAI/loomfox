@@ -68,9 +68,6 @@ pub struct CompanyView {
     pub dispatch_usd: HashMap<u32, f64>,
     /// What arrived for you, by unread key (see [`loomfox_core::unread`]).
     pub arrivals: std::collections::BTreeMap<String, Vec<u64>>,
-    /// Each bot's mail to you still unread, by its Direct key: counted whenever it came
-    /// ([`loomfox_core::unread::waiting_mail`]).
-    pub waiting_mail: std::collections::BTreeMap<String, Vec<String>>,
     /// The globe joined the Market waitlist (Storefront's paywall).
     pub waitlist: Option<loomfox_core::waitlist::Joined>,
 }
@@ -811,7 +808,6 @@ fn company(globe: &Globe, company: loomfox_core::Company) -> CompanyView {
     let channels = loomfox_core::channel::list(&company.path);
     let everyone_trusted = loomfox_core::folder_trust::everyone_trusted(&company.path);
     let arrivals = loomfox_core::unread::arrivals(&company);
-    let waiting_mail = loomfox_core::unread::waiting_mail(&company);
     let all = company.foxes();
     let lines = loomfox_core::org::lines(&all);
     let month_start = format!("{}-01T00:00:00Z", usage::this_month());
@@ -1029,7 +1025,6 @@ fn company(globe: &Globe, company: loomfox_core::Company) -> CompanyView {
         task_ids: ids,
         channels,
         arrivals,
-        waiting_mail,
         runs,
         workflow_runs,
         dispatch_usd,

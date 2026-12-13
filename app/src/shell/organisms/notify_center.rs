@@ -323,7 +323,7 @@ impl Shell {
                         Kind::Budget | Kind::Decision => format!("needs your decision: {}", approval.title),
                     };
                     // Answered what you asked: the same item, with the answer.
-                    let answer = approval.questions.iter().rev().find_map(|asked| asked.answer.clone());
+                    let answer = approval.questions.iter().rev().find_map(|asked| asked.answer.as_deref()).map(quoted);
                     if answer.is_some() {
                         text = format!("answered your question on {}", approval.title);
                     }
@@ -360,7 +360,7 @@ impl Shell {
                         continue;
                     }
                     let (text, quote) = match &run.state {
-                        TaskState::NeedsYou { question, .. } if !question.is_empty() => ("asked a question".to_string(), Some(question.clone())),
+                        TaskState::NeedsYou { question, .. } if !question.is_empty() => ("asked a question".to_string(), Some(quoted(question))),
                         TaskState::NeedsYou { .. } | TaskState::WaitingOnYou { .. } => ("is waiting for your answer".to_string(), None),
                         _ => {
                             let title = run_need_title(run, &parts.who, now);
@@ -390,7 +390,7 @@ impl Shell {
                         MailKind::Message => (Level::NeedsYou, "sent you a message".to_string()),
                         MailKind::Done => (Level::Done, format!("finished: {about}")),
                     };
-                    let words = if mail.body.trim().is_empty() { about } else { mail.body.trim().to_string() };
+                    let words = if mail.body.trim().is_empty() { about } else { quoted(&mail.body) };
                     let quote = (level == Level::NeedsYou).then_some(words);
                     let at = loomfox_core::time::parse_rfc3339(&mail.at).unwrap_or(now) as i64;
                     let found = mail.task.as_deref().and_then(|id| task_by_id(company, id));
@@ -881,6 +881,15 @@ fn capitalized(text: &str) -> String {
 }
 
 /// `text` ending in a full stop.
+/// The longest quote a bell row or a notification shows.
+const QUOTE_CHARS: usize = 280;
+
+/// What a bot wrote, for a bell row and a notification's body: plain words with the Markdown
+/// stripped (no `#`, `**` or backticks), cut to [`QUOTE_CHARS`].
+fn quoted(text: &str) -> String {
+    crate::shell::organisms::markdown::clip(&crate::shell::organisms::markdown::plain_line(text), QUOTE_CHARS)
+}
+
 fn sentence(text: &str) -> String {
     let text = text.trim();
     if text.is_empty() || text.ends_with(['.', '?', '!', '…']) { text.to_string() } else { format!("{text}.") }
@@ -1013,6 +1022,13 @@ mod tests {
 
     fn now() -> i64 {
         loomfox_core::time::parse_rfc3339(NOW).unwrap() as i64
+    }
+
+    #[test]
+    fn a_quote_is_plain_words_cut_short() {
+        assert_eq!(quoted("# Ranked issues\n\nIt is **15 commits behind**, run `git fetch`."), "Ranked issues · It is 15 commits behind, run git fetch.");
+        let long = quoted(&format!("**{}**", "word ".repeat(100).trim_end()));
+        assert!(long.ends_with('…') && long.chars().count() <= QUOTE_CHARS + 1 && !long.contains('*'), "{long}");
     }
 
     #[test]

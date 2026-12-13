@@ -130,6 +130,8 @@ pub(in crate::shell) fn run_said(session: &loomfox_core::usage::Session) -> Opti
             .clone()
             .filter(|detail| detail.trim().contains(' '))
             .filter(|detail| !(session.exited && loomfox_core::usage::is_trust_detail(detail)))
+            // Its last words may be Markdown; a card or row shows them as plain words.
+            .map(|detail| crate::shell::organisms::markdown::plain_line(&detail))
     })
 }
 

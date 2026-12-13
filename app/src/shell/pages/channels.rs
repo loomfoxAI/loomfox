@@ -276,6 +276,8 @@ pub(in crate::shell) struct ChannelUi {
     pub select: TextSelection,
     /// A run's trace rows you opened or folded, by row key: over what their state says.
     pub trace_open: std::collections::HashMap<String, bool>,
+    /// The Copy menu open under an answer (its element name), if one is.
+    pub copy_menu: Option<String>,
     /// Why a task thread's Restore or Undo didn't happen, by its row's key.
     pub restore_said: std::collections::HashMap<String, String>,
     /// Restore lines outside any task, for a channel's checkpoint rows (oldest first).
@@ -330,6 +332,7 @@ impl ChannelUi {
             invite_menu: false,
             select: TextSelection::new(),
             trace_open: std::collections::HashMap::new(),
+            copy_menu: None,
             restore_said: std::collections::HashMap::new(),
             restores: Vec::new(),
             more_menu: false,
@@ -3779,7 +3782,13 @@ impl Shell {
         });
         // Its run folded to one line over the answer (Stop on it while it works, unless a task
         // card in the channel already has it); its commits as checkpoint rows under it.
-        let run_line: Vec<AnyElement> = trace_run.map(|run| self.answer_trace(company, run, &trace, Some(when), !task_card_shows(company, run, owners), &trace_key, theme, cx)).unwrap_or_default();
+        // What Copy gives: the answer, every step of its turn, and a status line for a bug report.
+        let copied = trace_run.map(|run| {
+            let line = crate::shell::organisms::ai::channel::answer_line(run, &trace, Some(when), loomfox_core::time::now_secs());
+            crate::shell::organisms::ai::model::turn_copy(&trace, line.turn, &post.text, &answer_status(&post.by_name, run, &trace, session, ended, line.state))
+        });
+        let run_line: Vec<AnyElement> =
+            trace_run.map(|run| self.answer_trace(company, run, &trace, Some(when), !task_card_shows(company, run, owners), copied.as_ref(), &trace_key, theme, cx)).unwrap_or_default();
         let place = self.ch.data.as_ref().and_then(|data| company.channels.iter().find(|channel| channel.name == data.name)).map(|channel| {
             let project = channel.project.as_deref().and_then(|id| company.projects.iter().find(|project| project.id == id)).map(|project| project.name.clone());
             (channel.name.clone(), project.unwrap_or_else(|| format!("#{}", channel.name)))
@@ -3789,7 +3798,8 @@ impl Shell {
             .map(|(run, (channel, project))| self.answer_checkpoints(company, run, &trace, channel, project, &trace_key, cx))
             .unwrap_or_default();
         let group = SharedString::from(format!("ch-post-{}", post.id));
-        // On hover: Copy, and how its run went once it ended ("Run 3 · 14m · 41k tokens · $0.62").
+        // On hover: Copy, and how its whole run went once it ended ("Run 3 total · 14m · 41k
+        // tokens · $0.62"); the line over the answer has its own turn's time.
         let copy = (!you).then(|| {
             div()
                 .mt_1()
@@ -3798,9 +3808,13 @@ impl Shell {
                 .gap_2()
                 .invisible()
                 .group_hover(group.clone(), |this| this.visible())
-                .child(self.post_copy(&trace_key, &post.text, theme, cx))
+                .child(match copied.clone() {
+                    // Keyed by where it's drawn too: the same post shows in its thread.
+                    Some(copied) => self.post_copy_menu(&format!("{trace_key}-at{ix}"), &post.text, copied, theme, cx),
+                    None => self.post_copy(&trace_key, &post.text, theme, cx),
+                })
                 .children(ended.map(|run| {
-                    div().text_xs().font_features(crate::tokens::fonts::numeric()).text_color(theme.muted_foreground).child(crate::shell::organisms::chat_cards::run_line(run))
+                    div().text_xs().font_features(crate::tokens::fonts::numeric()).text_color(theme.muted_foreground).child(crate::shell::organisms::chat_cards::run_total_line(run))
                 }))
         });
         // Yours: the board's end-aligned bubble, what it carries under it, and who it went to.
@@ -3987,7 +4001,7 @@ impl Shell {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
                         this.open_task_id(&open, window, cx);
-                        this.tp.panel = true;
+                        this.set_task_panel(true, cx);
                         this.tp.panel_tab = crate::shell::pages::task_page::PanelTab::Files;
                         cx.notify();
                     })),
@@ -4803,6 +4817,33 @@ fn relay_line(select: &TextSelection, id: &str, words: String, arrived: bool, th
 }
 
 
+/// The line that ends a copied answer: "Wren · claude · claude-opus-5-5 · session 1 · Run 10 ·
+/// 623k tokens · $0.68 · done". What wasn't recorded is left out.
+fn answer_status(
+    name: &str,
+    run: &crate::data::DispatchView,
+    trace: &loomfox_core::run_trace::Trace,
+    session: Option<usize>,
+    ended: Option<&crate::data::ChannelRun>,
+    state: loomfox_core::run_trace::State,
+) -> String {
+    use loomfox_core::run_trace::State;
+    let state = match state {
+        State::Running => "working",
+        State::Done => "done",
+        State::Failed => "failed",
+        State::Stopped => "interrupted",
+    };
+    crate::shell::organisms::ai::model::copy_status(&[
+        Some(name.to_string()),
+        run.session.as_ref().map(|session| session.agent.clone()),
+        trace.context.as_ref().map(|context| context.model.clone()),
+        session.map(|n| format!("session {n}")),
+        Some(ended.map(crate::shell::organisms::chat_cards::run_total_line).unwrap_or_else(|| format!("Run {}", run.n))),
+        Some(state.to_string()),
+    ])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5086,3 +5127,4 @@ mod tests {
     }
 
 }
+

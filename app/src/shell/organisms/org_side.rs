@@ -204,7 +204,7 @@ pub(in crate::shell) fn node_line(fox: &FoxView, company: &CompanyView) -> NodeL
         return line(Glyph::NeedsYou, mail_title(mail));
     }
     if let Some(run) = top {
-        let what = run.task.clone().or_else(|| run.detail.clone()).unwrap_or_else(|| run.project.clone());
+        let what = run.task.clone().or_else(|| run.detail.as_deref().map(crate::shell::organisms::markdown::plain_line)).unwrap_or_else(|| run.project.clone());
         return line(Glyph::of(&run.state), what);
     }
     let open = |status: TaskStatus| worker_tasks(fox, company).find(|(_, task)| task.status == status).map(|(_, task)| task.title.clone());
@@ -240,11 +240,12 @@ pub(in crate::shell) fn reviewer_name(company: &CompanyView, project: &str, task
 
 /// What a mailed question is about: its subject, else the start of its body.
 fn mail_title(mail: &Mail) -> String {
-    let subject = mail.subject.trim();
+    let subject = crate::shell::organisms::markdown::plain_first(&mail.subject);
     if !subject.is_empty() {
-        return subject.to_string();
+        return subject;
     }
-    mail.body.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("A question for you").to_string()
+    let first = crate::shell::organisms::markdown::plain_first(&mail.body);
+    if first.is_empty() { "A question for you".to_string() } else { first }
 }
 
 /// "2 working · 1 needs you · …": each standing with workers in it, in [`Standing::ORDER`].
@@ -672,7 +673,8 @@ impl Shell {
                         this.need_action(NeedAction::Reply(reply.clone()), window, cx)
                     })),
                 );
-                let body = mail.body.trim().to_string();
+                // A card's few lines: plain words, cut short; the reply page shows it whole.
+                let body = crate::shell::organisms::markdown::clip(&crate::shell::organisms::markdown::plain_line(&mail.body), 280);
                 card.child(title_row(mail_title(mail), None))
                     .child(state_row(Glyph::NeedsYou, asked.unwrap_or_else(|| "Needs you".into())))
                     .when(!body.is_empty() && body != mail_title(mail), |this| {
@@ -684,10 +686,12 @@ impl Shell {
             LiveTask::Run(run) => {
                 let face = run.state.face(now);
                 let glyph = Glyph::of(&run.state);
-                let what = run.task.clone().or_else(|| run.detail.clone()).unwrap_or_else(|| run.project.clone());
+                let what = run.task.clone().or_else(|| run.detail.as_deref().map(crate::shell::organisms::markdown::plain_line)).unwrap_or_else(|| run.project.clone());
                 let id = run.task_key.as_deref().and_then(|key| short_id(&run.project, key));
                 let question = match &run.state {
-                    TaskState::NeedsYou { question, .. } if !question.is_empty() => Some(question.clone()),
+                    TaskState::NeedsYou { question, .. } if !question.is_empty() => {
+                        Some(crate::shell::organisms::markdown::clip(&crate::shell::organisms::markdown::plain_line(question), 280))
+                    },
                     _ => None,
                 };
                 let state = match &run.state {

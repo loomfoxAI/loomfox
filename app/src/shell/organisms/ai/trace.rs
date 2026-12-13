@@ -184,22 +184,32 @@ pub(in crate::shell) fn delivery_line(mark: AnyElement, words: String, color: Hs
 
 /// A bot's turn's head: its portrait, its name, its role, and when the turn began in mono.
 pub(in crate::shell) fn message_head(face: AnyElement, name: AnyElement, role: Option<String>, time: Option<String>, mono: &SharedString) -> AnyElement {
+    message_head_by(face, name, role, None, time, mono)
+}
+
+/// [`message_head`] with who wrote it after the role: the agent's mark, then its words
+/// ("Fern  Engineer  [mark] Codex · gpt-5-codex").
+pub(in crate::shell) fn message_head_by(face: AnyElement, name: AnyElement, role: Option<String>, by: Option<(AnyElement, String)>, time: Option<String>, mono: &SharedString) -> AnyElement {
+    let role = role.filter(|role| !role.is_empty());
+    // The agent's mark separates the role from its words, on one row or two.
+    let by = by.map(|(mark, words)| div().flex().flex_none().items_center().gap(px(5.0)).child(mark).child(words));
     div()
         .flex()
         .items_center()
         .gap(px(8.0))
         .text_size(px(12.5))
         .text_color(dim())
-        .child(face)
-        .child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).text_color(gpui::rgb(0xF6F5F4)).child(name))
-        .children(role.filter(|role| !role.is_empty()))
-        .children(time.map(|time| div().font_family(mono.clone()).text_size(px(11.5)).child(time)))
+        .child(div().flex_none().child(face))
+        .child(div().flex_none().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).text_color(gpui::rgb(0xF6F5F4)).child(name))
+        // Role and who wrote it wrap onto a second row in a narrow column instead of an ellipsis.
+        .child(div().flex().flex_1().flex_wrap().items_center().gap_x(px(8.0)).min_w_0().children(role.map(|role| div().flex_none().child(role))).children(by))
+        .children(time.map(|time| div().flex_none().font_family(mono.clone()).text_size(px(11.5)).child(time)))
         .into_any_element()
 }
 
 /// A paragraph of a bot's answer: 14 on a 22.75 line.
 pub(in crate::shell) fn answer(body: AnyElement) -> AnyElement {
-    div().max_w(px(640.0)).text_size(px(14.0)).line_height(px(22.75)).text_color(ink()).child(body).into_any_element()
+    div().w_full().min_w_0().max_w(px(640.0)).text_size(px(14.0)).line_height(px(22.75)).text_color(ink()).child(body).into_any_element()
 }
 
 /// Which of `keys` (a list's messages, as drawn this frame) rise in now, and since when: one
@@ -368,7 +378,8 @@ impl Shell {
         } else {
             row
         };
-        probed(key.to_string(), row)
+        // Shrinkable, so a long command ends in … beside a Stop pill instead of pushing it out.
+        crate::shell::pages::onboarding::probed_shrink(key.to_string(), row)
     }
 
     /// A command's output in its panel: mono 12 on 19.5, at most 256 tall, 14px corners; the
@@ -382,19 +393,24 @@ impl Shell {
         } else {
             Vec::new()
         };
+        // Lines stay whole: the panel scrolls down and sideways, and never widens the column.
         div()
             .id(SharedString::from(format!("{key}-out")))
             .w_full()
             .max_h(px(256.0))
-            .overflow_y_scroll()
-            .p(px(12.0))
+            .overflow_scroll()
+            .flex()
             .rounded(px(14.0))
             .bg(well())
             .font_family(self.mono.clone())
             .text_size(px(12.0))
             .line_height(px(19.5))
             .text_color(gpui::rgb(0xCFCFD2))
-            .child(selectable_text::text(&self.ch.select, format!("{key}-out"), StyledText::new(SharedString::from(text.to_string())).with_highlights(highlights)))
+            .child(div().flex_none().p(px(12.0)).whitespace_nowrap().child(selectable_text::text(
+                &self.ch.select,
+                format!("{key}-out"),
+                StyledText::new(SharedString::from(text.to_string())).with_highlights(highlights),
+            )))
             .into_any_element()
     }
 

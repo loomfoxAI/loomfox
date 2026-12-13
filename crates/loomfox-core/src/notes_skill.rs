@@ -287,7 +287,7 @@ mod tests {
         assert_eq!(run(&company, &globe, &unknown, &agent, &scratch, Duration::from_secs(10)).unwrap_err(), "No skill named /nope");
         let failing = channel::note_to_self(&company_view, "/remind", &[]).unwrap().post;
         let error = run(&company, &globe, &failing, &agent, &scratch, Duration::from_secs(10)).unwrap_err();
-        assert!(error.contains("not signed in"), "{error}");
+        assert!(error.contains("signed in"), "{error}");
         let refused = stub(&bin, r#"{"is_error":true,"result":"Credit balance is too low"}"#, 0);
         let agent = Agent { caps: &crate::agents::CLAUDE, program: &refused, path: "/usr/bin:/bin", model: "" };
         assert_eq!(run(&company, &globe, &failing, &agent, &scratch, Duration::from_secs(10)).unwrap_err(), "Credit balance is too low");

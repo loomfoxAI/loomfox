@@ -347,6 +347,9 @@ pub struct AppView {
     /// The width the user dragged a channel's thread panel to. None: [`THREAD_WIDTH`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thread_width: Option<f32>,
+    /// A task page's panel (properties, description, sessions) beside its chat: ] or the
+    /// header's panel button. Kept across tasks and launches; nothing else turns it off.
+    pub task_panel: bool,
 }
 
 impl Default for AppView {
@@ -364,6 +367,7 @@ impl Default for AppView {
             last_page: None,
             last_row: None,
             thread_width: None,
+            task_panel: true,
         }
     }
 }
@@ -456,6 +460,21 @@ pub struct DmPick {
     pub model: Option<String>,
     /// An effort level (`""`: the agent's own).
     pub effort: Option<String>,
+    /// Another agent than the bot's own, chosen in its DM only, with its model and effort (task
+    /// chats and replies run on their session's agent and never read it).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub other: Option<OtherAgent>,
+}
+
+/// A DM's choice of an agent other than the bot's own: its id, model and effort.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OtherAgent {
+    pub agent: String,
+    /// A model (`""`: the agent's own default).
+    pub model: String,
+    /// An effort level (`""`: the agent's own).
+    pub effort: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

@@ -100,6 +100,189 @@ pub(in crate::shell) fn state_of<'a>(items: impl IntoIterator<Item = &'a Item>) 
     out
 }
 
+/// How a run's program ended, when that is the end of a turn's story: it failed (an error exit,
+/// a crash) or it was cut off (its host went, or it stopped mid-turn).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::shell) enum RunEnd {
+    Failed,
+    Interrupted,
+}
+
+impl RunEnd {
+    /// From a session's [`outcome`](loomfox_core::usage::Session::outcome); None for one that
+    /// ended well or still runs.
+    pub(in crate::shell) fn of(outcome: &str) -> Option<RunEnd> {
+        match outcome {
+            failed if failed.starts_with("failed") => Some(RunEnd::Failed),
+            "interrupted" | "stopped" => Some(RunEnd::Interrupted),
+            _ => None,
+        }
+    }
+}
+
+/// Where a whole turn stands, for its folded line: running while it runs; done once it answered,
+/// whatever its steps did (a failed step keeps its own red row, see [`failed_steps`]). Without an
+/// answer: what its run's end says when this is the run's last turn (`end`), failed when its
+/// last step failed (the turn ended on the error), stopped when a step never finished, else done.
+/// Never failed for one failed command inside a turn that went on and answered.
+pub(in crate::shell) fn turn_state<'a>(items: impl IntoIterator<Item = &'a Item>, running: bool, answered: bool, end: Option<RunEnd>) -> State {
+    if running {
+        return State::Running;
+    }
+    if answered {
+        return State::Done;
+    }
+    match end {
+        Some(RunEnd::Failed) => return State::Failed,
+        Some(RunEnd::Interrupted) => return State::Stopped,
+        None => {},
+    }
+    let steps: Vec<&Item> = items.into_iter().filter(|item| shows(item) && step_count(item) > 0).collect();
+    match steps.last().map(|item| item.state()) {
+        Some(State::Failed) => State::Failed,
+        _ if steps.iter().any(|item| matches!(item.state(), State::Running | State::Stopped)) => State::Stopped,
+        _ => State::Done,
+    }
+}
+
+/// The steps in `items` that failed (each counted as in [`steps`]).
+pub(in crate::shell) fn failed_steps<'a>(items: impl IntoIterator<Item = &'a Item>) -> usize {
+    items.into_iter().filter(|item| shows(item) && item.state() == State::Failed).map(step_count).sum()
+}
+
+/// A folded turn line's dim words after its label: how many of its steps failed, "interrupted"
+/// for a turn cut off, then how long it took ("1 failed · 12s").
+pub(in crate::shell) fn line_dim(failed: usize, state: State, took: Option<String>) -> Option<String> {
+    let mut parts = Vec::new();
+    if failed > 0 {
+        parts.push(format!("{failed} failed"));
+    }
+    if state == State::Stopped {
+        parts.push("interrupted".to_string());
+    }
+    parts.extend(took);
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+/// What Copy gives for one turn: its steps, everything (steps, answer, status line), and how
+/// many steps that is (counted as the folded line counts them, see [`steps`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::shell) struct Copied {
+    pub steps: String,
+    pub all: String,
+    pub count: usize,
+}
+
+impl Copied {
+    /// The toast after a copy: "Copied 31 steps".
+    pub(in crate::shell) fn said(&self, what: &str) -> String {
+        match what {
+            "answer" => "Copied the answer".to_string(),
+            "steps" => format!("Copied {}", crate::shell::templates::companies::plural(self.count, "step", "steps")),
+            _ => format!("Copied {} and the answer", crate::shell::templates::companies::plural(self.count, "step", "steps")),
+        }
+    }
+}
+
+/// Turn `turn`'s steps as text for a bug report (every turn when None), each on its own, folded
+/// ones too: its number, kind (Thought, Ran, Read, Edited, …), when, how it ended, its exit code
+/// and time, the whole command and its output (both ends of a long one, with what was cut).
+/// `all` adds the answer and `status` ("Wren · claude · claude-opus-5-5 · session 1 · Run 10 ·
+/// 623k tokens · $0.68 · done").
+pub(in crate::shell) fn turn_copy(trace: &Trace, turn: Option<usize>, answer: &str, status: &str) -> Copied {
+    let at = |secs: u64| loomfox_core::time::rfc3339(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs));
+    let picked: Vec<(usize, &Item)> = trace
+        .items
+        .iter()
+        .enumerate()
+        .filter(|(ix, _)| turn.is_none_or(|turn| trace.meta.get(*ix).is_some_and(|meta| meta.turn == turn)))
+        .collect();
+    let count = steps(picked.iter().map(|(_, item)| *item));
+    let failed = failed_steps(picked.iter().map(|(_, item)| *item));
+    let mut entries = Vec::new();
+    for (n, (ix, item)) in picked.iter().enumerate() {
+        let meta = trace.meta.get(*ix);
+        let mut head = vec![format!("{}.", n + 1)];
+        let mut body: Vec<String> = Vec::new();
+        let ended = |state: State| match state {
+            State::Running => "still running",
+            State::Done => "done",
+            State::Failed => "failed",
+            State::Stopped => "did not finish",
+        };
+        match item {
+            Item::Thinking { secs, text, .. } => {
+                head.push("Thought".to_string());
+                head.extend(meta.and_then(|meta| meta.at).map(at));
+                head.extend(secs.map(|secs| format!("{secs}s")));
+                if !text.trim().is_empty() {
+                    body.push(text.trim_end().to_string());
+                }
+            },
+            Item::Call { id, tool, target, description, secs, output, state, ask, log, exit, .. } => {
+                head.push(if tool == "Bash" { "Ran".to_string() } else { tool.clone() });
+                head.extend(meta.and_then(|meta| meta.at).map(at));
+                head.push(match ask {
+                    Some(Ask::Denied) => "not run: denied by you".to_string(),
+                    Some(Ask::Unanswered) => "not run: nobody answered".to_string(),
+                    _ => ended(*state).to_string(),
+                });
+                let text = log.as_deref().or(output.as_deref()).map(str::trim_end).filter(|text| !text.trim().is_empty());
+                // Claude Code's result begins "Exit code N" instead of saying it apart.
+                let code = exit.or_else(|| text.and_then(|text| text.strip_prefix("Exit code ")).and_then(|rest| rest.split_whitespace().next()).and_then(|code| code.parse().ok()));
+                head.extend(code.map(|code| format!("exit {code}")));
+                head.extend(secs.filter(|secs| *secs > 0).map(elapsed));
+                if let Some(said) = description {
+                    body.push(said.clone());
+                }
+                let command = trace.commands.get(id).map(String::as_str).unwrap_or(target);
+                let mut block = vec!["```".to_string(), if tool == "Bash" { format!("$ {command}") } else { command.to_string() }];
+                if !matches!(ask, Some(Ask::Denied | Ask::Unanswered)) {
+                    block.push(text.unwrap_or("(no output)").to_string());
+                }
+                block.push("```".to_string());
+                body.push(block.join("\n"));
+            },
+            Item::Files { verb, targets, state } => {
+                head.push(if *verb == FilesVerb::Read { "Read" } else { "Edited" }.to_string());
+                head.extend(meta.and_then(|meta| meta.at).map(at));
+                head.push(ended(*state).to_string());
+                head.extend(meta.and_then(|meta| meta.lines).filter(|(added, removed)| added + removed > 0).map(|(added, removed)| format!("+{added} −{removed}")));
+                body.extend(targets.iter().map(|target| format!("- {target}")));
+            },
+            Item::Plan { .. } | Item::Sources { .. } => {
+                let log = item.log();
+                let mut lines = log.lines();
+                head.push(lines.next().unwrap_or_default().to_string());
+                head.extend(meta.and_then(|meta| meta.at).map(at));
+                body.extend(lines.map(str::to_string));
+            },
+        }
+        let mut entry = head.join(" · ").replacen(". · ", ". ", 1);
+        for part in body {
+            entry.push('\n');
+            entry.push_str(&part);
+        }
+        entries.push(entry);
+    }
+    let plural = crate::shell::templates::companies::plural;
+    let mut summary = plural(count, "step", "steps");
+    if failed > 0 {
+        summary.push_str(&format!(" · {failed} failed"));
+    }
+    let listed = if entries.is_empty() { "No steps recorded.".to_string() } else { entries.join("\n\n") };
+    let steps_text = format!("{summary}\n\n{listed}\n\n{status}").trim_end().to_string();
+    let answer = answer.trim();
+    let all = if answer.is_empty() { steps_text.clone() } else { format!("{summary}\n\n{listed}\n\nAnswer:\n{answer}\n\n{status}").trim_end().to_string() };
+    Copied { steps: steps_text, all, count }
+}
+
+/// The line that ends a copy: who answered, with what, in which session and run, what it cost,
+/// how it ended. Parts nobody recorded are left out.
+pub(in crate::shell) fn copy_status(parts: &[Option<String>]) -> String {
+    parts.iter().flatten().filter(|part| !part.is_empty()).cloned().collect::<Vec<_>>().join(" · ")
+}
+
 /// A plan step's group: its title (as it runs, or as written), the state of what was done in it.
 pub(in crate::shell) fn group_title(trace: &Trace, turn: usize, step: usize, running: bool) -> String {
     let Some(plan) = trace.turn_plan(turn).and_then(|plan| plan.get(step)) else { return String::new() };
@@ -468,6 +651,82 @@ mod tests {
         assert_eq!(state_of(failed.iter()), State::Failed);
         let running = [call("a", State::Failed), call("b", State::Running)];
         assert_eq!(state_of(running.iter()), State::Running);
+    }
+
+    #[test]
+    fn an_answered_turn_is_done_though_a_step_in_it_failed() {
+        let think = Item::Thinking { secs: Some(2), text: String::new(), state: State::Done };
+        let one_failed = [think.clone(), call("cat notes.md", State::Failed), call("loomfox task --help", State::Done)];
+        // It answered: done, its failed step counted in muted words, never a red line.
+        assert_eq!(turn_state(one_failed.iter(), false, true, None), State::Done);
+        assert_eq!(failed_steps(one_failed.iter()), 1);
+        assert_eq!(line_dim(1, State::Done, Some("12s".into())).as_deref(), Some("1 failed · 12s"));
+        assert_eq!(line_dim(0, State::Done, Some("12s".into())).as_deref(), Some("12s"));
+        // Answered, then its program went (host restart, killed): still done, never failed.
+        assert_eq!(turn_state(one_failed.iter(), false, true, Some(RunEnd::Interrupted)), State::Done);
+        assert_eq!(turn_state(one_failed.iter(), false, true, Some(RunEnd::Failed)), State::Done);
+        // No answer and its run failed (an error exit, a crash): failed.
+        assert_eq!(turn_state([call("a", State::Done)].iter(), false, false, Some(RunEnd::Failed)), State::Failed);
+        // No answer and cut off: interrupted, not failed.
+        assert_eq!(turn_state([call("a", State::Done)].iter(), false, false, Some(RunEnd::Interrupted)), State::Stopped);
+        assert_eq!(line_dim(0, State::Stopped, None).as_deref(), Some("interrupted"));
+        // No answer, ended on an error: failed; a failure it went on from: done.
+        assert_eq!(turn_state([call("a", State::Done), call("b", State::Failed)].iter(), false, false, None), State::Failed);
+        assert_eq!(turn_state([call("a", State::Failed), call("b", State::Done), think].iter(), false, false, None), State::Done);
+        // A step that never finished: stopped. Running wins over all.
+        assert_eq!(turn_state([call("a", State::Running)].iter(), false, false, None), State::Stopped);
+        assert_eq!(turn_state(one_failed.iter(), true, true, None), State::Running);
+        // The run's end, from its session's outcome.
+        assert_eq!(RunEnd::of("failed (exit 1)"), Some(RunEnd::Failed));
+        assert_eq!(RunEnd::of("failed"), Some(RunEnd::Failed));
+        assert_eq!(RunEnd::of("interrupted"), Some(RunEnd::Interrupted));
+        assert_eq!(RunEnd::of("completed"), None);
+        assert_eq!(RunEnd::of("closed by you"), None);
+    }
+
+    #[test]
+    fn a_copied_turn_has_every_step_folded_ones_too_with_whole_commands_exit_codes_and_the_answer() {
+        let mut items: Vec<(Item, usize, Option<usize>)> = vec![(call("in an earlier turn", State::Done), 0, None)];
+        // Forty steps: a list shows eight and folds the rest; a copy has all of them.
+        for n in 0..40 {
+            items.push((call(&format!("step {n}"), State::Done), 1, None));
+        }
+        let heredoc = Item::Call {
+            id: "h1".into(),
+            tool: "Bash".into(),
+            target: "cat > /tmp/notes.md <<'EOF'".into(),
+            description: None,
+            secs: Some(3),
+            output: None,
+            state: State::Failed,
+            ask: None,
+            tests: None,
+            log: Some("Exit code 1\nNo such file or directory".into()),
+            exit: None,
+        };
+        items.push((heredoc, 1, None));
+        items.push((Item::Files { verb: FilesVerb::Edit, targets: vec!["src/a.rs".into(), "src/b.rs".into()], state: State::Done }, 1, None));
+        let mut t = trace(items, None);
+        t.commands.insert("h1".into(), "cat > /tmp/notes.md <<'EOF'\nline one\nline two\nEOF".into());
+        let copied = turn_copy(&t, Some(1), "Got it, Reed.", "Wren · claude · Run 10 total · 10h 39m · done");
+        assert_eq!(copied.count, 43, "40 commands, the heredoc and two files: the folded line's count");
+        for n in 0..40 {
+            assert!(copied.steps.contains(&format!("$ step {n}\n")), "step {n} is in the copy, folded or not");
+        }
+        assert!(!copied.steps.contains("in an earlier turn"), "only this turn's steps");
+        assert!(copied.steps.contains("$ cat > /tmp/notes.md <<'EOF'\nline one\nline two\nEOF"), "the whole command, not its first line");
+        assert!(copied.steps.contains("Ran · 1970-01-01T00:"), "each step says when");
+        assert!(copied.steps.contains("· failed · exit 1 · 3s"), "{}", copied.steps);
+        assert!(copied.steps.contains("No such file or directory"));
+        assert!(copied.steps.contains("Edited") && copied.steps.contains("- src/b.rs"));
+        assert!(copied.steps.starts_with("43 steps · 1 failed"));
+        assert!(copied.steps.ends_with("Wren · claude · Run 10 total · 10h 39m · done"));
+        assert!(!copied.steps.contains("Got it, Reed."), "Copy steps leaves the answer out");
+        assert!(copied.all.contains("Answer:\nGot it, Reed.\n\nWren · claude"), "Copy all has the answer, then the status line");
+        assert_eq!(copied.said("steps"), "Copied 43 steps");
+        assert_eq!(copied.said("all"), "Copied 43 steps and the answer");
+        assert_eq!(copied.said("answer"), "Copied the answer");
+        assert_eq!(copy_status(&[Some("Wren".into()), None, Some("Run 7".into())]), "Wren · Run 7");
     }
 
     #[test]

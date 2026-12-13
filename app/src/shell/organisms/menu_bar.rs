@@ -202,7 +202,7 @@ impl Shell {
         .detach();
     }
 
-    fn save_view(&mut self, change: impl FnOnce(&mut crate::ui_state::AppView), cx: &mut Context<Self>) {
+    pub(in crate::shell) fn save_view(&mut self, change: impl FnOnce(&mut crate::ui_state::AppView), cx: &mut Context<Self>) {
         change(&mut self.projects.state.view);
         self.projects.state.save();
         cx.notify();

@@ -629,7 +629,7 @@ impl Shell {
         let mut rows: Vec<AnyElement> = Vec::new();
         for run in company.home.runs.iter().filter(|run| run.project == project.id) {
             let (name, portrait) = run.fox.as_deref().map(&who).unwrap_or_else(|| (run.agent.clone(), None));
-            let what = run.task.clone().or_else(|| run.detail.clone()).unwrap_or_else(|| "working".into());
+            let what = run.task.clone().or_else(|| run.detail.as_deref().map(crate::shell::organisms::markdown::plain_line)).unwrap_or_else(|| "working".into());
             let state = if run.needs_you { "needs you".to_string() } else { format!("working for {}", elapsed(run.turn_started(), now)) };
             let dot = crate::shell::atoms::glyphs::Glyph::of(&run.state).tint();
             rows.push(line(dot, name, portrait, format!("{what} · {state} · {}", dollars(run.usd)), "now".into()));

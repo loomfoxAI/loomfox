@@ -316,6 +316,14 @@ pub fn model(company: &Path, id: &str) -> String {
         .unwrap_or_default()
 }
 
+/// The agent its tasks start with (an agent id; empty: the globe's default).
+pub fn agent(company: &Path, id: &str) -> String {
+    fox_dir(company, id)
+        .ok()
+        .and_then(|dir| table(&dir.join("fox.toml")).get("agent").and_then(|v| v.as_str()).map(|agent| agent.trim().to_string()))
+        .unwrap_or_default()
+}
+
 /// Writes the worker's instructions to its `AGENTS.md` (an empty text removes the file).
 pub fn set_instructions(company: &Path, id: &str, text: &str) -> Result<(), String> {
     let path = fox_dir(company, id)?.join("AGENTS.md");
@@ -434,6 +442,7 @@ pub fn carried(home: &Path) -> Carried {
 
 /// The model its sessions start with (empty: the agent's default).
 pub fn set_model(company: &Path, id: &str, model: &str) -> Result<(), String> {
+    crate::hire::check_model(model.trim())?;
     set_top_level_value(&fox_dir(company, id)?.join("fox.toml"), "model", toml::Value::String(model.trim().into()))
 }
 
@@ -874,7 +883,9 @@ pub fn session_args(
         .get("model")
         .and_then(|v| v.as_str())
         .map(|model| model.trim().to_string())
-        .filter(|model| !model.is_empty());
+        .filter(|model| !model.is_empty())
+        // One that could read as a flag (hand-edited fox.toml) is left out: the agent's default.
+        .filter(|model| crate::hire::check_model(model).is_ok());
     let mut args = Vec::new();
     // Codex's interactive CLI reads the user's ~/.codex/config.toml, whose model may not start
     // for this account: a model of Loomfox's choosing when there is one.
@@ -1024,6 +1035,20 @@ mod tests {
         std::fs::create_dir_all(company.join("foxes")).unwrap();
         create_fox(&company, &NewFox { name: "fern".into(), role: "backend".into(), ..NewFox::default() }).unwrap();
         (dir, company)
+    }
+
+    /// The agent a bot is hired with changes only through its setter, and leaves the model alone.
+    #[test]
+    fn set_agent_writes_the_bots_agent_and_nothing_else() {
+        let (_dir, co) = company();
+        set_model(&co, "fern", "sonnet").unwrap();
+        assert_eq!(agent(&co, "fern"), "");
+        set_agent(&co, "fern", " codex ").unwrap();
+        assert_eq!(agent(&co, "fern"), "codex");
+        assert_eq!(model(&co, "fern"), "sonnet");
+        set_agent(&co, "fern", "claude").unwrap();
+        assert_eq!(agent(&co, "fern"), "claude");
+        assert!(set_agent(&co, "nobody", "codex").is_err());
     }
 
     #[test]

@@ -261,7 +261,7 @@ impl Shell {
                     let message = &data.chat[*ix];
                     let head = self.turn_head(company, &message.by, at(&message.ts), &format!("tp-said-{ix}"), now, cx);
                     let body = ai::answer(self.message_body(company, data, *ix, theme, cx));
-                    let actions = self.turn_actions(company, data, &format!("tp-said-{ix}"), &message.by, None, &[message], None, last_bot == Some(n), theme, cx);
+                    let actions = self.turn_actions(company, data, &format!("tp-said-{ix}"), &message.by, None, &[message], None, last_bot == Some(n), None, theme, cx);
                     self.bot_message(&format!("tp-said-{ix}"), head, vec![body, actions])
                 },
                 Entry::Edit(ix) => {
@@ -292,17 +292,19 @@ impl Shell {
     /// A bot message: its head, then what it holds indented to its name. It is the hover group
     /// that shows an earlier answer's actions row.
     pub(in crate::shell) fn bot_message(&self, key: &str, head: AnyElement, body: Vec<AnyElement>) -> AnyElement {
-        probed(
+        crate::shell::pages::onboarding::probed_shrink(
             key.to_string(),
             div()
                 .id(SharedString::from(format!("{key}-msg")))
                 .group(SharedString::from(format!("{key}-msg")))
                 .w_full()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .gap(px(8.0))
                 .child(head)
-                .child(div().pl(px(32.0)).flex().flex_col().gap(px(12.0)).children(body)),
+                // Shrinkable: a long answer wraps inside the column, never past it.
+                .child(div().w_full().min_w_0().pl(px(32.0)).flex().flex_col().gap(px(12.0)).children(body)),
         )
     }
 
@@ -358,15 +360,12 @@ impl Shell {
         let items: Vec<&Item> = trace.turn_items(turn.turn).map(|(_, item, _)| item).collect();
         let last_of_run = turn.turn + 1 == trace.turns.len();
         let running = last_of_run && matches!(view.turn(), Turn::Working { .. });
-        let mut state = model::state_of(items.iter().copied());
-        if running {
-            state = State::Running;
-        } else if state == State::Running {
-            // Its run went on to another turn, or ended: what still says running never will.
-            state = State::Stopped;
-        }
         let answers: Vec<&Message> = turn.answers.iter().map(|ix| &data.chat[*ix]).collect();
         let answered_at = answers.first().and_then(|message| loomfox_core::time::parse_rfc3339(&message.ts));
+        // An answered turn is done even when a step in it failed; its run's end (failed, cut
+        // off) tells of its last turn only. What still says running once it's over never will.
+        let end = (last_of_run && !view.live).then(|| view.session.as_ref().and_then(|session| model::RunEnd::of(&session.outcome()))).flatten();
+        let state = model::turn_state(items.iter().copied(), running, !answers.is_empty(), end);
         let mut body: Vec<AnyElement> = Vec::new();
         let rows = |this: &Self, cx: &mut Context<Self>| this.turn_rows(company, data, turn, trace, view, asks, running, &key, now, theme, cx);
         if running || latest {
@@ -379,9 +378,10 @@ impl Shell {
                 _ => None,
             });
             let (label, took) = model::summary(steps, model::turn_took(trace, turn.turn, answered_at), state, answered_at.is_some(), thought);
+            let dim = model::line_dim(model::failed_steps(items.iter().copied()), state, took);
             let open = self.ai_open(&key, false);
             let mark = self.ai_mark(&key, state, CIRCLE_CHECK, theme, cx);
-            body.push(self.ai_line(&key, true, open, mark, state, words(label, None, took), false, cx));
+            body.push(self.ai_line(&key, true, open, mark, state, words(label, None, dim), false, cx));
             if open {
                 let inner = rows(self, cx);
                 body.push(ai::kids(inner));
@@ -407,15 +407,19 @@ impl Shell {
             body.push(self.ai_working(&key, now.saturating_sub(turn.start), step, stop, theme, cx));
         } else if state == State::Failed {
             let text = answers.iter().map(|message| message.text.as_str()).collect::<Vec<_>>().join("\n\n");
-            let log = items.iter().map(|item| item.log()).collect::<Vec<_>>().join("\n\n");
+            let copied = self.turn_copied(company, turn, trace, view, &text, state);
             let mut buttons = Vec::new();
             if !text.is_empty() {
                 buttons.push(self.copy_pill(&format!("{key}-copy"), "Copy", COPY, text, false, cx));
             }
-            buttons.push(self.copy_pill(&format!("{key}-copylog"), "Copy log", FILE_TEXT, log, false, cx));
+            // Every step of the turn, folded ones too, with the answer and status line.
+            let said = copied.said(if copied.all == copied.steps { "steps" } else { "all" });
+            buttons.push(self.copy_pill_saying(&format!("{key}-copylog"), "Copy log", FILE_TEXT, copied.all, false, Some(said), cx));
             body.push(div().flex().items_center().gap(px(8.0)).children(buttons).into_any_element());
         } else if !answers.is_empty() {
-            body.push(self.turn_actions(company, data, &key, &turn.fox, view.session.as_ref().map(|session| session.id.clone()), &answers, Some(turn.start), last_bot, theme, cx));
+            let text = answers.iter().map(|message| message.text.as_str()).collect::<Vec<_>>().join("\n\n");
+            let copied = self.turn_copied(company, turn, trace, view, &text, state);
+            body.push(self.turn_actions(company, data, &key, &turn.fox, view.session.as_ref().map(|session| session.id.clone()), &answers, Some(turn.start), last_bot, Some(copied), theme, cx));
         }
         if !running && let Some(worktree) = view.session.as_ref().and_then(|session| session.worktree.clone()) {
             let id = data.task.id.clone().unwrap_or_else(|| data.task.key.clone());
@@ -895,6 +899,7 @@ impl Shell {
         answers: &[&Message],
         start: Option<u64>,
         latest: bool,
+        copied: Option<model::Copied>,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -914,7 +919,11 @@ impl Shell {
         for action in model::actions(!text.is_empty(), false, latest, retry.is_some()) {
             let name = format!("{key}-{}", action.tip().to_lowercase().replace(' ', "-"));
             let element = match action {
-                Action::Copy => self.ai_copy(key, text.clone(), theme, cx),
+                // With a turn's steps to give: Copy answer, Copy steps, Copy all.
+                Action::Copy => match copied.clone() {
+                    Some(copied) => self.post_copy_menu(key, &text, copied, theme, cx),
+                    None => self.ai_copy(key, text.clone(), theme, cx),
+                },
                 Action::Good | Action::Bad => {
                     let good = action == Action::Good;
                     let on = rating == Some(good);
@@ -1038,7 +1047,35 @@ impl Shell {
     }
 
     /// A pill that copies `text`, saying Copied for a moment.
+    /// What Copy gives for bot turn `turn`: its answer `text`, every step of the turn and its
+    /// status line (bot, agent, model, run, cost, how it ended).
+    fn turn_copied(&self, company: &CompanyView, turn: &BotTurn, trace: &Trace, view: &DispatchView, text: &str, state: State) -> model::Copied {
+        let name = company.profile(&turn.fox).map(|fox| fox.name.clone()).unwrap_or_else(|| turn.fox.clone());
+        let ended = company.home.channel_runs.iter().find(|run| run.n == view.n);
+        let state = match state {
+            State::Running => "working",
+            State::Done => "done",
+            State::Failed => "failed",
+            State::Stopped => "interrupted",
+        };
+        let status = model::copy_status(&[
+            Some(name),
+            view.session.as_ref().map(|session| session.agent.clone()),
+            trace.context.as_ref().map(|context| context.model.clone()),
+            view.session.as_ref().map(|session| format!("session {}", session.id)),
+            Some(ended.map(crate::shell::organisms::chat_cards::run_total_line).unwrap_or_else(|| format!("Run {}", view.n))),
+            Some(state.to_string()),
+        ]);
+        model::turn_copy(trace, Some(turn.turn), text, &status)
+    }
+
     fn copy_pill(&self, name: &str, label: &'static str, glyph: &'static [u8], text: String, small: bool, cx: &mut Context<Self>) -> AnyElement {
+        self.copy_pill_saying(name, label, glyph, text, small, None, cx)
+    }
+
+    /// [`copy_pill`](Self::copy_pill) that says `said` in a toast once it copied.
+    #[allow(clippy::too_many_arguments)]
+    fn copy_pill_saying(&self, name: &str, label: &'static str, glyph: &'static [u8], text: String, small: bool, said: Option<String>, cx: &mut Context<Self>) -> AnyElement {
         let done = crate::shell::atoms::changes::confirm_label(name, label, "Copied", cx) == "Copied";
         let mark = name.to_string();
         probed(
@@ -1046,11 +1083,14 @@ impl Shell {
             ai::pill(name.to_string(), if done { "Copied" } else { label }, false, small)
                 .child(icon(if done { CIRCLE_CHECK } else { glyph }).size(px(if small { 12.0 } else { 14.0 })).text_color(if small { gpui::rgb(0xAAA9AD) } else { gpui::rgb(0xE8E7EA) }))
                 .flex_row_reverse()
-                .on_click(cx.listener(move |_, _, _, cx| {
+                .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
                     crate::shell::atoms::changes::mark(&mark);
-                    cx.notify();
+                    match &said {
+                        Some(said) => this.flash(said.clone(), cx),
+                        None => cx.notify(),
+                    }
                 })),
         )
     }
