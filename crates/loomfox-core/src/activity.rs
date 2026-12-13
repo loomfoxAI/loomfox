@@ -24,6 +24,9 @@ pub mod verb {
     pub const DISCARDED: &str = "discarded";
     pub const TODO: &str = "todo";
     pub const ASSIGNED: &str = "assigned";
+    /// A task's title or description was changed (`detail`: `title`, `description` or `title and
+    /// description`; what it was before is in the task's edits).
+    pub const EDITED: &str = "edited";
     pub const HIRE_PROPOSED: &str = "hire_proposed";
     pub const HIRED: &str = "hired";
     pub const REMOVED: &str = "removed";

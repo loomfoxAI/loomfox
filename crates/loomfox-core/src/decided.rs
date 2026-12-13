@@ -284,9 +284,11 @@ pub fn task_message(company: &Company, project: &Project, task: &Task, text: &st
     };
     let id = task.id.clone().unwrap_or_else(|| task.key.clone());
     let body = format!(
-        "The user wrote in the chat of task {id} (\"{}\"): {text}\n\nAnswer them in the task's chat with: {}. Only answer: don't move the task or change its work unless they ask you to.",
+        "The user wrote in the chat of task {id} (\"{}\"): {text}\n\nAnswer them in the task's chat with: {}. Only answer: don't move the task or change its work unless they ask you to. If they ask you to change the task itself (title, description, format), use `loomfox task edit {} --project {}` (--title, --body, --body-file or --append), then say what you changed with `loomfox task say`.",
         task.title,
-        task_say_line(project, &id)
+        task_say_line(project, &id),
+        id,
+        project.id
     );
     let subject = format!("Task {id}: {}", task.title);
     // Only this task's own live run: never the bot's other sessions (a channel's standing one

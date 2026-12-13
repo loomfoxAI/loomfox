@@ -224,6 +224,7 @@ fn agent_context_is_json_covering_every_command() {
         "task block",
         "task unblock",
         "task say",
+        "task edit",
         "task diff",
         "task merge",
         "task discard",
@@ -2977,6 +2978,48 @@ exec sleep 60
     let session = loomfox_core::usage::read_session(&run.session_file, "booking").unwrap();
     assert_eq!(session.task.as_deref(), Some(task.key.as_str()));
     assert_eq!(env.json(&["task", "show", &id])["status"], "review", "answering never reopens the task");
+}
+
+/// A bot can change its task's title and description: `task edit` replaces or appends, keeps the
+/// other fields and the status, and tells the activity log who did it.
+#[cfg(unix)]
+#[test]
+fn a_bot_edits_its_tasks_title_and_description() {
+    let env = Env::new();
+    let (n, _file) = start_one(&env, r##"
+"$LOOMFOX_TEST_CLI" task edit "$LOOMFOX_TASK" --project booking --title "Sharper title" --body "# Plan
+
+- [ ] one"
+"$LOOMFOX_TEST_CLI" task edit "$LOOMFOX_TASK" --project booking --append "- [ ] two"
+exec sleep 60
+"##);
+    let id = run_record(&env, n).task.unwrap();
+    let project = loomfox_core::Project::open(env.company().join("projects/booking"));
+    wait_until("the bot's edits", || loomfox_core::task::get(&project, &["ren".into()], &id).is_ok_and(|task| task.body.ends_with("- [ ] two")));
+    let shown = env.json(&["task", "show", &id]);
+    assert_eq!(shown["title"], "Sharper title");
+    assert_eq!(shown["worker"], "ren", "the other fields stay");
+    let task = loomfox_core::task::get(&project, &["ren".into()], &id).unwrap();
+    assert_eq!(task.body, "# Plan\n\n- [ ] one\n\n- [ ] two");
+    let events = loomfox_core::activity::recent(&env.company(), 20);
+    let edited: Vec<_> = events.iter().filter(|event| event.verb == "edited").collect();
+    assert_eq!(edited.len(), 2);
+    assert!(edited.iter().all(|event| event.by == "ren" && event.task.as_deref() == Some(id.as_str())), "{edited:?}");
+    assert_eq!(edited[1].detail.as_deref(), Some("title and description"));
+    assert_eq!(loomfox_core::task::edits(&project, &task).len(), 3);
+
+    // You, from a terminal: --body-file (a file and stdin), --append and --title; no flag, no edit.
+    let file = env.home.join("body.md");
+    std::fs::write(&file, "From a file.").unwrap();
+    env.ok(&["task", "edit", &id, "--project", "booking", "--body-file", file.to_str().unwrap()]);
+    assert_eq!(loomfox_core::task::get(&project, &["ren".into()], &id).unwrap().body, "From a file.");
+    let out = env.cmd(&["task", "edit", &id, "--project", "booking", "--body-file", "-"]).write_stdin("From stdin.").output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(loomfox_core::task::get(&project, &["ren".into()], &id).unwrap().body, "From stdin.");
+    env.ok(&["task", "edit", &id, "--project", "booking", "--title", "By you"]);
+    let last = loomfox_core::activity::recent(&env.company(), 1).remove(0);
+    assert_eq!((last.verb.as_str(), last.by.as_str(), last.detail.as_deref()), ("edited", "GOD", Some("title")));
+    env.fails(&["task", "edit", &id, "--project", "booking"], 1);
 }
 
 /// A task-chat message for a bot whose agent hasn't been told to trust the task's folder never
