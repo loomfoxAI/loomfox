@@ -79,10 +79,13 @@ fn trust_for(claude_json: &Path, company: &Company, place: &Project, worker: &st
     }
     let granted = company.foxes().iter().any(|fox| fox.id == worker && fox.trust_folders) || folder_trust::everyone_trusted(&company.path);
     match spec.caps.folder_trust {
-        FolderTrust::ClaudeJson if folder_trust::claude_trusted(claude_json, &place.path) => Ok(Vec::new()),
+        // Claude Code's record of the folder counts when you made it yourself; one Loomfox
+        // wrote stands only while a grant of Loomfox's does, so a revoke is never silently
+        // undone by a leftover entry.
+        FolderTrust::ClaudeJson if folder_trust::claude_trusted(claude_json, &place.path) && (granted || !folder_trust::loomfox_wrote(&company.path, &place.path)) => Ok(Vec::new()),
         FolderTrust::ClaudeJson if !granted => Err(Why::NeedsOk),
         // No `.claude.json` at all: Claude Code has never run here, and nothing is made for it.
-        FolderTrust::ClaudeJson => folder_trust::trust_claude(claude_json, &place.path).map(|_| Vec::new()).map_err(Why::Other),
+        FolderTrust::ClaudeJson => folder_trust::trust_claude_for(&company.path, &[worker.to_string()], folder_trust::CHANNELS, claude_json, &place.path).map(|_| Vec::new()).map_err(Why::Other),
         FolderTrust::CodexConfig if !granted => Err(Why::NeedsOk),
         FolderTrust::CodexConfig => {
             let dir = loomfox_core::platform::real_path(&place.path).unwrap_or_else(|_| place.path.clone());
@@ -110,7 +113,7 @@ pub fn project_trust(claude_json: &Path, company: &Company, project: &Project, f
     let switched = project.repo().is_some_and(|repo| loomfox_core::git::trusted(&repo));
     match spec.caps.folder_trust {
         FolderTrust::ClaudeJson if folder_trust::claude_trusted(claude_json, folder) => Ok(Vec::new()),
-        FolderTrust::ClaudeJson if allowed || switched => folder_trust::trust_claude(claude_json, folder).map(|_| Vec::new()).map_err(Why::Other),
+        FolderTrust::ClaudeJson if allowed || switched => folder_trust::trust_claude_for(&company.path, &[worker.to_string()], &format!("project:{}", project.id), claude_json, folder).map(|_| Vec::new()).map_err(Why::Other),
         FolderTrust::ClaudeJson => Err(Why::NeedsOk),
         FolderTrust::CodexConfig => {
             let args = loomfox_core::worker::codex_trust_args(project, folder);
@@ -566,7 +569,8 @@ pub fn answer_all(
                 && agent_of(globe, company, worker).is_ok_and(|spec| spec.caps.folder_trust == FolderTrust::ClaudeJson)
         })
     {
-        let _ = folder_trust::trust_claude(claude_json, &place.path);
+        let bots: Vec<String> = workers.iter().map(|worker| worker.to_string()).collect();
+        let _ = folder_trust::trust_claude_for(&company.path, &bots, folder_trust::CHANNELS, claude_json, &place.path);
     }
     let thread = post.thread.clone().unwrap_or_else(|| post.id.clone());
     let folder = place.path.to_string_lossy().into_owned();
@@ -699,8 +703,9 @@ pub fn allow_folder(
         // A project run: this bot may work in the project's folders (each task has its own).
         loomfox_core::fox::trust_project(&company.path, &ask.fox, project)?;
     }
-    if claude && path.is_dir() && !folder_trust::claude_trusted(claude_json, path) {
-        folder_trust::trust_claude(claude_json, path)?;
+    if claude && path.is_dir() {
+        let scope = ask.project.as_ref().map_or(folder_trust::CHANNELS.to_string(), |project| format!("project:{project}"));
+        folder_trust::trust_claude_for(&company.path, std::slice::from_ref(&ask.fox), &scope, claude_json, path)?;
     }
     if let Some(project) = &ask.project {
         approval::project_allowed(&company.path, &ask.fox, project);
@@ -820,8 +825,9 @@ fn allow_folder_for_bots(
     // The folder it asked about, which may be a worktree rather than a channel's.
     let path = Path::new(&ask.target);
     let claude = bots.iter().any(|waiter| agent_of(globe, company, &waiter.fox).is_ok_and(|spec| spec.caps.folder_trust == FolderTrust::ClaudeJson));
-    if claude && path.is_dir() && !folder_trust::claude_trusted(claude_json, path) {
-        folder_trust::trust_claude(claude_json, path)?;
+    if claude && path.is_dir() {
+        let names: Vec<String> = bots.iter().map(|waiter| waiter.fox.clone()).collect();
+        folder_trust::trust_claude_for(&company.path, &names, folder_trust::CHANNELS, claude_json, path)?;
     }
     match scope {
         Scope::Everyone => approval::folder_allowed(&company.path, None, &ask.target),
@@ -1304,6 +1310,36 @@ mod tests {
         assert!(trust_for(&claude_json, &company, &place, "theo", &codex).is_ok());
         let again = answer_all(|| Err("no host".into()), tmp.path(), &company, &channel, &posted.post, &["theo".to_string()], &claude_json);
         assert!(approval::list(&company.path).iter().all(|item| !item.waiting(loomfox_core::time::now_secs())), "{again:?}");
+    }
+
+    #[test]
+    fn after_a_revoke_a_leftover_entry_of_loomfoxs_asks_again_and_one_of_yours_does_not() {
+        let (tmp, _host, company) = fixture();
+        let fox = company.path.join("foxes/mira");
+        std::fs::create_dir_all(&fox).unwrap();
+        std::fs::write(fox.join("fox.toml"), "name = \"Mira\"\nreports_to = \"GOD\"\nagent = \"claude\"\n").unwrap();
+        let company = Company::open(&company.path).unwrap();
+        let channel = channel::create(&company.path, &NewChannel { name: "contribution".into(), ..Default::default() }).unwrap();
+        let yours = channel::create(&company.path, &NewChannel { name: "yours".into(), ..Default::default() }).unwrap();
+        let claude_json = tmp.path().join(".claude.json");
+        // You trusted #yours in Claude Code yourself before Loomfox wrote anything.
+        std::fs::write(&claude_json, "{\"numStartups\": 3}").unwrap();
+        folder_trust::trust_claude(&claude_json, &yours.dir).unwrap();
+        folder_trust::grant_everyone(&company.path, &claude_json).unwrap();
+        let company = Company::open(&company.path).unwrap();
+        let claude = loomfox_agents::catalog::builtins().into_iter().find(|spec| spec.id == "claude").unwrap();
+        let (ours, theirs) = (project_for(&company, &channel), project_for(&company, &yours));
+        assert_eq!(trust_for(&claude_json, &company, &ours, "mira", &claude), Ok(Vec::new()));
+        folder_trust::revoke_everyone(&company.path, &claude_json).unwrap();
+        let company = Company::open(&company.path).unwrap();
+        // Loomfox's entry is gone and it asks again; and even when Claude Code writes the old
+        // entry back, it is still Loomfox's own, so it asks.
+        assert_eq!(trust_for(&claude_json, &company, &ours, "mira", &claude), Err(Why::NeedsOk));
+        folder_trust::trust_claude(&claude_json, &channel.dir).unwrap();
+        assert!(folder_trust::claude_trusted(&claude_json, &channel.dir));
+        assert_eq!(trust_for(&claude_json, &company, &ours, "mira", &claude), Err(Why::NeedsOk));
+        // The entry you made stands, the grant or none.
+        assert_eq!(trust_for(&claude_json, &company, &theirs, "mira", &claude), Ok(Vec::new()));
     }
 
     #[test]

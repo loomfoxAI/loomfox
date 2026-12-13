@@ -1151,18 +1151,23 @@ impl Shell {
                 .child(icon(CLOCK).size(px(12.0)))
                 .child(format!("{} ago", row.wait))
         } else {
+            // What gives way when the row is narrow or the held text long: the text (cut with an
+            // ellipsis), never the buttons beside it.
             div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
                 .flex()
                 .items_center()
                 .gap(px(6.0))
                 .text_size(px(12.5))
                 .when_some(row.held.clone(), |this, held| {
-                    this.child(crate::shell::glyph_mark(Glyph::Paused, 13.0, format!("ny-held-{ix}"), theme, cx))
-                        .child(div().font_weight(FontWeight::MEDIUM).text_color(brand::fox_orange()).child(held))
+                    this.child(div().flex_none().child(crate::shell::glyph_mark(Glyph::Paused, 13.0, format!("ny-held-{ix}"), theme, cx)))
+                        .child(div().min_w_0().truncate().font_weight(FontWeight::MEDIUM).text_color(brand::fox_orange()).child(held))
                 })
                 .when(!row.wait.is_empty(), |this| {
                     this.child(
-                        div().flex().items_center().gap(px(4.0)).text_color(theme.muted_foreground).child(icon(CLOCK).size(px(12.0))).child(row.wait.clone()),
+                        div().flex_none().flex().items_center().gap(px(4.0)).text_color(theme.muted_foreground).child(icon(CLOCK).size(px(12.0))).child(row.wait.clone()),
                     )
                 })
         };
@@ -1195,7 +1200,7 @@ impl Shell {
                     })),
             )
         });
-        let buttons = div().flex().items_center().gap(px(6.0)).ml_auto().child(primary).children(secondary);
+        let buttons = div().flex_none().flex().items_center().gap(px(6.0)).ml_auto().child(primary).children(secondary);
         probed_wide(
             format!("ny-row-{ix}"),
             div()
@@ -1224,7 +1229,7 @@ impl Shell {
                         .flex()
                         .flex_col()
                         .gap(px(4.0))
-                        .child(div().text_size(px(14.0)).font_weight(if replies { FontWeight::MEDIUM } else { FontWeight::SEMIBOLD }).child(row.ask.clone()))
+                        .child(div().min_w_0().truncate().text_size(px(14.0)).font_weight(if replies { FontWeight::MEDIUM } else { FontWeight::SEMIBOLD }).child(row.ask.clone()))
                         .when(!replies, |this| this.child(sub))
                         .when_some(row.snippet.clone().filter(|_| replies), |this, snippet| {
                             this.child(div().text_size(px(12.5)).line_height(px(17.0)).text_color(theme.muted_foreground).max_h(px(36.0)).overflow_hidden().child(snippet))

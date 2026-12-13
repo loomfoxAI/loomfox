@@ -294,6 +294,25 @@ fn decide(here: &Here, key: &str, status: Status, note: Option<String>, everyone
     Ok(Out::new(text, value))
 }
 
+/// What a revoke took back, said exactly: the bots that lost their grant, and the folders whose
+/// Claude Code trust Loomfox had written and removed. Codex is given a folder's trust on its
+/// command line at each start, so it has no record to remove.
+pub(crate) fn revoked_line(here: &Here, taken: &loomfox_core::folder_trust::Revoked) -> String {
+    let bots = |ids: &[String]| approval::join_names(&ids.iter().map(|id| here.fox_name(id)).collect::<Vec<_>>());
+    if taken.bots.is_empty() && taken.folders.is_empty() {
+        return "Nothing was granted to every bot.".to_string();
+    }
+    let mut parts = Vec::new();
+    if !taken.bots.is_empty() {
+        parts.push(format!("Removed folder access for {}.", bots(&taken.bots)));
+    }
+    for (folder, ids) in &taken.folders {
+        let name = std::path::Path::new(folder).file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| folder.clone());
+        parts.push(format!("Took back Claude Code's trust of #{name} for {}.", bots(ids)));
+    }
+    parts.join(" ")
+}
+
 /// Who an Allow on `item` lets in: the bots waiting on it, or with `--everyone` every bot of the
 /// company (a wider grant than the request asked for, so it is asked for).
 fn folder_scope(item: &approval::Approval, everyone: bool) -> loomfox_host::summon::Scope {
@@ -425,13 +444,10 @@ pub fn approval(global: &Global, command: ApprovalCommand) -> Result<Out> {
         ApprovalCommand::Decline { approval: key, note } => decide(&here, &key, Status::Declined, note, false),
         ApprovalCommand::RevokeFolders => {
             refuse_agents("Only you can take back folder access.")?;
-            let taken = loomfox_core::folder_trust::revoke_everyone(&here.company.path)?;
-            let names: Vec<String> = taken.iter().map(|id| here.fox_name(id)).collect();
-            let text = match names.as_slice() {
-                [] => "Nothing was granted to every bot.".to_string(),
-                names => format!("Every bot is taken back: {} ask again for the channel folders.", approval::join_names(names)),
-            };
-            Ok(Out::new(text, json!({ "revoked": taken })))
+            let claude_json = loomfox_core::folder_trust::user_claude_json().unwrap_or_default();
+            let taken = loomfox_core::folder_trust::revoke_everyone(&here.company.path, &claude_json)?;
+            let text = revoked_line(&here, &taken);
+            Ok(Out::new(text, json!({ "revoked": taken.bots, "folders": taken.folders.iter().map(|(folder, bots)| json!({ "folder": folder, "bots": bots })).collect::<Vec<_>>() })))
         },
         ApprovalCommand::Answer { approval: key, text } => {
             let item = approval::get(&here.company.path, &key)?;

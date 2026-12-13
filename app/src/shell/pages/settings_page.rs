@@ -1161,7 +1161,24 @@ impl Shell {
             .child(probed(
                 "access-remove",
                 Button::new("access-remove", "Remove").size(ButtonSize::Sm).on_click(cx.listener(move |this, _, _, cx| {
-                    this.projects.company_error = loomfox_core::folder_trust::revoke_everyone(&path).err();
+                    let claude_json = loomfox_core::folder_trust::user_claude_json().unwrap_or_default();
+                    match loomfox_core::folder_trust::revoke_everyone(&path, &claude_json) {
+                        Ok(taken) => {
+                            let names: Vec<String> = taken.bots.iter().map(|id| this.current_company().and_then(|company| company.profile(id)).map(|fox| fox.name.clone()).unwrap_or_else(|| id.clone())).collect();
+                            let line = match names.as_slice() {
+                                [] => "Every bot is taken back; no bot had its own folder grant removed.".to_string(),
+                                names => format!("Removed folder access for {}.", loomfox_core::approval::join_names(names)),
+                            };
+                            let folders: Vec<String> = taken
+                                .folders
+                                .iter()
+                                .map(|(folder, _)| format!("#{}", std::path::Path::new(folder).file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| folder.clone())))
+                                .collect();
+                            let line = if folders.is_empty() { line } else { format!("{line} Took back Claude Code's trust of {}.", folders.join(", ")) };
+                            this.flash(line, cx);
+                        },
+                        Err(error) => this.flash(error, cx),
+                    }
                     this.reload(cx);
                     cx.notify();
                 })),

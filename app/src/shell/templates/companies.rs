@@ -1481,7 +1481,7 @@ impl Shell {
                     // Only the detail page offers the wider grant, with its radio in view (every bot
                     // unless it is set to Only the bots waiting). One click anywhere else (the bell,
                     // a banner, a row) lets in just the bots waiting on the request.
-                    let scope = item.access.as_ref().map_or(crate::host::summon::Scope::Everyone, |ask| folder_scope(ask, here, self.co.nyd.folder_only == Some(n)));
+                    let scope = item.access.as_ref().map_or(crate::host::summon::Scope::Everyone, |ask| folder_scope(ask, self.co.nyd.deciding_here, self.co.nyd.folder_every == Some(n)));
                     self.allow_folder(company, item, scope, !here, cx)
                 },
                 _ => {
@@ -2122,11 +2122,11 @@ pub(in crate::shell) fn folder_words(place: &str) -> String {
     }
 }
 
-/// Who an Allow on `ask` lets in. Only the detail page offers the wider grant, with its radio in
-/// view: every bot unless it is set to `only`. One click anywhere else (the bell, a banner, a
-/// row) lets in just the bots waiting.
-fn folder_scope(ask: &loomfox_core::approval::AccessRequest, on_detail_page: bool, only: bool) -> crate::host::summon::Scope {
-    if on_detail_page && !only {
+/// Who an Allow on `ask` lets in: just the bots waiting, unless it is the detail page's own Allow
+/// button (`on_detail_page`) with its choice set to every bot (`every`), the only way to the company-wide grant. One click anywhere
+/// else (the bell, a banner, a row, a toast) never widens it.
+fn folder_scope(ask: &loomfox_core::approval::AccessRequest, on_detail_page: bool, every: bool) -> crate::host::summon::Scope {
+    if on_detail_page && every {
         return crate::host::summon::Scope::Everyone;
     }
     crate::host::summon::Scope::Only(ask.waiters().into_iter().map(|waiter| waiter.fox).collect())
@@ -2158,12 +2158,12 @@ mod tests {
             Scope::Only(foxes) => foxes,
             Scope::Everyone => panic!("wider than asked"),
         };
-        // The bell, a banner or a row.
+        // The bell, a banner, a row, or the detail page left as it opens.
         assert_eq!(only(folder_scope(&ask, false, false)), ["mira", "nadia"]);
-        // The detail page with its radio on Only.
-        assert_eq!(only(folder_scope(&ask, true, true)), ["mira", "nadia"]);
-        // The detail page with its radio on every bot, which it shows before Allow.
-        assert!(matches!(folder_scope(&ask, true, false), Scope::Everyone));
+        assert_eq!(only(folder_scope(&ask, true, false)), ["mira", "nadia"]);
+        // Every bot is picked on the detail page, and nowhere else; picking it elsewhere does nothing.
+        assert!(matches!(folder_scope(&ask, true, true), Scope::Everyone));
+        assert_eq!(only(folder_scope(&ask, false, true)), ["mira", "nadia"]);
     }
 
     #[test]

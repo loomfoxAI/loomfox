@@ -47,9 +47,12 @@ pub(in crate::shell) struct DetailUi {
     pub asking: bool,
     /// The Project row's Link… menu is open.
     pub project_open: bool,
-    /// The folder request (by its number) whose Allow is for only the bots waiting on it; any
-    /// other is for every bot of the company.
-    pub folder_only: Option<u32>,
+    /// The folder request (by its number) whose Allow you chose to make for every bot of the
+    /// company; any other is for only the bots waiting on it.
+    pub folder_every: Option<u32>,
+    /// The decision being made is the page's own Allow button: the only one that can carry the
+    /// choice of every bot.
+    pub deciding_here: bool,
     /// How your last question on an approval reached the one who asks, by its number:
     /// "Reed was woken to read it".
     pub reached: std::collections::HashMap<u32, String>,
@@ -372,7 +375,9 @@ impl Shell {
         }
         self.co.nyd.changes = false;
         self.co.nyd.asking = false;
+        self.co.nyd.deciding_here = true;
         self.decide(n, status, note.as_deref(), cx);
+        self.co.nyd.deciding_here = false;
         if self.co.error.is_none()
             && let Some((_, input)) = &self.co.nyd.note
         {
@@ -1284,12 +1289,13 @@ impl Shell {
             .into_any_element()
     }
 
-    /// An open folder request's choice of who Allow lets in: every bot of the company (the
-    /// default), or only the bots waiting on it.
+    /// An open folder request's choice of who Allow lets in: only the bots waiting on it (the
+    /// default), or every bot of the company, which you pick on purpose.
     fn folder_scope(&self, company: &CompanyView, item: &Approval, who: &str, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let ask = item.access.as_ref().filter(|ask| item.kind == Kind::Access && item.status == Status::Pending && ask.project.is_none())?;
         let n = item.n;
-        let only = self.co.nyd.folder_only == Some(n);
+        let every = self.co.nyd.folder_every == Some(n);
+        let only = !every;
         let waiting: Vec<String> = ask.waiters().into_iter().map(|waiter| company.profile(&waiter.fox).map(|fox| fox.name.clone()).unwrap_or(waiter.fox)).collect();
         let only_text = match waiting.len() {
             1 => format!("Only {who}\u{2019}s {}, only this folder", ask.agent),
@@ -1321,7 +1327,7 @@ impl Shell {
                     )
                     .child(div().flex_1().min_w_0().child(text))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.co.nyd.folder_only = to_only.then_some(n);
+                        this.co.nyd.folder_every = (!to_only).then_some(n);
                         cx.notify();
                     })),
             )
@@ -1337,8 +1343,8 @@ impl Shell {
                 .border_1()
                 .border_color(theme.border)
                 .bg(brand::panel())
-                .child(radio("approval-scope-every", !only, every_text, false, cx))
                 .child(radio("approval-scope-only", only, only_text, true, cx))
+                .child(radio("approval-scope-every", every, every_text, false, cx))
                 .into_any_element(),
         )
     }

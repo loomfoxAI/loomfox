@@ -1538,8 +1538,20 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$HOME/typed-$LOOMFOX_FOX";
     assert!(company_toml().contains("trust_all_folders = true"), "{}", company_toml());
     let late_toml = || std::fs::read_to_string(late.join("fox.toml")).unwrap();
     assert!(late_toml().contains("trust_folders = true"), "{}", late_toml());
+    let last_key = last.canonicalize().unwrap().to_string_lossy().into_owned();
+    let trusts = |key: &str| -> bool {
+        let json: Value = serde_json::from_str(&std::fs::read_to_string(&claude_json).unwrap()).unwrap();
+        json["projects"][key]["hasTrustDialogAccepted"] == true
+    };
+    assert!(trusts(&last_key), "Allow wrote Claude Code's trust of the folder");
     let back = env.json(&["approval", "revoke-folders"]);
     assert!(back["revoked"].as_array().unwrap().iter().any(|id| id == "late"), "{back}");
+    // Mira, hired with her own grant, still stands on the entry Loomfox wrote, so it stays; the
+    // core tests cover the entry going when no bot's grant is left under it.
+    assert!(trusts(&last_key), "an entry a bot with its own grant stands on stays");
+    assert!(back["folders"].as_array().unwrap().is_empty(), "{back}");
+    let said = env.ok(&["approval", "revoke-folders"]);
+    assert!(said.contains("Nothing was granted to every bot"), "{said}");
     assert!(!company_toml().contains("trust_all"), "{}", company_toml());
     assert!(!late_toml().contains("trust_folders"), "{}", late_toml());
     assert!(std::fs::read_to_string(env.company().join("foxes/mira/fox.toml")).unwrap().contains("trust_folders = true"));
