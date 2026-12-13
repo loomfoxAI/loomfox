@@ -136,12 +136,15 @@ impl Shell {
     }
 
     /// The page's thread: every message and turn, oldest first, the newest at the bottom.
-    pub(in crate::shell) fn task_thread(&self, company: &CompanyView, data: &TaskPageData, now: u64, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    /// The thread, and how many steps its runs' traces hold: the page's scroll follows those
+    /// as they come in, as it does messages.
+    pub(in crate::shell) fn task_thread(&self, company: &CompanyView, data: &TaskPageData, now: u64, theme: &Theme, cx: &mut Context<Self>) -> (AnyElement, usize) {
         let task = &data.task;
         let id = task.id.clone().unwrap_or_else(|| task.key.clone());
         let at = |ts: &str| loomfox_core::time::parse_rfc3339(ts).unwrap_or(0);
         let views: Vec<DispatchView> = (0..data.runs.len()).map(|ix| self.task_run_view(company, data, ix)).collect();
         let traces: Vec<Trace> = views.iter().map(trace_of).collect();
+        let steps = traces.iter().map(|trace| trace.items.len() + trace.turns.len()).sum();
 
         let mut turns: Vec<BotTurn> = Vec::new();
         for (run, trace) in traces.iter().enumerate() {
@@ -284,9 +287,9 @@ impl Shell {
                 Some(name) => format!("No messages yet. Write below and {name} answers here."),
                 None => "No messages yet. Write below to leave a note on the task.".to_string(),
             };
-            return div().text_sm().text_color(dim()).child(line).into_any_element();
+            return (div().text_sm().text_color(dim()).child(line).into_any_element(), steps);
         }
-        div().w_full().flex().flex_col().gap(px(24.0)).children(shown).into_any_element()
+        (div().w_full().flex().flex_col().gap(px(24.0)).children(shown).into_any_element(), steps)
     }
 
     /// A bot message: its head, then what it holds indented to its name. It is the hover group

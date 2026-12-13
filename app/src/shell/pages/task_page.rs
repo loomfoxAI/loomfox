@@ -1631,10 +1631,11 @@ impl Shell {
         .flatten()
         .collect();
         let middle = if self.tp.tab == TaskTab::Chat {
-            let thread = self.task_thread(company, data, now, theme, cx);
+            let (thread, steps) = self.task_thread(company, data, now, theme, cx);
             let scroll = self.tp.thread.clone();
             let mut rows = std::hash::DefaultHasher::new();
-            std::hash::Hash::hash(&(data.chat.len(), data.runs.len(), data.detail_edits.len(), self.tp.sent.as_ref().map(|sent| sent.at)), &mut rows);
+            // A bot's steps count as rows: its answer comes after them, and the list follows both.
+            std::hash::Hash::hash(&(data.chat.len(), data.runs.len(), data.detail_edits.len(), steps, self.tp.sent.as_ref().map(|sent| sent.at)), &mut rows);
             let newest_yours = data.chat.last().is_some_and(|message| message.by == GOD);
             let arrivals: Vec<u64> =
                 data.chat.iter().filter(|message| message.by != GOD).filter_map(|message| loomfox_core::time::parse_rfc3339(&message.ts)).collect();
