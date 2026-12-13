@@ -42,6 +42,11 @@ pub(in crate::shell) fn trace_of(run: &DispatchView) -> Trace {
     let Some(session) = run.session.as_ref() else { return Trace::default() };
     // Steps without an end run only mid-turn: an agent at its prompt after Stop runs nothing.
     let live = matches!(run.turn(), Turn::Working { .. } | Turn::Asking);
+    trace_of_session(session, live)
+}
+
+/// [`trace_of`] for a session alone (`live`: its turn is on).
+pub(in crate::shell) fn trace_of_session(session: &loomfox_core::usage::Session, live: bool) -> Trace {
     if session.agent == "codex" {
         let Some(rollout) = session.conversation.as_deref().and_then(codex_rollout) else { return Trace::default() };
         return TRACES.lock().map(|mut cache| cache.read(&[rollout], &session.file, live, true)).unwrap_or_default();

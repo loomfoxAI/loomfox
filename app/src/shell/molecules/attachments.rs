@@ -103,21 +103,6 @@ pub(in crate::shell) fn attach_into(dir: &std::path::Path, files: &[std::path::P
     Ok(names)
 }
 
-/// The line under the box once files are attached: "4 images · 1 file · drop more or paste ⌘V".
-pub(in crate::shell) fn attached_words(files: &[std::path::PathBuf]) -> String {
-    let images = files.iter().filter(|file| is_image(file)).count();
-    let others = files.len() - images;
-    let mut parts = Vec::new();
-    if images > 0 {
-        parts.push(format!("{images} {}", if images == 1 { "image" } else { "images" }));
-    }
-    if others > 0 {
-        parts.push(format!("{others} {}", if others == 1 { "file" } else { "files" }));
-    }
-    parts.push("drop more or paste ⌘V".into());
-    parts.join(" · ")
-}
-
 /// Adds `paths` that are files to `held`, each once. Whether any was added.
 pub(in crate::shell) fn add_unique(held: &mut Vec<std::path::PathBuf>, paths: impl IntoIterator<Item = std::path::PathBuf>) -> bool {
     let before = held.len();
@@ -127,6 +112,48 @@ pub(in crate::shell) fn add_unique(held: &mut Vec<std::path::PathBuf>, paths: im
         }
     }
     held.len() > before
+}
+
+/// What a held file's chip says under its name: its kind and size, "Image · 212 KB".
+pub(in crate::shell) fn describe(path: &std::path::Path) -> String {
+    let ext = path.extension().map(|ext| ext.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let kind = if is_image(path) {
+        "Image".to_string()
+    } else {
+        match ext.as_str() {
+            "txt" | "md" | "log" | "csv" | "json" | "toml" | "yaml" | "yml" => "Text".to_string(),
+            "pdf" => "PDF".to_string(),
+            "" => "File".to_string(),
+            other => other.to_uppercase(),
+        }
+    };
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            let bytes = meta.len();
+            let size = if bytes >= 1_000_000 {
+                format!("{:.1} MB", bytes as f64 / 1_000_000.0)
+            } else {
+                format!("{} KB", bytes.div_ceil(1000).max(1))
+            };
+            format!("{kind} · {size}")
+        },
+        Err(_) => kind,
+    }
+}
+
+/// The Screenshot item: the system's own selection tool (⌘⇧4's), its picture saved as a file to
+/// attach. `Ok(None)` when it was cancelled.
+pub(in crate::shell) fn capture_screen() -> Result<Option<std::path::PathBuf>, String> {
+    let dir = std::env::temp_dir().join("loomfox-pasted");
+    std::fs::create_dir_all(&dir).map_err(|error| format!("Couldn't keep the screenshot: {error}"))?;
+    let path = dir.join(format!("screenshot-{}.png", loomfox_core::time::now_secs()));
+    std::process::Command::new("/usr/sbin/screencapture")
+        .arg("-i")
+        .arg("-x")
+        .arg(&path)
+        .status()
+        .map_err(|error| format!("Couldn't take a screenshot: {error}"))?;
+    Ok(path.is_file().then_some(path))
 }
 
 /// What ⌘V does in a box with a picture on the clipboard and no text (the box pastes text
@@ -150,6 +177,8 @@ pub(in crate::shell) fn clipboard_picture(cx: &gpui::App) -> Option<Result<std::
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::shell) enum BoxKey {
     PastePicture,
+    /// ⌘U: Photos & Files.
+    Attach,
     Leave,
     Send,
 }
@@ -161,6 +190,7 @@ pub(in crate::shell) fn box_key(keys: &gpui::Keystroke, composing: bool, focused
     }
     match keys.key.as_str() {
         "v" if secondary && focused => Some(BoxKey::PastePicture),
+        "u" if secondary && focused => Some(BoxKey::Attach),
         "escape" if focused => Some(BoxKey::Leave),
         _ if focused && crate::ui::input::sends_message(keys, false) => Some(BoxKey::Send),
         _ => None,
@@ -182,11 +212,23 @@ mod tests {
         assert_eq!(box_key(&key("shift-enter"), false, true, false), None);
         assert_eq!(box_key(&key("cmd-v"), false, true, true), Some(BoxKey::PastePicture));
         assert_eq!(box_key(&key("escape"), false, true, false), Some(BoxKey::Leave));
+        assert_eq!(box_key(&key("cmd-u"), false, true, true), Some(BoxKey::Attach));
         // An IME's keys are its own, and a box that isn't focused takes none.
-        for text in ["enter", "cmd-v", "escape"] {
+        for text in ["enter", "cmd-v", "cmd-u", "escape"] {
             assert_eq!(box_key(&key(text), true, true, true), None, "{text} while composing");
             assert_eq!(box_key(&key(text), false, false, true), None, "{text} unfocused");
         }
+    }
+
+    #[test]
+    fn a_chip_says_the_kind_and_size_of_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (png, log) = (dir.path().join("ci-failure.png"), dir.path().join("ci-log.txt"));
+        std::fs::write(&png, vec![0u8; 212_000]).unwrap();
+        std::fs::write(&log, vec![0u8; 18_000]).unwrap();
+        assert_eq!(describe(&png), "Image · 212 KB");
+        assert_eq!(describe(&log), "Text · 18 KB");
+        assert_eq!(describe(&dir.path().join("gone.pdf")), "PDF");
     }
 
     #[test]

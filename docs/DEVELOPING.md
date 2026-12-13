@@ -1313,6 +1313,7 @@ The screenshot run also understands these variables:
   `LOOMFOX_SCREENSHOT_TASK_SENT=<sending|queued|woken|typed|held>:<epoch>` shows the shown task's chat as
   after Send to its bot at that time; the row under your message follows its session's own
   signals (`typed`) and writes nothing.
+  `LOOMFOX_SCREENSHOT_TASK_FILES=<paths>` holds those files in the shown task's chat box, as + would.
   `LOOMFOX_SCREENSHOT_LOAD_DELAY=<ms>` holds a channel's read back to show its loading rows.
   `LOOMFOX_SCREENSHOT_THREAD=<post id>` opens that post's thread beside the channel.
   `LOOMFOX_SCREENSHOT_CHAT_BOTTOM=1`
