@@ -249,7 +249,8 @@ Reads the `~/loomfox` folder described in `~/loomfox/README.md`:
     posted, under its newest post of the run; a run that posted nothing, in its summary card.
     Done work folds into one line ("Thought for 6s", "Ran `cargo build` 18s", "Read the
     project files · 4 steps", "Used 3 sources"); what runs or failed stays open, a failed
-    command with its output and its error lines in red. The plan reads "Plan: {task} · 2 of 4
+    command with its whole command (wrapped), its output, its error lines in red and a plain reason when the cause is obvious.
+    Every open step has Copy (its `$ command`, output, exit code and time) and the trace ends with Copy log (the run's whole log); both say Copied for a moment. The plan reads "Plan: {task} · 2 of 4
     done", the running step in its present tense. A call the agent asked you about shows as
     "Run `rm -rf dist`?" with Answer (the same Needs you entry and action as the session's
     question; Loomfox doesn't answer it for you), then "Ran … approved by you" or "Didn't run
@@ -261,7 +262,7 @@ Reads the `~/loomfox` folder described in `~/loomfox/README.md`:
     working on it · ALX-14 · from Wren" with Fern's last steps, then "Fern finished ALX-14"
     with a link to the task page. The name row has "11% context" (hover: tokens used of the
     window); a live run has "Working for 3m · step 3 of 4" with Stop (the run's stop), unless a
-    task card in the channel already shows that run. On hover a bot's post shows Copy and, once
+    task card in the channel already shows that run. On hover a bot's post shows Copy (the message's text; its tooltip says Copy message) and, once
     its run ended, "Run 3 · 14m · 41k tokens · $0.62"; a failed run has a Failed badge by its
     name. Fenced code in a post shows as a code block with its language and Copy.
   - Skill changes (`loomfox worker skill add|remove BOT NAME…`, `loomfox company skill
@@ -1340,7 +1341,7 @@ The screenshot run also understands these variables:
   - `state` prints what is open (`co_page=` is the Companies page, `bots=` the Bots page's
     filter, grouping and search, `bot_tab=`, `bot_dirty=` and `bot_leave=` the bot page's
     tab, unsaved changes and leave question, `ch_thread=` the channel thread open and
-    `portrait_open=` the bot page's portrait picker);
+    `portrait_open=` the bot page's portrait picker, `clipboard=` the text on the clipboard);
   - `expect:text` fails the run (exit code 2) unless the state contains `text`.
 
   Names come from `src/probe.rs`. They include `plus`, `menu-row-N`, `menu-quick-N`,
