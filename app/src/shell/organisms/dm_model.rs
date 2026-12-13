@@ -24,6 +24,7 @@ pub(in crate::shell) use crate::ui_state::DmPick as Pick;
 /// Which pill's menu is open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::shell) enum Menu {
+    Agent,
     Model,
     Effort,
 }
@@ -107,6 +108,21 @@ fn choose_in_dm(pick: &mut Pick, own: &str, agent: &str, model: String) {
     }
     let effort = pick.other.as_ref().filter(|other| other.agent == agent).map(|other| other.effort.clone()).unwrap_or_default();
     pick.other = Some(OtherAgent { agent: agent.to_string(), model, effort });
+}
+
+/// Agent `agent`, chosen in the DM's Agent pill: its default model and effort to start with,
+/// or, back on the bot's own agent, the model and effort its boxes share.
+fn choose_agent_in_dm(pick: &mut Pick, own: &str, agent: &str) {
+    if agent == own {
+        pick.other = None;
+    } else if pick.other.as_ref().is_none_or(|other| other.agent != agent) {
+        pick.other = Some(OtherAgent { agent: agent.to_string(), ..OtherAgent::default() });
+    }
+}
+
+/// A held file's note for agent `name`: why it can't open `file`, or None.
+fn file_note(caps: &Caps, name: &str, file: &std::path::Path) -> Option<String> {
+    loomfox_core::hire::cant_read(caps, file).map(|why| format!("{name} {why}"))
 }
 
 /// Effort `effort`, chosen in the DM, for the agent it is on.
@@ -276,6 +292,16 @@ impl Shell {
         Some(words)
     }
 
+    /// What a held file's chip says in `fox`'s DM when the agent chosen there can't open it
+    /// ("Grok can't see pictures yet"; see [`loomfox_core::hire::cant_read`]).
+    pub(in crate::shell) fn dm_file_note(&self, fox: &FoxView) -> Option<crate::shell::organisms::prompt_input::Note> {
+        let company = self.current_company()?;
+        let choice = self.dm_choice_of(&company.path, fox);
+        let spec = self.agents.spec(&choice.agent)?;
+        let (caps, name) = (spec.caps, spec.name.clone());
+        Some(std::rc::Rc::new(move |file: &std::path::Path| file_note(caps, &name, file)))
+    }
+
     fn bot_choose(&mut self, fox: &str, edit: impl FnOnce(&mut Pick), cx: &mut Context<Self>) {
         self.direct.menu = None;
         self.update_company_ui(|ui| remember(&mut ui.dm_picks, fox, edit), cx);
@@ -301,10 +327,12 @@ impl Shell {
         cx.notify();
     }
 
-    /// The DM's pills: "Claude Code · Default", its menu grouping the models under each agent
-    /// that can answer, the ones that can't greyed with why, and the effort pill when the chosen
-    /// agent has such a setting (its own levels).
+    /// The DM's three pills, after shadcn's model selector with AI Elements' logos: the agent
+    /// (its mark and name; every agent listed, those that can't answer greyed with why), the
+    /// model (the chosen agent's models only, each with its maker's mark), and the effort (the
+    /// chosen agent's levels; hidden when it has none).
     fn dm_pickers(&self, fox: &FoxView, theme: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        use crate::shell::atoms::logos::{agent_mark, model_mark};
         const SURFACE: &str = "dm";
         let Some(company) = self.current_company() else { return Vec::new() };
         let own = self.agents.worker_agent(&fox.agent);
@@ -314,44 +342,63 @@ impl Shell {
         let rows = agent_rows(&self.agents.specs, |spec| detected.then(|| self.agents.location(spec).is_some()), &own);
         let Some(chosen) = rows.iter().find(|row| row.id == choice.agent).or_else(|| rows.iter().find(|row| row.id == own)).cloned() else { return Vec::new() };
         let open = |which: Menu| self.direct.menu == Some((SURFACE, which));
+        let muted = theme.muted_foreground;
         let mut pills = Vec::new();
 
-        let shown = format!("{} · {}", chosen.name, model_words(chosen.caps, &choice.model));
-        let mut menu = self.pill_menu(SURFACE, (None, shown), open(Menu::Model), Menu::Model, theme, cx).width(px(256.0));
-        for (ix, row) in rows.iter().enumerate() {
-            if ix > 0 {
-                menu = menu.separator();
-            }
+        // Agent.
+        let lead = agent_mark(&chosen.id, &chosen.name, 18.0).into_any_element();
+        let mut menu = self.pill_menu(SURFACE, Some(lead), (None, chosen.name.clone()), Menu::Agent, theme, cx).width(px(256.0));
+        for row in &rows {
+            let mark = agent_mark(&row.id, &row.name, 16.0);
             if let Some(why) = row.why {
                 // The reason in the row's own words, plain and greyed ("Codex · Not installed").
-                menu = menu.item(MenuItem::new(format!("{} · {why}", row.name)).disabled(true));
+                menu = menu.item(MenuItem::new(format!("{} · {why}", row.name)).icon(mark).disabled(true));
                 continue;
             }
-            menu = menu.label(row.name.clone());
-            let row_saved = if row.id == own { saved.as_str() } else { "" };
-            let known = if open(Menu::Model) { self.known_models(&row.id) } else { Vec::new() };
-            for (value, label) in with_known(dm_models(row.caps, row_saved), &known) {
-                let selected = row.id == choice.agent && value == choice.model;
-                let (id, agent, own) = (fox.id.clone(), row.id.clone(), own.clone());
-                menu = menu.item(MenuItem::new(label).radio(selected).on_select(cx.listener(move |this, _, _, cx| {
-                    let (value, agent, own) = (value.clone(), agent.clone(), own.clone());
-                    this.bot_choose(&id, move |pick| choose_in_dm(pick, &own, &agent, value), cx);
-                })));
-            }
+            let (id, agent, own) = (fox.id.clone(), row.id.clone(), own.clone());
+            menu = menu.item(MenuItem::new(row.name.clone()).icon(mark).radio(row.id == chosen.id).on_select(cx.listener(move |this, _, _, cx| {
+                let (agent, own) = (agent.clone(), own.clone());
+                this.bot_choose(&id, move |pick| choose_agent_in_dm(pick, &own, &agent), cx);
+            })));
         }
-        if choice.agent != own || choice.model != saved {
+        if choice.agent != own {
             let id = fox.id.clone();
             menu = menu.separator().item(MenuItem::new(format!("Use for {} from now on", fox.name)).on_select(cx.listener(
                 move |this, _, _, cx| this.bot_use_from_now_on(&id, cx),
             )));
         }
+        pills.push(probed(format!("{SURFACE}-agent"), menu.into_any_element()));
+
+        // Model: the chosen agent's.
+        let row_saved = if chosen.id == own { saved.as_str() } else { "" };
+        let known = if open(Menu::Model) { self.known_models(&chosen.id) } else { Vec::new() };
+        let models = with_known(dm_models(chosen.caps, row_saved), &known);
+        let lead = model_mark(&chosen.id, &chosen.name, &choice.model, 14.0, theme.foreground);
+        let shown = model_words(chosen.caps, &choice.model);
+        let mut menu = self.pill_menu(SURFACE, Some(lead), (None, shown), Menu::Model, theme, cx).width(px(240.0)).label(chosen.name.clone());
+        for (value, label) in models {
+            let selected = value == choice.model;
+            let mark = model_mark(&chosen.id, &chosen.name, &value, 14.0, muted);
+            let (id, agent, own) = (fox.id.clone(), chosen.id.clone(), own.clone());
+            menu = menu.item(MenuItem::new(label).icon(mark).radio(selected).on_select(cx.listener(move |this, _, _, cx| {
+                let (value, agent, own) = (value.clone(), agent.clone(), own.clone());
+                this.bot_choose(&id, move |pick| choose_in_dm(pick, &own, &agent, value), cx);
+            })));
+        }
+        if choice.agent == own && choice.model != saved {
+            let id = fox.id.clone();
+            menu = menu.separator().item(MenuItem::new(format!("Make default for {}", fox.name)).on_select(cx.listener(
+                move |this, _, _, cx| this.bot_use_from_now_on(&id, cx),
+            )));
+        }
         pills.push(probed(format!("{SURFACE}-model"), menu.into_any_element()));
 
+        // Effort.
         let efforts = effort_choices(chosen.caps);
         if !efforts.is_empty() {
             let current = choice.effort.clone();
             let shown = if current.is_empty() { "Default".to_string() } else { label_of(&efforts, &current) };
-            let mut menu = self.pill_menu(SURFACE, (Some("Effort"), shown), open(Menu::Effort), Menu::Effort, theme, cx).label("Effort").separator();
+            let mut menu = self.pill_menu(SURFACE, None, (Some("Effort"), shown), Menu::Effort, theme, cx).label("Effort");
             for (value, label) in efforts {
                 let selected = value == current;
                 let (id, own) = (fox.id.clone(), own.clone());
@@ -420,11 +467,13 @@ impl Shell {
         if !models.is_empty() {
             let current = effective_model(&saved, &pick);
             let shown = if current.is_empty() { "Default".into() } else { label_of(&models, &current) };
-            let mut menu = self.pill_menu(surface, (None, shown), open(Menu::Model), Menu::Model, theme, cx).label(spec.name.clone()).separator();
+            let lead = crate::shell::atoms::logos::model_mark(&agent, &spec.name, &current, 14.0, theme.foreground);
+            let mut menu = self.pill_menu(surface, Some(lead), (None, shown), Menu::Model, theme, cx).label(spec.name.clone());
             for (value, label) in models {
                 let selected = value == current;
                 let id = fox.id.clone();
-                menu = menu.item(MenuItem::new(label).radio(selected).on_select(cx.listener(move |this, _, _, cx| {
+                let mark = crate::shell::atoms::logos::model_mark(&agent, &spec.name, &value, 14.0, theme.muted_foreground);
+                menu = menu.item(MenuItem::new(label).icon(mark).radio(selected).on_select(cx.listener(move |this, _, _, cx| {
                     let value = value.clone();
                     this.bot_choose(&id, move |pick| pick.model = Some(value), cx);
                 })));
@@ -442,7 +491,7 @@ impl Shell {
         if !efforts.is_empty() {
             let current = pick.effort.clone().unwrap_or_default();
             let shown = if current.is_empty() { "Default".to_string() } else { label_of(&efforts, &current) };
-            let mut menu = self.pill_menu(surface, (Some("Effort"), shown), open(Menu::Effort), Menu::Effort, theme, cx).label("Effort").separator();
+            let mut menu = self.pill_menu(surface, None, (Some("Effort"), shown), Menu::Effort, theme, cx).label("Effort");
             for (value, label) in efforts {
                 let selected = value == current;
                 let id = fox.id.clone();
@@ -457,12 +506,14 @@ impl Shell {
     }
 
     /// A pill and its menu, opening above it, left-aligned.
-    fn pill_menu(&self, surface: &'static str, (name, value): (Option<&'static str>, String), open: bool, which: Menu, theme: &Theme, cx: &mut Context<Self>) -> DropdownMenu {
+    fn pill_menu(&self, surface: &'static str, lead: Option<AnyElement>, (name, value): (Option<&'static str>, String), which: Menu, theme: &Theme, cx: &mut Context<Self>) -> DropdownMenu {
         let what = match which {
+            Menu::Agent => "agent",
             Menu::Model => "model",
             Menu::Effort => "effort",
         };
-        let pill = crate::shell::molecules::composer::picker_pill(format!("{surface}-{what}-pill"), name, value, theme);
+        let open = self.direct.menu == Some((surface, which));
+        let pill = crate::shell::molecules::composer::picker_pill(format!("{surface}-{what}-pill"), lead, name, value, theme);
         DropdownMenu::new(SharedString::from(format!("{surface}-{what}-menu")), open)
             .side(Side::Top)
             .width(px(192.0))
@@ -479,6 +530,31 @@ mod tests {
     use loomfox_core::agents::{CLAUDE, CODEX, GEMINI, NONE, QWEN};
 
     use super::*;
+
+    /// The Agent pill: another agent starts on its defaults; the bot's own drops the choice;
+    /// picking the agent already chosen keeps its model.
+    #[test]
+    fn the_agent_pill_picks_an_agent_on_its_defaults() {
+        let mut pick = Pick::default();
+        choose_agent_in_dm(&mut pick, "claude", "codex");
+        assert_eq!(pick.other.as_ref().map(|other| other.agent.as_str()), Some("codex"));
+        choose_in_dm(&mut pick, "claude", "codex", "gpt-5-mini".into());
+        choose_agent_in_dm(&mut pick, "claude", "codex");
+        assert_eq!(pick.other.as_ref().map(|other| other.model.as_str()), Some("gpt-5-mini"));
+        choose_agent_in_dm(&mut pick, "claude", "gemini");
+        assert_eq!(pick.other.as_ref().map(|other| (other.agent.as_str(), other.model.as_str())), Some(("gemini", "")));
+        choose_agent_in_dm(&mut pick, "claude", "claude");
+        assert!(pick.other.is_none());
+    }
+
+    /// A chip names the agent that can't open its file.
+    #[test]
+    fn a_chip_says_which_agent_cant_open_it() {
+        let png = std::path::Path::new("/f/shot.png");
+        assert_eq!(file_note(&loomfox_core::agents::GROK, "Grok", png).as_deref(), Some("Grok can't see pictures yet"));
+        assert_eq!(file_note(&CODEX, "Codex", png), None);
+        assert_eq!(file_note(&CLAUDE, "Claude Code", std::path::Path::new("/f/a.txt")), None);
+    }
 
     fn values(choices: &[(String, String)]) -> Vec<&str> {
         choices.iter().map(|(value, _)| value.as_str()).collect()
@@ -578,21 +654,27 @@ mod tests {
     fn the_dm_lists_agents_that_can_answer_and_greys_the_rest() {
         let specs = loomfox_agents::catalog::agents(&Default::default());
         let here = |ids: &'static [&'static str]| move |spec: &loomfox_agents::catalog::AgentSpec| Some(ids.contains(&spec.id.as_str()));
+        const MISSING: Option<&str> = Some(NOT_INSTALLED);
         let both = agent_rows(&specs, here(&["claude", "claude-teams", "codex"]), "claude");
-        assert_eq!(ids(&both), [("claude", None), ("codex", None)]);
-        let no_codex = agent_rows(&specs, here(&["claude", "claude-teams"]), "claude");
-        assert_eq!(ids(&no_codex), [("claude", None), ("codex", Some(NOT_INSTALLED))]);
-        let gemini = agent_rows(&specs, here(&["claude", "codex", "gemini"]), "claude");
-        assert_eq!(ids(&gemini), [("claude", None), ("codex", None), ("gemini", Some(NO_DMS))]);
+        assert_eq!(
+            ids(&both),
+            [("claude", None), ("codex", None), ("gemini", MISSING), ("cursor-agent", MISSING), ("grok", MISSING)]
+        );
+        let all = agent_rows(&specs, here(&["claude", "codex", "gemini", "cursor-agent", "grok", "devin"]), "claude");
+        assert_eq!(
+            ids(&all),
+            [("claude", None), ("codex", None), ("gemini", None), ("cursor-agent", None), ("grok", None), ("devin", Some(NO_DMS))],
+            "Devin CLI has no read-only print mode"
+        );
         // The bot's own agent always shows, even a mode of another or one that can't answer.
         let teams = agent_rows(&specs, here(&["claude", "claude-teams", "codex"]), "claude-teams");
         assert!(ids(&teams).contains(&("claude-teams", None)));
         // Before detection finishes nothing is greyed as missing.
-        assert_eq!(ids(&agent_rows(&specs, |_| None, "claude")), [("claude", None), ("codex", None)]);
+        assert!(ids(&agent_rows(&specs, |_| None, "claude")).iter().all(|(_, why)| why.is_none()));
         // An agent switched off in Settings › Agents isn't offered.
         let mut off = specs.clone();
         off.iter_mut().find(|spec| spec.id == "codex").unwrap().enabled = false;
-        assert_eq!(ids(&agent_rows(&off, here(&["claude", "codex"]), "claude")), [("claude", None)]);
+        assert!(!ids(&agent_rows(&off, here(&["claude", "codex"]), "claude")).iter().any(|(id, _)| *id == "codex"));
     }
 
     /// A pick of another agent is the DM's alone: its model and effort, and the bot's own agent's

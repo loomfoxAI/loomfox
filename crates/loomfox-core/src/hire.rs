@@ -250,6 +250,45 @@ pub fn one_shot_args_reading(caps: &crate::agents::Caps, model: &str, system: &s
             if !model.is_empty() {
                 args.extend(["--model".to_string(), model.to_string()]);
             }
+            // Its sandbox reads the files' text; pictures it sees only when handed over as images.
+            for image in reading.map(images_in).unwrap_or_default() {
+                args.push(format!("--image={}", image.display()));
+            }
+        },
+        OneShot::Gemini => {
+            // Plan mode is its read-only mode; the scratch folder it runs in is trusted for this
+            // call only. The files' folder is added to its workspace so it may read them.
+            args.extend(["--approval-mode", "plan", "--skip-trust", "--output-format", "text"].map(String::from));
+            if !model.is_empty() {
+                args.extend(["-m".to_string(), model.to_string()]);
+            }
+            if let Some(dir) = reading.and_then(|dir| dir.to_str()) {
+                args.extend(["--include-directories".to_string(), dir.to_string()]);
+            }
+        },
+        OneShot::Cursor => {
+            // Ask mode is read-only Q&A, in its sandbox. Its workspace is the files' private
+            // copy folder when there is one (it has no flag to add a second folder).
+            args.extend(["-p", "--output-format", "text", "--mode", "ask", "--sandbox", "enabled"].map(String::from));
+            if !model.is_empty() {
+                args.extend(["--model".to_string(), model.to_string()]);
+            }
+            if let Some(dir) = reading.and_then(|dir| dir.to_str()) {
+                args.extend(["--workspace".to_string(), dir.to_string()]);
+            }
+        },
+        OneShot::Grok => {
+            // Plan permission mode makes no edits; no web and no subagents in a one-shot answer.
+            args.extend(["--permission-mode", "plan", "--output-format", "plain", "--disable-web-search", "--no-subagents"].map(String::from));
+            if !model.is_empty() {
+                args.extend(["-m".to_string(), model.to_string()]);
+            }
+            if !system.trim().is_empty() {
+                args.extend(["--rules".to_string(), system.trim().to_string()]);
+            }
+            if let Some(dir) = reading.and_then(|dir| dir.to_str()) {
+                args.extend(["--add-dir".to_string(), dir.to_string()]);
+            }
         },
         OneShot::None => return Err(CANT_GENERATE.into()),
     }
@@ -269,11 +308,65 @@ pub fn effort_args(caps: &crate::agents::Caps, effort: &str) -> Vec<String> {
     }
 }
 
-/// The prompt as sent: an agent whose one-shot mode has no flag for extra instructions (Codex)
-/// gets the CEO's first.
+/// Where the prompt goes: what to add to `args`, and what to send on stdin. Claude Code and
+/// Codex read it on stdin; Gemini CLI, Grok and Cursor Agent take it on their command line
+/// (`--prompt=`, `--single=`, after `--`), so a prompt starting with `-` is never a flag.
+pub fn place_prompt(caps: &crate::agents::Caps, args: &mut Vec<String>, prompt: String) -> String {
+    use crate::agents::OneShot;
+    match caps.one_shot {
+        OneShot::Gemini => args.push(format!("--prompt={prompt}")),
+        OneShot::Grok => args.push(format!("--single={prompt}")),
+        OneShot::Cursor => args.extend(["--".to_string(), prompt]),
+        OneShot::Claude | OneShot::Codex | OneShot::None => return prompt,
+    }
+    String::new()
+}
+
+/// Pictures by extension, as an agent takes them.
+fn is_picture(path: &Path) -> bool {
+    let ext = path.extension().and_then(|ext| ext.to_str()).unwrap_or_default().to_ascii_lowercase();
+    matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp")
+}
+
+/// The pictures in a DM's private copy folder, in name order (one level of the folder each
+/// turn's files are copied into).
+fn images_in(dir: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = walk(dir, 2).into_iter().filter(|path| is_picture(path)).collect();
+    found.sort();
+    found
+}
+
+fn walk(dir: &Path, depth: usize) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() && depth > 1 => found.extend(walk(&path, depth - 1)),
+            Ok(kind) if kind.is_file() => found.push(path),
+            _ => {},
+        }
+    }
+    found
+}
+
+/// Why an agent's one-shot call can't open `file` sent with a message (None: it can). Grok and
+/// Cursor Agent read text files but take no pictures on their command line (only Codex has
+/// `--image`; Claude Code and Gemini CLI read pictures with their own Read tools).
+pub fn cant_read(caps: &crate::agents::Caps, file: &Path) -> Option<&'static str> {
+    use crate::agents::OneShot;
+    match caps.one_shot {
+        OneShot::Grok | OneShot::Cursor if is_picture(file) => Some("can't see pictures yet"),
+        OneShot::None => Some("can't answer here"),
+        _ => None,
+    }
+}
+
+/// The prompt as sent: an agent whose one-shot mode has no flag for extra instructions (Codex,
+/// Gemini CLI, Cursor Agent) gets the CEO's first.
 pub fn full_prompt(caps: &crate::agents::Caps, system: &str, prompt: &str) -> String {
     match (caps.one_shot, system.trim()) {
-        (crate::agents::OneShot::Claude, _) | (_, "") => prompt.to_string(),
+        (crate::agents::OneShot::Claude | crate::agents::OneShot::Grok, _) | (_, "") => prompt.to_string(),
         (_, system) => format!("<instructions>\n{system}\n</instructions>\n\n{prompt}"),
     }
 }
@@ -420,6 +513,81 @@ mod tests {
         assert!(error.contains("model not found") && !is_signed_out(&error), "{error}");
     }
 
+    /// Gemini CLI, Cursor Agent and Grok answer one-shot calls held to reading (their own
+    /// `--help`: plan / ask / plan modes), with the prompt on the command line, never a flag.
+    #[test]
+    fn gemini_cursor_and_grok_answer_read_only() {
+        use crate::agents::{CURSOR, GEMINI, GROK};
+        let dir = tempfile::tempdir().unwrap();
+        let files = crate::platform::real_path(dir.path()).unwrap();
+        std::fs::write(files.join("shot.png"), b"png").unwrap();
+        std::fs::write(files.join("notes.txt"), b"hi").unwrap();
+
+        let mut gemini = one_shot_args_reading(&GEMINI, "gemini-2.5-pro", "Be Mira.", Some(&files)).unwrap();
+        assert!(gemini.windows(2).any(|w| w == ["--approval-mode", "plan"]), "{gemini:?}");
+        assert!(gemini.windows(2).any(|w| w == ["-m", "gemini-2.5-pro"]));
+        assert!(gemini.windows(2).any(|w| w[0] == "--include-directories" && Path::new(&w[1]) == files));
+        assert!(!gemini.iter().any(|arg| arg == "--yolo" || arg.starts_with("--approval-mode=yolo")));
+        let stdin = place_prompt(&GEMINI, &mut gemini, "-rf all".into());
+        assert_eq!((gemini.last().unwrap().as_str(), stdin.as_str()), ("--prompt=-rf all", ""));
+        assert!(full_prompt(&GEMINI, "Be Mira.", "hi").starts_with("<instructions>\nBe Mira."));
+
+        let mut cursor = one_shot_args_reading(&CURSOR, "sonnet-4", "", Some(&files)).unwrap();
+        assert!(cursor.windows(2).any(|w| w == ["--mode", "ask"]) && cursor.contains(&"-p".to_string()), "{cursor:?}");
+        assert!(cursor.windows(2).any(|w| w[0] == "--workspace" && Path::new(&w[1]) == files));
+        assert!(!cursor.iter().any(|arg| arg == "--force" || arg == "-f"));
+        place_prompt(&CURSOR, &mut cursor, "--force".into());
+        assert_eq!(cursor[cursor.len() - 2..], ["--", "--force"]);
+
+        let mut grok = one_shot_args_reading(&GROK, "", "Be Mira.", Some(&files)).unwrap();
+        assert!(grok.windows(2).any(|w| w == ["--permission-mode", "plan"]), "{grok:?}");
+        assert!(grok.windows(2).any(|w| w == ["--rules", "Be Mira."]));
+        assert!(grok.windows(2).any(|w| w[0] == "--add-dir" && Path::new(&w[1]) == files));
+        assert!(!grok.iter().any(|arg| arg == "--always-approve"));
+        place_prompt(&GROK, &mut grok, "hi".into());
+        assert_eq!(grok.last().unwrap(), "--single=hi");
+        assert_eq!(full_prompt(&GROK, "Be Mira.", "hi"), "hi", "its --rules carry the soul");
+
+        // Codex is handed the pictures as images; Claude Code and Codex read the prompt on stdin.
+        let codex = one_shot_args_reading(&crate::agents::CODEX, "", "", Some(&files)).unwrap();
+        assert!(codex.contains(&format!("--image={}", files.join("shot.png").display())), "{codex:?}");
+        assert!(!codex.iter().any(|arg| arg.contains("notes.txt")));
+        let mut claude = one_shot_args(&crate::agents::CLAUDE, "", "").unwrap();
+        assert_eq!(place_prompt(&crate::agents::CLAUDE, &mut claude, "hi".into()), "hi");
+    }
+
+    /// Which attached files an agent can't open, in words for its chip.
+    #[test]
+    fn each_agent_says_which_files_it_cant_open() {
+        use crate::agents::{CLAUDE, CODEX, CURSOR, GEMINI, GROK};
+        let (picture, text) = (Path::new("/f/shot.PNG"), Path::new("/f/notes.txt"));
+        for caps in [&CLAUDE, &CODEX, &GEMINI] {
+            assert_eq!((cant_read(caps, picture), cant_read(caps, text)), (None, None));
+        }
+        assert_eq!(cant_read(&GROK, picture), Some("can't see pictures yet"));
+        assert_eq!(cant_read(&GROK, text), None);
+        assert_eq!((cant_read(&CURSOR, picture), cant_read(&CURSOR, text)), (Some("can't see pictures yet"), None));
+    }
+
+    /// Stub agents (no real ones): the prompt reaches each on the command line, and the stub
+    /// sees the read-only mode it was given.
+    #[cfg(unix)]
+    #[test]
+    fn stub_gemini_cursor_and_grok_get_the_prompt() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let scratch = dir.path().join("scratch");
+        for (caps, name, mode) in [(&crate::agents::GEMINI, "gemini", "plan"), (&crate::agents::CURSOR, "cursor-agent", "ask"), (&crate::agents::GROK, "grok", "plan")] {
+            let stub = dir.path().join(name);
+            std::fs::write(&stub, "#!/bin/sh\nfor a in \"$@\"; do echo \"[$a]\"; done\n").unwrap();
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let mut args = one_shot_args_reading(caps, "", "", None).unwrap();
+            let stdin = place_prompt(caps, &mut args, full_prompt(caps, "", "How is it going?"));
+            let out = run(&stub, &args, &stdin, "/usr/bin:/bin", &scratch, Duration::from_secs(10)).unwrap();
+            assert!(out.contains("How is it going?]") && out.contains(&format!("[{mode}]")), "{name}: {out}");
+        }
+    }
+
     #[test]
     fn a_writer_without_one_shot_calls_is_told_what_to_switch_to() {
         let able = ["Claude Code".to_string(), "Codex".to_string()];
@@ -480,7 +648,7 @@ mod tests {
         assert!(full_prompt(&crate::agents::CODEX, "Be brief.", "Go.").starts_with("<instructions>\nBe brief."));
         assert_eq!(full_prompt(&crate::agents::CLAUDE, "Be brief.", "Go."), "Go.");
         assert_eq!(codex[..6], ["exec", "--ephemeral", "--skip-git-repo-check", "--ignore-user-config", "-s", "read-only"]);
-        assert!(one_shot_args(&crate::agents::GEMINI, "", "").is_err());
+        assert!(one_shot_args(&crate::agents::DEVIN, "", "").is_err());
     }
 
     #[test]

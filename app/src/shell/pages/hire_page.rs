@@ -348,7 +348,7 @@ impl Shell {
     ) -> Result<(String, gpui::Task<Result<String, String>>), String> {
         let mut args = hire::one_shot_args_reading(writer.caps, &writer.model, &writer.system, reading.as_ref().map(|read| read.dir()))?;
         args.extend(hire::effort_args(writer.caps, &writer.effort));
-        let prompt = hire::full_prompt(writer.caps, &writer.system, &prompt);
+        let prompt = hire::place_prompt(writer.caps, &mut args, hire::full_prompt(writer.caps, &writer.system, &prompt));
         let scratch = hire::scratch_dir(&crate::ui_state::state_dir().unwrap_or_else(std::env::temp_dir));
         let command = writer.command.clone();
         let task = cx.background_executor().spawn(async move {

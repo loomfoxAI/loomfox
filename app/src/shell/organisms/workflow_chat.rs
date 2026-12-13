@@ -610,6 +610,7 @@ impl Shell {
                 let _ = send.update(cx, |this, cx| this.direct_send(window, cx));
             }),
             pickers: self.bot_pickers(lead, "dm", theme, cx),
+            note: self.dm_file_note(lead),
             add: Some(Rc::new(move |paths, _, cx| {
                 let _ = add.update(cx, |this, cx| this.direct_hold(paths, cx));
             })),

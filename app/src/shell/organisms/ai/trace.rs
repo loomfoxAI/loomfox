@@ -184,6 +184,17 @@ pub(in crate::shell) fn delivery_line(mark: AnyElement, words: String, color: Hs
 
 /// A bot's turn's head: its portrait, its name, its role, and when the turn began in mono.
 pub(in crate::shell) fn message_head(face: AnyElement, name: AnyElement, role: Option<String>, time: Option<String>, mono: &SharedString) -> AnyElement {
+    message_head_by(face, name, role, None, time, mono)
+}
+
+/// [`message_head`] with who wrote it after the role: the agent's mark, then its words
+/// ("Fern · Engineer · [mark] Codex · gpt-5-codex").
+pub(in crate::shell) fn message_head_by(face: AnyElement, name: AnyElement, role: Option<String>, by: Option<(AnyElement, String)>, time: Option<String>, mono: &SharedString) -> AnyElement {
+    let role = role.filter(|role| !role.is_empty());
+    let by = by.map(|(mark, words)| {
+        let lead = if role.is_some() { "· " } else { "" };
+        div().flex().flex_none().items_center().gap(px(5.0)).child(lead).child(mark).child(words)
+    });
     div()
         .flex()
         .items_center()
@@ -192,7 +203,7 @@ pub(in crate::shell) fn message_head(face: AnyElement, name: AnyElement, role: O
         .text_color(dim())
         .child(div().flex_none().child(face))
         .child(div().flex_none().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).text_color(gpui::rgb(0xF6F5F4)).child(name))
-        .children(role.filter(|role| !role.is_empty()).map(|role| div().min_w_0().truncate().child(role)))
+        .child(div().flex().items_center().gap(px(5.0)).min_w_0().children(role.map(|role| div().min_w_0().truncate().child(role))).children(by))
         .children(time.map(|time| div().flex_none().font_family(mono.clone()).text_size(px(11.5)).child(time)))
         .into_any_element()
 }

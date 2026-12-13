@@ -779,6 +779,7 @@ impl Shell {
             pickers: Vec::new(),
             add: None,
             menu: None,
+            note: None,
         };
         let who = self.hire_writer().ok().map(|writer| crate::shell::molecules::composer::who_line(Vec::new(), writer.who, theme).into_any_element());
         let status = match (&self.wf.busy, &self.wf.gen_error) {

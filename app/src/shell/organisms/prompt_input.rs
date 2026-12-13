@@ -51,7 +51,12 @@ pub(in crate::shell) struct PromptActions {
     pub add: Option<Add>,
     /// The + as a menu (Photos & Files, Screenshot) instead of a button that picks at once.
     pub menu: Option<AttachMenu>,
+    /// Why the one who answers can't open a held file, shown on its chip (None: it can).
+    pub note: Option<Note>,
 }
+
+/// A held file's note ([`PromptActions::note`]).
+pub(in crate::shell) type Note = Rc<dyn Fn(&std::path::Path) -> Option<String>>;
 
 /// Files added to the box.
 pub(in crate::shell) type Add = Rc<dyn Fn(Vec<PathBuf>, &mut Window, &mut App)>;
@@ -83,7 +88,8 @@ pub(in crate::shell) fn prompt_input(
     let can_send = !busy && (!input.is_empty(cx) || (actions.add.is_some() && !input.files.is_empty()));
 
     let remove = actions.remove.clone();
-    let chips = composer::chips(id, &input.files, theme, |_| None, |ix| {
+    let note = actions.note.clone();
+    let chips = composer::chips_noted(id, &input.files, move |file| note.as_ref().and_then(|note| note(file)), theme, |_| None, |ix| {
         let remove = remove.clone();
         Rc::new(move |window, cx| remove(ix, window, cx))
     });

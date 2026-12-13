@@ -420,7 +420,7 @@ impl Shell {
             Ok(writer) => writer,
             Err(error) => return fail(self, error, cx),
         };
-        let args = match loomfox_core::hire::one_shot_args(writer.caps, &writer.model, &writer.system) {
+        let mut args = match loomfox_core::hire::one_shot_args(writer.caps, &writer.model, &writer.system) {
             Ok(args) => args,
             Err(error) => return fail(self, error, cx),
         };
@@ -430,6 +430,7 @@ impl Shell {
             .map(|company| company.profiles.iter().map(|fox| fox.name.clone()).collect())
             .unwrap_or_default();
         let prompt = loomfox_core::hire::full_prompt(writer.caps, &writer.system, &company_new::kickoff_prompt(&name, &goal, &taken));
+        let prompt = loomfox_core::hire::place_prompt(writer.caps, &mut args, prompt);
         let scratch = loomfox_core::hire::scratch_dir(&crate::ui_state::state_dir().unwrap_or_else(std::env::temp_dir));
         let command = writer.command.clone();
         let task = cx.background_executor().spawn(async move {

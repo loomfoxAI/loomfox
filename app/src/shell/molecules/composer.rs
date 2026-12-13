@@ -56,7 +56,10 @@ pub(in crate::shell) fn chips_row(chips: Vec<AnyElement>) -> Option<AnyElement> 
 
 /// One attachment: a 32px tile (the picture, or a file glyph), its name, its kind and size, and
 /// a 24px remove button. `open` (a picture's preview) is the tile's and name's click.
-pub(in crate::shell) fn chip(id: String, file: &Path, theme: &Theme, open: Option<Handler>, remove: Handler) -> AnyElement {
+/// With a `note`, the note takes the place of the kind and size, in the warning colour: why the
+/// one who answers can't open this file ("Grok can't see pictures yet"), so it never fails
+/// silently.
+pub(in crate::shell) fn chip_noted(id: String, file: &Path, note: Option<String>, theme: &Theme, open: Option<Handler>, remove: Handler) -> AnyElement {
     let name = file.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
     let tile = div()
         .flex()
@@ -80,7 +83,10 @@ pub(in crate::shell) fn chip(id: String, file: &Path, theme: &Theme, open: Optio
         .flex()
         .flex_col()
         .child(div().truncate().text_size(px(12.0)).line_height(px(15.0)).font_weight(FontWeight::MEDIUM).text_color(theme.foreground).child(name))
-        .child(div().truncate().text_size(px(11.5)).line_height(px(15.0)).text_color(theme.muted_foreground).child(describe(file)));
+        .child(match note {
+            Some(note) => probed(format!("{id}-note"), div().truncate().text_size(px(11.5)).line_height(px(15.0)).text_color(crate::tokens::brand::fox_orange()).child(note)),
+            None => div().truncate().text_size(px(11.5)).line_height(px(15.0)).text_color(theme.muted_foreground).child(describe(file)).into_any_element(),
+        });
     let hover = theme.muted;
     let body = div()
         .id(SharedString::from(format!("{id}-body")))
@@ -128,7 +134,19 @@ pub(in crate::shell) fn chip(id: String, file: &Path, theme: &Theme, open: Optio
 
 /// The chips for held `files`, each removable by its index.
 pub(in crate::shell) fn chips(id: &str, files: &[PathBuf], theme: &Theme, open: impl Fn(usize) -> Option<Handler>, remove: impl Fn(usize) -> Handler) -> Option<AnyElement> {
-    chips_row(files.iter().enumerate().map(|(ix, file)| chip(format!("{id}-file-{ix}"), file, theme, open(ix), remove(ix))).collect())
+    chips_noted(id, files, |_| None, theme, open, remove)
+}
+
+/// [`chips`], each with the note `note` gives its file ([`chip_noted`]).
+pub(in crate::shell) fn chips_noted(
+    id: &str,
+    files: &[PathBuf],
+    note: impl Fn(&Path) -> Option<String>,
+    theme: &Theme,
+    open: impl Fn(usize) -> Option<Handler>,
+    remove: impl Fn(usize) -> Handler,
+) -> Option<AnyElement> {
+    chips_row(files.iter().enumerate().map(|(ix, file)| chip_noted(format!("{id}-file-{ix}"), file, note(file), theme, open(ix), remove(ix))).collect())
 }
 
 /// The files a sent message came with: pictures as pictures, other files as chips, each
@@ -405,11 +423,30 @@ impl RenderOnce for ContextHover {
     }
 }
 
-/// A model or effort pill: `name` caption (effort), the value and a chevron, 32px, outlined.
-pub(in crate::shell) fn picker_pill(id: String, name: Option<&'static str>, value: String, theme: &Theme) -> gpui::Stateful<gpui::Div> {
+/// An agent, model or effort pill: a logo (`lead`: the agent's or the model maker's mark), a
+/// `name` caption (effort), the value and a chevron, 32px, outlined.
+pub(in crate::shell) fn picker_pill(id: String, lead: Option<AnyElement>, name: Option<&'static str>, value: String, theme: &Theme) -> gpui::Stateful<gpui::Div> {
     let hover = theme.accent;
-    pill(name, value, false, theme)
-        .gap_1p5()
+    let pill = match lead {
+        Some(lead) => div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_1p5()
+            .h(px(32.0))
+            .pl(px(8.0))
+            .pr_3()
+            .rounded_full()
+            .text_sm()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(theme.foreground)
+            .border_1()
+            .border_color(theme.border)
+            .child(lead)
+            .child(value),
+        None => pill(name, value, false, theme),
+    };
+    pill.gap_1p5()
         .child(icon(crate::tokens::icons::CHEVRON_DOWN).size(px(14.0)).text_color(theme.muted_foreground))
         .id(SharedString::from(id))
         .cursor_pointer()
