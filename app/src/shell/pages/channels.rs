@@ -2140,6 +2140,9 @@ impl Shell {
             }
             let root = post.thread.clone().unwrap_or_else(|| post.id.clone());
             let thread = if post.thread.is_some() { Vec::new() } else { replies(&post.id) };
+            // Under the post, as the board draws it: each bot's first answer, and a bot held for
+            // your OK with its Allow; the rest sits behind "N more in thread".
+            let (inline, rest) = inline_answers(company, &thread);
             let open = self.ch.thread.as_deref() == Some(root.as_str());
             // Under a post asking the lead for something that reads like a workflow.
             let draft_chip = crate::shell::organisms::workflow_chat::asks_for_a_workflow(company, post).then(|| {
@@ -2177,10 +2180,11 @@ impl Shell {
                         .on_click(cx.listener(open_thread(root.clone()))),
                 ))
             } else {
-                (!thread.is_empty()).then(|| {
+                (!rest.is_empty()).then(|| {
+                    let thread = &rest;
                     let last = thread.last().and_then(|reply| loomfox_core::time::parse_rfc3339(&reply.ts)).unwrap_or(when);
                     let mut by: Vec<&str> = Vec::new();
-                    for reply in &thread {
+                    for reply in thread {
                         if !by.contains(&reply.by.as_str()) && reply.by != channel::LOOMFOX {
                             by.push(reply.by.as_str());
                         }
@@ -2210,10 +2214,10 @@ impl Shell {
                                 .cursor_pointer()
                                 .hover(|this| this.bg(theme.accent))
                                 .child(div().flex().children(faces))
-                                .child(div().text_color(brand::fox_orange()).font_weight(FontWeight::MEDIUM).child(if thread.len() == 1 {
-                                    "1 reply".to_string()
-                                } else {
-                                    format!("{} replies", thread.len())
+                                .child(div().text_color(brand::fox_orange()).font_weight(FontWeight::MEDIUM).child(match (inline.is_empty(), thread.len()) {
+                                    (true, 1) => "1 reply".to_string(),
+                                    (true, n) => format!("{n} replies"),
+                                    (false, n) => format!("{n} more in thread"),
                                 }))
                                 .child(div().text_color(theme.muted_foreground).child(format!("last {}", loomfox_core::time::ago(last, now))))
                                 .on_click(cx.listener(open_thread(root.clone()))),
@@ -2224,6 +2228,13 @@ impl Shell {
             let footer = (draft_chip.is_some() || replies_line.is_some())
                 .then(|| div().flex().flex_col().gap_1().children(replies_line).children(draft_chip.map(|chip| div().mt_1().child(chip))).into_any_element());
             body.push(self.post_row(company, post, ix, open, &owners, footer, theme, cx));
+            if post.thread.is_none() && !thread.is_empty() {
+                // Ids apart from the stream's and the thread panel's rows.
+                for (n, answer) in inline.iter().enumerate() {
+                    body.push(self.post_row(company, answer, 20_000 + ix * 64 + n, open, &owners, None, theme, cx));
+                }
+                body.extend(self.answer_chips(company, name, &post.id, &thread, cx).map(|chips| div().pl(px(40.0)).child(chips).into_any_element()));
+            }
         }
         card_rows(None, &mut body, &mut last_day, cx);
         if line.is_some() && frame.unread > 0 {
@@ -2646,8 +2657,13 @@ impl Shell {
                 .flex()
                 .flex_col()
                 .gap_2()
+                // No bot members: a post naming nobody goes to every hired bot, so say who.
                 .when(item.members.is_empty(), |this| {
-                    this.child(div().text_xs().text_color(theme.muted_foreground).child("No bot is a member yet; anyone can still be @-mentioned."))
+                    let words = match who_answers(company, item, &[], None, "") {
+                        Answers::Bots(ids) => format!("No bot members, so a post that names nobody goes to every bot: {}.", answers_line(company, &Answers::Bots(ids))),
+                        _ => "No bot is a member yet; anyone can still be @-mentioned.".to_string(),
+                    };
+                    this.child(div().text_xs().text_color(theme.muted_foreground).child(words))
                 })
                 .children(members)
                 .child(div().w_full().flex().flex_col().child(invite))
@@ -4570,6 +4586,20 @@ pub(in crate::shell) fn who_answers(company: &CompanyView, channel: &channel::Ch
     if called.is_empty() { Answers::Nobody } else { Answers::Bots(called) }
 }
 
+/// A thread's replies split for the main column: those shown under its post (each bot's first
+/// answer, and Loomfox's ask for your OK while a bot waits on it) and the rest, in thread order.
+fn inline_answers<'a>(company: &CompanyView, thread: &[&'a Post]) -> (Vec<&'a Post>, Vec<&'a Post>) {
+    let mut answered: BTreeSet<&str> = BTreeSet::new();
+    let (mut inline, mut rest) = (Vec::new(), Vec::new());
+    for post in thread {
+        let first = company.profile(&post.by).is_some() && answered.insert(post.by.as_str());
+        let held = post.by == channel::LOOMFOX
+            && post.needs_ok.as_ref().is_some_and(|ask| !ask.bots.iter().all(|bot| company.profile(bot).is_some_and(|fox| fox.trust_folders)));
+        if first || held { inline.push(*post) } else { rest.push(*post) }
+    }
+    (inline, rest)
+}
+
 /// The composer's line for [`Answers`]: "Morgan answers", "Wren and Fern answer".
 pub(in crate::shell) fn answers_line(company: &CompanyView, answers: &Answers) -> String {
     match answers {
@@ -4690,6 +4720,19 @@ mod tests {
     use crate::shell::molecules::attachments::attachable_name;
 
     /// A company of Morgan (CEO), Piper and Wren under Morgan, and a project led by Piper.
+    #[test]
+    fn each_bots_first_answer_and_a_held_ask_sit_under_the_post() {
+        let company = studio();
+        let post = |id: &str, by: &str| Post { id: id.into(), by: by.into(), thread: Some("p0".into()), ..Post::default() };
+        let held = Post { needs_ok: Some(channel::NeedsOk { post: "p0".into(), bots: vec!["wren".into()] }), ..post("p3", channel::LOOMFOX) };
+        let (a, b, you, c, d) = (post("p1", "morgan"), post("p2", "piper"), post("p4", GOD), post("p5", "morgan"), post("p6", "piper"));
+        let thread = vec![&a, &b, &held, &you, &c, &d];
+        let (inline, rest) = inline_answers(&company, &thread);
+        let ids = |posts: Vec<&Post>| posts.iter().map(|post| post.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(inline), ["p1", "p2", "p3"]);
+        assert_eq!(ids(rest), ["p4", "p5", "p6"], "follow-ups wait behind \"3 more in thread\"");
+    }
+
     fn studio() -> CompanyView {
         let bot = |id: &str, name: &str, role: Option<&str>, reports_to: &str| crate::data::FoxView {
             id: id.into(),
