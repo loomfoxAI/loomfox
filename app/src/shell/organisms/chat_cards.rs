@@ -346,7 +346,7 @@ impl Shell {
             },
             _ => {
                 let line = item.summary.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or(item.kind.as_str()).to_string();
-                let (open, approve_word) = if item.kind == Kind::Folder { ("Details", "Allow") } else { ("Preview", "Approve") };
+                let (open, approve_word) = if item.kind == Kind::Access { ("Details", "Allow") } else { ("Preview", "Approve") };
                 let preview = probed(
                     format!("ch-approval-preview-{n}"),
                     Button::new(("ch-approval-preview", n as usize), open)
@@ -997,7 +997,7 @@ mod tests {
             workflow: None,
             browser: None,
             connector: None,
-            folder: None,
+            access: None,
             plan: None,
             step: None,
             assignee: None,

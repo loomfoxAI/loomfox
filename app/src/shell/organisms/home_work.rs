@@ -1293,7 +1293,7 @@ pub(in crate::shell) fn approval_chip(kind: Kind) -> Option<&'static str> {
         Kind::Hire => Some("Hire"),
         Kind::Budget => Some("Budget"),
         Kind::Connector => Some("Connect"),
-        Kind::Folder => Some("Folder access"),
+        Kind::Access => Some("Access"),
         Kind::Decision | Kind::Browser => None,
     }
 }
