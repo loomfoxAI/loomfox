@@ -243,6 +243,10 @@ pub(in crate::shell) fn plain_ask(company: &CompanyView, item: &Approval) -> Str
         let who = company.profile(&ask.fox).map(|fox| fox.name.clone()).unwrap_or(who);
         let place = if ask.place.is_empty() { ask.target.clone() } else { ask.place.clone() };
         return match ask.kind {
+            // One request for the folder, naming every bot that waits on it.
+            loomfox_core::approval::AccessKind::FolderTrust if !ask.also.is_empty() => {
+                format!("{} need your OK to work in {place}'s folder", waiting_names(company, ask))
+            },
             loomfox_core::approval::AccessKind::FolderTrust => format!("{who} needs your OK to work in {place}'s folder"),
             loomfox_core::approval::AccessKind::Command => format!("{who} needs your OK to run {}", ask.target),
             loomfox_core::approval::AccessKind::Git => format!("{who} needs you to sign in to git"),
@@ -316,11 +320,20 @@ fn btn(label: impl Into<String>, act: Act) -> Btn {
     Btn { label: label.into(), act }
 }
 
+/// "Nadia, Reed and Theo": the bots waiting on a folder request.
+fn waiting_names(company: &CompanyView, ask: &loomfox_core::approval::AccessRequest) -> String {
+    let names: Vec<String> = ask.waiters().into_iter().map(|waiter| company.profile(&waiter.fox).map(|fox| fox.name.clone()).unwrap_or(waiter.fox)).collect();
+    loomfox_core::approval::join_names(&names)
+}
+
 /// The row of an approval or access request.
 fn approval_row(company: &CompanyView, item: &Approval, parts: NeedParts, now: u64) -> Row {
     let access = item.access.as_ref().filter(|_| item.kind == Kind::Access);
     let who_id = access.map(|ask| ask.fox.clone()).unwrap_or_else(|| item.requested_by.clone());
-    let who = company.profile(&who_id).map(|fox| fox.name.clone()).unwrap_or_else(|| parts.who.clone());
+    let who = match access.filter(|ask| !ask.also.is_empty()) {
+        Some(_) => parts.who.clone(),
+        None => company.profile(&who_id).map(|fox| fox.name.clone()).unwrap_or_else(|| parts.who.clone()),
+    };
     let portrait = company.profile(&who_id).and_then(|fox| fox.portrait.clone()).or(parts.portrait.clone());
     let asked_at = loomfox_core::time::parse_rfc3339(&item.created);
     let ask = plain_ask(company, item);
@@ -339,12 +352,14 @@ fn approval_row(company: &CompanyView, item: &Approval, parts: NeedParts, now: u
             })
     });
     let task = linked.as_ref().map(|(_, task)| *task).or(doing);
+    // Several bots wait on one folder request: their words are plural.
+    let many = access.is_some_and(|ask| !ask.also.is_empty());
     let assignee = worker_of(company, item).map(|fox| fox.name.clone());
     let (kind, detail, held) = match access {
         Some(ask) => (
             "Access".to_string(),
             format!("{} asked to {}", ask.agent, access_verb(ask)),
-            format!("{who}’s next step is held"),
+            if many { format!("{who} are held") } else { format!("{who}’s next step is held") },
         ),
         None => (
             format!("{who}’s approval"),
@@ -365,7 +380,7 @@ fn approval_row(company: &CompanyView, item: &Approval, parts: NeedParts, now: u
         (btn(parts.action, Act::Decide(item.n, Status::Approved)), Some(btn("Decline", Act::Decide(item.n, Status::Declined))))
     };
     let head = match access {
-        Some(_) => format!("{who} needs access"),
+        Some(_) => format!("{who} {} access", if many { "need" } else { "needs" }),
         None => format!("{who} {}", if item.kind == Kind::Decision && !loomfox_core::decided::starts_task(item) && item.mail.is_none() { "asks you" } else { approval_phrase(item) }),
     };
     let body = if !item.summary.trim().is_empty() {
@@ -385,6 +400,12 @@ fn approval_row(company: &CompanyView, item: &Approval, parts: NeedParts, now: u
         None => None,
     };
     let card = match access {
+        Some(ask) if !ask.also.is_empty() => Card::Access {
+            what: access_title(ask),
+            who: waiting_names(company, ask),
+            who_id: ask.fox.clone(),
+            scope: "This folder only, nothing above it".to_string(),
+        },
         Some(ask) => Card::Access {
             what: access_title(ask),
             who: format!(
@@ -411,6 +432,7 @@ fn approval_row(company: &CompanyView, item: &Approval, parts: NeedParts, now: u
         },
     };
     let held_now = Some(match (access, &assignee) {
+        (Some(_), _) if many => format!("{who} are held, each at its next step."),
         (Some(_), _) => match task {
             Some(task) => format!("{who}’s next step in {}, {}.", task.id.clone().unwrap_or_else(|| task.key.clone()), task.title),
             None => format!("{who}’s next step."),
@@ -422,7 +444,8 @@ fn approval_row(company: &CompanyView, item: &Approval, parts: NeedParts, now: u
         (Some(_), id) => Some((
             "If you wait",
             format!(
-                "{who} stays stopped. Nothing is lost{}",
+                "{who} {} stopped. Nothing is lost{}",
+                if many { "stay" } else { "stays" },
                 match id.and_then(|id| behind_task(company, id)) {
                     Some(line) => format!(", but {line}"),
                     None => ", and nothing else is blocked.".to_string(),
@@ -1128,18 +1151,23 @@ impl Shell {
                 .child(icon(CLOCK).size(px(12.0)))
                 .child(format!("{} ago", row.wait))
         } else {
+            // What gives way when the row is narrow or the held text long: the text (cut with an
+            // ellipsis), never the buttons beside it.
             div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
                 .flex()
                 .items_center()
                 .gap(px(6.0))
                 .text_size(px(12.5))
                 .when_some(row.held.clone(), |this, held| {
-                    this.child(crate::shell::glyph_mark(Glyph::Paused, 13.0, format!("ny-held-{ix}"), theme, cx))
-                        .child(div().font_weight(FontWeight::MEDIUM).text_color(brand::fox_orange()).child(held))
+                    this.child(div().flex_none().child(crate::shell::glyph_mark(Glyph::Paused, 13.0, format!("ny-held-{ix}"), theme, cx)))
+                        .child(div().min_w_0().truncate().font_weight(FontWeight::MEDIUM).text_color(brand::fox_orange()).child(held))
                 })
                 .when(!row.wait.is_empty(), |this| {
                     this.child(
-                        div().flex().items_center().gap(px(4.0)).text_color(theme.muted_foreground).child(icon(CLOCK).size(px(12.0))).child(row.wait.clone()),
+                        div().flex_none().flex().items_center().gap(px(4.0)).text_color(theme.muted_foreground).child(icon(CLOCK).size(px(12.0))).child(row.wait.clone()),
                     )
                 })
         };
@@ -1172,7 +1200,7 @@ impl Shell {
                     })),
             )
         });
-        let buttons = div().flex().items_center().gap(px(6.0)).ml_auto().child(primary).children(secondary);
+        let buttons = div().flex_none().flex().items_center().gap(px(6.0)).ml_auto().child(primary).children(secondary);
         probed_wide(
             format!("ny-row-{ix}"),
             div()
@@ -1201,7 +1229,7 @@ impl Shell {
                         .flex()
                         .flex_col()
                         .gap(px(4.0))
-                        .child(div().text_size(px(14.0)).font_weight(if replies { FontWeight::MEDIUM } else { FontWeight::SEMIBOLD }).child(row.ask.clone()))
+                        .child(div().min_w_0().truncate().text_size(px(14.0)).font_weight(if replies { FontWeight::MEDIUM } else { FontWeight::SEMIBOLD }).child(row.ask.clone()))
                         .when(!replies, |this| this.child(sub))
                         .when_some(row.snippet.clone().filter(|_| replies), |this, snippet| {
                             this.child(div().text_size(px(12.5)).line_height(px(17.0)).text_color(theme.muted_foreground).max_h(px(36.0)).overflow_hidden().child(snippet))

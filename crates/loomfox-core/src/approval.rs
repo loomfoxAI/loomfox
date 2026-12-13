@@ -253,6 +253,54 @@ pub struct AccessRequest {
     pub prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
+    /// Other bots waiting on the same folder, after the first (`fox`, `agent`, `post`, ...): one
+    /// item asks for the folder, not one per bot.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also: Vec<Waiter>,
+}
+
+/// A bot that waits on a folder-trust request besides the first one: what the first one's own
+/// fields say about it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Waiter {
+    pub fox: String,
+    pub agent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+}
+
+impl AccessRequest {
+    /// Every bot waiting on it, the first one first.
+    pub fn waiters(&self) -> Vec<Waiter> {
+        let first = Waiter { fox: self.fox.clone(), agent: self.agent.clone(), post: self.post.clone(), thread: self.thread.clone(), session: self.session.clone() };
+        std::iter::once(first).chain(self.also.iter().cloned()).collect()
+    }
+
+    /// Sets who waits: the first of `waiters` becomes the item's own bot. Needs at least one.
+    fn set_waiters(&mut self, waiters: Vec<Waiter>) {
+        let mut waiters = waiters.into_iter();
+        if let Some(first) = waiters.next() {
+            self.fox = first.fox;
+            self.agent = first.agent;
+            self.post = first.post;
+            self.thread = first.thread;
+            self.session = first.session;
+        }
+        self.also = waiters.collect();
+    }
+}
+
+/// "Mira, Nadia and Theo".
+pub fn join_names(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
 }
 
 /// The fox a hire approval proposes.
@@ -817,27 +865,36 @@ pub struct NewAccessRequest {
     pub channel: Option<String>,
 }
 
-/// The folder-trust request of `fox` for `path` (or, for a project run, for the project: every
-/// task has a folder of its own, and one answer covers them) that is still open or set aside
-/// with Not now, if there is one.
+/// The folder-trust request that `fox` waits on for `path` (or, for a project run, for the
+/// project: every task has a folder of its own, and one answer covers them) that is still open or
+/// set aside with Not now, if there is one.
 pub fn folder_ask(company: &Path, fox: &str, path: &str) -> Option<Approval> {
     open_folder_ask(company, fox, None, path)
 }
 
+/// Closed by [`merge_folder_asks`]: its bots wait on another item now.
+const MERGED: &str = "Merged into ";
+
+fn is_open_folder_ask(item: &Approval) -> bool {
+    item.kind == Kind::Access
+        && item.status != Status::Approved
+        && !item.decision_note.as_deref().is_some_and(|note| note.starts_with(MERGED))
+        && item.access.as_ref().is_some_and(|ask| ask.kind == AccessKind::FolderTrust)
+}
+
 fn open_folder_ask(company: &Path, fox: &str, project: Option<&str>, path: &str) -> Option<Approval> {
-    list(company).into_iter().find(|item| {
-        item.kind == Kind::Access
-            && item.status != Status::Approved
-            && item.access.as_ref().is_some_and(|ask| {
-                ask.kind == AccessKind::FolderTrust
-                    && ask.fox == fox
-                    && match (project, ask.project.as_deref()) {
-                        (Some(wanted), Some(asked)) => wanted == asked,
-                        (None, None) => same_folder(&ask.target, path),
-                        _ => false,
-                    }
-            })
+    list(company).into_iter().filter(is_open_folder_ask).find(|item| {
+        item.access.as_ref().is_some_and(|ask| match (project, ask.project.as_deref()) {
+            (Some(wanted), Some(asked)) => ask.fox == fox && wanted == asked,
+            (None, None) => same_folder(&ask.target, path) && ask.waiters().iter().any(|waiter| waiter.fox == fox),
+            _ => false,
+        })
     })
+}
+
+/// The open request for the folder `path`, whoever waits on it.
+fn open_folder_group(company: &Path, path: &str) -> Option<Approval> {
+    list(company).into_iter().filter(is_open_folder_ask).find(|item| item.access.as_ref().is_some_and(|ask| ask.project.is_none() && same_folder(&ask.target, path)))
 }
 
 fn same_folder(a: &str, b: &str) -> bool {
@@ -845,11 +902,96 @@ fn same_folder(a: &str, b: &str) -> bool {
     a == b || real(a) == real(b)
 }
 
+/// A bot's name in `company`, else what is known of it.
+fn bot_name(company: &Path, fox: &str) -> String {
+    crate::Company::open(company)
+        .and_then(|view| view.foxes().into_iter().find(|bot| bot.id == fox))
+        .map(|bot| bot.name)
+        .unwrap_or_else(|| {
+            let mut chars = fox.chars();
+            chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
+        })
+}
+
+/// The words of a card that asks you to let `names` work in `place`'s folder: "Let Nadia and
+/// Reed work in #contribution's folder", "Let Theo work in the forge folder".
+pub fn folder_card_title(names: &[String], place: &str) -> String {
+    let folder = if place.starts_with('#') { format!("{place}'s folder") } else { format!("the {place} folder") };
+    format!("Let {} work in {folder}", join_names(names))
+}
+
+/// What a folder request says: its title, summary, what allowing does and its risks. One bot
+/// waits: its own words. Several wait: one item for the folder, naming them.
+fn folder_copy(names: &[String], ask: &AccessRequest, channel: Option<&str>) -> (String, String, String, String) {
+    let place = &ask.place;
+    let waiters = ask.waiters();
+    let agent = &ask.agent;
+    if let ([name], true) = (names, waiters.len() == 1) {
+        let in_channel = channel.is_some();
+        let summary = if let Some(channel) = channel {
+            format!("You asked {name} something in #{channel}. {agent} asks once before it works in a folder it hasn't seen, and Loomfox never answers that question for you.")
+        } else {
+            format!("{name} was starting work in {place}. {agent} asks once before it works in a folder it hasn't seen, and Loomfox never answers that question for you.")
+        };
+        let reach = if ask.project.is_some() {
+            format!("{agent} may read and write files in {place}'s folders when {name} works there. It never reaches above them.")
+        } else {
+            format!("{agent} may read and write files in this one folder when {name} works here. It never reaches above it.")
+        };
+        let record = if agent == "Codex" {
+            "Codex gets the same answer as a launch flag for this folder. Nothing is written to its settings.".to_string()
+        } else {
+            format!("Loomfox records it in {agent}'s own settings file, the same record its question would write. Only that one entry changes.")
+        };
+        let again = if in_channel { format!("{name} starts again at once and answers your message.") } else { format!("{name}'s run starts at once.") };
+        return (
+            format!("{name}'s {agent} wants to work in the {place} folder"),
+            summary,
+            [reach, record, again].join("\n"),
+            format!("{agent} asks once before it works in a folder it hasn't been told to trust. Loomfox never answers that for you, so the bot waits until you allow it here."),
+        );
+    }
+    let who = join_names(names);
+    let folder = if place.starts_with('#') { format!("{place}'s folder") } else { format!("the {place} folder") };
+    let mut agents: Vec<&str> = Vec::new();
+    for waiter in &waiters {
+        if !agents.contains(&waiter.agent.as_str()) {
+            agents.push(&waiter.agent);
+        }
+    }
+    let asks = agents.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+    let verb = if names.len() == 1 { "is" } else { "are" };
+    let asking = if asks.len() == 1 { "asks" } else { "ask" };
+    let summary = format!(
+        "{who} {verb} waiting to work in {place}. {} {asking} once before they work in a folder they haven't seen, and Loomfox never answers that question for you.",
+        join_names(&asks)
+    );
+    let reach = "Their agents may read and write files in this one folder. They never reach above it.".to_string();
+    let mut records = Vec::new();
+    if agents.iter().any(|agent| *agent != "Codex") {
+        records.push("Loomfox records it in Claude Code's own settings file, the same record its question would write. Only that one entry changes.");
+    }
+    if agents.contains(&"Codex") {
+        records.push("Codex gets the same answer as a launch flag for this folder. Nothing is written to its settings.");
+    }
+    let again = if channel.is_some() { format!("{who} start again at once and answer your message.") } else { format!("{who}'s runs start at once.") };
+    let mut on_approval = vec![reach];
+    on_approval.extend(records.into_iter().map(str::to_string));
+    on_approval.push(again);
+    (
+        format!("Let your bots work in {folder}"),
+        summary,
+        on_approval.join("\n"),
+        "Their agents ask once before they work in a folder they haven't been told to trust. Loomfox never answers that for you, so the bots wait until you allow it here.".to_string(),
+    )
+}
+
 /// Files that `new.ask.fox`'s agent asks you to trust `new.ask.target`, as a Needs you item: one
-/// per bot and folder (per bot and project for a project run). When there is one already (open,
-/// or set aside with Not now), it is kept as it is, with what it is for brought up to date, and
-/// returned.
+/// per folder, naming every bot that waits on it (per bot and project for a project run). When
+/// there is one already (open, or set aside with Not now), it is kept as it is, with who waits and
+/// what it is for brought up to date, and returned.
 pub fn ask_folder(company: &Path, new: &NewAccessRequest) -> Result<Approval, String> {
+    merge_folder_asks(company);
     let mut ask = new.ask.clone();
     ask.kind = AccessKind::FolderTrust;
     let name = &new.name;
@@ -864,57 +1006,155 @@ pub fn ask_folder(company: &Path, new: &NewAccessRequest) -> Result<Approval, St
     if ask.why.is_empty() {
         ask.why = if in_channel { format!("Your message to {name} is waiting") } else { format!("{name}'s run in {} is held", ask.place) };
     }
-    if let Some(item) = open_folder_ask(company, &ask.fox, ask.project.as_deref(), &ask.target) {
-        if item.access.as_ref() == Some(&ask) {
+    let found = match ask.project.as_deref() {
+        Some(project) => open_folder_ask(company, &ask.fox, Some(project), &ask.target),
+        None => open_folder_group(company, &ask.target),
+    };
+    if let Some(item) = found {
+        let old = item.access.clone().unwrap_or_default();
+        if ask.project.is_some() {
+            if old == ask {
+                return Ok(item);
+            }
+            ask.post = ask.post.or(old.post);
+            ask.thread = ask.thread.or(old.thread);
+            ask.session = ask.session.or(old.session);
+            ask.task = ask.task.or(old.task);
+            ask.prompt = ask.prompt.or(old.prompt);
+            return update(&item, |meta| {
+                meta.access = Some(ask);
+                if meta.channel.is_none() {
+                    meta.channel = new.channel.clone();
+                }
+            });
+        }
+        // One folder, one item: this bot waits on it too, for its newer post.
+        let mut group = old.clone();
+        let mut waiters = old.waiters();
+        let joined = match waiters.iter_mut().find(|waiter| waiter.fox == ask.fox) {
+            Some(waiter) => {
+                waiter.agent = agent;
+                waiter.post = ask.post.clone().or(waiter.post.take());
+                waiter.thread = ask.thread.clone().or(waiter.thread.take());
+                waiter.session = ask.session.clone().or(waiter.session.take());
+                false
+            },
+            None => {
+                waiters.push(Waiter { fox: ask.fox.clone(), agent, post: ask.post.clone(), thread: ask.thread.clone(), session: ask.session.clone() });
+                true
+            },
+        };
+        group.set_waiters(waiters);
+        group.task = group.task.or(ask.task);
+        group.prompt = group.prompt.or(ask.prompt);
+        let names: Vec<String> = group.waiters().iter().map(|waiter| if waiter.fox == ask.fox { name.clone() } else { bot_name(company, &waiter.fox) }).collect();
+        let channel = item.channel.clone().or(new.channel.clone());
+        refresh_group(&mut group, &names, channel.as_deref());
+        if group == old && !joined {
             return Ok(item);
         }
-        let old = item.access.clone().unwrap_or_default();
-        ask.post = ask.post.or(old.post);
-        ask.thread = ask.thread.or(old.thread);
-        ask.session = ask.session.or(old.session);
-        ask.task = ask.task.or(old.task);
-        ask.prompt = ask.prompt.or(old.prompt);
         return update(&item, |meta| {
-            meta.access = Some(ask);
+            apply_copy(meta, &group, &names, channel.as_deref());
+            meta.access = Some(group);
             if meta.channel.is_none() {
-                meta.channel = new.channel.clone();
+                meta.channel = channel.clone();
+            }
+            // Another bot waiting is news: it is in Needs you again.
+            if joined && meta.status == Status::Declined {
+                meta.status = Status::Pending;
+                meta.decision_note = None;
+                meta.decided_at = None;
             }
         });
     }
-    let place = &ask.place;
-    let summary = if let Some(channel) = new.channel.as_ref().filter(|_| in_channel) {
-        format!(
-            "You asked {name} something in #{channel}. {agent} asks once before it works in a folder it hasn't seen, and Loomfox never answers that question for you."
-        )
-    } else {
-        format!(
-            "{name} was starting work in {place}. {agent} asks once before it works in a folder it hasn't seen, and Loomfox never answers that question for you."
-        )
-    };
-    let reach = if ask.project.is_some() {
-        format!("{agent} may read and write files in {place}'s folders when {name} works there. It never reaches above them.")
-    } else {
-        format!("{agent} may read and write files in this one folder when {name} works here. It never reaches above it.")
-    };
-    let record = if agent == "Codex" {
-        "Codex gets the same answer as a launch flag for this folder. Nothing is written to its settings.".to_string()
-    } else {
-        format!("Loomfox records it in {agent}'s own settings file, the same record its question would write. Only that one entry changes.")
-    };
-    let again = if in_channel { format!("{name} starts again at once and answers your message.") } else { format!("{name}'s run starts at once.") };
+    let (title, summary, on_approval, risks) = folder_copy(std::slice::from_ref(name), &ask, new.channel.as_deref());
     create(company, &NewApproval {
         kind: Kind::Access,
-        title: format!("{name}'s {agent} wants to work in the {place} folder"),
+        title,
         summary,
-        on_approval: [reach, record, again].join("\n"),
-        risks: format!(
-            "{agent} asks once before it works in a folder it hasn't been told to trust. Loomfox never answers that for you, so the bot waits until you allow it here."
-        ),
+        on_approval,
+        risks,
         requested_by: ask.fox.clone(),
         channel: new.channel.clone(),
         access: Some(ask),
         ..NewApproval::default()
     })
+}
+
+/// What a group says about who waits ("Nadia and Theo are waiting"), kept in `why`.
+fn refresh_group(group: &mut AccessRequest, names: &[String], channel: Option<&str>) {
+    group.why = match (names, channel) {
+        ([one], Some(_)) => format!("Your message to {one} is waiting"),
+        ([one], None) => format!("{one}'s run in {} is held", group.place),
+        (many, _) => format!("{} are waiting", join_names(many)),
+    };
+}
+
+fn apply_copy(meta: &mut Meta, group: &AccessRequest, names: &[String], channel: Option<&str>) {
+    let (title, summary, on_approval, risks) = folder_copy(names, group, channel);
+    meta.title = title;
+    meta.summary = summary;
+    meta.on_approval = on_approval;
+    meta.risks = risks;
+    meta.requested_by = group.fox.clone();
+}
+
+/// Open folder requests that wait on one folder, one per bot (how they were made before one item
+/// asked for the whole folder), become one: the oldest keeps every waiting bot, the others are
+/// closed with "Merged into n". Safe to run again; reading the list never calls it.
+pub fn merge_folder_asks(company: &Path) {
+    let mut open: Vec<Approval> = list(company).into_iter().filter(is_open_folder_ask).filter(|item| item.access.as_ref().is_some_and(|ask| ask.project.is_none())).collect();
+    open.sort_by_key(|item| item.n);
+    let mut done: Vec<usize> = Vec::new();
+    for ix in 0..open.len() {
+        if done.contains(&ix) {
+            continue;
+        }
+        let target = open[ix].access.as_ref().map(|ask| ask.target.clone()).unwrap_or_default();
+        let same: Vec<usize> = (ix + 1..open.len()).filter(|other| !done.contains(other) && open[*other].access.as_ref().is_some_and(|ask| same_folder(&ask.target, &target))).collect();
+        if same.is_empty() {
+            continue;
+        }
+        let keep = &open[ix];
+        let mut group = keep.access.clone().unwrap_or_default();
+        let mut waiters = group.waiters();
+        let mut pending = keep.status == Status::Pending;
+        for other in &same {
+            let item = &open[*other];
+            pending |= item.status == Status::Pending;
+            for waiter in item.access.as_ref().map(AccessRequest::waiters).unwrap_or_default() {
+                if !waiters.iter().any(|have| have.fox == waiter.fox) {
+                    waiters.push(waiter);
+                }
+            }
+        }
+        group.set_waiters(waiters);
+        let names: Vec<String> = group.waiters().iter().map(|waiter| bot_name(company, &waiter.fox)).collect();
+        let channel = keep.channel.clone();
+        refresh_group(&mut group, &names, channel.as_deref());
+        let merged = update(keep, |meta| {
+            apply_copy(meta, &group, &names, channel.as_deref());
+            meta.access = Some(group);
+            if pending && meta.status != Status::Pending {
+                meta.status = Status::Pending;
+                meta.decision_note = None;
+                meta.decided_at = None;
+            }
+        });
+        if merged.is_err() {
+            continue;
+        }
+        let n = keep.n;
+        for other in same {
+            let _ = update(&open[other], |meta| {
+                meta.status = Status::Declined;
+                meta.decision_note = Some(format!("{MERGED}{n}"));
+                meta.decided_at.get_or_insert_with(time::now);
+                meta.snoozed_until = None;
+            });
+            done.push(other);
+        }
+    }
 }
 
 /// You allowed project `project` for `fox`: its folder-trust requests for that project are
@@ -940,10 +1180,47 @@ fn approve_where(company: &Path, matches: impl Fn(&AccessRequest) -> bool) -> Ve
     open
 }
 
-/// You allowed `path` for `fox` (or, with `fox` None, for every bot): their folder-trust
-/// requests for it are approved. Returns the ones that were open (or set aside), as they were.
+/// You allowed `path` for `fox` (or, with `fox` None, for every bot): the folder-trust requests
+/// for it are approved. For one bot, it stops waiting on a request that several wait on, and the
+/// request is approved once nobody waits on it. Returns the ones that were open (or set aside),
+/// as they were.
 pub fn folder_allowed(company: &Path, fox: Option<&str>, path: &str) -> Vec<Approval> {
-    approve_where(company, |ask| ask.project.is_none() && fox.is_none_or(|fox| ask.fox == fox) && same_folder(&ask.target, path))
+    let Some(fox) = fox else {
+        return approve_where(company, |ask| ask.project.is_none() && same_folder(&ask.target, path));
+    };
+    let mut released = Vec::new();
+    for item in list(company).into_iter().filter(is_open_folder_ask) {
+        let Some(ask) = item.access.as_ref().filter(|ask| ask.project.is_none() && same_folder(&ask.target, path)) else { continue };
+        let mut waiters = ask.waiters();
+        if !waiters.iter().any(|waiter| waiter.fox == fox) {
+            continue;
+        }
+        waiters.retain(|waiter| waiter.fox != fox);
+        released.push(item.clone());
+        if waiters.is_empty() {
+            let _ = update(&item, |meta| {
+                meta.status = Status::Approved;
+                meta.decided_at = Some(time::now());
+                meta.snoozed_until = None;
+                meta.decision_note = None;
+            });
+        } else {
+            let _ = reword_waiters(company, &item, waiters);
+        }
+    }
+    released
+}
+
+/// `item` for the bots in `waiters` only, worded for them.
+fn reword_waiters(company: &Path, item: &Approval, waiters: Vec<Waiter>) -> Result<Approval, String> {
+    let mut group = item.access.clone().unwrap_or_default();
+    group.set_waiters(waiters);
+    let names: Vec<String> = group.waiters().iter().map(|waiter| bot_name(company, &waiter.fox)).collect();
+    refresh_group(&mut group, &names, item.channel.as_deref());
+    update(item, |meta| {
+        apply_copy(meta, &group, &names, item.channel.as_deref());
+        meta.access = Some(group);
+    })
 }
 
 /// Not now on an access request: it leaves Needs you and stays set aside (the bot waits for
@@ -964,15 +1241,24 @@ pub fn access_not_now(approval: &Approval) -> Result<Approval, String> {
 /// The note on an access request set aside with Not now.
 pub const NOT_NOW: &str = "Not now";
 
-/// Bot `fox` was removed: its access requests that wait are closed.
+/// Bot `fox` was removed: it stops waiting on access requests, and the ones nobody else waits
+/// on are closed.
 pub fn drop_access_requests(company: &Path, fox: &str) {
-    for item in list(company) {
-        if item.kind == Kind::Access && item.status != Status::Approved && item.access.as_ref().is_some_and(|ask| ask.fox == fox) {
+    for item in list(company).into_iter().filter(|item| item.kind == Kind::Access && item.status != Status::Approved) {
+        let Some(ask) = &item.access else { continue };
+        let mut waiters = ask.waiters();
+        if !waiters.iter().any(|waiter| waiter.fox == fox) {
+            continue;
+        }
+        waiters.retain(|waiter| waiter.fox != fox);
+        if waiters.is_empty() || ask.project.is_some() {
             let _ = update(&item, |meta| {
                 meta.status = Status::Declined;
                 meta.decision_note = Some("The bot was removed.".into());
                 meta.decided_at.get_or_insert_with(time::now);
             });
+        } else {
+            let _ = reword_waiters(company, &item, waiters);
         }
     }
 }
@@ -1182,6 +1468,14 @@ pub fn edit_hire(approval: &Approval, hire: Hire) -> Result<Approval, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_folder_card_names_who_and_which_folder() {
+        let names = |list: &[&str]| list.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+        assert_eq!(folder_card_title(&names(&["Nadia"]), "#contribution"), "Let Nadia work in #contribution's folder");
+        assert_eq!(folder_card_title(&names(&["Nadia", "Reed", "Theo"]), "#contribution"), "Let Nadia, Reed and Theo work in #contribution's folder");
+        assert_eq!(folder_card_title(&names(&["Theo"]), "forge"), "Let Theo work in the forge folder");
+    }
+
     use super::*;
 
     fn folder(fox: &str, path: &str, post: &str) -> NewAccessRequest {
@@ -1218,10 +1512,11 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].access.as_ref().and_then(|ask| ask.post.as_deref()), Some("p2"));
         assert!(listed[0].waiting(time::now_secs()));
-        // Another bot, or another folder: an item of its own.
-        ask_folder(company, &folder("nadia", path, "p2")).unwrap();
+        // Another folder: an item of its own. Another bot on the same folder: the same item.
+        let shared = ask_folder(company, &folder("nadia", path, "p2")).unwrap();
+        assert_eq!(shared.n, made.n);
         ask_folder(company, &folder("mira", "/tmp/co/channels/later", "p3")).unwrap();
-        assert_eq!(list(company).len(), 3);
+        assert_eq!(list(company).len(), 2);
         // Deciding it the way other approvals are decided is refused: Allow or Not now.
         assert!(decide(company, &made, Status::Approved, None, None).is_err());
         // Not now: out of Needs you, and asking again doesn't bring it back.
@@ -1230,7 +1525,7 @@ mod tests {
         assert_eq!(ask_folder(company, &folder("mira", path, "p4")).unwrap().n, made.n);
         assert_eq!(get(company, &made.n.to_string()).unwrap().status, Status::Declined);
         // Allowed (here or in the channel): approved, and a later ask is a new item.
-        let allowed = folder_allowed(company, Some("mira"), path);
+        let allowed = folder_allowed(company, None, path);
         assert_eq!(allowed.iter().map(|item| item.n).collect::<Vec<_>>(), [made.n]);
         assert_eq!(get(company, &made.n.to_string()).unwrap().status, Status::Approved);
         assert!(folder_ask(company, "mira", path).is_none());
@@ -1241,6 +1536,124 @@ mod tests {
         // The other kinds are model only for now: not raised.
         let command = AccessRequest { kind: AccessKind::Command, fox: "mira".into(), target: "git push".into(), ..AccessRequest::default() };
         assert!(create(company, &NewApproval { kind: Kind::Access, title: "x".into(), access: Some(command), ..NewApproval::default() }).is_err());
+    }
+
+    fn waiting(item: &Approval) -> Vec<String> {
+        item.access.as_ref().map(|ask| ask.waiters().into_iter().map(|waiter| waiter.fox).collect()).unwrap_or_default()
+    }
+
+    #[test]
+    fn bots_waiting_on_one_folder_share_one_item_that_names_them_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let company = dir.path();
+        let path = "/tmp/co/channels/contribution";
+        let first = ask_folder(company, &folder("mira", path, "p1")).unwrap();
+        assert_eq!(first.title, "Mira's Claude Code wants to work in the #contribution folder");
+        let mut nadia = folder("nadia", path, "p2");
+        nadia.name = "Nadia".into();
+        let mut reed = folder("reed", path, "p3");
+        reed.name = "Reed".into();
+        reed.ask.agent = "Codex".into();
+        ask_folder(company, &nadia).unwrap();
+        let item = ask_folder(company, &reed).unwrap();
+        assert_eq!(item.n, first.n);
+        assert_eq!(list(company).len(), 1);
+        assert_eq!(item.title, "Let your bots work in #contribution's folder");
+        assert_eq!(waiting(&item), ["mira", "nadia", "reed"]);
+        let ask = item.access.unwrap();
+        assert_eq!(ask.why, "Mira, Nadia and Reed are waiting");
+        assert_eq!(ask.waiters()[2].post.as_deref(), Some("p3"));
+        assert_eq!(ask.waiters()[2].agent, "Codex");
+        assert!(item.summary.contains("Claude Code and Codex ask once"), "{}", item.summary);
+        // Asking again for the same bot keeps its place and brings up its newer post.
+        let again = ask_folder(company, &folder("nadia", path, "p9")).unwrap();
+        assert_eq!(waiting(&again), ["mira", "nadia", "reed"]);
+        assert_eq!(again.access.unwrap().waiters()[1].post.as_deref(), Some("p9"));
+    }
+
+    #[test]
+    fn a_bot_joining_a_request_set_aside_brings_it_back_to_needs_you() {
+        let dir = tempfile::tempdir().unwrap();
+        let company = dir.path();
+        let path = "/tmp/co/channels/contribution";
+        let made = ask_folder(company, &folder("mira", path, "p1")).unwrap();
+        access_not_now(&made).unwrap();
+        ask_folder(company, &folder("mira", path, "p2")).unwrap();
+        assert_eq!(get(company, &made.n.to_string()).unwrap().status, Status::Declined);
+        ask_folder(company, &folder("nadia", path, "p3")).unwrap();
+        let back = get(company, &made.n.to_string()).unwrap();
+        assert_eq!((back.status, waiting(&back)), (Status::Pending, vec!["mira".to_string(), "nadia".to_string()]));
+    }
+
+    #[test]
+    fn allowing_one_bot_leaves_the_others_waiting_and_the_last_one_approves() {
+        let dir = tempfile::tempdir().unwrap();
+        let company = dir.path();
+        let path = "/tmp/co/channels/contribution";
+        let made = ask_folder(company, &folder("mira", path, "p1")).unwrap();
+        ask_folder(company, &folder("nadia", path, "p2")).unwrap();
+        ask_folder(company, &folder("reed", path, "p3")).unwrap();
+        // The first bot goes: the item now names the two that are left, with the first of them its own.
+        folder_allowed(company, Some("mira"), path);
+        let left = get(company, &made.n.to_string()).unwrap();
+        assert_eq!((left.status, waiting(&left), left.requested_by.as_str()), (Status::Pending, vec!["nadia".to_string(), "reed".to_string()], "nadia"));
+        assert_eq!(left.title, "Let your bots work in #contribution's folder");
+        assert_eq!(left.access.as_ref().unwrap().post.as_deref(), Some("p2"));
+        // A removed bot stops waiting too; the one left is asked about alone.
+        drop_access_requests(company, "nadia");
+        let one = get(company, &made.n.to_string()).unwrap();
+        assert_eq!((one.status, waiting(&one)), (Status::Pending, vec!["reed".to_string()]));
+        assert!(one.title.contains("Reed") && one.title.ends_with("wants to work in the #contribution folder"), "{}", one.title);
+        folder_allowed(company, Some("reed"), path);
+        assert_eq!(get(company, &made.n.to_string()).unwrap().status, Status::Approved);
+    }
+
+    #[test]
+    fn requests_made_one_per_bot_are_merged_into_the_oldest() {
+        let dir = tempfile::tempdir().unwrap();
+        let company = dir.path();
+        let path = "/tmp/co/channels/contribution";
+        // As they were filed before: one item per bot, made without grouping.
+        let separate = |fox: &str, post: &str| {
+            let new = folder(fox, path, post);
+            let mut ask = new.ask.clone();
+            ask.kind = AccessKind::FolderTrust;
+            ask.place = "#contribution".into();
+            create(company, &NewApproval {
+                kind: Kind::Access,
+                title: format!("{fox} wants to work in the #contribution folder"),
+                requested_by: fox.into(),
+                channel: new.channel.clone(),
+                access: Some(ask),
+                ..NewApproval::default()
+            })
+            .unwrap()
+        };
+        let a = separate("mira", "p1");
+        let b = separate("nadia", "p2");
+        let c = separate("reed", "p3");
+        let other = separate("theo", "p4");
+        access_not_now(&c).unwrap();
+        let mut elsewhere = folder("theo", "/tmp/co/channels/later", "p5");
+        elsewhere.ask.place = "#later".into();
+        ask_folder(company, &elsewhere).unwrap();
+        merge_folder_asks(company);
+        let kept = get(company, &a.n.to_string()).unwrap();
+        assert_eq!((kept.status, waiting(&kept)), (Status::Pending, ["mira", "nadia", "reed", "theo"].map(String::from).to_vec()));
+        assert_eq!(kept.title, "Let your bots work in #contribution's folder");
+        for gone in [&b, &c, &other] {
+            let item = get(company, &gone.n.to_string()).unwrap();
+            assert_eq!((item.status, item.decision_note), (Status::Declined, Some(format!("Merged into {}", a.n))));
+        }
+        // A merged request is not asked about again: the next ask joins the one that is open.
+        let joined = ask_folder(company, &folder("mira", path, "p6")).unwrap();
+        assert_eq!(joined.n, a.n);
+        // Again changes nothing.
+        let before = list(company);
+        merge_folder_asks(company);
+        assert_eq!(list(company), before);
+        // The other folder's request is untouched.
+        assert_eq!(list(company).into_iter().filter(|item| item.status == Status::Pending).count(), 2);
     }
 
     #[test]

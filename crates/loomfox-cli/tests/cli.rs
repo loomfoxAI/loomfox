@@ -277,7 +277,7 @@ fn agent_context_is_json_covering_every_command() {
     ] {
         assert!(commands.contains(&format!("loomfox {expected}").as_str()), "agent-context lacks {expected}");
     }
-    assert_eq!(commands.len(), 93, "a command was added: list it above too");
+    assert_eq!(commands.len(), 94, "a command was added: list it above too");
     let merge = context["commands"].as_array().unwrap().iter().find(|c| c["command"] == "loomfox task merge").unwrap();
     assert!(merge["args"].as_array().unwrap().iter().any(|arg| arg["long"] == "--commit-all"));
     assert!(context["global_options"].as_array().unwrap().iter().any(|arg| arg["long"] == "--json"));
@@ -1402,30 +1402,32 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$HOME/typed-$LOOMFOX_FOX";
     assert!(notes[0]["text"].as_str().unwrap().starts_with("Kit Tanaka, Ren and Sora need your OK to work in #contribution's folder"), "{notes:?}");
     assert!(std::fs::read_dir(&env.home).unwrap().flatten().all(|entry| !entry.file_name().to_string_lossy().contains('-')), "nothing started");
     assert_eq!(std::fs::read_to_string(&claude_json).unwrap(), original);
-    // Each of them is one Folder access item in Needs you, with the folder, the agent and the
-    // post; posting again doesn't make a second one, and it now names the newer post.
+    // They are one Folder access item in Needs you, with the folder and each bot's agent and
+    // post; posting again doesn't make another, and it now names the newer post.
     let folder_items = || -> Vec<Value> {
         env.json(&["approval", "list", "--all"]).as_array().unwrap().iter().filter(|item| item["kind"] == "access").cloned().collect()
     };
+    let waiting_bots = |item: &Value| -> Vec<String> { item["access"]["waiting"].as_array().unwrap().iter().map(|waiter| waiter["fox"].as_str().unwrap().to_string()).collect() };
     let asked = folder_items();
-    assert_eq!(asked.len(), 3, "{asked:?}");
-    assert!(asked.iter().all(|item| item["status"] == "pending" && item["access"]["agent"] == "Claude Code"), "{asked:?}");
-    assert!(asked.iter().all(|item| item["access"]["target"].as_str().is_some_and(|path| path.ends_with("channels/contribution"))), "{asked:?}");
-    assert!(asked.iter().any(|item| item["title"] == "Ren's Claude Code wants to work in the #contribution folder"), "{asked:?}");
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!(waiting_bots(&asked[0]), ["kit", "ren", "sora"], "{asked:?}");
+    assert!(asked[0]["status"] == "pending" && asked[0]["access"]["agent"] == "Claude Code", "{asked:?}");
+    assert!(asked[0]["access"]["target"].as_str().is_some_and(|path| path.ends_with("channels/contribution")), "{asked:?}");
+    assert_eq!(asked[0]["title"], "Let your bots work in #contribution's folder", "{asked:?}");
     let again = env.json(&["channel", "post", "contribution", "--body", "anyone?"]);
     let again_id = again["post"]["id"].as_str().unwrap().to_string();
     let asked = folder_items();
-    assert_eq!(asked.len(), 3, "one per bot and folder: {asked:?}");
-    assert!(asked.iter().all(|item| item["access"]["post"] == again_id.as_str()), "{asked:?}");
-    // Not now on Sora's: out of Needs you, still not allowed; a bot can't answer it.
-    let sora = asked.iter().find(|item| item["requested_by"] == "sora").unwrap()["number"].to_string();
-    let refused = env.cmd(&["approval", "approve", &sora]).env("LOOMFOX_SESSION", env.home.join("nowhere.jsonl")).output().unwrap();
+    assert_eq!(asked.len(), 1, "one per folder: {asked:?}");
+    assert!(asked[0]["access"]["waiting"].as_array().unwrap().iter().all(|waiter| waiter["post"] == again_id.as_str()), "{asked:?}");
+    // Not now: out of Needs you, still not allowed; a bot can't answer it.
+    let number = asked[0]["number"].to_string();
+    let refused = env.cmd(&["approval", "approve", &number]).env("LOOMFOX_SESSION", env.home.join("nowhere.jsonl")).output().unwrap();
     assert!(!refused.status.success(), "a bot allowed its own folder");
-    env.ok(&["approval", "decline", &sora]);
+    env.ok(&["approval", "decline", &number]);
     let waiting: Vec<Value> = env.json(&["approval", "list"]).as_array().unwrap().iter().filter(|item| item["kind"] == "access").cloned().collect();
-    assert_eq!(waiting.len(), 2, "{waiting:?}");
+    assert_eq!(waiting.len(), 0, "{waiting:?}");
     env.json(&["channel", "post", "contribution", "--body", "still there?"]);
-    assert_eq!(folder_items().len(), 3, "set aside stays set aside");
+    assert_eq!(folder_items().len(), 1, "set aside stays set aside");
 
     // A bot can't give itself the OK, nor hire with it.
     let session = env.home.join("agent-session.jsonl");
@@ -1516,6 +1518,46 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$HOME/typed-$LOOMFOX_FOX";
     assert_eq!(trusted["projects"][later_key.as_str()]["hasTrustDialogAccepted"], true, "{trusted}");
     let runs = env.json(&["dispatch", "list"])["dispatches"].as_array().unwrap().clone();
     assert!(runs.iter().filter(|run| run["worker"] == "nadia").count() >= 2, "{runs:?}");
+
+    // Allow let in the bots that waited, nobody else: the company's "every bot" is not set.
+    let company_toml = || std::fs::read_to_string(env.company().join("company.toml")).unwrap_or_default();
+    assert!(!company_toml().contains("trust_all_folders"), "{}", company_toml());
+    assert!(!std::fs::read_to_string(env.company().join("foxes/nadia/fox.toml")).unwrap().contains("trust_all_granted"));
+    // `--everyone` is the wider choice, and `revoke-folders` takes it back; a bot you let in on
+    // its own keeps its grant.
+    let last = env.company().join("channels/last");
+    std::fs::create_dir_all(&last).unwrap();
+    std::fs::write(last.join("channel.toml"), "name = \"last\"\nmembers = []\n").unwrap();
+    let late = env.company().join("foxes/late");
+    std::fs::create_dir_all(&late).unwrap();
+    std::fs::write(late.join("fox.toml"), "name = \"Late\"\nreports_to = \"GOD\"\n").unwrap();
+    env.json(&["channel", "post", "last", "--body", "@late a look?"]);
+    let ask = folder_items().into_iter().find(|item| item["status"] == "pending" && item["requested_by"] == "late").unwrap_or_else(|| panic!("{:?}", folder_items()));
+    let wide = env.json(&["approval", "approve", &ask["number"].to_string(), "--everyone"]);
+    assert_eq!(wide["status"], "approved", "{wide}");
+    assert!(company_toml().contains("trust_all_folders = true"), "{}", company_toml());
+    let late_toml = || std::fs::read_to_string(late.join("fox.toml")).unwrap();
+    assert!(late_toml().contains("trust_folders = true"), "{}", late_toml());
+    let last_key = last.canonicalize().unwrap().to_string_lossy().into_owned();
+    let trusts = |key: &str| -> bool {
+        let json: Value = serde_json::from_str(&std::fs::read_to_string(&claude_json).unwrap()).unwrap();
+        json["projects"][key]["hasTrustDialogAccepted"] == true
+    };
+    assert!(trusts(&last_key), "Allow wrote Claude Code's trust of the folder");
+    let back = env.json(&["approval", "revoke-folders"]);
+    assert!(back["revoked"].as_array().unwrap().iter().any(|id| id == "late"), "{back}");
+    // Mira, hired with her own grant, still stands on the entry Loomfox wrote, so it stays; the
+    // core tests cover the entry going when no bot's grant is left under it.
+    assert!(trusts(&last_key), "an entry a bot with its own grant stands on stays");
+    assert!(back["folders"].as_array().unwrap().is_empty(), "{back}");
+    let said = env.ok(&["approval", "revoke-folders"]);
+    assert!(said.contains("Nothing was granted to every bot"), "{said}");
+    assert!(!company_toml().contains("trust_all"), "{}", company_toml());
+    assert!(!late_toml().contains("trust_folders"), "{}", late_toml());
+    assert!(std::fs::read_to_string(env.company().join("foxes/mira/fox.toml")).unwrap().contains("trust_folders = true"));
+    // Only you: an agent can't take it back.
+    let refused = env.cmd(&["approval", "revoke-folders"]).env("LOOMFOX_SESSION", env.home.join("nowhere.jsonl")).output().unwrap();
+    assert_eq!(refused.status.code(), Some(3));
 }
 
 #[cfg(unix)]

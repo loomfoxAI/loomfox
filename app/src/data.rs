@@ -771,7 +771,8 @@ pub fn trash_for_discovery() -> Option<PathBuf> {
 
 /// What an older Loomfox left for this one to finish, once, at start (never on a reload, which
 /// only reads): untouched old "discovery" projects go to the Trash, a company made before
-/// Channels gets its goal's channel, tasks from before short ids get one. Every globe under
+/// Channels gets its goal's channel, tasks from before short ids get one, folder requests made
+/// one per bot become one per folder. Every globe under
 /// `root`. Running it again changes nothing.
 pub fn migrate(root: Option<&std::path::Path>) {
     let Some(loomfox) = root.and_then(|root| Loomfox::open(root).ok()) else { return };
@@ -782,6 +783,7 @@ pub fn migrate(root: Option<&std::path::Path>) {
                 let _ = loomfox_core::project::retire_discovery(&company.path, trash);
             }
             let _ = loomfox_core::channel::ensure_first(&company.path);
+            loomfox_core::approval::merge_folder_asks(&company.path);
             for project in company.projects() {
                 task::backfill_ids(&project);
             }
@@ -791,6 +793,7 @@ pub fn migrate(root: Option<&std::path::Path>) {
 
 fn company(globe: &Globe, company: loomfox_core::Company) -> CompanyView {
     let channels = loomfox_core::channel::list(&company.path);
+    let everyone_trusted = loomfox_core::folder_trust::everyone_trusted(&company.path);
     let arrivals = loomfox_core::unread::arrivals(&company);
     let all = company.foxes();
     let lines = loomfox_core::org::lines(&all);
@@ -816,7 +819,7 @@ fn company(globe: &Globe, company: loomfox_core::Company) -> CompanyView {
                 connectors: fox.connectors.clone(),
                 paused_reason: fox.paused_reason.clone(),
                 kept_paused: fox.kept_paused,
-                trust_folders: fox.trust_folders,
+                trust_folders: fox.trust_folders || everyone_trusted,
                 agent: fox.agent.clone(),
                 // Exactly what its sessions get (see loomfox_core::session_skills).
                 skills: loomfox_core::session_skills::usable(scope.skills()).into_iter().map(|skill| (skill.name, skill.level)).collect(),

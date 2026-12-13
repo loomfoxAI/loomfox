@@ -4711,13 +4711,15 @@ pub(in crate::shell) fn answers_line_in(company: &CompanyView, channel: &str, an
                     item.kind == loomfox_core::approval::Kind::Access
                         && item.status != loomfox_core::approval::Status::Approved
                         && item.channel.as_deref() == Some(channel)
-                        && item.access.as_ref().is_some_and(|ask| ask.fox == **id)
+                        && item.access.as_ref().is_some_and(|ask| ask.waiters().iter().any(|waiter| waiter.fox == **id))
                 })
         })
         .map(|id| company.profile(id).map(|fox| fox.name.clone()).unwrap_or_else(|| id.clone()))
         .collect();
     match waiting.as_slice() {
         [] => line,
+        // Everyone who answers waits: the names are in the line already.
+        all if all.len() > 1 && all.len() == ids.len() => format!("{line} · all are waiting for folder access"),
         [one] => format!("{line} · {one} is waiting for folder access"),
         [rest @ .., last] => format!("{line} · {} and {last} are waiting for folder access", rest.join(", ")),
     }

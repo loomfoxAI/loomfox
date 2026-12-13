@@ -16,6 +16,8 @@
 
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
 use crate::platform::RealPath;
 
 /// The key in a project's entry that records Claude Code's trust.
@@ -92,6 +94,115 @@ pub fn trust_claude(file: &Path, dir: &Path) -> Result<Trusted, String> {
     Ok(Trusted::Written)
 }
 
+/// What Loomfox wrote into Claude Code's file, kept in the company's folder so a revoke takes
+/// back exactly that and never an entry you made yourself.
+const LEDGER: &str = "folder-trust.json";
+
+/// The scope of the entries written for the company's channel folders (the other scopes are
+/// project runs, which a revoke of channel folders leaves alone).
+pub const CHANNELS: &str = "channels";
+
+/// One entry Loomfox added to Claude Code's file: the agent, the folder (as Claude Code keys
+/// it), what it was for, the bots whose grant it stands on, and when.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Written {
+    pub agent: String,
+    pub folder: String,
+    pub scope: String,
+    pub bots: Vec<String>,
+    pub at: String,
+}
+
+fn read_ledger(company: &Path) -> Vec<Written> {
+    crate::read_regular(&company.join(LEDGER)).and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
+}
+
+fn write_ledger(company: &Path, entries: &[Written]) -> Result<(), String> {
+    let path = company.join(LEDGER);
+    if entries.is_empty() {
+        return match std::fs::remove_file(&path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(format!("{}: {error}", path.display())),
+            _ => Ok(()),
+        };
+    }
+    let text = serde_json::to_string_pretty(entries).map_err(|error| error.to_string())?;
+    crate::write_atomic(&path, format!("{text}\n").as_bytes()).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+/// What Loomfox has written into Claude Code's file for this company.
+pub fn written(company: &Path) -> Vec<Written> {
+    read_ledger(company)
+}
+
+/// Whether Loomfox itself wrote Claude Code's trust of `dir`, as against you trusting it in
+/// Claude Code yourself.
+pub fn loomfox_wrote(company: &Path, dir: &Path) -> bool {
+    let key = key_of(dir);
+    read_ledger(company).iter().any(|entry| entry.folder == key)
+}
+
+/// [`trust_claude`] for `bots`, which is kept: an entry Loomfox adds is recorded (agent, folder,
+/// bots, time), and a later bot standing on the same entry is added to it. An entry that was
+/// there already, which you made, is never recorded.
+pub fn trust_claude_for(company: &Path, bots: &[String], scope: &str, file: &Path, dir: &Path) -> Result<Trusted, String> {
+    let done = trust_claude(file, dir)?;
+    if done == Trusted::NoClaude {
+        return Ok(done);
+    }
+    let key = key_of(dir);
+    let mut entries = read_ledger(company);
+    let at = entries.iter().position(|entry| entry.folder == key && entry.scope == scope);
+    if at.is_none() && done == Trusted::Already {
+        return Ok(done);
+    }
+    let before = entries.clone();
+    let at = at.unwrap_or_else(|| {
+        entries.push(Written { agent: "claude".into(), folder: key, scope: scope.into(), bots: Vec::new(), at: crate::time::now() });
+        entries.len() - 1
+    });
+    for bot in bots {
+        if !entries[at].bots.contains(bot) {
+            entries[at].bots.push(bot.clone());
+        }
+    }
+    if entries != before {
+        write_ledger(company, &entries)?;
+    }
+    Ok(done)
+}
+
+/// Takes back Claude Code's trust of `dir` in `file`: `hasTrustDialogAccepted` goes back to
+/// false (Claude Code's own state for a folder it has not been allowed in), every other byte
+/// stays, and the new file replaces the old one in one rename. False when it wasn't true.
+pub fn untrust_claude(file: &Path, dir: &Path) -> Result<bool, String> {
+    let Ok(file) = file.real_path() else { return Ok(false) };
+    let Some(text) = crate::read_regular(&file) else { return Ok(false) };
+    if !claude_trusted(&file, dir) {
+        return Ok(false);
+    }
+    let key = key_of(dir);
+    let bytes = text.as_bytes();
+    let unsafe_file = || format!("{} isn't a settings file Loomfox can change safely.", file.display());
+    let root = skip_ws(bytes, 0);
+    let found = members(bytes, root).ok_or_else(unsafe_file)?;
+    let projects = found.iter().find(|member| member.key == "projects").ok_or_else(unsafe_file)?;
+    let listed = members(bytes, projects.value).ok_or_else(unsafe_file)?;
+    let this = listed.iter().find(|member| member.key == key).ok_or_else(unsafe_file)?;
+    let fields = members(bytes, this.value).ok_or_else(unsafe_file)?;
+    let field = fields.iter().find(|member| member.key == ACCEPTED).ok_or_else(unsafe_file)?;
+    let changed = format!("{}false{}", &text[..field.value], &text[field.end..]);
+    let mut expected: serde_json::Value = serde_json::from_str(&text).map_err(|error| format!("{}: {error}", file.display()))?;
+    match expected.pointer_mut(&format!("/projects/{}/{ACCEPTED}", key.replace('~', "~0").replace('/', "~1"))) {
+        Some(value) => *value = serde_json::Value::Bool(false),
+        None => return Err(unsafe_file()),
+    }
+    if serde_json::from_str::<serde_json::Value>(&changed).ok() != Some(expected) {
+        return Err(unsafe_file());
+    }
+    crate::write_atomic(&file, changed.as_bytes()).map_err(|error| format!("{}: {error}", file.display()))?;
+    Ok(true)
+}
+
 /// The channel folders of `company`, as Claude Code would be started in them.
 fn channel_folders(company: &Path) -> Vec<PathBuf> {
     crate::channel::list(company).into_iter().map(|channel| channel.dir).collect()
@@ -103,16 +214,114 @@ fn channel_folders(company: &Path) -> Vec<PathBuf> {
 pub fn grant(company: &Path, id: &str, claude_json: &Path) -> Result<(), String> {
     crate::fox::set_trust_folders(company, id, true)?;
     for dir in channel_folders(company) {
-        trust_claude(claude_json, &dir)?;
+        trust_claude_for(company, &[id.to_string()], CHANNELS, claude_json, &dir)?;
     }
     Ok(())
+}
+
+/// `company.toml` key: you let every bot of the company, now and later, work in its channel
+/// folders (the "Every bot" choice on a folder request).
+const EVERYONE: &str = "trust_all_folders";
+
+/// Whether you let every bot of the company work in its channel folders ([`grant_everyone`]).
+pub fn everyone_trusted(company: &Path) -> bool {
+    crate::read_regular(&company.join("company.toml"))
+        .and_then(|text| text.parse::<toml::Table>().ok())
+        .and_then(|table| table.get(EVERYONE).and_then(|value| value.as_bool()))
+        .unwrap_or(false)
+}
+
+/// `company.toml` key: the bots [`grant_everyone`] gave the grant (those that had none), which
+/// [`revoke_everyone`] takes back; the ones you let in on their own keep it.
+const EVERYONE_GRANTED: &str = "trust_all_granted";
+
+/// You let every bot of the company work in its channel folders: kept in `company.toml`, so a
+/// bot hired later never asks, and each bot there is now has the grant ([`grant`]).
+pub fn grant_everyone(company: &Path, claude_json: &Path) -> Result<(), String> {
+    let view = crate::Company::open(company).ok_or("The company's folder is gone.")?;
+    let hired: Vec<_> = view.foxes().into_iter().filter(|fox| !fox.pending).collect();
+    let file = company.join("company.toml");
+    let before = crate::read_regular(&file).and_then(|text| text.parse::<toml::Table>().ok()).and_then(|table| table.get(EVERYONE_GRANTED).and_then(|value| value.as_array().cloned())).unwrap_or_default();
+    let mut given: Vec<toml::Value> = before;
+    for fox in hired.iter().filter(|fox| !fox.trust_folders) {
+        if !given.iter().any(|id| id.as_str() == Some(fox.id.as_str())) {
+            given.push(toml::Value::String(fox.id.clone()));
+        }
+    }
+    crate::fox::set_top_level_value(&file, EVERYONE_GRANTED, toml::Value::Array(given))?;
+    crate::fox::set_top_level_value(&file, EVERYONE, toml::Value::Boolean(true))?;
+    for fox in &hired {
+        grant(company, &fox.id, claude_json)?;
+    }
+    Ok(())
+}
+
+/// What a revoke took back.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Revoked {
+    /// The bots that lost their grant.
+    pub bots: Vec<String>,
+    /// The folders whose Claude Code trust Loomfox had written and took back, with the bots it
+    /// stood on.
+    pub folders: Vec<(String, Vec<String>)>,
+}
+
+/// Takes back "every bot": a bot hired later asks again, the bots [`grant_everyone`] let in lose
+/// the grant, and the Claude Code trust entries Loomfox wrote for them are taken back. An entry
+/// a bot you allowed on its own still stands on stays, and one you made yourself is never
+/// touched.
+pub fn revoke_everyone(company: &Path, claude_json: &Path) -> Result<Revoked, String> {
+    let file = company.join("company.toml");
+    let given: Vec<String> = crate::read_regular(&file)
+        .and_then(|text| text.parse::<toml::Table>().ok())
+        .and_then(|table| table.get(EVERYONE_GRANTED).and_then(|value| value.as_array().cloned()))
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|id| id.as_str().map(str::to_string))
+        .collect();
+    let was_everyone = everyone_trusted(company);
+    let mut revoked = Revoked::default();
+    for id in given {
+        if crate::fox::set_trust_folders(company, &id, false).is_ok() {
+            revoked.bots.push(id);
+        }
+    }
+    crate::fox::remove_top_level(&file, EVERYONE)?;
+    crate::fox::remove_top_level(&file, EVERYONE_GRANTED)?;
+    if !was_everyone {
+        return Ok(revoked);
+    }
+    // The bots that still hold a grant of their own keep the entries they stand on.
+    let keep: Vec<String> = crate::Company::open(company).map(|view| view.foxes().into_iter().filter(|fox| fox.trust_folders).map(|fox| fox.id).collect()).unwrap_or_default();
+    let mut left = Vec::new();
+    for mut entry in read_ledger(company) {
+        if entry.scope != CHANNELS {
+            left.push(entry);
+            continue;
+        }
+        let gone: Vec<String> = entry.bots.iter().filter(|bot| !keep.contains(bot)).cloned().collect();
+        entry.bots.retain(|bot| keep.contains(bot));
+        if !entry.bots.is_empty() {
+            left.push(entry);
+            continue;
+        }
+        // The record stays, standing on no bot: an entry of Loomfox's that Claude Code later
+        // writes back is then still known as Loomfox's, and not mistaken for one of yours.
+        if untrust_claude(claude_json, Path::new(&entry.folder))? {
+            revoked.folders.push((entry.folder.clone(), gone));
+        }
+        left.push(entry);
+    }
+    write_ledger(company, &left)?;
+    Ok(revoked)
 }
 
 /// A channel was made: when any hired bot of the company has the grant, Claude Code's trust is
 /// recorded for its folder too.
 pub fn channel_created(company: &crate::Company, channel: &crate::channel::Channel, claude_json: &Path) -> Result<(), String> {
-    if company.foxes().iter().any(|fox| fox.trust_folders && !fox.pending) {
-        trust_claude(claude_json, &channel.dir)?;
+    if everyone_trusted(&company.path) || company.foxes().iter().any(|fox| fox.trust_folders && !fox.pending) {
+        let bots: Vec<String> = company.foxes().iter().filter(|fox| !fox.pending && (fox.trust_folders || everyone_trusted(&company.path))).map(|fox| fox.id.clone()).collect();
+        trust_claude_for(&company.path, &bots, CHANNELS, claude_json, &channel.dir)?;
     }
     Ok(())
 }
@@ -319,6 +528,92 @@ mod tests {
             assert!(std::fs::symlink_metadata(&file).unwrap().file_type().is_symlink());
             assert!(claude_trusted(&real, &dir));
         }
+    }
+
+    #[test]
+    fn a_revoke_takes_back_what_loomfox_wrote_and_leaves_your_own_entries() {
+        let (tmp, file, channel) = scratch();
+        let company = tmp.path().join("co");
+        std::fs::write(company.join("company.toml"), "name = \"Co\"\n").unwrap();
+        for id in ["mira", "nadia"] {
+            let fox = company.join("foxes").join(id);
+            std::fs::create_dir_all(&fox).unwrap();
+            std::fs::write(fox.join("fox.toml"), format!("name = \"{id}\"\nreports_to = \"GOD\"\n")).unwrap();
+        }
+        // A folder you trusted in Claude Code yourself, before Loomfox wrote anything.
+        let mine = tmp.path().join("co/channels/mine");
+        std::fs::create_dir_all(&mine).unwrap();
+        let before = format!("{{\n  \"numStartups\": 3,\n  \"projects\": {{\n    {}: {{\n      \"hasTrustDialogAccepted\": true\n    }}\n  }}\n}}\n", serde_json::to_string(&key_of(&mine)).unwrap());
+        std::fs::write(&file, &before).unwrap();
+        for dir in [&channel, &mine] {
+            std::fs::write(dir.join("channel.toml"), "name = \"c\"\nmembers = []\n").unwrap();
+        }
+        grant_everyone(&company, &file).unwrap();
+        assert!(claude_trusted(&file, &channel) && claude_trusted(&file, &mine));
+        // Loomfox wrote one of them and says which, for which bots, and when; yours isn't listed.
+        let listed = written(&company);
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!((listed[0].agent.as_str(), listed[0].folder.as_str(), listed[0].scope.as_str()), ("claude", key_of(&channel).as_str(), CHANNELS));
+        assert_eq!(listed[0].bots, ["mira", "nadia"]);
+        assert!(loomfox_wrote(&company, &channel) && !loomfox_wrote(&company, &mine));
+        let revoked = revoke_everyone(&company, &file).unwrap();
+        assert_eq!(revoked.bots, ["mira", "nadia"]);
+        assert_eq!(revoked.folders, [(key_of(&channel), vec!["mira".to_string(), "nadia".to_string()])]);
+        // The entry Loomfox wrote is back to not trusted; the one you made, and every other byte, stand.
+        assert!(!claude_trusted(&file, &channel));
+        assert!(claude_trusted(&file, &mine));
+        assert_eq!(written(&company).iter().map(|entry| entry.bots.len()).collect::<Vec<_>>(), [0], "kept, standing on no bot");
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("\"numStartups\": 3") && text.contains(&serde_json::to_string(&key_of(&mine)).unwrap()), "{text}");
+    }
+
+    #[test]
+    fn a_bot_with_its_own_grant_keeps_the_entry_it_stands_on() {
+        let (tmp, file, channel) = scratch();
+        let company = tmp.path().join("co");
+        std::fs::write(company.join("company.toml"), "name = \"Co\"\n").unwrap();
+        for (id, extra) in [("mira", "trust_folders = true\n"), ("nadia", "")] {
+            let fox = company.join("foxes").join(id);
+            std::fs::create_dir_all(&fox).unwrap();
+            std::fs::write(fox.join("fox.toml"), format!("name = \"{id}\"\nreports_to = \"GOD\"\n{extra}")).unwrap();
+        }
+        std::fs::write(channel.join("channel.toml"), "name = \"c\"\nmembers = []\n").unwrap();
+        std::fs::write(&file, "{}\n").unwrap();
+        grant_everyone(&company, &file).unwrap();
+        let revoked = revoke_everyone(&company, &file).unwrap();
+        assert_eq!(revoked.bots, ["nadia"]);
+        assert!(revoked.folders.is_empty(), "{revoked:?}");
+        assert!(claude_trusted(&file, &channel));
+        assert_eq!(written(&company)[0].bots, ["mira"]);
+    }
+
+    #[test]
+    fn every_bot_is_kept_in_company_toml_and_taking_it_back_undoes_only_what_it_gave() {
+        let (tmp, file, _) = scratch();
+        let company = tmp.path().join("co");
+        std::fs::write(company.join("company.toml"), "name = \"Co\"\n").unwrap();
+        for (id, extra) in [("mira", "trust_folders = true\n"), ("nadia", "")] {
+            let fox = company.join("foxes").join(id);
+            std::fs::create_dir_all(&fox).unwrap();
+            std::fs::write(fox.join("fox.toml"), format!("name = \"{id}\"\nreports_to = \"GOD\"\n{extra}")).unwrap();
+        }
+        crate::channel::create(&company, &crate::channel::NewChannel { name: "general".into(), ..Default::default() }).unwrap();
+        std::fs::write(&file, "{}").unwrap();
+        assert!(!everyone_trusted(&company));
+        grant_everyone(&company, &file).unwrap();
+        assert!(everyone_trusted(&company));
+        let granted = |id: &str| crate::Company::open(&company).unwrap().foxes().into_iter().find(|fox| fox.id == id).unwrap().trust_folders;
+        assert!(granted("mira") && granted("nadia"));
+        // Asked again: nothing more is recorded as given.
+        grant_everyone(&company, &file).unwrap();
+        // Back: Nadia, who had none, loses it; Mira, who had it on her own, keeps it; a later bot asks again.
+        assert_eq!(revoke_everyone(&company, &file).unwrap().bots, ["nadia"]);
+        assert!(!everyone_trusted(&company));
+        assert!(granted("mira") && !granted("nadia"));
+        let text = std::fs::read_to_string(company.join("company.toml")).unwrap();
+        assert!(!text.contains("trust_all"), "{text}");
+        // Nothing to take back the second time.
+        assert_eq!(revoke_everyone(&company, &file).unwrap(), Revoked::default());
     }
 
     #[test]

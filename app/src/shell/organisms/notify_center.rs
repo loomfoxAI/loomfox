@@ -317,7 +317,7 @@ impl Shell {
                         Kind::Publish | Kind::Hire | Kind::Connector | Kind::Browser => format!("wants to {}", lower_first(&approval.title)),
                         // "Mira needs your OK to work in #contribution", with what it waits on.
                         Kind::Access => match &approval.access {
-                            Some(ask) => format!("needs your OK to work in {}", ask.place),
+                            Some(ask) => format!("{} your OK to work in {}", if ask.also.is_empty() { "needs" } else { "need" }, ask.place),
                             None => approval.title.clone(),
                         },
                         Kind::Budget | Kind::Decision => format!("needs your decision: {}", approval.title),
@@ -346,7 +346,11 @@ impl Shell {
                     // An access request: under it, what waits on your answer.
                     if let Some(ask) = approval.access.as_ref().filter(|_| approval.kind == Kind::Access) {
                         let waits = if ask.post.is_some() { "your message waits" } else { "its run is held" };
-                        place = vec![format!("{} asks once per folder; {waits}.", ask.agent)];
+                        place = vec![if ask.also.is_empty() {
+                            format!("{} asks once per folder; {waits}.", ask.agent)
+                        } else {
+                            "One answer lets them all in; their messages wait.".to_string()
+                        }];
                     }
                     Item { text, quote: answer, place, task_id, task, at, actions, ..base }
                 },
@@ -585,7 +589,7 @@ impl Shell {
         let line = item.line();
         let (title, body) = match item.level {
             // An access request: "Mira needs your OK to work in #contribution".
-            Level::NeedsYou if !item.who.is_empty() && item.text.starts_with("needs your OK") => {
+            Level::NeedsYou if !item.who.is_empty() && (item.text.starts_with("needs your OK") || item.text.starts_with("need your OK")) => {
                 (format!("{} {}", item.who, item.text), sentence(&item.place.join(" ")))
             },
             Level::NeedsYou if !item.who.is_empty() => {
