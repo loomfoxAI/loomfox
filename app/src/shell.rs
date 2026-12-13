@@ -2071,6 +2071,7 @@ impl Render for Shell {
             .when_some(self.setup_overlay(&theme, cx), |this, overlay| this.child(overlay))
             .child(self.install_sheet(&theme, cx))
             .children(toasts)
+            .children(self.flash_toast(&theme, cx))
             .children(notices)
     }
 }

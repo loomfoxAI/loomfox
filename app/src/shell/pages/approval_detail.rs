@@ -1371,10 +1371,10 @@ impl Shell {
         } else if ask.prompt.is_some() {
             format!("{who}'s run is starting.")
         } else {
-            format!("{who} can work there now.")
+            format!("{who} can work in {} now.", crate::shell::templates::companies::folder_words(&ask.place))
         };
         let text = if allowed {
-            format!("You allowed this at {at}. {recorded} {next}")
+            format!("You allowed {} at {at}. {recorded} {next}", crate::shell::templates::companies::folder_words(&ask.place))
         } else if item.decision_note.as_deref() == Some(loomfox_core::approval::NOT_NOW) {
             format!("You chose Not now at {at}. {who} waits until you allow it.")
         } else {

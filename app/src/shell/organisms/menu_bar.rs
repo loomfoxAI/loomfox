@@ -33,6 +33,9 @@ pub(in crate::shell) struct MenuBarUi {
     pub notice: Option<(String, String)>,
     /// A page the notice offers to open (a newer release's), beside OK.
     pub notice_link: Option<String>,
+    /// A one-line confirmation that leaves by itself ([`Shell::flash`]): its number, and what it says.
+    pub flash: Option<(u64, String)>,
+    pub flash_seq: u64,
     /// Check for Updates is asking GitHub.
     pub checking_updates: bool,
     pub shortcuts: bool,
@@ -45,6 +48,9 @@ pub(in crate::shell) struct MenuBarUi {
     pub fox_at: Option<std::time::Instant>,
     pub fox_waiting: bool,
 }
+
+/// How long a [`Shell::flash`] stays.
+const FLASH_FOR: std::time::Duration = std::time::Duration::from_secs(6);
 
 /// How often at most the menu bar fox's menu is filled in again: often enough to read as live,
 /// not on every frame.
@@ -222,6 +228,72 @@ impl Shell {
         }
         self.mode = CODE_MODE;
         cx.notify();
+    }
+
+    /// Says a one-line success at the bottom left, over the sidebar's empty foot, for a few seconds:
+    /// nothing to close or OK, and clear of every page's own actions.
+    pub(in crate::shell) fn flash(&mut self, text: String, cx: &mut Context<Self>) {
+        self.bar.flash_seq += 1;
+        let seq = self.bar.flash_seq;
+        self.bar.flash = Some((seq, text));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(FLASH_FOR).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.bar.flash.as_ref().is_some_and(|(shown, _)| *shown == seq) {
+                    this.bar.flash = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The flash on screen, if there is one.
+    pub(in crate::shell) fn flash_toast(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (_, text) = self.bar.flash.clone()?;
+        let card = crate::shell::pages::onboarding::probed(
+            "flash",
+            div()
+                .id("flash")
+                .occlude()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap_2()
+                .pl_3()
+                .pr_2()
+                .py_2()
+                .rounded_lg()
+                .border_1()
+                .border_color(crate::tokens::brand::done().opacity(0.3))
+                .bg(crate::tokens::brand::panel_raised())
+                .text_sm()
+                .child(crate::shell::glyph_mark(crate::shell::atoms::glyphs::Glyph::Done, 14.0, "flash-mark", theme, cx))
+                .child(div().flex_1().min_w_0().child(text))
+                .child(
+                    div()
+                        .id("flash-close")
+                        .flex_none()
+                        .size(px(24.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .text_color(theme.muted_foreground)
+                        .hover(|this| this.bg(theme.accent))
+                        .child(crate::tokens::icons::icon(crate::tokens::icons::X).size(px(14.0)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.bar.flash = None;
+                            cx.notify();
+                        })),
+                ),
+        );
+        // Beside the company rail and above the Code status bar; notification toasts are at the right.
+        let lift = 16.0 + if self.mode == CODE_MODE { 28.0 } else { 0.0 };
+        let row = div().absolute().left(px(64.0)).bottom(px(lift)).w(px(236.0)).child(card);
+        Some(gpui::deferred(row).with_priority(3).into_any_element())
     }
 
     fn notice(&mut self, title: &str, text: String, cx: &mut Context<Self>) {
