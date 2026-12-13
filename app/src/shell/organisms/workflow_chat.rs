@@ -61,6 +61,8 @@ pub(in crate::shell) struct DirectUi {
     pub step_error: Option<String>,
     /// The model or effort pill whose menu is open: the box it is in (`dm`, `tp`, `rp`) and which.
     pub menu: Option<(&'static str, crate::shell::organisms::dm_model::Menu)>,
+    /// The + menu of the box is open.
+    pub attach_menu: bool,
     /// The conversation's scroll: it follows the answers down while you are at the bottom.
     pub scroll: ChatScroll,
 }
@@ -108,6 +110,7 @@ impl DirectUi {
             who_menu: None,
             step_error: None,
             menu: None,
+            attach_menu: false,
             scroll: ChatScroll::default(),
         }
     }
@@ -181,33 +184,39 @@ impl Shell {
         self.ch.thread = None;
         self.direct.side = Some(channel);
         let text = strip_mention(&text, &lead.0, &lead.1);
-        self.direct_say(text, window, cx);
+        self.direct_say(text, &[], window, cx);
     }
 
     /// Send: your message, then the lead is asked.
     pub(in crate::shell) fn direct_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.direct.input.text.read(cx).text().to_string();
-        if text.trim().is_empty() {
+        let held = self.direct.input.files.clone();
+        if text.trim().is_empty() && held.is_empty() {
             return;
         }
         // `/name …` runs a skill of yours in your notes, as from a channel; it never reaches the bot.
         self.ch.notice = None;
         let input = self.direct.input.text.clone();
-        if self.send_slash_from(&text, input, cx) {
+        if held.is_empty() && self.send_slash_from(&text, input, cx) {
             return;
         }
-        if self.direct_say(text, window, cx) {
+        if self.direct_say(text, &held, window, cx) {
             self.direct.input.text.update(cx, |input, cx| input.set_text("", window, cx));
+            self.direct.input.files.clear();
         }
     }
 
-    /// Writes `text` down as your message and asks the lead; false when it wasn't sent.
-    fn direct_say(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    /// Writes `text` down as your message, with `held` files saved in the conversation's folder
+    /// (the bot's prompt names them), and asks the lead; false when it wasn't sent.
+    fn direct_say(&mut self, text: String, held: &[std::path::PathBuf], window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.direct.busy.is_some() {
             return false;
         }
         let Some(company) = self.current_company() else { return false };
-        match workflow_chat::say(&company.path, &self.direct.fox, &text) {
+        let folder = workflow_chat::files_dir(&company.path, &self.direct.fox);
+        let saved = crate::shell::molecules::attachments::attach_into(&folder, held).map(|names| names.into_iter().map(|name| folder.join(name)).collect::<Vec<_>>());
+        let said = saved.and_then(|saved| workflow_chat::say(&company.path, &self.direct.fox, &text, &saved));
+        match said {
             Ok(turn) => {
                 self.direct.turns.push(turn);
                 self.direct.scroll.yours();
@@ -220,6 +229,46 @@ impl Shell {
                 false
             },
         }
+    }
+
+    /// Holds files in the DM's box, each once.
+    fn direct_hold(&mut self, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
+        crate::shell::molecules::attachments::add_unique(&mut self.direct.input.files, paths);
+        cx.notify();
+    }
+
+    /// + in the DM's box: pick files to send with the message.
+    fn direct_pick(&mut self, cx: &mut Context<Self>) {
+        self.direct.attach_menu = false;
+        #[cfg(feature = "screenshot")]
+        if let Some(paths) = std::env::var_os("LOOMFOX_PICK_FILES") {
+            self.direct_hold(std::env::split_paths(&paths).filter(|path| !path.as_os_str().is_empty()).collect(), cx);
+            return;
+        }
+        let paths = cx.prompt_for_paths(gpui::PathPromptOptions { files: true, directories: false, multiple: true, prompt: Some("Attach".into()) });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else { return };
+            let _ = this.update(cx, |this, cx| this.direct_hold(paths, cx));
+        })
+        .detach();
+    }
+
+    /// Screenshot in the + menu: the system's selection tool, the picture held in the box.
+    fn direct_screenshot(&mut self, cx: &mut Context<Self>) {
+        self.direct.attach_menu = false;
+        let job = cx.background_executor().spawn(async { crate::shell::molecules::attachments::capture_screen() });
+        cx.spawn(async move |this, cx| {
+            let found = job.await;
+            let _ = this.update(cx, |this, cx| match found {
+                Ok(Some(path)) => this.direct_hold(vec![path], cx),
+                Ok(None) => {},
+                Err(error) => {
+                    this.direct.error = Some(error);
+                    cx.notify();
+                },
+            });
+        })
+        .detach();
     }
 
     /// Asks the lead about the conversation as it stands (Send, a quick reply, Try again).
@@ -445,7 +494,7 @@ impl Shell {
                             format!("dm-q-{n}"),
                             Button::new(("dm-q", n), question.clone()).variant(ButtonVariant::Outline).size(ButtonSize::Xs).on_click(cx.listener(
                                 move |this, _, window, cx| {
-                                    this.direct_say(text.clone(), window, cx);
+                                    this.direct_say(text.clone(), &[], window, cx);
                                 },
                             )),
                         )
@@ -478,6 +527,7 @@ impl Shell {
                                         }),
                                 )
                                 .child(div().w_full().min_w_0().text_sm().line_height(px(21.0)).child(self.chat_text(&format!("turn-{ix}"), &turn.text, self.current_company(), theme, cx)))
+                                .children(crate::shell::molecules::composer::message_files(&format!("dm-turn-{ix}"), &turn.files, theme))
                                 .children(chips),
                         ),
                 )
@@ -545,13 +595,40 @@ impl Shell {
         let company = self.current_company();
         let skills = company.and_then(|company| self.skills_picker(company, &dm.input.text, &typed, if narrow { "dm-side" } else { "dm" }, theme, cx));
         let send = cx.entity().downgrade();
+        let weak = cx.entity().downgrade();
+        let (pick, remove, add, shot, change) = (weak.clone(), weak.clone(), weak.clone(), weak.clone(), weak);
         let actions = PromptActions {
-            attach: None,
-            remove: Rc::new(|_, _, _| {}),
+            attach: Some(Rc::new(move |_, cx| {
+                let _ = pick.update(cx, |this, cx| this.direct_pick(cx));
+            })),
+            remove: Rc::new(move |ix, _, cx| {
+                let _ = remove.update(cx, |this, cx| {
+                    if ix < this.direct.input.files.len() {
+                        this.direct.input.files.remove(ix);
+                    }
+                    cx.notify();
+                });
+            }),
             send: Rc::new(move |window, cx| {
                 let _ = send.update(cx, |this, cx| this.direct_send(window, cx));
             }),
             pickers: self.bot_pickers(lead, "dm", theme, cx),
+            add: Some(Rc::new(move |paths, _, cx| {
+                let _ = add.update(cx, |this, cx| this.direct_hold(paths, cx));
+            })),
+            menu: Some(crate::shell::organisms::prompt_input::AttachMenu {
+                open: dm.attach_menu,
+                on_open_change: Rc::new(move |open, _, cx| {
+                    let open = *open;
+                    let _ = change.update(cx, |this, cx| {
+                        this.direct.attach_menu = open;
+                        cx.notify();
+                    });
+                }),
+                screenshot: Rc::new(move |_, cx| {
+                    let _ = shot.update(cx, |this, cx| this.direct_screenshot(cx));
+                }),
+            }),
         };
         let who = crate::shell::molecules::composer::who_line(
             vec![crate::shell::molecules::foxes::fox_avatar(&lead.name, lead.portrait.as_ref(), 18.0)],
