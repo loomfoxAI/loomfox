@@ -846,6 +846,11 @@ pub fn chat_file(project: &Project, task: &Task) -> PathBuf {
     tasks_dir(project).join(format!("{}.chat.jsonl", task.stem))
 }
 
+/// `tasks/{stem}.files/`: what you attached to the task's chat messages; a message names them.
+pub fn files_dir(project: &Project, task: &Task) -> PathBuf {
+    tasks_dir(project).join(format!("{}.files", task.stem))
+}
+
 /// Adds a message from `by` to the task's chat.
 pub fn post(project: &Project, task: &Task, by: &str, text: &str) -> Result<Message, String> {
     let text = text.trim();

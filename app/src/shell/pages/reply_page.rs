@@ -401,12 +401,17 @@ impl Shell {
         done: impl FnOnce(&mut Self, String, &crate::host::decided::Reached) + 'static,
     ) {
         let name = reach.fox.as_deref().and_then(|id| company.foxes().into_iter().find(|fox| fox.id == id)).map(|fox| fox.name).unwrap_or_else(|| "The bot".into());
+        let pick = reach.fox.as_deref().map(|fox| self.pick_of(fox)).unwrap_or_default();
         let job = cx.background_executor().spawn(async move {
             let host = || crate::host::shared().ok_or_else(|| "the session host isn't running".to_string());
             let globe = loomfox_core::worker::globe_of(&company.path).unwrap_or_default();
             let claude_json = loomfox_core::folder_trust::user_claude_json().unwrap_or_default();
             crate::host::decided::reach(host, crate::host::dir().as_deref(), &claude_json, &company, reach, |worker| {
-                crate::host::summon::agent_for(&globe, &company, worker)
+                // A run this wakes starts with the model and effort picked in the box.
+                crate::host::summon::agent_for(&globe, &company, worker).map(|mut spec| {
+                    crate::shell::organisms::dm_model::apply_pick(&mut spec, &pick);
+                    spec
+                })
             })
         });
         cx.spawn(async move |this, cx| {
@@ -757,16 +762,29 @@ impl Shell {
         let id = mail.id.clone();
         let input = self.rp.input.as_ref().filter(|(at, _)| *at == mail.id).map(|(_, input)| input.clone());
         let Some(input) = input else { return div().into_any_element() };
-        let (send_id, got_id) = (SharedString::from(format!("{probe}-send")), SharedString::from(format!("{probe}-got-it")));
+        let got_id = SharedString::from(format!("{probe}-got-it"));
+        let can_send = !input.read(cx).text().trim().is_empty();
         let send = {
             let id = id.clone();
-            crate::shell::pages::onboarding::chalk_button(send_id.clone(), "Send", cx.listener(move |this, _, _, cx| this.send_reply(&id, cx)))
-                .h(px(34.0))
-                .px(px(14.0))
-                .gap(px(8.0))
-                .text_sm()
-                .child(Kbd::new("⌘↵"))
+            crate::shell::molecules::composer::send_circle(
+                // Probe ids are static: the page's and the home row's.
+                if probe == "reply" { "reply-send" } else { "home-reply-send" },
+                can_send,
+                cx.listener(move |this, _, _, cx| this.send_reply(&id, cx)),
+            )
         };
+        // One bot answers a reply, so its box has the model and effort pills.
+        let fox = self.current_company().and_then(|company| Self::mail_bot(company, mail).map(|fox| (company, fox)));
+        let faces: Vec<AnyElement> = fox.map(|(_, fox)| crate::shell::molecules::foxes::fox_avatar(&fox.name, fox.portrait.as_ref(), 18.0)).into_iter().collect();
+        let pills: Vec<AnyElement> = fox
+            .filter(|_| !compact)
+            .map(|(company, fox)| {
+                let mut pills = Vec::new();
+                pills.extend(self.context_of(company, fox, "rp", None, theme));
+                pills.extend(self.bot_pickers(fox, "rp", theme, cx));
+                pills
+            })
+            .unwrap_or_default();
         let got = {
             let id = id.clone();
             Button::new(got_id.clone(), if compact { "Got it" } else { "Got it, no reply" })
@@ -776,28 +794,16 @@ impl Shell {
         };
         probed_wide(
             probe,
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(10.0))
-                .px(px(14.0))
-                .pt(px(12.0))
-                .pb(px(10.0))
-                .rounded(px(12.0))
-                .border_1()
+            crate::shell::molecules::composer::frame(theme)
                 .border_color(brand::fox_orange().opacity(0.7))
-                .bg(brand::panel_raised())
-                .child(probed(format!("{probe}-text"), div().w_full().min_h(px(if compact { 40.0 } else { 52.0 })).child(input)))
+                .child(crate::shell::molecules::composer::text_area(format!("{probe}-text"), input))
                 .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .when(!compact, |this| this.child(div().flex_1().min_w_0().text_xs().text_color(theme.muted_foreground).child(format!("⇧↵ new line · {who} reads it as mail"))))
-                        .when(compact, |this| this.child(div().flex_1()))
+                    crate::shell::molecules::composer::footer()
+                        .child(div().min_w_0().flex().child(crate::shell::molecules::composer::who_line(faces, format!("{who} reads it as mail"), theme)))
+                        .child(div().flex_1())
+                        .children(pills)
                         .child(probed(got_id.to_string(), got))
-                        .child(probed(send_id.to_string(), send)),
+                        .child(send),
                 ),
         )
     }
