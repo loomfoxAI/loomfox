@@ -156,6 +156,34 @@ pub fn real_path(path: impl AsRef<Path>) -> io::Result<PathBuf> {
     Ok(if cfg!(windows) { plain_path(real) } else { real })
 }
 
+/// Characters that widen a Claude Code permission rule such as `Read(//dir/**)`.
+pub const GLOB_CHARS: [char; 8] = ['*', '?', '[', ']', '{', '}', '(', ')'];
+
+/// Whether `path` has a character that would widen a permission rule built from it.
+pub fn has_glob_chars(path: &Path) -> bool {
+    path.to_string_lossy().contains(GLOB_CHARS)
+}
+
+/// The path to hand an agent a read grant for `dir`, or None when sharing it isn't safe: `dir`
+/// must lie under `company_root`, with no link in `dir` or any folder between, its real path
+/// must stay inside the company's real path, and that path must have no glob characters. The
+/// answer is the real path, never `dir` as given: a caller that gets None makes the call
+/// without the grant.
+pub fn safe_read_grant(company_root: &Path, dir: &Path) -> Option<PathBuf> {
+    let below = dir.strip_prefix(company_root).ok()?;
+    let mut walk = company_root.to_path_buf();
+    for part in below.components() {
+        // A `..` could climb out after the link checks have passed.
+        let std::path::Component::Normal(part) = part else { return None };
+        walk.push(part);
+        if !std::fs::symlink_metadata(&walk).ok()?.file_type().is_dir() {
+            return None;
+        }
+    }
+    let (real, root) = (real_path(dir).ok()?, real_path(company_root).ok()?);
+    (real.starts_with(&root) && !has_glob_chars(&real)).then_some(real)
+}
+
 /// [`real_path`] as a method, in place of `Path::canonicalize`.
 pub trait RealPath {
     fn real_path(&self) -> io::Result<PathBuf>;
@@ -273,6 +301,60 @@ mod fake_secrets {
 
 #[cfg(test)]
 mod tests {
+    /// A company with `direct/mira/files`, and a folder outside it.
+    fn grant_setup() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let scratch = tempfile::tempdir().unwrap();
+        let company = scratch.path().join("co");
+        let outside = scratch.path().join("outside");
+        std::fs::create_dir_all(company.join("direct/mira/files")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        (scratch, company, outside)
+    }
+
+    #[test]
+    fn a_plain_folder_in_the_company_is_granted_by_its_real_path() {
+        let (_scratch, company, _) = grant_setup();
+        let files = company.join("direct/mira/files");
+        assert_eq!(super::safe_read_grant(&company, &files), Some(real_path(&files).unwrap()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_or_above_the_folder_is_never_granted() {
+        let (_scratch, company, outside) = grant_setup();
+        // The files folder is itself a link out of the company.
+        std::fs::remove_dir(company.join("direct/mira/files")).unwrap();
+        std::os::unix::fs::symlink(&outside, company.join("direct/mira/files")).unwrap();
+        assert_eq!(super::safe_read_grant(&company, &company.join("direct/mira/files")), None);
+        // A parent is a link, even one that stays inside the company.
+        let (_scratch, company, outside) = grant_setup();
+        std::fs::create_dir(outside.join("files")).unwrap();
+        std::fs::remove_dir_all(company.join("direct/mira")).unwrap();
+        std::os::unix::fs::symlink(&outside, company.join("direct/mira")).unwrap();
+        assert_eq!(super::safe_read_grant(&company, &company.join("direct/mira/files")), None);
+        std::fs::remove_file(company.join("direct/mira")).unwrap();
+        std::os::unix::fs::symlink(company.join("direct"), company.join("direct/mira")).unwrap();
+        assert_eq!(super::safe_read_grant(&company, &company.join("direct/mira/files")), None);
+    }
+
+    #[test]
+    fn a_folder_outside_the_company_is_never_granted() {
+        let (_scratch, company, outside) = grant_setup();
+        assert_eq!(super::safe_read_grant(&company, &outside), None);
+        assert_eq!(super::safe_read_grant(&company, &company.join("direct/../../outside")), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn glob_characters_are_never_granted() {
+        for odd in ["a*b", "a?b", "a[b", "a]b", "a{b", "a}b", "a(b", "a)b"] {
+            let (_scratch, company, _) = grant_setup();
+            let files = company.join("direct").join(odd).join("files");
+            std::fs::create_dir_all(&files).unwrap();
+            assert_eq!(super::safe_read_grant(&company, &files), None, "{odd}");
+        }
+    }
+
     #[test]
     fn verbatim_paths_are_made_plain_only_when_that_names_the_same_file() {
         let plain = |text: &str| super::plain_path(PathBuf::from(text)).to_string_lossy().into_owned();

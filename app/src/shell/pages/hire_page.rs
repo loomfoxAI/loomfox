@@ -331,15 +331,14 @@ impl Shell {
     }
 
     /// [`Self::ask_as`] that may also open the files under `reading` (read-only: see
-    /// [`hire::one_shot_args_reading`]).
+    /// [`hire::one_shot_args_reading`]); `reading` is [`loomfox_core::platform::safe_read_grant`]'s answer.
     pub(in crate::shell) fn ask_as_reading(
         writer: Writer,
         prompt: String,
         reading: Option<&std::path::Path>,
         cx: &mut Context<Self>,
     ) -> Result<(String, gpui::Task<Result<String, String>>), String> {
-        let real = reading.map(|dir| loomfox_core::platform::real_path(dir).unwrap_or_else(|_| dir.to_path_buf()));
-        let mut args = hire::one_shot_args_reading(writer.caps, &writer.model, &writer.system, real.as_deref())?;
+        let mut args = hire::one_shot_args_reading(writer.caps, &writer.model, &writer.system, reading)?;
         args.extend(hire::effort_args(writer.caps, &writer.effort));
         let prompt = hire::full_prompt(writer.caps, &writer.system, &prompt);
         let scratch = hire::scratch_dir(&crate::ui_state::state_dir().unwrap_or_else(std::env::temp_dir));

@@ -210,9 +210,14 @@ pub fn one_shot_args(caps: &crate::agents::Caps, model: &str, system: &str) -> R
 /// [`one_shot_args`] that may also open the files under `reading` (a DM's attachments folder):
 /// Claude Code gets its Read tool and nothing else, allowed for that folder only, the rest
 /// refused (`dontAsk`), so no write, no shell and no search. Codex already runs in its read-only
-/// sandbox, which lets it read them and write nothing. Pass the folder's real path.
+/// sandbox, which lets it read them and write nothing. Pass [`crate::platform::safe_read_grant`]'s
+/// answer; a path with glob characters is refused.
 pub fn one_shot_args_reading(caps: &crate::agents::Caps, model: &str, system: &str, reading: Option<&std::path::Path>) -> Result<Vec<String>, String> {
     use crate::agents::OneShot;
+    // Defence in depth: callers hand over [`crate::platform::safe_read_grant`]'s answer.
+    if let Some(dir) = reading.filter(|dir| crate::platform::has_glob_chars(dir)) {
+        return Err(format!("{} can't be shared: its path has characters a permission rule would read as a pattern.", dir.display()));
+    }
     let mut args: Vec<String> = Vec::new();
     match caps.one_shot {
         OneShot::Claude => {
@@ -425,6 +430,16 @@ mod tests {
         // Codex's sandbox is read-only either way.
         let codex = one_shot_args_reading(&crate::agents::CODEX, "", "", Some(dir)).unwrap();
         assert!(codex.windows(2).any(|w| w == ["-s", "read-only"]));
+    }
+
+    #[test]
+    fn a_folder_with_glob_characters_is_refused_and_no_folder_means_no_read_tool() {
+        let odd = std::path::Path::new("/co/direct/mira/files/*");
+        assert!(one_shot_args_reading(&crate::agents::CLAUDE, "", "", Some(odd)).is_err());
+        let none = one_shot_args_reading(&crate::agents::CLAUDE, "", "", None).unwrap();
+        let at = none.iter().position(|arg| arg == "--tools").unwrap();
+        assert_eq!(none[at + 1], "");
+        assert!(!none.iter().any(|arg| arg == "Read" || arg.starts_with("Read(") || arg == "--add-dir"));
     }
 
     /// A stand-in `claude` that records what it was started with: the DM call's real argv.
