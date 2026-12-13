@@ -4847,6 +4847,8 @@ pub(in crate::shell) fn answers_line_in(company: &CompanyView, channel: &str, an
         .collect();
     match waiting.as_slice() {
         [] => line,
+        // Everyone who answers waits: the names are in the line already.
+        all if all.len() > 1 && all.len() == ids.len() => format!("{line} · all are waiting for folder access"),
         [one] => format!("{line} · {one} is waiting for folder access"),
         [rest @ .., last] => format!("{line} · {} and {last} are waiting for folder access", rest.join(", ")),
     }
