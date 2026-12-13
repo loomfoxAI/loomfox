@@ -22,7 +22,7 @@ use crate::shell::organisms::ai::task_sessions::SWITCHER_FROM;
 use crate::shell::organisms::home_work::row_state;
 use crate::shell::organisms::selectable_text;
 use crate::shell::pages::approval_detail::clock;
-use crate::shell::pages::onboarding::probed;
+use crate::shell::pages::onboarding::{probed, probed_shrink};
 use crate::shell::pages::task_page::{TaskPageData, TaskScroll, ghost_pill};
 use crate::shell::templates::companies::quiet;
 use crate::tokens::brand;
@@ -126,7 +126,16 @@ impl Shell {
     pub(in crate::shell) fn tp_scroll(&self, data: &TaskPageData, rows: u64, newest_yours: bool) -> ScrollHandle {
         let slot = self.tp_slot(data);
         let mut scrolls = self.tp.scrolls.borrow_mut();
-        let scroll = scrolls.entry(slot).or_insert_with(|| TaskScroll { handle: ScrollHandle::new(), rows });
+        // A session you open lands on its conversation (the brief stays above it); the task itself
+        // lands on its brief.
+        let session = self.tp.session.is_some();
+        let scroll = scrolls.entry(slot).or_insert_with(|| {
+            let handle = ScrollHandle::new();
+            if session {
+                handle.scroll_to_bottom();
+            }
+            TaskScroll { handle, rows }
+        });
         if scroll.rows != rows {
             scroll.rows = rows;
             let scrolled = -f32::from(scroll.handle.offset().y);
@@ -166,15 +175,15 @@ impl Shell {
 
     /// The header's left: "forge / OPN-2" while the brief's title shows, else the strip's id,
     /// title and status chip, which slide in (150ms, a 4px rise). The title scrolls back up.
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::shell) fn task_header_lead(&self, company: &CompanyView, data: &TaskPageData, state: &TaskState, condensed: bool, mono: &SharedString, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let task = &data.task;
         let id = task.id.clone().unwrap_or_else(|| format!("#{}", task.key));
         if !condensed {
             let project = company.projects.iter().find(|project| project.id == data.project_id).map(|project| project.name.clone()).unwrap_or_else(|| data.project_id.clone());
-            return probed(
+            return div().flex_1().min_w_0().overflow_hidden().child(probed_shrink(
                 "tp-crumb",
                 div()
-                    .flex_1()
                     .min_w_0()
                     .flex()
                     .items_center()
@@ -187,7 +196,8 @@ impl Shell {
                     .child(div().min_w_0().truncate().child(project))
                     .child(div().flex_none().text_color(gpui::rgb(0x3A3A3D)).child("/"))
                     .child(div().flex_none().font_family(mono.clone()).text_size(px(12.5)).text_color(gpui::rgb(0xAAA9AD)).child(id)),
-            );
+            ))
+            .into_any_element();
         }
         let title = div()
             .id("tp-strip-title")
@@ -200,7 +210,7 @@ impl Shell {
             .child(task.title.clone())
             .on_click(cx.listener(|this, _, _, cx| this.scroll_to_brief(cx)));
         let strip = div()
-            .flex_1()
+            .w_full()
             .min_w_0()
             .flex()
             .items_center()
@@ -209,14 +219,15 @@ impl Shell {
             .child(div().flex_none().font_family(mono.clone()).text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(gpui::rgb(0xAAA9AD)).child(id))
             .child(probed("tp-strip-title", title))
             .child(div().flex_none().child(state_badge(state, "tp-strip-state", theme, cx)));
-        probed(
+        div().flex_1().min_w_0().overflow_hidden().child(probed_shrink(
             "tp-strip",
             strip.with_animation(
                 "tp-strip-in",
                 gpui::Animation::new(std::time::Duration::from_millis(150)).with_easing(gpui::ease_out_quint()),
                 |strip, delta| strip.opacity(delta).mt(px(4.0 * (1.0 - delta))),
             ),
-        )
+        ))
+        .into_any_element()
     }
 
     /// The header's action slot: Approve & mark done while the task is in review, a ghost
@@ -334,7 +345,7 @@ impl Shell {
         let run = run.filter(|run| run.reachable && matches!(run.state, TaskState::Working { .. }))?;
         let name = run.fox.as_deref().map(|fox| company.profile(fox).map(|fox| fox.name.clone()).unwrap_or_else(|| fox.to_string())).unwrap_or_else(|| "Its bot".into());
         let since = run.session.turn_started.unwrap_or(run.started);
-        let elapsed = crate::shell::organisms::ai::model::elapsed(now.saturating_sub(since));
+        let elapsed = crate::shell::organisms::ai::task_sessions::short_elapsed(now.saturating_sub(since));
         let (step, of) = self.live_step(company, data, &run.file);
         let doing = match (step, of) {
             (Some(step), Some(of)) => Some(format!("{step} · {of}")),
@@ -345,6 +356,7 @@ impl Shell {
         Some(probed(
             "tp-live",
             div()
+                .w_full()
                 .h(px(36.0))
                 .pl(px(12.0))
                 .pr(px(6.0))
@@ -520,6 +532,7 @@ impl Shell {
         Some(probed(
             "tp-delivered",
             div()
+                .w_full()
                 .flex()
                 .flex_col()
                 .gap(px(12.0))
@@ -569,7 +582,16 @@ impl Shell {
                 if !show_line && let Some(line) = self.picked_up_line(company, data, now) {
                     parts.push(line);
                 }
-                let thread = self.task_thread(company, data, now, theme, cx);
+                // Another bot's session on this same task has its own conversation: the main chat
+                // is the assignee's.
+                let others: Vec<String> =
+                    list.iter().filter(|session| !session.main() && session.task == data.task.key).map(|session| session.fox.clone()).collect();
+                let main_only = (!others.is_empty()).then(|| {
+                    let runs = data.runs.iter().filter(|run| !run.session.fox.as_ref().is_some_and(|fox| others.contains(fox))).cloned().collect();
+                    let chat = data.chat.iter().filter(|message| !others.contains(&message.by)).cloned().collect();
+                    TaskPageData::of_session(data.project_id.clone(), data.task.clone(), chat, runs, data.events.clone(), data.company.clone())
+                });
+                let thread = self.task_thread(company, main_only.as_ref().unwrap_or(data), now, theme, cx);
                 parts.push(selectable_text::area(&self.ch.select, "tp-chat", thread, cx));
                 parts.extend(self.approved_row(data, now));
             },
@@ -732,6 +754,172 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shell::pages::task_page::move_to;
+    use gpui::{Modifiers, TestAppContext, VisualTestContext};
+    use loomfox_core::task::{self, NewTask, Task};
+    use std::path::{Path, PathBuf};
+    use loomfox_core::fox::GOD;
+
+    /// A Loomfox folder with one company, its bots Nadia (the assignee) and Theo, and a folder
+    /// project with Nadia's task OPN-1 at `status`: (dir, root, project, task).
+    fn page_root(status: TaskStatus) -> (tempfile::TempDir, PathBuf, loomfox_core::Project, Task) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("loomfox");
+        let company = root.join("globes/demo/companies/opn");
+        let folder = company.join("projects/forge");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(root.join("globes/demo/globe.toml"), "name = \"demo\"\n").unwrap();
+        std::fs::write(company.join("company.toml"), "name = \"Opensource\"\nprefix = \"OPN\"\n").unwrap();
+        for (id, name) in [("nadia", "Nadia"), ("theo", "Theo"), ("mira", "Mira")] {
+            std::fs::create_dir_all(company.join(format!("foxes/{id}/memories"))).unwrap();
+            std::fs::write(company.join(format!("foxes/{id}/fox.toml")), format!("name = \"{name}\"\nrole = \"\"\nreports_to = \"GOD\"\nmodel = \"\"\n")).unwrap();
+        }
+        std::fs::write(folder.join("project.toml"), "name = \"forge\"\nkind = \"folder\"\n").unwrap();
+        let project = loomfox_core::Project::open(folder);
+        let made = task::create(&project, &NewTask { title: "PR-readiness checklist".into(), fox: Some("nadia".into()), ..NewTask::default() }).unwrap();
+        let made = if status == TaskStatus::Todo { made } else { move_to(&project, &made, status).unwrap() };
+        (dir, root, project, made)
+    }
+
+    /// A finished run of `fox`'s with `agent` on task `key`, in conversation `conversation`.
+    fn ended_run(project: &loomfox_core::Project, n: u32, fox: &str, agent: &str, key: &str, conversation: &str, at: u64) {
+        let ts = |secs: u64| loomfox_core::time::rfc3339(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs));
+        let sessions = project.path.join("sessions");
+        std::fs::create_dir_all(sessions.join("runs")).unwrap();
+        let file = sessions.join(format!("run-{n}.jsonl"));
+        let lines = [
+            format!(r#"{{"ts":"{}","event":"start","session":"run-{n}","agent":"{agent}","fox":"{fox}","project":"forge","task":"{key}","conversation":"{conversation}"}}"#, ts(at)),
+            format!(r#"{{"ts":"{}","event":"status","status":"ready","detail":"Stop"}}"#, ts(at + 60)),
+            format!(r#"{{"ts":"{}","event":"exit","code":0}}"#, ts(at + 61)),
+        ];
+        std::fs::write(&file, lines.join("\n") + "\n").unwrap();
+    }
+
+    /// The app on `root`'s company, with task `key` open, drawn.
+    fn open_page<'a>(cx: &'a mut TestAppContext, root: &Path, key: &str) -> (gpui::Entity<Shell>, &'a mut VisualTestContext) {
+        cx.update(crate::tokens::theme::init);
+        let root = root.to_path_buf();
+        let (shell, cx) = cx.add_window_view(move |window, cx| Shell::new(Some(root), "Menlo".into(), window, cx));
+        let key = key.to_string();
+        shell.update_in(cx, |shell, window, cx| {
+            shell.set_mode(crate::shell::COMPANIES_MODE, window, cx);
+            shell.open_task_page("forge", &key, window, cx);
+        });
+        cx.run_until_parked();
+        (shell, cx)
+    }
+
+    fn shown(cx: &mut VisualTestContext, name: &'static str) -> bool {
+        cx.run_until_parked();
+        cx.debug_bounds(name).is_some()
+    }
+
+    fn click(cx: &mut VisualTestContext, name: &'static str) {
+        let bounds = cx.debug_bounds(name).unwrap_or_else(|| panic!("{name} is drawn"));
+        cx.simulate_click(bounds.center(), Modifiers::default());
+        cx.run_until_parked();
+    }
+
+    fn status_on_disk(project: &loomfox_core::Project, key: &str) -> TaskStatus {
+        task::list(project, &[], &|fox| fox.to_string()).into_iter().find(|task| task.key == key).unwrap().status
+    }
+
+    #[gpui::test]
+    fn approve_sits_in_the_header_only_in_review_and_reopen_only_once_done(cx: &mut TestAppContext) {
+        let (_dir, root, project, made) = page_root(TaskStatus::Review);
+        let (shell, cx) = open_page(cx, &root, &made.key);
+        assert!(shown(cx, "tp-approve"), "In review: Approve & mark done in the header");
+        assert!(!shown(cx, "tp-reopen"));
+        assert!(!shown(cx, "tp-review") && !shown(cx, "tp-request-changes"), "no review banner, no Request changes");
+        assert!(shown(cx, "tp-delivered"), "the delivered card while in review");
+        assert!(shown(cx, "tp-brief-title"), "the brief on top");
+        assert!(shown(cx, "tp-crumb"), "the crumb in the header while the title shows");
+        assert_eq!(shell.read_with(cx, |shell, cx| shell.tp.reply.read(cx).placeholder_text()), "Ask Nadia for changes…");
+
+        // One click, no dialog: Done everywhere, and the quiet row says who approved it.
+        click(cx, "tp-approve");
+        assert_eq!(status_on_disk(&project, &made.key), TaskStatus::Done);
+        assert!(shown(cx, "tp-reopen") && !shown(cx, "tp-approve"), "Done: a ghost Reopen in its place");
+        assert!(shown(cx, "tp-approved-row") && shown(cx, "tp-dv-approved"));
+        assert_eq!(shell.read_with(cx, |shell, cx| shell.tp.reply.read(cx).placeholder_text()), "Message Nadia about OPN-1");
+
+        // Reopen: back in review, and it wakes nobody.
+        click(cx, "tp-reopen");
+        assert_eq!(status_on_disk(&project, &made.key), TaskStatus::Review);
+        let company = root.join("globes/demo/companies/opn");
+        assert!(loomfox_core::dispatch::list(&loomfox_core::Company::open(&company).unwrap()).is_empty(), "reopening starts no run");
+        assert!(shown(cx, "tp-approve"));
+    }
+
+    #[gpui::test]
+    fn the_header_condenses_once_the_title_scrolls_away_and_its_title_scrolls_back(cx: &mut TestAppContext) {
+        let (_dir, root, project, made) = page_root(TaskStatus::Review);
+        let long = (1..=80).map(|n| format!("- Item {n} of the checklist")).collect::<Vec<_>>().join("\n");
+        let made = task::edit(&project, &made, None, Some(&long), None, GOD).unwrap();
+        let (shell, cx) = open_page(cx, &root, &made.key);
+        assert!(shown(cx, "tp-crumb") && !shown(cx, "tp-strip"), "a task opens at its brief");
+        shell.update(cx, |shell, cx| {
+            let data = shell.tp.data.as_ref().unwrap();
+            let handle = shell.tp.scrolls.borrow().get(&shell.tp_slot(data)).unwrap().handle.clone();
+            handle.set_offset(point(px(0.0), px(-600.0)));
+            cx.notify();
+        });
+        assert!(shown(cx, "tp-strip") && !shown(cx, "tp-crumb"), "scrolled past the title: the strip with id, title and status");
+        click(cx, "tp-strip-title");
+        assert!(shown(cx, "tp-crumb"), "its title scrolls back to the brief");
+    }
+
+    #[gpui::test]
+    fn doing_has_no_action_in_the_header(cx: &mut TestAppContext) {
+        let (_dir, root, _project, made) = page_root(TaskStatus::Doing);
+        let (_shell, cx) = open_page(cx, &root, &made.key);
+        assert!(shown(cx, "tp-brief-title") && shown(cx, "tp-meta"), "the page is drawn");
+        assert!(!shown(cx, "tp-approve") && !shown(cx, "tp-reopen"), "nothing greyed out while it is being done");
+        assert!(!shown(cx, "tp-delivered"), "nothing delivered yet");
+    }
+
+    #[gpui::test]
+    fn a_sessions_row_opens_its_conversation_on_the_page_and_keeps_each_draft(cx: &mut TestAppContext) {
+        let (_dir, root, project, made) = page_root(TaskStatus::Review);
+        let now = loomfox_core::time::now_secs();
+        ended_run(&project, 1, "nadia", "claude", &made.key, "6b1f0c2e-4d7a-4f3e-9a51-0c9d2e7a1b44", now - 900);
+        ended_run(&project, 2, "theo", "codex", &made.key, "0199a0c1-7e2b-7c41-b0de-3f6a9c2d5e81", now - 600);
+        let (shell, cx) = open_page(cx, &root, &made.key);
+        assert!(shown(cx, "tp-session-0") && shown(cx, "tp-session-1"));
+        assert!(!shown(cx, "tp-switcher"), "two sessions: no switcher");
+        assert!(shown(cx, "tp-picked-up"), "the assignee's chat starts with who picked it up");
+
+        // A draft in Nadia's chat, then Theo's session: the page stays, only the chat part changes.
+        shell.update(cx, |shell, cx| shell.tp.reply.update(cx, |input, cx| input.prefill("for Nadia", cx)));
+        click(cx, "tp-session-1");
+        assert!(shell.read_with(cx, |shell, _| shell.tp.target.is_some() && shell.tp.session.is_some()), "still the task page, Theo's session open");
+        assert!(shown(cx, "tp-session-line") && shown(cx, "tp-session-back") && shown(cx, "tp-brief-title"));
+        assert_eq!(shell.read_with(cx, |shell, cx| shell.tp.reply.read(cx).text()), "", "Theo's session has its own draft");
+        assert_eq!(shell.read_with(cx, |shell, cx| shell.tp.reply.read(cx).placeholder_text()), "Message Theo: resumes this session");
+        assert!(shown(cx, "tp-approve"), "Approve doesn't change in a session view");
+
+        // Back to Nadia's chat: her draft is where it was.
+        click(cx, "tp-session-back");
+        assert!(shell.read_with(cx, |shell, _| shell.tp.session.is_none()));
+        assert_eq!(shell.read_with(cx, |shell, cx| shell.tp.reply.read(cx).text()), "for Nadia");
+    }
+
+    #[gpui::test]
+    fn three_sessions_get_a_switcher_with_the_main_chat_first(cx: &mut TestAppContext) {
+        let (_dir, root, project, made) = page_root(TaskStatus::Doing);
+        let now = loomfox_core::time::now_secs();
+        ended_run(&project, 1, "nadia", "claude", &made.key, "6b1f0c2e-4d7a-4f3e-9a51-0c9d2e7a1b44", now - 900);
+        ended_run(&project, 2, "theo", "codex", &made.key, "0199a0c1-7e2b-7c41-b0de-3f6a9c2d5e81", now - 600);
+        ended_run(&project, 3, "mira", "claude", &made.key, "9c2e7a1b-0c9d-4d7a-4f3e-6b1f0c2e9a51", now - 300);
+        let (shell, cx) = open_page(cx, &root, &made.key);
+        assert!(shown(cx, "tp-switcher") && shown(cx, "tp-switch-0") && shown(cx, "tp-switch-2"));
+        assert!(shown(cx, "tp-session-line"), "with the switcher the main chat names its session too");
+        assert!(!shown(cx, "tp-session-back"), "the switcher replaces Back");
+        click(cx, "tp-switch-2");
+        assert!(shell.read_with(cx, |shell, _| shell.tp.session.as_ref().is_some_and(|key| key.fox == "mira")));
+        click(cx, "tp-switch-0");
+        assert!(shell.read_with(cx, |shell, _| shell.tp.session.is_none()), "the first segment is the main chat");
+    }
 
     #[test]
     fn the_delivered_card_reads_only_what_the_report_says() {

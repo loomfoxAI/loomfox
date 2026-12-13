@@ -9,6 +9,7 @@ use std::path::PathBuf;
 
 use gpui::{AnyElement, Context, Entity, FontWeight, SharedString, Window, div, prelude::*, px};
 
+use loomfox_core::task::TaskStatus;
 use loomfox_core::task_state::TaskState;
 use loomfox_core::usage::{Run, Session};
 
@@ -161,9 +162,15 @@ impl Shell {
         let open = company.home.sessions.iter().filter(|open| session.files.contains(&open.session.file)).max_by_key(|open| open.session.started);
         match open {
             Some(open) => {
-                let glyph = Glyph::of(&open.state);
+                let mut glyph = Glyph::of(&open.state);
+                // A sub-task's session at its prompt once that sub-task is done handed it in: Done.
+                let page_task = self.tp.data.as_ref().map(|data| data.task.key.clone()).unwrap_or_default();
+                if matches!(glyph, Glyph::Idle | Glyph::Stopped) && session.task != page_task && self.sub_task_status(company, &session.task) == Some(TaskStatus::Done) {
+                    glyph = Glyph::Done;
+                }
                 let word = match glyph {
-                    Glyph::Working => format!("{} {}", glyph.word(), super::model::elapsed(now.saturating_sub(open.session.turn_started.unwrap_or(open.session.started)))),
+                    Glyph::Working => format!("{} {}", glyph.word(), short_elapsed(now.saturating_sub(open.session.turn_started.unwrap_or(open.session.started)))),
+                    Glyph::Idle if open.session.last > 0 => format!("{} {}", glyph.word(), short_elapsed(now.saturating_sub(open.session.last))),
                     _ => glyph.word().to_string(),
                 };
                 (glyph, word, Some(open.state.clone()))
@@ -312,6 +319,7 @@ impl Shell {
 
     /// The line naming the open session: "Theo · [mark] Codex · session 2 · Done · for sub-task
     /// OPN-9", with "Back to Nadia's chat" on its right while there is no switcher.
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::shell) fn session_line(&self, company: &CompanyView, data: &TaskPageData, session: &TaskSession, list_len: usize, now: u64, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let profile = company.profile(&session.fox);
         let name = profile.map(|fox| fox.name.clone()).unwrap_or_else(|| session.fox.clone());
@@ -325,11 +333,10 @@ impl Shell {
                 Some(name) => format!("Back to {name}’s chat"),
                 None => "Back to the task’s chat".into(),
             };
-            probed(
+            div().ml_auto().flex_none().child(probed(
                 "tp-session-back",
                 div()
                     .id("tp-session-back")
-                    .ml_auto()
                     .flex_none()
                     .h(px(28.0))
                     .px(px(10.0))
@@ -345,7 +352,7 @@ impl Shell {
                     .child(icon(CHEVRON_LEFT).size(px(13.0)).text_color(gpui::rgb(0xAAA9AD)))
                     .child(label)
                     .on_click(cx.listener(|this, _, window, cx| this.open_task_session(None, window, cx))),
-            )
+            ))
         });
         probed(
             "tp-session-line",
@@ -434,6 +441,15 @@ impl Shell {
     }
 
     /// The short id of sub-task `key` of the page's project, when it has one.
+    fn sub_task_status(&self, company: &CompanyView, key: &str) -> Option<TaskStatus> {
+        let project = self.tp.data.as_ref().map(|data| data.project_id.clone())?;
+        company
+            .task_rows()
+            .filter_map(|row| Some((company.projects.get(row.project)?.id.clone(), row.task.as_ref()?)))
+            .find(|(id, task)| *id == project && task.key == key)
+            .map(|(_, task)| task.status)
+    }
+
     fn sub_task_id(&self, company: &CompanyView, key: &str) -> Option<String> {
         let project = self.tp.data.as_ref().map(|data| data.project_id.clone())?;
         company
@@ -543,6 +559,11 @@ impl Shell {
 }
 
 /// From this many sessions on, the switcher sits above the chat.
+/// "6m", "1h 4m", "40s": a session row's time, whole minutes once past one.
+pub(in crate::shell) fn short_elapsed(secs: u64) -> String {
+    if secs < 60 { super::model::elapsed(secs) } else { super::model::elapsed(secs - secs % 60) }
+}
+
 pub(in crate::shell) const SWITCHER_FROM: usize = 3;
 
 /// A selected row's 1px inner ring.

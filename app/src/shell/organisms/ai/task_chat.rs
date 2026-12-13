@@ -259,7 +259,15 @@ impl Shell {
                 },
                 Entry::Said(ix) => {
                     let message = &data.chat[*ix];
-                    let head = self.turn_head(company, &message.by, None, at(&message.ts), &format!("tp-said-{ix}"), now, cx);
+                    // The agent its words came from: its newest run on the task that began before them.
+                    let said_at = at(&message.ts);
+                    let agent = data
+                        .runs
+                        .iter()
+                        .rev()
+                        .find(|run| run.session.fox.as_deref() == Some(message.by.as_str()) && run.session.started <= said_at)
+                        .map(|run| run.session.agent.as_str());
+                    let head = self.turn_head(company, &message.by, agent, said_at, &format!("tp-said-{ix}"), now, cx);
                     let body = ai::answer(self.message_body(company, data, *ix, theme, cx));
                     let actions = self.turn_actions(company, data, &format!("tp-said-{ix}"), &message.by, None, &[message], None, last_bot == Some(n), None, theme, cx);
                     self.bot_message(&format!("tp-said-{ix}"), head, vec![body, actions])
@@ -331,6 +339,7 @@ impl Shell {
 
     /// A turn's head: the bot's portrait and name (each opens its page), its role, the agent it
     /// ran on (its mark and name) when known, the time.
+    #[allow(clippy::too_many_arguments)]
     fn turn_head(&self, company: &CompanyView, fox: &str, agent: Option<&str>, when: u64, key: &str, now: u64, cx: &mut Context<Self>) -> AnyElement {
         let profile = company.profile(fox);
         let name = profile.map(|fox| fox.name.clone()).unwrap_or_else(|| fox.to_string());

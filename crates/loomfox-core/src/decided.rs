@@ -320,7 +320,7 @@ pub fn session_message(company: &Company, project: &Project, task: &Task, pick: 
 fn own_live_run(company: &Company, task: &Task, fox: &str, pick: Option<&SessionPick>, live: Live) -> Option<u32> {
     let id = task.id.clone().unwrap_or_else(|| task.key.clone());
     let of_task = |run: &crate::dispatch::Run| run.worker.as_deref() == Some(fox) && run.task.as_deref().is_some_and(|t| t == id || t == task.key);
-    let picked = |run: &crate::dispatch::Run| pick.is_none_or(|pick| pick.files.iter().any(|file| *file == run.session_file));
+    let picked = |run: &crate::dispatch::Run| pick.is_none_or(|pick| pick.files.contains(&run.session_file));
     crate::dispatch::list(company).into_iter().filter(|run| of_task(run) && picked(run) && orchestrate::is_live(run, live)).map(|run| run.n).max()
 }
 
