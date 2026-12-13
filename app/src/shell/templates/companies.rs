@@ -1478,11 +1478,10 @@ impl Shell {
                 // The detail page shows the outcome on its own card: no toast over it.
                 Status::Approved => {
                     let here = self.mode == crate::shell::COMPANIES_MODE && self.co.page == Page::Approval(n);
-                    // The page's own choice (Only the bots waiting), else every bot.
-                    let scope = match item.access.as_ref().filter(|_| self.co.nyd.folder_only == Some(n)) {
-                        Some(ask) => crate::host::summon::Scope::Only(ask.waiters().into_iter().map(|waiter| waiter.fox).collect()),
-                        None => crate::host::summon::Scope::Everyone,
-                    };
+                    // Only the detail page offers the wider grant, with its radio in view (every bot
+                    // unless it is set to Only the bots waiting). One click anywhere else (the bell,
+                    // a banner, a row) lets in just the bots waiting on the request.
+                    let scope = item.access.as_ref().map_or(crate::host::summon::Scope::Everyone, |ask| folder_scope(ask, here, self.co.nyd.folder_only == Some(n)));
                     self.allow_folder(company, item, scope, !here, cx)
                 },
                 _ => {
@@ -2123,6 +2122,16 @@ pub(in crate::shell) fn folder_words(place: &str) -> String {
     }
 }
 
+/// Who an Allow on `ask` lets in. Only the detail page offers the wider grant, with its radio in
+/// view: every bot unless it is set to `only`. One click anywhere else (the bell, a banner, a
+/// row) lets in just the bots waiting.
+fn folder_scope(ask: &loomfox_core::approval::AccessRequest, on_detail_page: bool, only: bool) -> crate::host::summon::Scope {
+    if on_detail_page && !only {
+        return crate::host::summon::Scope::Everyone;
+    }
+    crate::host::summon::Scope::Only(ask.waiters().into_iter().map(|waiter| waiter.fox).collect())
+}
+
 /// What an Allow on a folder came to: "Nadia, Reed and Theo can work in #contribution’s folder
 /// now and are answering.", naming up to three bots, else "Your bots".
 fn allowed_line(bots: &[String], folder: &str, answering: bool) -> String {
@@ -2138,7 +2147,24 @@ fn allowed_line(bots: &[String], folder: &str, answering: bool) -> String {
 #[cfg(test)]
 mod tests {
     use crate::data::{CompanyView, FoxView};
-    use super::{Page, allowed_line, folder_words};
+    use super::{Page, allowed_line, folder_scope, folder_words};
+
+    #[test]
+    fn one_click_allow_lets_in_only_the_bots_waiting_and_the_detail_page_offers_every_bot() {
+        use crate::host::summon::Scope;
+        let waiter = |fox: &str| loomfox_core::approval::Waiter { fox: fox.into(), ..Default::default() };
+        let ask = loomfox_core::approval::AccessRequest { fox: "mira".into(), also: vec![waiter("nadia")], ..Default::default() };
+        let only = |scope: Scope| match scope {
+            Scope::Only(foxes) => foxes,
+            Scope::Everyone => panic!("wider than asked"),
+        };
+        // The bell, a banner or a row.
+        assert_eq!(only(folder_scope(&ask, false, false)), ["mira", "nadia"]);
+        // The detail page with its radio on Only.
+        assert_eq!(only(folder_scope(&ask, true, true)), ["mira", "nadia"]);
+        // The detail page with its radio on every bot, which it shows before Allow.
+        assert!(matches!(folder_scope(&ask, true, false), Scope::Everyone));
+    }
 
     #[test]
     fn the_allowed_toast_names_up_to_three_bots() {

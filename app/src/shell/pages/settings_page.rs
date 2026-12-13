@@ -13,7 +13,7 @@ use crate::shell::Shell;
 use crate::shell::pages::onboarding::probed;
 use crate::shell::molecules::project_tile::{ICONS, SWATCHES, auto_swatch, tile};
 use crate::tokens::brand;
-use crate::tokens::icons::{ARROW_LEFT, BELL, BOOK_OPEN, BUILDING_2, COPY, FOLDER_OPEN, HARD_DRIVE, IMAGE, ROTATE_CCW, PLUG, SEARCH, SETTINGS, SQUARE_TERMINAL, TRASH_2, icon};
+use crate::tokens::icons::{ARROW_LEFT, BELL, BOOK_OPEN, BUILDING_2, COPY, FOLDER_OPEN, HARD_DRIVE, IMAGE, ROTATE_CCW, PLUG, SEARCH, SETTINGS, SHIELD, SQUARE_TERMINAL, TRASH_2, icon};
 use crate::tokens::theme::Theme;
 use crate::ui::button::{Button, ButtonSize, ButtonVariant};
 use crate::ui::scroll_area::ScrollArea;
@@ -42,6 +42,8 @@ pub(in crate::shell) enum SettingsSection {
     Library,
     Storage,
     Notifications,
+    /// Settings › Access: what you let every bot do.
+    Access,
 }
 
 impl Shell {
@@ -67,7 +69,8 @@ impl Shell {
             | SettingsSection::Connectors
             | SettingsSection::Library
             | SettingsSection::Storage
-            | SettingsSection::Notifications => Some(section),
+            | SettingsSection::Notifications
+            | SettingsSection::Access => Some(section),
             _ => None,
         };
         // Leaving the Hire page drops a draft still being written.
@@ -127,6 +130,7 @@ impl Shell {
             | SettingsSection::Hire
             | SettingsSection::Connectors
             | SettingsSection::Library
+            | SettingsSection::Access
             | SettingsSection::Notifications => {},
         }
         cx.notify();
@@ -209,6 +213,12 @@ impl Shell {
                 "Notifications",
                 Some("Everything always lands in the bell. Choose where else it reaches you.".into()),
                 self.notifications_page(theme, cx),
+                theme,
+            ),
+            SettingsSection::Access => self.page_frame(
+                "Access",
+                Some("What you let every bot of this company do without asking again.".into()),
+                self.access_page(theme, cx),
                 theme,
             ),
             SettingsSection::Library => self.page_frame(
@@ -426,6 +436,19 @@ impl Shell {
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.open_settings_section(SettingsSection::Notifications, window, cx)
                 })),
+            ));
+        }
+        if shown(&["access", "folders", "trust", "allow", "permission"]) {
+            loomfox.push(probed(
+                "settings-tab-access",
+                nav_row(
+                    "settings-tab-access".into(),
+                    section == SettingsSection::Access,
+                    icon(SHIELD).size(px(16.0)).text_color(theme.muted_foreground).into_any_element(),
+                    "Access".into(),
+                    None,
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.open_settings_section(SettingsSection::Access, window, cx))),
             ));
         }
         if shown(&["skills", "library", "skills.sh"]) {
@@ -1098,6 +1121,51 @@ impl Shell {
             )
             .child(div().text_xs().text_color(theme.muted_foreground).child("The rail, the top bar and your bots see the new name. Its folder keeps its id."))
             .children(self.projects.company_error.clone().map(|error| probed("company-name-error", crate::shell::templates::companies::error_line(error, theme))))
+            .into_any_element()
+    }
+
+    /// Settings › Access: each "every bot" folder grant, with Remove. Remove takes back the grant:
+    /// bots hired later ask again, and the bots it let in lose it.
+    fn access_page(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let granted = self.current_company().filter(|company| loomfox_core::folder_trust::everyone_trusted(&company.path));
+        let Some(company) = granted else {
+            return div()
+                .id("access-none")
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child("Nothing is open to every bot. When you allow a folder for every bot in a company, it is listed here.")
+                .into_any_element();
+        };
+        let path = company.path.clone();
+        div()
+            .id("access-every-bot")
+            .flex()
+            .items_center()
+            .gap_3()
+            .px_5()
+            .py_4()
+            .rounded_lg()
+            .border_1()
+            .border_color(theme.border)
+            .bg(brand::panel_raised())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("Every bot in {}", company.name)))
+                    .child(div().text_xs().text_color(theme.muted_foreground).child("Can work in all the company's channel folders, bots hired later too.")),
+            )
+            .child(probed(
+                "access-remove",
+                Button::new("access-remove", "Remove").size(ButtonSize::Sm).on_click(cx.listener(move |this, _, _, cx| {
+                    this.projects.company_error = loomfox_core::folder_trust::revoke_everyone(&path).err();
+                    this.reload(cx);
+                    cx.notify();
+                })),
+            ))
             .into_any_element()
     }
 

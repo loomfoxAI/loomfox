@@ -276,7 +276,7 @@ fn agent_context_is_json_covering_every_command() {
     ] {
         assert!(commands.contains(&format!("loomfox {expected}").as_str()), "agent-context lacks {expected}");
     }
-    assert_eq!(commands.len(), 92, "a command was added: list it above too");
+    assert_eq!(commands.len(), 93, "a command was added: list it above too");
     let merge = context["commands"].as_array().unwrap().iter().find(|c| c["command"] == "loomfox task merge").unwrap();
     assert!(merge["args"].as_array().unwrap().iter().any(|arg| arg["long"] == "--commit-all"));
     assert!(context["global_options"].as_array().unwrap().iter().any(|arg| arg["long"] == "--json"));
@@ -1517,6 +1517,34 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$HOME/typed-$LOOMFOX_FOX";
     assert_eq!(trusted["projects"][later_key.as_str()]["hasTrustDialogAccepted"], true, "{trusted}");
     let runs = env.json(&["dispatch", "list"])["dispatches"].as_array().unwrap().clone();
     assert!(runs.iter().filter(|run| run["worker"] == "nadia").count() >= 2, "{runs:?}");
+
+    // Allow let in the bots that waited, nobody else: the company's "every bot" is not set.
+    let company_toml = || std::fs::read_to_string(env.company().join("company.toml")).unwrap_or_default();
+    assert!(!company_toml().contains("trust_all_folders"), "{}", company_toml());
+    assert!(!std::fs::read_to_string(env.company().join("foxes/nadia/fox.toml")).unwrap().contains("trust_all_granted"));
+    // `--everyone` is the wider choice, and `revoke-folders` takes it back; a bot you let in on
+    // its own keeps its grant.
+    let last = env.company().join("channels/last");
+    std::fs::create_dir_all(&last).unwrap();
+    std::fs::write(last.join("channel.toml"), "name = \"last\"\nmembers = []\n").unwrap();
+    let late = env.company().join("foxes/late");
+    std::fs::create_dir_all(&late).unwrap();
+    std::fs::write(late.join("fox.toml"), "name = \"Late\"\nreports_to = \"GOD\"\n").unwrap();
+    env.json(&["channel", "post", "last", "--body", "@late a look?"]);
+    let ask = folder_items().into_iter().find(|item| item["status"] == "pending" && item["requested_by"] == "late").unwrap_or_else(|| panic!("{:?}", folder_items()));
+    let wide = env.json(&["approval", "approve", &ask["number"].to_string(), "--everyone"]);
+    assert_eq!(wide["status"], "approved", "{wide}");
+    assert!(company_toml().contains("trust_all_folders = true"), "{}", company_toml());
+    let late_toml = || std::fs::read_to_string(late.join("fox.toml")).unwrap();
+    assert!(late_toml().contains("trust_folders = true"), "{}", late_toml());
+    let back = env.json(&["approval", "revoke-folders"]);
+    assert!(back["revoked"].as_array().unwrap().iter().any(|id| id == "late"), "{back}");
+    assert!(!company_toml().contains("trust_all"), "{}", company_toml());
+    assert!(!late_toml().contains("trust_folders"), "{}", late_toml());
+    assert!(std::fs::read_to_string(env.company().join("foxes/mira/fox.toml")).unwrap().contains("trust_folders = true"));
+    // Only you: an agent can't take it back.
+    let refused = env.cmd(&["approval", "revoke-folders"]).env("LOOMFOX_SESSION", env.home.join("nowhere.jsonl")).output().unwrap();
+    assert_eq!(refused.status.code(), Some(3));
 }
 
 #[cfg(unix)]

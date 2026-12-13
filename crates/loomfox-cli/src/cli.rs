@@ -586,6 +586,10 @@ pub enum ApprovalCommand {
         approval: String,
         #[arg(long)]
         note: Option<String>,
+        /// A folder request: let every bot of the company work in its channel folders, those
+        /// hired later too. Without it, only the bots waiting on the request are let in.
+        #[arg(long)]
+        everyone: bool,
     },
     /// Send it back with what to change (the user only). The note goes to the bot that asked, as
     /// mail; one with no run going is woken with it.
@@ -615,6 +619,9 @@ pub enum ApprovalCommand {
         #[arg(long, value_name = "TIME")]
         until: Option<String>,
     },
+    /// Take back "every bot" for channel folders (the user only): bots hired later ask again, and
+    /// the bots it let in lose the grant. A bot you let in on its own keeps it.
+    RevokeFolders,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]

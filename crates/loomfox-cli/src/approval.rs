@@ -247,11 +247,11 @@ fn decided_word(status: Status) -> &'static str {
     }
 }
 
-fn decide(here: &Here, key: &str, status: Status, note: Option<String>) -> Result<Out> {
+fn decide(here: &Here, key: &str, status: Status, note: Option<String>, everyone: bool) -> Result<Out> {
     refuse_agents("Only you can decide approvals.")?;
     let item = approval::get(&here.company.path, key)?;
     if item.kind == approval::Kind::Access {
-        return access(here, &item, status);
+        return access(here, &item, status, everyone);
     }
     let trash = loomfox_core::project::trash_dir();
     let decided = approval::decide(&here.company.path, &item, status, note.as_deref(), trash.as_deref())?;
@@ -294,9 +294,19 @@ fn decide(here: &Here, key: &str, status: Status, note: Option<String>) -> Resul
     Ok(Out::new(text, value))
 }
 
+/// Who an Allow on `item` lets in: the bots waiting on it, or with `--everyone` every bot of the
+/// company (a wider grant than the request asked for, so it is asked for).
+fn folder_scope(item: &approval::Approval, everyone: bool) -> loomfox_host::summon::Scope {
+    use loomfox_host::summon::Scope;
+    match (&item.access, everyone) {
+        (Some(ask), false) => Scope::Only(ask.waiters().into_iter().map(|waiter| waiter.fox).collect()),
+        _ => Scope::Everyone,
+    }
+}
+
 /// An access request: approve is Allow (the folder is granted and the bot woken again for
 /// what it was called for), decline is Not now.
-fn access(here: &Here, item: &approval::Approval, status: Status) -> Result<Out> {
+fn access(here: &Here, item: &approval::Approval, status: Status, everyone: bool) -> Result<Out> {
     let who: Vec<String> = item.access.as_ref().map(|ask| ask.waiters().iter().map(|waiter| here.fox_name(&waiter.fox)).collect()).unwrap_or_default();
     let name = approval::join_names(&who);
     match status {
@@ -304,7 +314,7 @@ fn access(here: &Here, item: &approval::Approval, status: Status) -> Result<Out>
             let dir = loomfox_host::dir();
             let claude_json = loomfox_core::folder_trust::user_claude_json().ok_or("No home folder.")?;
             let host = || dir.as_deref().ok_or_else(|| "Loomfox's host folder can't be found".to_string()).and_then(loomfox_host::summon::host_in);
-            let answered = loomfox_host::summon::allow_folder(host, &here.globe, &here.company, item, &claude_json, &loomfox_host::summon::Scope::Everyone)?;
+            let answered = loomfox_host::summon::allow_folder(host, &here.globe, &here.company, item, &claude_json, &folder_scope(item, everyone))?;
             let mut text = format!("You allowed #{} {}.", item.n, item.title);
             for (fox, woken) in &answered.each {
                 match woken {
@@ -408,11 +418,21 @@ pub fn approval(global: &Global, command: ApprovalCommand) -> Result<Out> {
             let item = approval::get(&here.company.path, &key)?;
             Ok(Out::new(describe(&here, &item), approval_json(&here, &item)))
         },
-        ApprovalCommand::Approve { approval: key, note } => decide(&here, &key, Status::Approved, note),
+        ApprovalCommand::Approve { approval: key, note, everyone } => decide(&here, &key, Status::Approved, note, everyone),
         ApprovalCommand::RequestChanges { approval: key, note } => {
-            decide(&here, &key, Status::ChangesRequested, Some(note))
+            decide(&here, &key, Status::ChangesRequested, Some(note), false)
         },
-        ApprovalCommand::Decline { approval: key, note } => decide(&here, &key, Status::Declined, note),
+        ApprovalCommand::Decline { approval: key, note } => decide(&here, &key, Status::Declined, note, false),
+        ApprovalCommand::RevokeFolders => {
+            refuse_agents("Only you can take back folder access.")?;
+            let taken = loomfox_core::folder_trust::revoke_everyone(&here.company.path)?;
+            let names: Vec<String> = taken.iter().map(|id| here.fox_name(id)).collect();
+            let text = match names.as_slice() {
+                [] => "Nothing was granted to every bot.".to_string(),
+                names => format!("Every bot is taken back: {} ask again for the channel folders.", approval::join_names(names)),
+            };
+            Ok(Out::new(text, json!({ "revoked": taken })))
+        },
         ApprovalCommand::Answer { approval: key, text } => {
             let item = approval::get(&here.company.path, &key)?;
             let asked = item.open_question().cloned().ok_or_else(|| format!("Nothing was asked on approval #{} that waits for an answer.", item.n))?;
