@@ -43,6 +43,7 @@ pub(super) mod setup_guide;
 pub(crate) mod simulator;
 pub(super) mod skills_sheet;
 pub(super) mod storage;
+pub(super) mod subtasks;
 pub(super) mod tasks;
 pub(crate) mod terminal_view;
 pub(super) mod update_card;

@@ -102,10 +102,6 @@ impl PanelEdge {
         self.over.set(over);
     }
 
-    pub fn dragging(&self) -> bool {
-        self.drag.is_some()
-    }
-
     fn clamp(&self, width: f32) -> (f32, Option<PanelLimit>) {
         clamp_task_panel_width(width, self.row.get(), self.over.get())
     }
@@ -280,7 +276,10 @@ impl Render for PanelEdge {
             .child(
                 // Where the edge is on screen, for the pointer's height on it.
                 gpui::canvas(
-                    move |bounds, _, _| top.set(f32::from(bounds.origin.y)),
+                    move |bounds, _, _| {
+                        top.set(f32::from(bounds.origin.y));
+                        crate::probe::record("tp-panel-edge", bounds);
+                    },
                     |_, _, _, _| {},
                 )
                 .absolute()
@@ -310,6 +309,38 @@ impl Render for PanelEdge {
 impl gpui::Focusable for PanelEdge {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
+    }
+}
+
+impl crate::shell::Shell {
+    /// Keeps the width the task panel's edge sets: live while dragging, saved to ui.json when a
+    /// drag ends, ←/→ move it, or a double-click or Home resets it.
+    pub(in crate::shell) fn wire_task_panel_edge(&mut self, cx: &mut Context<Self>) {
+        let events = cx.subscribe(&self.tp.edge, |this, _, event: &EdgeEvent, cx| {
+            match event {
+                EdgeEvent::Resized(width) => this.projects.state.view.task_panel_width = Some(*width),
+                EdgeEvent::Committed(width) => {
+                    this.projects.state.view.task_panel_width = *width;
+                    this.projects.state.save();
+                },
+            }
+            cx.notify();
+        });
+        self._subscriptions.push(events);
+    }
+
+    /// The task panel's width now: the one dragged to (or the default), within its limits for
+    /// the row it is in.
+    pub(in crate::shell) fn tp_panel_w(&self) -> f32 {
+        let saved = self.projects.state.view.task_panel_width.unwrap_or(crate::ui_state::TASK_PANEL_WIDTH);
+        let over = self.tp_narrow();
+        clamp_task_panel_width(saved, self.tp.body_w.get(), over).0
+    }
+
+    /// The panel with its resize edge on its left border.
+    pub(in crate::shell) fn tp_panel_with_edge(&self, panel: gpui::AnyElement, cx: &App) -> gpui::AnyElement {
+        self.tp.edge.read(cx).frame(self.tp_panel_w(), self.tp.body_w.get(), self.tp_narrow());
+        div().relative().flex_none().h_full().child(panel).child(self.tp.edge.clone()).into_any_element()
     }
 }
 
@@ -401,7 +432,7 @@ mod tests {
         let heard = view.read_with(cx, |page, _| page.heard.borrow().clone());
         assert_eq!(heard.last(), Some(&EdgeEvent::Committed(Some(560.0))), "saved once, on release: {heard:?}");
         assert!(heard[..heard.len() - 1].iter().all(|event| matches!(event, EdgeEvent::Resized(_))), "nothing saved mid-drag");
-        assert!(!edge.read_with(cx, |edge, _| edge.dragging()));
+        assert!(edge.read_with(cx, |edge, _| edge.drag.is_none()));
     }
 
     #[gpui::test]

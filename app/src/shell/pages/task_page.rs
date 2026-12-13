@@ -11,7 +11,7 @@ use gpui::{
 };
 use loomfox_core::activity::verb;
 use loomfox_core::fox::GOD;
-use loomfox_core::task::{self, Message, NewTask, Task, TaskStatus};
+use loomfox_core::task::{self, Message, Task, TaskStatus};
 use loomfox_core::usage::Run;
 
 use crate::shell::templates::companies::{Page, dollars, limit_usd, quiet};
@@ -92,6 +92,8 @@ pub(in crate::shell) struct TaskPageData {
     pub report: Option<String>,
     /// Every label the project's tasks use, for Labels' suggestions.
     pub labels: Vec<String>,
+    /// The order its sub-tasks show in, by id ([`task::subtask_order`]).
+    pub subtask_order: Vec<String>,
 }
 
 pub(in crate::shell) struct TaskPageUi {
@@ -130,7 +132,10 @@ pub(in crate::shell) struct TaskPageUi {
     pub reply: Entity<TextInput>,
     /// Files held in the chat box (picked, dropped or pasted), sent with the next message.
     pub files: Vec<PathBuf>,
-    pub subtask: Option<Entity<TextInput>>,
+    /// The sub-tasks section's state (adding, menus, hover).
+    pub subs: crate::shell::organisms::subtasks::SubtasksUi,
+    /// The panel's left edge: drag to resize, double-click to reset.
+    pub edge: Entity<crate::shell::molecules::panel_resize::PanelEdge>,
     /// Mark waiting on…: what it waits on you for, being typed.
     pub block: Option<Entity<TextInput>>,
     /// Request changes: the note for its bot, being typed (Enter sends it back).
@@ -169,7 +174,8 @@ impl TaskPageUi {
             reply_to: None,
             history: 0,
             reply: cx.new(|cx| Textarea::new(cx).bare().placeholder(reply_placeholder(None))),
-            subtask: None,
+            subs: Default::default(),
+            edge: cx.new(crate::shell::molecules::panel_resize::PanelEdge::new),
             block: None,
             send_back: None,
             notice: None,
@@ -756,7 +762,7 @@ impl Shell {
         if !same {
             self.tp.data = None;
             self.tp.tab = TaskTab::Chat;
-            self.tp.subtask = None;
+            self.tp.subs = Default::default();
             self.tp.reply_to = None;
             self.tp.notice = None;
             self.tp.label_add = None;
@@ -882,6 +888,7 @@ impl Shell {
                     }
                 }
             }
+            let subtask_order = task::subtask_order(&task);
             Ok::<_, String>(TaskPageData {
                 project_id,
                 files: files.map(|files| files.into_iter().map(|file| {
@@ -903,6 +910,7 @@ impl Shell {
                 company: company_path.clone(),
                 report,
                 labels,
+                subtask_order,
             })
         });
         cx.spawn(async move |this, cx| {
@@ -1481,113 +1489,7 @@ impl Shell {
                 let body = self.doc_text("tp-desc", task.body.trim(), Some(company), theme, cx);
                 selectable_text::area(&self.ch.select, "tp-desc", body, cx)
             });
-        let children: Vec<&TaskRow> = company
-            .task_rows()
-            .filter_map(|row| row.task.as_ref())
-            .filter(|child| task.id.is_some() && child.parent == task.id)
-            .collect();
-        let children_done = children.iter().filter(|child| child.status == TaskStatus::Done).count();
-        let add_sub = probed(
-            "tp-add-sub",
-            ghost_pill(theme)
-                .id("tp-add-sub")
-                .cursor_pointer()
-                .hover(|this| this.border_color(theme.ring))
-                .child("+ Sub-task")
-                .on_click(cx.listener(|this, _, window, cx| this.start_subtask(window, cx))),
-        );
-        let sub_rows = children.iter().enumerate().map(|(ix, child)| {
-            let target = child.id.clone().unwrap_or_default();
-            let child_state = row_state(company, child, now);
-            let done = child.status == TaskStatus::Done;
-            probed(
-                format!("tp-sub-{ix}"),
-                div()
-                    .id(("tp-sub", ix))
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .px(px(14.0))
-                    .py(px(8.0))
-                    .when(ix > 0, |this| this.border_t_1())
-                    .border_color(theme.border)
-                    .cursor_pointer()
-                    .hover(|this| this.bg(theme.accent))
-                    .child(crate::shell::glyph_mark(Glyph::of(&child_state), 12.0, format!("tp-sub-mark-{ix}"), theme, cx))
-                    .child(div().flex_none().text_xs().font_family(mono.clone()).text_color(gpui::rgb(0x6f6e72)).child(target.clone()))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(13.5))
-                                    .when(done, |this| this.text_color(gpui::rgb(0x6f6e72)).line_through())
-                                    .child(child.title.clone()),
-                            )
-                            .child(crate::shell::molecules::task_state::state_line(&child_state, None, format!("tp-sub-{ix}"), now, theme, cx)),
-                    )
-                    .when(!done, |this| this.child(state_badge(&child_state, format!("tp-sub-{ix}"), theme, cx)))
-                    .on_click(cx.listener(move |this, _, window, cx| this.open_task_id(&target, window, cx))),
-            )
-        });
-        let sub_input = self.tp.subtask.clone().map(|input| {
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .px(px(14.0))
-                .py_2()
-                .when(!children.is_empty(), |this| this.border_t_1())
-                .border_color(theme.border)
-                .child(div().flex_1().child(probed("tp-sub-title", input)))
-                .child(probed(
-                    "tp-sub-add",
-                    Button::new("tp-sub-add", "Add").size(ButtonSize::Sm).on_click(cx.listener(|this, _, _, cx| this.add_subtask(cx))),
-                ))
-        });
-        let progress = (!children.is_empty()).then(|| {
-            div().flex_1().max_w(px(120.0)).h(px(4.0)).rounded(px(4.0)).bg(gpui::rgb(0x232326)).child(
-                div().h_full().w(relative(children_done as f32 / children.len() as f32)).rounded(px(4.0)).bg(theme.foreground),
-            )
-        });
-        let has_rows = !children.is_empty() || self.tp.subtask.is_some();
-        let subtasks = div()
-            .flex()
-            .flex_col()
-            .rounded(px(12.0))
-            .border_1()
-            .border_color(theme.border)
-            .bg(brand::panel_raised())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .px(px(14.0))
-                    .py(px(10.0))
-                    .when(has_rows, |this| this.border_b_1().border_color(theme.border))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(13.0)).child("Sub-tasks"))
-                    .when(!children.is_empty(), |this| {
-                        this.child(
-                            div().text_xs().font_features(crate::tokens::fonts::numeric()).text_color(theme.muted_foreground).child(format!(
-                                "{children_done} of {}",
-                                children.len()
-                            )),
-                        )
-                    })
-                    .children(progress)
-                    .child(div().flex_1())
-                    .child(add_sub),
-            )
-            .children(sub_rows)
-            .children(sub_input)
-            .when(!has_rows, |this| this.child(div().px(px(14.0)).pb_3().child(quiet("None yet.", theme))));
+        let subtasks = self.task_subtasks(company, now, theme, cx);
         // Archived: off the board until Unarchive.
         let archived_line = task.archived.then(|| {
             probed("tp-archived", quiet("Archived: it is off the board and its folder is gone. Unarchive in ⋯ brings it back.", theme))
@@ -1722,9 +1624,9 @@ impl Shell {
             )
             .child(description)
             .into_any_element();
-        let sections: Vec<AnyElement> = [Some(description), self.task_sessions(company, data, now, theme, cx), Some(subtasks.into_any_element())].into_iter().flatten().collect();
+        let sections: Vec<AnyElement> = [Some(description), self.task_sessions(company, data, now, theme, cx), Some(subtasks)].into_iter().flatten().collect();
         let narrow = self.tp_narrow();
-        let panel = self.tp_panel_shown().then(|| self.task_panel(company, data, run, now, sections, &mono, theme, cx));
+        let panel = self.tp_panel_shown().then(|| self.task_panel(company, data, run, now, sections, &mono, theme, cx)).map(|panel| self.tp_panel_with_edge(panel, cx));
         // Narrow, the panel lies over the chat's right edge instead of squeezing it.
         let panel = panel.map(|panel| match narrow {
             true => div().absolute().top_0().right_0().bottom_0().shadow_lg().child(panel).into_any_element(),
@@ -1753,6 +1655,8 @@ impl Shell {
                     let shown = this.tp_panel_shown();
                     this.set_task_panel(!shown, cx);
                     cx.stop_propagation();
+                } else if this.tp.focus.is_focused(window) && this.subtasks_key(event, window, cx) {
+                    cx.stop_propagation();
                 }
             }))
             .child(top)
@@ -1763,7 +1667,7 @@ impl Shell {
     }
 
     /// Whether the chat and panel's row is too narrow for the panel beside the chat.
-    fn tp_narrow(&self) -> bool {
+    pub(in crate::shell) fn tp_narrow(&self) -> bool {
         let width = self.tp.body_w.get();
         width > 0.0 && width < PANEL_W + CHAT_MIN_W
     }
@@ -1908,47 +1812,6 @@ impl Shell {
         } else {
             self.co.task_paused.remove(path);
         }
-        cx.notify();
-    }
-
-    fn start_subtask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let input = cx.new(|cx| TextInput::new(cx).placeholder("What the sub-task is"));
-        let handle = input.read(cx).focus_handle(cx);
-        self.tp.subtask = Some(input);
-        window.focus(&handle, cx);
-        cx.notify();
-    }
-
-    /// Adds the typed sub-task: same project and worker, its parent this task.
-    fn add_subtask(&mut self, cx: &mut Context<Self>) {
-        let Some(input) = self.tp.subtask.clone() else { return };
-        let title = input.read(cx).text().trim().to_string();
-        let Some(data) = &self.tp.data else { return };
-        let Some(parent) = data.task.id.clone() else {
-            self.co.error = Some("Only a task with an id can have sub-tasks.".into());
-            cx.notify();
-            return;
-        };
-        let new = NewTask {
-            title,
-            fox: data.task.fox.clone(),
-            agent: data.task.agent.clone(),
-            goal: data.task.goal,
-            parent: Some(parent),
-            ..NewTask::default()
-        };
-        let Some(company) = self.current_company() else { return };
-        let Some(project) = company.projects.iter().find(|project| project.id == data.project_id) else { return };
-        let project = loomfox_core::Project::open(project.path.clone());
-        match task::create(&project, &new) {
-            Ok(_) => {
-                self.tp.subtask = None;
-                self.co.error = None;
-            },
-            Err(error) => self.co.error = Some(error),
-        }
-        self.reload(cx);
-        self.load_task_page(cx);
         cx.notify();
     }
 
@@ -3250,6 +3113,7 @@ impl Shell {
             .child(prop("Reviewer", reviewer_menu.into_any_element()))
             .children(approver)
             .child(prop("Labels", labels))
+            .child(prop("Sub-tasks", self.subtasks_count_value(company, theme)))
             .children(label_box);
 
         let id = task.id.clone().unwrap_or_default();
@@ -3389,14 +3253,13 @@ impl Shell {
         .into_iter()
         .filter(|(_, ids)| !ids.is_empty())
         .collect();
-        // Links: Parent, Waiting on and Blocking always show, quiet when empty, as on the board;
-        // Sub-tasks only when it has some.
+        // Links: Parent, Waiting on and Blocking always show, quiet when empty, as on the board.
+        // Sub-tasks are counted with the properties; their list lives in the brief.
         let links = group()
             .child(prop("Parent", parent))
             .child(prop("Waiting on", blocked_by))
             .children(dep_box)
-            .child(prop("Blocking", link_chips(blocking_ids, "tp-link-blocking")))
-            .when(!sub_ids.is_empty(), |this| this.child(prop("Sub-tasks", link_chips(sub_ids, "tp-link-sub"))));
+            .child(prop("Blocking", link_chips(blocking_ids, "tp-link-blocking")));
         let per_task = data.bot.as_ref().and_then(|bot| bot.per_task_usd);
         let runtime: u64 = data.runs.iter().map(|run| run.session.ran_for()).sum();
 
@@ -3688,7 +3551,7 @@ impl Shell {
         };
         div()
             .id("tp-panel-body")
-            .w(px(PANEL_W))
+            .w(px(self.tp_panel_w()))
             .flex_none()
             .h_full()
             .overflow_y_scroll()
@@ -4237,6 +4100,7 @@ fn task_driver(company: &CompanyView, fox: Option<&str>, key: &str) -> Driver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use loomfox_core::task::NewTask;
 
     /// A banner in a column too narrow for its words and its buttons side by side; where each
     /// piece was laid out goes in `drawn`.

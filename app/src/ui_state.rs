@@ -398,7 +398,7 @@ pub enum PanelLimit {
 /// (`over`, a row too narrow for both) it may take the row.
 pub fn task_panel_max(row: f32, over: bool) -> f32 {
     let room = if over { row } else { row - TASK_CENTRE_MIN };
-    room.min(TASK_PANEL_MAX).max(TASK_PANEL_MIN)
+    room.clamp(TASK_PANEL_MIN, TASK_PANEL_MAX)
 }
 
 /// `width` kept between the least and the most [`task_panel_max`] allows, with the limit it hit.
