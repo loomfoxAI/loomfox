@@ -173,6 +173,16 @@ fn finished_tasks(company: &CompanyView) -> Vec<(String, std::path::PathBuf, Str
     out
 }
 
+/// The thread panel's left edge being dragged.
+#[derive(Clone)]
+struct DraggedThreadEdge;
+
+impl Render for DraggedThreadEdge {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
 /// A worker woken by your mention, until it answers in the thread or its run ends.
 #[derive(Clone, Debug)]
 pub(in crate::shell) struct Reading {
@@ -2450,7 +2460,23 @@ impl Shell {
                 })
             })
             .or_else(|| self.ch.panel.map(|view| self.channel_panel(company, item, &tasks, view, theme, cx)));
-        div().relative().flex_1().min_h_0().flex().child(main).children(panel).children(self.attach_preview(theme, cx)).children(self.picture_view(theme, cx)).into_any_element()
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            // The thread's left edge is dragged against this page's bounds.
+            .on_drag_move::<DraggedThreadEdge>(cx.listener(|this, event: &gpui::DragMoveEvent<DraggedThreadEdge>, _, cx| {
+                let page = event.bounds.size.width.into();
+                let width = crate::ui_state::clamp_thread_width(f32::from(event.bounds.right() - event.event.position.x), page);
+                if this.projects.state.view.thread_width != Some(width) {
+                    this.projects.state.view.thread_width = Some(width);
+                    cx.notify();
+                }
+            }))
+            .on_drop(cx.listener(|this, _: &DraggedThreadEdge, _, _| this.projects.state.save()))
+            .child(main)
+            .children(panel).children(self.attach_preview(theme, cx)).children(self.picture_view(theme, cx)).into_any_element()
     }
 
     /// The pictures of the post whose picture is open.
@@ -4190,9 +4216,11 @@ impl Shell {
         }
         rows.extend(self.pending_rows(company, &item.name, Some(&first.id), theme, cx));
         rows.extend(self.waking_rows(company, &item.name, Some(&first.id), theme, cx));
+        let width = self.projects.state.view.thread_width.unwrap_or(crate::ui_state::THREAD_WIDTH);
         div()
+            .relative()
             .flex_none()
-            .w(px(400.0))
+            .w(px(width))
             .h_full()
             .flex()
             .flex_col()
@@ -4258,6 +4286,25 @@ impl Shell {
                     .gap_2()
                     .children(self.heads_up(true, theme))
                     .child(self.channel_composer(company, true, "Reply in the thread", theme, cx)),
+            )
+            // Last, so the header and stream don't cover the left-edge handle: drag to widen, double click for the default.
+            .child(
+                div()
+                    .id("ch-thread-resize")
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(px(-1.0))
+                    .w(px(8.0))
+                    .cursor_col_resize()
+                    .hover(|style| style.bg(theme.accent))
+                    .on_drag(DraggedThreadEdge, |edge, _, _, cx| cx.new(|_| edge.clone()))
+                    .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
+                        if event.click_count() >= 2 && this.projects.state.view.thread_width.take().is_some() {
+                            this.projects.state.save();
+                            cx.notify();
+                        }
+                    })),
             )
             .into_any_element()
     }
@@ -4359,14 +4406,16 @@ impl Shell {
             .flatten()
             .map(|answers| {
                 let nobody = answers == Answers::Nobody;
-                probed(
+                // Shrinks (and clips) before it pushes Send past the composer's edge.
+                div().min_w_0().overflow_hidden().flex().child(probed(
                     format!("{place}-answers"),
                     div()
                         .flex_none()
+                        .whitespace_nowrap()
                         .text_xs()
                         .text_color(if nobody { brand::apricot() } else { theme.muted_foreground })
                         .child(answers_line_in(company, &shown, &answers)),
-                )
+                ))
             });
         let (beside, under) = if in_thread { (None, answers) } else { (answers, None) };
         let picker = trailing_mention(&text).map(|(_, word)| {
