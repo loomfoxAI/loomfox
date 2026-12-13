@@ -642,7 +642,7 @@ impl Shell {
                 company.profiles.iter().filter(|p| p.connectors.contains(&connector.id)).map(|p| p.name.clone()).collect();
             let id = connector.id.clone();
             row(
-                crate::shell::atoms::logos::connector_mark(&connector.catalog, &connector.name, 28.0).into_any_element(),
+                crate::shell::atoms::logos::connector_logo(connector, 28.0).into_any_element(),
                 div().text_sm().child(connector.name.clone()),
                 format!("{} · {}", where_line(connector), if users.is_empty() { "no bot uses it".to_string() } else { users.join(", ") }),
                 probed(
