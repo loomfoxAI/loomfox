@@ -4347,6 +4347,7 @@ impl Shell {
         input.update(cx, |input, cx| input.set_highlights(tint, cx));
         // Who will answer, before you send (your notes call nobody this way): beside Send, or
         // under the box in a thread, where the row has no room for it.
+        let shown = self.shown_key().unwrap_or_default();
         let answers = (!notes)
             .then(|| {
                 let key = self.shown_key()?;
@@ -4364,7 +4365,7 @@ impl Shell {
                         .flex_none()
                         .text_xs()
                         .text_color(if nobody { brand::apricot() } else { theme.muted_foreground })
-                        .child(answers_line(company, &answers)),
+                        .child(answers_line_in(company, &shown, &answers)),
                 )
             });
         let (beside, under) = if in_thread { (None, answers) } else { (answers, None) };
@@ -4774,6 +4775,31 @@ pub(in crate::shell) fn answers_line(company: &CompanyView, answers: &Answers) -
         },
         Answers::Members => "The channel's bots get it".into(),
         Answers::Nobody => "Nobody answers this: @-mention a bot".into(),
+    }
+}
+
+/// [`answers_line`], with who of them waits for folder access in `channel` (asked in Needs you,
+/// not allowed yet): "Mira, Nadia and Theo answer · Reed is waiting for folder access".
+pub(in crate::shell) fn answers_line_in(company: &CompanyView, channel: &str, answers: &Answers) -> String {
+    let line = answers_line(company, answers);
+    let Answers::Bots(ids) = answers else { return line };
+    let waiting: Vec<String> = ids
+        .iter()
+        .filter(|id| {
+            company.profile(id).is_some_and(|fox| !fox.trust_folders)
+                && company.home.approvals.iter().any(|item| {
+                    item.kind == loomfox_core::approval::Kind::Access
+                        && item.status != loomfox_core::approval::Status::Approved
+                        && item.channel.as_deref() == Some(channel)
+                        && item.access.as_ref().is_some_and(|ask| ask.fox == **id)
+                })
+        })
+        .map(|id| company.profile(id).map(|fox| fox.name.clone()).unwrap_or_else(|| id.clone()))
+        .collect();
+    match waiting.as_slice() {
+        [] => line,
+        [one] => format!("{line} · {one} is waiting for folder access"),
+        [rest @ .., last] => format!("{line} · {} and {last} are waiting for folder access", rest.join(", ")),
     }
 }
 

@@ -147,6 +147,9 @@ pub struct Info {
     /// Compared with the agent's last turn end: typing after it is a draft not yet sent. None
     /// from a host too old to say.
     pub last_input_ms: Option<u64>,
+    /// At its agent's folder-trust prompt, which only you answer: nothing Loomfox sends is typed
+    /// in until then (`INJECT` is held, and callers check this first).
+    pub at_trust: bool,
 }
 
 impl Info {
@@ -160,6 +163,7 @@ impl Info {
             "meta": self.meta,
             "input_idle_ms": self.input_idle_ms,
             "last_input_ms": self.last_input_ms,
+            "at_trust": self.at_trust,
         })
     }
 
@@ -177,6 +181,7 @@ impl Info {
             meta: value["meta"].clone(),
             input_idle_ms: value["input_idle_ms"].as_u64(),
             last_input_ms: value["last_input_ms"].as_u64(),
+            at_trust: value["at_trust"].as_bool().unwrap_or(false),
         })
     }
 }
@@ -246,6 +251,7 @@ mod tests {
             meta: json!({ "launch": "shell", "fox": "ren" }),
             input_idle_ms: Some(1500),
             last_input_ms: Some(1_765_000_000_000),
+            at_trust: false,
         };
         // An older host says nothing: unknown, never "idle".
         let mut old = info.to_json();
@@ -771,14 +777,19 @@ mod tests {
             // Loomfox's mail is held: neither types into the prompt.
             app.send_input_for_test(info.id, b"\x1b[1;1R");
             app.inject(info.id, b"\x1b[200~hi everyone\x1b[201~\r").unwrap();
-            app.list().unwrap();
+            // A mouse report from the tab (moving over it) is not an answer either.
+            terminal.write(b"\x1b[<35;5;5M".to_vec());
+            let listed = app.list().unwrap();
+            assert!(listed.iter().any(|listed| listed.id == info.id && listed.at_trust), "the host says it is at the trust prompt");
             std::thread::sleep(Duration::from_millis(300));
             assert!(!std::fs::read_to_string(&got).unwrap_or_default().contains("hi everyone"), "mail went into the prompt");
-            assert!(!std::fs::read_to_string(&record).unwrap().contains("trust answered"), "a query reply answered the prompt");
-            // You type in the tab: that answers it.
+            assert!(!std::fs::read_to_string(&record).unwrap().contains("trust answered"), "a query reply or the mouse answered the prompt");
+            // You type in the tab: that answers it, and the held mail goes in after.
             terminal.write(b"1\r".to_vec());
             wait_for("your answer", || screen(&terminal).contains("got-"));
             wait_for("answered", || std::fs::read_to_string(&record).unwrap_or_default().contains("trust answered"));
+            assert!(app.list().unwrap().iter().any(|listed| listed.id == info.id && !listed.at_trust));
+            wait_for("the held mail, after your answer", || std::fs::read_to_string(&got).unwrap_or_default().contains("hi everyone"));
             terminal.kill();
         }
     }

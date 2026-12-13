@@ -9,11 +9,11 @@
 //! Only what the files hold is shown: nothing here makes a task, sends a note or predicts an id.
 
 use std::cell::Cell;
+use std::path::Path;
 
 use gpui::{AnyElement, Context, Div, Entity, FocusHandle, Focusable, FontWeight, Hsla, Window, div, prelude::*, px};
 use loomfox_core::approval::{Approval, Kind, Status};
 use loomfox_core::fox::GOD;
-use loomfox_core::task::TaskStatus;
 
 use crate::data::{CompanyView, FoxView, TaskRow};
 use crate::shell::Shell;
@@ -24,7 +24,7 @@ use crate::shell::molecules::task_state::glyph_badge;
 use crate::shell::pages::onboarding::probed;
 use crate::shell::templates::companies::{Page, dollars, error_line, limit_usd, manager_name, probed_wide, quiet};
 use crate::tokens::brand;
-use crate::tokens::icons::{ARROW_RIGHT, CHECK, CHEVRON_LEFT, CHEVRON_RIGHT, SQUARE, icon};
+use crate::tokens::icons::{ARROW_RIGHT, CHECK, CHEVRON_LEFT, CHEVRON_RIGHT, FOLDER, SQUARE, icon};
 use crate::tokens::theme::Theme;
 use crate::ui::button::{Button, ButtonSize, ButtonVariant};
 use crate::ui::dropdown_menu::{DropdownMenu, MenuItem};
@@ -68,7 +68,8 @@ pub(in crate::shell) enum QuestionState {
 /// Whether you can ask the one who asks before deciding: a bot asked (not you, a run with no
 /// bot, or a workflow) and it still waits.
 pub(in crate::shell) fn can_ask(item: &Approval) -> bool {
-    !item.status.decided()
+    item.kind != Kind::Access
+        && !item.status.decided()
         && item.workflow.is_none()
         && item.requested_by != GOD
         && loomfox_core::approval::requester_words(&item.requested_by).is_none()
@@ -149,6 +150,7 @@ pub(in crate::shell) fn asks_phrase(item: &Approval) -> &'static str {
         Kind::Hire => "wants to hire a bot",
         Kind::Budget => "wants more budget",
         Kind::Connector => "wants a connector",
+        Kind::Access => "asks for access",
         Kind::Browser if item.browser.as_ref().is_some_and(|step| step.action == "signin") => "needs you to sign in",
         Kind::Browser => "wants to take a browser step",
         Kind::Decision if item.mail.is_some() => "wants to send a message",
@@ -166,7 +168,14 @@ fn kind_word(kind: Kind) -> &'static str {
         Kind::Decision => "Decision",
         Kind::Browser => "Browser",
         Kind::Connector => "Connector",
+        Kind::Access => "Access",
     }
+}
+
+/// "Let Mira's Claude Code work in the #contribution folder": an access request's heading.
+pub(in crate::shell) fn access_heading(item: &Approval, who: &str) -> Option<String> {
+    let ask = item.access.as_ref().filter(|_| item.kind == Kind::Access)?;
+    Some(format!("Let {who}'s {} work in the {} folder", ask.agent, ask.place))
 }
 
 /// What ‹ › and J / K step through: the approvals waiting on you, oldest first as Needs you
@@ -182,17 +191,6 @@ pub(in crate::shell) fn step_order(approvals: &[Approval], current: u32, now: u6
 pub(in crate::shell) fn neighbour<T: PartialEq + Clone>(order: &[T], current: &T, forward: bool) -> Option<T> {
     let at = order.iter().position(|each| each == current)?;
     if forward { order.get(at + 1).cloned() } else { at.checked_sub(1).and_then(|at| order.get(at).cloned()) }
-}
-
-/// A task's board status as a shape and its word.
-pub(in crate::shell) fn task_glyph(status: TaskStatus) -> (Glyph, &'static str) {
-    match status {
-        TaskStatus::Todo => (Glyph::Queued, "To do"),
-        TaskStatus::Doing => (Glyph::Working, "Doing"),
-        TaskStatus::Review => (Glyph::Review, "Review"),
-        TaskStatus::Done => (Glyph::Done, "Done"),
-        TaskStatus::Discarded => (Glyph::Idle, "Discarded"),
-    }
 }
 
 /// The approval's status as a shape and its word, for its pill.
@@ -467,13 +465,22 @@ impl Shell {
         let composing = self.co.nyd.note.as_ref().is_some_and(|(_, input)| input.read(cx).is_composing());
         let plain = !keys.modifiers.platform && !keys.modifiers.control && !keys.modifiers.alt;
         let open = item.waiting(loomfox_core::time::now_secs()) || item.status == Status::Snoozed;
+        // Folder access: Enter (or ⌘↵) is Allow, also once set aside with Not now.
+        let folder_open = item.kind == Kind::Access && item.status != Status::Approved;
         match keys.key.as_str() {
+            "enter" if folder_open && !composing && (keys.modifiers.platform || !self.note_focused(window, cx)) => {
+                self.decide_here(n, Status::Approved, cx);
+            },
             "enter" if keys.modifiers.platform && !composing && open && self.co.nyd.asking => self.ask_here(n, window, cx),
             "enter" if keys.modifiers.platform && !composing && open && item.kind != Kind::Browser => {
                 let status = if self.co.nyd.changes { Status::ChangesRequested } else { Status::Approved };
                 self.decide_here(n, status, cx);
             },
             "escape" if (self.co.nyd.changes || self.co.nyd.asking) && !composing => self.close_detail_changes(window, cx),
+            // An open access request: Esc is Not now, as its button says.
+            "escape" if item.kind == Kind::Access && item.waiting(loomfox_core::time::now_secs()) && !composing => {
+                self.decide_here(n, Status::Declined, cx);
+            },
             "escape" if self.co.nyd.project_open => {
                 self.co.nyd.project_open = false;
                 cx.notify();
@@ -481,7 +488,7 @@ impl Shell {
             key if plain && !keys.modifiers.shift && !self.note_focused(window, cx) => match key {
                 "j" => self.step_approval(true, cx),
                 "k" => self.step_approval(false, cx),
-                "r" if open && item.kind != Kind::Browser => self.open_detail_changes(window, cx),
+                "r" if open && !matches!(item.kind, Kind::Browser | Kind::Access) => self.open_detail_changes(window, cx),
                 "q" if open && can_ask(&item) => {
                     let who = self.current_company().map(|company| self.asker_name(company, &item)).unwrap_or_default();
                     self.open_detail_ask(&who, window, cx);
@@ -524,6 +531,7 @@ impl Shell {
                             .when_some(self.co.error.clone(), |this, error| this.child(error_line(error, theme)))
                             .child(self.approval_header(company, item, &who, now, theme, cx))
                             .children(self.approval_effect(company, item, &who, theme))
+                            .children(self.approval_folder(item, theme, cx))
                             .children(self.approval_hire(company, item, theme))
                             .children(self.review_line(item, theme, cx))
                             .children(self.approval_plan(company, item, &who, now, theme, cx)),
@@ -673,7 +681,11 @@ impl Shell {
                     .on_click(cx.listener(|this, _, _, cx| this.go(Page::Inbox, cx))),
             ))
             .child(div().text_color(theme.muted_foreground).child("/"))
-            .child(div().text_color(theme.muted_foreground).child(format!("{} from {who}", kind_word(item.kind))))
+            .child(div().text_color(theme.muted_foreground).child(if item.kind == Kind::Access {
+                format!("Access for {who}")
+            } else {
+                format!("{} from {who}", kind_word(item.kind))
+            }))
             .child(
                 div()
                     .ml_auto()
@@ -695,7 +707,11 @@ impl Shell {
         let portrait = company.profile(&item.requested_by).and_then(|fox| fox.portrait.clone());
         let asked = loomfox_core::time::parse_rfc3339(&item.created);
         let mut line = vec![asks_phrase(item).to_string()];
-        if let Some(asked) = asked {
+        // An access request: "Mira · Claude Code asked 07:11 · waiting 3m".
+        if let (Some(ask), Some(asked)) = (item.access.as_ref().filter(|_| item.kind == Kind::Access), asked) {
+            line = vec![format!("· {} asked {}", ask.agent, clock(asked, now))];
+            line.push(if item.waiting(now) { format!("waiting {}", loomfox_core::time::age(asked, now)) } else { "answered".to_string() });
+        } else if let Some(asked) = asked {
             line.push(format!("asked {}", clock(asked, now)));
             if item.waiting(now) {
                 line.push(format!("waiting {}", loomfox_core::time::age(asked, now)));
@@ -732,7 +748,9 @@ impl Shell {
             )
             .child(probed_wide(
                 "approval-title",
-                div().text_size(px(24.0)).line_height(px(31.0)).font_weight(FontWeight::SEMIBOLD).child(crate::shell::pages::reply_page::full_title(item, step_task(company, item).map(|(_, task)| task))),
+                div().text_size(px(24.0)).line_height(px(31.0)).font_weight(FontWeight::SEMIBOLD).child(
+                    access_heading(item, who).unwrap_or_else(|| crate::shell::pages::reply_page::full_title(item, step_task(company, item).map(|(_, task)| task))),
+                ),
             ))
             .when(!item.summary.is_empty(), |this| {
                 this.child(div().text_size(px(15.5)).line_height(px(25.0)).max_w(px(640.0)).child(item.summary.clone()))
@@ -746,7 +764,7 @@ impl Shell {
     /// What approving does: the strip requester → the task → who does it when all three are
     /// known, else what the one who asked wrote; then the risks and the deadline in a sentence.
     fn approval_effect(&self, company: &CompanyView, item: &Approval, who: &str, theme: &Theme) -> Option<AnyElement> {
-        if item.kind == Kind::Hire {
+        if matches!(item.kind, Kind::Hire | Kind::Access) {
             return None;
         }
         let assignee = item.assignee.as_deref().and_then(|id| company.profile(id));
@@ -840,6 +858,62 @@ impl Shell {
         )
     }
 
+    /// An access request's facts: the folder, and what allowing means, one line each.
+    fn approval_folder(&self, item: &Approval, theme: &Theme, cx: &gpui::App) -> Option<AnyElement> {
+        let ask = item.access.as_ref().filter(|_| item.kind == Kind::Access)?;
+        let path = div()
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .px(px(14.0))
+            .py(px(10.0))
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(theme.border)
+            .bg(brand::panel())
+            .child(icon(FOLDER).size(px(14.0)).text_color(theme.muted_foreground))
+            .child(div().flex_1().min_w_0().text_size(px(13.0)).font_family(crate::tokens::fonts::mono(cx)).child(crate::shell::display_path(Path::new(&ask.target))))
+            // A channel's own folder: Loomfox made it, and there is no code in it.
+            .when(ask.project.is_none(), |this| {
+                this.child(
+                    div()
+                        .flex_none()
+                        .px(px(8.0))
+                        .py(px(2.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(theme.border)
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("made by Loomfox · no code"),
+                )
+            });
+        let means = item.on_approval.lines().filter(|line| !line.trim().is_empty()).map(|line| {
+            div()
+                .flex()
+                .gap(px(10.0))
+                .child(icon(CHECK).size(px(14.0)).mt(px(3.0)).text_color(theme.muted_foreground))
+                .child(div().flex_1().min_w_0().text_size(px(14.0)).line_height(px(21.0)).child(line.trim().to_string()))
+        });
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(20.0))
+                .child(probed_wide("approval-folder-path", path))
+                .child(probed_wide(
+                    "approval-folder-means",
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).child("What allowing means"))
+                        .children(means),
+                ))
+                .into_any_element(),
+        )
+    }
+
     /// "Claude Code" for what the bot runs on: its own agent, else the default.
     pub(in crate::shell) fn runs_on_label(&self, fox: &FoxView) -> String {
         if fox.agent.is_empty() { self.agents.default_agent().map(|spec| spec.name).unwrap_or_else(|| "The default agent".into()) } else { self.agent_label(&fox.agent) }
@@ -918,23 +992,25 @@ impl Shell {
             let fox = step.assignee.as_deref().and_then(|id| company.profile(id));
             let task = step_task(company, step);
             let title = crate::shell::pages::reply_page::full_title(step, task.as_ref().map(|(_, task)| *task));
-            let (glyph, word, words): (Glyph, &str, String) = match step.status {
-                _ if step.waiting(now) && current => (Glyph::NeedsYou, "Waiting for you", "becomes a task when you approve".into()),
-                _ if step.waiting(now) => (Glyph::NeedsYou, "Waiting for you", "also waiting for you".into()),
+            let (glyph, word, words): (Glyph, String, String) = match step.status {
+                _ if step.waiting(now) && current => (Glyph::NeedsYou, "Waiting for you".into(), "becomes a task when you approve".into()),
+                _ if step.waiting(now) => (Glyph::NeedsYou, "Waiting for you".into(), "also waiting for you".into()),
                 Status::Approved => match &task {
+                    // The task's live state, as its card and Home show it (never its bare
+                    // board status: "To do" beside "Queued" for one task).
                     Some((_, task)) => {
-                        let (glyph, word) = task_glyph(task.status);
-                        (glyph, word, task.id.clone().unwrap_or_else(|| task.title.clone()))
+                        let state = crate::shell::organisms::home_work::row_state(company, task, now);
+                        (Glyph::of(&state), state.badge_word(), task.id.clone().unwrap_or_else(|| task.title.clone()))
                     },
                     None => {
                         let when = step.decided_at.as_deref().and_then(loomfox_core::time::parse_rfc3339).map(|at| format!(" {}", loomfox_core::time::ago(at, now))).unwrap_or_default();
-                        (Glyph::Done, "Approved", format!("you approved this{when}"))
+                        (Glyph::Done, "Approved".into(), format!("you approved this{when}"))
                     },
                 },
-                Status::ChangesRequested => (Glyph::Review, "Changes asked", "you asked for changes".into()),
-                Status::Declined => (Glyph::Idle, "Declined", "you declined this".into()),
-                Status::Snoozed => (Glyph::Paused, "Snoozed", "snoozed".into()),
-                Status::Pending => (Glyph::NeedsYou, "Waiting for you", "also waiting for you".into()),
+                Status::ChangesRequested => (Glyph::Review, "Changes asked".into(), "you asked for changes".into()),
+                Status::Declined => (Glyph::Idle, "Declined".into(), "you declined this".into()),
+                Status::Snoozed => (Glyph::Paused, "Snoozed".into(), "snoozed".into()),
+                Status::Pending => (Glyph::NeedsYou, "Waiting for you".into(), "also waiting for you".into()),
             };
             let sub = match fox {
                 Some(fox) => format!("{} · {words}", fox.name),
@@ -1010,7 +1086,8 @@ impl Shell {
         if item.status.decided() {
             return self.approval_outcome(company, item, now, theme, cx);
         }
-        let note = self.co.nyd.note.as_ref().filter(|(at, _)| *at == n).map(|(_, input)| input.clone());
+        // Folder access has nothing to say back: no note.
+        let note = self.co.nyd.note.as_ref().filter(|(at, _)| *at == n && item.kind != Kind::Access).map(|(_, input)| input.clone());
         let changes = self.co.nyd.changes;
         let asking = self.co.nyd.asking;
         let note_box = note.map(|input| {
@@ -1085,6 +1162,32 @@ impl Shell {
                         .variant(ButtonVariant::Ghost)
                         .trailing(Kbd::new("esc"))
                         .on_click(cx.listener(|this, _, window, cx| this.close_detail_changes(window, cx))),
+                ))
+        } else if item.kind == Kind::Access {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(probed(
+                    "card-approve",
+                    Button::new("card-approve", "Allow")
+                        .leading(icon(CHECK).size(px(14.0)).text_color(brand::ink()))
+                        .trailing(Kbd::new("⌘↵"))
+                        .on_click(cx.listener(move |this, _, _, cx| this.decide_here(n, Status::Approved, cx))),
+                ))
+                .child(probed(
+                    "card-decline",
+                    Button::new("card-decline", "Not now")
+                        .variant(ButtonVariant::Outline)
+                        .trailing(Kbd::new("esc"))
+                        .on_click(cx.listener(move |this, _, _, cx| this.decide_here(n, Status::Declined, cx))),
+                ))
+                .child(div().flex_1().min_w_0().text_right().text_size(px(12.5)).text_color(theme.muted_foreground).child(
+                    if item.access.as_ref().is_some_and(|ask| ask.post.is_some()) {
+                        format!("Not now keeps your message for {who}. Nothing is lost.")
+                    } else {
+                        format!("Not now keeps {who}'s run held. Nothing is lost.")
+                    },
                 ))
         } else if item.kind == Kind::Browser {
             div()
@@ -1170,6 +1273,9 @@ impl Shell {
     /// What happened: "You approved this at 05:48." with your note, what Loomfox did because
     /// of it, and the task it names.
     fn approval_outcome(&self, company: &CompanyView, item: &Approval, now: u64, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        if item.kind == Kind::Access {
+            return self.folder_outcome(company, item, now, theme, cx);
+        }
         let at = item.decided_at.as_deref().and_then(loomfox_core::time::parse_rfc3339).map(|at| format!(" at {}", clock(at, now))).unwrap_or_default();
         let mut text = match item.status {
             Status::Approved => format!("You approved this{at}."),
@@ -1245,6 +1351,70 @@ impl Shell {
 
     /// A bot's card beside a page: face, name, role and manager, what it does now, what it runs
     /// on, and its spend this month with the meter.
+    /// A folder-access item you answered: allowed (the bot can work there), or set aside with Not
+    /// now, which still has Allow.
+    fn folder_outcome(&self, company: &CompanyView, item: &Approval, now: u64, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let n = item.n;
+        let at = item.decided_at.as_deref().and_then(loomfox_core::time::parse_rfc3339).map(|at| clock(at, now)).unwrap_or_default();
+        let who = self.asker_name(company, item);
+        let allowed = item.status == Status::Approved;
+        let ask = item.access.clone().unwrap_or_default();
+        let recorded = if ask.agent == "Codex" {
+            "Codex gets it as a launch flag for this folder.".to_string()
+        } else {
+            format!("Loomfox recorded the folder as trusted in {}'s settings.", ask.agent)
+        };
+        let next = if ask.post.is_some() {
+            format!("{who} is starting again to answer your message.")
+        } else if ask.prompt.is_some() {
+            format!("{who}'s run is starting.")
+        } else {
+            format!("{who} can work there now.")
+        };
+        let text = if allowed {
+            format!("You allowed this at {at}. {recorded} {next}")
+        } else if item.decision_note.as_deref() == Some(loomfox_core::approval::NOT_NOW) {
+            format!("You chose Not now at {at}. {who} waits until you allow it.")
+        } else {
+            item.decision_note.clone().unwrap_or_else(|| "Closed.".into())
+        };
+        let still_open = !allowed && item.decision_note.as_deref() == Some(loomfox_core::approval::NOT_NOW);
+        probed_wide(
+            "approval-outcome",
+            div()
+                .flex()
+                .items_center()
+                .gap(px(12.0))
+                .px(px(16.0))
+                .py(px(14.0))
+                .rounded(px(12.0))
+                .border_1()
+                .border_color(if allowed { brand::done().opacity(0.22) } else { theme.border })
+                .bg(brand::panel_raised())
+                .child(you_avatar(20.0, theme))
+                .child(crate::shell::glyph_mark(if allowed { Glyph::Done } else { Glyph::Paused }, 14.0, "approval-outcome-mark", theme, cx))
+                .child(div().flex_1().min_w_0().text_size(px(14.0)).font_weight(FontWeight::MEDIUM).child(text))
+                .when(still_open, |this| {
+                    this.child(probed(
+                        "card-approve",
+                        Button::new("card-approve", "Allow")
+                            .trailing(Kbd::new("⌘↵"))
+                            .on_click(cx.listener(move |this, _, _, cx| this.decide_here(n, Status::Approved, cx))),
+                    ))
+                })
+                .when_some(item.channel.clone().filter(|_| allowed), |this, channel| {
+                    let label = format!("Open #{channel}");
+                    this.child(probed(
+                        "approval-open-channel",
+                        Button::new("approval-open-channel", label)
+                            .variant(ButtonVariant::Outline)
+                            .size(ButtonSize::Sm)
+                            .on_click(cx.listener(move |this, _, _, cx| this.open_channel(&channel, cx))),
+                    ))
+                }),
+        )
+    }
+
     pub(in crate::shell) fn bot_card(&self, company: &CompanyView, fox: &FoxView, probe: &'static str, theme: &Theme, cx: &mut Context<Self>) -> Div {
         let role = fox.role.clone().filter(|role| !role.is_empty()).map(|role| crate::shell::organisms::workflow_chat::role_label(&role));
         let reports = format!("reports to {}", manager_name(company, fox));
@@ -1401,6 +1571,9 @@ impl Shell {
                         .map(|role| format!("· {}", crate::shell::organisms::workflow_chat::role_label(&role))),
                 ),
             );
+        if let Some(ask) = item.access.as_ref().filter(|_| item.kind == Kind::Access) {
+            return self.access_rail(company, item, ask, worker_block, theme, cx);
+        }
         let mut rows = vec![kv_row("Asked by", asked_by, theme), kv_row("Kind", kind_word(item.kind), theme)];
         if let Some(step) = &item.browser {
             if !step.detail.is_empty() {
@@ -1488,7 +1661,7 @@ impl Shell {
                 .items_center()
                 .gap(px(4.0))
                 .child(div().when(by.is_none(), |this| this.text_color(theme.muted_foreground)).child(by.unwrap_or_else(|| "No deadline".into())))
-                .when(open && item.status != Status::Snoozed, |this| {
+                .when(open && item.status != Status::Snoozed && item.kind != Kind::Access, |this| {
                     this.child(div().text_color(theme.muted_foreground).child("·")).child(probed(
                         "approval-snooze",
                         link_text("approval-snooze", "Snooze").on_click(cx.listener(move |this, _, _, cx| this.snooze_approval(n, cx))),
@@ -1518,6 +1691,62 @@ impl Shell {
                     "Questions stay on this approval, so whoever decides later sees what was asked and answered.",
                 ))
             })
+            .into_any_element()
+    }
+
+    /// An access request's rail: the bot, then what kind of access, which agent, where it was
+    /// asked and what waits on it.
+    fn access_rail(
+        &self,
+        company: &CompanyView,
+        item: &Approval,
+        ask: &loomfox_core::approval::AccessRequest,
+        worker_block: Option<Div>,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut rows = vec![
+            kv_row("Kind", format!("Access · {}", ask.kind.words()), theme),
+            kv_row("Agent", ask.agent.clone(), theme),
+        ];
+        match item.channel.as_deref().map(|channel| channel.trim_start_matches('#').to_string()) {
+            Some(channel) => {
+                let label = format!("# {channel}");
+                rows.push(kv_row(
+                    "Asked in",
+                    probed("approval-channel", link_text("approval-channel", label).on_click(cx.listener(move |this, _, _, cx| this.open_channel(&channel, cx)))),
+                    theme,
+                ));
+            },
+            None => rows.push(kv_row("Asked in", ask.place.clone(), theme)),
+        }
+        let waiting = if item.status == Status::Approved { "Nothing".to_string() } else { ask.why.clone() };
+        rows.push(kv_row("Waiting", div().flex_1().min_w_0().child(waiting), theme));
+        let note = if ask.agent == "Codex" {
+            "Claude Code gets the same question answered in its own settings file, for this one folder."
+        } else {
+            "Codex gets the same question answered by a launch flag for this folder. Nothing is written to its settings."
+        };
+        let _ = company;
+        div()
+            .id("approval-rail")
+            .w(px(320.0))
+            .flex_none()
+            .h_full()
+            .overflow_y_scroll()
+            .border_l_1()
+            .border_color(theme.border)
+            .bg(brand::panel())
+            .px(px(20.0))
+            .py(px(22.0))
+            .flex()
+            .flex_col()
+            .gap(px(22.0))
+            .children(worker_block.map(|block| block.into_any_element()))
+            .child(rule(theme))
+            .child(probed_wide("approval-details", kv(rows)))
+            .child(rule(theme))
+            .child(div().text_size(px(12.5)).line_height(px(19.0)).text_color(theme.muted_foreground).child(note))
             .into_any_element()
     }
 
@@ -1628,6 +1857,7 @@ mod tests {
             workflow: None,
             browser: None,
             connector: None,
+            access: None,
             plan: Some("k".into()),
             step: Some(n),
             assignee: None,

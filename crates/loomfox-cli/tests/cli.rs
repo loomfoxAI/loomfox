@@ -1400,6 +1400,30 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$HOME/typed-$LOOMFOX_FOX";
     assert!(notes[0]["text"].as_str().unwrap().starts_with("Kit Tanaka, Ren and Sora need your OK to work in #contribution's folder"), "{notes:?}");
     assert!(std::fs::read_dir(&env.home).unwrap().flatten().all(|entry| !entry.file_name().to_string_lossy().contains('-')), "nothing started");
     assert_eq!(std::fs::read_to_string(&claude_json).unwrap(), original);
+    // Each of them is one Folder access item in Needs you, with the folder, the agent and the
+    // post; posting again doesn't make a second one, and it now names the newer post.
+    let folder_items = || -> Vec<Value> {
+        env.json(&["approval", "list", "--all"]).as_array().unwrap().iter().filter(|item| item["kind"] == "access").cloned().collect()
+    };
+    let asked = folder_items();
+    assert_eq!(asked.len(), 3, "{asked:?}");
+    assert!(asked.iter().all(|item| item["status"] == "pending" && item["access"]["agent"] == "Claude Code"), "{asked:?}");
+    assert!(asked.iter().all(|item| item["access"]["target"].as_str().is_some_and(|path| path.ends_with("channels/contribution"))), "{asked:?}");
+    assert!(asked.iter().any(|item| item["title"] == "Ren's Claude Code wants to work in the #contribution folder"), "{asked:?}");
+    let again = env.json(&["channel", "post", "contribution", "--body", "anyone?"]);
+    let again_id = again["post"]["id"].as_str().unwrap().to_string();
+    let asked = folder_items();
+    assert_eq!(asked.len(), 3, "one per bot and folder: {asked:?}");
+    assert!(asked.iter().all(|item| item["access"]["post"] == again_id.as_str()), "{asked:?}");
+    // Not now on Sora's: out of Needs you, still not allowed; a bot can't answer it.
+    let sora = asked.iter().find(|item| item["requested_by"] == "sora").unwrap()["number"].to_string();
+    let refused = env.cmd(&["approval", "approve", &sora]).env("LOOMFOX_SESSION", env.home.join("nowhere.jsonl")).output().unwrap();
+    assert!(!refused.status.success(), "a bot allowed its own folder");
+    env.ok(&["approval", "decline", &sora]);
+    let waiting: Vec<Value> = env.json(&["approval", "list"]).as_array().unwrap().iter().filter(|item| item["kind"] == "access").cloned().collect();
+    assert_eq!(waiting.len(), 2, "{waiting:?}");
+    env.json(&["channel", "post", "contribution", "--body", "still there?"]);
+    assert_eq!(folder_items().len(), 3, "set aside stays set aside");
 
     // A bot can't give itself the OK, nor hire with it.
     let session = env.home.join("agent-session.jsonl");
@@ -1426,6 +1450,8 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$HOME/typed-$LOOMFOX_FOX";
         wait_for(&format!("answered-{bot}"));
         assert!(std::fs::read_to_string(env.company().join(format!("foxes/{bot}/fox.toml"))).unwrap().contains("trust_folders = true"));
     }
+    // The channel's Allow answered their Folder access items too, the one set aside included.
+    assert!(folder_items().iter().all(|item| item["status"] == "approved"), "{:?}", folder_items());
     // And Mira, hired with it, answers at once.
     let woke = env.json(&["channel", "post", "contribution", "--body", "@mira and you?"]);
     assert!(woke["calls"][0]["woke"].is_u64(), "{woke}");
@@ -1466,6 +1492,28 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$HOME/typed-$LOOMFOX_FOX";
     let waiting = |dir: &str| std::fs::read_dir(env.company().join(format!("mail/dispatch-{n}/{dir}"))).map(|dir| dir.count()).unwrap_or(0);
     assert_eq!((waiting("new"), waiting("cur")), (1, 0));
     assert!(!claude_json.exists(), "Claude Code's file is never made by Loomfox");
+    // The host saw the prompt: Nadia's Folder access item names the session stopped there, and
+    // `agent send` refuses to type into it.
+    let nadia = folder_items().into_iter().find(|item| item["requested_by"] == "nadia" && item["status"] == "pending").unwrap_or_else(|| panic!("{:?}", folder_items()));
+    let stuck = nadia["access"]["session"].as_str().unwrap_or_else(|| panic!("{nadia}")).to_string();
+    assert!(nadia["access"]["target"].as_str().unwrap().ends_with("channels/later"), "{nadia}");
+    let listed = env.json(&["agent", "list"]);
+    let id = listed.as_array().unwrap().iter().find(|info| info["session_file"] == stuck.as_str()).map(|info| info["session"].to_string()).unwrap_or_else(|| panic!("{listed}"));
+    let sent = env.cmd(&["agent", "send", &id, "1", "--enter"]).output().unwrap();
+    assert!(!sent.status.success() && String::from_utf8_lossy(&sent.stderr).contains("trusting its folder"), "{sent:?}");
+    assert!(!env.home.join("typed-nadia").exists(), "agent send typed into the trust prompt");
+    // Allow: the folder is recorded for Claude Code, the stopped session ends (never typed
+    // into), and Nadia starts again for the post, now trusted.
+    std::fs::write(&claude_json, "{}\n").unwrap();
+    let allowed = env.json(&["approval", "approve", &nadia["number"].to_string()]);
+    assert_eq!(allowed["status"], "approved", "{allowed}");
+    wait_for("answered-nadia");
+    assert!(!env.home.join("typed-nadia").exists(), "something was typed into the trust prompt");
+    let later_key = other.canonicalize().unwrap().to_string_lossy().into_owned();
+    let trusted: Value = serde_json::from_str(&std::fs::read_to_string(&claude_json).unwrap()).unwrap();
+    assert_eq!(trusted["projects"][later_key.as_str()]["hasTrustDialogAccepted"], true, "{trusted}");
+    let runs = env.json(&["dispatch", "list"])["dispatches"].as_array().unwrap().clone();
+    assert!(runs.iter().filter(|run| run["worker"] == "nadia").count() >= 2, "{runs:?}");
 }
 
 #[cfg(unix)]
@@ -1478,9 +1526,7 @@ fn codex_skips_its_trust_prompt_only_in_projects_you_trust() {
     env.booking();
     // Written whole, then renamed into place: the test reads the file as soon as it exists.
     env.stub("codex", r#"printf '%s\n' "$@" > "$LOOMFOX_SESSION.args.part"; mv "$LOOMFOX_SESSION.args.part" "$LOOMFOX_SESSION.args"; exec sleep 60"#);
-    let args_of = |project: &str, title: &str| -> String {
-        let launched = env.json(&["task", "create", "--project", project, "--title", title, "--worker", "ren", "--start", "--agent", "codex"]);
-        let file = format!("{}.args", launched["session_file"].as_str().unwrap());
+    let wait_args = |file: String| -> String {
         for _ in 0..300 {
             if let Ok(text) = std::fs::read_to_string(&file) {
                 return text;
@@ -1488,6 +1534,18 @@ fn codex_skips_its_trust_prompt_only_in_projects_you_trust() {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         panic!("the stub never started: {file}");
+    };
+    let args_of = |project: &str, title: &str| -> String {
+        let launched = env.json(&["task", "create", "--project", project, "--title", title, "--worker", "ren", "--start", "--agent", "codex"]);
+        wait_args(format!("{}.args", launched["session_file"].as_str().unwrap()))
+    };
+    // Not trusted: the bot's run is held before Codex starts, as an access request in Needs you.
+    let held = |project: &str, title: &str| -> Value {
+        let out = env.cmd(&["task", "create", "--project", project, "--title", title, "--worker", "ren", "--start", "--agent", "codex"]).output().unwrap();
+        assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("waits for you to allow its folder"), "{out:?}");
+        let asks: Vec<Value> = env.json(&["approval", "list"]).as_array().unwrap().iter().filter(|item| item["kind"] == "access" && item["access"]["project"] == project).cloned().collect();
+        assert_eq!(asks.len(), 1, "one request per bot and project: {asks:?}");
+        asks[0].clone()
     };
     let trusted = |args: &str| -> Vec<String> {
         let Some(line) = args.lines().find(|line| line.starts_with("projects=")) else { return Vec::new() };
@@ -1506,8 +1564,9 @@ fn codex_skips_its_trust_prompt_only_in_projects_you_trust() {
     git(&origin, &["init", "-q", "-b", "main"]);
     git(&origin, &["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "init"]);
     env.ok(&["project", "create", "--name", "Cloned", "--clone", origin.to_str().unwrap()]);
-    let before = args_of("cloned", "Readme line");
-    assert!(trusted(&before).is_empty() && !before.contains("trust_level"), "{before}");
+    let ask = held("cloned", "Readme line");
+    assert_eq!(ask["access"]["agent"], "Codex");
+    assert_eq!(ask["title"], "Ren's Codex wants to work in the Cloned folder");
     env.ok(&["project", "trust", "cloned"]);
     assert_eq!(trusted(&args_of("cloned", "Another line")).len(), 2);
     // Added with --path and not trusted: Codex asks.
@@ -1516,13 +1575,29 @@ fn codex_skips_its_trust_prompt_only_in_projects_you_trust() {
     git(&outside, &["init", "-q", "-b", "main"]);
     git(&outside, &["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "init"]);
     env.ok(&["project", "create", "--name", "Site", "--path", outside.to_str().unwrap()]);
-    assert!(trusted(&args_of("site", "Readme line")).is_empty());
+    held("site", "Readme line");
+    let ask = held("site", "Another line");
     // An agent can't trust a project for you.
     let session = env.home.join("agent-session.jsonl");
     std::fs::write(&session, "{\"ts\":\"2026-01-01T00:00:00Z\",\"event\":\"start\",\"agent\":\"codex\"}\n").unwrap();
     let refused = env.cmd(&["project", "trust", "site"]).env("LOOMFOX_SESSION", &session).output().unwrap();
     assert_eq!(refused.status.code(), Some(3), "{}", String::from_utf8_lossy(&refused.stdout));
-    assert!(trusted(&args_of("site", "Another line")).is_empty());
+    held("site", "A third line");
+    // A bot can't allow it either; you can: Allow lets Ren's Codex work in this project's
+    // folders (by its own launch flags) and starts the held run at once.
+    let n = ask["number"].to_string();
+    let bot = env.cmd(&["approval", "approve", &n]).env("LOOMFOX_SESSION", &session).output().unwrap();
+    assert!(!bot.status.success(), "{bot:?}");
+    let allowed = env.json(&["approval", "approve", &n]);
+    assert_eq!(allowed["status"], "approved", "{allowed}");
+    let restarted = env.json(&["agent", "list"]);
+    let file = restarted.as_array().unwrap().iter().filter_map(|info| info["session_file"].as_str()).find(|file| file.contains("projects/site")).map(str::to_string);
+    let file = file.unwrap_or_else(|| panic!("the held run never started: {restarted}"));
+    let site = trusted(&wait_args(format!("{file}.args")));
+    assert_eq!(site.len(), 2, "{site:?}");
+    assert!(site.iter().any(|dir| dir.contains("/projects/site/work/")), "{site:?}");
+    // Later runs in the project start without asking.
+    assert_eq!(trusted(&args_of("site", "Fourth line")).len(), 2);
     // Nothing went to Codex's own config.
     assert!(!env.home.join(".codex").exists());
 }

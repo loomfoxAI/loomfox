@@ -346,9 +346,10 @@ impl Shell {
             },
             _ => {
                 let line = item.summary.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or(item.kind.as_str()).to_string();
+                let (open, approve_word) = if item.kind == Kind::Access { ("Details", "Allow") } else { ("Preview", "Approve") };
                 let preview = probed(
                     format!("ch-approval-preview-{n}"),
-                    Button::new(("ch-approval-preview", n as usize), "Preview")
+                    Button::new(("ch-approval-preview", n as usize), open)
                         .variant(ButtonVariant::Outline)
                         .size(ButtonSize::Sm)
                         .rounded_full()
@@ -357,7 +358,7 @@ impl Shell {
                 let approve = asks.then(|| {
                     probed(
                         format!("ch-approval-approve-{n}"),
-                        chalk_button(("ch-approval-approve", n as usize), "Approve", cx.listener(move |this, _, _, cx| this.decide(n, Status::Approved, None, cx))),
+                        chalk_button(("ch-approval-approve", n as usize), approve_word, cx.listener(move |this, _, _, cx| this.decide(n, Status::Approved, None, cx))),
                     )
                 });
                 self.card_frame(asks, theme)
@@ -685,7 +686,7 @@ impl Shell {
                 Some(exit) => format!("Run {n} failed · {exit}"),
                 None => format!("Run {n} failed"),
             };
-            let line = run.session.detail.clone().filter(|detail| !detail.trim().is_empty()).unwrap_or_else(|| run_line(run));
+            let line = crate::shell::molecules::task_state::run_said(&run.session).unwrap_or_else(|| run_line(run));
             let mark = div()
                 .flex_none()
                 .size(px(16.0))
@@ -996,6 +997,7 @@ mod tests {
             workflow: None,
             browser: None,
             connector: None,
+            access: None,
             plan: None,
             step: None,
             assignee: None,

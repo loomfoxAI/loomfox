@@ -315,6 +315,11 @@ impl Shell {
                 Need::Approval(approval) => {
                     let mut text = match approval.kind {
                         Kind::Publish | Kind::Hire | Kind::Connector | Kind::Browser => format!("wants to {}", lower_first(&approval.title)),
+                        // "Mira needs your OK to work in #contribution", with what it waits on.
+                        Kind::Access => match &approval.access {
+                            Some(ask) => format!("needs your OK to work in {}", ask.place),
+                            None => approval.title.clone(),
+                        },
                         Kind::Budget | Kind::Decision => format!("needs your decision: {}", approval.title),
                     };
                     // Answered what you asked: the same item, with the answer.
@@ -338,6 +343,11 @@ impl Shell {
                         None => ("Open".into(), Act::OpenNeed(co.clone(), parts.open.clone(), parts.act.clone())),
                     });
                     let at = approval.questions.iter().rev().find_map(|asked| asked.answered_at.as_deref()).and_then(loomfox_core::time::parse_rfc3339).map_or(at, |at| at as i64);
+                    // An access request: under it, what waits on your answer.
+                    if let Some(ask) = approval.access.as_ref().filter(|_| approval.kind == Kind::Access) {
+                        let waits = if ask.post.is_some() { "your message waits" } else { "its run is held" };
+                        place = vec![format!("{} asks once per folder; {waits}.", ask.agent)];
+                    }
                     Item { text, quote: answer, place, task_id, task, at, actions, ..base }
                 },
                 Need::Question(run) => {
@@ -574,6 +584,10 @@ impl Shell {
         let subtitle = subtitle.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
         let line = item.line();
         let (title, body) = match item.level {
+            // An access request: "Mira needs your OK to work in #contribution".
+            Level::NeedsYou if !item.who.is_empty() && item.text.starts_with("needs your OK") => {
+                (format!("{} {}", item.who, item.text), sentence(&item.place.join(" ")))
+            },
             Level::NeedsYou if !item.who.is_empty() => {
                 let what = item.quote.clone().unwrap_or_else(|| capitalized(&item.text));
                 (format!("{} needs you", item.who), sentence(&what))
