@@ -374,7 +374,7 @@ impl Shell {
                         .child(
                             div()
                                 .text_xs()
-                                .font_family(crate::tokens::fonts::mono(cx))
+                                .font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric())
                                 .text_color(theme.muted_foreground)
                                 .truncate()
                                 .child(commands::shown(&command.command.lines().collect::<Vec<_>>().join("; "))),
@@ -607,7 +607,7 @@ impl Shell {
                             .py_2()
                             .rounded(px(6.0))
                             .bg(theme.muted)
-                            .font_family(crate::tokens::fonts::mono(cx))
+                            .font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric())
                             .text_sm()
                             .child(text),
                     )

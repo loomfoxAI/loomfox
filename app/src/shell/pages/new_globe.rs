@@ -592,7 +592,7 @@ impl Shell {
             .flex()
             .flex_col()
             .gap_1()
-            .font_family(self.mono.clone())
+            .font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric())
             .text_xs()
             .child(div().text_color(theme.foreground).child(format!("{}/", self.globe_folder_text(&slug))))
             .children(folders.into_iter().map(|folder| {

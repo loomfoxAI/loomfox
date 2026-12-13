@@ -1243,7 +1243,6 @@ impl Shell {
     fn tasks_page_card(&self, list: &str, company: &CompanyView, item: &Item, compact: bool, now: u64, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let uid = item.uid();
         let key = format!("{list}-{uid}");
-        let mono = crate::tokens::fonts::mono(cx);
         let focused = self.tk.sel.focus.as_deref() == Some(uid.as_str());
         let id = crate::shell::atoms::task_key::task_key(item.label(), px(12.0)).text_color(theme.muted_foreground);
         let title = div().text_size(px(13.5)).font_weight(FontWeight::MEDIUM).text_color(theme.foreground);
@@ -1276,7 +1275,7 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap(px(5.0))
-                    .font_family(mono.clone())
+                    .font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric())
                     .text_size(px(12.0))
                     .text_color(theme.muted_foreground)
                     .child(crate::shell::pages::settings_page::progress_ring(done, total, 12.0, theme))
@@ -1594,7 +1593,6 @@ impl Shell {
         let uid = item.uid();
         let picked = self.tk.sel.picked.contains(&uid);
         let focused = self.tk.sel.focus.as_deref() == Some(uid.as_str());
-        let mono = crate::tokens::fonts::mono(cx);
         let cell = |w: f32| div().w(px(w)).flex_none().min_w_0().truncate();
         let tick = {
             let uid = uid.clone();
@@ -1689,14 +1687,14 @@ impl Shell {
                 .child(div().w(px(LABELS_W)).flex_none().min_w_0().flex().gap_1().children(
                     item.task.labels.first().map(|label| chip(theme).border_1().border_color(hex(0x303032)).bg(gpui::transparent_black()).child(label.clone())),
                 ))
-                .child(cell(UPDATED_W).font_family(mono.clone()).text_size(px(11.5)).text_color(theme.muted_foreground).child(if item.updated == 0 { "–".to_string() } else { short_ago(item.updated, now) }))
+                .child(cell(UPDATED_W).font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).text_size(px(11.5)).text_color(theme.muted_foreground).child(if item.updated == 0 { "–".to_string() } else { short_ago(item.updated, now) }))
                 .child(
                     div()
                         .w(px(COST_W))
                         .flex_none()
                         .flex()
                         .justify_end()
-                        .font_family(mono)
+                        .font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric())
                         .text_size(px(12.5))
                         .text_color(if cost.is_some() { theme.foreground } else { theme.muted_foreground })
                         .child(cost.map_or("–".to_string(), crate::shell::pages::bots::money)),

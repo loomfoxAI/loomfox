@@ -1156,7 +1156,6 @@ impl Shell {
 
     /// The task page.
     pub(in crate::shell) fn task_page(&self, company: &CompanyView, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let mono: SharedString = crate::tokens::fonts::mono(cx);
         let Some(data) = &self.tp.data else {
             let line = if self.tp.loading { "Loading the task…" } else { "This task can't be found any more." };
             return div().p_8().child(quiet(line, theme)).into_any_element();
@@ -1568,7 +1567,7 @@ impl Shell {
         // The description lives in the brief now: the panel keeps properties and sessions.
         let sections: Vec<AnyElement> = self.task_sessions(company, data, now, theme, cx).into_iter().collect();
         let narrow = self.tp_narrow();
-        let panel = self.tp_panel_shown().then(|| self.task_panel(company, data, run, now, sections, &mono, theme, cx)).map(|panel| self.tp_panel_with_edge(panel, cx));
+        let panel = self.tp_panel_shown().then(|| self.task_panel(company, data, run, now, sections, theme, cx)).map(|panel| self.tp_panel_with_edge(panel, cx));
         // Narrow, the panel lies over the chat's right edge instead of squeezing it.
         let panel = panel.map(|panel| match narrow {
             true => div().absolute().top_0().right_0().bottom_0().shadow_lg().child(panel).into_any_element(),
@@ -2682,7 +2681,6 @@ impl Shell {
         run: Option<&crate::data::RunView>,
         now: u64,
         sections: Vec<AnyElement>,
-        mono: &SharedString,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -3246,7 +3244,7 @@ impl Shell {
                     .items_center()
                     .gap_2()
                     .min_w_0()
-                    .child(div().min_w_0().truncate().text_xs().font_family(mono.clone()).child(branch.clone()))
+                    .child(div().min_w_0().truncate().text_xs().font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).child(branch.clone()))
                     .child(probed(
                         "tp-branch-copy",
                         crate::ui::tooltip::Tooltip::new("tp-branch-copy-tip", "Copy the branch name").trigger(
@@ -3352,12 +3350,12 @@ impl Shell {
                         .gap_2()
                         .py(px(4.0))
                         .text_xs()
-                        .font_family(mono.clone())
+                        .font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric())
                         .child(div().flex_1().min_w_0().truncate().child(path.clone()))
                         .child(div().flex_none().text_color(brand::working()).child(format!("+{added}")))
                         .child(div().flex_none().text_color(gpui::rgb(0xF07A6A)).child(format!("−{removed}")))
                 }))
-                .child(div().pt_2().text_xs().font_family(mono.clone()).text_color(theme.muted_foreground).truncate().child(format!("branch {branch}")))
+                .child(div().pt_2().text_xs().font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).text_color(theme.muted_foreground).truncate().child(format!("branch {branch}")))
                 .into_any_element(),
         };
 

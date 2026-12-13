@@ -315,7 +315,6 @@ impl Shell {
 
     pub(in crate::shell) fn storage_page(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let rules = self.cleanup_rules();
-        let mono: SharedString = crate::tokens::fonts::mono(cx);
         let section = |title: &str, line: String, body: AnyElement| {
             div()
                 .flex()
@@ -439,7 +438,7 @@ impl Shell {
             disk_rows.push(self.match_list(None, theme));
         }
         if self.storage.show_biggest {
-            disk_rows.push(self.biggest_list(&mono, theme, cx));
+            disk_rows.push(self.biggest_list(theme, cx));
         }
         page = page.child(section(
             "On disk",
@@ -479,7 +478,7 @@ impl Shell {
         ] {
             rule_rows.push(self.rule_row(rule, title, line, &rules, theme, cx));
         }
-        rule_rows.push(self.workflow_row(&rules, &mono, theme, cx));
+        rule_rows.push(self.workflow_row(&rules, theme, cx));
         let can_run = any_on && !self.storage.running;
         rule_rows.push(
             div()
@@ -789,7 +788,7 @@ impl Shell {
     }
 
     /// "Clear finished workflow runs": its switch, what it matches, and the runs.
-    fn workflow_row(&self, rules: &Rules, mono: &SharedString, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn workflow_row(&self, rules: &Rules, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let toggle = probed(
             "storage-rule-workflow_runs",
             Switch::new("storage-rule-workflow_runs", rules.workflow_runs).on_toggle(cx.listener(|this, on: &bool, _, cx| {
@@ -839,7 +838,7 @@ impl Shell {
                         .flex()
                         .gap_2()
                         .text_xs()
-                        .font_family(mono.clone())
+                        .font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric())
                         .child(div().flex_1().min_w_0().truncate().child(what))
                         .children(found.keep.clone().map(|keep| div().text_color(theme.muted_foreground).child(format!("Kept: {keep}")))),
                 )
@@ -880,7 +879,7 @@ impl Shell {
     }
 
     /// The biggest folders, each with its size and Reveal in Finder.
-    fn biggest_list(&self, mono: &SharedString, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn biggest_list(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let list = div().flex().flex_col().gap_1().pl_2().border_l_1().border_color(theme.border);
         let note = |text: &str| div().text_xs().text_color(theme.muted_foreground).child(text.to_string());
         let folders = match (&self.storage.biggest, self.storage.sizing_biggest) {
@@ -897,7 +896,7 @@ impl Shell {
                 .items_center()
                 .gap_3()
                 .text_xs()
-                .child(div().flex_1().min_w_0().truncate().font_family(mono.clone()).child(name))
+                .child(div().flex_1().min_w_0().truncate().font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).child(name))
                 .child(div().flex_none().w(px(64.0)).font_features(crate::tokens::fonts::numeric()).text_color(theme.muted_foreground).child(human_bytes(folder.bytes)))
                 .child(probed(
                     format!("storage-biggest-reveal-{ix}"),

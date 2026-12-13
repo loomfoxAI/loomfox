@@ -562,7 +562,7 @@ impl Shell {
                             .when_some(self.co.error.clone(), |this, error| this.child(error_line(error, theme)))
                             .child(self.approval_header(company, item, &who, now, theme, cx))
                             .children(self.approval_effect(company, item, &who, theme))
-                            .children(self.approval_folder(item, theme, cx))
+                            .children(self.approval_folder(item, theme))
                             .children(self.approval_hire(company, item, theme))
                             .children(self.review_line(item, theme, cx))
                             .children(self.approval_plan(company, item, &who, now, theme, cx)),
@@ -897,7 +897,7 @@ impl Shell {
     }
 
     /// An access request's facts: the folder, and what allowing means, one line each.
-    fn approval_folder(&self, item: &Approval, theme: &Theme, cx: &gpui::App) -> Option<AnyElement> {
+    fn approval_folder(&self, item: &Approval, theme: &Theme) -> Option<AnyElement> {
         let ask = item.access.as_ref().filter(|_| item.kind == Kind::Access)?;
         let path = div()
             .flex()
@@ -910,7 +910,7 @@ impl Shell {
             .border_color(theme.border)
             .bg(brand::panel())
             .child(icon(FOLDER).size(px(14.0)).text_color(theme.muted_foreground))
-            .child(div().flex_1().min_w_0().text_size(px(13.0)).font_family(crate::tokens::fonts::mono(cx)).child(crate::shell::display_path(Path::new(&ask.target))))
+            .child(div().flex_1().min_w_0().text_size(px(13.0)).font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).child(crate::shell::display_path(Path::new(&ask.target))))
             // A channel's own folder: Loomfox made it, and there is no code in it.
             .when(ask.project.is_none(), |this| {
                 this.child(

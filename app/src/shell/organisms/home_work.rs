@@ -498,7 +498,6 @@ impl Shell {
 
     /// Tasks: the status bar and legend, then the open tasks.
     pub(in crate::shell) fn tasks_card(&self, company: &CompanyView, now: u64, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let mono: SharedString = crate::tokens::fonts::mono(cx);
         let mut tasks = home_tasks(company, now);
         // Stable: within a group the order home_tasks gave stays.
         // A run with no word for a while goes after the ones still reporting.
@@ -546,7 +545,7 @@ impl Shell {
                         .border_t_1()
                         .border_color(theme.border)
                         .text_color(theme.muted_foreground)
-                        .child(div().w(px(56.0)).flex_none().text_xs().font_family(mono.clone()).child("—"))
+                        .child(div().w(px(56.0)).flex_none().text_xs().font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).child("—"))
                         // They have no task page: their folder is in Code.
                         .child(div().flex_1().min_w_0().truncate().child(join(&[Some(words), who, Some("in Code".into())]))),
                 )

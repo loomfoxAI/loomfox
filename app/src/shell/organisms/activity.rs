@@ -714,7 +714,7 @@ impl Shell {
                     .gap(px(6.0))
                     .min_w_0()
                     .child(face)
-                    .child(div().min_w_0().truncate().font_family(self.mono.clone()).text_size(px(11.5)).text_color(theme.muted_foreground).child(place)),
+                    .child(div().min_w_0().truncate().font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).text_size(px(11.5)).text_color(theme.muted_foreground).child(place)),
             ))
             .when(!buttons.is_empty(), |this| this.child(div().pl(px(21.0)).mt(px(2.0)).flex().gap(px(6.0)).children(buttons)));
         crate::shell::templates::companies::probed_wide(format!("activity-row-{n}"), card)

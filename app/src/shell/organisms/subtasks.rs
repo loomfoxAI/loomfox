@@ -462,7 +462,7 @@ impl Shell {
                 .items_center()
                 .gap(px(6.0))
                 .child(count_ring(done, total, 12.0))
-                .child(div().font_family(self.mono.clone()).text_size(px(12.0)).child(format!("{done}/{total}")))
+                .child(div().font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).text_size(px(12.0)).child(format!("{done}/{total}")))
                 .child(div().text_color(theme.muted_foreground).child("done")),
         )
     }
@@ -584,7 +584,7 @@ impl Shell {
                                 .rounded(px(4.0))
                                 .border_1()
                                 .border_color(rgb(0x3a3a3d))
-                                .font_family(self.mono.clone())
+                                .font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric())
                                 .text_size(px(11.0))
                                 .text_color(rgb(0xAAA9AD))
                                 .child("S"),

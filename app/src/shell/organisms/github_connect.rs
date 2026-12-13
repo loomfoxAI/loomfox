@@ -311,7 +311,7 @@ impl Shell {
                                         .border_1()
                                         .border_color(theme.border)
                                         .bg(theme.background)
-                                        .font_family(self.mono.clone())
+                                        .font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric())
                                         .text_size(px(20.0))
                                         .font_weight(FontWeight::BOLD)
                                         .child(code.clone()),

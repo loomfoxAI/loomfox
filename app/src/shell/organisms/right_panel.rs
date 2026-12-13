@@ -269,7 +269,7 @@ impl Shell {
                             }),
                     )
                     .when(!place.is_empty(), |this| {
-                        this.child(div().truncate().font_family(self.mono.clone()).text_size(px(11.5)).text_color(theme.muted_foreground).child(place))
+                        this.child(div().truncate().font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).text_size(px(11.5)).text_color(theme.muted_foreground).child(place))
                     })
                     .when_some(detail, |this, detail| {
                         this.child(div().text_size(px(12.5)).text_color(theme.foreground).line_clamp(2).child(detail))
@@ -326,7 +326,6 @@ impl Shell {
         let work = self.right.work.get(&path).cloned().unwrap_or_default();
         let is_main = row.task.is_none() && row.fox.is_none();
         let totals = self.diff_totals(&path);
-        let mono = self.mono.clone();
         let bot = row.fox.as_deref().map(|fox| {
             let company = self.current_company();
             crate::shell::molecules::foxes::display(company.and_then(|c| c.profile(fox)), fox).to_lowercase()
@@ -352,7 +351,7 @@ impl Shell {
                     .min_w_0()
                     .text_size(px(13.0))
                     .line_height(px(20.0))
-                    .child(div().font_family(mono.clone()).font_weight(FontWeight::BOLD).text_color(theme.foreground).truncate().child(row.label.clone()))
+                    .child(div().font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).font_weight(FontWeight::BOLD).text_color(theme.foreground).truncate().child(row.label.clone()))
                     .child(div().text_color(theme.foreground).child(ahead_line)),
             );
         let changes = work.changes.clone();
@@ -427,7 +426,7 @@ impl Shell {
                     .pr(px(6.0))
                     .py(px(5.0))
                     .rounded(px(6.0))
-                    .font_family(mono.clone())
+                    .font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric())
                     .text_size(px(12.5))
                     .text_color(color)
                     .when(on, |this| this.bg(rgb(0x232326)))
@@ -536,7 +535,7 @@ impl Shell {
                         .gap(px(6.0))
                         .text_size(px(12.5))
                         .child(div().flex_none().line_height(px(17.0)).font_weight(FontWeight::BOLD).text_color(theme.foreground).child(check.title()))
-                        .child(div().flex_1().min_w_0().font_family(self.mono.clone()).text_size(px(11.5)).line_height(px(17.0)).text_color(theme.foreground).line_clamp(2).child(line)),
+                        .child(div().flex_1().min_w_0().font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).text_size(px(11.5)).line_height(px(17.0)).text_color(theme.foreground).line_clamp(2).child(line)),
                 )
                 .child(badge),
             );
