@@ -118,6 +118,38 @@
     {
       "access": [
         "read",
+        "write",
+        "post"
+      ],
+      "brand_color": "#000000",
+      "category": "email",
+      "description": "Send email and manage contacts, domains and broadcasts.",
+      "homepage": "https://github.com/resend/resend-mcp",
+      "id": "resend",
+      "logo_svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" viewBox=\"0 0 24 24\"><title>Resend</title><path fill=\"#000000\" d=\"M14.679 0c4.648 0 7.413 2.765 7.413 6.434s-2.765 6.434-7.413 6.434H12.33L24 24h-8.245l-8.88-8.44c-.636-.588-.93-1.273-.93-1.86 0-.831.587-1.565 1.713-1.883l4.574-1.224c1.737-.465 2.936-1.81 2.936-3.572 0-2.153-1.761-3.4-3.939-3.4H0V0z\" /></svg>",
+      "name": "Resend",
+      "publisher": "vendor",
+      "server": {
+        "auth": "oauth",
+        "local": {
+          "args": [],
+          "package": "resend-mcp",
+          "runner": "npx",
+          "secrets": [
+            "RESEND_API_KEY"
+          ],
+          "transport": "stdio",
+          "version": "2.36.2"
+        },
+        "transport": "http",
+        "url": "https://mcp.resend.com/mcp"
+      },
+      "sha256": "3c08c49b3a6c111e9bbf96c519393a1fea7a07cb907356629ac70acee334ea5e",
+      "status": "verified"
+    },
+    {
+      "access": [
+        "read",
         "post"
       ],
       "brand_color": "#4A154B",
