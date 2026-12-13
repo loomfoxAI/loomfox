@@ -33,6 +33,19 @@ use crate::ui::kbd::Kbd;
 use crate::ui::popover::Side;
 
 /// The approval page's own state.
+/// How far an Allow on a folder request reaches, narrowest first: you pick a wider one on the
+/// request's page, on purpose.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FolderLevel {
+    /// The bots waiting, in this folder only.
+    #[default]
+    Folder,
+    /// The bots waiting, in all the company's channel folders.
+    Bots,
+    /// Every bot of the company, now and later.
+    Everyone,
+}
+
 #[derive(Default)]
 pub(in crate::shell) struct DetailUi {
     /// The page's focus: it takes J / K, R, ⌘↵ and Esc.
@@ -47,9 +60,9 @@ pub(in crate::shell) struct DetailUi {
     pub asking: bool,
     /// The Project row's Link… menu is open.
     pub project_open: bool,
-    /// The folder request (by its number) whose Allow you chose to make for every bot of the
-    /// company; any other is for only the bots waiting on it.
-    pub folder_every: Option<u32>,
+    /// The folder request (by its number) whose Allow you chose to make wider than the folder
+    /// it names; any other is for only the bots waiting on it, in that folder.
+    pub folder_level: Option<(u32, FolderLevel)>,
     /// The decision being made is the page's own Allow button: the only one that can carry the
     /// choice of every bot.
     pub deciding_here: bool,
@@ -1289,20 +1302,23 @@ impl Shell {
             .into_any_element()
     }
 
-    /// An open folder request's choice of who Allow lets in: only the bots waiting on it (the
-    /// default), or every bot of the company, which you pick on purpose.
+    /// An open folder request's choice of how far Allow reaches: the bots waiting on it, in this
+    /// folder only (the default), those bots in all the company's channel folders, or every bot
+    /// of the company, which you pick on purpose.
     fn folder_scope(&self, company: &CompanyView, item: &Approval, who: &str, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let ask = item.access.as_ref().filter(|ask| item.kind == Kind::Access && item.status == Status::Pending && ask.project.is_none())?;
         let n = item.n;
-        let every = self.co.nyd.folder_every == Some(n);
-        let only = !every;
+        let level = self.co.nyd.folder_level.filter(|(at, _)| *at == n).map(|(_, level)| level).unwrap_or_default();
         let waiting: Vec<String> = ask.waiters().into_iter().map(|waiter| company.profile(&waiter.fox).map(|fox| fox.name.clone()).unwrap_or(waiter.fox)).collect();
-        let only_text = match waiting.len() {
-            1 => format!("Only {who}\u{2019}s {}, in the company\u{2019}s channel folders", ask.agent),
-            _ => format!("Only {}, in the company\u{2019}s channel folders", loomfox_core::approval::join_names(&waiting)),
+        let (names, whose) = match waiting.len() {
+            1 => (who.to_string(), format!("{who}\u{2019}s {}", ask.agent)),
+            _ => (loomfox_core::approval::join_names(&waiting), loomfox_core::approval::join_names(&waiting)),
         };
+        let folder_text = format!("Only {whose}, in {}", crate::shell::templates::companies::folder_words(&ask.place));
+        let bots_text = format!("{names}, in all the company\u{2019}s channel folders");
         let every_text = format!("Every bot in {}, in all its channel folders, now and later", company.name);
-        let radio = |id: &'static str, on: bool, text: String, to_only: bool, cx: &mut Context<Self>| {
+        let radio = |id: &'static str, to: FolderLevel, text: String, cx: &mut Context<Self>| {
+            let on = level == to;
             probed_wide(
                 id,
                 div()
@@ -1327,7 +1343,7 @@ impl Shell {
                     )
                     .child(div().flex_1().min_w_0().child(text))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.co.nyd.folder_every = (!to_only).then_some(n);
+                        this.co.nyd.folder_level = Some((n, to));
                         cx.notify();
                     })),
             )
@@ -1343,8 +1359,9 @@ impl Shell {
                 .border_1()
                 .border_color(theme.border)
                 .bg(brand::panel())
-                .child(radio("approval-scope-only", only, only_text, true, cx))
-                .child(radio("approval-scope-every", every, every_text, false, cx))
+                .child(radio("approval-scope-folder", FolderLevel::Folder, folder_text, cx))
+                .child(radio("approval-scope-bots", FolderLevel::Bots, bots_text, cx))
+                .child(radio("approval-scope-every", FolderLevel::Everyone, every_text, cx))
                 .into_any_element(),
         )
     }

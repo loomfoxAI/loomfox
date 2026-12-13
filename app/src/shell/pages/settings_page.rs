@@ -46,6 +46,16 @@ pub(in crate::shell) enum SettingsSection {
     Access,
 }
 
+/// What Remove on a row of Settings › Access takes back.
+enum Revoke {
+    /// "Every bot".
+    Everyone,
+    /// A bot's access to all the company's channel folders.
+    Bot(String),
+    /// A bot's access to one folder (as grants key it).
+    Folder(String, String),
+}
+
 impl Shell {
     /// The page Settings shows.
     pub(in crate::shell) fn settings_section(&self) -> SettingsSection {
@@ -217,7 +227,7 @@ impl Shell {
             ),
             SettingsSection::Access => self.page_frame(
                 "Access",
-                Some("What you let every bot of this company do without asking again.".into()),
+                Some("What you let bots do in this company's folders without asking again.".into()),
                 self.access_page(theme, cx),
                 theme,
             ),
@@ -1124,66 +1134,97 @@ impl Shell {
             .into_any_element()
     }
 
-    /// Settings › Access: each "every bot" folder grant, with Remove. Remove takes back the grant:
-    /// bots hired later ask again, and the bots it let in lose it.
+    /// Settings › Access: what you let bots do in folders unasked, widest first: every bot, a bot
+    /// in all channel folders, a bot in one folder. Each has Remove, which takes back that grant
+    /// and only it.
     fn access_page(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let granted = self.current_company().filter(|company| loomfox_core::folder_trust::everyone_trusted(&company.path));
-        let Some(company) = granted else {
+        let Some(company) = self.current_company() else { return div().into_any_element() };
+        let path = company.path.clone();
+        let name_of = |id: &str| company.profile(id).map(|fox| fox.name.clone()).unwrap_or_else(|| id.to_string());
+        // (id, title, line, what Remove takes back)
+        let mut rows: Vec<(String, String, String, Revoke)> = Vec::new();
+        if loomfox_core::folder_trust::everyone_trusted(&path) {
+            rows.push(("every".into(), format!("Every bot in {}", company.name), "Can work in all the company's channel folders, bots hired later too.".into(), Revoke::Everyone));
+        }
+        let own: Vec<String> = loomfox_core::Company::open(&path)
+            .map(|view| view.foxes().into_iter().filter(|fox| fox.trust_folders && !fox.pending).map(|fox| fox.id).collect())
+            .unwrap_or_default();
+        for id in own {
+            rows.push((format!("bot-{id}"), name_of(&id), "Can work in all the company's channel folders.".into(), Revoke::Bot(id)));
+        }
+        for (ix, (bot, folder)) in company.folder_grants.iter().enumerate() {
+            let place = std::path::Path::new(folder).file_name().map(|name| format!("#{}", name.to_string_lossy())).unwrap_or_else(|| folder.clone());
+            rows.push((format!("folder-{ix}"), name_of(bot), format!("Can work in {place}\u{2019}s folder only."), Revoke::Folder(bot.clone(), folder.clone())));
+        }
+        if rows.is_empty() {
             return div()
                 .id("access-none")
                 .text_sm()
                 .text_color(theme.muted_foreground)
-                .child("Nothing is open to every bot. When you allow a folder for every bot in a company, it is listed here.")
+                .child("No bot may work in a folder unasked. When you allow one, it is listed here.")
                 .into_any_element();
+        }
+        let list = rows.into_iter().map(|(id, title, line, revoke)| {
+            let path = path.clone();
+            let button_id: SharedString = if id == "every" { "access-remove".into() } else { format!("access-remove-{id}").into() };
+            div()
+                .id(SharedString::from(format!("access-{id}")))
+                .flex()
+                .items_center()
+                .gap_3()
+                .px_5()
+                .py_4()
+                .rounded_lg()
+                .border_1()
+                .border_color(theme.border)
+                .bg(brand::panel_raised())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(title))
+                        .child(div().text_xs().text_color(theme.muted_foreground).child(line)),
+                )
+                .child(probed(
+                    button_id.clone(),
+                    Button::new(button_id, "Remove").size(ButtonSize::Sm).on_click(cx.listener(move |this, _, _, cx| this.revoke_access(&path, &revoke, cx))),
+                ))
+        });
+        div().flex().flex_col().gap_3().children(list).into_any_element()
+    }
+
+    /// Remove on a row of Settings › Access: takes back that grant, and says exactly what went.
+    fn revoke_access(&mut self, company: &std::path::Path, revoke: &Revoke, cx: &mut Context<Self>) {
+        use loomfox_core::folder_trust::{revoke_bot, revoke_everyone, revoke_folder};
+        let claude_json = loomfox_core::folder_trust::user_claude_json().unwrap_or_default();
+        let taken = match revoke {
+            Revoke::Everyone => revoke_everyone(company, &claude_json),
+            Revoke::Bot(bot) => revoke_bot(company, bot, &claude_json),
+            Revoke::Folder(bot, folder) => revoke_folder(company, bot, folder, &claude_json),
         };
-        let path = company.path.clone();
-        div()
-            .id("access-every-bot")
-            .flex()
-            .items_center()
-            .gap_3()
-            .px_5()
-            .py_4()
-            .rounded_lg()
-            .border_1()
-            .border_color(theme.border)
-            .bg(brand::panel_raised())
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("Every bot in {}", company.name)))
-                    .child(div().text_xs().text_color(theme.muted_foreground).child("Can work in all the company's channel folders, bots hired later too.")),
-            )
-            .child(probed(
-                "access-remove",
-                Button::new("access-remove", "Remove").size(ButtonSize::Sm).on_click(cx.listener(move |this, _, _, cx| {
-                    let claude_json = loomfox_core::folder_trust::user_claude_json().unwrap_or_default();
-                    match loomfox_core::folder_trust::revoke_everyone(&path, &claude_json) {
-                        Ok(taken) => {
-                            let names: Vec<String> = taken.bots.iter().map(|id| this.current_company().and_then(|company| company.profile(id)).map(|fox| fox.name.clone()).unwrap_or_else(|| id.clone())).collect();
-                            let line = match names.as_slice() {
-                                [] => "Taken back from every bot. Bots you allowed one by one keep their access.".to_string(),
-                                names => format!("Removed folder access for {}.", loomfox_core::approval::join_names(names)),
-                            };
-                            let folders: Vec<String> = taken
-                                .folders
-                                .iter()
-                                .map(|(folder, _)| format!("#{}", std::path::Path::new(folder).file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| folder.clone())))
-                                .collect();
-                            let line = if folders.is_empty() { line } else { format!("{line} Took back Claude Code's trust of {}.", folders.join(", ")) };
-                            this.flash(line, cx);
-                        },
-                        Err(error) => this.flash(error, cx),
-                    }
-                    this.reload(cx);
-                    cx.notify();
-                })),
-            ))
-            .into_any_element()
+        match taken {
+            Ok(taken) => {
+                let name_of = |id: &String| self.current_company().and_then(|company| company.profile(id)).map(|fox| fox.name.clone()).unwrap_or_else(|| id.clone());
+                let names: Vec<String> = taken.bots.iter().map(name_of).collect();
+                let line = match names.as_slice() {
+                    [] => "Taken back. Access you gave bots one by one stays.".to_string(),
+                    names => format!("Removed folder access for {}.", loomfox_core::approval::join_names(names)),
+                };
+                let folders: Vec<String> = taken
+                    .folders
+                    .iter()
+                    .map(|(folder, _)| format!("#{}", std::path::Path::new(folder).file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| folder.clone())))
+                    .collect();
+                let line = if folders.is_empty() { line } else { format!("{line} Took back Claude Code's trust of {}.", folders.join(", ")) };
+                self.flash(line, cx);
+            },
+            Err(error) => self.flash(error, cx),
+        }
+        self.reload(cx);
+        cx.notify();
     }
 
     /// Return in Settings › Company's name: renames the company through its `company.toml`.

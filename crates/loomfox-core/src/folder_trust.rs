@@ -102,6 +102,9 @@ const LEDGER: &str = "folder-trust.json";
 /// project runs, which a revoke of channel folders leaves alone).
 pub const CHANNELS: &str = "channels";
 
+/// The scope of the entries written for one bot's grant of one folder ([`grant_folder`]).
+pub const FOLDER: &str = "folder";
+
 /// One entry Loomfox added to Claude Code's file: the agent, the folder (as Claude Code keys
 /// it), what it was for, the bots whose grant it stands on, and when.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -267,9 +270,9 @@ pub struct Revoked {
 }
 
 /// Takes back "every bot": a bot hired later asks again, the bots [`grant_everyone`] let in lose
-/// the grant, and the Claude Code trust entries Loomfox wrote for them are taken back. An entry
-/// a bot you allowed on its own still stands on stays, and one you made yourself is never
-/// touched.
+/// the grant, and the Claude Code trust entries Loomfox wrote that nothing stands behind any more
+/// are taken back ([`sweep`]). A bot you allowed on its own keeps its own grant, and an entry
+/// you made yourself is never touched.
 pub fn revoke_everyone(company: &Path, claude_json: &Path) -> Result<Revoked, String> {
     let file = company.join("company.toml");
     let given: Vec<String> = crate::read_regular(&file)
@@ -279,7 +282,6 @@ pub fn revoke_everyone(company: &Path, claude_json: &Path) -> Result<Revoked, St
         .into_iter()
         .filter_map(|id| id.as_str().map(str::to_string))
         .collect();
-    let was_everyone = everyone_trusted(company);
     let mut revoked = Revoked::default();
     for id in given {
         if crate::fox::set_trust_folders(company, &id, false).is_ok() {
@@ -288,32 +290,130 @@ pub fn revoke_everyone(company: &Path, claude_json: &Path) -> Result<Revoked, St
     }
     crate::fox::remove_top_level(&file, EVERYONE)?;
     crate::fox::remove_top_level(&file, EVERYONE_GRANTED)?;
-    if !was_everyone {
-        return Ok(revoked);
+    revoked.folders = sweep(company, claude_json)?;
+    Ok(revoked)
+}
+
+/// `grants` file in the company's folder: the folders you let one bot work in, each its own
+/// record (bot, folder, when), kept apart from the bot's `trust_folders` (all channel folders)
+/// and the company's "every bot".
+const GRANTS: &str = "folder-grants.json";
+
+/// You let `bot` work in `folder` (as Claude Code keys it), and in that folder only.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderGrant {
+    pub bot: String,
+    pub folder: String,
+    pub at: String,
+}
+
+/// The folders you let single bots work in.
+pub fn folder_grants(company: &Path) -> Vec<FolderGrant> {
+    crate::read_regular(&company.join(GRANTS)).and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
+}
+
+fn write_grants(company: &Path, grants: &[FolderGrant]) -> Result<(), String> {
+    let path = company.join(GRANTS);
+    if grants.is_empty() {
+        return match std::fs::remove_file(&path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(format!("{}: {error}", path.display())),
+            _ => Ok(()),
+        };
     }
-    // The bots that still hold a grant of their own keep the entries they stand on.
-    let keep: Vec<String> = crate::Company::open(company).map(|view| view.foxes().into_iter().filter(|fox| fox.trust_folders).map(|fox| fox.id).collect()).unwrap_or_default();
+    let text = serde_json::to_string_pretty(grants).map_err(|error| error.to_string())?;
+    crate::write_atomic(&path, format!("{text}\n").as_bytes()).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+/// The folder as grants and Claude Code's file key it.
+pub fn folder_key(dir: &Path) -> String {
+    key_of(dir)
+}
+
+/// Whether `bot` may work in `dir` unasked: you let every bot, or this bot in all channel
+/// folders (`trust_folders`), or this bot in this folder ([`grant_folder`]).
+pub fn granted(company: &crate::Company, bot: &str, dir: &Path) -> bool {
+    if everyone_trusted(&company.path) || company.foxes().iter().any(|fox| fox.id == bot && fox.trust_folders) {
+        return true;
+    }
+    let key = key_of(dir);
+    folder_grants(&company.path).iter().any(|grant| grant.bot == bot && grant.folder == key)
+}
+
+/// You let `bot` work in `dir`, and only there: the grant is recorded, and Claude Code's trust of
+/// the folder is written ([`trust_claude_for`]) for a bot whose agent keeps one.
+pub fn grant_folder(company: &Path, bot: &str, dir: &Path, claude_json: &Path, claude: bool) -> Result<(), String> {
+    let key = key_of(dir);
+    let mut grants = folder_grants(company);
+    if !grants.iter().any(|grant| grant.bot == bot && grant.folder == key) {
+        grants.push(FolderGrant { bot: bot.to_string(), folder: key, at: crate::time::now() });
+        write_grants(company, &grants)?;
+    }
+    if claude {
+        trust_claude_for(company, &[bot.to_string()], FOLDER, claude_json, dir)?;
+    }
+    Ok(())
+}
+
+/// Takes back one bot's grant of one folder ([`grant_folder`]); Claude Code's trust Loomfox wrote
+/// for it goes when nothing else stands behind it ([`sweep`]).
+pub fn revoke_folder(company: &Path, bot: &str, folder: &str, claude_json: &Path) -> Result<Revoked, String> {
+    let mut grants = folder_grants(company);
+    let before = grants.len();
+    grants.retain(|grant| !(grant.bot == bot && grant.folder == folder));
+    let mut revoked = Revoked::default();
+    if grants.len() != before {
+        write_grants(company, &grants)?;
+        revoked.bots.push(bot.to_string());
+    }
+    revoked.folders = sweep(company, claude_json)?;
+    Ok(revoked)
+}
+
+/// Takes back one bot's grant of all the company's channel folders (`trust_folders`); the folders
+/// you let it work in one by one ([`grant_folder`]) stay.
+pub fn revoke_bot(company: &Path, bot: &str, claude_json: &Path) -> Result<Revoked, String> {
+    let had = crate::Company::open(company).is_some_and(|view| view.foxes().iter().any(|fox| fox.id == bot && fox.trust_folders));
+    let mut revoked = Revoked::default();
+    if had {
+        crate::fox::set_trust_folders(company, bot, false)?;
+        revoked.bots.push(bot.to_string());
+    }
+    revoked.folders = sweep(company, claude_json)?;
+    Ok(revoked)
+}
+
+/// Takes back the Claude Code trust entries Loomfox wrote that no grant stands behind any more:
+/// an entry stands while you let every bot, or any bot work in all channel folders and it is one,
+/// or any bot work in that folder. The record is kept, standing on no bot, so an entry Claude
+/// Code later writes back is still known as Loomfox's and not mistaken for one of yours. Entries
+/// for a project's folders are left alone. Returns the folders taken back, with the bots that
+/// stood on them.
+fn sweep(company: &Path, claude_json: &Path) -> Result<Vec<(String, Vec<String>)>, String> {
+    let everyone = everyone_trusted(company);
+    let trusting: Vec<String> = crate::Company::open(company)
+        .map(|view| view.foxes().into_iter().filter(|fox| fox.trust_folders && !fox.pending).map(|fox| fox.id).collect())
+        .unwrap_or_default();
+    let channels: Vec<String> = channel_folders(company).iter().map(|dir| key_of(dir)).collect();
+    let grants = folder_grants(company);
     let mut left = Vec::new();
+    let mut undone = Vec::new();
     for mut entry in read_ledger(company) {
-        if entry.scope != CHANNELS {
+        if entry.scope.starts_with("project:") {
             left.push(entry);
             continue;
         }
-        let gone: Vec<String> = entry.bots.iter().filter(|bot| !keep.contains(bot)).cloned().collect();
-        entry.bots.retain(|bot| keep.contains(bot));
-        if !entry.bots.is_empty() {
-            left.push(entry);
-            continue;
-        }
-        // The record stays, standing on no bot: an entry of Loomfox's that Claude Code later
-        // writes back is then still known as Loomfox's, and not mistaken for one of yours.
-        if untrust_claude(claude_json, Path::new(&entry.folder))? {
-            revoked.folders.push((entry.folder.clone(), gone));
+        let in_channels = channels.contains(&entry.folder);
+        let granted = |bot: &str| everyone || (in_channels && trusting.iter().any(|id| id == bot)) || grants.iter().any(|grant| grant.bot == bot && grant.folder == entry.folder);
+        let gone: Vec<String> = entry.bots.iter().filter(|bot| !granted(bot)).cloned().collect();
+        entry.bots.retain(|bot| granted(bot));
+        let stands = everyone || (in_channels && !trusting.is_empty()) || grants.iter().any(|grant| grant.folder == entry.folder);
+        if !stands && untrust_claude(claude_json, Path::new(&entry.folder))? {
+            undone.push((entry.folder.clone(), gone));
         }
         left.push(entry);
     }
     write_ledger(company, &left)?;
-    Ok(revoked)
+    Ok(undone)
 }
 
 /// A channel was made: when any hired bot of the company has the grant, Claude Code's trust is
@@ -585,6 +685,99 @@ mod tests {
         assert!(revoked.folders.is_empty(), "{revoked:?}");
         assert!(claude_trusted(&file, &channel));
         assert_eq!(written(&company)[0].bots, ["mira"]);
+    }
+
+    /// Two bots, two channel folders and a Claude file with a folder you trusted yourself.
+    fn setup(tmp: &tempfile::TempDir) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+        let company = tmp.path().join("co");
+        std::fs::create_dir_all(&company).unwrap();
+        std::fs::write(company.join("company.toml"), "name = \"Co\"\n").unwrap();
+        for id in ["mira", "nadia"] {
+            let fox = company.join("foxes").join(id);
+            std::fs::create_dir_all(&fox).unwrap();
+            std::fs::write(fox.join("fox.toml"), format!("name = \"{id}\"\nreports_to = \"GOD\"\n")).unwrap();
+        }
+        let (one, two) = (company.join("channels/one"), company.join("channels/two"));
+        for dir in [&one, &two] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("channel.toml"), "name = \"c\"\nmembers = []\n").unwrap();
+        }
+        let file = tmp.path().join(".claude.json");
+        std::fs::write(&file, "{\"numStartups\": 1}\n").unwrap();
+        (company, file, one, two)
+    }
+
+    #[test]
+    fn a_folder_grant_is_one_bot_in_one_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (company, file, one, two) = setup(&tmp);
+        grant_folder(&company, "mira", &one, &file, true).unwrap();
+        let view = crate::Company::open(&company).unwrap();
+        assert!(granted(&view, "mira", &one));
+        assert!(!granted(&view, "mira", &two), "not another folder");
+        assert!(!granted(&view, "nadia", &one), "not another bot");
+        assert!(view.foxes().iter().all(|fox| !fox.trust_folders) && !everyone_trusted(&company));
+        assert!(claude_trusted(&file, &one) && !claude_trusted(&file, &two));
+        let listed = folder_grants(&company);
+        assert_eq!(listed.len(), 1);
+        assert_eq!((listed[0].bot.as_str(), listed[0].folder.as_str()), ("mira", key_of(&one).as_str()));
+        // Twice is once.
+        grant_folder(&company, "mira", &one, &file, true).unwrap();
+        assert_eq!(folder_grants(&company).len(), 1);
+        // A new channel doesn't follow it: it is that folder alone.
+        let made = crate::channel::create(&company, &crate::channel::NewChannel { name: "three".into(), ..Default::default() }).unwrap();
+        channel_created(&view, &made, &file).unwrap();
+        assert!(!claude_trusted(&file, &made.dir));
+    }
+
+    #[test]
+    fn revoking_a_folder_takes_back_that_grant_and_the_entry_loomfox_wrote_and_no_more() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (company, file, one, two) = setup(&tmp);
+        // You trusted #two in Claude Code yourself before Loomfox did anything.
+        trust_claude(&file, &two).unwrap();
+        grant_folder(&company, "mira", &one, &file, true).unwrap();
+        grant_folder(&company, "nadia", &one, &file, true).unwrap();
+        grant_folder(&company, "mira", &two, &file, true).unwrap();
+        // Mira's grant of #one goes; Nadia still stands on the entry, so it stays.
+        let taken = revoke_folder(&company, "mira", &key_of(&one), &file).unwrap();
+        assert_eq!((taken.bots.as_slice(), taken.folders.len()), (["mira".to_string()].as_slice(), 0));
+        let view = crate::Company::open(&company).unwrap();
+        assert!(!granted(&view, "mira", &one) && granted(&view, "nadia", &one) && granted(&view, "mira", &two));
+        assert!(claude_trusted(&file, &one));
+        // Nadia's goes too: nothing stands behind the entry Loomfox wrote, so it is taken back.
+        let taken = revoke_folder(&company, "nadia", &key_of(&one), &file).unwrap();
+        assert_eq!(taken.folders.iter().map(|(folder, _)| folder.as_str()).collect::<Vec<_>>(), [key_of(&one).as_str()]);
+        assert!(!claude_trusted(&file, &one));
+        // #two was yours: its entry stays, and so does Mira's grant of it.
+        revoke_folder(&company, "mira", &key_of(&two), &file).unwrap();
+        assert!(claude_trusted(&file, &two), "an entry you made is never touched");
+        assert!(folder_grants(&company).is_empty());
+        // Nothing left to take back.
+        assert_eq!(revoke_folder(&company, "mira", &key_of(&one), &file).unwrap(), Revoked::default());
+    }
+
+    #[test]
+    fn a_bots_own_all_folders_setting_is_kept_as_it_was_and_revoked_apart_from_its_folders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (company, file, one, two) = setup(&tmp);
+        // As before any folder grant existed: `trust_folders` in the bot's own file, and an entry
+        // Loomfox wrote for it.
+        grant(&company, "nadia", &file).unwrap();
+        let view = crate::Company::open(&company).unwrap();
+        assert!(granted(&view, "nadia", &one) && granted(&view, "nadia", &two), "it still covers every channel folder");
+        assert!(folder_grants(&company).is_empty());
+        // And a folder grant on top of it for Mira.
+        grant_folder(&company, "mira", &one, &file, true).unwrap();
+        let taken = revoke_bot(&company, "nadia", &file).unwrap();
+        assert_eq!(taken.bots, ["nadia"]);
+        let view = crate::Company::open(&company).unwrap();
+        assert!(!granted(&view, "nadia", &one) && !granted(&view, "nadia", &two));
+        assert!(granted(&view, "mira", &one), "her folder grant stays");
+        // #two's entry (written for Nadia) goes; #one's stays for Mira.
+        assert!(claude_trusted(&file, &one) && !claude_trusted(&file, &two));
+        // Taking back a bot that has no all-folders setting changes nothing.
+        assert_eq!(revoke_bot(&company, "nadia", &file).unwrap(), Revoked::default());
     }
 
     #[test]

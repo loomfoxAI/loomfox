@@ -2089,7 +2089,7 @@ impl Shell {
         // answers under it; later mentions keep only the task's link.
         let owners = card_owners(posts.iter().filter(|post| post.in_channel()).flat_map(|post| {
             let thread = replies(&post.id);
-            std::iter::once(post).chain(inline_answers(company, &thread).0)
+            std::iter::once(post).chain(inline_answers(company, name, &thread).0)
         }));
         // A run's skill changes: one card, where its first change was recorded.
         let (skill_cards, skill_folded) = crate::shell::organisms::chat_cards::skill_groups(posts);
@@ -2147,7 +2147,7 @@ impl Shell {
             let thread = if post.thread.is_some() { Vec::new() } else { replies(&post.id) };
             // Under the post, as the board draws it: each bot's first answer, and a bot held for
             // your OK with its Allow; the rest sits behind "N more in thread".
-            let (inline, rest) = inline_answers(company, &thread);
+            let (inline, rest) = inline_answers(company, name, &thread);
             let open = self.ch.thread.as_deref() == Some(root.as_str());
             // Under a post asking the lead for something that reads like a workflow.
             let draft_chip = crate::shell::organisms::workflow_chat::asks_for_a_workflow(company, post).then(|| {
@@ -3600,7 +3600,8 @@ impl Shell {
             // A note asking your OK for bots to work in the channel's folder: a card with Allow,
             // until each of them has it; then the note, marked Allowed.
             let ask = post.needs_ok.as_ref();
-            let granted = ask.is_some_and(|ask| ask.bots.iter().all(|bot| company.profile(bot).is_some_and(|fox| fox.trust_folders)));
+            let channel = self.ch.data.as_ref().map(|data| data.name.as_str()).unwrap_or_default();
+            let granted = ask.is_some_and(|ask| ask.bots.iter().all(|bot| company.allows_in(bot, channel)));
             if ask.is_some() && !granted {
                 let note = post.clone();
                 return probed(
@@ -4669,13 +4670,13 @@ pub(in crate::shell) fn who_answers(company: &CompanyView, channel: &channel::Ch
 
 /// A thread's replies split for the main column: those shown under its post (each bot's first
 /// answer, and Loomfox's ask for your OK while a bot waits on it) and the rest, in thread order.
-fn inline_answers<'a>(company: &CompanyView, thread: &[&'a Post]) -> (Vec<&'a Post>, Vec<&'a Post>) {
+fn inline_answers<'a>(company: &CompanyView, channel: &str, thread: &[&'a Post]) -> (Vec<&'a Post>, Vec<&'a Post>) {
     let mut answered: BTreeSet<&str> = BTreeSet::new();
     let (mut inline, mut rest) = (Vec::new(), Vec::new());
     for post in thread {
         let first = company.profile(&post.by).is_some() && answered.insert(post.by.as_str());
         let held = post.by == channel::LOOMFOX
-            && post.needs_ok.as_ref().is_some_and(|ask| !ask.bots.iter().all(|bot| company.profile(bot).is_some_and(|fox| fox.trust_folders)));
+            && post.needs_ok.as_ref().is_some_and(|ask| !ask.bots.iter().all(|bot| company.allows_in(bot, channel)));
         if first || held { inline.push(*post) } else { rest.push(*post) }
     }
     (inline, rest)
@@ -4810,7 +4811,7 @@ mod tests {
         let held = Post { needs_ok: Some(channel::NeedsOk { post: "p0".into(), bots: vec!["wren".into()] }), ..post("p3", channel::LOOMFOX) };
         let (a, b, you, c, d) = (post("p1", "morgan"), post("p2", "piper"), post("p4", GOD), post("p5", "morgan"), post("p6", "piper"));
         let thread = vec![&a, &b, &held, &you, &c, &d];
-        let (inline, rest) = inline_answers(&company, &thread);
+        let (inline, rest) = inline_answers(&company, "contribution", &thread);
         let ids = |posts: Vec<&Post>| posts.iter().map(|post| post.id.clone()).collect::<Vec<_>>();
         assert_eq!(ids(inline), ["p1", "p2", "p3"]);
         assert_eq!(ids(rest), ["p4", "p5", "p6"], "follow-ups wait behind \"3 more in thread\"");

@@ -28,6 +28,9 @@ pub struct CompanyView {
     /// The globe folder (`globes/{account}/`) the company is in, where `agents.toml` lives.
     pub globe: PathBuf,
     pub foxes: Vec<String>,
+    /// The folders you let single bots work in, as (bot, folder) with the folder as grants key it
+    /// ([`loomfox_core::folder_trust::folder_grants`]).
+    pub folder_grants: Vec<(String, String)>,
     /// The company's foxes with what the fox header shows, in `foxes` order.
     pub profiles: Vec<FoxView>,
     /// Skills a new fox can start with: the company's and the globe's, the company's winning
@@ -600,6 +603,16 @@ pub struct TaskRow {
 }
 
 impl CompanyView {
+    /// Whether `bot` may work in `channel`'s folder unasked: every bot, or the bot in all channel
+    /// folders (both in its profile), or the bot in this folder alone.
+    pub fn allows_in(&self, bot: &str, channel: &str) -> bool {
+        if self.profile(bot).is_some_and(|fox| fox.trust_folders) {
+            return true;
+        }
+        let key = loomfox_core::folder_trust::folder_key(&self.path.join("channels").join(channel));
+        self.folder_grants.iter().any(|(who, folder)| who == bot && *folder == key)
+    }
+
     /// Every row Companies mode lists: code projects' rows, then folder projects' tasks.
     pub fn task_rows(&self) -> impl Iterator<Item = &WorktreeRow> {
         self.rows.iter().chain(self.folder_rows.iter())
@@ -996,6 +1009,7 @@ fn company(globe: &Globe, company: loomfox_core::Company) -> CompanyView {
         initials: company.initials(),
         icon: company.icon(),
         name: company.name,
+        folder_grants: loomfox_core::folder_trust::folder_grants(&company.path).into_iter().map(|grant| (grant.bot, grant.folder)).collect(),
         path: company.path,
         globe,
         foxes,
