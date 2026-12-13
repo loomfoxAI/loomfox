@@ -1,0 +1,439 @@
+//! What a bot's turn shows, worked out before anything is drawn: which rows of its run's trace
+//! belong to the turn, how they group under its plan's steps, the folded summary ("Ran 6 steps ·
+//! 3m 40s"), the line under your message ("Answered in 3m 2s"), a folder ask as a card or, once
+//! decided, as a row, a description edit as a diff, and the actions under an answer. Nothing here
+//! makes a number up: a value shows only when the run's records have it.
+
+use loomfox_core::run_trace::{Ask, FilesVerb, Item, PlanState, State, Trace};
+
+/// How long something took, as the boards write it: "6s", "1m 12s", "2m", "1h 5m".
+pub(in crate::shell) fn elapsed(secs: u64) -> String {
+    match secs {
+        0..60 => format!("{secs}s"),
+        60..3600 if secs % 60 == 0 => format!("{}m", secs / 60),
+        60..3600 => format!("{}m {}s", secs / 60, secs % 60),
+        _ if secs % 3600 / 60 == 0 => format!("{}h", secs / 3600),
+        _ => format!("{}h {}m", secs / 3600, secs % 3600 / 60),
+    }
+}
+
+/// Whether a row shows in a turn at all: a plan is drawn as the groups it makes, and a search's
+/// own call as the sources it found.
+pub(in crate::shell) fn shows(item: &Item) -> bool {
+    !matches!(item, Item::Plan { .. }) && !matches!(item, Item::Call { tool, .. } if tool == "WebSearch")
+}
+
+/// One row of a turn's trace: an item, or a step of its plan with the items done in it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::shell) enum Row {
+    Item(usize),
+    Group { step: usize, items: Vec<usize> },
+}
+
+/// Turn `turn`'s rows in order: items in a row done during the same plan step fold under that
+/// step; the rest stand alone. Without a plan, every item stands alone.
+pub(in crate::shell) fn rows(trace: &Trace, turn: usize) -> Vec<Row> {
+    let plan = trace.turn_plan(turn).map(<[_]>::len).unwrap_or(0);
+    let mut out: Vec<Row> = Vec::new();
+    for (ix, item, meta) in trace.turn_items(turn) {
+        if !shows(item) {
+            continue;
+        }
+        match meta.step.filter(|step| *step < plan) {
+            Some(step) => match out.last_mut() {
+                Some(Row::Group { step: last, items }) if *last == step => items.push(ix),
+                _ => out.push(Row::Group { step, items: vec![ix] }),
+            },
+            None => out.push(Row::Item(ix)),
+        }
+    }
+    out
+}
+
+/// What one item counts for in "N steps": a call that ran (a command, a page used), and each
+/// file read or changed. Thinking is not a step.
+fn step_count(item: &Item) -> usize {
+    match item {
+        Item::Thinking { .. } | Item::Plan { .. } => 0,
+        Item::Call { ask: Some(Ask::Denied | Ask::Unanswered), .. } => 0,
+        Item::Call { .. } => 1,
+        Item::Files { targets, .. } => targets.len(),
+        Item::Sources { sources } => sources.len(),
+    }
+}
+
+/// The steps in `items` (see [`step_count`]).
+pub(in crate::shell) fn steps<'a>(items: impl IntoIterator<Item = &'a Item>) -> usize {
+    items.into_iter().filter(|item| shows(item)).map(step_count).sum()
+}
+
+/// Where a group of rows stands: running while any runs, failed when any failed, else done.
+pub(in crate::shell) fn state_of<'a>(items: impl IntoIterator<Item = &'a Item>) -> State {
+    let mut out = State::Done;
+    for item in items {
+        match item.state() {
+            State::Running => return State::Running,
+            State::Failed => out = State::Failed,
+            State::Stopped if out == State::Done => out = State::Stopped,
+            _ => {},
+        }
+    }
+    out
+}
+
+/// A plan step's group: its title (as it runs, or as written), the state of what was done in it.
+pub(in crate::shell) fn group_title(trace: &Trace, turn: usize, step: usize, running: bool) -> String {
+    let Some(plan) = trace.turn_plan(turn).and_then(|plan| plan.get(step)) else { return String::new() };
+    match (&plan.active, running && plan.state == PlanState::InProgress) {
+        (Some(active), true) => active.clone(),
+        _ => plan.text.clone(),
+    }
+}
+
+/// How long turn `turn` took, in seconds: to `answered` (its answer in the chat) when there is one,
+/// else to the end of its last row (a call's own time when it says one). None before any row.
+pub(in crate::shell) fn turn_took(trace: &Trace, turn: usize, answered: Option<u64>) -> Option<u64> {
+    let start = *trace.turns.get(turn)?;
+    let end = match answered {
+        Some(at) => at,
+        None => trace
+            .turn_items(turn)
+            .filter_map(|(_, item, meta)| {
+                let took = match item {
+                    Item::Call { secs, .. } => secs.unwrap_or(0),
+                    _ => 0,
+                };
+                meta.at.map(|at| at + took)
+            })
+            .max()?,
+    };
+    Some(end.saturating_sub(start)).filter(|secs| *secs > 0)
+}
+
+/// A finished turn folded to one line: "Ran 6 steps" and "3m 40s"; "Ran 1 step"; with nothing
+/// run, "Thought for 6s" or "Answered". Running: "Running 2 steps".
+pub(in crate::shell) fn summary(steps: usize, took: Option<u64>, state: State) -> (String, Option<String>) {
+    let label = match (state, steps) {
+        (State::Running, 0) => "Working".to_string(),
+        (State::Running, n) => format!("Running {}", crate::shell::templates::companies::plural(n, "step", "steps")),
+        (_, 0) => "Answered".to_string(),
+        (_, n) => format!("Ran {}", crate::shell::templates::companies::plural(n, "step", "steps")),
+    };
+    (label, took.map(elapsed))
+}
+
+/// Whether a row opens by itself: running work with something to show and every failure open,
+/// done work folded (see [`Item::open`]); a test run opens when a test failed.
+pub(in crate::shell) fn opens(item: &Item) -> bool {
+    match item {
+        Item::Call { tests: Some(tests), state: State::Done | State::Failed, .. } => tests.failed > 0,
+        _ => item.open(),
+    }
+}
+
+/// An edits row's words: "Edited <file>" for one file ("Edited 3 files" for more), "+6 −2" when
+/// the calls said what they changed.
+pub(in crate::shell) fn edit_words(targets: &[String], lines: Option<(usize, usize)>, running: bool) -> (String, Option<String>, Option<String>) {
+    let verb = if running { "Editing" } else { "Edited" };
+    let (bold, mono) = match targets {
+        [one] => (verb.to_string(), Some(one.clone())),
+        many => (format!("{verb} {}", crate::shell::templates::companies::plural(many.len(), "file", "files")), None),
+    };
+    let dim = lines.filter(|(added, removed)| added + removed > 0).map(|(added, removed)| format!("+{added} −{removed}"));
+    (bold, mono, dim)
+}
+
+/// A read row's words: "Read <file>" for one, "Read 3 files" for more.
+pub(in crate::shell) fn read_words(targets: &[String], running: bool) -> (String, Option<String>) {
+    let verb = if running { "Reading" } else { "Read" };
+    match targets {
+        [one] => (verb.to_string(), Some(one.clone())),
+        many => (format!("{verb} {}", crate::shell::templates::companies::plural(many.len(), "file", "files")), None),
+    }
+}
+
+/// The verb for a files row.
+pub(in crate::shell) fn files_words(verb: FilesVerb, targets: &[String], lines: Option<(usize, usize)>, running: bool) -> (String, Option<String>, Option<String>) {
+    match verb {
+        FilesVerb::Read => {
+            let (bold, mono) = read_words(targets, running);
+            (bold, mono, None)
+        },
+        FilesVerb::Edit => edit_words(targets, lines, running),
+    }
+}
+
+/// The line under a message you sent once the bot answered: "Answered in 3m 2s" (from your
+/// message to its answer in the chat). None when its answer came no later than your message.
+pub(in crate::shell) fn answered_words(sent: u64, answer: u64) -> Option<String> {
+    (answer > sent).then(|| format!("Answered in {}", elapsed(answer - sent)))
+}
+
+/// A folder ask on the page: a card with Not now and Allow while it waits, a row once you
+/// decided ("Allowed to work in #contribution’s folder", "by you · 06:04").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::shell) enum AccessShown {
+    Card { title: String, line: String },
+    Row { words: String, dim: String, allowed: bool },
+}
+
+/// How a folder ask for bot `name` in `place` shows: waiting (`decided` None) or decided at
+/// `decided` (`allowed` or not), its time as `clock` writes it.
+pub(in crate::shell) fn access_shown(name: &str, agent: &str, place: &str, decided: Option<(bool, String)>) -> AccessShown {
+    let folder = if place.is_empty() { "its folder".to_string() } else { format!("{place}’s folder") };
+    match decided {
+        None => AccessShown::Card {
+            title: format!("Let {name} work in {folder}?"),
+            line: format!("{agent} asked to read and edit files there. This folder only, nothing above it."),
+        },
+        Some((true, at)) => AccessShown::Row { words: format!("Allowed to work in {folder}"), dim: format!("by you · {at}"), allowed: true },
+        Some((false, at)) => AccessShown::Row { words: format!("Not allowed in {folder} for now"), dim: format!("by you · {at}"), allowed: false },
+    }
+}
+
+/// A description or title change as lines: `-` went, `+` came, ` ` stayed; and its count in
+/// words ("1 line changed, 1 added").
+pub(in crate::shell) fn edit_diff(before: &str, after: &str) -> (Vec<(char, String)>, String) {
+    let lines = line_diff(before, after);
+    let (mut removed, mut added) = (0usize, 0usize);
+    for (mark, _) in &lines {
+        match mark {
+            '-' => removed += 1,
+            '+' => added += 1,
+            _ => {},
+        }
+    }
+    let changed = removed.min(added);
+    let (added, removed) = (added - changed, removed - changed);
+    let mut parts = Vec::new();
+    if changed > 0 {
+        parts.push(format!("{} changed", crate::shell::templates::companies::plural(changed, "line", "lines")));
+    }
+    for (n, word) in [(added, "added"), (removed, "removed")] {
+        if n > 0 {
+            parts.push(if parts.is_empty() { format!("{} {word}", crate::shell::templates::companies::plural(n, "line", "lines")) } else { format!("{n} {word}") });
+        }
+    }
+    let words = if parts.is_empty() { "No change".to_string() } else { parts.join(", ") };
+    (lines, words)
+}
+
+/// The longest run of lines both have, then what went and what came around it.
+fn line_diff(before: &str, after: &str) -> Vec<(char, String)> {
+    let (a, b): (Vec<&str>, Vec<&str>) = (before.lines().collect(), after.lines().collect());
+    let mut same = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+    for i in (0..a.len()).rev() {
+        for j in (0..b.len()).rev() {
+            same[i][j] = if a[i] == b[j] { same[i + 1][j + 1] + 1 } else { same[i + 1][j].max(same[i][j + 1]) };
+        }
+    }
+    let (mut i, mut j, mut out) = (0, 0, Vec::new());
+    while i < a.len() || j < b.len() {
+        if i < a.len() && j < b.len() && a[i] == b[j] {
+            out.push((' ', a[i].to_string()));
+            (i, j) = (i + 1, j + 1);
+        } else if i < a.len() && (j == b.len() || same[i + 1][j] >= same[i][j + 1]) {
+            out.push(('-', a[i].to_string()));
+            i += 1;
+        } else {
+            out.push(('+', b[j].to_string()));
+            j += 1;
+        }
+    }
+    out
+}
+
+/// The buttons under a bot's answer, left to right.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::shell) enum Action {
+    Copy,
+    Good,
+    Bad,
+    Retry,
+}
+
+impl Action {
+    /// Its tooltip.
+    pub fn tip(self) -> &'static str {
+        match self {
+            Action::Copy => "Copy",
+            Action::Good => "Good response",
+            Action::Bad => "Bad response",
+            Action::Retry => "Retry",
+        }
+    }
+}
+
+/// What the row under an answer offers: Copy once there is text, Good and Bad once the turn is
+/// over, Retry only on the latest turn when there is a message of yours to send again. While the
+/// turn runs, nothing (its working row is there instead).
+pub(in crate::shell) fn actions(has_text: bool, running: bool, latest: bool, can_retry: bool) -> Vec<Action> {
+    if running {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if has_text {
+        out.push(Action::Copy);
+    }
+    out.extend([Action::Good, Action::Bad]);
+    if latest && can_retry {
+        out.push(Action::Retry);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use loomfox_core::run_trace::{Meta, PlanStep};
+
+    fn call(target: &str, state: State) -> Item {
+        Item::Call {
+            id: target.into(),
+            tool: "Bash".into(),
+            target: target.into(),
+            description: None,
+            secs: Some(72),
+            output: Some("ok".into()),
+            state,
+            ask: None,
+            tests: None,
+            log: None,
+            exit: None,
+        }
+    }
+
+    fn trace(items: Vec<(Item, usize, Option<usize>)>, plan: Option<Vec<PlanStep>>) -> Trace {
+        let mut trace = Trace { turns: vec![1000, 2000], ..Default::default() };
+        if let Some(steps) = plan {
+            trace.items.push(Item::Plan { steps });
+            trace.meta.push(Meta { at: Some(2001), turn: 1, step: None, lines: None });
+        }
+        for (n, (item, turn, step)) in items.into_iter().enumerate() {
+            trace.items.push(item);
+            trace.meta.push(Meta { at: Some(1000 * (turn as u64 + 1) + 10 * n as u64), turn, step, lines: None });
+        }
+        trace
+    }
+
+    fn step(text: &str, active: &str, state: PlanState) -> PlanStep {
+        PlanStep { text: text.into(), active: Some(active.into()), state }
+    }
+
+    #[test]
+    fn a_turns_rows_group_under_the_plan_step_they_ran_in() {
+        let plan = vec![step("Set up a clean clone", "Setting up a clean clone", PlanState::Completed), step("Run the tests", "Running the tests", PlanState::InProgress)];
+        let t = trace(
+            vec![
+                (call("gh search repos", State::Done), 0, None),
+                (Item::Thinking { secs: Some(6), text: String::new(), state: State::Done }, 1, None),
+                (call("git clone --depth 1 github.com/biomejs/biome", State::Done), 1, Some(0)),
+                (Item::Files { verb: FilesVerb::Read, targets: vec!["CONTRIBUTING.md".into()], state: State::Done }, 1, Some(0)),
+                (call("cargo test -p biome_js_formatter", State::Running), 1, Some(1)),
+            ],
+            Some(plan),
+        );
+        let rows = rows(&t, 1);
+        // The plan row itself is item 0: drawn only as its groups.
+        assert_eq!(rows, [Row::Item(2), Row::Group { step: 0, items: vec![3, 4] }, Row::Group { step: 1, items: vec![5] }]);
+        assert_eq!(group_title(&t, 1, 0, true), "Set up a clean clone");
+        assert_eq!(group_title(&t, 1, 1, true), "Running the tests");
+        assert_eq!(group_title(&t, 1, 1, false), "Run the tests");
+        // The earlier turn has its own rows only.
+        assert_eq!(super::rows(&t, 0), [Row::Item(1)]);
+    }
+
+    #[test]
+    fn a_turns_state_and_folded_summary_follow_its_rows() {
+        let t = trace(
+            vec![
+                (Item::Thinking { secs: Some(6), text: String::new(), state: State::Done }, 0, None),
+                (call("cargo build", State::Done), 0, None),
+                (Item::Files { verb: FilesVerb::Read, targets: vec!["a.rs".into(), "b.rs".into()], state: State::Done }, 0, None),
+            ],
+            None,
+        );
+        let items: Vec<&Item> = t.turn_items(0).map(|(_, item, _)| item).collect();
+        assert_eq!(steps(items.iter().copied()), 3, "a command and two files; thinking is not a step");
+        assert_eq!(state_of(items.iter().copied()), State::Done);
+        // To its answer when it has one, else to its last call's end (10s in, ran 72s).
+        assert_eq!(turn_took(&t, 0, Some(1220)), Some(220));
+        assert_eq!(turn_took(&t, 0, None), Some(82));
+        assert_eq!(summary(6, Some(220), State::Done), ("Ran 6 steps".to_string(), Some("3m 40s".to_string())));
+        assert_eq!(summary(1, None, State::Done).0, "Ran 1 step");
+        assert_eq!(summary(2, Some(22), State::Running), ("Running 2 steps".to_string(), Some("22s".to_string())));
+        // A failure anywhere makes the group failed; a running row makes it running.
+        let failed = [call("a", State::Done), call("b", State::Failed)];
+        assert_eq!(state_of(failed.iter()), State::Failed);
+        let running = [call("a", State::Failed), call("b", State::Running)];
+        assert_eq!(state_of(running.iter()), State::Running);
+    }
+
+    #[test]
+    fn a_failure_opens_by_itself_and_done_work_folds() {
+        assert!(opens(&call("cargo test", State::Failed)), "a failed command opens");
+        assert!(!opens(&call("cargo build", State::Done)), "a done command folds");
+        let mut tests = loomfox_core::test_output::Run { runner: loomfox_core::test_output::Runner::Cargo, failed: 1, passed: 213, suites: Vec::new(), trace: None };
+        let with_tests = |tests: loomfox_core::test_output::Run| {
+            let mut item = call("cargo test", State::Done);
+            if let Item::Call { tests: slot, .. } = &mut item {
+                *slot = Some(tests);
+            }
+            item
+        };
+        let failing = with_tests(tests.clone());
+        assert!(opens(&failing), "a test run with a failed test opens, even when the command exited 0");
+        tests.failed = 0;
+        let passing = with_tests(tests);
+        assert!(!opens(&passing), "all passed: folded");
+    }
+
+    #[test]
+    fn a_folder_ask_is_a_card_then_a_row_by_you() {
+        assert_eq!(
+            access_shown("Mira", "Claude Code", "#contribution", None),
+            AccessShown::Card {
+                title: "Let Mira work in #contribution’s folder?".into(),
+                line: "Claude Code asked to read and edit files there. This folder only, nothing above it.".into()
+            }
+        );
+        assert_eq!(
+            access_shown("Mira", "Claude Code", "#contribution", Some((true, "06:04".into()))),
+            AccessShown::Row { words: "Allowed to work in #contribution’s folder".into(), dim: "by you · 06:04".into(), allowed: true }
+        );
+        assert!(matches!(access_shown("Mira", "Claude Code", "", Some((false, "06:04".into()))), AccessShown::Row { allowed: false, .. }));
+    }
+
+    #[test]
+    fn an_edit_row_shows_the_lines_that_went_and_came() {
+        let before = "Find 10 active open-source repos that welcome outside PRs.\na CONTRIBUTING file and a test suite.";
+        let after = "Find 10 active Rust or TypeScript repos that welcome outside PRs.\na CONTRIBUTING file and a test suite.\nSkip repos that require a CLA.";
+        let (lines, words) = edit_diff(before, after);
+        let marks: String = lines.iter().map(|(mark, _)| *mark).collect();
+        assert_eq!(marks, "-+ +");
+        assert_eq!(words, "1 line changed, 1 added");
+        assert_eq!(edit_diff("a", "a\nb").1, "1 line added");
+        assert_eq!(edit_diff("a\nb", "a").1, "1 line removed");
+        assert_eq!(edit_words(&["src/jsx/attribute.rs".into()], Some((6, 2)), false), ("Edited".into(), Some("src/jsx/attribute.rs".into()), Some("+6 −2".into())));
+        assert_eq!(edit_words(&["a".into(), "b".into()], None, true).0, "Editing 2 files");
+    }
+
+    #[test]
+    fn the_actions_row_offers_what_the_turn_can_do() {
+        assert_eq!(actions(true, false, true, true), [Action::Copy, Action::Good, Action::Bad, Action::Retry]);
+        assert_eq!(actions(true, false, false, true), [Action::Copy, Action::Good, Action::Bad], "Retry only on the latest turn");
+        assert_eq!(actions(false, false, true, false), [Action::Good, Action::Bad], "nothing to copy, nothing to send again");
+        assert!(actions(true, true, true, true).is_empty(), "a running turn shows its working row instead");
+        assert_eq!(Action::Good.tip(), "Good response");
+    }
+
+    #[test]
+    fn answered_and_elapsed_read_as_the_boards_write_them() {
+        assert_eq!(answered_words(100, 322).as_deref(), Some("Answered in 3m 42s"));
+        assert_eq!(answered_words(100, 100), None);
+        assert_eq!(elapsed(6), "6s");
+        assert_eq!(elapsed(72), "1m 12s");
+        assert_eq!(elapsed(120), "2m");
+        assert_eq!(elapsed(3900), "1h 5m");
+    }
+}
