@@ -356,6 +356,12 @@ pub(in crate::shell) fn event_words(event: &Event, name_of: &dyn Fn(&str) -> Str
             };
             (format!("{by} marked {worker}'s answer on "), task, word.into())
         },
+        verb::RESTORED => {
+            let sha = detail.split_whitespace().next().unwrap_or_default();
+            (format!("{by} restored the folder of "), task, format!(" to {sha}"))
+        },
+        verb::RETRIED => (format!("{by} sent a message again on "), task, String::new()),
+        verb::UNRESTORED => (format!("{by} took back the restore of "), task, "'s folder".into()),
         other => (format!("{by} {other} "), task, String::new()),
     }
 }

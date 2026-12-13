@@ -1412,8 +1412,9 @@ address and title).
   Codex has no permission-prompt hook, so its runs show no confirmation; compressed old rollouts
   (`.jsonl.zst`) aren't read. Agents write a command's output only once it finished, so a
   running command has no output to open. Test results come only from `cargo test`, Jest,
-  Vitest and pytest output. Left out of the design because nothing records them: checkpoints
-  and Restore, suggested replies, and a reasoning token count. An agent's permission prompt has
+  Vitest and pytest output. Left out of the design because nothing records them: suggested
+  replies (no chip row shows while there is nothing real to suggest) and a reasoning token
+  count. Checkpoints show on the task page only (see Task chat turns). An agent's permission prompt has
   Answer (it opens where you answer it) rather than Approve / Deny in the channel. Direct chats
   don't show traces: their runs are one-shot lead runs without a transcript Loomfox reads.
 - **Task chat turns** (`organisms/ai`): the task page's Chat is the AI Elements thread. Your
@@ -1428,9 +1429,24 @@ address and title).
   or more, the bot's own description edits with their diff, folder asks); earlier ones and a
   turn you wrote after fold to "Ran 6 steps · 3m 40s". A live turn ends with "Working 1m 48s ·
   step 3 of 4" and Stop; a failed one with Copy and Copy log; an answered one with Copy, Good,
-  Bad and Retry (always shown on the newest answer, on hover elsewhere). Good and Bad are kept
-  as `rated` activity events ("good <ts>" / "bad <ts>" / "cleared <ts>" for that answer); Retry
-  sends your message before it again, keeping your draft and held files. A failed test run
+  Bad and Retry (always shown on the newest answer, on hover elsewhere; Retry only on the bot's
+  last turn). Good and Bad are kept as `rated` activity events ("good <ts> <session>" / "bad …"
+  / "cleared …", `ts` the answer's, `session` the id of the session that gave it; pressing the
+  lit one again clears it). Retry sends your message before it again to the same bot, keeping
+  your draft and held files; the bubble it sent reads "Retried" (a `retried` event names its
+  time). The thread reads the task's own activity lines (`TaskPageData::events`, all of them,
+  oldest first). What your last message did reads only under its bubble; the line under the
+  composer says what the next one will do.
+  A commit the bot made in the task's folder that turn (a `git commit` call in its transcript,
+  sha and subject from git's `[branch sha] subject` line) is a checkpoint row: "Theo committed
+  Add the failing test · a3f9c21" with Restore and Copy sha. Restore asks first ("Reset OPN-1's
+  folder to a3f9c21? Your current state is saved and can be brought back.") and then
+  (`loomfox_core::checkpoint::restore`) stashes work not committed (named with the time),
+  creates `loomfox/before-restore-<yyyymmdd-hhmmss>` at the current commit and runs `git reset
+  --hard <sha>` in that worktree only; a `restored` event keeps sha, branch and stash. The row
+  then reads "Restored to a3f9c21" with Undo, which resets to that branch, applies the stash and
+  drops it (`unrestored`). Both refuse, changing nothing, while a run of the task works in that
+  folder ("Theo is working in this folder now. Stop the run first, then restore."). A failed test run
   opens by default to the failing case, its error and its app frames, framework frames folded.
   A waiting folder ask is the card "Let Mira work in contribution's folder?" with Not now and
   Allow (the same decision as Needs you; nothing grants it for you), placed in the live turn it

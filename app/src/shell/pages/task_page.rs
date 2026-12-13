@@ -66,6 +66,9 @@ pub(in crate::shell) struct TaskPageData {
     /// Changes to its title and description, oldest first, for "See change".
     pub detail_edits: Vec<task::Edit>,
     pub runs: Vec<Run>,
+    /// The company's activity lines about it, oldest first: ratings, retries, restores, detail
+    /// changes.
+    pub events: Vec<loomfox_core::activity::Event>,
     /// Its sub-tasks' runs, for the total with sub-tasks.
     pub child_runs: Vec<Run>,
     /// Files its branch changed against its base; None when that can't be known.
@@ -332,10 +335,8 @@ pub(in crate::shell) fn delivery(sent: &TaskSent, chat: &[Message], runs: &[Run]
     }
 }
 
-/// The line under the composer after you sent: answered once the bot's answer is in the chat;
-/// while its run works on it, "Working for 5s" (#121's words); else how it reached the bot.
-/// How a task-chat message reached its bot, in one line under the composer: what happened, or
-/// exactly why nothing started and what to do.
+/// How a task-chat message reached its bot, in one line: what happened, or exactly why nothing
+/// started and what to do.
 fn task_reached_words(name: &str, reached: &crate::host::decided::Reached) -> String {
     use crate::host::decided::Reached;
     match reached {
@@ -346,23 +347,6 @@ fn task_reached_words(name: &str, reached: &crate::host::decided::Reached) -> St
         // folder in Needs you.").
         Reached::Waits(why) if why.starts_with(name) => why.trim_end_matches('.').to_string(),
         Reached::Waits(why) => format!("{name} wasn't woken: {}", why.trim_end_matches('.')),
-    }
-}
-
-fn sent_line(name: &str, sent: &TaskSent, chat: &[Message], runs: &[Run], now: u64) -> String {
-    let delivery = delivery(sent, chat, runs);
-    match &delivery {
-        Delivery::Answered => return format!("{name} answered"),
-        Delivery::Working { since, .. } => return format!("{name} · {} {}", Glyph::Working.word(), duration(now.saturating_sub(*since))),
-        _ => {},
-    }
-    let asking = runs.iter().map(|run| &run.session).any(|session| {
-        session.fox.as_deref() == Some(sent.fox.as_str()) && !session.exited && session.last + 2 >= sent.at && session.status.as_deref() == Some("needs_you")
-    });
-    match (&sent.reached, asking) {
-        (_, true) => format!("{name} asks you something in its terminal"),
-        (Some(reached), _) => reached.clone(),
-        (None, _) => format!("Reaching {name}…"),
     }
 }
 
@@ -421,11 +405,21 @@ struct LiveRead {
     chat: Vec<Message>,
     edits: Vec<task::Edit>,
     runs: Vec<Run>,
+    events: Vec<loomfox_core::activity::Event>,
     target: (String, String),
 }
 
 /// The task as its file now has it, with its chat, its detail changes and its runs. A task that
 /// can't be read for a moment (mid-write elsewhere) keeps what is shown.
+/// The company's activity lines about `task` (by its id, else its key), oldest first.
+fn task_events(company: &std::path::Path, task: &Task) -> Vec<loomfox_core::activity::Event> {
+    let id = task.id.clone().unwrap_or_else(|| task.key.clone());
+    let mut events: Vec<loomfox_core::activity::Event> =
+        loomfox_core::activity::recent(company, usize::MAX).into_iter().filter(|event| event.task.as_deref() == Some(id.as_str())).collect();
+    events.reverse();
+    events
+}
+
 fn read_live(
     project_path: &std::path::Path,
     company_path: &std::path::Path,
@@ -440,6 +434,7 @@ fn read_live(
         chat: task::chat(&project, shown),
         edits: task::edits(&project, shown),
         runs: loomfox_core::usage::task_runs(company_path, project_id, key),
+        events: task_events(company_path, shown),
         target: (project_id.to_string(), key.to_string()),
     }
 }
@@ -798,6 +793,7 @@ impl Shell {
             let chat = task::chat(&project, &task);
             let detail_edits = task::edits(&project, &task);
             let runs = loomfox_core::usage::task_runs(&company_path, &project_id, &key);
+            let events = task_events(&company_path, &task);
             let steps = loomfox_core::browser::task_steps(&company_path, &project_id, &key);
             // A task of yours browses under your rules.
             let rules = loomfox_core::browser::browser(&company_path, task.fox.as_deref().unwrap_or(loomfox_core::fox::GOD)).ok();
@@ -869,6 +865,7 @@ impl Shell {
                 chat,
                 detail_edits,
                 runs,
+                events,
                 child_runs,
                 overlaps,
                 mentions: mentions_found,
@@ -917,8 +914,8 @@ impl Shell {
                     return;
                 }
                 let Some(data) = this.tp.data.as_mut() else { return };
-                if data.task != live.task || data.chat != live.chat || data.detail_edits != live.edits || data.runs != live.runs {
-                    (data.task, data.chat, data.detail_edits, data.runs) = (live.task, live.chat, live.edits, live.runs);
+                if data.task != live.task || data.chat != live.chat || data.detail_edits != live.edits || data.runs != live.runs || data.events != live.events {
+                    (data.task, data.chat, data.detail_edits, data.runs, data.events) = (live.task, live.chat, live.edits, live.runs, live.events);
                     cx.notify();
                 }
             });
@@ -1987,11 +1984,6 @@ impl Shell {
             _ => Reaches::Wakes,
         };
         let hint = reply_hint(on_you, reassigning, to_fox.map(|fox| fox.name.as_str()), reaches);
-        let now = loomfox_core::time::now_secs();
-        let sent = self.tp.sent.as_ref().filter(|sent| sent.task == task.key).zip(self.tp.data.as_ref()).map(|(sent, data)| {
-            let name = company.profile(&sent.fox).map(|fox| fox.name.clone()).unwrap_or_else(|| sent.fox.clone());
-            sent_line(&name, sent, &data.chat, &data.runs, now)
-        });
         use crate::shell::molecules::composer;
         let weak = cx.entity().downgrade();
         let act = |act: composer::PageAct| -> composer::Handler {
@@ -2089,11 +2081,8 @@ impl Shell {
             .flex_col()
             .gap(px(6.0))
             .child(boxed)
-            // One line at a time: what your last message did, else what the next one will.
-            .child(div().px_3().child(match sent {
-                Some(line) => probed("tp-sent", div().text_xs().text_color(theme.muted_foreground).child(line)),
-                None => probed("tp-reply-hint", div().text_xs().text_color(gpui::rgb(0x6f6e72)).child(hint)),
-            }))
+            // What the next message will do. What your last one did reads under its bubble.
+            .child(div().px_3().child(probed("tp-reply-hint", div().text_xs().text_color(gpui::rgb(0x6f6e72)).child(hint))))
             .into_any_element()
     }
 
@@ -2269,9 +2258,27 @@ impl Shell {
         let draft = self.tp.reply.read(cx).text().to_string();
         let held = std::mem::take(&mut self.tp.files);
         self.tp.reply.update(cx, |input, cx| input.prefill(text.to_string(), cx));
+        let before = self.task_chat_now().map(|chat| chat.len());
         self.send_task_reply(window, cx);
         self.tp.reply.update(cx, |input, cx| input.prefill(draft, cx));
         self.tp.files = held;
+        // The message it sent reads "Retried", by its time in the chat.
+        let (Some(before), Some(chat)) = (before, self.task_chat_now()) else { return };
+        let Some(sent) = chat.iter().skip(before).find(|message| message.by == GOD && message.text.trim() == text.trim()) else { return };
+        let (Some(company), Some(data)) = (self.current_company(), self.tp.data.as_ref()) else { return };
+        let id = data.task.id.clone().unwrap_or_else(|| data.task.key.clone());
+        let event = loomfox_core::activity::Event::new(loomfox_core::activity::verb::RETRIED).task(Some(id), &data.task.title).detail(sent.ts.clone());
+        loomfox_core::activity::append(&company.path, &event);
+        self.reload(cx);
+        self.refresh_task_chat(cx);
+    }
+
+    /// The page's task's chat as its file holds it now.
+    fn task_chat_now(&self) -> Option<Vec<loomfox_core::task::Message>> {
+        let data = self.tp.data.as_ref()?;
+        let company = self.current_company()?;
+        let project = company.projects.iter().find(|project| project.id == data.project_id)?;
+        Some(task::chat(&loomfox_core::Project::open(project.path.clone()), &data.task))
     }
 
     /// Request changes: a box for the note to its bot; Enter or Send back sends it.
@@ -4801,28 +4808,6 @@ mod tests {
         assert_eq!(changes.iter().map(|edit| edit.field.as_str()).collect::<Vec<_>>(), vec!["title", "description"]);
     }
 
-    /// After Send, the line under the composer tells the truth as it happens.
-    #[test]
-    fn the_sent_line_follows_the_woken_run_to_its_answer() {
-        let at = 1_800_000_000;
-        let sent = TaskSent { task: "2-x".into(), fox: "nadia".into(), at, reached: None, kind: None };
-        assert_eq!(sent_line("Nadia", &sent, &[], &[], at), "Reaching Nadia…");
-        let sent = TaskSent { reached: Some("Nadia was woken to read it".into()), ..sent };
-        assert_eq!(sent_line("Nadia", &sent, &[], &[], at + 1), "Nadia was woken to read it");
-        let session = loomfox_core::usage::Session {
-            fox: Some("nadia".into()),
-            started: at + 1,
-            last: at + 3,
-            turn_started: Some(at + 2),
-            status: Some("working".into()),
-            ..Default::default()
-        };
-        let runs = [Run { session, ..Default::default() }];
-        assert_eq!(sent_line("Nadia", &sent, &[], &runs, at + 7), "Nadia · Working 5s");
-        let answer = Message { ts: loomfox_core::time::rfc3339(std::time::UNIX_EPOCH + std::time::Duration::from_secs(at + 9)), by: "nadia".into(), text: "Done.".into() };
-        assert_eq!(sent_line("Nadia", &sent, &[answer], &runs, at + 10), "Nadia answered");
-    }
-
     /// OPN-4: under the composer it said "Mira reads it when this turn ends · Mira was woken to
     /// read it", two lines that contradict each other, while Mira worked in another session.
     /// Now one line says what happened, and a hold says why and what to do.
@@ -4836,12 +4821,12 @@ mod tests {
         assert_eq!(task_reached_words("Mira", &Reached::Waits(held)), "Mira waits for you to allow its folder in Needs you");
         assert_eq!(task_reached_words("Mira", &Reached::Waits("Mira is paused.".into())), "Mira is paused");
         assert_eq!(task_reached_words("Mira", &Reached::Waits("the session host isn't running".into())), "Mira wasn't woken: the session host isn't running");
-        // The task's only run handed it in: nothing of it works, so the line is the wake's.
+        // The task's only run handed it in: none of it is the woken run, so it is still sending.
         let at = 1_800_000_000;
         let done = loomfox_core::usage::Session { fox: Some("mira".into()), started: at - 600, last: at - 300, status: Some("ready".into()), ..Default::default() };
         let runs = [Run { session: done, ..Default::default() }];
         let sent = TaskSent { task: "4-rank".into(), fox: "mira".into(), at, reached: Some(task_reached_words("Mira", &Reached::Woken(15))), kind: Some(Reached::Woken(15)) };
-        assert_eq!(sent_line("Mira", &sent, &[], &runs, at + 2), "Mira was woken to answer");
+        assert_eq!(delivery(&sent, &[], &runs), Delivery::Sending);
     }
 
     /// The row under your message moves Sending, Received, Working, Answered only on the bot's
@@ -4867,28 +4852,20 @@ mod tests {
         // Mid-turn: queued until a prompt lands after the send. The working turn is not its turn.
         let busy = run(session(at - 90, Some(at - 20), "working"));
         assert_eq!(delivery(&sent(Some(Reached::AtTurnEnd)), &[], &busy), Delivery::Queued);
-        assert_eq!(sent_line("Mira", &sent(Some(Reached::AtTurnEnd)), &[], &busy, at + 3), "Mira gets it when this turn ends");
         // A prompt submitted after the send: received, then working with the steps.
         let got = run(session(at - 90, Some(at + 2), "ready"));
         assert_eq!(delivery(&sent(Some(Reached::AtTurnEnd)), &[], &got), Delivery::Received);
         let works = run(session(at - 90, Some(at + 2), "working"));
         assert_eq!(delivery(&sent(Some(Reached::Typed)), &[], &works), Delivery::Working { file: "/s/a.jsonl".into(), since: at + 2 });
-        assert_eq!(sent_line("Mira", &sent(Some(Reached::Typed)), &[], &works, at + 7), "Mira · Working 5s");
         // A woken run counts once it started.
         assert_eq!(delivery(&sent(Some(Reached::Woken(3))), &[], &run(session(at + 1, None, "ready"))), Delivery::Received);
         assert_eq!(delivery(&sent(Some(Reached::Woken(3))), &[], &run(session(at - 300, None, "ready"))), Delivery::Sending);
         // Held: the reason, and the composer says the same one thing.
         let held = Reached::Waits(format!("Mira {}.", crate::host::summon::HELD));
         assert_eq!(delivery(&sent(Some(held.clone())), &[], &[]), Delivery::Held(format!("Mira {}.", crate::host::summon::HELD)));
-        assert_eq!(sent_line("Mira", &sent(Some(held)), &[], &[], at + 1), "Mira waits for you to allow its folder in Needs you");
         // The answer replaces the row.
         let answer = Message { ts: loomfox_core::time::rfc3339(std::time::UNIX_EPOCH + std::time::Duration::from_secs(at + 9)), by: "mira".into(), text: "Done.".into() };
         assert_eq!(delivery(&sent(Some(Reached::Typed)), &[answer], &works), Delivery::Answered);
-        // Never both "reads it when this turn ends" and "was woken": one line, whatever the kind.
-        for kind in [Reached::Typed, Reached::AtTurnEnd, Reached::Woken(3)] {
-            let line = sent_line("Mira", &sent(Some(kind)), &[], &[], at + 1);
-            assert!(!line.contains(" · "), "{line}");
-        }
     }
 
     /// Your chat message is typed into a session only as the answer to a plain question: never

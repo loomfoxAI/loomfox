@@ -175,8 +175,10 @@ pub(in crate::shell) fn delivery_line(mark: AnyElement, words: String, color: Hs
         .font_weight(FontWeight::MEDIUM)
         .font_features(crate::tokens::fonts::numeric())
         .text_color(color)
-        .child(mark)
-        .child(words)
+        .max_w_full()
+        .child(div().flex_none().child(mark))
+        // A long reason (held: why) wraps in the column instead of running past its edge.
+        .child(div().min_w_0().child(words))
         .into_any_element()
 }
 

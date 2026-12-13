@@ -295,6 +295,19 @@ impl Action {
     }
 }
 
+/// The commits a turn's own `git commit` calls made, oldest first: (short sha, subject).
+pub(in crate::shell) fn checkpoints<'a>(items: impl IntoIterator<Item = &'a Item>) -> Vec<(String, String)> {
+    items
+        .into_iter()
+        .filter_map(|item| match item {
+            Item::Call { tool, target, output, log, state: State::Done, .. } if tool == "Bash" && target.contains("git commit") => {
+                log.as_deref().or(output.as_deref()).and_then(loomfox_core::checkpoint::committed)
+            },
+            _ => None,
+        })
+        .collect()
+}
+
 /// What the row under an answer offers: Copy once there is text, Good and Bad once the turn is
 /// over, Retry only on the latest turn when there is a message of yours to send again. While the
 /// turn runs, nothing (its working row is there instead).
@@ -477,5 +490,23 @@ mod tests {
         assert_eq!(thousands(1086), "1,086");
         assert_eq!(thousands(214), "214");
         assert_eq!(thousands(1_234_567), "1,234,567");
+    }
+
+    #[test]
+    fn a_turns_own_commits_are_its_checkpoints() {
+        let commit = |output: &str, state: State| {
+            let mut item = call("git commit -m 'Add the failing test'", state);
+            if let Item::Call { output: shown, .. } = &mut item {
+                *shown = Some(output.into());
+            }
+            item
+        };
+        let items = [
+            commit("[fix/7814 a3f9c21] Add the failing test\n 1 file changed", State::Done),
+            commit("[fix/7814 b4e0d32] Not yet", State::Running),
+            call("git status", State::Done),
+            commit("nothing to commit, working tree clean", State::Done),
+        ];
+        assert_eq!(checkpoints(&items), [("a3f9c21".to_string(), "Add the failing test".to_string())]);
     }
 }

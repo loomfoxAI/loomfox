@@ -276,6 +276,8 @@ pub(in crate::shell) struct ChannelUi {
     pub select: TextSelection,
     /// A run's trace rows you opened or folded, by row key: over what their state says.
     pub trace_open: std::collections::HashMap<String, bool>,
+    /// Why a task thread's Restore or Undo didn't happen, by its row's key.
+    pub restore_said: std::collections::HashMap<String, String>,
 }
 
 impl ChannelUi {
@@ -326,6 +328,7 @@ impl ChannelUi {
             invite_menu: false,
             select: TextSelection::new(),
             trace_open: std::collections::HashMap::new(),
+            restore_said: std::collections::HashMap::new(),
             more_menu: false,
             pinned_only: false,
             ticking: false,
