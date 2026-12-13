@@ -1339,7 +1339,7 @@ impl Shell {
     /// go out, and a worker with no run going is woken, all off the UI thread. `clear` is the
     /// box it came from, emptied once it is posted; posting from your notes opens the channel.
     #[allow(clippy::too_many_arguments)]
-    fn post_text(
+    pub(in crate::shell) fn post_text(
         &mut self,
         key: String,
         text: String,

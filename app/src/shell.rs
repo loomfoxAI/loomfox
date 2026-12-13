@@ -173,6 +173,8 @@ pub struct Shell {
     skl: pages::skills_library::SkillsUi,
     /// Companies › Bots.
     bots: pages::bots::BotsUi,
+    /// Companies › Tasks.
+    tk: pages::tasks_page::TasksUi,
     updates: organisms::update_card::UpdateState,
     tasks: organisms::tasks::TaskUi,
     /// The right panel's Source control and Checks, and Review changes (code-right).
@@ -364,6 +366,7 @@ impl Shell {
             skills_sheet: organisms::skills_sheet::SkillsSheet::new(cx),
             skl: pages::skills_library::SkillsUi::new(cx),
             bots: pages::bots::BotsUi::new(cx),
+            tk: pages::tasks_page::TasksUi::new(cx),
             tasks: organisms::tasks::TaskUi::new(cx),
             right: organisms::review_changes::RightUi::new(cx),
             projects: organisms::projects::ProjectsUi::new(cx),
@@ -1449,6 +1452,8 @@ impl Shell {
         let (kind, arg) = spec.split_once(':').unwrap_or((spec, ""));
         match kind {
             "task" => self.open_task_id(arg, window, cx),
+            // `tasks:<spec>`: the Tasks page in a view (see `show_tasks`).
+            "tasks" => self.show_tasks(arg, cx),
             // `task-activity:<id>`, `task-related:<id>` and `task-browser:<id>` open the task on
             // that tab.
             "task-activity" | "task-related" | "task-browser" => {

@@ -23,7 +23,7 @@ use crate::ui::motion;
 use crate::shell::pages::onboarding::probed;
 use crate::shell::{CODE_MODE, SIDEBAR, Shell};
 use crate::tokens::brand;
-use crate::tokens::icons::{BOT, CIRCLE_DOLLAR_SIGN, FOLDER, HOUSE, INBOX, NETWORK, PLUG, ROUTE, STORE, ZAP, icon};
+use crate::tokens::icons::{BOT, CIRCLE_DOLLAR_SIGN, FOLDER, HOUSE, INBOX, NETWORK, PLUG, ROUTE, SQUARE_CHECK, STORE, ZAP, icon};
 use crate::data::{CompanyView, FoxView, HomeView, RunView};
 use crate::tokens::theme::Theme;
 use crate::ui::button::{Button, ButtonSize, ButtonVariant};
@@ -258,6 +258,8 @@ pub(in crate::shell) enum Page {
     Inbox,
     #[default]
     Home,
+    /// Every task in the company, across projects (Board, List, by bot).
+    Tasks,
     /// An approval, by number.
     Approval(u32),
     /// A message to you from a bot, by its id: what it answers, and your reply.
@@ -586,6 +588,7 @@ impl Shell {
         };
         let page = match &self.co.page {
             Page::Home => self.company_home(company, theme, cx),
+            Page::Tasks => self.tasks_page(company, theme, window, cx),
             Page::Inbox => self.inbox(company, theme, cx),
             Page::Approval(n) => {
                 self.focus_approval_detail(window, cx);
@@ -662,7 +665,11 @@ impl Shell {
             self.ch.opened = (key, if read == 0 { loomfox_core::time::now_secs() } else { read });
         }
         self.mark_read(&[&left, &page]);
+        let tasks = page == Page::Tasks;
         self.co.page = page;
+        if tasks {
+            self.tasks_opened(cx);
+        }
         self.co.error = None;
         self.co.reports_menu = None;
         self.load_page_data(cx);
@@ -742,6 +749,9 @@ impl Shell {
         };
         let spend =
             spend.map(|spend| div().flex_none().text_xs().text_color(theme.muted_foreground).child(spend).into_any_element());
+        let open_tasks = Some(Shell::open_task_count(company)).filter(|n| *n > 0).map(|n| {
+            div().flex_none().text_xs().text_color(theme.muted_foreground).child(n.to_string()).into_any_element()
+        });
         let projects =
             company.projects.iter().enumerate().filter(|(_, project)| !project.hidden).map(|(ix, project)| {
                 let id = project.id.clone();
@@ -856,6 +866,7 @@ impl Shell {
                             })
                         })
                         .child(nav("home", HOUSE, "Home".into(), Page::Home, None, cx))
+                        .child(nav("tasks", SQUARE_CHECK, "Tasks".into(), Page::Tasks, open_tasks, cx))
                         .child(channels_heading)
                         .children(channels)
                         .child(new_channel)
