@@ -6,7 +6,9 @@
 //!
 //! The row only collects; whoever shows it makes the task ([`AddEvent::Add`]).
 
+use std::cell::Cell;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, KeyDownEvent, Subscription, Window, div,
@@ -60,6 +62,17 @@ pub(in crate::shell) struct SubtaskAdd {
     agent: Option<String>,
     pub bot_menu: bool,
     pub agent_menu: bool,
+    /// Whether the row sits too low in the window for its menus to open below it; set each
+    /// paint from where the row was laid out.
+    low: Rc<Cell<bool>>,
+}
+
+/// About the bot menu's height (four bots, a separator and You) plus its gap.
+const MENU_ROOM: f32 = 300.0;
+
+/// The side a menu opens on: above the row when there isn't room for it below.
+fn menu_side(row_bottom: f32, window_h: f32) -> Side {
+    if row_bottom + MENU_ROOM > window_h && row_bottom > MENU_ROOM { Side::Top } else { Side::Bottom }
 }
 
 impl EventEmitter<AddEvent> for SubtaskAdd {}
@@ -74,7 +87,7 @@ impl SubtaskAdd {
         });
         let handle = input.read(cx).focus_handle(cx);
         window.focus(&handle, cx);
-        Self { input, _events: events, bots, pick, agents, agent: None, bot_menu: false, agent_menu: false }
+        Self { input, _events: events, bots, pick, agents, agent: None, bot_menu: false, agent_menu: false, low: Rc::default() }
     }
 
     pub fn input(&self) -> &Entity<TextInput> {
@@ -220,8 +233,10 @@ impl Render for SubtaskAdd {
             Some(bot) => (fox_avatar(&bot.name, bot.portrait.as_ref(), 18.0), bot.name.clone()),
             None => (you_avatar(18.0, &theme), "You".to_string()),
         };
+        let side = if self.low.get() { Side::Top } else { Side::Bottom };
+        let low = self.low.clone();
         let mut bots = DropdownMenu::new("tp-sub-who-menu", self.bot_menu)
-            .side(Side::Bottom)
+            .side(side)
             .align(Align::End)
             .width(px(232.0))
             .trigger(probed("tp-sub-who", pick_pill("tp-sub-who", self.bot_menu, who_face, who_name)))
@@ -258,7 +273,7 @@ impl Render for SubtaskAdd {
         // The agent pick: only for a bot.
         let agent = self.agent().map(|(id, name)| {
             let mut menu = DropdownMenu::new("tp-sub-agent-menu", self.agent_menu)
-                .side(Side::Bottom)
+                .side(side)
                 .align(Align::End)
                 .width(px(200.0))
                 .trigger(probed("tp-sub-agent", pick_pill("tp-sub-agent", self.agent_menu, agent_mark(&id, &name, 14.0).into_any_element(), name.clone())))
@@ -301,6 +316,11 @@ impl Render for SubtaskAdd {
                     .border_1()
                     .border_color(rgb(0x3a3a3d))
                     .bg(rgb(0x141416))
+                    .on_children_prepainted(move |bounds, window, _| {
+                        if let Some(bottom) = bounds.iter().map(|b| f32::from(b.bottom())).reduce(f32::max) {
+                            low.set(menu_side(bottom, f32::from(window.viewport_size().height)) == Side::Top);
+                        }
+                    })
                     .text_size(px(13.5))
                     .text_color(rgb(0xF6F5F4))
                     .child(div().flex_1().min_w_0().child(probed("tp-sub-title", self.input.clone())))
@@ -324,6 +344,16 @@ impl Render for SubtaskAdd {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_menus_open_above_a_row_near_the_windows_bottom() {
+        // 1000x944 window, the row low in the panel: above.
+        assert!(menu_side(880.0, 944.0) == Side::Top);
+        // High on the page: below.
+        assert!(menu_side(400.0, 944.0) == Side::Bottom);
+        // A window too short for either side: below, where the window keeps it in.
+        assert!(menu_side(200.0, 260.0) == Side::Bottom);
+    }
     use gpui::TestAppContext;
 
     fn bots() -> Vec<BotChoice> {
