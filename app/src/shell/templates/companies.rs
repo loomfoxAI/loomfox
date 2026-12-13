@@ -635,7 +635,7 @@ impl Shell {
             Page::Direct(fox) => self.direct_page(company, fox, theme, cx),
             Page::Project(id) => self.company_project_page(company, id, theme, cx),
             Page::Discovery => self.discovery_page(company, theme, cx),
-            Page::Activity => self.activity_page(company, theme, cx),
+            Page::Activity => self.activity_page(company, theme),
         };
         div()
             .flex_1()

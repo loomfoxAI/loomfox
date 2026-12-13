@@ -195,7 +195,6 @@ impl Shell {
     }
 
     fn problem_statement_card(&self, company: &CompanyView, problem: Option<&Problem>, lead: &str, theme: &Theme, cx: &mut Context<Self>) -> Div {
-        let mono: SharedString = crate::tokens::fonts::mono(cx);
         // The statement's state in the shared badge: Done's shape once approved, Idle's while a draft.
         let badge = problem.map(|problem| {
             let (glyph, word) = if problem.approved { (Glyph::Done, "approved") } else { (Glyph::Idle, "draft") };
@@ -232,7 +231,7 @@ impl Shell {
                 div()
                     .pt_1()
                     .flex()
-                    .child(div().px_2().py(px(2.0)).rounded(px(4.0)).border_1().border_color(theme.border).text_xs().font_family(mono).child(loomfox_core::problem::FILE))
+                    .child(div().px_2().py(px(2.0)).rounded(px(4.0)).border_1().border_color(theme.border).text_xs().font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).child(loomfox_core::problem::FILE))
                     .into_any_element(),
             );
         }

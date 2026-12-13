@@ -2495,7 +2495,6 @@ impl Shell {
     /// name, workflows that post here, and its folders.
     /// `view` picks what shows: all of it, or only the tasks or only the files.
     fn channel_panel(&self, company: &CompanyView, item: &Channel, tasks: &[&WorktreeRow], view: ChannelPanel, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let mono = self.mono.clone();
         let sessions = self.ch.data.as_ref().filter(|data| data.name == item.name).map(|data| data.sessions.as_slice()).unwrap_or(&[]);
         let members: Vec<AnyElement> = item.members.iter().filter_map(|id| company.profile(id)).enumerate().map(|(ix, fox)| {
             let state = crate::shell::templates::companies::worker_state(fox, &company.home);
@@ -2598,7 +2597,7 @@ impl Shell {
                         .border_color(theme.border)
                         .cursor_pointer()
                         .hover(|this| this.bg(theme.accent))
-                        .child(div().flex_none().text_xs().font_family(mono.clone()).text_color(theme.muted_foreground).child(id.clone()))
+                        .child(crate::shell::atoms::task_key::task_key(id.clone(), px(12.0)).text_color(theme.muted_foreground))
                         .child(div().flex_1().min_w_0().text_sm().truncate().child(task.title.clone()))
                         .child(task_badge(company, task, format!("ch-panel-task-{ix}"), theme, cx))
                         .on_click(cx.listener(move |this, _, window, cx| this.open_task_id(&id, window, cx))),
@@ -2662,7 +2661,7 @@ impl Shell {
                 div()
                     .id(id)
                     .text_xs()
-                    .font_family(mono.clone())
+                    .font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric())
                     .text_color(theme.muted_foreground)
                     .cursor_pointer()
                     .hover(|this| this.text_color(theme.foreground))
@@ -3721,7 +3720,7 @@ impl Shell {
                                 .hover(|this| this.border_color(theme.muted_foreground))
                                 .child(gpui::img((*path).clone()).size_full().object_fit(gpui::ObjectFit::Cover)),
                         )
-                        .child(div().text_xs().font_family(self.mono.clone()).text_color(theme.muted_foreground).truncate().child(shown))
+                        .child(div().text_xs().font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).text_color(theme.muted_foreground).truncate().child(shown))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
                             this.ch.viewing = Some((post_id.clone(), k));
@@ -3749,7 +3748,7 @@ impl Shell {
                         .border_color(theme.border)
                         .bg(brand::panel_raised())
                         .text_xs()
-                        .font_family(self.mono.clone())
+                        .font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric())
                         .cursor_pointer()
                         .hover(|this| this.bg(theme.accent))
                         .child(shown)
@@ -3950,7 +3949,6 @@ impl Shell {
         let started = started.filter(|_| task.status == loomfox_core::task::TaskStatus::Doing);
         let line = card_line(who, started, task.branch.as_deref());
         let open = id.to_string();
-        let mono = self.mono.clone();
         let project = company.projects.get(row.project).map(|project| project.id.as_str());
         let run = company
             .home
@@ -4020,7 +4018,7 @@ impl Shell {
             .flex()
             .items_center()
             .gap_3()
-            .child(div().flex_none().text_xs().font_family(mono.clone()).text_color(theme.muted_foreground).child(id.to_string()))
+            .child(crate::shell::atoms::task_key::task_key(id.to_string(), px(12.0)).text_color(theme.muted_foreground))
             .child(chat::card_text(
                 selectable_text::text(&self.ch.select, format!("card-{key}"), StyledText::new(SharedString::from(task.title.clone()))),
                 (!line.is_empty()).then(|| {
@@ -4320,7 +4318,7 @@ impl Shell {
                         .rounded_md()
                         .cursor_pointer()
                         .hover(|this| this.bg(theme.accent))
-                        .child(div().text_sm().font_family(self.mono.clone()).child(format!("/{name}")))
+                        .child(div().text_sm().font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).child(format!("/{name}")))
                         .child(div().text_xs().text_color(theme.muted_foreground).truncate().child(description.clone()))
                         .on_click(cx.listener(move |_, _, window, cx| {
                             input.update(cx, |input, cx| input.set_text(format!("/{name} "), window, cx));

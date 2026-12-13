@@ -1301,7 +1301,7 @@ impl Shell {
                             div()
                                 .truncate()
                                 .text_xs()
-                                .font_family(self.mono.clone())
+                                .font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric())
                                 .text_color(theme.muted_foreground)
                                 .child(command),
                         )

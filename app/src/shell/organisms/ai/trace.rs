@@ -185,7 +185,7 @@ pub(in crate::shell) fn delivery_line(mark: AnyElement, words: String, color: Hs
 /// A bot's turn's head: its portrait, its name, its role, who wrote it after the role (the
 /// agent's mark, then its words: "Fern  Engineer  [mark] Codex · gpt-5-codex"), and when the
 /// turn began in mono.
-pub(in crate::shell) fn message_head_by(face: AnyElement, name: AnyElement, role: Option<String>, by: Option<(AnyElement, String)>, time: Option<String>, mono: &SharedString) -> AnyElement {
+pub(in crate::shell) fn message_head_by(face: AnyElement, name: AnyElement, role: Option<String>, by: Option<(AnyElement, String)>, time: Option<String>) -> AnyElement {
     let role = role.filter(|role| !role.is_empty());
     // The agent's mark separates the role from its words, on one row or two.
     let by = by.map(|(mark, words)| div().flex().flex_none().items_center().gap(px(5.0)).child(mark).child(words));
@@ -199,7 +199,7 @@ pub(in crate::shell) fn message_head_by(face: AnyElement, name: AnyElement, role
         .child(div().flex_none().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).text_color(gpui::rgb(0xF6F5F4)).child(name))
         // Role and who wrote it wrap onto a second row in a narrow column instead of an ellipsis.
         .child(div().flex().flex_1().flex_wrap().items_center().gap_x(px(8.0)).min_w_0().children(role.map(|role| div().flex_none().child(role))).children(by))
-        .children(time.map(|time| div().flex_none().font_family(mono.clone()).text_size(px(11.5)).child(time)))
+        .children(time.map(|time| div().flex_none().font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).text_size(px(11.5)).child(time)))
         .into_any_element()
 }
 
@@ -337,7 +337,7 @@ impl Shell {
             .overflow_hidden()
             .child(div().flex_none().whitespace_nowrap().child(piece("b", words.bold)))
             .children(words.mono.map(|mono| {
-                div().min_w_0().truncate().font_family(self.mono.clone()).text_size(px(12.6)).child(piece("m", mono))
+                div().min_w_0().truncate().font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).text_size(px(12.6)).child(piece("m", mono))
             }));
         let row = div()
             .id(SharedString::from(key.to_string()))
@@ -398,7 +398,7 @@ impl Shell {
             .flex()
             .rounded(px(14.0))
             .bg(well())
-            .font_family(self.mono.clone())
+            .font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric())
             .text_size(px(12.0))
             .line_height(px(19.5))
             .text_color(gpui::rgb(0xCFCFD2))

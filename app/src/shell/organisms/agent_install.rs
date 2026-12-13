@@ -403,7 +403,7 @@ impl Shell {
                         .py_2()
                         .rounded(px(6.0))
                         .bg(brand::panel_raised())
-                        .font_family(self.mono.clone())
+                        .font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric())
                         .text_xs()
                         .child(method.command)
                         .into_any_element(),

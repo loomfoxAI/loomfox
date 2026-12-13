@@ -71,22 +71,6 @@ fn pill(text: &'static str, color: Hsla) -> Div {
 /// A change to one connector of a company, by id.
 type ConnectorChange = fn(&std::path::Path, &str) -> Result<(), String>;
 
-/// A connector's two letters: its capitals ("GitHub": GH), else its first two ("Notion": NO).
-fn letters(name: &str) -> String {
-    let capitals: String = name.chars().filter(|c| c.is_uppercase()).take(2).collect();
-    if capitals.chars().count() == 2 { capitals } else { name.chars().filter(|c| c.is_alphanumeric()).take(2).collect::<String>().to_uppercase() }
-}
-
-fn tile(name: &str, theme: &Theme) -> Div {
-    div()
-        .flex_none()
-        .w(px(28.0))
-        .text_xs()
-        .text_color(brand::apricot())
-        .child(letters(name))
-        .when(name.is_empty(), |this| this.text_color(theme.muted_foreground))
-}
-
 /// What the page shows of one company, read off the UI thread.
 pub(in crate::shell) struct ConnectorsData {
     pub company: PathBuf,
@@ -292,7 +276,7 @@ impl Shell {
         let line = |from: &str, users: Vec<String>| {
             if users.is_empty() { format!("{from} · no bot has it") } else { format!("{from} · {}", users.join(", ")) }
         };
-        let row = |name: &str, line: String, controls: Vec<AnyElement>| {
+        let row = |connector: &Connector, line: String, controls: Vec<AnyElement>| {
             div()
                 .flex()
                 .items_center()
@@ -303,7 +287,7 @@ impl Shell {
                 .border_1()
                 .border_color(theme.border)
                 .bg(brand::panel())
-                .child(tile(name, theme))
+                .child(crate::shell::atoms::logos::connector_logo(connector, 28.0))
                 // Name, where it comes from and who has it, then its state, on one line.
                 .child(
                     div()
@@ -312,7 +296,7 @@ impl Shell {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(div().flex_none().text_sm().font_weight(FontWeight::SEMIBOLD).child(name.to_string()))
+                        .child(div().flex_none().text_sm().font_weight(FontWeight::SEMIBOLD).child(connector.name.clone()))
                         .child(div().min_w_0().truncate().text_sm().text_color(theme.muted_foreground).child(line))
                         .child(div().flex().flex_none().items_center().gap_1().children(controls)),
                 )
@@ -340,7 +324,7 @@ impl Shell {
                 ghost(format!("connectors-share-{ix}"), "Share", connector.id.clone(), worker::share_with_globe, cx),
                 ghost(format!("connectors-remove-{ix}"), "Remove", connector.id.clone(), worker::remove_connector, cx),
             ];
-            rows.push(row(&connector.name, line("This company", has), controls));
+            rows.push(row(connector, line("This company", has), controls));
         }
         for (ix, connector) in globe.iter().enumerate() {
             let on = shared.contains(&connector.id);
@@ -354,7 +338,7 @@ impl Shell {
                     this.ws_save("the connectors", cx, move |co, _| worker::set_shared(co, &id, !on));
                 }));
             let from = if on { line("Shared from your globe", users(&connector.id)) } else { "Shared from your globe".to_string() };
-            rows.push(row(&connector.name, from, vec![probed(format!("connectors-shared-{ix}"), toggle)]));
+            rows.push(row(connector, from, vec![probed(format!("connectors-shared-{ix}"), toggle)]));
         }
         card("Connectors", Some("Keys stay in your shell or the agent's sign-in, never in a folder.".into()), None, theme).child(if rows.is_empty() {
             quiet("No connectors yet. Add MCP server adds one; your globe's connectors show here too.", theme)
@@ -432,7 +416,7 @@ impl Shell {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(tile(&connector.name, theme))
+                            .child(crate::shell::atoms::logos::connector_logo(connector, 28.0))
                             .child(div().flex_none().text_sm().font_weight(FontWeight::SEMIBOLD).child(connector.name.clone()))
                             .child(div().min_w_0().truncate().text_xs().text_color(theme.muted_foreground).child(who.join(", ")))
                             .child(div().ml_auto().flex_none().child(figures)),
@@ -473,11 +457,5 @@ mod tests {
         assert_eq!(share(&usage(25.0, Some(75.0))), Some(0.25));
         assert_eq!(share(&usage(25.0, None)), None);
         assert_eq!(share(&usage(0.0, Some(0.0))), None);
-    }
-
-    #[test]
-    fn a_connector_tile_shows_two_letters() {
-        assert_eq!(letters("GitHub"), "GH");
-        assert_eq!(letters("Notion"), "NO");
     }
 }

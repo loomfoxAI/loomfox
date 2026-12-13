@@ -320,7 +320,7 @@ impl Shell {
                         .when(!status.message.is_empty(), |this| {
                             this.child(
                                 div()
-                                    .font_family(self.mono.clone())
+                                    .font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric())
                                     .text_xs()
                                     .text_color(muted)
                                     .line_clamp(2)

@@ -502,7 +502,7 @@ impl Shell {
                 .border_color(theme.border)
                 .bg(theme.background)
                 .text_sm()
-                .when(mono, |this| this.font_family(self.mono.clone()).text_size(px(12.5)))
+                .when(mono, |this| this.font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).text_size(px(12.5)))
                 .child(div().min_w_0().truncate().child(text))
         };
         let label = |text: &'static str| div().text_sm().text_color(theme.muted_foreground).child(text);
