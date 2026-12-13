@@ -288,6 +288,9 @@ pub struct Trace {
     /// at least one.
     pub turns: Vec<u64>,
     pub context: Option<ContextUse>,
+    /// The model the agent last ran with, as its records name it (Claude Code's replies, Codex's
+    /// turn context), even before any usage was reported.
+    pub model: Option<String>,
     /// When the agent's first and last records were written (Unix seconds).
     pub first: Option<u64>,
     pub last: Option<u64>,
@@ -539,6 +542,9 @@ pub fn read(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool) -> Trace 
             Some("assistant") => {
                 waiting_on_agent = false;
                 answered = true;
+                if let Some(model) = value.pointer("/message/model").and_then(Value::as_str).filter(|model| !model.is_empty() && *model != "<synthetic>") {
+                    trace.model = Some(model.to_string());
+                }
                 if let Some(usage) = value.pointer("/message/usage") {
                     let model = value.pointer("/message/model").and_then(Value::as_str).unwrap_or_default();
                     if !model.is_empty() && model != "<synthetic>" {
@@ -922,6 +928,7 @@ pub fn read_codex(text: &str, live: bool) -> Option<Trace> {
                 known = true;
                 if let Some(name) = payload.get("model").and_then(Value::as_str) {
                     model = name.to_string();
+                    trace.model = Some(model.clone()).filter(|model| !model.is_empty());
                 }
             },
             "event_msg" if what == Some("token_count") => {
@@ -1301,6 +1308,7 @@ mod tests {
             result(90, "t2", "ok", false),
         ]);
         let trace = read(&text, &[], false);
+        assert_eq!(trace.model.as_deref(), Some("claude-sonnet-4-5"), "the model its replies name");
         assert_eq!(trace.turns, vec![trace.turns[0], trace.turns[0] + 60]);
         assert_eq!(trace.meta.len(), trace.items.len());
         let turn = |n: usize| trace.turn_items(n).map(|(_, item, _)| item.log().lines().next().unwrap_or_default().to_string()).collect::<Vec<_>>();
@@ -1659,6 +1667,7 @@ More text."#;
             codex(12, "brand_new_record", json!({"y": 2})),
         ]);
         let trace = read_codex(&lines(&text), false).expect("a rollout");
+        assert_eq!(trace.model.as_deref(), Some("gpt-made-up"), "the model its turn context names, with no usage yet");
         assert!(matches!(&trace.items[0], Item::Thinking { secs: Some(3), text, state: State::Done } if text == "**Plan** the cards first"));
         assert_eq!(trace.progress(), Some((1, 2, Some(2))));
         assert!(matches!(&trace.items[2], Item::Files { verb: FilesVerb::Edit, targets, state: State::Done } if *targets == ["src/cards.rs", "src/refund.rs"]));

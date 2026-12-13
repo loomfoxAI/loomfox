@@ -136,6 +136,18 @@ pub fn agent_mark(id: &str, name: &str, size: f32) -> Div {
     )
 }
 
+/// The agent's mark alone, in its brand colour with no tile (beside its name in a line of text:
+/// a task's header, its sessions, its turns), `size` points square.
+pub fn agent_glyph(id: &str, name: &str, size: f32) -> gpui::AnyElement {
+    match logo(id) {
+        Some(Logo::Mono(data, hex)) => {
+            let color: Hsla = if hex == 0 { gpui::rgb(0xECECEC).into() } else { gpui::rgb(hex).into() };
+            svg().data(data).flex_none().size(px(size)).text_color(color).into_any_element()
+        },
+        _ => agent_mark(id, name, size).into_any_element(),
+    }
+}
+
 /// Who makes a model, for its mark beside its name: Claude Code's are Anthropic's, Codex's
 /// OpenAI's, Gemini CLI's Google's, Grok's xAI's; an agent that runs several makers' models
 /// (Cursor Agent) is read from the model's name. None: no maker known (its agent's mark is used).

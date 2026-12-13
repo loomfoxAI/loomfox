@@ -61,6 +61,8 @@ loomfox company skill add spec                         # the company's library: 
 loomfox task list --project website --status doing
 loomfox task assign 5 --worker sora                    # hand it over; --you takes it back
 loomfox task block 5 --by you --reason "Which payment provider?"
+loomfox task parent 7 --to 5                           # a sub-task of 5; --none unlinks it (the task stays)
+loomfox task order 5 --subtasks 9,7,8                  # the order 5's sub-tasks show in
 loomfox dispatch list                                  # running sessions on tasks, with their mail
 loomfox inbox                                          # (the user's) questions and reports
 ```

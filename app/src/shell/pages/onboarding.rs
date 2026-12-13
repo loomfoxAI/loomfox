@@ -3543,7 +3543,10 @@ impl Shell {
 /// `element`, recorded as `name` for the click checks.
 pub(in crate::shell) fn probed(name: impl Into<String>, element: impl IntoElement) -> AnyElement {
     let name = name.into();
+    // GPUI tests find it by the same name (`debug_bounds`).
+    let selector = name.clone();
     div()
+        .debug_selector(move || selector)
         .flex()
         .on_children_prepainted(move |bounds, _, _| {
             if let Some(bounds) = bounds.first() {
@@ -3558,7 +3561,9 @@ pub(in crate::shell) fn probed(name: impl Into<String>, element: impl IntoElemen
 /// content's width, so the element's own `min_w_0` and truncation take effect.
 pub(in crate::shell) fn probed_shrink(name: impl Into<String>, element: impl IntoElement) -> AnyElement {
     let name = name.into();
+    let selector = name.clone();
     div()
+        .debug_selector(move || selector)
         .flex()
         .min_w_0()
         .on_children_prepainted(move |bounds, _, _| {

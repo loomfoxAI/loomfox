@@ -756,6 +756,28 @@ pub enum TaskCommand {
         #[arg(long)]
         project: Option<String>,
     },
+    /// Make the task a sub-task of another (--to, a number or id), or of nothing (--none):
+    /// the task itself stays either way.
+    #[command(group(clap::ArgGroup::new("of").required(true).args(["to", "none"])))]
+    Parent {
+        task: String,
+        #[arg(long)]
+        to: Option<String>,
+        /// Unlink it from its parent.
+        #[arg(long)]
+        none: bool,
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// Put the task's sub-tasks in this order (numbers or ids, comma separated); any not named
+    /// follow by number.
+    Order {
+        task: String,
+        #[arg(long, value_delimiter = ',', required = true)]
+        subtasks: Vec<String>,
+        #[arg(long)]
+        project: Option<String>,
+    },
     /// The task no longer waits on anything.
     Unblock {
         task: String,

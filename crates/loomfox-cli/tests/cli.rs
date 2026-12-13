@@ -246,6 +246,8 @@ fn agent_context_is_json_covering_every_command() {
         "task pr",
         "task archive",
         "task unarchive",
+        "task parent",
+        "task order",
         "goal list",
         "goal create",
         "goal done",
@@ -277,7 +279,7 @@ fn agent_context_is_json_covering_every_command() {
     ] {
         assert!(commands.contains(&format!("loomfox {expected}").as_str()), "agent-context lacks {expected}");
     }
-    assert_eq!(commands.len(), 95, "a command was added: list it above too");
+    assert_eq!(commands.len(), 97, "a command was added: list it above too");
     let merge = context["commands"].as_array().unwrap().iter().find(|c| c["command"] == "loomfox task merge").unwrap();
     assert!(merge["args"].as_array().unwrap().iter().any(|arg| arg["long"] == "--commit-all"));
     assert!(context["global_options"].as_array().unwrap().iter().any(|arg| arg["long"] == "--json"));
@@ -576,6 +578,14 @@ fn tasks_from_creation_to_merge_and_discard() {
     assert_eq!(env.json(&["task", "assign", "1", "--worker", "kit"])["fox"], "kit");
     assert_eq!(env.json(&["task", "assign", "1", "--you"])["fox"], Value::Null);
     assert!(!env.cmd(&["task", "assign", "1"]).output().unwrap().status.success(), "--worker or --you is needed");
+    // Sub-tasks: link, order and unlink; the task itself always stays.
+    let one = env.json(&["task", "show", "1"])["id"].as_str().unwrap().to_string();
+    let two = env.json(&["task", "show", "2"])["id"].as_str().unwrap().to_string();
+    assert_eq!(env.json(&["task", "parent", "2", "--to", "1"])["parent"], one.as_str());
+    assert_eq!(env.json(&["task", "order", "1", "--subtasks", "2"])["subtasks"], serde_json::json!([two]));
+    assert_eq!(env.json(&["task", "parent", "2", "--none"])["parent"], Value::Null);
+    assert!(!env.cmd(&["task", "parent", "2"]).output().unwrap().status.success(), "--to or --none is needed");
+    assert!(env.fails(&["task", "parent", "1", "--to", "1"], 1).contains("own sub-task"));
     assert_eq!(env.json(&["task", "move", "1", "--status", "review"])["status"], "review");
     env.fails(&["task", "move", "1", "--status", "done"], 1);
     assert!(env.ok(&["task", "show", "1"]).contains("Store UTC."));
@@ -3169,6 +3179,34 @@ fn a_task_chat_attachment_reaches_the_bot_as_a_saved_path() {
     assert!(wake.prompt.contains(&saved.display().to_string()), "the bot's prompt names the saved file: {}", wake.prompt);
     let chat = loomfox_core::task::chat(&project, &task);
     assert_eq!(chat.last().unwrap().text, "Use this look\nmockup.png");
+}
+
+/// A message to one session picked on the task's page (the session view) goes on with THAT
+/// session's conversation, with its agent's resume flag, never a fresh run: a session that kept
+/// no conversation id is refused, and nothing is posted.
+#[test]
+fn a_session_message_resumes_the_picked_conversation_or_refuses() {
+    let env = Env::new();
+    env.booking();
+    let made = env.json(&["task", "create", "--project", "booking", "--title", "Slots cache", "--fox", "ren"]);
+    let id = made["id"].as_str().unwrap().to_string();
+    let company = loomfox_core::Company::open(&env.company()).unwrap();
+    let project = loomfox_core::Project::open(env.company().join("projects/booking"));
+    let task = loomfox_core::task::get(&project, &["ren".into()], &id).unwrap();
+    let pick = loomfox_core::decided::SessionPick { fox: "ren".into(), conversation: Some("thread-2".into()), files: Vec::new() };
+    let reach = loomfox_core::decided::session_message(&company, &project, &task, &pick, "Add the setup steps too", &[], &[]).unwrap();
+    assert!(reach.runs.is_empty());
+    let wake = reach.wake.expect("a run is woken with it");
+    assert_eq!(wake.fox, "ren");
+    assert_eq!(wake.resume.as_deref(), Some("thread-2"), "it resumes the picked session's conversation");
+    assert_eq!(loomfox_core::task::chat(&project, &task).last().unwrap().text, "Add the setup steps too");
+
+    let fresh = loomfox_core::decided::SessionPick { conversation: None, ..pick.clone() };
+    let refused = loomfox_core::decided::session_message(&company, &project, &task, &fresh, "Again", &[], &[]);
+    assert!(refused.is_err(), "no conversation to resume: refused, never a fresh run");
+    let odd = loomfox_core::decided::SessionPick { conversation: Some("--dangerously-skip-permissions".into()), ..pick };
+    assert!(loomfox_core::decided::session_message(&company, &project, &task, &odd, "Again", &[], &[]).is_err());
+    assert_eq!(loomfox_core::task::chat(&project, &task).len(), 1, "a refused message isn't posted");
 }
 
 /// Delivery never types into a trust prompt: a bot's live run that hasn't said anything yet (its
