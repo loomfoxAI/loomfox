@@ -913,6 +913,13 @@ fn bot_name(company: &Path, fox: &str) -> String {
         })
 }
 
+/// The words of a card that asks you to let `names` work in `place`'s folder: "Let Nadia and
+/// Reed work in #contribution's folder", "Let Theo work in the forge folder".
+pub fn folder_card_title(names: &[String], place: &str) -> String {
+    let folder = if place.starts_with('#') { format!("{place}'s folder") } else { format!("the {place} folder") };
+    format!("Let {} work in {folder}", join_names(names))
+}
+
 /// What a folder request says: its title, summary, what allowing does and its risks. One bot
 /// waits: its own words. Several wait: one item for the folder, naming them.
 fn folder_copy(names: &[String], ask: &AccessRequest, channel: Option<&str>) -> (String, String, String, String) {
@@ -1461,6 +1468,14 @@ pub fn edit_hire(approval: &Approval, hire: Hire) -> Result<Approval, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_folder_card_names_who_and_which_folder() {
+        let names = |list: &[&str]| list.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+        assert_eq!(folder_card_title(&names(&["Nadia"]), "#contribution"), "Let Nadia work in #contribution's folder");
+        assert_eq!(folder_card_title(&names(&["Nadia", "Reed", "Theo"]), "#contribution"), "Let Nadia, Reed and Theo work in #contribution's folder");
+        assert_eq!(folder_card_title(&names(&["Theo"]), "forge"), "Let Theo work in the forge folder");
+    }
+
     use super::*;
 
     fn folder(fox: &str, path: &str, post: &str) -> NewAccessRequest {
