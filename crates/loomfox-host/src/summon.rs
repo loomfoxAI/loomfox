@@ -77,7 +77,7 @@ fn trust_for(claude_json: &Path, company: &Company, place: &Project, worker: &st
     if !place.id.is_empty() {
         return Ok(Vec::new());
     }
-    let granted = company.foxes().iter().any(|fox| fox.id == worker && fox.trust_folders) || folder_trust::everyone_trusted(&company.path);
+    let granted = folder_trust::granted(company, worker, &place.path);
     match spec.caps.folder_trust {
         // Claude Code's record of the folder counts when you made it yourself; one Loomfox
         // wrote stands only while a grant of Loomfox's does, so a revoke is never silently
@@ -565,7 +565,7 @@ pub fn answer_all(
         && !folder_trust::claude_trusted(claude_json, &place.path)
         && workers.iter().any(|worker| {
             why_not(company, worker).is_none()
-                && (company.foxes().iter().any(|fox| fox.id == *worker && fox.trust_folders) || folder_trust::everyone_trusted(&company.path))
+                && folder_trust::granted(company, worker, &place.path)
                 && agent_of(globe, company, worker).is_ok_and(|spec| spec.caps.folder_trust == FolderTrust::ClaudeJson)
         })
     {
@@ -651,7 +651,7 @@ pub fn ok_line(names_of_bots: &[String], channel: &str) -> String {
 }
 
 /// You pressed Allow on `note` (a note asking for your OK): only its bots may now work, and only
-/// as the one Needs you item for this folder says ([`allow_folder`] with [`Scope::Only`]); that
+/// as the one Needs you item for this folder says ([`allow_folder`] with [`Scope::Folder`]); that
 /// item is the single record of the decision, so its ledger, copy and revoke all apply. It is
 /// made first when the wake that held them didn't leave one. Nothing here grants every bot of the
 /// company: that is the detail page's own choice. They are woken for the post they were called
@@ -666,7 +666,8 @@ pub fn allow(
 ) -> Result<Answered, String> {
     let ask = note.needs_ok.as_ref().ok_or("That note doesn't ask for your OK.")?;
     // Allowed already (a second click, or Allow run twice): they were woken then.
-    if ask.bots.iter().all(|bot| company.foxes().iter().any(|fox| fox.id == *bot && fox.trust_folders) || folder_trust::everyone_trusted(&company.path)) {
+    let place = project_for(company, channel);
+    if ask.bots.iter().all(|bot| folder_trust::granted(company, bot, &place.path)) {
         return Err("Already allowed.".into());
     }
     let post = channel::posts(channel).into_iter().find(|item| item.id == ask.post).ok_or("The post it was for is gone.")?;
@@ -688,11 +689,11 @@ pub fn allow(
     }
     let item = item.ok_or("Nobody is waiting on that note.")?;
     let item = approval::get(&company.path, &item.n.to_string())?;
-    allow_folder(host, globe, company, &item, claude_json, &Scope::Only(ask.bots.clone()))
+    allow_folder(host, globe, company, &item, claude_json, &Scope::Folder(ask.bots.clone()))
 }
 
-/// You pressed Allow on a folder-trust access request in Needs you: its bot may work in the
-/// company's channel folders from now on ([`folder_trust::grant`]), or, for a project run, in
+/// You pressed Allow on a folder-trust access request in Needs you: its bot may work in that
+/// folder from now on ([`folder_trust::grant_folder`]), or, for a project run, in
 /// that project's folders (`trust_projects`), and in the folder it asked about (Claude Code's
 /// record of it). A session sitting at the agent's prompt is ended, never typed into; then the
 /// bot is woken again for the post it was called for, or its held project run starts. The
@@ -791,13 +792,15 @@ pub fn allow_folder(
     Ok(Answered { each: Vec::new(), notes: vec![note] })
 }
 
-/// Who an Allow on a folder request lets work there: every bot of the company (what Allow does
-/// unless you pick otherwise: a bot hired later never asks), or only the bots with these ids.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Who an Allow on a folder request lets work where, from narrowest to widest: the bots with
+/// these ids in that folder only ([`folder_trust::grant_folder`], what a one-click Allow does),
+/// those bots in all the company's channel folders (`trust_folders`), or every bot of the company
+/// (a bot hired later never asks). The wider two are picked on the request's page, on purpose.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Scope {
-    #[default]
+    Folder(Vec<String>),
+    Bots(Vec<String>),
     Everyone,
-    Only(Vec<String>),
 }
 
 /// [`allow_folder`] for a request on a channel's (or a worktree's) folder: the bots in `scope`
@@ -819,34 +822,40 @@ fn allow_folder_for_bots(
         .into_iter()
         .filter(|waiter| match scope {
             Scope::Everyone => true,
-            Scope::Only(foxes) => foxes.contains(&waiter.fox),
+            Scope::Folder(foxes) | Scope::Bots(foxes) => foxes.contains(&waiter.fox),
         })
         .filter(|waiter| hired(&waiter.fox))
         .collect();
     if bots.is_empty() {
         return Err(match scope {
-            Scope::Only(_) => "Nobody you picked is waiting on this folder.".to_string(),
+            Scope::Folder(_) | Scope::Bots(_) => "Nobody you picked is waiting on this folder.".to_string(),
             Scope::Everyone => "Nobody waiting on this folder is in the company any more.".to_string(),
         });
     }
+    // The folder it asked about, which may be a worktree rather than a channel's.
+    let path = Path::new(&ask.target);
+    let keeps_trust = |fox: &str| agent_of(globe, company, fox).is_ok_and(|spec| spec.caps.folder_trust == FolderTrust::ClaudeJson);
     match scope {
         Scope::Everyone => folder_trust::grant_everyone(&company.path, claude_json)?,
-        Scope::Only(_) => {
+        Scope::Bots(_) => {
             for waiter in &bots {
                 folder_trust::grant(&company.path, &waiter.fox, claude_json)?;
             }
         },
+        // This bot, this folder: its grant, and Claude Code's record of the one folder.
+        Scope::Folder(_) => {
+            for waiter in &bots {
+                folder_trust::grant_folder(&company.path, &waiter.fox, path, claude_json, keeps_trust(&waiter.fox) && path.is_dir())?;
+            }
+        },
     }
-    // The folder it asked about, which may be a worktree rather than a channel's.
-    let path = Path::new(&ask.target);
-    let claude = bots.iter().any(|waiter| agent_of(globe, company, &waiter.fox).is_ok_and(|spec| spec.caps.folder_trust == FolderTrust::ClaudeJson));
-    if claude && path.is_dir() {
+    if !matches!(scope, Scope::Folder(_)) && path.is_dir() && bots.iter().any(|waiter| keeps_trust(&waiter.fox)) {
         let names: Vec<String> = bots.iter().map(|waiter| waiter.fox.clone()).collect();
         folder_trust::trust_claude_for(&company.path, &names, folder_trust::CHANNELS, claude_json, path)?;
     }
     match scope {
         Scope::Everyone => approval::folder_allowed(&company.path, None, &ask.target),
-        Scope::Only(_) => {
+        Scope::Folder(_) | Scope::Bots(_) => {
             for waiter in &bots {
                 approval::folder_allowed(&company.path, Some(&waiter.fox), &ask.target);
             }
@@ -1303,8 +1312,12 @@ mod tests {
         note.needs_ok = Some(channel::NeedsOk { post: posted.post.id.clone(), bots: vec!["nadia".into()] });
         allow(|| Err("no host".into()), tmp.path(), &company, &channel, &note, &claude_json).unwrap();
         let after = Company::open(&company.path).unwrap();
-        let granted = |id: &str| after.foxes().iter().find(|fox| fox.id == id).unwrap().trust_folders;
+        // Nadia, in this folder: not in all channel folders, and not in another one.
+        let granted = |id: &str| folder_trust::granted(&after, id, &channel.dir);
         assert!(granted("nadia") && !granted("mira") && !granted("reed2"));
+        assert!(after.foxes().iter().all(|fox| !fox.trust_folders), "a note's Allow is this folder only");
+        let other = channel::create(&company.path, &NewChannel { name: "elsewhere".into(), ..Default::default() }).unwrap();
+        assert!(!folder_trust::granted(&after, "nadia", &other.dir));
         assert!(!folder_trust::everyone_trusted(&company.path), "a note's Allow is never company-wide");
         // The folder's one item stays open for the other two; Nadia's entry is on the ledger.
         let items: Vec<approval::Approval> = approval::list(&company.path).into_iter().filter(|item| item.kind == approval::Kind::Access).collect();
@@ -1313,7 +1326,7 @@ mod tests {
         assert_eq!(left, ["mira", "reed2"]);
         let ledger = folder_trust::written(&company.path);
         assert_eq!(ledger.len(), 1, "{ledger:?}");
-        assert_eq!(ledger[0].bots, ["nadia"]);
+        assert_eq!((ledger[0].scope.as_str(), ledger[0].bots.as_slice()), (folder_trust::FOLDER, ["nadia".to_string()].as_slice()));
         // With no item made by the wake, Allow makes it first and decides it all the same.
         let (tmp2, _host2, company2) = fixture();
         let fox = company2.path.join("foxes/theo");
@@ -1330,7 +1343,52 @@ mod tests {
         let items: Vec<approval::Approval> = approval::list(&company2.path).into_iter().filter(|item| item.kind == approval::Kind::Access).collect();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].status, approval::Status::Approved);
-        assert!(Company::open(&company2.path).unwrap().foxes().iter().find(|fox| fox.id == "theo").unwrap().trust_folders);
+        assert!(folder_trust::granted(&Company::open(&company2.path).unwrap(), "theo", &channel2.dir));
+    }
+
+    #[test]
+    fn a_folder_grant_lets_one_bot_into_one_folder_and_nothing_else() {
+        let (tmp, _host, company) = fixture();
+        for (id, agent) in [("mira", "claude"), ("nadia", "codex")] {
+            let fox = company.path.join("foxes").join(id);
+            std::fs::create_dir_all(&fox).unwrap();
+            std::fs::write(fox.join("fox.toml"), format!("name = \"{}{}\"\nreports_to = \"GOD\"\nagent = \"{agent}\"\n", id[..1].to_uppercase(), &id[1..])).unwrap();
+        }
+        let company = Company::open(&company.path).unwrap();
+        let (one, two) = (
+            channel::create(&company.path, &NewChannel { name: "one".into(), ..Default::default() }).unwrap(),
+            channel::create(&company.path, &NewChannel { name: "two".into(), ..Default::default() }).unwrap(),
+        );
+        let posted = channel::post(&company, &one, &Sender::You, "hi", None, &[]).unwrap();
+        let claude_json = tmp.path().join(".claude.json");
+        std::fs::write(&claude_json, "{\"numStartups\": 3}").unwrap();
+        let workers: Vec<String> = ["mira", "nadia"].map(String::from).to_vec();
+        answer_all(|| Err("no host".into()), tmp.path(), &company, &one, &posted.post, &workers, &claude_json);
+        let item = approval::list(&company.path).into_iter().find(|item| item.kind == approval::Kind::Access).unwrap();
+        // The default: these two, in #one.
+        allow_folder(|| Err("no host".into()), tmp.path(), &company, &item, &claude_json, &Scope::Folder(workers.clone())).unwrap();
+        let after = Company::open(&company.path).unwrap();
+        assert!(after.foxes().iter().all(|fox| !fox.trust_folders) && !folder_trust::everyone_trusted(&company.path));
+        let specs = loomfox_agents::catalog::builtins();
+        let spec = |id: &str| specs.iter().find(|spec| spec.id == id).unwrap().clone();
+        let (here, there) = (project_for(&after, &one), project_for(&after, &two));
+        // Both agents may work in #one: Claude by its record of that folder, Codex by its flags.
+        assert_eq!(trust_for(&claude_json, &after, &here, "mira", &spec("claude")), Ok(Vec::new()));
+        assert!(trust_for(&claude_json, &after, &here, "nadia", &spec("codex")).is_ok_and(|args| !args.is_empty()));
+        assert!(folder_trust::claude_trusted(&claude_json, &one.dir));
+        // Not in #two: asked again, and Loomfox wrote nothing for it.
+        assert_eq!(trust_for(&claude_json, &after, &there, "mira", &spec("claude")), Err(Why::NeedsOk));
+        assert_eq!(trust_for(&claude_json, &after, &there, "nadia", &spec("codex")), Err(Why::NeedsOk));
+        assert!(!folder_trust::claude_trusted(&claude_json, &two.dir));
+        // The middle level, all channel folders, is its own choice and a bot's own setting.
+        let posted = channel::post(&company, &two, &Sender::You, "hi", None, &[]).unwrap();
+        answer_all(|| Err("no host".into()), tmp.path(), &after, &two, &posted.post, &["mira".to_string()], &claude_json);
+        let item = approval::list(&company.path).into_iter().find(|item| item.kind == approval::Kind::Access && item.status == approval::Status::Pending).unwrap();
+        allow_folder(|| Err("no host".into()), tmp.path(), &after, &item, &claude_json, &Scope::Bots(vec!["mira".into()])).unwrap();
+        let wide = Company::open(&company.path).unwrap();
+        assert!(wide.foxes().iter().find(|fox| fox.id == "mira").unwrap().trust_folders);
+        assert!(!wide.foxes().iter().find(|fox| fox.id == "nadia").unwrap().trust_folders);
+        assert_eq!(trust_for(&claude_json, &wide, &there, "mira", &spec("claude")), Ok(Vec::new()));
     }
 
     #[test]
@@ -1351,7 +1409,7 @@ mod tests {
         answer_all(|| Err("no host".into()), tmp.path(), &company, &channel, &posted.post, &workers, &claude_json);
         let item = approval::list(&company.path).into_iter().find(|item| item.kind == approval::Kind::Access).unwrap();
         // Only Nadia: she is let in and woken; the other two still wait on the same item.
-        let answered = allow_folder(|| Err("no host".into()), tmp.path(), &company, &item, &claude_json, &Scope::Only(vec!["nadia".into()])).unwrap();
+        let answered = allow_folder(|| Err("no host".into()), tmp.path(), &company, &item, &claude_json, &Scope::Bots(vec!["nadia".into()])).unwrap();
         assert_eq!(answered.each.iter().map(|(fox, _)| fox.as_str()).collect::<Vec<_>>(), ["nadia"]);
         let left = approval::get(&company.path, &item.n.to_string()).unwrap();
         assert_eq!(left.access.as_ref().unwrap().waiters().iter().map(|waiter| waiter.fox.as_str()).collect::<Vec<_>>(), ["mira", "reed2"]);

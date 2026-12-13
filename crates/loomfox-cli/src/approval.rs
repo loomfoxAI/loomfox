@@ -247,11 +247,11 @@ fn decided_word(status: Status) -> &'static str {
     }
 }
 
-fn decide(here: &Here, key: &str, status: Status, note: Option<String>, everyone: bool) -> Result<Out> {
+fn decide(here: &Here, key: &str, status: Status, note: Option<String>, level: Level) -> Result<Out> {
     refuse_agents("Only you can decide approvals.")?;
     let item = approval::get(&here.company.path, key)?;
     if item.kind == approval::Kind::Access {
-        return access(here, &item, status, everyone);
+        return access(here, &item, status, level);
     }
     let trash = loomfox_core::project::trash_dir();
     let decided = approval::decide(&here.company.path, &item, status, note.as_deref(), trash.as_deref())?;
@@ -300,7 +300,7 @@ fn decide(here: &Here, key: &str, status: Status, note: Option<String>, everyone
 pub(crate) fn revoked_line(here: &Here, taken: &loomfox_core::folder_trust::Revoked) -> String {
     let bots = |ids: &[String]| approval::join_names(&ids.iter().map(|id| here.fox_name(id)).collect::<Vec<_>>());
     if taken.bots.is_empty() && taken.folders.is_empty() {
-        return "Nothing was granted to every bot.".to_string();
+        return "Nothing was taken back.".to_string();
     }
     let mut parts = Vec::new();
     if !taken.bots.is_empty() {
@@ -313,19 +313,32 @@ pub(crate) fn revoked_line(here: &Here, taken: &loomfox_core::folder_trust::Revo
     parts.join(" ")
 }
 
-/// Who an Allow on `item` lets in: the bots waiting on it, or with `--everyone` every bot of the
-/// company (a wider grant than the request asked for, so it is asked for).
-fn folder_scope(item: &approval::Approval, everyone: bool) -> loomfox_host::summon::Scope {
+/// How wide an Allow on a folder request reaches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Level {
+    /// The bots waiting, in the folder the request names (what Allow does unless you ask for more).
+    Folder,
+    /// The bots waiting, in all the company's channel folders (`--all-folders`).
+    AllFolders,
+    /// Every bot of the company, now and later (`--everyone`).
+    Everyone,
+}
+
+/// Who an Allow on `item` lets in, and where: wider than the request asked for only when it is
+/// asked for.
+fn folder_scope(item: &approval::Approval, level: Level) -> loomfox_host::summon::Scope {
     use loomfox_host::summon::Scope;
-    match (&item.access, everyone) {
-        (Some(ask), false) => Scope::Only(ask.waiters().into_iter().map(|waiter| waiter.fox).collect()),
-        _ => Scope::Everyone,
+    let waiting = || item.access.as_ref().map(|ask| ask.waiters().into_iter().map(|waiter| waiter.fox).collect()).unwrap_or_default();
+    match level {
+        Level::Folder => Scope::Folder(waiting()),
+        Level::AllFolders => Scope::Bots(waiting()),
+        Level::Everyone => Scope::Everyone,
     }
 }
 
 /// An access request: approve is Allow (the folder is granted and the bot woken again for
 /// what it was called for), decline is Not now.
-fn access(here: &Here, item: &approval::Approval, status: Status, everyone: bool) -> Result<Out> {
+fn access(here: &Here, item: &approval::Approval, status: Status, level: Level) -> Result<Out> {
     let who: Vec<String> = item.access.as_ref().map(|ask| ask.waiters().iter().map(|waiter| here.fox_name(&waiter.fox)).collect()).unwrap_or_default();
     let name = approval::join_names(&who);
     match status {
@@ -333,7 +346,7 @@ fn access(here: &Here, item: &approval::Approval, status: Status, everyone: bool
             let dir = loomfox_host::dir();
             let claude_json = loomfox_core::folder_trust::user_claude_json().ok_or("No home folder.")?;
             let host = || dir.as_deref().ok_or_else(|| "Loomfox's host folder can't be found".to_string()).and_then(loomfox_host::summon::host_in);
-            let answered = loomfox_host::summon::allow_folder(host, &here.globe, &here.company, item, &claude_json, &folder_scope(item, everyone))?;
+            let answered = loomfox_host::summon::allow_folder(host, &here.globe, &here.company, item, &claude_json, &folder_scope(item, level))?;
             let mut text = format!("You allowed #{} {}.", item.n, item.title);
             for (fox, woken) in &answered.each {
                 match woken {
@@ -437,17 +450,48 @@ pub fn approval(global: &Global, command: ApprovalCommand) -> Result<Out> {
             let item = approval::get(&here.company.path, &key)?;
             Ok(Out::new(describe(&here, &item), approval_json(&here, &item)))
         },
-        ApprovalCommand::Approve { approval: key, note, everyone } => decide(&here, &key, Status::Approved, note, everyone),
-        ApprovalCommand::RequestChanges { approval: key, note } => {
-            decide(&here, &key, Status::ChangesRequested, Some(note), false)
+        ApprovalCommand::Approve { approval: key, note, all_folders, everyone } => {
+            let level = if everyone { Level::Everyone } else if all_folders { Level::AllFolders } else { Level::Folder };
+            decide(&here, &key, Status::Approved, note, level)
         },
-        ApprovalCommand::Decline { approval: key, note } => decide(&here, &key, Status::Declined, note, false),
-        ApprovalCommand::RevokeFolders => {
+        ApprovalCommand::RequestChanges { approval: key, note } => {
+            decide(&here, &key, Status::ChangesRequested, Some(note), Level::Folder)
+        },
+        ApprovalCommand::Decline { approval: key, note } => decide(&here, &key, Status::Declined, note, Level::Folder),
+        ApprovalCommand::RevokeFolders { bot, folder } => {
             refuse_agents("Only you can take back folder access.")?;
             let claude_json = loomfox_core::folder_trust::user_claude_json().unwrap_or_default();
-            let taken = loomfox_core::folder_trust::revoke_everyone(&here.company.path, &claude_json)?;
+            let company = &here.company.path;
+            let taken = match (&bot, &folder) {
+                (Some(bot), Some(folder)) => {
+                    let key = loomfox_core::folder_trust::folder_key(&std::path::absolute(folder).unwrap_or_else(|_| folder.into()));
+                    loomfox_core::folder_trust::revoke_folder(company, bot, &key, &claude_json)?
+                },
+                (Some(bot), None) => loomfox_core::folder_trust::revoke_bot(company, bot, &claude_json)?,
+                _ => loomfox_core::folder_trust::revoke_everyone(company, &claude_json)?,
+            };
             let text = revoked_line(&here, &taken);
             Ok(Out::new(text, json!({ "revoked": taken.bots, "folders": taken.folders.iter().map(|(folder, bots)| json!({ "folder": folder, "bots": bots })).collect::<Vec<_>>() })))
+        },
+        ApprovalCommand::FolderAccess => {
+            let company = &here.company.path;
+            let everyone = loomfox_core::folder_trust::everyone_trusted(company);
+            let bots: Vec<String> = here.company.foxes().into_iter().filter(|fox| fox.trust_folders && !fox.pending).map(|fox| fox.id).collect();
+            let folders = loomfox_core::folder_trust::folder_grants(company);
+            let mut text = String::new();
+            if everyone {
+                text.push_str("Every bot, in all channel folders\n");
+            }
+            for bot in &bots {
+                text.push_str(&format!("{}, in all channel folders\n", here.fox_name(bot)));
+            }
+            for grant in &folders {
+                text.push_str(&format!("{}, in {}\n", here.fox_name(&grant.bot), grant.folder));
+            }
+            if text.is_empty() {
+                text = "No bot may work in a folder unasked.".to_string();
+            }
+            Ok(Out::new(text, json!({ "everyone": everyone, "bots": bots, "folders": folders.iter().map(|grant| json!({ "bot": grant.bot, "folder": grant.folder })).collect::<Vec<_>>() })))
         },
         ApprovalCommand::Answer { approval: key, text } => {
             let item = approval::get(&here.company.path, &key)?;

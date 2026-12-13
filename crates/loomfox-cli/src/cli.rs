@@ -586,8 +586,13 @@ pub enum ApprovalCommand {
         approval: String,
         #[arg(long)]
         note: Option<String>,
+        /// A folder request: let the bots waiting on it work in all the company's channel
+        /// folders, not just this one.
+        #[arg(long, conflicts_with = "everyone")]
+        all_folders: bool,
         /// A folder request: let every bot of the company work in its channel folders, those
-        /// hired later too. Without it, only the bots waiting on the request are let in.
+        /// hired later too. Without a flag, only the bots waiting on the request are let in,
+        /// and only in the folder it names.
         #[arg(long)]
         everyone: bool,
     },
@@ -619,9 +624,20 @@ pub enum ApprovalCommand {
         #[arg(long, value_name = "TIME")]
         until: Option<String>,
     },
-    /// Take back "every bot" for channel folders (the user only): bots hired later ask again, and
-    /// the bots it let in lose the grant. A bot you let in on its own keeps it.
-    RevokeFolders,
+    /// Take back folder access (the user only). With no option: "every bot", so bots hired later
+    /// ask again and the bots it let in lose the grant (one you let in on its own keeps it).
+    /// `--bot` takes back that bot's access to all channel folders, and with `--folder` its access
+    /// to that one folder. Claude Code's trust Loomfox wrote for a folder goes when no access
+    /// stands behind it; entries you made yourself are never touched.
+    RevokeFolders {
+        #[arg(long, value_name = "BOT")]
+        bot: Option<String>,
+        #[arg(long, value_name = "PATH", requires = "bot")]
+        folder: Option<String>,
+    },
+    /// What bots may do in folders unasked: every bot, bots in all channel folders, and bots in
+    /// single folders. The list `revoke-folders` takes back from.
+    FolderAccess,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]

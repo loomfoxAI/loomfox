@@ -277,7 +277,7 @@ fn agent_context_is_json_covering_every_command() {
     ] {
         assert!(commands.contains(&format!("loomfox {expected}").as_str()), "agent-context lacks {expected}");
     }
-    assert_eq!(commands.len(), 94, "a command was added: list it above too");
+    assert_eq!(commands.len(), 95, "a command was added: list it above too");
     let merge = context["commands"].as_array().unwrap().iter().find(|c| c["command"] == "loomfox task merge").unwrap();
     assert!(merge["args"].as_array().unwrap().iter().any(|arg| arg["long"] == "--commit-all"));
     assert!(context["global_options"].as_array().unwrap().iter().any(|arg| arg["long"] == "--json"));
@@ -1324,7 +1324,10 @@ fn dispatches_mail_each_other_and_done_merges_memory() {
     let key = standup.canonicalize().unwrap().to_string_lossy().into_owned();
     assert_eq!(trusted["projects"][key.as_str()]["hasTrustDialogAccepted"], true, "{trusted}");
     assert_eq!(trusted["numStartups"], 3);
-    assert!(std::fs::read_to_string(env.company().join("foxes/kit/fox.toml")).unwrap().contains("trust_folders = true"));
+    // The channel's Allow is this bot in this folder, not all channel folders.
+    assert!(!std::fs::read_to_string(env.company().join("foxes/kit/fox.toml")).unwrap().contains("trust_folders"));
+    let access = env.json(&["approval", "folder-access"]);
+    assert!(access["folders"].as_array().unwrap().iter().any(|grant| grant["bot"] == "kit" && grant["folder"] == key.as_str()), "{access}");
     let run = env.json(&["dispatch", "list"])["dispatches"].as_array().unwrap().iter().find(|run| run["n"] == n).cloned().unwrap();
     assert_eq!((run["worker"].as_str(), run["project"].as_str()), (Some("kit"), Some("")), "{run}");
     // Asked again while that run is going: a message to it, not a second run.
@@ -1452,7 +1455,12 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$HOME/typed-$LOOMFOX_FOX";
     assert_eq!(allowed["calls"].as_array().unwrap().iter().filter(|call| call["woke"].is_u64()).count(), 3, "{allowed}");
     for bot in ["ren", "kit", "sora"] {
         wait_for(&format!("answered-{bot}"));
-        assert!(std::fs::read_to_string(env.company().join(format!("foxes/{bot}/fox.toml"))).unwrap().contains("trust_folders = true"));
+        assert!(!std::fs::read_to_string(env.company().join(format!("foxes/{bot}/fox.toml"))).unwrap().contains("trust_folders"), "{bot} is let in this folder, not all of them");
+    }
+    let access = env.json(&["approval", "folder-access"]);
+    let folder_key = channel.canonicalize().unwrap().to_string_lossy().into_owned();
+    for bot in ["ren", "kit", "sora"] {
+        assert!(access["folders"].as_array().unwrap().iter().any(|grant| grant["bot"] == bot && grant["folder"] == folder_key.as_str()), "{bot}: {access}");
     }
     // The channel's Allow answered their Folder access items too, the one set aside included.
     assert!(folder_items().iter().all(|item| item["status"] == "approved"), "{:?}", folder_items());
@@ -1551,10 +1559,17 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$HOME/typed-$LOOMFOX_FOX";
     assert!(trusts(&last_key), "an entry a bot with its own grant stands on stays");
     assert!(back["folders"].as_array().unwrap().is_empty(), "{back}");
     let said = env.ok(&["approval", "revoke-folders"]);
-    assert!(said.contains("Nothing was granted to every bot"), "{said}");
+    assert!(said.contains("Nothing was taken back"), "{said}");
     assert!(!company_toml().contains("trust_all"), "{}", company_toml());
     assert!(!late_toml().contains("trust_folders"), "{}", late_toml());
     assert!(std::fs::read_to_string(env.company().join("foxes/mira/fox.toml")).unwrap().contains("trust_folders = true"));
+    // Per level: one bot's all-folders access, then nothing left to take.
+    let one = env.json(&["approval", "revoke-folders", "--bot", "mira"]);
+    assert_eq!(one["revoked"], serde_json::json!(["mira"]), "{one}");
+    assert!(!std::fs::read_to_string(env.company().join("foxes/mira/fox.toml")).unwrap().contains("trust_folders"));
+    let listed = env.json(&["approval", "folder-access"]);
+    assert!(!listed["bots"].as_array().unwrap().iter().any(|id| id == "mira"), "{listed}");
+    assert_eq!(listed["everyone"], false, "{listed}");
     // Only you: an agent can't take it back.
     let refused = env.cmd(&["approval", "revoke-folders"]).env("LOOMFOX_SESSION", env.home.join("nowhere.jsonl")).output().unwrap();
     assert_eq!(refused.status.code(), Some(3));

@@ -1478,7 +1478,7 @@ impl Shell {
                     // Only the detail page offers the wider grant, with its radio in view (every bot
                     // unless it is set to Only the bots waiting). One click anywhere else (the bell,
                     // a banner, a row) lets in just the bots waiting on the request.
-                    let scope = item.access.as_ref().map_or(crate::host::summon::Scope::Everyone, |ask| folder_scope(ask, self.co.nyd.deciding_here, self.co.nyd.folder_every == Some(n)));
+                    let scope = item.access.as_ref().map_or(crate::host::summon::Scope::Everyone, |ask| folder_scope(ask, self.co.nyd.deciding_here, self.co.nyd.folder_level.filter(|(at, _)| *at == n).map(|(_, level)| level).unwrap_or_default()));
                     self.allow_folder(company, item, scope, !here, cx)
                 },
                 _ => {
@@ -1546,7 +1546,7 @@ impl Shell {
                 .into_iter()
                 .filter(|waiter| match &scope {
                     crate::host::summon::Scope::Everyone => true,
-                    crate::host::summon::Scope::Only(foxes) => foxes.contains(&waiter.fox),
+                    crate::host::summon::Scope::Folder(foxes) | crate::host::summon::Scope::Bots(foxes) => foxes.contains(&waiter.fox),
                 })
                 .map(|waiter| view.foxes().into_iter().find(|fox| fox.id == waiter.fox).map(|fox| fox.name).unwrap_or(waiter.fox))
                 .collect();
@@ -2119,14 +2119,19 @@ pub(in crate::shell) fn folder_words(place: &str) -> String {
     }
 }
 
-/// Who an Allow on `ask` lets in: just the bots waiting, unless it is the detail page's own Allow
-/// button (`on_detail_page`) with its choice set to every bot (`every`), the only way to the company-wide grant. One click anywhere
-/// else (the bell, a banner, a row, a toast) never widens it.
-fn folder_scope(ask: &loomfox_core::approval::AccessRequest, on_detail_page: bool, every: bool) -> crate::host::summon::Scope {
-    if on_detail_page && every {
-        return crate::host::summon::Scope::Everyone;
+/// Who an Allow on `ask` lets in, and where: the bots waiting, in the folder it names, unless it
+/// is the detail page's own Allow button (`on_detail_page`) with its choice set wider (`level`):
+/// all the company's channel folders, or every bot. One click anywhere else (the bell, a banner,
+/// a row, a toast) never widens it.
+fn folder_scope(ask: &loomfox_core::approval::AccessRequest, on_detail_page: bool, level: crate::shell::pages::approval_detail::FolderLevel) -> crate::host::summon::Scope {
+    use crate::host::summon::Scope;
+    use crate::shell::pages::approval_detail::FolderLevel;
+    let waiting = || ask.waiters().into_iter().map(|waiter| waiter.fox).collect();
+    match (on_detail_page, level) {
+        (true, FolderLevel::Everyone) => Scope::Everyone,
+        (true, FolderLevel::Bots) => Scope::Bots(waiting()),
+        _ => Scope::Folder(waiting()),
     }
-    crate::host::summon::Scope::Only(ask.waiters().into_iter().map(|waiter| waiter.fox).collect())
 }
 
 /// What an Allow on a folder came to: "Nadia, Reed and Theo can work in #contribution’s folder
@@ -2151,16 +2156,19 @@ mod tests {
         use crate::host::summon::Scope;
         let waiter = |fox: &str| loomfox_core::approval::Waiter { fox: fox.into(), ..Default::default() };
         let ask = loomfox_core::approval::AccessRequest { fox: "mira".into(), also: vec![waiter("nadia")], ..Default::default() };
-        let only = |scope: Scope| match scope {
-            Scope::Only(foxes) => foxes,
-            Scope::Everyone => panic!("wider than asked"),
+        use crate::shell::pages::approval_detail::FolderLevel;
+        let folder = |scope: Scope| match scope {
+            Scope::Folder(foxes) => foxes,
+            other => panic!("wider than this folder: {other:?}"),
         };
-        // The bell, a banner, a row, or the detail page left as it opens.
-        assert_eq!(only(folder_scope(&ask, false, false)), ["mira", "nadia"]);
-        assert_eq!(only(folder_scope(&ask, true, false)), ["mira", "nadia"]);
-        // Every bot is picked on the detail page, and nowhere else; picking it elsewhere does nothing.
-        assert!(matches!(folder_scope(&ask, true, true), Scope::Everyone));
-        assert_eq!(only(folder_scope(&ask, false, true)), ["mira", "nadia"]);
+        // The bell, a banner, a row, or the detail page left as it opens: these bots, this folder.
+        assert_eq!(folder(folder_scope(&ask, false, FolderLevel::Folder)), ["mira", "nadia"]);
+        assert_eq!(folder(folder_scope(&ask, true, FolderLevel::Folder)), ["mira", "nadia"]);
+        // Wider is picked on the detail page, and nowhere else; picking it elsewhere does nothing.
+        assert_eq!(folder_scope(&ask, true, FolderLevel::Bots), Scope::Bots(vec!["mira".into(), "nadia".into()]));
+        assert_eq!(folder_scope(&ask, true, FolderLevel::Everyone), Scope::Everyone);
+        assert_eq!(folder(folder_scope(&ask, false, FolderLevel::Bots)), ["mira", "nadia"]);
+        assert_eq!(folder(folder_scope(&ask, false, FolderLevel::Everyone)), ["mira", "nadia"]);
     }
 
     #[test]

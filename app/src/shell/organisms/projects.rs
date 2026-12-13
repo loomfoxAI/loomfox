@@ -538,6 +538,7 @@ mod tests {
             path: PathBuf::new(),
             globe: PathBuf::new(),
             foxes: Vec::new(),
+            folder_grants: Vec::new(),
             profiles: Vec::new(),
             skills: Vec::new(),
             library: Vec::new(),
