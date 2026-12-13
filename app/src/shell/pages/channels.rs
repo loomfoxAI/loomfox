@@ -2085,7 +2085,12 @@ impl Shell {
         let mut line = frame.line;
         let mut body: Vec<AnyElement> = Vec::new();
         let mut last_day = String::new();
-        let owners = card_owners(posts.iter().filter(|post| post.in_channel()));
+        // A task's card once, at its first mention as the column shows them: each post, then the
+        // answers under it; later mentions keep only the task's link.
+        let owners = card_owners(posts.iter().filter(|post| post.in_channel()).flat_map(|post| {
+            let thread = replies(&post.id);
+            std::iter::once(post).chain(inline_answers(company, &thread).0)
+        }));
         // A run's skill changes: one card, where its first change was recorded.
         let (skill_cards, skill_folded) = crate::shell::organisms::chat_cards::skill_groups(posts);
         // Approvals filed here sit among the posts at their own times.
