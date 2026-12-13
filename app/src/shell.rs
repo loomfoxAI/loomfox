@@ -155,6 +155,8 @@ pub struct Shell {
     sf: pages::storefront::StorefrontUi,
     /// Direct › the lead: drafting a workflow by talking it through.
     direct: organisms::workflow_chat::DirectUi,
+    /// The task page's messages to you, read this visit.
+    task_mail: organisms::task_mail::TaskMailUi,
     /// The menu bar's state and dialogs.
     bar: organisms::menu_bar::MenuBarUi,
     /// New company, while it is open: a full page in place of the mode.
@@ -337,6 +339,7 @@ impl Shell {
             wf: pages::workflows::WorkflowUi::new(cx),
             sf: pages::storefront::StorefrontUi::new(cx),
             direct: organisms::workflow_chat::DirectUi::new(cx),
+            task_mail: Default::default(),
             bar: Default::default(),
             new_co: None,
             kickoff: None,

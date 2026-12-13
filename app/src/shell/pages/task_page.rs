@@ -1615,7 +1615,12 @@ impl Shell {
         // The middle column: the thread (or Activity, Related or Browser, from ⋯, with the way
         // back), what waits on you under it, then the composer.
         let column = |inner: gpui::Div| div().w_full().flex().justify_center().child(inner.w_full().max_w(px(720.0)));
-        let banners: Vec<AnyElement> = [
+        // Bots' messages to you about this task (read once drawn, here only on the chat).
+        let mail = match (&self.tp.tab, row) {
+            (TaskTab::Chat, Some((_, info))) => self.task_mail_rows(company, &data.project_id, info, theme, cx),
+            _ => Vec::new(),
+        };
+        let banners: Vec<AnyElement> = mail.into_iter().map(Some).chain([
             self.co.error.clone().map(|error| crate::shell::templates::companies::error_line(error, theme)),
             self.tp.notice.clone().map(|notice| quiet(&notice, theme)),
             archived_line,
@@ -1626,8 +1631,7 @@ impl Shell {
             ended,
             held.map(IntoElement::into_any_element),
             block_form.map(IntoElement::into_any_element),
-        ]
-        .into_iter()
+        ])
         .flatten()
         .collect();
         let middle = if self.tp.tab == TaskTab::Chat {
