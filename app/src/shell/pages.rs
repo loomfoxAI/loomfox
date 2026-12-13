@@ -26,6 +26,7 @@ pub(super) mod settings_page;
 pub(super) mod skills_library;
 pub(super) mod spend;
 pub(super) mod storefront;
+pub(super) mod task_brief;
 pub(super) mod task_page;
 pub(super) mod tasks_page;
 pub(super) mod workflows;

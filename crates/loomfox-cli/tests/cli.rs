@@ -3171,6 +3171,34 @@ fn a_task_chat_attachment_reaches_the_bot_as_a_saved_path() {
     assert_eq!(chat.last().unwrap().text, "Use this look\nmockup.png");
 }
 
+/// A message to one session picked on the task's page (the session view) goes on with THAT
+/// session's conversation, with its agent's resume flag, never a fresh run: a session that kept
+/// no conversation id is refused, and nothing is posted.
+#[test]
+fn a_session_message_resumes_the_picked_conversation_or_refuses() {
+    let env = Env::new();
+    env.booking();
+    let made = env.json(&["task", "create", "--project", "booking", "--title", "Slots cache", "--fox", "ren"]);
+    let id = made["id"].as_str().unwrap().to_string();
+    let company = loomfox_core::Company::open(&env.company()).unwrap();
+    let project = loomfox_core::Project::open(env.company().join("projects/booking"));
+    let task = loomfox_core::task::get(&project, &["ren".into()], &id).unwrap();
+    let pick = loomfox_core::decided::SessionPick { fox: "ren".into(), conversation: Some("thread-2".into()), files: Vec::new() };
+    let reach = loomfox_core::decided::session_message(&company, &project, &task, &pick, "Add the setup steps too", &[], &[]).unwrap();
+    assert!(reach.runs.is_empty());
+    let wake = reach.wake.expect("a run is woken with it");
+    assert_eq!(wake.fox, "ren");
+    assert_eq!(wake.resume.as_deref(), Some("thread-2"), "it resumes the picked session's conversation");
+    assert_eq!(loomfox_core::task::chat(&project, &task).last().unwrap().text, "Add the setup steps too");
+
+    let fresh = loomfox_core::decided::SessionPick { conversation: None, ..pick.clone() };
+    let refused = loomfox_core::decided::session_message(&company, &project, &task, &fresh, "Again", &[], &[]);
+    assert!(refused.is_err(), "no conversation to resume: refused, never a fresh run");
+    let odd = loomfox_core::decided::SessionPick { conversation: Some("--dangerously-skip-permissions".into()), ..pick };
+    assert!(loomfox_core::decided::session_message(&company, &project, &task, &odd, "Again", &[], &[]).is_err());
+    assert_eq!(loomfox_core::task::chat(&project, &task).len(), 1, "a refused message isn't posted");
+}
+
 /// Delivery never types into a trust prompt: a bot's live run that hasn't said anything yet (its
 /// agent shows "Do you trust the files in this folder?" before any hook runs) keeps your message
 /// in its mail, and its screen never gets it.
