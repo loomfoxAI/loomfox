@@ -1150,6 +1150,7 @@ mod tests {
             pr: None,
             merges_on_github: false,
             archived: false,
+            labels: Vec::new(),
         }
     }
 
