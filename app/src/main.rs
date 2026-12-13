@@ -993,6 +993,9 @@ mod screenshot {
             if let Some(steps) = env("LOOMFOX_SCREENSHOT_CLICKS") {
                 failed = !clicks(window, &steps, cx).await;
             }
+            if let Some(spec) = env("LOOMFOX_SCREENSHOT_TASK_SENT") {
+                let _ = window.update(cx, |shell, _, cx| shell.screenshot_task_sent(&spec, cx));
+            }
             let (waking, pending) = (env("LOOMFOX_SCREENSHOT_WAKING"), env("LOOMFOX_SCREENSHOT_PENDING"));
             if waking.is_some() || pending.is_some() {
                 let _ = window.update(cx, |shell, _, cx| shell.screenshot_chat_states(waking.as_deref(), pending.as_deref(), cx));
