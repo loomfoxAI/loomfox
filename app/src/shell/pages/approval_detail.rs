@@ -68,7 +68,8 @@ pub(in crate::shell) enum QuestionState {
 /// Whether you can ask the one who asks before deciding: a bot asked (not you, a run with no
 /// bot, or a workflow) and it still waits.
 pub(in crate::shell) fn can_ask(item: &Approval) -> bool {
-    !item.status.decided()
+    item.kind != Kind::Folder
+        && !item.status.decided()
         && item.workflow.is_none()
         && item.requested_by != GOD
         && loomfox_core::approval::requester_words(&item.requested_by).is_none()
@@ -149,6 +150,7 @@ pub(in crate::shell) fn asks_phrase(item: &Approval) -> &'static str {
         Kind::Hire => "wants to hire a bot",
         Kind::Budget => "wants more budget",
         Kind::Connector => "wants a connector",
+        Kind::Folder => "wants folder access",
         Kind::Browser if item.browser.as_ref().is_some_and(|step| step.action == "signin") => "needs you to sign in",
         Kind::Browser => "wants to take a browser step",
         Kind::Decision if item.mail.is_some() => "wants to send a message",
@@ -166,6 +168,7 @@ fn kind_word(kind: Kind) -> &'static str {
         Kind::Decision => "Decision",
         Kind::Browser => "Browser",
         Kind::Connector => "Connector",
+        Kind::Folder => "Folder access",
     }
 }
 
@@ -467,7 +470,12 @@ impl Shell {
         let composing = self.co.nyd.note.as_ref().is_some_and(|(_, input)| input.read(cx).is_composing());
         let plain = !keys.modifiers.platform && !keys.modifiers.control && !keys.modifiers.alt;
         let open = item.waiting(loomfox_core::time::now_secs()) || item.status == Status::Snoozed;
+        // Folder access: Enter (or ⌘↵) is Allow, also once set aside with Not now.
+        let folder_open = item.kind == Kind::Folder && item.status != Status::Approved;
         match keys.key.as_str() {
+            "enter" if folder_open && !composing && (keys.modifiers.platform || !self.note_focused(window, cx)) => {
+                self.decide_here(n, Status::Approved, cx);
+            },
             "enter" if keys.modifiers.platform && !composing && open && self.co.nyd.asking => self.ask_here(n, window, cx),
             "enter" if keys.modifiers.platform && !composing && open && item.kind != Kind::Browser => {
                 let status = if self.co.nyd.changes { Status::ChangesRequested } else { Status::Approved };
@@ -481,7 +489,7 @@ impl Shell {
             key if plain && !keys.modifiers.shift && !self.note_focused(window, cx) => match key {
                 "j" => self.step_approval(true, cx),
                 "k" => self.step_approval(false, cx),
-                "r" if open && item.kind != Kind::Browser => self.open_detail_changes(window, cx),
+                "r" if open && !matches!(item.kind, Kind::Browser | Kind::Folder) => self.open_detail_changes(window, cx),
                 "q" if open && can_ask(&item) => {
                     let who = self.current_company().map(|company| self.asker_name(company, &item)).unwrap_or_default();
                     self.open_detail_ask(&who, window, cx);
@@ -524,6 +532,7 @@ impl Shell {
                             .when_some(self.co.error.clone(), |this, error| this.child(error_line(error, theme)))
                             .child(self.approval_header(company, item, &who, now, theme, cx))
                             .children(self.approval_effect(company, item, &who, theme))
+                            .children(self.approval_folder(item, &who, theme, cx))
                             .children(self.approval_hire(company, item, theme))
                             .children(self.review_line(item, theme, cx))
                             .children(self.approval_plan(company, item, &who, now, theme, cx)),
@@ -746,7 +755,7 @@ impl Shell {
     /// What approving does: the strip requester → the task → who does it when all three are
     /// known, else what the one who asked wrote; then the risks and the deadline in a sentence.
     fn approval_effect(&self, company: &CompanyView, item: &Approval, who: &str, theme: &Theme) -> Option<AnyElement> {
-        if item.kind == Kind::Hire {
+        if matches!(item.kind, Kind::Hire | Kind::Folder) {
             return None;
         }
         let assignee = item.assignee.as_deref().and_then(|id| company.profile(id));
@@ -836,6 +845,46 @@ impl Shell {
                     ))
                 })
                 .child(probed_wide("approval-risk-line", div().pl(px(2.0)).text_size(px(12.5)).text_color(theme.muted_foreground).child(risks_line)))
+                .into_any_element(),
+        )
+    }
+
+    /// A folder-access item's facts: the folder, which agent asks and for which bot, what
+    /// allowing means, and why you are asked at all.
+    fn approval_folder(&self, item: &Approval, who: &str, theme: &Theme, cx: &gpui::App) -> Option<AnyElement> {
+        let ask = item.folder.as_ref().filter(|_| item.kind == Kind::Folder)?;
+        let mono = div().text_size(px(13.0)).font_family(crate::tokens::fonts::mono(cx)).child(ask.path.clone());
+        let rows = vec![
+            kv_row("Folder", probed_wide("approval-folder-path", mono), theme),
+            kv_row("Agent", div().text_size(px(13.5)).child(ask.agent.clone()), theme),
+            kv_row("Bot", div().text_size(px(13.5)).child(who.to_string()), theme),
+        ];
+        let para = |title: &'static str, text: String, probe: &'static str| {
+            probed_wide(
+                probe,
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child(title))
+                    .child(div().text_size(px(13.5)).line_height(px(21.0)).text_color(theme.muted_foreground).max_w(px(640.0)).child(text)),
+            )
+        };
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(16.0))
+                .px(px(18.0))
+                .py(px(16.0))
+                .rounded(px(12.0))
+                .border_1()
+                .border_color(theme.border)
+                .bg(brand::panel())
+                .child(kv(rows))
+                .child(rule(theme))
+                .child(para("What allowing means", item.on_approval.clone(), "approval-folder-means"))
+                .child(para("Why am I asked?", item.risks.clone(), "approval-folder-why"))
                 .into_any_element(),
         )
     }
@@ -1086,6 +1135,25 @@ impl Shell {
                         .trailing(Kbd::new("esc"))
                         .on_click(cx.listener(|this, _, window, cx| this.close_detail_changes(window, cx))),
                 ))
+        } else if item.kind == Kind::Folder {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(probed(
+                    "card-approve",
+                    Button::new("card-approve", "Allow")
+                        .leading(icon(CHECK).size(px(14.0)).text_color(brand::ink()))
+                        .trailing(Kbd::new("↵"))
+                        .on_click(cx.listener(move |this, _, _, cx| this.decide_here(n, Status::Approved, cx))),
+                ))
+                .child(probed(
+                    "card-decline",
+                    Button::new("card-decline", "Not now").variant(ButtonVariant::Ghost).on_click(cx.listener(move |this, _, _, cx| this.decide_here(n, Status::Declined, cx))),
+                ))
+                .child(div().flex_1().min_w_0().text_size(px(12.5)).text_color(theme.muted_foreground).child(format!(
+                    "Not now keeps {who} waiting for folder access. The channel's Allow answers this too."
+                )))
         } else if item.kind == Kind::Browser {
             div()
                 .flex()
@@ -1170,6 +1238,9 @@ impl Shell {
     /// What happened: "You approved this at 05:48." with your note, what Loomfox did because
     /// of it, and the task it names.
     fn approval_outcome(&self, company: &CompanyView, item: &Approval, now: u64, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        if item.kind == Kind::Folder {
+            return self.folder_outcome(company, item, now, theme, cx);
+        }
         let at = item.decided_at.as_deref().and_then(loomfox_core::time::parse_rfc3339).map(|at| format!(" at {}", clock(at, now))).unwrap_or_default();
         let mut text = match item.status {
             Status::Approved => format!("You approved this{at}."),
@@ -1245,6 +1316,47 @@ impl Shell {
 
     /// A bot's card beside a page: face, name, role and manager, what it does now, what it runs
     /// on, and its spend this month with the meter.
+    /// A folder-access item you answered: allowed (the bot can work there), or set aside with Not
+    /// now, which still has Allow.
+    fn folder_outcome(&self, company: &CompanyView, item: &Approval, now: u64, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let n = item.n;
+        let at = item.decided_at.as_deref().and_then(loomfox_core::time::parse_rfc3339).map(|at| clock(at, now)).unwrap_or_default();
+        let who = self.asker_name(company, item);
+        let allowed = item.status == Status::Approved;
+        let text = if allowed {
+            format!("Allowed since {at}. {who} can work in this folder now.")
+        } else if item.decision_note.as_deref() == Some(loomfox_core::approval::NOT_NOW) {
+            format!("You chose Not now at {at}. {who} waits for folder access.")
+        } else {
+            item.decision_note.clone().unwrap_or_else(|| "Closed.".into())
+        };
+        let still_open = !allowed && item.decision_note.as_deref() == Some(loomfox_core::approval::NOT_NOW);
+        probed_wide(
+            "approval-outcome",
+            div()
+                .flex()
+                .items_center()
+                .gap(px(12.0))
+                .px(px(16.0))
+                .py(px(14.0))
+                .rounded(px(12.0))
+                .border_1()
+                .border_color(if allowed { brand::done().opacity(0.22) } else { theme.border })
+                .bg(brand::panel_raised())
+                .child(you_avatar(20.0, theme))
+                .child(crate::shell::glyph_mark(if allowed { Glyph::Done } else { Glyph::Paused }, 14.0, "approval-outcome-mark", theme, cx))
+                .child(div().flex_1().min_w_0().text_size(px(14.0)).font_weight(FontWeight::MEDIUM).child(text))
+                .when(still_open, |this| {
+                    this.child(probed(
+                        "card-approve",
+                        Button::new("card-approve", "Allow folder")
+                            .trailing(Kbd::new("↵"))
+                            .on_click(cx.listener(move |this, _, _, cx| this.decide_here(n, Status::Approved, cx))),
+                    ))
+                }),
+        )
+    }
+
     pub(in crate::shell) fn bot_card(&self, company: &CompanyView, fox: &FoxView, probe: &'static str, theme: &Theme, cx: &mut Context<Self>) -> Div {
         let role = fox.role.clone().filter(|role| !role.is_empty()).map(|role| crate::shell::organisms::workflow_chat::role_label(&role));
         let reports = format!("reports to {}", manager_name(company, fox));
@@ -1488,7 +1600,7 @@ impl Shell {
                 .items_center()
                 .gap(px(4.0))
                 .child(div().when(by.is_none(), |this| this.text_color(theme.muted_foreground)).child(by.unwrap_or_else(|| "No deadline".into())))
-                .when(open && item.status != Status::Snoozed, |this| {
+                .when(open && item.status != Status::Snoozed && item.kind != Kind::Folder, |this| {
                     this.child(div().text_color(theme.muted_foreground).child("·")).child(probed(
                         "approval-snooze",
                         link_text("approval-snooze", "Snooze").on_click(cx.listener(move |this, _, _, cx| this.snooze_approval(n, cx))),
@@ -1628,6 +1740,7 @@ mod tests {
             workflow: None,
             browser: None,
             connector: None,
+            folder: None,
             plan: Some("k".into()),
             step: Some(n),
             assignee: None,

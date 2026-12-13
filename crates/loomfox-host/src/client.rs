@@ -310,6 +310,12 @@ impl Backend for Remote {
         }
     }
 
+    fn inject(&self, bytes: Vec<u8>) {
+        if let Some(id) = self.id.get() {
+            let _ = self.host.send(Frame::new(kind::INJECT, *id, bytes));
+        }
+    }
+
     fn resize(&self, size: GridSize) {
         if let Some(id) = self.id.get() {
             let _ = self.host.send(Frame::json(kind::RESIZE, *id, &size_json(size)));

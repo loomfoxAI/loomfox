@@ -324,6 +324,8 @@ pub struct Session {
     /// The agent's conversation id: chosen at launch (Claude Code), or as the agent reported it
     /// (Codex's `thread-id`).
     pub conversation: Option<String>,
+    /// It stopped at its agent's folder-trust question and did no work after (when it asked).
+    pub trust_stop: Option<u64>,
 }
 
 impl Session {
@@ -356,6 +358,76 @@ impl Session {
         }
         .to_string()
     }
+
+    /// Why a run that failed stopped, in plain words, never a raw status: at its agent's
+    /// folder-trust question ([`TRUST_STOP`]); else the last error its agent wrote; else that it
+    /// exited before saying why. None for a run that didn't fail.
+    pub fn failure(&self) -> Option<String> {
+        if !self.exited {
+            return None;
+        }
+        let agent = agent_words(&self.agent);
+        if self.trust_stop.is_some() && !(self.closed && self.exit_code.is_none_or(|code| code == 0)) {
+            return Some(format!("Stopped at {agent}'s folder-trust question: this folder wasn't allowed yet."));
+        }
+        let code = self.exit_code.filter(|code| *code != 0)?;
+        if let Some(line) = last_error_line(&self.transcripts) {
+            return Some(line);
+        }
+        Some(format!("{agent} exited with code {code} before saying why."))
+    }
+}
+
+/// What a run's failure says when it stopped at its agent's folder-trust question (the start).
+pub const TRUST_STOP: &str = "Stopped at";
+
+/// An agent id as you know it: "Claude Code" for `claude`, "Codex" for `codex`.
+pub fn agent_words(agent: &str) -> String {
+    match agent {
+        "claude" | "" => "Claude Code".into(),
+        "codex" => "Codex".into(),
+        "gemini" => "Gemini CLI".into(),
+        other => {
+            let mut chars = other.chars();
+            chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
+        },
+    }
+}
+
+/// Whether a status detail says the agent is at its folder-trust question (Claude Code's or
+/// Codex's, as the session host words them).
+pub fn is_trust_detail(detail: &str) -> bool {
+    detail.contains("asks you to trust this folder")
+}
+
+/// The last error the agent's transcripts record: an API error it showed, or an `error` line,
+/// as one line. Only the end of each file is read.
+fn last_error_line(transcripts: &[PathBuf]) -> Option<String> {
+    const TAIL: u64 = 256 << 10;
+    for path in transcripts.iter().rev() {
+        let Ok(mut file) = std::fs::File::open(path) else { continue };
+        let len = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+        use std::io::{Read, Seek};
+        let _ = file.seek(std::io::SeekFrom::Start(len.saturating_sub(TAIL)));
+        let mut text = String::new();
+        if file.take(TAIL).read_to_string(&mut text).is_err() {
+            continue;
+        }
+        for line in text.lines().rev() {
+            let Ok(value) = serde_json::from_str::<Value>(line) else { continue };
+            let said = if value.get("isApiErrorMessage").and_then(Value::as_bool) == Some(true) {
+                value["message"]["content"].as_array().and_then(|parts| parts.iter().find_map(|part| part["text"].as_str())).map(str::to_string)
+            } else if value.get("type").and_then(Value::as_str) == Some("error") {
+                value["message"].as_str().or_else(|| value["error"].as_str()).map(str::to_string)
+            } else {
+                None
+            };
+            if let Some(line) = said.as_deref().and_then(|text| text.lines().map(str::trim).find(|line| !line.is_empty())) {
+                return Some(line.chars().take(200).collect());
+            }
+        }
+    }
+    None
 }
 
 /// Reads a session file.
@@ -387,7 +459,19 @@ pub fn read_session(file: &Path, project: &str) -> Option<Session> {
             Some("status") => {
                 let before = session.status.take();
                 session.status = str_of("status");
-                session.detail = str_of("detail");
+                // "trust answered" (older hosts marked the prompt answered by Loomfox's own typing)
+                // says nothing to you: what it said before stands.
+                let detail = str_of("detail");
+                if detail.as_deref() == Some("trust answered") {
+                    session.status = before;
+                    continue;
+                }
+                session.detail = detail;
+                match (session.status.as_deref(), session.detail.as_deref()) {
+                    (Some("needs_you"), Some(detail)) if is_trust_detail(detail) => session.trust_stop = Some(at),
+                    (Some("working"), _) => session.trust_stop = None,
+                    _ => {},
+                }
                 let prompt = session.detail.as_deref() == Some("UserPromptSubmit");
                 let at_prompt = !matches!(before.as_deref(), Some("working") | Some("needs_you"));
                 if session.status.as_deref() == Some("working") && (prompt || at_prompt) {
@@ -409,6 +493,7 @@ pub fn read_session(file: &Path, project: &str) -> Option<Session> {
                 session.status = None;
                 session.detail = None;
                 session.turn_started = None;
+                session.trust_stop = None;
             },
             Some("transcript") => {
                 if let Some(path) = str_of("path").map(PathBuf::from)
@@ -1227,6 +1312,42 @@ pub fn raise_past(limit: f64, spent: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The run that showed "trust answered" (Mira's #3 in #contribution): its own log, as the
+    /// host wrote it then. No migration: the plain reason comes from the log.
+    const TRUST_RUN: &str = r#"{"ts":"2026-12-12T19:35:07Z","event":"start","agent":"claude","fox":"mira"}
+{"ts":"2026-12-12T19:35:08Z","event":"status","status":"needs_you","detail":"Claude Code asks you to trust this folder once"}
+{"ts":"2026-12-12T19:35:08Z","event":"status","status":"idle","detail":"trust answered"}
+{"ts":"2026-12-12T19:35:39Z","event":"exit","code":1}
+"#;
+
+    #[test]
+    fn a_run_stopped_at_the_trust_prompt_says_so_in_plain_words_and_never_trust_answered() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("2026-12-12-193507-761b78.jsonl");
+        std::fs::write(&file, TRUST_RUN).unwrap();
+        let session = read_session(&file, "").unwrap();
+        assert_eq!(session.outcome(), "failed (exit 1)");
+        assert_eq!(session.failure().as_deref(), Some("Stopped at Claude Code's folder-trust question: this folder wasn't allowed yet."));
+        assert_ne!(session.detail.as_deref(), Some("trust answered"));
+        // Answered by you and then at work: not a trust stop; an exit with nothing said reads
+        // as such, and a run that didn't fail has no reason.
+        let worked = TRUST_RUN.replace(
+            r#""status":"idle","detail":"trust answered"}"#,
+            r#""status":"working","detail":"UserPromptSubmit"}"#,
+        );
+        std::fs::write(&file, worked).unwrap();
+        assert_eq!(read_session(&file, "").unwrap().failure().as_deref(), Some("Claude Code exited with code 1 before saying why."));
+        std::fs::write(&file, TRUST_RUN.replace(r#""code":1"#, r#""code":0"#).replace("needs_you", "working")).unwrap();
+        assert_eq!(read_session(&file, "").unwrap().failure(), None);
+        // The last error its agent wrote, when it wrote one.
+        let transcript = dir.path().join("t.jsonl");
+        std::fs::write(&transcript, r#"{"type":"assistant","isApiErrorMessage":true,"message":{"content":[{"type":"text","text":"API Error: 401 invalid x-api-key\nmore"}]}}"#).unwrap();
+        let mut session = read_session(&file, "").unwrap();
+        session.exit_code = Some(1);
+        session.transcripts = vec![transcript];
+        assert_eq!(session.failure().as_deref(), Some("API Error: 401 invalid x-api-key"));
+    }
 
     #[test]
     fn a_turn_starts_at_its_prompt_and_a_second_turn_at_its_own() {

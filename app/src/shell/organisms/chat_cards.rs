@@ -685,7 +685,7 @@ impl Shell {
                 Some(exit) => format!("Run {n} failed · {exit}"),
                 None => format!("Run {n} failed"),
             };
-            let line = run.session.detail.clone().filter(|detail| !detail.trim().is_empty()).unwrap_or_else(|| run_line(run));
+            let line = crate::shell::molecules::task_state::run_said(&run.session).unwrap_or_else(|| run_line(run));
             let mark = div()
                 .flex_none()
                 .size(px(16.0))
@@ -996,6 +996,7 @@ mod tests {
             workflow: None,
             browser: None,
             connector: None,
+            folder: None,
             plan: None,
             step: None,
             assignee: None,

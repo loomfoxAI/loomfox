@@ -729,6 +729,26 @@ impl TerminalView {
         self.session.as_ref().map(|session| session.path.as_path())
     }
 
+    /// Sends `text` on Loomfox's behalf (a first prompt), not as your typing: the host holds it
+    /// while the program is at a trust prompt.
+    pub fn inject_text(&self, text: &str) {
+        if let Some(terminal) = &self.terminal {
+            terminal.inject(text.as_bytes().to_vec());
+        }
+    }
+
+    /// [`Self::paste_text`] on Loomfox's behalf ([`Self::inject_text`]).
+    pub fn inject_paste(&self, text: &str) {
+        if let Some(terminal) = &self.terminal {
+            terminal.inject_paste(text);
+        }
+    }
+
+    /// Whether the screen shows an agent's folder-trust prompt now (which only you answer).
+    pub fn at_trust_prompt(&self) -> bool {
+        self.terminal.as_ref().is_some_and(|terminal| loomfox_host::server::asks_trust(terminal.snapshot().text().as_bytes()).is_some())
+    }
+
     /// Types `text` into the program, as if typed.
     pub fn type_text(&self, text: &str) {
         if let Some(terminal) = &self.terminal {
