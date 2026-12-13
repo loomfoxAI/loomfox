@@ -14,7 +14,7 @@ use gpui::{
 use crate::app_menu;
 use crate::data::{self, GlobeView};
 use crate::shell::atoms::starburst::starburst;
-use crate::shell::templates::companies::{InboxFilter, Page};
+use crate::shell::templates::companies::Page;
 use crate::shell::{Shell, display_path};
 use crate::tokens::brand;
 use crate::tokens::icons::{CHECK, FOLDER, PLUS, SETTINGS, icon};
@@ -92,7 +92,7 @@ impl Shell {
             self.select_company(company, window, cx);
         }
         self.co.page = Page::Inbox;
-        self.co.inbox = InboxFilter::All;
+        self.co.ny.tab = crate::shell::pages::needs_you::NyTab::Open;
         cx.notify();
     }
 
