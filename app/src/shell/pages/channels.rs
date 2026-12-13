@@ -3789,7 +3789,8 @@ impl Shell {
             .map(|(run, (channel, project))| self.answer_checkpoints(company, run, &trace, channel, project, &trace_key, cx))
             .unwrap_or_default();
         let group = SharedString::from(format!("ch-post-{}", post.id));
-        // On hover: Copy, and how its run went once it ended ("Run 3 · 14m · 41k tokens · $0.62").
+        // On hover: Copy, and how its whole run went once it ended ("Run 3 total · 14m · 41k
+        // tokens · $0.62"); the line over the answer has its own turn's time.
         let copy = (!you).then(|| {
             div()
                 .mt_1()
@@ -3800,7 +3801,7 @@ impl Shell {
                 .group_hover(group.clone(), |this| this.visible())
                 .child(self.post_copy(&trace_key, &post.text, theme, cx))
                 .children(ended.map(|run| {
-                    div().text_xs().font_features(crate::tokens::fonts::numeric()).text_color(theme.muted_foreground).child(crate::shell::organisms::chat_cards::run_line(run))
+                    div().text_xs().font_features(crate::tokens::fonts::numeric()).text_color(theme.muted_foreground).child(crate::shell::organisms::chat_cards::run_total_line(run))
                 }))
         });
         // Yours: the board's end-aligned bubble, what it carries under it, and who it went to.

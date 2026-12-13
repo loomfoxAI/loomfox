@@ -33,6 +33,29 @@ static TRACES: LazyLock<Mutex<loomfox_core::run_trace::Cache>> = LazyLock::new(D
 /// A trace shows at most this many rows before "N earlier steps".
 const SHOWN: usize = 8;
 
+/// The rows a trace lists, in order with their indexes: turn `turn`'s (every turn's when None),
+/// without a search's own row (its pages are the sources).
+pub(in crate::shell) fn listed(trace: &Trace, turn: Option<usize>) -> Vec<(usize, &Item)> {
+    trace
+        .items
+        .iter()
+        .enumerate()
+        .filter(|(ix, _)| turn.is_none_or(|turn| trace.meta.get(*ix).is_some_and(|meta| meta.turn == turn)))
+        .filter(|(_, item)| !matches!(item, Item::Call { tool, .. } if tool == "WebSearch"))
+        .collect()
+}
+
+/// The row standing for the rows folded away at the top, counted as the folded line counts
+/// steps ([`model::steps`](crate::shell::organisms::ai::model::steps)), so the steps it hides
+/// and the steps listed add up to that line's "Ran N steps": "41 earlier steps", "Earlier
+/// thinking" when only thoughts are folded.
+pub(in crate::shell) fn earlier<'a>(hidden: impl IntoIterator<Item = &'a Item>) -> String {
+    match crate::shell::organisms::ai::model::steps(hidden) {
+        0 => "Earlier thinking".to_string(),
+        n => crate::shell::templates::companies::plural(n, "earlier step", "earlier steps"),
+    }
+}
+
 /// Codex rollouts found by thread id, and when a lookup found none (looked for again after
 /// [`LOOK_AGAIN`]: Codex writes the file once its first turn starts).
 static ROLLOUTS: LazyLock<Mutex<std::collections::HashMap<String, Result<std::path::PathBuf, u64>>>> = LazyLock::new(Default::default);
@@ -396,19 +419,29 @@ impl Shell {
     /// Run `run`'s trace as rows, under its key `key` (unique on screen). None when it has
     /// nothing to show (an agent with no transcript Loomfox reads, or one that did nothing yet).
     pub(in crate::shell) fn trace_view(&self, company: &CompanyView, run: &DispatchView, trace: &Trace, key: &str, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.trace_view_of(company, run, trace, None, key, theme, cx)
+    }
+
+    /// [`trace_view`](Self::trace_view) of turn `turn` only (every turn when None): what a
+    /// folded line over one answer opens to, so its "Ran N steps" is what it lists.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::shell) fn trace_view_of(
+        &self,
+        company: &CompanyView,
+        run: &DispatchView,
+        trace: &Trace,
+        turn: Option<usize>,
+        key: &str,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let worktree = run.session.as_ref().and_then(|session| session.worktree.clone());
         let mut rows: Vec<AnyElement> = Vec::new();
-        let items: Vec<(usize, &Item)> = trace
-            .items
-            .iter()
-            .enumerate()
-            // A search's own row: its pages are the sources.
-            .filter(|(_, item)| !matches!(item, Item::Call { tool, .. } if tool == "WebSearch"))
-            .collect();
+        let items = listed(trace, turn);
         let all_key = format!("{key}-all");
         let hidden = if self.trace_row_open(&all_key, false) { 0 } else { items.len().saturating_sub(SHOWN) };
         if hidden > 0 {
-            let words = words(crate::shell::templates::companies::plural(hidden, "earlier step", "earlier steps"), None, None);
+            let words = words(earlier(items[..hidden].iter().map(|(_, item)| *item)), None, None);
             let mark = icon(LAYERS).size(px(14.0)).text_color(theme.muted_foreground).into_any_element();
             rows.push(self.trace_row(&all_key, true, false, mark, State::Done, words, theme, cx));
         }

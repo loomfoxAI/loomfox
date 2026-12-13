@@ -100,6 +100,70 @@ pub(in crate::shell) fn state_of<'a>(items: impl IntoIterator<Item = &'a Item>) 
     out
 }
 
+/// How a run's program ended, when that is the end of a turn's story: it failed (an error exit,
+/// a crash) or it was cut off (its host went, or it stopped mid-turn).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::shell) enum RunEnd {
+    Failed,
+    Interrupted,
+}
+
+impl RunEnd {
+    /// From a session's [`outcome`](loomfox_core::usage::Session::outcome); None for one that
+    /// ended well or still runs.
+    pub(in crate::shell) fn of(outcome: &str) -> Option<RunEnd> {
+        match outcome {
+            failed if failed.starts_with("failed") => Some(RunEnd::Failed),
+            "interrupted" | "stopped" => Some(RunEnd::Interrupted),
+            _ => None,
+        }
+    }
+}
+
+/// Where a whole turn stands, for its folded line: running while it runs; done once it answered,
+/// whatever its steps did (a failed step keeps its own red row, see [`failed_steps`]). Without an
+/// answer: what its run's end says when this is the run's last turn (`end`), failed when its
+/// last step failed (the turn ended on the error), stopped when a step never finished, else done.
+/// Never failed for one failed command inside a turn that went on and answered.
+pub(in crate::shell) fn turn_state<'a>(items: impl IntoIterator<Item = &'a Item>, running: bool, answered: bool, end: Option<RunEnd>) -> State {
+    if running {
+        return State::Running;
+    }
+    if answered {
+        return State::Done;
+    }
+    match end {
+        Some(RunEnd::Failed) => return State::Failed,
+        Some(RunEnd::Interrupted) => return State::Stopped,
+        None => {},
+    }
+    let steps: Vec<&Item> = items.into_iter().filter(|item| shows(item) && step_count(item) > 0).collect();
+    match steps.last().map(|item| item.state()) {
+        Some(State::Failed) => State::Failed,
+        _ if steps.iter().any(|item| matches!(item.state(), State::Running | State::Stopped)) => State::Stopped,
+        _ => State::Done,
+    }
+}
+
+/// The steps in `items` that failed (each counted as in [`steps`]).
+pub(in crate::shell) fn failed_steps<'a>(items: impl IntoIterator<Item = &'a Item>) -> usize {
+    items.into_iter().filter(|item| shows(item) && item.state() == State::Failed).map(step_count).sum()
+}
+
+/// A folded turn line's dim words after its label: how many of its steps failed, "interrupted"
+/// for a turn cut off, then how long it took ("1 failed · 12s").
+pub(in crate::shell) fn line_dim(failed: usize, state: State, took: Option<String>) -> Option<String> {
+    let mut parts = Vec::new();
+    if failed > 0 {
+        parts.push(format!("{failed} failed"));
+    }
+    if state == State::Stopped {
+        parts.push("interrupted".to_string());
+    }
+    parts.extend(took);
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
 /// A plan step's group: its title (as it runs, or as written), the state of what was done in it.
 pub(in crate::shell) fn group_title(trace: &Trace, turn: usize, step: usize, running: bool) -> String {
     let Some(plan) = trace.turn_plan(turn).and_then(|plan| plan.get(step)) else { return String::new() };
@@ -468,6 +532,37 @@ mod tests {
         assert_eq!(state_of(failed.iter()), State::Failed);
         let running = [call("a", State::Failed), call("b", State::Running)];
         assert_eq!(state_of(running.iter()), State::Running);
+    }
+
+    #[test]
+    fn an_answered_turn_is_done_though_a_step_in_it_failed() {
+        let think = Item::Thinking { secs: Some(2), text: String::new(), state: State::Done };
+        let one_failed = [think.clone(), call("cat notes.md", State::Failed), call("loomfox task --help", State::Done)];
+        // It answered: done, its failed step counted in muted words, never a red line.
+        assert_eq!(turn_state(one_failed.iter(), false, true, None), State::Done);
+        assert_eq!(failed_steps(one_failed.iter()), 1);
+        assert_eq!(line_dim(1, State::Done, Some("12s".into())).as_deref(), Some("1 failed · 12s"));
+        assert_eq!(line_dim(0, State::Done, Some("12s".into())).as_deref(), Some("12s"));
+        // Answered, then its program went (host restart, killed): still done, never failed.
+        assert_eq!(turn_state(one_failed.iter(), false, true, Some(RunEnd::Interrupted)), State::Done);
+        assert_eq!(turn_state(one_failed.iter(), false, true, Some(RunEnd::Failed)), State::Done);
+        // No answer and its run failed (an error exit, a crash): failed.
+        assert_eq!(turn_state([call("a", State::Done)].iter(), false, false, Some(RunEnd::Failed)), State::Failed);
+        // No answer and cut off: interrupted, not failed.
+        assert_eq!(turn_state([call("a", State::Done)].iter(), false, false, Some(RunEnd::Interrupted)), State::Stopped);
+        assert_eq!(line_dim(0, State::Stopped, None).as_deref(), Some("interrupted"));
+        // No answer, ended on an error: failed; a failure it went on from: done.
+        assert_eq!(turn_state([call("a", State::Done), call("b", State::Failed)].iter(), false, false, None), State::Failed);
+        assert_eq!(turn_state([call("a", State::Failed), call("b", State::Done), think].iter(), false, false, None), State::Done);
+        // A step that never finished: stopped. Running wins over all.
+        assert_eq!(turn_state([call("a", State::Running)].iter(), false, false, None), State::Stopped);
+        assert_eq!(turn_state(one_failed.iter(), true, true, None), State::Running);
+        // The run's end, from its session's outcome.
+        assert_eq!(RunEnd::of("failed (exit 1)"), Some(RunEnd::Failed));
+        assert_eq!(RunEnd::of("failed"), Some(RunEnd::Failed));
+        assert_eq!(RunEnd::of("interrupted"), Some(RunEnd::Interrupted));
+        assert_eq!(RunEnd::of("completed"), None);
+        assert_eq!(RunEnd::of("closed by you"), None);
     }
 
     #[test]

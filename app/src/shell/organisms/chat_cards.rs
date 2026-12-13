@@ -175,6 +175,18 @@ pub(in crate::shell) fn run_line(run: &crate::data::ChannelRun) -> String {
     parts.join(" · ")
 }
 
+/// [`run_line`] under one answer of a run that answered many times: "Run 7 total · 10h 39m · …",
+/// so its whole time, tokens and cost don't read as the answer's (the line over the answer has
+/// that turn's own time).
+pub(in crate::shell) fn run_total_line(run: &crate::data::ChannelRun) -> String {
+    let line = run_line(run);
+    let head = format!("Run {}", run.n);
+    match line.strip_prefix(&head) {
+        Some(rest) if !rest.is_empty() => format!("{head} total{rest}"),
+        _ => line,
+    }
+}
+
 /// A connectors list entry's name ("Notion"), else its id.
 fn connector_name(id: &str) -> String {
     loomfox_core::worker::entry(id).map(|entry| entry.name.clone()).unwrap_or_else(|| id.to_string())
@@ -1097,6 +1109,8 @@ mod tests {
         assert!(!run.failed());
         // Only what was recorded.
         assert_eq!(run_line(&ChannelRun { tokens: None, usd: None, ..run.clone() }), "Run 3 · 14m");
+        assert_eq!(run_total_line(&run), "Run 3 total · 14m · 41k tokens · $0.62");
+        assert_eq!(run_total_line(&ChannelRun { tokens: None, usd: None, session: Default::default(), ..run.clone() }), "Run 3");
         assert!(ChannelRun { session: session(Some(1)), ..run.clone() }.failed());
         let other = ChannelRun { n: 4, channel: "general".into(), ..run.clone() };
         let cards: Vec<StreamCard> = stream_cards(&[], &[run, other], "shop-launch").into_iter().map(|(_, card)| card).collect();
