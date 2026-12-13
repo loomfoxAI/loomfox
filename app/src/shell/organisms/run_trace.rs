@@ -12,7 +12,7 @@ use gpui::{AnyElement, ClipboardItem, Context, FontWeight, SharedString, StyledT
 use loomfox_core::run_trace::{Ask, FilesVerb, Item, PlanState, State, Trace};
 
 use crate::data::{CompanyView, DispatchView, Turn};
-use crate::shell::organisms::ai::model::{elapsed, files_words};
+use crate::shell::organisms::ai::model::{Copied, elapsed, files_words, turn_copy};
 use crate::shell::organisms::ai::trace::{Words, kids, words};
 use crate::shell::Shell;
 use crate::shell::molecules::chat;
@@ -419,7 +419,7 @@ impl Shell {
     /// Run `run`'s trace as rows, under its key `key` (unique on screen). None when it has
     /// nothing to show (an agent with no transcript Loomfox reads, or one that did nothing yet).
     pub(in crate::shell) fn trace_view(&self, company: &CompanyView, run: &DispatchView, trace: &Trace, key: &str, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
-        self.trace_view_of(company, run, trace, None, key, theme, cx)
+        self.trace_view_of(company, run, trace, None, None, key, theme, cx)
     }
 
     /// [`trace_view`](Self::trace_view) of turn `turn` only (every turn when None): what a
@@ -431,6 +431,7 @@ impl Shell {
         run: &DispatchView,
         trace: &Trace,
         turn: Option<usize>,
+        copied: Option<&Copied>,
         key: &str,
         theme: &Theme,
         cx: &mut Context<Self>,
@@ -451,9 +452,11 @@ impl Shell {
             rows.extend(self.trace_item(company, run, item, lines, &row_key, worktree.as_deref(), theme, cx));
         }
         rows.extend(self.handed_out(company, run, key, theme, cx));
-        // The whole run's log, always there (not only on hover), so a failure can be copied.
+        // Every step listed here, folded ones too, with whole commands and outputs (and the
+        // answer and status line when given), always there so a failure can be copied.
         if !rows.is_empty() {
-            rows.push(div().pl(px(24.0)).py_1().child(copy_button(format!("{key}-copylog"), "Copy log", trace.log(), theme, cx)).into_any_element());
+            let copied = copied.cloned().unwrap_or_else(|| turn_copy(trace, turn, "", ""));
+            rows.push(div().pl(px(24.0)).py_1().child(self.copy_log(format!("{key}-copylog"), copied, theme, cx)).into_any_element());
         }
         (!rows.is_empty()).then(|| div().mt_1().max_w(px(640.0)).flex().flex_col().children(rows).into_any_element())
     }
@@ -938,6 +941,87 @@ impl Shell {
                 )
             }))
             .into_any_element()
+    }
+
+    /// "Copy log": everything in `copied` (its steps, and the answer and status line when it has
+    /// them), saying what it copied ("Copied 31 steps").
+    pub(in crate::shell) fn copy_log(&self, name: String, copied: Copied, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let shown = crate::shell::atoms::changes::confirm_label(&name, "Copy log", "Copied", cx);
+        let mark = name.clone();
+        probed(
+            name.clone(),
+            div()
+                .id(SharedString::from(name))
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap_1()
+                .text_size(px(12.0))
+                .text_color(theme.muted_foreground)
+                .cursor_pointer()
+                .hover(|this| this.text_color(theme.foreground))
+                .child(icon(if shown == "Copied" { CIRCLE_CHECK } else { COPY }).size(px(13.0)).text_color(theme.muted_foreground))
+                .child(shown)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    cx.write_to_clipboard(ClipboardItem::new_string(copied.all.clone()));
+                    crate::shell::atoms::changes::mark(&mark);
+                    this.flash(copied.said(if copied.all == copied.steps { "steps" } else { "all" }), cx);
+                })),
+        )
+    }
+
+    /// Copy under a bot's answer that has a run: a menu of Copy answer (its text), Copy steps
+    /// (every step of its turn, see [`turn_copy`]) and Copy all (both, with the status line),
+    /// each saying what it copied.
+    pub(in crate::shell) fn post_copy_menu(&self, key: &str, answer: &str, copied: Copied, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        use crate::ui::dropdown_menu::{DropdownMenu, MenuItem};
+        use crate::ui::popover::{Align, Side};
+        let name = format!("{key}-copy");
+        let open = self.ch.copy_menu.as_deref() == Some(name.as_str());
+        let done = crate::shell::atoms::changes::confirm_label(&name, "Copy", "Copied", cx) == "Copied";
+        let trigger = div()
+            .id(SharedString::from(name.clone()))
+            .flex_none()
+            .h(px(28.0))
+            .px(px(7.0))
+            .gap(px(2.0))
+            .rounded(px(7.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(|this| this.bg(theme.accent))
+            .child(icon(if done { CIRCLE_CHECK } else { COPY }).size(px(14.0)).text_color(theme.muted_foreground))
+            .child(icon(crate::tokens::icons::CHEVRON_DOWN).size(px(12.0)).text_color(theme.muted_foreground));
+        let pick = |what: &'static str, text: String, name: String, copied: Copied| {
+            MenuItem::new(match what {
+                "answer" => "Copy answer",
+                "steps" => "Copy steps",
+                _ => "Copy all",
+            })
+            .on_select(cx.listener(move |this, _, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                crate::shell::atoms::changes::mark(&name);
+                this.ch.copy_menu = None;
+                this.flash(copied.said(what), cx);
+            }))
+        };
+        let toggle = name.clone();
+        let menu = DropdownMenu::new(SharedString::from(format!("{name}-menu")), open)
+            .side(Side::Bottom)
+            .align(Align::Start)
+            .width(px(180.0))
+            .trigger(probed(name.clone(), trigger))
+            .on_open_change(cx.listener(move |this, open: &bool, _, cx| {
+                this.ch.copy_menu = open.then(|| toggle.clone());
+                cx.notify();
+            }))
+            .item(pick("answer", answer.to_string(), name.clone(), copied.clone()))
+            .item(pick("steps", copied.steps.clone(), name.clone(), copied.clone()))
+            .item(pick("all", copied.all.clone(), name.clone(), copied));
+        // Its click opens the menu and goes no further (the post under it opens its thread).
+        div().id(SharedString::from(format!("{name}-wrap"))).flex_none().on_click(|_, _, cx| cx.stop_propagation()).child(menu).into_any_element()
     }
 
     /// Copy under a bot's post on hover: its text (not its run's log: Copy log has that) to the
