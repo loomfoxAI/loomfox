@@ -919,7 +919,21 @@ impl Shell {
                         .child("made by Loomfox · no code"),
                 )
             });
-        let means = item.on_approval.lines().filter(|line| !line.trim().is_empty()).map(|line| {
+        // The lines say what the chosen level does, not only the one folder's.
+        let level = (item.status == Status::Pending && ask.project.is_none())
+            .then(|| self.co.nyd.folder_level.filter(|(at, _)| *at == item.n).map(|(_, level)| level))
+            .flatten()
+            .unwrap_or_default();
+        let company = self.current_company().map(|company| company.name.clone()).unwrap_or_default();
+        let means = item.on_approval.lines().filter(|line| !line.trim().is_empty()).map(|line| match level {
+            FolderLevel::Folder => line.to_string(),
+            _ if line.starts_with("Their agents may read and write files in this one folder.") => match level {
+                FolderLevel::Bots => "Their agents may read and write files in all of this company's channel folders. They never reach above them.".to_string(),
+                _ => format!("Every bot in {company}, those hired later too, may read and write files in all of the company's channel folders. They never reach above them."),
+            },
+            _ => line.replace("Only that one entry changes.", "One entry changes for each channel folder."),
+        })
+        .map(|line| {
             div()
                 .flex()
                 .gap(px(10.0))
@@ -1843,12 +1857,14 @@ impl Shell {
         }
         let waiting = if item.status == Status::Approved { "Nothing".to_string() } else { ask.why.clone() };
         rows.push(kv_row("Waiting", div().flex_1().min_w_0().child(waiting), theme));
-        let note = if group {
-            "Claude Code is answered in its own settings file, for this one folder. Codex gets a launch flag for it; nothing is written to its settings."
-        } else if ask.agent == "Codex" {
-            "Claude Code gets the same question answered in its own settings file, for this one folder."
-        } else {
-            "Codex gets the same question answered by a launch flag for this folder. Nothing is written to its settings."
+        let wide = item.status == Status::Pending && ask.project.is_none() && self.co.nyd.folder_level.is_some_and(|(at, level)| at == item.n && level != FolderLevel::Folder);
+        let note = match (group, ask.agent == "Codex", wide) {
+            (true, _, false) => "Claude Code is answered in its own settings file, for this one folder. Codex gets a launch flag for it; nothing is written to its settings.",
+            (true, _, true) => "Claude Code is answered in its own settings file, for each channel folder. Codex gets a launch flag for each; nothing is written to its settings.",
+            (false, true, false) => "Claude Code gets the same question answered in its own settings file, for this one folder.",
+            (false, true, true) => "Claude Code gets the same question answered in its own settings file, for each channel folder.",
+            (false, false, false) => "Codex gets the same question answered by a launch flag for this folder. Nothing is written to its settings.",
+            (false, false, true) => "Codex gets the same question answered by a launch flag for each channel folder. Nothing is written to its settings.",
         };
         let _ = company;
         div()
