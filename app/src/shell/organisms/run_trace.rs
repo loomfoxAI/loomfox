@@ -122,49 +122,6 @@ pub(in crate::shell) fn error_lines(text: &str) -> Vec<std::ops::Range<usize>> {
     out
 }
 
-/// A piece of a post: its words, or a fenced code block (` ```lang `).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(in crate::shell) enum Piece {
-    Words(String),
-    Code { lang: Option<String>, code: String },
-}
-
-/// A post's text split at its ``` fences. An unclosed fence runs to the end.
-pub(in crate::shell) fn fenced(text: &str) -> Vec<Piece> {
-    let mut out = Vec::new();
-    let mut words: Vec<&str> = Vec::new();
-    let mut code: Option<(Option<String>, Vec<&str>)> = None;
-    for line in text.lines() {
-        let fence = line.trim_start().strip_prefix("```");
-        match (&mut code, fence) {
-            (None, Some(lang)) => {
-                let said = words.join("\n").trim_matches('\n').to_string();
-                if !said.trim().is_empty() {
-                    out.push(Piece::Words(said));
-                }
-                words.clear();
-                let lang = lang.trim();
-                code = Some(((!lang.is_empty()).then(|| lang.to_string()), Vec::new()));
-            },
-            (Some(_), Some(_)) => {
-                if let Some((lang, lines)) = code.take() {
-                    out.push(Piece::Code { lang, code: lines.join("\n") });
-                }
-            },
-            (Some((_, lines)), None) => lines.push(line),
-            (None, None) => words.push(line),
-        }
-    }
-    if let Some((lang, lines)) = code {
-        out.push(Piece::Code { lang, code: lines.join("\n") });
-    }
-    let said = words.join("\n").trim_matches('\n').to_string();
-    if !said.trim().is_empty() {
-        out.push(Piece::Words(said));
-    }
-    out
-}
-
 impl Shell {
     /// A code block from a post: its language and Copy over the code, in mono. Copy says
     /// Copied while what it copied is still on the clipboard.
@@ -981,17 +938,5 @@ mod tests {
         let red: Vec<&str> = error_lines(text).into_iter().map(|range| &text[range]).collect();
         assert_eq!(red, [" × refunds", "Tests  1 failed"]);
         assert_eq!(error_lines("exit 1"), vec![std::ops::Range { start: 0, end: 6 }]);
-    }
-
-    #[test]
-    fn a_post_splits_at_its_fences() {
-        let text = "Here is the line:\n\n```tsx\nexport const a =\n  \"b\"\n```\nThat's it.";
-        assert_eq!(fenced(text), [
-            Piece::Words("Here is the line:".into()),
-            Piece::Code { lang: Some("tsx".into()), code: "export const a =\n  \"b\"".into() },
-            Piece::Words("That's it.".into()),
-        ]);
-        assert_eq!(fenced("```\nls"), [Piece::Code { lang: None, code: "ls".into() }]);
-        assert_eq!(fenced("no code"), [Piece::Words("no code".into())]);
     }
 }

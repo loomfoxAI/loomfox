@@ -523,6 +523,7 @@ mod tests {
                 pr: None,
                 merges_on_github: false,
                 archived: false,
+                labels: Vec::new(),
             }),
         }
     }
@@ -542,6 +543,7 @@ mod tests {
             library: Vec::new(),
             projects: projects.clone(),
             folder_rows: Vec::new(),
+            cancelled_rows: Vec::new(),
             rows: vec![task(0, "2026-12-01T10:00:00Z"), task(2, "2026-12-03T09:00:00Z")],
             home: Default::default(),
             channels: Vec::new(),

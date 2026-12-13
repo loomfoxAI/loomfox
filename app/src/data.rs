@@ -42,6 +42,9 @@ pub struct CompanyView {
     /// Folder projects' tasks (no repo, no worktree), project by project. Companies mode lists
     /// them with the rows ([`CompanyView::task_rows`]); Code mode never sees them.
     pub folder_rows: Vec<WorktreeRow>,
+    /// Cancelled (discarded) tasks of every project, code and folder alike: kept out of the
+    /// rows above (no surface lists them), shown only by the Tasks page when asked.
+    pub cancelled_rows: Vec<WorktreeRow>,
     /// `channels/*/channel.toml`, by name.
     pub channels: Vec<loomfox_core::channel::Channel>,
     /// What Companies mode's Home and Needs you show.
@@ -629,6 +632,7 @@ pub struct TaskRow {
     pub merges_on_github: bool,
     /// Archived: off the board (shown with the project's "Show archived"), its folder gone.
     pub archived: bool,
+    pub labels: Vec<String>,
 }
 
 impl CompanyView {
@@ -869,6 +873,7 @@ fn company(globe: &Globe, company: loomfox_core::Company) -> CompanyView {
     let library = loomfox_core::skill_library::library(&company.path, &globe.path, loomfox_core::skills::home().as_deref());
     let mut projects = Vec::new();
     let mut rows = Vec::new();
+    let mut cancelled_rows = Vec::new();
     let mut reviewers = HashMap::new();
     for (ix, project) in company.projects().into_iter().enumerate() {
         let repo = project.repo();
@@ -894,9 +899,6 @@ fn company(globe: &Globe, company: loomfox_core::Company) -> CompanyView {
             let names =
                 |id: &str| profiles.iter().find(|p| p.id == id).map(|p| p.name.clone()).unwrap_or(id.to_string());
             for item in task::list(&project, &foxes, &names) {
-                if item.status == TaskStatus::Discarded {
-                    continue;
-                }
                 if let Some(reviewer) = item.reviewer.clone().filter(|reviewer| !reviewer.is_empty()) {
                     reviewers.insert((project.id.clone(), item.key.clone()), reviewer);
                 }
@@ -911,7 +913,7 @@ fn company(globe: &Globe, company: loomfox_core::Company) -> CompanyView {
                     (Some(base), Some(branch)) if exists => repo.as_deref().and_then(|repo| git::ahead_of(repo, base, branch)),
                     _ => None,
                 };
-                rows.push(WorktreeRow {
+                let row = WorktreeRow {
                     project: ix,
                     kind,
                     fox: item.fox.clone(),
@@ -938,8 +940,14 @@ fn company(globe: &Globe, company: loomfox_core::Company) -> CompanyView {
                         pr: item.pr,
                         merges_on_github: item.merges_on_github,
                         archived: item.archived,
+                        labels: item.labels,
                     }),
-                });
+                };
+                if row.task.as_ref().is_some_and(|task| task.status == TaskStatus::Discarded) {
+                    cancelled_rows.push(row);
+                } else {
+                    rows.push(row);
+                }
             }
         }
         let hooks_off = repo.as_deref().is_some_and(|repo| !git::trusted(repo));
@@ -1031,6 +1039,7 @@ fn company(globe: &Globe, company: loomfox_core::Company) -> CompanyView {
         projects,
         rows,
         folder_rows,
+        cancelled_rows,
         reviewers,
         task_ids: ids,
         channels,

@@ -83,6 +83,12 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSHumanReadableCopyright</key><string>© 2026 Loomfox</string>
+  <key>NSDocumentsFolderUsageDescription</key><string>Loomfox's bots work in project folders you choose, which can be in Documents.</string>
+  <key>NSDesktopFolderUsageDescription</key><string>Loomfox's bots work in project folders you choose, which can be on the Desktop.</string>
+  <key>NSDownloadsFolderUsageDescription</key><string>Loomfox's bots work in project folders you choose, which can be in Downloads.</string>
+  <key>NSRemovableVolumesUsageDescription</key><string>Loomfox's bots work in project folders you choose, which can be on a removable drive.</string>
+  <key>NSNetworkVolumesUsageDescription</key><string>Loomfox's bots work in project folders you choose, which can be on a network drive.</string>
+  <key>NSFileProviderDomainUsageDescription</key><string>Loomfox's bots work in project folders you choose, which can be in iCloud Drive or another synced folder.</string>
 </dict>
 </plist>
 PLIST

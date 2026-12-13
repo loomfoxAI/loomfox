@@ -919,6 +919,7 @@ mod tests {
             pr: None,
             merges_on_github: false,
             archived: false,
+            labels: Vec::new(),
         };
         for (key, status) in [("1", TaskStatus::Doing), ("2", TaskStatus::Review)] {
             company.rows.push(WorktreeRow {

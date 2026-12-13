@@ -1285,6 +1285,7 @@ mod tests {
             pr: None,
             merges_on_github: false,
             archived: false,
+            labels: Vec::new(),
         };
         let row = |fox: Option<&str>, task: TaskRow| WorktreeRow {
             project: 0,

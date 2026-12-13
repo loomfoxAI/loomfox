@@ -23,7 +23,7 @@ use crate::ui::motion;
 use crate::shell::pages::onboarding::probed;
 use crate::shell::{CODE_MODE, SIDEBAR, Shell};
 use crate::tokens::brand;
-use crate::tokens::icons::{BOT, CIRCLE_DOLLAR_SIGN, FOLDER, HOUSE, INBOX, NETWORK, PLUG, ROUTE, STORE, ZAP, icon};
+use crate::tokens::icons::{BOT, CIRCLE_DOLLAR_SIGN, FOLDER, HOUSE, INBOX, NETWORK, PLUG, ROUTE, SQUARE_CHECK, STORE, ZAP, icon};
 use crate::data::{CompanyView, FoxView, HomeView, RunView};
 use crate::tokens::theme::Theme;
 use crate::ui::button::{Button, ButtonSize, ButtonVariant};
@@ -258,6 +258,8 @@ pub(in crate::shell) enum Page {
     Inbox,
     #[default]
     Home,
+    /// Every task in the company, across projects (Board, List, by bot).
+    Tasks,
     /// An approval, by number.
     Approval(u32),
     /// A message to you from a bot, by its id: what it answers, and your reply.
@@ -540,7 +542,12 @@ pub(in crate::shell) fn needs(company: &CompanyView, now: u64) -> Vec<Need<'_>> 
     let mut waiting: Vec<&Approval> = company.home.approvals.iter().filter(|item| item.waiting(now)).collect();
     waiting.sort_by_key(|item| item.n);
     out.extend(waiting.into_iter().map(Need::Approval));
-    out.extend(company.home.runs.iter().filter(|run| run.needs_you).map(Need::Question));
+    // A bot's session at its agent's folder-trust question is its Folder access item above.
+    let trust_item = |run: &RunView| {
+        run.fox.as_deref().is_some_and(|fox| fox != loomfox_core::fox::GOD)
+            && run.detail.as_deref().is_some_and(loomfox_core::usage::is_trust_detail)
+    };
+    out.extend(company.home.runs.iter().filter(|run| run.needs_you && !trust_item(run)).map(Need::Question));
     // A plain reply to a question you asked on an approval shows on that approval's row.
     out.extend(company.home.mail.iter().filter(|mail| !crate::shell::pages::reply_page::answers_question(company, mail)).map(Need::Mail));
     out.extend(company.home.conflicts.iter().map(Need::Memory));
@@ -586,6 +593,7 @@ impl Shell {
         };
         let page = match &self.co.page {
             Page::Home => self.company_home(company, theme, cx),
+            Page::Tasks => self.tasks_page(company, theme, window, cx),
             Page::Inbox => self.inbox(company, theme, cx),
             Page::Approval(n) => {
                 self.focus_approval_detail(window, cx);
@@ -662,7 +670,11 @@ impl Shell {
             self.ch.opened = (key, if read == 0 { loomfox_core::time::now_secs() } else { read });
         }
         self.mark_read(&[&left, &page]);
+        let tasks = page == Page::Tasks;
         self.co.page = page;
+        if tasks {
+            self.tasks_opened(cx);
+        }
         self.co.error = None;
         self.co.reports_menu = None;
         self.load_page_data(cx);
@@ -745,6 +757,9 @@ impl Shell {
         };
         let spend =
             spend.map(|spend| div().flex_none().text_xs().text_color(theme.muted_foreground).child(spend).into_any_element());
+        let open_tasks = Some(Shell::open_task_count(company)).filter(|n| *n > 0).map(|n| {
+            div().flex_none().text_xs().text_color(theme.muted_foreground).child(n.to_string()).into_any_element()
+        });
         let projects =
             company.projects.iter().enumerate().filter(|(_, project)| !project.hidden).map(|(ix, project)| {
                 let id = project.id.clone();
@@ -859,6 +874,7 @@ impl Shell {
                             })
                         })
                         .child(nav("home", HOUSE, "Home".into(), Page::Home, None, cx))
+                        .child(nav("tasks", SQUARE_CHECK, "Tasks".into(), Page::Tasks, open_tasks, cx))
                         .child(channels_heading)
                         .children(channels)
                         .child(new_channel)
@@ -956,6 +972,16 @@ impl Shell {
                 if let Some(channel) = &item.channel {
                     line.push(format!("# {channel}"));
                 }
+                // An access request: "Access · folder trust · Your message to Mira is waiting · 3m".
+                if let Some(ask) = item.access.as_ref().filter(|_| item.kind == Kind::Access) {
+                    line = vec![format!("Access · {}", ask.kind.words())];
+                    if !ask.why.is_empty() {
+                        line.push(ask.why.clone());
+                    }
+                    if let Some(asked) = loomfox_core::time::parse_rfc3339(&item.created) {
+                        line.push(loomfox_core::time::age(asked, now));
+                    }
+                }
                 if let Some(hire) = &item.hire {
                     if let Some(budget) = hire.budget_usd {
                         line.push(format!("asks for {} / month", dollars(budget)));
@@ -981,6 +1007,7 @@ impl Shell {
                     Kind::Browser if item.browser.as_ref().is_some_and(|step| step.action == "signin") => "I signed in",
                     Kind::Browser => "Allow once",
                     Kind::Connector => "Connect",
+                    Kind::Access => "Allow",
                     _ => "Approve",
                 };
                 (
@@ -1403,6 +1430,20 @@ impl Shell {
         note: Option<&str>,
         cx: &mut Context<Self>,
     ) {
+        // Folder access: Allow grants it and wakes the bot again; Not now sets it aside.
+        if let Ok(item) = loomfox_core::approval::get(&company, &n.to_string())
+            && item.kind == Kind::Access
+        {
+            match status {
+                Status::Approved => self.allow_folder(company, item, cx),
+                _ => {
+                    self.co.error = loomfox_core::approval::access_not_now(&item).err();
+                    self.reload(cx);
+                    cx.notify();
+                },
+            }
+            return;
+        }
         let result = loomfox_core::approval::get(&company, &n.to_string()).and_then(|item| {
             let trash = crate::data::trash_for_discovery();
             if status == Status::Declined && item.kind == Kind::Hire && trash.is_none() {
@@ -1439,6 +1480,48 @@ impl Shell {
             self.advance_workflows(cx);
         }
         cx.notify();
+    }
+
+    /// Allow on a folder-access item ([`crate::host::summon::allow_folder`]), off the UI thread:
+    /// the bot may work in the folder, a session stopped at its agent's prompt ends, and the bot
+    /// wakes again for what it was called for. What came of it shows as a notice.
+    pub(in crate::shell) fn allow_folder(&mut self, company: std::path::PathBuf, item: loomfox_core::approval::Approval, cx: &mut Context<Self>) {
+        let job = cx.background_executor().spawn(async move {
+            let view = loomfox_core::Company::open(&company).ok_or("The company's folder is gone.")?;
+            let globe = loomfox_core::worker::globe_of(&company).unwrap_or_default();
+            let claude_json = loomfox_core::folder_trust::user_claude_json().ok_or("No home folder.")?;
+            let host = || crate::host::shared().ok_or_else(|| "The session host isn't running".to_string());
+            let answered = crate::host::summon::allow_folder(host, &globe, &view, &item, &claude_json)?;
+            let name = item.access.as_ref().and_then(|ask| view.foxes().into_iter().find(|fox| fox.id == ask.fox)).map(|fox| fox.name).unwrap_or_default();
+            let mut said: Vec<String> = answered
+                .each
+                .iter()
+                .map(|(_, woken)| match woken {
+                    crate::host::summon::Woken::Started(_) => format!("{name} can work there now and is answering."),
+                    crate::host::summon::Woken::Waiting(why) => why.clone(),
+                })
+                .collect();
+            said.extend(answered.notes);
+            if said.is_empty() {
+                said.push(format!("{name} can work there now."));
+            }
+            Ok::<_, String>(said.join(" "))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(said) => {
+                        this.bar.notice = Some(("Folder allowed".to_string(), said));
+                        this.bar.notice_link = None;
+                    },
+                    Err(error) => this.co.error = Some(error),
+                }
+                this.reload(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Starts the runs that follow a decision ([`loomfox_host::decided::start`]) off the UI
@@ -2001,6 +2084,7 @@ mod tests {
     use std::collections::{HashMap, HashSet};
     use std::path::PathBuf;
 
+    use loomfox_core::approval::{Approval, Kind};
     use super::{and_list, budget_raise, budget_stop_targets, budget_stops, counts, counts_as_working, dollars, elapsed, mail_excerpt, month_name, write_budget_stops};
 
     /// The bug: four bots answered "hi everyone" in a thread and ended their turns (Stop), their
@@ -2297,6 +2381,48 @@ mod tests {
             .collect();
         assert_eq!(paused.len(), 1);
         assert_eq!((paused[0].fox.as_deref(), paused[0].detail.as_deref()), (Some("sora"), Some("$60")));
+    }
+
+    #[test]
+    fn a_folder_ask_is_a_needs_you_item_and_the_channel_says_who_waits_for_it() {
+        let root = two_companies("");
+        let beta = root.path().join("globes/demo/companies/beta");
+        std::fs::write(beta.join("foxes/ren/fox.toml"), "name = \"Ren\"\nreports_to = \"GOD\"\n").unwrap();
+        let folder = beta.join("channels/contribution");
+        let ask = loomfox_core::approval::NewAccessRequest {
+            ask: loomfox_core::approval::AccessRequest {
+                fox: "ren".into(),
+                agent: "Claude Code".into(),
+                target: folder.to_string_lossy().into_owned(),
+                post: Some("p1".into()),
+                thread: Some("p1".into()),
+                ..Default::default()
+            },
+            name: "Ren".into(),
+            channel: Some("contribution".into()),
+        };
+        let made = loomfox_core::approval::ask_folder(&beta, &ask).unwrap();
+        let companies = crate::data::load(Some(root.path().to_path_buf()));
+        let company = companies.iter().find(|company| company.path == beta).unwrap();
+        let needs = super::needs(company, 0);
+        let rows: Vec<&Approval> = needs
+            .iter()
+            .filter_map(|need| match need {
+                super::Need::Approval(item) if item.kind == Kind::Access => Some(*item),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rows.iter().map(|item| item.n).collect::<Vec<_>>(), [made.n], "one Folder access row");
+        let answers = crate::shell::pages::channels::Answers::Bots(vec!["ren".into()]);
+        let line = crate::shell::pages::channels::answers_line_in(company, "contribution", &answers);
+        assert_eq!(line, "Ren answers · Ren is waiting for folder access");
+        assert!(!line.contains("Nobody"));
+        // Not now: out of Needs you; the channel still says Ren waits for it.
+        loomfox_core::approval::access_not_now(&made).unwrap();
+        let companies = crate::data::load(Some(root.path().to_path_buf()));
+        let company = companies.iter().find(|company| company.path == beta).unwrap();
+        assert!(!super::needs(company, 0).iter().any(|need| matches!(need, super::Need::Approval(item) if item.kind == Kind::Access)));
+        assert_eq!(crate::shell::pages::channels::answers_line_in(company, "contribution", &answers), "Ren answers · Ren is waiting for folder access");
     }
 
     #[test]

@@ -451,17 +451,35 @@ pub fn invite(company: &Company, channel: &Channel, worker: &str) -> Result<Chan
 /// number, as words of their own.
 pub fn task_ids(text: &str) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
-    for word in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-')) {
-        let Some((prefix, number)) = word.split_once('-') else { continue };
-        let named = (2..=6).contains(&prefix.len())
+    for range in task_id_ranges(text) {
+        let word = &text[range];
+        if !found.iter().any(|id| id == word) {
+            found.push(word.to_string());
+        }
+    }
+    found
+}
+
+/// Where `text` names task ids (see [`task_ids`]): the byte range of every one, repeats too.
+pub fn task_id_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
+    let mut found = Vec::new();
+    let mut start = 0;
+    for (at, c) in text.char_indices().chain(std::iter::once((text.len(), ' '))) {
+        if c.is_ascii_alphanumeric() || c == '-' {
+            continue;
+        }
+        let word = &text[start..at];
+        if let Some((prefix, number)) = word.split_once('-')
+            && (2..=6).contains(&prefix.len())
             && prefix.chars().next().is_some_and(|c| c.is_ascii_uppercase())
             && prefix.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
             && !number.is_empty()
             && number.len() <= 6
-            && number.chars().all(|c| c.is_ascii_digit());
-        if named && !found.iter().any(|id| id == word) {
-            found.push(word.to_string());
+            && number.chars().all(|c| c.is_ascii_digit())
+        {
+            found.push(start..at);
         }
+        start = at + c.len_utf8();
     }
     found
 }
@@ -1562,6 +1580,13 @@ mod tests {
         assert_eq!(task_ids("Made ALX-11 and ALX-12; ALX-11 again."), ["ALX-11", "ALX-12"]);
         assert_eq!(task_ids("see (SHOP2-3), not shop-3, A-1, ALX-, x-ALX-4 or ALX-12a"), ["SHOP2-3"]);
         assert!(task_ids("no tasks here").is_empty());
+    }
+
+    #[test]
+    fn task_id_ranges_point_at_every_mention() {
+        let text = "한국어 OPN-1, then (OPN-1) and CON-5.";
+        let words: Vec<&str> = task_id_ranges(text).into_iter().map(|range| &text[range]).collect();
+        assert_eq!(words, ["OPN-1", "OPN-1", "CON-5"]);
     }
 
     #[test]

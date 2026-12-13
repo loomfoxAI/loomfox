@@ -79,8 +79,12 @@ struct Session {
     killed: bool,
     /// Claude Code's "trust this folder" prompt was seen and recorded as Needs you.
     trust_asked: bool,
-    /// Its trust prompt's Needs you is the latest word: the first key typed answers it.
+    /// Its trust prompt's Needs you is the latest word: the first answer you type ([`answers_prompt`])
+    /// answers it.
     trust_pending: bool,
+    /// What Loomfox sent (`INJECT`) while it was at the trust prompt: typed in once you have
+    /// answered it, never into the prompt.
+    held: Vec<Vec<u8>>,
     /// When someone last typed into it. Typing arrives as `TAKE` then `INPUT` from one client;
     /// an `INPUT` alone is the terminal answering the program's queries.
     last_typed: Instant,
@@ -324,7 +328,7 @@ fn handle(state: &Shared, client: u64, sender: &Sender<Frame>, frame: Frame) {
                         .typed_at
                         .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
                         .map_or(0, |at| at.as_millis().min(u64::MAX as u128) as u64);
-                    Info { input_idle_ms: Some(idle), last_input_ms: Some(typed_at), ..session.info.clone() }.to_json()
+                    Info { input_idle_ms: Some(idle), last_input_ms: Some(typed_at), at_trust: session.trust_pending, ..session.info.clone() }.to_json()
                 })
                 .collect();
             let _ = sender.send(Frame::json(kind::SESSIONS, 0, &Value::Array(list)));
@@ -355,18 +359,35 @@ fn handle(state: &Shared, client: u64, sender: &Sender<Frame>, frame: Frame) {
                         session.lane.typed();
                         session.typed_at = Some(std::time::SystemTime::now());
                     }
-                    let answered = (typed && std::mem::take(&mut session.trust_pending))
-                        .then(|| session.info.meta["session"].as_str().map(PathBuf::from))
+                    // Only a key that answers the prompt does (Enter, a number, Esc): not a mouse
+                    // report or a scroll over the tab.
+                    let answering = typed && session.trust_pending && answers_prompt(&frame.body);
+                    let answered = answering
+                        .then(|| {
+                            session.trust_pending = false;
+                            session.info.meta["session"].as_str().map(PathBuf::from)
+                        })
                         .flatten();
-                    session.input.clone().map(|input| (input, answered))
+                    let held = if answering { std::mem::take(&mut session.held) } else { Vec::new() };
+                    session.input.clone().map(|input| (input, answered, held))
                 });
-            if let Some((_, Some(file))) = &input {
+            if let Some((_, Some(file), _)) = &input {
                 answer_trust(file);
             }
-            if let Some((input, _)) = input
-                && !input.push(frame.body)
-            {
-                eprintln!("loomfox host: input for session {} dropped: its program isn't reading, or has closed", frame.id);
+            if let Some((input, _, held)) = input {
+                let flush = input.clone();
+                if !input.push(frame.body) {
+                    eprintln!("loomfox host: input for session {} dropped: its program isn't reading, or has closed", frame.id);
+                }
+                // What waited for your answer goes in once the agent has drawn what follows it.
+                if !held.is_empty() {
+                    std::thread::spawn(move || {
+                        std::thread::sleep(HELD_AFTER);
+                        for bytes in held {
+                            let _ = flush.push(bytes);
+                        }
+                    });
+                }
             }
         },
         kind::INJECT => {
@@ -379,6 +400,7 @@ fn handle(state: &Shared, client: u64, sender: &Sender<Frame>, frame: Frame) {
             // you answer it, in the tab.
             if session.trust_pending {
                 eprintln!("loomfox host: input for session {} held: it is at a trust prompt", frame.id);
+                session.held.push(frame.body);
                 return;
             }
             session.active = Some(client);
@@ -448,7 +470,7 @@ fn spawn(state: &Shared, client: u64, sender: &Sender<Frame>, token: u64, reques
     guard.next_id += 1;
     let id = guard.next_id;
     let info =
-        Info { id, pid, program: spec.program.clone(), size, exited: None, meta: request["meta"].clone(), input_idle_ms: None, last_input_ms: None };
+        Info { id, pid, program: spec.program.clone(), size, exited: None, meta: request["meta"].clone(), input_idle_ms: None, last_input_ms: None, at_trust: false };
     reply(json!({ "info": info.to_json() }));
     guard.ending += 1;
     guard.sessions.insert(
@@ -464,6 +486,7 @@ fn spawn(state: &Shared, client: u64, sender: &Sender<Frame>, token: u64, reques
             killed: false,
             trust_asked: false,
             trust_pending: false,
+            held: Vec::new(),
             last_typed: Instant::now(),
             typed_at: None,
             taking: None,
@@ -549,9 +572,12 @@ fn pump(state: &Shared, id: u64, lane: &Lane, mut output: Box<dyn PtyOutput>) {
                 _ => continue,
             }
             if let Some(path) = file {
-                let detail = Some(detail.to_string());
-                let status = SessionEvent::Status { status: loomfox_agents::SessionStatus::NeedsYou, detail };
+                let status = SessionEvent::Status { status: loomfox_agents::SessionStatus::NeedsYou, detail: Some(detail.to_string()) };
                 let _ = loomfox_agents::session::append(&path, status);
+                // A bot's session: asked in Needs you, as Folder access.
+                let meta = lock(state).sessions.get(&id).map(|session| session.info.meta.clone()).unwrap_or_default();
+                let agent = if detail == CODEX_TRUST_DETAIL { "Codex" } else { "Claude Code" };
+                crate::summon::trust_prompt_seen(&path, &meta, agent);
             }
         }
     }
@@ -571,6 +597,19 @@ fn answer_trust(file: &Path) {
         let _ = session::append(file, SessionEvent::Status { status: loomfox_agents::SessionStatus::Idle, detail: Some("trust answered".into()) });
     }
 }
+
+/// Whether `bytes`, typed by you at a trust prompt, answer it: Enter, a number, `y`/`n`, or Esc
+/// alone. A mouse report, a scroll or a focus change over the tab doesn't.
+fn answers_prompt(bytes: &[u8]) -> bool {
+    match bytes {
+        [0x1b] => true,
+        [b'0'..=b'9' | b'y' | b'Y' | b'n' | b'N'] => true,
+        _ => !bytes.starts_with(b"\x1b[") && bytes.iter().any(|byte| matches!(byte, b'\r' | b'\n')),
+    }
+}
+
+/// How long after you answer a trust prompt what Loomfox held for it is typed in.
+const HELD_AFTER: Duration = Duration::from_millis(1500);
 
 /// How much earlier output the trust scan looks at with each read.
 const TRUST_TAIL: usize = 16 << 10;
@@ -829,7 +868,18 @@ pub(crate) fn mark_choice(file: &Path, screen: &str) {
 
 #[cfg(test)]
 mod trust_tests {
-    use super::{CODEX_TRUST_DETAIL, TRUST_DETAIL, asks_trust};
+    use super::{CODEX_TRUST_DETAIL, TRUST_DETAIL, answers_prompt, asks_trust};
+
+    #[test]
+    fn only_an_answer_you_type_answers_a_trust_prompt() {
+        for answer in [&b"\r"[..], b"1", b"2\r", b"\x1b", b"y"] {
+            assert!(answers_prompt(answer), "{answer:?}");
+        }
+        // Moving or scrolling over the tab, focus changes, arrow keys: not answers.
+        for other in [&b"\x1b[<35;5;5M"[..], b"\x1b[<64;5;5M", b"\x1b[I", b"\x1b[O", b"\x1b[A", b"x", b""] {
+            assert!(!answers_prompt(other), "{other:?}");
+        }
+    }
 
     #[test]
     fn claude_codes_trust_prompt_is_seen_through_its_drawing() {

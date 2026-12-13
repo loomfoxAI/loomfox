@@ -1451,7 +1451,13 @@ impl Shell {
             .text_sm()
             .line_height(px(21.0))
             .when(task.body.trim().is_empty(), |this| this.text_color(theme.muted_foreground))
-            .child(if task.body.trim().is_empty() { "No description.".to_string() } else { task.body.trim().to_string() });
+            // Markdown, read-only, its links clickable and its words selectable.
+            .child(if task.body.trim().is_empty() {
+                "No description.".into_any_element()
+            } else {
+                let body = self.chat_text("tp-desc", task.body.trim(), Some(company), theme, cx);
+                selectable_text::area(&self.ch.select, "tp-desc", body, cx)
+            });
         let children: Vec<&TaskRow> = company
             .task_rows()
             .filter_map(|row| row.task.as_ref())
@@ -1933,11 +1939,7 @@ impl Shell {
                                     ))
                                     .child(div().text_xs().font_features(crate::tokens::fonts::numeric()).text_color(gpui::rgb(0x6f6e72)).child(ago(when, now))),
                             )
-                            .child(div().text_sm().line_height(px(21.0)).child(selectable_text::text(
-                                &self.ch.select,
-                                format!("tp-msg-{n}"),
-                                StyledText::new(SharedString::from(message.text.clone())),
-                            ))),
+                            .child(div().text_sm().line_height(px(21.0)).child(self.chat_text(&format!("tp-msg-{n}"), &message.text, Some(company), theme, cx))),
                     )
                     .into_any_element(),
             ));
@@ -2013,7 +2015,7 @@ impl Shell {
                 ));
                 continue;
             }
-            let summary = run_title(session.detail.as_deref(), &data.task.title);
+            let summary = run_title(crate::shell::molecules::task_state::run_said(session).as_deref(), &data.task.title);
             let target = run_target(session);
             items.push((
                 session.started,
@@ -2536,7 +2538,7 @@ impl Shell {
                         .min_w_0()
                         .flex()
                         .gap_1()
-                        .child(div().min_w_0().truncate().child(run_title(session.detail.as_deref(), &task_title)))
+                        .child(div().min_w_0().truncate().child(run_title(crate::shell::molecules::task_state::run_said(session).as_deref(), &task_title)))
                         .child(div().flex_none().text_color(gpui::rgb(0x6f6e72)).child(format!("· {}", self.agent_label(&session.agent)))),
                 )
                 .child(div().min_w(px(RUN_STATUS_W)).flex_none().flex().text_xs().child(status))
@@ -4154,6 +4156,9 @@ pub(in crate::shell) fn deliver_answer(run: &crate::data::RunView, text: &str) -
     let Some(info) = found else {
         return "Saved in the chat. Its session has ended, so the answer wasn't typed in.".into();
     };
+    if info.at_trust {
+        return "Saved in the chat. Its agent is at its folder-trust question, which only you answer: allow the folder in Needs you first.".into();
+    }
     let mut bytes = b"\x1b[200~".to_vec();
     bytes.extend_from_slice(pasteable(text).as_bytes());
     bytes.extend_from_slice(b"\x1b[201~\r");

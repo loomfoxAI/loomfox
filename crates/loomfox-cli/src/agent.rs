@@ -171,10 +171,18 @@ fn key_bytes(name: &str) -> Option<Vec<u8>> {
     }
 }
 
-/// Refuses a session whose program is over: closed by the user (which ends it) or exited.
+/// Refuses a session whose program is over: closed by the user (which ends it) or exited. And
+/// one at its agent's folder-trust prompt: only you answer that, in the app.
 fn running(info: &Info) -> Result<()> {
     if info.exited.is_some() {
         return Err(format!("Session {} has ended (closed or exited); nothing was sent.", info.id).into());
+    }
+    if info.at_trust {
+        return Err(format!(
+            "Session {} is at its agent's question about trusting its folder; nothing was sent. Only you answer that: allow the folder in Loomfox (Needs you).",
+            info.id
+        )
+        .into());
     }
     Ok(())
 }
@@ -411,18 +419,6 @@ pub fn launch_agent(
             .into());
         }
     }
-    let file =
-        SessionFile::new(&project.sessions_dir()).map_err(|error| format!("Could not make a session file: {error}"))?;
-    // The worker's model, instructions, connectors and skills come first, before the prompt;
-    // for an agent with no flag for instructions, they go before its first prompt.
-    let mut setup = loomfox_core::worker::SessionSetup::default();
-    if let Some(fox) = &fox {
-        let skills = loomfox_host::dir().map(|dir| loomfox_core::session_skills::scratch(&dir));
-        let session = skills.as_deref().map(|scratch| (scratch, file.id.as_str()));
-        setup = loomfox_core::worker::session_args(&here.company.path, fox, &spec.id, spec.caps, &project.sessions_dir(), session)?;
-        spec.args.splice(0..0, std::mem::take(&mut setup.args));
-    }
-    spec.args.splice(0..0, loomfox_core::worker::trust_args(spec.caps, &project, &folder));
     let prompt = prompt.or_else(|| {
         task.as_ref().map(|item| {
             let ask = if item.body.trim().is_empty() {
@@ -434,6 +430,48 @@ pub fn launch_agent(
             format!("{ask}\n\n{}", loomfox_core::dispatch::FINISH)
         })
     });
+    // A bot's run in a folder its agent hasn't been told to trust is held, never started into
+    // the agent's question: it waits for you in Needs you and starts when you allow it.
+    let trusted = match &found {
+        Some(found) => {
+            let claude_json = loomfox_core::folder_trust::user_claude_json().unwrap_or_default();
+            match loomfox_host::summon::project_trust(&claude_json, &here.company, &project, &folder, &found.id, &spec) {
+                Ok(args) => {
+                    loomfox_core::approval::project_allowed(&here.company.path, &found.id, &project.id);
+                    args
+                },
+                Err(loomfox_host::summon::Why::NeedsOk) => {
+                    let ask = loomfox_core::approval::AccessRequest {
+                        fox: found.id.clone(),
+                        agent: spec.name.clone(),
+                        target: folder.to_string_lossy().into_owned(),
+                        place: project.name.clone(),
+                        project: Some(project.id.clone()),
+                        task: task.as_ref().map(|item| item.key.clone()),
+                        prompt: prompt.clone(),
+                        ..loomfox_core::approval::AccessRequest::default()
+                    };
+                    let new = loomfox_core::approval::NewAccessRequest { ask, name: found.name.clone(), channel: None };
+                    loomfox_core::approval::ask_folder(&here.company.path, &new)?;
+                    return Err(format!("{} {}.", found.name, loomfox_host::summon::HELD).into());
+                },
+                Err(why) => return Err(loomfox_host::summon::Refusal { name: found.name.clone(), why }.line().into()),
+            }
+        },
+        None => loomfox_core::worker::trust_args(spec.caps, &project, &folder),
+    };
+    let file =
+        SessionFile::new(&project.sessions_dir()).map_err(|error| format!("Could not make a session file: {error}"))?;
+    // The worker's model, instructions, connectors and skills come first, before the prompt;
+    // for an agent with no flag for instructions, they go before its first prompt.
+    let mut setup = loomfox_core::worker::SessionSetup::default();
+    if let Some(fox) = &fox {
+        let skills = loomfox_host::dir().map(|dir| loomfox_core::session_skills::scratch(&dir));
+        let session = skills.as_deref().map(|scratch| (scratch, file.id.as_str()));
+        setup = loomfox_core::worker::session_args(&here.company.path, fox, &spec.id, spec.caps, &project.sessions_dir(), session)?;
+        spec.args.splice(0..0, std::mem::take(&mut setup.args));
+    }
+    spec.args.splice(0..0, trusted);
     // An agent that takes the first prompt as an argument gets it there; others get it typed in.
     let mut typed = None;
     let mut prompt_arg = false;
@@ -510,7 +548,10 @@ pub fn launch_agent(
         std::thread::sleep(Duration::from_millis(1500));
         let mut bytes = loomfox_term::sanitize_paste(&text).into_bytes();
         bytes.push(b'\r');
-        let _ = host.type_into(info.id, &bytes);
+        // Loomfox's typing, not yours: held at a trust prompt, never typed into it.
+        if !loomfox_host::summon::at_trust(&host, info.id) {
+            let _ = host.inject(info.id, &bytes);
+        }
         std::thread::sleep(Duration::from_millis(100));
     }
     host.close();
