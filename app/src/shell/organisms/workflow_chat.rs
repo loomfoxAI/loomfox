@@ -287,12 +287,14 @@ impl Shell {
         let path = company.path.clone();
         let fox = self.direct.fox.clone();
         let mut refused = None;
+        let mut written = None;
         let started = company
             .profile(&fox)
             .ok_or_else(|| "they aren't in this company any more".to_string())
-            .and_then(|lead| self.writer_for(&path, lead))
-            .map(|writer| self.dm_chosen(writer))
-            .and_then(|writer| {
+            .and_then(|lead| self.dm_writer(&path, lead))
+            .and_then(|(writer, by)| {
+                // Which agent and model this answer is from, as it starts: a switch meanwhile waits.
+                written = Some(by);
                 let offer = self.wf_offer();
                 let (turns, reading, line) = Self::dm_files(&path, &fox, &self.direct.turns, &writer.who);
                 refused = line;
@@ -327,7 +329,7 @@ impl Shell {
                 let read = reply
                     .map_err(|error| error.lines().next().unwrap_or_default().chars().take(160).collect::<String>())
                     .and_then(|reply| workflow_chat::parse_reply(&reply, &offer))
-                    .and_then(|reply| workflow_chat::answer(&path, &fox, &reply));
+                    .and_then(|reply| workflow_chat::answer(&path, &fox, &reply, written.as_ref()));
                 match read {
                     Ok(turn) => {
                         this.direct.turns.push(turn);
@@ -340,7 +342,7 @@ impl Shell {
                             this.direct.dry = false;
                         }
                     },
-                    Err(why) => this.direct.error = Some(format!("{who} couldn't answer that: {}.", why.trim().trim_end_matches('.'))),
+                    Err(why) => this.direct.error = Some(dm_error(&who, &why)),
                 }
                 cx.notify();
             });
@@ -373,12 +375,13 @@ impl Shell {
         let (path, name) = (company.path.clone(), company.name.clone());
         let fox = self.direct.fox.clone();
         let mut refused = None;
+        let mut written = None;
         let started = company
             .profile(&fox)
             .ok_or_else(|| "they aren't in this company any more".to_string())
-            .and_then(|worker| self.writer_for(&path, worker))
-            .map(|writer| self.dm_chosen(writer))
-            .and_then(|writer| {
+            .and_then(|worker| self.dm_writer(&path, worker))
+            .and_then(|(writer, by)| {
+                written = Some(by);
                 let (turns, reading, line) = Self::dm_files(&path, &fox, &self.direct.turns, &writer.who);
                 refused = line;
                 let prompt = workflow_chat::chat_prompt(&name, &writer.who, &turns);
@@ -409,10 +412,10 @@ impl Shell {
                 this.direct.busy = None;
                 let read = reply
                     .map_err(|error| error.lines().next().unwrap_or_default().chars().take(160).collect::<String>())
-                    .and_then(|reply| workflow_chat::answer_text(&path, &fox, &reply));
+                    .and_then(|reply| workflow_chat::answer_text(&path, &fox, &reply, written.as_ref()));
                 match read {
                     Ok(turn) => this.direct.turns.push(turn),
-                    Err(why) => this.direct.error = Some(format!("{who} couldn't answer that: {}.", why.trim().trim_end_matches('.'))),
+                    Err(why) => this.direct.error = Some(dm_error(&who, &why)),
                 }
                 cx.notify();
             });
@@ -1025,6 +1028,15 @@ fn strip_mention(text: &str, id: &str, name: &str) -> String {
     out
 }
 
+/// The line under a DM whose answer failed: an agent that isn't signed in says how to sign in
+/// (Try again is beside it); anything else is why it couldn't answer.
+fn dm_error(who: &str, why: &str) -> String {
+    if loomfox_core::hire::is_signed_out(why) {
+        return why.to_string();
+    }
+    format!("{who} couldn't answer that: {}.", why.trim().trim_end_matches('.'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1051,5 +1063,14 @@ mod tests {
     fn short_titles_read_in_capitals() {
         assert_eq!(role_label("ceo"), "CEO");
         assert_eq!(role_label("backend"), "backend");
+    }
+
+    /// A DM answer from an agent that isn't signed in shows how to sign in, as it is; any other
+    /// failure says who couldn't answer and why.
+    #[test]
+    fn a_signed_out_agent_shows_how_to_sign_in() {
+        let line = loomfox_core::hire::signed_out_line("codex");
+        assert_eq!(super::dm_error("Mira", &line), "Codex isn't signed in. Run `codex login` in Terminal, then Try again.");
+        assert_eq!(super::dm_error("Mira", "codex took longer than 600s. Try again."), "Mira couldn't answer that: codex took longer than 600s. Try again.");
     }
 }

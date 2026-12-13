@@ -289,19 +289,26 @@ impl Shell {
     /// `fox` as the writer: its agent, model and instructions. A bot on an agent with no
     /// one-shot mode can't be one: the message names its agent and the ones to switch to.
     pub(in crate::shell) fn writer_for(&self, company: &std::path::Path, fox: &crate::data::FoxView) -> Result<Writer, String> {
-        let agent = self.agents.worker_agent(&fox.agent);
+        self.writer_on(company, fox, &self.agents.worker_agent(&fox.agent))
+    }
+
+    /// [`Self::writer_for`] on `agent` (a DM may pick another agent than the bot's own): the
+    /// same soul and instructions, that agent's one-shot call, and the bot's model only on its
+    /// own agent.
+    pub(in crate::shell) fn writer_on(&self, company: &std::path::Path, fox: &crate::data::FoxView, agent: &str) -> Result<Writer, String> {
         if agent.is_empty() {
             return Err(self.agents.no_agent());
         }
-        let spec = self.agents.spec(&agent).ok_or_else(|| format!("{} runs an agent Loomfox doesn't know.", fox.name))?;
+        let spec = self.agents.spec(agent).ok_or_else(|| format!("{} runs an agent Loomfox doesn't know.", fox.name))?;
         if spec.caps.one_shot == loomfox_core::agents::OneShot::None {
             return Err(hire::cant_write_as(&fox.name, &spec.name, &self.one_shot_agents()));
         }
+        let own = self.agents.worker_agent(&fox.agent) == agent;
         Ok(Writer {
             who: fox.name.clone(),
             caps: spec.caps,
             command: spec.command.clone(),
-            model: worker::model(company, &fox.id),
+            model: if own { worker::model(company, &fox.id) } else { String::new() },
             effort: String::new(),
             // Who it is first, then how it works: the same order its sessions get.
             system: worker::settings(company, &fox.id)

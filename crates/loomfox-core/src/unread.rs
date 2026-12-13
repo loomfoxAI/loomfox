@@ -103,7 +103,7 @@ mod tests {
         channel::append_to(&launch, &post).unwrap();
         // Fern's Direct reply, and her mail to you.
         crate::workflow_chat::say(&path, "fern", "how's it going?", &[]).unwrap();
-        crate::workflow_chat::answer_text(&path, "fern", "fine").unwrap();
+        crate::workflow_chat::answer_text(&path, "fern", "fine", None).unwrap();
         let message = Message {
             to: GOD,
             kind: crate::mail::Kind::Message,

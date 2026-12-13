@@ -316,6 +316,14 @@ pub fn model(company: &Path, id: &str) -> String {
         .unwrap_or_default()
 }
 
+/// The agent its tasks start with (an agent id; empty: the globe's default).
+pub fn agent(company: &Path, id: &str) -> String {
+    fox_dir(company, id)
+        .ok()
+        .and_then(|dir| table(&dir.join("fox.toml")).get("agent").and_then(|v| v.as_str()).map(|agent| agent.trim().to_string()))
+        .unwrap_or_default()
+}
+
 /// Writes the worker's instructions to its `AGENTS.md` (an empty text removes the file).
 pub fn set_instructions(company: &Path, id: &str, text: &str) -> Result<(), String> {
     let path = fox_dir(company, id)?.join("AGENTS.md");
@@ -1024,6 +1032,20 @@ mod tests {
         std::fs::create_dir_all(company.join("foxes")).unwrap();
         create_fox(&company, &NewFox { name: "fern".into(), role: "backend".into(), ..NewFox::default() }).unwrap();
         (dir, company)
+    }
+
+    /// The agent a bot is hired with changes only through its setter, and leaves the model alone.
+    #[test]
+    fn set_agent_writes_the_bots_agent_and_nothing_else() {
+        let (_dir, co) = company();
+        set_model(&co, "fern", "sonnet").unwrap();
+        assert_eq!(agent(&co, "fern"), "");
+        set_agent(&co, "fern", " codex ").unwrap();
+        assert_eq!(agent(&co, "fern"), "codex");
+        assert_eq!(model(&co, "fern"), "sonnet");
+        set_agent(&co, "fern", "claude").unwrap();
+        assert_eq!(agent(&co, "fern"), "claude");
+        assert!(set_agent(&co, "nobody", "codex").is_err());
     }
 
     #[test]

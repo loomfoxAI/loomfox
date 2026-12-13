@@ -54,7 +54,13 @@ impl Shell {
         let key = format!("dm-t{ix}");
         let face = self.bot_link(format!("dm-turn-face-{ix}"), &bot.id, LinkLook::Face, crate::shell::molecules::foxes::fox_avatar(&bot.name, bot.portrait.as_ref(), 24.0), cx);
         let name = self.bot_link(format!("dm-turn-name-{ix}"), &bot.id, LinkLook::Name, bot.name.clone(), cx);
-        let role = bot.role.as_deref().map(crate::shell::organisms::workflow_chat::role_label);
+        // The role, then which agent and model wrote it ("Engineer · Codex · Default"), so a
+        // switch in the model menu shows in the history.
+        let wrote = self.written_by_words(turn.agent.as_deref(), turn.model.as_deref());
+        let role = match (bot.role.as_deref().map(crate::shell::organisms::workflow_chat::role_label), wrote) {
+            (Some(role), Some(wrote)) if !role.is_empty() => Some(format!("{role} · {wrote}")),
+            (role, wrote) => wrote.or(role),
+        };
         let head = ai::message_head(face, name, role, at(turn).map(|when| clock(when, now)), &self.mono);
         let latest = !dm.turns[ix + 1..].iter().any(|later| !later.yours()) && dm.busy.is_none();
         let mut body = vec![ai::answer(div().flex().flex_col().gap_2().child(text).children(files).into_any_element())];

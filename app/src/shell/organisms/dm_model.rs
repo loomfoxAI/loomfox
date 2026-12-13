@@ -1,15 +1,20 @@
 //! The model and effort pills in a DM's composer, after hyuskui's Model Selector: each is a 32px
-//! outlined pill with its value and a chevron that opens a 192px menu of radio items. The models
-//! and efforts are the bot's own agent's (`loomfox_core::agents::Caps`); a choice is that DM's
-//! for its next turn and leaves the bot's saved model alone unless "Make default" is used.
+//! outlined pill with its value and a chevron that opens a menu of radio items. In a task's chat
+//! and a reply the models and efforts are the bot's own agent's (`loomfox_core::agents::Caps`).
+//! A DM's pill reads "Codex · Default" and its menu groups the models under each agent that can
+//! answer a DM (Claude Code, Codex): one not installed is greyed, never chosen. A choice is that
+//! DM's for its next turn and leaves the bot's saved agent and model alone unless "Use for Mira
+//! from now on" (in a DM) or "Make default" (elsewhere) is used.
 
 use gpui::{AnyElement, Context, IntoElement, SharedString, px};
 use loomfox_core::agents::Caps;
 use loomfox_core::worker;
+use loomfox_core::workflow_chat::WrittenBy;
 
 use crate::data::FoxView;
 use crate::shell::Shell;
 use crate::shell::pages::onboarding::probed;
+use crate::ui_state::OtherAgent;
 use crate::tokens::theme::Theme;
 use crate::ui::dropdown_menu::{DropdownMenu, MenuItem};
 use crate::ui::popover::Side;
@@ -74,6 +79,115 @@ pub(in crate::shell) fn effective_model(saved: &str, pick: &Pick) -> String {
     pick.model.clone().unwrap_or_else(|| saved.to_string())
 }
 
+/// What a DM's next turn runs on: an agent id, its model and effort (`""`: the agent's own).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(in crate::shell) struct DmChoice {
+    pub agent: String,
+    pub model: String,
+    pub effort: String,
+}
+
+/// The DM's choice: another agent when one was picked there, else the bot's own agent (`own`)
+/// with the model and effort its boxes share (`saved`: the bot's model).
+pub(in crate::shell) fn dm_choice(own: &str, saved: &str, pick: &Pick) -> DmChoice {
+    match pick.other.as_ref().filter(|other| other.agent != own) {
+        Some(other) => DmChoice { agent: other.agent.clone(), model: other.model.clone(), effort: other.effort.clone() },
+        None => DmChoice { agent: own.to_string(), model: effective_model(saved, pick), effort: pick.effort.clone().unwrap_or_default() },
+    }
+}
+
+/// Model `model` of `agent`, chosen in the DM. The bot's own agent's model is the one its task
+/// chat and replies share; another agent's is the DM's alone, starting at that agent's default
+/// effort (a level one agent takes may mean nothing to another).
+fn choose_in_dm(pick: &mut Pick, own: &str, agent: &str, model: String) {
+    if agent == own {
+        pick.other = None;
+        pick.model = Some(model);
+        return;
+    }
+    let effort = pick.other.as_ref().filter(|other| other.agent == agent).map(|other| other.effort.clone()).unwrap_or_default();
+    pick.other = Some(OtherAgent { agent: agent.to_string(), model, effort });
+}
+
+/// Effort `effort`, chosen in the DM, for the agent it is on.
+fn choose_effort_in_dm(pick: &mut Pick, own: &str, effort: String) {
+    match pick.other.as_mut().filter(|other| other.agent != own) {
+        Some(other) => other.effort = effort,
+        None => pick.effort = Some(effort),
+    }
+}
+
+/// "Use for Mira from now on": the agent and model this DM is using become the bot's own (its
+/// tasks start with them), and the DM's choice is dropped, being the bot's now. On its own agent
+/// it is "Make default".
+fn use_from_now_on(company: &std::path::Path, fox: &str, own: &str, pick: &mut Pick) -> Result<(), String> {
+    let choice = dm_choice(own, &worker::model(company, fox), pick);
+    if choice.agent == own {
+        return make_default(company, fox, pick);
+    }
+    // The agent first, then its model, as the bot page saves them.
+    worker::set_agent(company, fox, &choice.agent)?;
+    worker::set_model(company, fox, &choice.model)?;
+    pick.other = None;
+    pick.model = None;
+    pick.effort = (!choice.effort.is_empty()).then_some(choice.effort);
+    Ok(())
+}
+
+/// Why an agent in the DM's menu can't be chosen: not on this machine.
+pub(in crate::shell) const NOT_INSTALLED: &str = "Not installed";
+/// Why an installed agent can't be chosen: it has no one-shot mode, which a DM answer is.
+pub(in crate::shell) const NO_DMS: &str = "Can't answer DMs";
+
+/// An agent in the DM's menu: its id, name and capabilities, and why it can't be chosen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::shell) struct AgentRow {
+    pub id: String,
+    pub name: String,
+    pub caps: &'static Caps,
+    pub why: Option<&'static str>,
+}
+
+/// The agents a DM may pick, in catalog order: every agent that answers one-shot calls, greyed
+/// when it isn't installed; an installed one that can't, greyed; the bot's own always. Modes of
+/// another agent (Claude Agent Teams) and Devin cloud fold away. `installed`: None while
+/// detection hasn't finished (nothing is greyed for it then).
+pub(in crate::shell) fn agent_rows(specs: &[loomfox_agents::catalog::AgentSpec], installed: impl Fn(&loomfox_agents::catalog::AgentSpec) -> Option<bool>, own: &str) -> Vec<AgentRow> {
+    specs
+        .iter()
+        .filter_map(|spec| {
+            let mine = spec.id == own;
+            if !mine && (!spec.enabled || spec.variant_of.is_some() || spec.id == loomfox_agents::catalog::DEVIN_CLOUD) {
+                return None;
+            }
+            let answers = spec.caps.one_shot != loomfox_core::agents::OneShot::None;
+            let found = installed(spec);
+            // An agent that can't answer a DM shows only when it is here (or the bot's own).
+            if !answers && !mine && found != Some(true) {
+                return None;
+            }
+            let why = match found {
+                Some(false) => Some(NOT_INSTALLED),
+                _ if !answers => Some(NO_DMS),
+                _ => None,
+            };
+            Some(AgentRow { id: spec.id.clone(), name: spec.name.clone(), caps: spec.caps, why })
+        })
+        .collect()
+}
+
+/// The models a DM lists under an agent: [`model_choices`] (with the bot's saved model on its
+/// own agent), or only its default when it can't be given one.
+pub(in crate::shell) fn dm_models(caps: &Caps, saved: &str) -> Vec<(String, String)> {
+    let choices = model_choices(caps, saved);
+    if choices.is_empty() { vec![(String::new(), "Default".into())] } else { choices }
+}
+
+/// "Default", or the model's label from its agent's list.
+pub(in crate::shell) fn model_words(caps: &Caps, model: &str) -> String {
+    if model.is_empty() { "Default".into() } else { label_of(&dm_models(caps, model), model) }
+}
+
 /// Remembers an edit to the choice of conversation `key`.
 fn remember(picks: &mut std::collections::BTreeMap<String, Pick>, key: &str, edit: impl FnOnce(&mut Pick)) {
     edit(picks.entry(key.to_string()).or_default());
@@ -103,17 +217,121 @@ impl Shell {
         self.pick_of(&self.direct.fox)
     }
 
-    /// The writer for this DM's next turn, with its model and effort as chosen.
-    pub(in crate::shell) fn dm_chosen(&self, mut writer: crate::shell::pages::hire_page::Writer) -> crate::shell::pages::hire_page::Writer {
-        let pick = self.dm_pick();
-        writer.model = effective_model(&writer.model, &pick);
-        writer.effort = pick.effort.unwrap_or_default();
-        writer
+    /// What `fox`'s DM runs its next turn on.
+    pub(in crate::shell) fn dm_choice_of(&self, company: &std::path::Path, fox: &FoxView) -> DmChoice {
+        dm_choice(&self.agents.worker_agent(&fox.agent), &worker::model(company, &fox.id), &self.pick_of(&fox.id))
+    }
+
+    /// The writer for `fox`'s DM's next turn: the agent chosen there with its model and effort,
+    /// the bot's own soul and instructions, and which agent and model the answer is from.
+    pub(in crate::shell) fn dm_writer(&self, company: &std::path::Path, fox: &FoxView) -> Result<(crate::shell::pages::hire_page::Writer, WrittenBy), String> {
+        let choice = self.dm_choice_of(company, fox);
+        if let Some(spec) = self.agents.spec(&choice.agent).filter(|spec| self.agents.detected && self.agents.location(spec).is_none()) {
+            return Err(format!("{} isn't installed on this computer. Pick another agent from the model menu, or install it in Settings › Agents.", spec.name));
+        }
+        let mut writer = self.writer_on(company, fox, &choice.agent)?;
+        writer.model = choice.model.clone();
+        writer.effort = choice.effort;
+        Ok((writer, WrittenBy { agent: choice.agent, model: choice.model }))
+    }
+
+    /// "Codex · Default" for an answer's header: the agent and model that wrote it. None for an
+    /// answer from before Loomfox kept them.
+    pub(in crate::shell) fn written_by_words(&self, agent: Option<&str>, model: Option<&str>) -> Option<String> {
+        let agent = agent.filter(|agent| !agent.is_empty())?;
+        let model = model.unwrap_or_default();
+        let words = match self.agents.spec(agent) {
+            Some(spec) => format!("{} · {}", spec.name, model_words(spec.caps, model)),
+            None => format!("{agent} · {}", if model.is_empty() { "Default" } else { model }),
+        };
+        Some(words)
     }
 
     fn bot_choose(&mut self, fox: &str, edit: impl FnOnce(&mut Pick), cx: &mut Context<Self>) {
         self.direct.menu = None;
         self.update_company_ui(|ui| remember(&mut ui.dm_picks, fox, edit), cx);
+    }
+
+    /// "Use for Mira from now on" in `fox`'s DM: the agent and model chosen there become its own.
+    fn bot_use_from_now_on(&mut self, fox: &str, cx: &mut Context<Self>) {
+        let Some(company) = self.current_company() else { return };
+        let path = company.path.clone();
+        let own = company.profile(fox).map(|view| self.agents.worker_agent(&view.agent)).unwrap_or_default();
+        let mut pick = self.pick_of(fox);
+        match use_from_now_on(&path, fox, &own, &mut pick) {
+            Ok(()) => {
+                let fox = fox.to_string();
+                self.update_company_ui(|ui| remember(&mut ui.dm_picks, &fox, |kept| *kept = pick), cx);
+                // Its bot page and every view of it read the new agent.
+                self.co.bot.data.replace(None);
+                self.reload(cx);
+            },
+            Err(error) => self.direct.error = Some(error),
+        }
+        self.direct.menu = None;
+        cx.notify();
+    }
+
+    /// The DM's pills: "Claude Code · Default", its menu grouping the models under each agent
+    /// that can answer, the ones that can't greyed with why, and the effort pill when the chosen
+    /// agent has such a setting (its own levels).
+    fn dm_pickers(&self, fox: &FoxView, theme: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        const SURFACE: &str = "dm";
+        let Some(company) = self.current_company() else { return Vec::new() };
+        let own = self.agents.worker_agent(&fox.agent);
+        let saved = worker::model(&company.path, &fox.id);
+        let choice = self.dm_choice_of(&company.path, fox);
+        let detected = self.agents.detected;
+        let rows = agent_rows(&self.agents.specs, |spec| detected.then(|| self.agents.location(spec).is_some()), &own);
+        let Some(chosen) = rows.iter().find(|row| row.id == choice.agent).or_else(|| rows.iter().find(|row| row.id == own)).cloned() else { return Vec::new() };
+        let open = |which: Menu| self.direct.menu == Some((SURFACE, which));
+        let mut pills = Vec::new();
+
+        let shown = format!("{} · {}", chosen.name, model_words(chosen.caps, &choice.model));
+        let mut menu = self.pill_menu(SURFACE, (None, shown), open(Menu::Model), Menu::Model, theme, cx).width(px(256.0));
+        for (ix, row) in rows.iter().enumerate() {
+            if ix > 0 {
+                menu = menu.separator();
+            }
+            if let Some(why) = row.why {
+                menu = menu.item(MenuItem::new(row.name.clone()).shortcut(why).disabled(true));
+                continue;
+            }
+            menu = menu.label(row.name.clone());
+            let row_saved = if row.id == own { saved.as_str() } else { "" };
+            for (value, label) in dm_models(row.caps, row_saved) {
+                let selected = row.id == choice.agent && value == choice.model;
+                let (id, agent, own) = (fox.id.clone(), row.id.clone(), own.clone());
+                menu = menu.item(MenuItem::new(label).radio(selected).on_select(cx.listener(move |this, _, _, cx| {
+                    let (value, agent, own) = (value.clone(), agent.clone(), own.clone());
+                    this.bot_choose(&id, move |pick| choose_in_dm(pick, &own, &agent, value), cx);
+                })));
+            }
+        }
+        if choice.agent != own || choice.model != saved {
+            let id = fox.id.clone();
+            menu = menu.separator().item(MenuItem::new(format!("Use for {} from now on", fox.name)).on_select(cx.listener(
+                move |this, _, _, cx| this.bot_use_from_now_on(&id, cx),
+            )));
+        }
+        pills.push(probed(format!("{SURFACE}-model"), menu.into_any_element()));
+
+        let efforts = effort_choices(chosen.caps);
+        if !efforts.is_empty() {
+            let current = choice.effort.clone();
+            let shown = if current.is_empty() { "Default".to_string() } else { label_of(&efforts, &current) };
+            let mut menu = self.pill_menu(SURFACE, (Some("Effort"), shown), open(Menu::Effort), Menu::Effort, theme, cx).label("Effort").separator();
+            for (value, label) in efforts {
+                let selected = value == current;
+                let (id, own) = (fox.id.clone(), own.clone());
+                menu = menu.item(MenuItem::new(label).radio(selected).on_select(cx.listener(move |this, _, _, cx| {
+                    let (value, own) = (value.clone(), own.clone());
+                    this.bot_choose(&id, move |pick| choose_effort_in_dm(pick, &own, value), cx);
+                })));
+            }
+            pills.push(probed(format!("{SURFACE}-effort"), menu.into_any_element()));
+        }
+        pills
     }
 
     /// Writes the model `fox`'s boxes are using as its own, and drops the choice (it is the bot's now).
@@ -152,7 +370,12 @@ impl Shell {
 
     /// The pills for `fox`'s composer in box `surface` (`dm`, `tp`, `rp`): the model (hidden when
     /// its agent can't be given one) and the effort (hidden when its agent has no such setting).
+    /// A DM's box picks the agent too ([`Self::dm_pickers`]); a task's chat and a reply run on
+    /// their session's agent, so theirs pick only its model and effort.
     pub(in crate::shell) fn bot_pickers(&self, fox: &FoxView, surface: &'static str, theme: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        if surface == "dm" {
+            return self.dm_pickers(fox, theme, cx);
+        }
         let Some(company) = self.current_company() else { return Vec::new() };
         let agent = self.agents.worker_agent(&fox.agent);
         let Some(spec) = self.agents.spec(&agent) else { return Vec::new() };
@@ -252,7 +475,7 @@ mod tests {
     /// The choice becomes `--model X` (and `--effort`) on the next launch; unchosen is the bot's own.
     #[test]
     fn the_choice_becomes_flags_on_the_next_launch() {
-        let pick = Pick { model: Some("haiku".into()), effort: Some("high".into()) };
+        let pick = Pick { model: Some("haiku".into()), effort: Some("high".into()), other: None };
         let model = effective_model("opus", &pick);
         let mut args = loomfox_core::hire::one_shot_args(&CLAUDE, &model, "").unwrap();
         args.extend(loomfox_core::hire::effort_args(&CLAUDE, pick.effort.as_deref().unwrap_or_default()));
@@ -260,14 +483,14 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["--effort", "high"]));
         assert_eq!(effective_model("opus", &Pick::default()), "opus");
         // "Default" is a choice too: the agent's own, not the bot's.
-        assert_eq!(effective_model("opus", &Pick { model: Some(String::new()), effort: None }), "");
+        assert_eq!(effective_model("opus", &Pick { model: Some(String::new()), effort: None, other: None }), "");
     }
 
     /// A run woken by a message starts with the chosen model and effort, last on the line.
     #[test]
     fn a_woken_run_starts_with_the_chosen_model_and_effort() {
         let mut spec = loomfox_agents::catalog::agents(&Default::default()).into_iter().find(|spec| spec.id == "claude").unwrap();
-        apply_pick(&mut spec, &Pick { model: Some("haiku".into()), effort: Some("high".into()) });
+        apply_pick(&mut spec, &Pick { model: Some("haiku".into()), effort: Some("high".into()), other: None });
         assert!(spec.args.windows(2).any(|w| w == ["--model", "haiku"]));
         assert!(spec.args.windows(2).any(|w| w == ["--effort", "high"]));
         let mut plain = loomfox_agents::catalog::agents(&Default::default()).into_iter().find(|spec| spec.id == "claude").unwrap();
@@ -282,7 +505,7 @@ mod tests {
         let mut picks = std::collections::BTreeMap::new();
         remember(&mut picks, "wren", |pick| pick.model = Some("haiku".into()));
         remember(&mut picks, "wren", |pick| pick.effort = Some("low".into()));
-        assert_eq!(picks["wren"], Pick { model: Some("haiku".into()), effort: Some("low".into()) });
+        assert_eq!(picks["wren"], Pick { model: Some("haiku".into()), effort: Some("low".into()), other: None });
         assert!(!picks.contains_key("fern"));
     }
 
@@ -293,11 +516,11 @@ mod tests {
         let co = tmp.path();
         std::fs::create_dir_all(co.join("foxes/wren")).unwrap();
         std::fs::write(co.join("foxes/wren/fox.toml"), "name = \"Wren\"\nmodel = \"opus\"\n").unwrap();
-        let mut pick = Pick { model: Some("haiku".into()), effort: Some("high".into()) };
+        let mut pick = Pick { model: Some("haiku".into()), effort: Some("high".into()), other: None };
         assert_eq!(worker::model(co, "wren"), "opus");
         make_default(co, "wren", &mut pick).unwrap();
         assert_eq!(worker::model(co, "wren"), "haiku");
-        assert_eq!(pick, Pick { model: None, effort: Some("high".into()) });
+        assert_eq!(pick, Pick { model: None, effort: Some("high".into()), other: None });
     }
 
     /// The choice survives a restart: it is saved with the company's view state.
@@ -307,5 +530,147 @@ mod tests {
         remember(&mut ui.dm_picks, "wren", |pick| pick.model = Some("sonnet".into()));
         let again: crate::ui_state::CompanyUi = serde_json::from_str(&serde_json::to_string(&ui).unwrap()).unwrap();
         assert_eq!(again.dm_picks["wren"].model.as_deref(), Some("sonnet"));
+    }
+
+    fn spec(id: &str) -> loomfox_agents::catalog::AgentSpec {
+        loomfox_agents::catalog::agents(&Default::default()).into_iter().find(|spec| spec.id == id).unwrap()
+    }
+
+    fn ids(rows: &[AgentRow]) -> Vec<(&str, Option<&str>)> {
+        rows.iter().map(|row| (row.id.as_str(), row.why)).collect()
+    }
+
+    /// The DM lists the agents that answer one-shot calls; one not installed is greyed with why,
+    /// an installed one that can't answer is greyed too, and modes of another agent fold away.
+    #[test]
+    fn the_dm_lists_agents_that_can_answer_and_greys_the_rest() {
+        let specs = loomfox_agents::catalog::agents(&Default::default());
+        let here = |ids: &'static [&'static str]| move |spec: &loomfox_agents::catalog::AgentSpec| Some(ids.contains(&spec.id.as_str()));
+        let both = agent_rows(&specs, here(&["claude", "claude-teams", "codex"]), "claude");
+        assert_eq!(ids(&both), [("claude", None), ("codex", None)]);
+        let no_codex = agent_rows(&specs, here(&["claude", "claude-teams"]), "claude");
+        assert_eq!(ids(&no_codex), [("claude", None), ("codex", Some(NOT_INSTALLED))]);
+        let gemini = agent_rows(&specs, here(&["claude", "codex", "gemini"]), "claude");
+        assert_eq!(ids(&gemini), [("claude", None), ("codex", None), ("gemini", Some(NO_DMS))]);
+        // The bot's own agent always shows, even a mode of another or one that can't answer.
+        let teams = agent_rows(&specs, here(&["claude", "claude-teams", "codex"]), "claude-teams");
+        assert!(ids(&teams).contains(&("claude-teams", None)));
+        // Before detection finishes nothing is greyed as missing.
+        assert_eq!(ids(&agent_rows(&specs, |_| None, "claude")), [("claude", None), ("codex", None)]);
+        // An agent switched off in Settings › Agents isn't offered.
+        let mut off = specs.clone();
+        off.iter_mut().find(|spec| spec.id == "codex").unwrap().enabled = false;
+        assert_eq!(ids(&agent_rows(&off, here(&["claude", "codex"]), "claude")), [("claude", None)]);
+    }
+
+    /// A pick of another agent is the DM's alone: its model and effort, and the bot's own agent's
+    /// shared model untouched. Back on the bot's own agent, the shared choice is used again.
+    #[test]
+    fn another_agent_is_the_dms_choice_alone() {
+        let mut pick = Pick { model: Some("haiku".into()), effort: Some("high".into()), other: None };
+        assert_eq!(dm_choice("claude", "opus", &pick), DmChoice { agent: "claude".into(), model: "haiku".into(), effort: "high".into() });
+        choose_in_dm(&mut pick, "claude", "codex", String::new());
+        assert_eq!(dm_choice("claude", "opus", &pick), DmChoice { agent: "codex".into(), model: String::new(), effort: String::new() });
+        // A task's chat and a reply still read the shared model and effort only.
+        assert_eq!(effective_model("opus", &pick), "haiku");
+        let mut woken = spec("claude");
+        apply_pick(&mut woken, &pick);
+        assert!(woken.args.windows(2).any(|w| w == ["--model", "haiku"]));
+        choose_effort_in_dm(&mut pick, "claude", "low".into());
+        assert_eq!(pick.other.as_ref().unwrap().effort, "low");
+        assert_eq!(pick.effort.as_deref(), Some("high"));
+        choose_in_dm(&mut pick, "claude", "claude", "sonnet".into());
+        assert_eq!(pick.other, None);
+        assert_eq!(dm_choice("claude", "opus", &pick), DmChoice { agent: "claude".into(), model: "sonnet".into(), effort: "high".into() });
+    }
+
+    /// The pick survives a restart with the company's view state, the other agent included.
+    #[test]
+    fn the_agent_pick_is_saved_with_the_company_state() {
+        let mut ui = crate::ui_state::CompanyUi::default();
+        remember(&mut ui.dm_picks, "mira", |pick| choose_in_dm(pick, "claude", "codex", String::new()));
+        let again: crate::ui_state::CompanyUi = serde_json::from_str(&serde_json::to_string(&ui).unwrap()).unwrap();
+        assert_eq!(dm_choice("claude", "", &again.dm_picks["mira"]).agent, "codex");
+        // A pick saved before agents could be picked still reads.
+        let old: crate::ui_state::CompanyUi = serde_json::from_str(r#"{"dm_picks":{"mira":{"model":"haiku","effort":null}}}"#).unwrap();
+        assert_eq!(old.dm_picks["mira"].other, None);
+    }
+
+    /// Picking Codex leaves the bot hired on Claude Code; only "Use for Mira from now on" changes
+    /// its agent (and model), and drops the DM's choice.
+    #[test]
+    fn only_use_from_now_on_changes_the_bots_agent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let co = tmp.path();
+        std::fs::create_dir_all(co.join("foxes/mira")).unwrap();
+        std::fs::write(co.join("foxes/mira/fox.toml"), "name = \"Mira\"\nagent = \"claude\"\nmodel = \"opus\"\n").unwrap();
+        let mut pick = Pick::default();
+        choose_in_dm(&mut pick, "claude", "codex", String::new());
+        assert_eq!((worker::agent(co, "mira"), worker::model(co, "mira")), ("claude".to_string(), "opus".to_string()));
+        use_from_now_on(co, "mira", "claude", &mut pick).unwrap();
+        assert_eq!((worker::agent(co, "mira"), worker::model(co, "mira")), ("codex".to_string(), String::new()));
+        assert_eq!(pick, Pick::default());
+        // On its own agent it is Make default: the model only.
+        let mut pick = Pick { model: Some("gpt-x".into()), ..Pick::default() };
+        use_from_now_on(co, "mira", "codex", &mut pick).unwrap();
+        assert_eq!((worker::agent(co, "mira"), worker::model(co, "mira")), ("codex".to_string(), "gpt-x".to_string()));
+    }
+
+    /// The effort pill follows the chosen agent: Claude Code's levels, none for Codex.
+    #[test]
+    fn the_effort_pill_follows_the_chosen_agent() {
+        let specs = loomfox_agents::catalog::agents(&Default::default());
+        let rows = agent_rows(&specs, |_| Some(true), "claude");
+        let caps_of = |id: &str| rows.iter().find(|row| row.id == id).unwrap().caps;
+        assert_eq!(values(&effort_choices(caps_of("claude"))), ["", "low", "medium", "high", "xhigh", "max"]);
+        assert!(effort_choices(caps_of("codex")).is_empty());
+        assert_eq!(values(&dm_models(caps_of("codex"), "")), [""]);
+        assert_eq!(model_words(caps_of("codex"), ""), "Default");
+        assert_eq!(model_words(caps_of("claude"), "haiku"), label_of(&model_choices(&CLAUDE, ""), "haiku"));
+    }
+
+    /// The next DM answer runs on the chosen agent's one-shot call, read-only, the attachments'
+    /// private folder granted to each: Claude Code its Read tool there, Codex its read-only sandbox.
+    #[test]
+    fn each_agent_gets_its_own_one_shot_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = loomfox_core::platform::real_path(dir.path()).unwrap();
+        let claude = loomfox_core::hire::one_shot_args_reading(&CLAUDE, "haiku", "Be Mira.", Some(&files)).unwrap();
+        assert!(claude.windows(2).any(|w| w == ["--model", "haiku"]));
+        assert!(claude.windows(2).any(|w| w[0] == "--add-dir" && std::path::Path::new(&w[1]) == files));
+        let codex = loomfox_core::hire::one_shot_args_reading(&CODEX, "", "Be Mira.", Some(&files)).unwrap();
+        assert_eq!(codex[..6], ["exec", "--ephemeral", "--skip-git-repo-check", "--ignore-user-config", "-s", "read-only"]);
+        assert!(!codex.iter().any(|arg| arg == "--model"));
+        // Codex has no flag for the soul: it comes first in the prompt.
+        assert!(loomfox_core::hire::full_prompt(&CODEX, "Be Mira.", "hi").starts_with("<instructions>\nBe Mira."));
+        assert!(loomfox_core::hire::effort_args(&CODEX, "high").is_empty());
+    }
+
+    /// With stub agents (no real Claude Code or Codex): the call the DM makes reaches the chosen
+    /// agent's program with its own flags, and the prompt on stdin.
+    #[cfg(unix)]
+    #[test]
+    fn a_dm_answer_runs_the_chosen_agents_program() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["claude", "codex"] {
+            let stub = dir.path().join(name);
+            std::fs::write(&stub, format!("#!/bin/sh\necho {name} \"$@\"\ncat\n")).unwrap();
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let scratch = dir.path().join("scratch");
+        let path = format!("{}:/usr/bin:/bin", dir.path().display());
+        let timeout = std::time::Duration::from_secs(10);
+        for (caps, name, model) in [(&CLAUDE, "claude", "haiku"), (&CODEX, "codex", "")] {
+            let args = loomfox_core::hire::one_shot_args_reading(caps, model, "Be Mira.", None).unwrap();
+            let prompt = loomfox_core::hire::full_prompt(caps, "Be Mira.", "How is it going?");
+            let out = loomfox_core::hire::run(&dir.path().join(name), &args, &prompt, &path, &scratch, timeout).unwrap();
+            assert!(out.starts_with(&format!("{name} ")), "{out}");
+            assert!(out.contains("How is it going?"), "{out}");
+            match name {
+                "codex" => assert!(out.contains("-s read-only") && out.contains("<instructions>"), "{out}"),
+                _ => assert!(out.contains("--model haiku") && out.contains("--append-system-prompt"), "{out}"),
+            }
+        }
     }
 }
