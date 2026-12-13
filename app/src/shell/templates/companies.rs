@@ -1487,7 +1487,11 @@ impl Shell {
             && item.kind == Kind::Access
         {
             match status {
-                Status::Approved => self.allow_folder(company, item, cx),
+                // The detail page shows the outcome on its own card: no toast over it.
+                Status::Approved => {
+                    let here = self.mode == crate::shell::COMPANIES_MODE && self.co.page == Page::Approval(n);
+                    self.allow_folder(company, item, !here, cx)
+                },
                 _ => {
                     self.co.error = loomfox_core::approval::access_not_now(&item).err();
                     self.reload(cx);
@@ -1536,8 +1540,9 @@ impl Shell {
 
     /// Allow on a folder-access item ([`crate::host::summon::allow_folder`]), off the UI thread:
     /// the bot may work in the folder, a session stopped at its agent's prompt ends, and the bot
-    /// wakes again for what it was called for. What came of it shows as a notice.
-    pub(in crate::shell) fn allow_folder(&mut self, company: std::path::PathBuf, item: loomfox_core::approval::Approval, cx: &mut Context<Self>) {
+    /// wakes again for what it was called for. What came of it is said in a toast, unless `say` is off
+    /// because the page already shows it.
+    pub(in crate::shell) fn allow_folder(&mut self, company: std::path::PathBuf, item: loomfox_core::approval::Approval, say: bool, cx: &mut Context<Self>) {
         let job = cx.background_executor().spawn(async move {
             let view = loomfox_core::Company::open(&company).ok_or("The company's folder is gone.")?;
             let globe = loomfox_core::worker::globe_of(&company).unwrap_or_default();
@@ -1564,7 +1569,8 @@ impl Shell {
             let result = job.await;
             let _ = this.update(cx, |this, cx| {
                 match result {
-                    Ok(said) => this.flash(said, cx),
+                    Ok(said) if say => this.flash(said, cx),
+                    Ok(_) => {},
                     Err(error) => this.co.error = Some(error),
                 }
                 this.reload(cx);

@@ -230,8 +230,8 @@ impl Shell {
         cx.notify();
     }
 
-    /// Says a one-line success at the bottom right, where notifications toast, for a few seconds:
-    /// nothing to close or OK, and above any toast already there.
+    /// Says a one-line success at the bottom left, over the sidebar's empty foot, for a few seconds:
+    /// nothing to close or OK, and clear of every page's own actions.
     pub(in crate::shell) fn flash(&mut self, text: String, cx: &mut Context<Self>) {
         self.bar.flash_seq += 1;
         let seq = self.bar.flash_seq;
@@ -290,9 +290,9 @@ impl Shell {
                         })),
                 ),
         );
-        // Above the notification toasts on screen (about 90px each), and the Code status bar.
-        let lift = 20.0 + if self.mode == CODE_MODE { 24.0 } else { 0.0 } + 90.0 * self.notify.toasts.list.len() as f32;
-        let row = div().absolute().right(px(20.0)).bottom(px(lift)).w(px(380.0)).child(card);
+        // Beside the company rail and above the Code status bar; notification toasts are at the right.
+        let lift = 16.0 + if self.mode == CODE_MODE { 28.0 } else { 0.0 };
+        let row = div().absolute().left(px(64.0)).bottom(px(lift)).w(px(236.0)).child(card);
         Some(gpui::deferred(row).with_priority(3).into_any_element())
     }
 
