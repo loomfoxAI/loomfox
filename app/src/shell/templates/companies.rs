@@ -695,6 +695,30 @@ impl Shell {
             .into_any_element()
     }
 
+    /// A page's title as the task page's trail: the company (opens its Home), then `last`, plain.
+    pub(in crate::shell) fn company_crumbs(&self, company: &CompanyView, last: String, theme: &Theme, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex()
+            .items_baseline()
+            .gap(px(6.0))
+            .min_w_0()
+            .text_base()
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(probed(
+                "page-crumb-company",
+                div()
+                    .id("page-crumb-company")
+                    .flex_none()
+                    .text_color(theme.muted_foreground)
+                    .cursor_pointer()
+                    .hover(|this| this.text_color(theme.foreground))
+                    .child(company.name.clone())
+                    .on_click(cx.listener(|this, _, _, cx| this.go(Page::Home, cx))),
+            ))
+            .child(div().flex_none().text_color(theme.muted_foreground).child("›"))
+            .child(div().min_w_0().truncate().child(last))
+    }
+
     pub(in crate::shell) fn go(&mut self, page: Page, cx: &mut Context<Self>) {
         // The tab asked for goes with the page; the bot shown keeps its own while it asks.
         let tab = self.co.worker_tab;
