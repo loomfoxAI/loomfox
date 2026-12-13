@@ -371,7 +371,7 @@ impl Shell {
                             .items_center()
                             .gap_2()
                             .child(icon(FOLDER).size(px(16.0)).text_color(theme.muted_foreground))
-                            .child(div().text_base().font_weight(FontWeight::SEMIBOLD).truncate().child(project.name.clone())),
+                            .child(self.company_crumbs(company, project.name.clone(), theme, cx)),
                     )
                     .when(!line.is_empty(), |this| {
                         this.child(div().text_size(px(12.5)).text_color(theme.muted_foreground).truncate().child(line))

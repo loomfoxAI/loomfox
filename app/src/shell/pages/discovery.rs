@@ -105,7 +105,7 @@ impl Shell {
                     .flex()
                     .items_baseline()
                     .gap_3()
-                    .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child("Discovery"))
+                    .child(self.company_crumbs(company, "Discovery".into(), theme, cx))
                     .child(div().truncate().text_xs().text_color(theme.muted_foreground).child(format!("Your first project · lead: {lead}"))),
             )
             .child(actions);
