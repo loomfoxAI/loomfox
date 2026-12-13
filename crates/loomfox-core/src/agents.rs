@@ -138,6 +138,10 @@ pub struct Caps {
     /// Models the bot page offers, as (value, label); `""` is the agent's own default. Empty with
     /// a [`Self::model_flag`]: the model is typed in.
     pub models: &'static [(&'static str, &'static str)],
+    /// How the agent is told its effort or reasoning level, and the levels it accepts (low to
+    /// high). Only what its own `--help` or docs say; none for an agent with no such setting.
+    pub effort: Effort,
+    pub efforts: &'static [&'static str],
     /// When a worker has no model of its own, `agents.toml`'s model for this agent (Settings ›
     /// Agents). For Codex, whose interactive CLI always reads the user's config.
     pub globe_model: bool,
@@ -168,6 +172,16 @@ pub struct Caps {
     /// <uuid>`), so it is known before it is needed. None: the id is the one the agent reports
     /// (Codex's `thread-id`), if it reports one.
     pub session_id_flag: Option<&'static str>,
+}
+
+/// How an agent takes its effort level.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Effort {
+    /// `{flag} <level>` (Claude Code's `--effort high`).
+    Flag(&'static str),
+    /// It has no such setting.
+    #[default]
+    None,
 }
 
 /// How an agent resumes a conversation by its id. Only what its own `--help` or docs say.
@@ -275,6 +289,9 @@ pub fn codex_home(home: &Path) -> PathBuf {
 pub const CLAUDE: Caps = Caps {
     model_flag: Some("--model"),
     models: &[("", "Default"), ("opus", "Opus"), ("sonnet", "Sonnet"), ("haiku", "Haiku")],
+    // `claude --help`: "--effort <level>  Effort level for the current session (low, medium, high, xhigh, max)".
+    effort: Effort::Flag("--effort"),
+    efforts: &["low", "medium", "high", "xhigh", "max"],
     globe_model: false,
     instructions: Instructions::AppendFlag("--append-system-prompt"),
     mcp: Mcp::ClaudeConfig,
@@ -296,6 +313,9 @@ pub const CLAUDE: Caps = Caps {
 pub const CODEX: Caps = Caps {
     model_flag: Some("-m"),
     models: &[],
+    // `codex exec --help` names `-c model_reasoning_effort` but lists no levels, so none is offered.
+    effort: Effort::None,
+    efforts: &[],
     globe_model: true,
     instructions: Instructions::CodexDeveloper,
     mcp: Mcp::CodexOverrides,
@@ -340,6 +360,8 @@ pub const DROID: Caps = Caps { resume: Resume::Flag("--resume"), ..NONE };
 pub const NONE: Caps = Caps {
     model_flag: None,
     models: &[],
+    effort: Effort::None,
+    efforts: &[],
     globe_model: false,
     instructions: Instructions::FirstPrompt,
     mcp: Mcp::None,

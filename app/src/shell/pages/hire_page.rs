@@ -164,6 +164,8 @@ pub(in crate::shell) struct Writer {
     pub caps: &'static loomfox_core::agents::Caps,
     pub command: String,
     pub model: String,
+    /// The effort or reasoning level to ask for (`""`: the agent's own).
+    pub effort: String,
     pub system: String,
 }
 
@@ -253,6 +255,7 @@ impl Shell {
             caps: spec.caps,
             command: spec.command.clone(),
             model: String::new(),
+            effort: String::new(),
             system: String::new(),
         })
     }
@@ -299,6 +302,7 @@ impl Shell {
             caps: spec.caps,
             command: spec.command.clone(),
             model: worker::model(company, &fox.id),
+            effort: String::new(),
             // Who it is first, then how it works: the same order its sessions get.
             system: worker::settings(company, &fox.id)
                 .map(|s| worker::system_prompt(&s.soul, &s.instructions, &[], &[], ""))
@@ -323,7 +327,8 @@ impl Shell {
         prompt: String,
         cx: &mut Context<Self>,
     ) -> Result<(String, gpui::Task<Result<String, String>>), String> {
-        let args = hire::one_shot_args(writer.caps, &writer.model, &writer.system)?;
+        let mut args = hire::one_shot_args(writer.caps, &writer.model, &writer.system)?;
+        args.extend(hire::effort_args(writer.caps, &writer.effort));
         let prompt = hire::full_prompt(writer.caps, &writer.system, &prompt);
         let scratch = hire::scratch_dir(&crate::ui_state::state_dir().unwrap_or_else(std::env::temp_dir));
         let command = writer.command.clone();
