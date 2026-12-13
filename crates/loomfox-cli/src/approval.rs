@@ -83,12 +83,17 @@ pub fn approval_json(here: &Here, item: &Approval) -> Value {
         "assignee": item.assignee,
         "told": item.told,
         "not_started": item.not_started,
-        "folder": item.folder.as_ref().map(|ask| json!({
+        "access": item.access.as_ref().map(|ask| json!({
+            "kind": ask.kind,
             "fox": ask.fox,
             "agent": ask.agent,
-            "path": ask.path,
+            "target": ask.target,
+            "place": ask.place,
+            "why": ask.why,
             "post": ask.post,
             "thread": ask.thread,
+            "project": ask.project,
+            "task": ask.task,
             "session": ask.session,
         })),
         "questions": item.questions.iter().map(|question| json!({
@@ -238,8 +243,8 @@ fn decided_word(status: Status) -> &'static str {
 fn decide(here: &Here, key: &str, status: Status, note: Option<String>) -> Result<Out> {
     refuse_agents("Only you can decide approvals.")?;
     let item = approval::get(&here.company.path, key)?;
-    if item.kind == approval::Kind::Folder {
-        return folder(here, &item, status);
+    if item.kind == approval::Kind::Access {
+        return access(here, &item, status);
     }
     let trash = loomfox_core::project::trash_dir();
     let decided = approval::decide(&here.company.path, &item, status, note.as_deref(), trash.as_deref())?;
@@ -282,10 +287,10 @@ fn decide(here: &Here, key: &str, status: Status, note: Option<String>) -> Resul
     Ok(Out::new(text, value))
 }
 
-/// A folder-access item: approve is Allow (the folder is granted and the bot woken again for
+/// An access request: approve is Allow (the folder is granted and the bot woken again for
 /// what it was called for), decline is Not now.
-fn folder(here: &Here, item: &approval::Approval, status: Status) -> Result<Out> {
-    let name = item.folder.as_ref().map(|ask| here.fox_name(&ask.fox)).unwrap_or_default();
+fn access(here: &Here, item: &approval::Approval, status: Status) -> Result<Out> {
+    let name = item.access.as_ref().map(|ask| here.fox_name(&ask.fox)).unwrap_or_default();
     match status {
         Status::Approved => {
             let dir = loomfox_host::dir();
@@ -303,10 +308,10 @@ fn folder(here: &Here, item: &approval::Approval, status: Status) -> Result<Out>
             Ok(Out::new(text, approval_json(here, &decided)))
         },
         Status::Declined => {
-            let decided = approval::folder_not_now(item)?;
-            Ok(Out::new(format!("Not now: #{} {}. {name} waits for folder access.", item.n, item.title), approval_json(here, &decided)))
+            let decided = approval::access_not_now(item)?;
+            Ok(Out::new(format!("Not now: #{} {}. {name} waits for access.", item.n, item.title), approval_json(here, &decided)))
         },
-        _ => Err("Folder access is answered with approve (Allow) or decline (Not now).".into()),
+        _ => Err("An access request is answered with approve (Allow) or decline (Not now).".into()),
     }
 }
 

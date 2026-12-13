@@ -145,6 +145,7 @@ fn start_work(
         channel: work.channel.as_deref(),
         thread: None,
         post: None,
+        claude_json,
     })
 }
 
@@ -172,6 +173,7 @@ fn start_wake(
         channel: wake.channel.as_deref(),
         thread: None,
         post: None,
+        claude_json,
     })
 }
 

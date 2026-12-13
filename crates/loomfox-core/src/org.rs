@@ -173,7 +173,7 @@ pub fn remove(company: &Company, id: &str, keep: bool, trash: Option<&Path>) -> 
     let target = into.join(crate::fox::unique_id(&base, &taken));
     std::fs::rename(&dir, &target).map_err(|error| format!("Could not move {} to {}: {error}", dir.display(), into.display()))?;
     removed.moved_to = target;
-    crate::approval::drop_folder_asks(&company.path, id);
+    crate::approval::drop_access_requests(&company.path, id);
     crate::activity::append(&company.path, &crate::activity::Event::new(crate::activity::verb::REMOVED).fox(Some(id)));
     Ok(removed)
 }

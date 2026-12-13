@@ -1810,9 +1810,9 @@ impl Shell {
         let open_ask = trust_stop
             .then(|| {
                 company.home.approvals.iter().find(|item| {
-                    item.kind == loomfox_core::approval::Kind::Folder
+                    item.kind == loomfox_core::approval::Kind::Access
                         && item.status != loomfox_core::approval::Status::Approved
-                        && item.folder.as_ref().is_some_and(|ask| ask.fox == fox_id)
+                        && item.access.as_ref().is_some_and(|ask| ask.fox == fox_id)
                 })
             })
             .flatten()
@@ -1824,8 +1824,8 @@ impl Shell {
                     .home
                     .approvals
                     .iter()
-                    .filter(|item| item.kind == loomfox_core::approval::Kind::Folder && item.status == loomfox_core::approval::Status::Approved)
-                    .filter(|item| item.folder.as_ref().is_some_and(|ask| ask.fox == fox_id))
+                    .filter(|item| item.kind == loomfox_core::approval::Kind::Access && item.status == loomfox_core::approval::Status::Approved)
+                    .filter(|item| item.access.as_ref().is_some_and(|ask| ask.fox == fox_id))
                     .filter_map(|item| item.decided_at.as_deref().and_then(loomfox_core::time::parse_rfc3339))
                     .max();
                 let allowed = company.profile(&fox_id).is_some_and(|fox| fox.trust_folders) || since.is_some();

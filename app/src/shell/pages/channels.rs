@@ -4845,10 +4845,10 @@ pub(in crate::shell) fn answers_line_in(company: &CompanyView, channel: &str, an
         .filter(|id| {
             company.profile(id).is_some_and(|fox| !fox.trust_folders)
                 && company.home.approvals.iter().any(|item| {
-                    item.kind == loomfox_core::approval::Kind::Folder
+                    item.kind == loomfox_core::approval::Kind::Access
                         && item.status != loomfox_core::approval::Status::Approved
                         && item.channel.as_deref() == Some(channel)
-                        && item.folder.as_ref().is_some_and(|ask| ask.fox == **id)
+                        && item.access.as_ref().is_some_and(|ask| ask.fox == **id)
                 })
         })
         .map(|id| company.profile(id).map(|fox| fox.name.clone()).unwrap_or_else(|| id.clone()))
