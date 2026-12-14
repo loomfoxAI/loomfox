@@ -1047,6 +1047,7 @@ impl Shell {
                     Kind::Browser => "Allow once",
                     Kind::Connector => "Connect",
                     Kind::Access => "Allow",
+                    Kind::Simulator => "Allow for this task",
                     _ => "Approve",
                 };
                 // A folder several bots wait on: all of them, as the item says.

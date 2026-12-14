@@ -13,6 +13,8 @@ use std::process::{Child, Stdio};
 
 use serde_json::Value;
 
+use crate::approval::{self, Approval, Kind, NewApproval, Scope, SimulatorAsk, Status};
+
 /// A simulator device, as `xcrun simctl list devices available -j` lists it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Device {
@@ -418,6 +420,215 @@ pub fn built_app(products: &Path) -> Option<PathBuf> {
         .map(|entry| entry.path)
 }
 
+/// Actions that ask the user every time, whatever was allowed for the task: erasing the
+/// simulator, changing its location, privacy or sign-in, and installing an app from anywhere
+/// but the bot's own worktree.
+pub const REASK: &[(&str, &str)] = &[
+    ("erase", "Erase the simulator"),
+    ("location", "Change the simulator's location"),
+    ("privacy", "Change the simulator's privacy settings"),
+    ("signin", "Sign in on the simulator"),
+    ("install-other", "Install an app from outside its worktree"),
+];
+
+pub fn reasks(action: &str) -> bool {
+    REASK.iter().any(|(key, _)| *key == action)
+}
+
+/// A simulator step a bot wants to take, for [`gate`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Request {
+    pub fox: String,
+    pub task: Option<String>,
+    pub project: Option<String>,
+    /// `use` for an ordinary step (boot, tap, type, screenshot, install from its worktree…),
+    /// or a [`REASK`] key.
+    pub action: String,
+    pub device: String,
+    pub udid: String,
+    /// What a re-asked step is about: "Install /tmp/Other.app".
+    pub detail: String,
+    /// The bot's reason, shown on the card.
+    pub why: String,
+}
+
+/// What [`gate`] decided.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Gate {
+    /// Go ahead; `approval` is the grant it used.
+    Go { approval: Option<u32> },
+    Waiting(Box<Approval>),
+    Refused(String),
+}
+
+/// Whether approved item `item` lets `request` go: a task grant covers every ordinary step in
+/// its task, never a re-asked one; a once grant covers one step, of its own action. An answer
+/// with no scope recorded (approved from Needs you, whose button says "Allow for this task")
+/// is a task grant for an ordinary step and a once grant for a re-asked one.
+pub fn grants(item: &Approval, request: &Request) -> bool {
+    let Some(ask) = item.simulator.as_ref() else { return false };
+    if item.kind != Kind::Simulator || item.status != Status::Approved || ask.fox != request.fox || item.task != request.task {
+        return false;
+    }
+    let scope = ask.scope.unwrap_or(if reasks(&ask.action) { Scope::Once } else { Scope::Task });
+    match scope {
+        Scope::Task => !reasks(&request.action) && !reasks(&ask.action),
+        Scope::Once => !ask.used && ask.action == request.action,
+    }
+}
+
+/// Decides one simulator step of `request.fox`. Your own sessions (`GOD`) go ahead. A bot's
+/// first step in a task asks you (one approval, "Allow for this task" or "Allow once"); a
+/// re-asked action asks every time. Without a grant it files an approval (or points at the one
+/// waiting); one you declined in the last day is refused rather than asked again.
+pub fn gate(company: &Path, request: &Request) -> Result<Gate, String> {
+    if request.fox == crate::fox::GOD {
+        return Ok(Gate::Go { approval: None });
+    }
+    let now = crate::time::now_secs();
+    let mine: Vec<Approval> = approval::list(company)
+        .into_iter()
+        .filter(|item| item.kind == Kind::Simulator && item.task == request.task)
+        .filter(|item| item.simulator.as_ref().is_some_and(|ask| ask.fox == request.fox))
+        .collect();
+    if let Some(item) = mine.iter().rev().find(|item| grants(item, request)) {
+        let once = item.simulator.as_ref().and_then(|ask| ask.scope).unwrap_or(Scope::Task) == Scope::Once
+            || item.simulator.as_ref().is_some_and(|ask| reasks(&ask.action));
+        if once {
+            approval::mark_simulator_used(item)?;
+        }
+        return Ok(Gate::Go { approval: Some(item.n) });
+    }
+    let same = |item: &Approval| {
+        let action = item.simulator.as_ref().map(|ask| ask.action.as_str()).unwrap_or_default();
+        if reasks(&request.action) { action == request.action } else { !reasks(action) }
+    };
+    if let Some(item) = mine.iter().rev().find(|item| item.waiting(now) && same(item)) {
+        return Ok(Gate::Waiting(Box::new(item.clone())));
+    }
+    let since = now.saturating_sub(crate::browser::DECLINED_SECS);
+    let declined = mine.iter().rev().find(|item| {
+        matches!(item.status, Status::Declined | Status::ChangesRequested)
+            && same(item)
+            && item.decided_at.as_deref().and_then(crate::time::parse_rfc3339).is_some_and(|at| at >= since)
+    });
+    if let Some(item) = declined {
+        return Ok(Gate::Refused(format!("The user didn't allow the simulator in approval #{}.", item.n)));
+    }
+    let device = if request.device.is_empty() { "a".to_string() } else { format!("the {}", request.device) };
+    let title = match REASK.iter().find(|(key, _)| *key == request.action) {
+        Some((_, words)) => words.to_string(),
+        None => format!("Use {device} simulator"),
+    };
+    let clean = |text: &str| text.chars().filter(|c| !c.is_control()).take(300).collect::<String>();
+    let made = approval::create(
+        company,
+        &NewApproval {
+            kind: Kind::Simulator,
+            title,
+            summary: clean(if request.detail.is_empty() { &request.why } else { &request.detail }),
+            on_approval: "The bot drives the simulator. Take over any time from its Mobile tab.".into(),
+            requested_by: request.fox.clone(),
+            project: request.project.clone(),
+            task: request.task.clone(),
+            simulator: Some(SimulatorAsk {
+                fox: request.fox.clone(),
+                device: request.device.clone(),
+                udid: request.udid.clone(),
+                action: request.action.clone(),
+                detail: clean(&request.detail),
+                why: clean(&request.why),
+                scope: None,
+                used: false,
+            }),
+            ..NewApproval::default()
+        },
+    )?;
+    Ok(Gate::Waiting(Box::new(made)))
+}
+
+/// Whether `app` is inside `worktree`, after resolving links and `..` in both: a bot installs
+/// from its own worktree without asking again.
+pub fn inside(worktree: &Path, app: &Path) -> bool {
+    match (std::fs::canonicalize(worktree), std::fs::canonicalize(app)) {
+        (Ok(worktree), Ok(app)) => app.starts_with(worktree),
+        _ => false,
+    }
+}
+
+/// Who drives a Mobile tab: you, a bot, or you after taking it over from a bot.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Control {
+    #[default]
+    You,
+    Bot(String),
+    TakenOver(String),
+}
+
+/// What a bot is told when you have taken the simulator over.
+pub fn took_over(name: &str) -> String {
+    format!("The user took over the simulator from {name}. Wait until they give it back, then run the step again.")
+}
+
+impl Control {
+    /// A bot's step starts: it drives, unless you took over from it.
+    pub fn bot_step(&mut self, name: &str) -> Result<(), String> {
+        match self {
+            Self::TakenOver(bot) => Err(took_over(bot)),
+            _ => {
+                *self = Self::Bot(name.to_string());
+                Ok(())
+            },
+        }
+    }
+
+    pub fn take_over(&mut self) {
+        if let Self::Bot(bot) = self {
+            *self = Self::TakenOver(std::mem::take(bot));
+        }
+    }
+
+    pub fn give_back(&mut self) {
+        if let Self::TakenOver(bot) = self {
+            *self = Self::Bot(std::mem::take(bot));
+        }
+    }
+
+    /// Your mouse and keyboard reach the device.
+    pub fn yours(&self) -> bool {
+        !matches!(self, Self::Bot(_))
+    }
+
+    /// The bot it is about, driving or taken over from.
+    pub fn bot(&self) -> Option<&str> {
+        match self {
+            Self::You => None,
+            Self::Bot(bot) | Self::TakenOver(bot) => Some(bot),
+        }
+    }
+}
+
+/// Where on the picture `shown` device point `point` is: [`to_device`] the other way, for the
+/// tag at a bot's last touch.
+pub fn from_device(point: (f32, f32), shown: Rect, screen: Screen, turned: Orientation) -> (f32, f32) {
+    let (pu, pv) = (point.0 / screen.width.max(1.0), point.1 / screen.height.max(1.0));
+    let (u, v) = match turned {
+        Orientation::Portrait => (pu, pv),
+        Orientation::Right => (1.0 - pv, pu),
+        Orientation::UpsideDown => (1.0 - pu, 1.0 - pv),
+        Orientation::Left => (pv, 1.0 - pu),
+    };
+    (shown.x + u * shown.width, shown.y + v * shown.height)
+}
+
+/// The accessibility label `idb ui describe-point --json` gives for what is under a point.
+pub fn parse_described_label(json: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(json).ok()?;
+    ["AXLabel", "AXValue", "title"]
+        .iter()
+        .find_map(|key| value.get(*key).and_then(Value::as_str).map(str::trim).filter(|text| !text.is_empty()).map(String::from))
+}
+
 /// Something running that stops when asked or dropped: a log stream, a recording.
 pub trait Running: Send {
     fn stop(&mut self);
@@ -443,6 +654,8 @@ pub trait Backend: Send + Sync {
     /// The screen in points, from idb.
     fn screen(&self, udid: &str) -> Option<Screen>;
     fn input(&self, udid: &str, input: &Input) -> Result<(), String>;
+    /// What is under a device point, in words (its accessibility label), from idb.
+    fn describe_point(&self, udid: &str, point: (f32, f32)) -> Option<String>;
     /// Turns the device a quarter clockwise.
     fn rotate(&self, udid: &str) -> Result<(), String>;
     /// Records the screen to `path` until stopped.
@@ -606,6 +819,12 @@ impl Backend for Xcrun {
         self.idb(&idb_args(udid, input)).map(|_| ())
     }
 
+    fn describe_point(&self, udid: &str, point: (f32, f32)) -> Option<String> {
+        let (x, y) = (format!("{}", point.0.round() as i64), format!("{}", point.1.round() as i64));
+        let out = self.idb(&["ui".into(), "describe-point".into(), "--json".into(), "--udid".into(), udid.into(), x, y]).ok()?;
+        parse_described_label(&String::from_utf8_lossy(&out))
+    }
+
     fn rotate(&self, udid: &str) -> Result<(), String> {
         // Neither simctl nor idb turns a device: the Simulator app's Device › Rotate Right does,
         // for the device it shows. It needs Loomfox allowed under Accessibility.
@@ -695,6 +914,8 @@ pub struct Fake {
     pub log_lines: Vec<String>,
     /// The screen, as PNG bytes.
     pub frame: Option<Vec<u8>>,
+    /// What `describe_point` says is under any point.
+    pub label: Option<String>,
     /// What was asked, in order: "boot A", "input A Tap…".
     pub calls: std::sync::Mutex<Vec<String>>,
 }
@@ -771,6 +992,10 @@ impl Backend for Fake {
         }
         self.note(format!("input {udid} {input:?}"));
         Ok(())
+    }
+
+    fn describe_point(&self, _udid: &str, _point: (f32, f32)) -> Option<String> {
+        self.label.clone()
     }
 
     fn rotate(&self, udid: &str) -> Result<(), String> {
@@ -972,5 +1197,139 @@ mod tests {
         let fake = Fake { idb: true, ..Fake::default() };
         fake.input("U", &Input::Button(Button::Home)).unwrap();
         assert_eq!(fake.calls(), ["input U Button(Home)"]);
+    }
+
+    fn approve(company: &Path, n: u32, scope: Option<Scope>) {
+        let item = approval::get(company, &n.to_string()).unwrap();
+        if let Some(scope) = scope {
+            approval::set_simulator_scope(&item, scope).unwrap();
+        }
+        approval::decide(company, &approval::get(company, &n.to_string()).unwrap(), Status::Approved, None, None).unwrap();
+    }
+
+    fn step(action: &str, task: &str) -> Request {
+        Request {
+            fox: "fern".into(),
+            task: Some(task.into()),
+            action: action.into(),
+            device: "iPhone 16 Pro".into(),
+            why: "Check the booking flow on a phone.".into(),
+            ..Request::default()
+        }
+    }
+
+    fn waiting(gate: Gate) -> u32 {
+        match gate {
+            Gate::Waiting(item) => item.n,
+            other => panic!("expected an approval, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn allow_for_this_task_covers_the_task_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let company = dir.path();
+        let n = waiting(gate(company, &step("use", "3")).unwrap());
+        let item = approval::get(company, &n.to_string()).unwrap();
+        assert_eq!((item.kind, item.title.as_str()), (Kind::Simulator, "Use the iPhone 16 Pro simulator"));
+        assert_eq!(item.simulator.as_ref().map(|ask| ask.why.as_str()), Some("Check the booking flow on a phone."));
+        // Asking again points at the same approval.
+        assert_eq!(waiting(gate(company, &step("use", "3")).unwrap()), n);
+        approve(company, n, Some(Scope::Task));
+        for _ in 0..3 {
+            assert_eq!(gate(company, &step("use", "3")).unwrap(), Gate::Go { approval: Some(n) });
+        }
+        // Another task asks again; so does every re-asked action in this one.
+        assert_ne!(waiting(gate(company, &step("use", "4")).unwrap()), n);
+        for (action, words) in REASK {
+            let asked = waiting(gate(company, &step(action, "3")).unwrap());
+            assert_eq!(approval::get(company, &asked.to_string()).unwrap().title, *words);
+        }
+        // Another bot has no grant.
+        let rae = Request { fox: "rae".into(), ..step("use", "3") };
+        assert!(matches!(gate(company, &rae).unwrap(), Gate::Waiting(_)));
+    }
+
+    #[test]
+    fn allow_once_is_one_step_and_reasked_actions_ask_every_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let company = dir.path();
+        let n = waiting(gate(company, &step("use", "3")).unwrap());
+        approve(company, n, Some(Scope::Once));
+        assert_eq!(gate(company, &step("use", "3")).unwrap(), Gate::Go { approval: Some(n) });
+        let again = waiting(gate(company, &step("use", "3")).unwrap());
+        assert_ne!(again, n, "a once grant is spent");
+        // A re-asked action approved from Needs you (no scope) is still one step.
+        let erase = waiting(gate(company, &step("erase", "3")).unwrap());
+        approve(company, erase, None);
+        assert_eq!(gate(company, &step("erase", "3")).unwrap(), Gate::Go { approval: Some(erase) });
+        assert!(matches!(gate(company, &step("erase", "3")).unwrap(), Gate::Waiting(_)));
+        // Even "for this task" on a re-asked action doesn't make it a task grant.
+        let install = waiting(gate(company, &step("install-other", "3")).unwrap());
+        approve(company, install, Some(Scope::Task));
+        assert!(matches!(gate(company, &step("use", "3")).unwrap(), Gate::Waiting(_)));
+    }
+
+    #[test]
+    fn a_declined_ask_is_refused_for_a_day_and_your_sessions_never_ask() {
+        let dir = tempfile::tempdir().unwrap();
+        let company = dir.path();
+        let n = waiting(gate(company, &step("use", "3")).unwrap());
+        approval::decide(company, &approval::get(company, &n.to_string()).unwrap(), Status::Declined, None, None).unwrap();
+        assert!(matches!(gate(company, &step("use", "3")).unwrap(), Gate::Refused(_)));
+        let you = Request { fox: crate::fox::GOD.into(), ..step("erase", "3") };
+        assert_eq!(gate(company, &you).unwrap(), Gate::Go { approval: None });
+    }
+
+    #[test]
+    fn take_over_pauses_the_bot_until_given_back() {
+        let mut control = Control::default();
+        assert!(control.yours());
+        control.bot_step("Fern").unwrap();
+        assert_eq!(control, Control::Bot("Fern".into()));
+        assert!(!control.yours(), "your input is paused while Fern drives");
+        control.take_over();
+        assert!(control.yours());
+        assert_eq!(control.bot_step("Fern"), Err(took_over("Fern")));
+        assert_eq!(control.bot(), Some("Fern"));
+        control.give_back();
+        assert_eq!(control, Control::Bot("Fern".into()));
+        control.bot_step("Fern").unwrap();
+        // Taking over from nobody does nothing.
+        let mut idle = Control::You;
+        idle.take_over();
+        idle.give_back();
+        assert_eq!(idle, Control::You);
+    }
+
+    #[test]
+    fn installs_only_from_inside_the_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = dir.path().join("work");
+        std::fs::create_dir_all(worktree.join("build/App.app")).unwrap();
+        std::fs::create_dir_all(dir.path().join("Other.app")).unwrap();
+        assert!(inside(&worktree, &worktree.join("build/App.app")));
+        assert!(!inside(&worktree, &worktree.join("../Other.app")), "`..` leaves the worktree");
+        assert!(!inside(&worktree, &dir.path().join("Other.app")));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.path().join("Other.app"), worktree.join("Linked.app")).unwrap();
+            assert!(!inside(&worktree, &worktree.join("Linked.app")), "a link out of the worktree");
+        }
+        assert!(!inside(&worktree, &worktree.join("missing.app")));
+    }
+
+    #[test]
+    fn a_device_point_maps_back_onto_the_picture() {
+        let screen = Screen { width: 400.0, height: 800.0, scale: 2.0 };
+        let shown = Rect { x: 10.0, y: 20.0, width: 800.0, height: 400.0 };
+        for turned in [Orientation::Right, Orientation::Left] {
+            let at = from_device((100.0, 300.0), shown, screen, turned);
+            assert_eq!(to_device(at, shown, screen, turned), Some((100.0, 300.0)));
+        }
+        let tall = Rect { x: 0.0, y: 0.0, width: 200.0, height: 400.0 };
+        assert_eq!(from_device((200.0, 400.0), tall, screen, Orientation::Portrait), (100.0, 200.0));
+        assert_eq!(parse_described_label(r#"{"AXLabel":"10:30","type":"Button"}"#).as_deref(), Some("10:30"));
+        assert_eq!(parse_described_label(r#"{"AXLabel":"","AXValue":null}"#), None);
     }
 }

@@ -660,6 +660,7 @@ impl Shell {
         }
         self.enforce_budgets(cx);
         self.sync_browser_asks(cx);
+        self.sync_simulator_asks(cx);
         // The page you are on in Companies is read as things arrive; counting begins on the
         // first load.
         let page = (self.mode == COMPANIES_MODE).then(|| self.co.page.clone());
@@ -1103,24 +1104,9 @@ impl Shell {
     /// Where a Mobile tab opened in the selected row is: its folder (to find an app to build),
     /// and where its screenshots go: the task's files for a task's row, else `screenshots/`.
     fn simulator_place(&self) -> crate::shell::organisms::simulator::Place {
-        use crate::shell::organisms::simulator::Place;
-        let Some(row) = self.selected_row() else { return Place::default() };
+        let Some(row) = self.selected_row() else { return Default::default() };
         let (dir, note) = self.cwd(row);
-        let dir = note.is_none().then_some(dir);
-        let task = row.task.as_ref().zip(self.project_of(row)).and_then(|(task, project)| {
-            let project = loomfox_core::Project::open(project.path.clone());
-            loomfox_core::task::get(&project, &[], &task.key).ok().map(|task| loomfox_core::task::files_dir(&project, &task))
-        });
-        match (task, dir) {
-            (Some(files), dir) => Place { dir, saves: Some(files), saves_words: "the task".into(), task: true },
-            (None, Some(dir)) => {
-                let saves = dir.join("screenshots");
-                let folder = dir.file_name().map(|name| name.to_string_lossy().to_string()).unwrap_or_default();
-                let saves_words = format!("{folder}/screenshots");
-                Place { dir: Some(dir), saves: Some(saves), saves_words, task: false }
-            },
-            (None, None) => Place::default(),
-        }
+        crate::shell::organisms::simulator::Place::for_row(row, self.project_of(row).map(|project| project.path.as_path()), note.is_none().then_some(dir))
     }
 
     /// The folder new files go in: the selected fox's folder, or the project's repo for You.
