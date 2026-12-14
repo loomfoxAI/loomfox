@@ -332,7 +332,9 @@ pub fn merge_memory(company: &Path, run: &mut Run) -> Result<Merge, String> {
     let merged = if theirs == base_text {
         Ok(mine)
     } else {
-        // `git merge-file -p current base mine`: exit 0 clean, >0 the number of conflicts.
+        // `git merge-file -p current base mine`: exit 0 clean, 1-127 the number of conflicts;
+        // 128 and up is git failing (a fatal error), never a conflict. Run in the temporary
+        // folder so a broken repository around the caller can't fail it.
         let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
         let paths = ["current", "base", "mine"].map(|name| dir.path().join(name));
         for (path, text) in paths.iter().zip([&theirs, &base_text, &mine]) {
@@ -341,12 +343,13 @@ pub fn merge_memory(company: &Path, run: &mut Run) -> Result<Merge, String> {
         let out = crate::platform::command("git")
             .args(["merge-file", "-p", "-L", "MEMORY.md now", "-L", "when the run started", "-L", "this run"])
             .args(&paths)
+            .current_dir(dir.path())
             .output()
             .map_err(|error| format!("git merge-file: {error}"))?;
         let text = String::from_utf8_lossy(&out.stdout).into_owned();
         match out.status.code() {
             Some(0) => Ok(text),
-            Some(code) if code > 0 => Err(text),
+            Some(1..=127) => Err(text),
             _ => return Err(String::from_utf8_lossy(&out.stderr).trim().to_string()),
         }
     };
