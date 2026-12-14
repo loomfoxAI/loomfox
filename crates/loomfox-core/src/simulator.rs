@@ -466,9 +466,13 @@ pub enum Gate {
 /// its task, never a re-asked one; a once grant covers one step, of its own action. An answer
 /// with no scope recorded (approved from Needs you, whose button says "Allow for this task")
 /// is a task grant for an ordinary step and a once grant for a re-asked one.
-/// An ask's detail as it is stored: no control characters, at most 300 characters.
+/// An ask's detail as it is stored: no control or direction-changing characters (which could
+/// make it read as something else), at most 300 characters.
 fn clean_detail(text: &str) -> String {
-    text.chars().filter(|c| !c.is_control()).take(300).collect()
+    let hidden = |c: char| {
+        c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+    };
+    text.chars().filter(|c| !hidden(*c)).take(300).collect()
 }
 
 pub fn grants(item: &Approval, request: &Request) -> bool {
@@ -491,6 +495,11 @@ pub fn grants(item: &Approval, request: &Request) -> bool {
 pub fn gate(company: &Path, request: &Request) -> Result<Gate, String> {
     if request.fox == crate::fox::GOD {
         return Ok(Gate::Go { approval: None });
+    }
+    // A re-ask is approved for exactly the app or link it names, so that name must be shown
+    // whole: refused when it couldn't be.
+    if reasks(&request.action) && clean_detail(&request.detail) != request.detail {
+        return Ok(Gate::Refused("That app or link is too long, or has control characters, to show for approval.".into()));
     }
     let now = crate::time::now_secs();
     let mine: Vec<Approval> = approval::list(company)
@@ -1295,6 +1304,10 @@ mod tests {
         // Declining one holds for every app it might name next, for a day.
         approval::decide(company, &approval::get(company, &other.to_string()).unwrap(), Status::Declined, None, None).unwrap();
         assert!(matches!(gate(company, &open("Open com.apple.Maps")).unwrap(), Gate::Refused(_)));
+        // What can't be shown whole isn't asked for.
+        let long = format!("Open https://example.com/{}", "a".repeat(400));
+        assert!(matches!(gate(company, &open(&long)).unwrap(), Gate::Refused(_)));
+        assert!(matches!(gate(company, &open("Open kitsune://book\u{202e}x")).unwrap(), Gate::Refused(_)));
     }
 
     #[test]
