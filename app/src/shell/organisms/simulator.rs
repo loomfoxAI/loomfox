@@ -17,14 +17,18 @@ use gpui::{
     ImageSource, KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent, ObjectFit, Pixels, RenderImage,
     SharedString, Task, UTF16Selection, Window, canvas, div, img, prelude::*, px,
 };
+use loomfox_core::approval::Scope;
 use loomfox_core::simulator::{
-    self as sim, AppInfo, Backend, Device, Input, IosProject, Level, LogLine, Orientation, Rect, Running, Screen,
+    self as sim, AppInfo, Backend, Control, Device, Input, IosProject, Level, LogLine, Orientation, Rect, Running, Screen,
 };
+
+use crate::shell::molecules::foxes::{fox_avatar, fox_badge};
+use crate::shell::organisms::browser::Driver;
 
 use crate::tokens::brand;
 use crate::tokens::icons::{
-    CAMERA, CHEVRON_DOWN, HOUSE, KEYBOARD, LINK, MOON, MOUSE_POINTER_CLICK, PLAY, ROTATE_CW, SMARTPHONE, SUN,
-    TERMINAL, VIDEO, icon,
+    CAMERA, CHECK, CHEVRON_DOWN, CIRCLE_X, HOUSE, KEYBOARD, LINK, LOADER_CIRCLE, MOON, MOUSE_POINTER_CLICK, PAUSE, PLAY,
+    ROTATE_CW, SMARTPHONE, SUN, TERMINAL, VIDEO, icon,
 };
 use crate::tokens::theme::ActiveTheme;
 use crate::ui::input::{InputEvent, TextInput};
@@ -60,6 +64,63 @@ pub struct Place {
     pub saves_words: String,
     /// The row is a task's: screenshots go to the task.
     pub task: bool,
+}
+
+impl Place {
+    /// Where a tab in `row` is: its folder `dir` (None when missing), and the task's files for
+    /// a task row of the project at `project`, else `dir/screenshots`.
+    pub fn for_row(row: &crate::data::WorktreeRow, project: Option<&std::path::Path>, dir: Option<PathBuf>) -> Self {
+        let task = row.task.as_ref().zip(project).and_then(|(task, project)| {
+            let project = loomfox_core::Project::open(project.to_path_buf());
+            loomfox_core::task::get(&project, &[], &task.key).ok().map(|task| loomfox_core::task::files_dir(&project, &task))
+        });
+        match (task, dir) {
+            (Some(files), dir) => Self { dir, saves: Some(files), saves_words: "the task".into(), task: true },
+            (None, Some(dir)) => {
+                let saves = dir.join("screenshots");
+                let folder = dir.file_name().map(|name| name.to_string_lossy().to_string()).unwrap_or_default();
+                let saves_words = format!("{folder}/screenshots");
+                Self { dir: Some(dir), saves: Some(saves), saves_words, task: false }
+            },
+            (None, None) => Self::default(),
+        }
+    }
+}
+
+/// Your answer on a bot's simulator approval, from the card in its Mobile tab: Allow for this
+/// task, Allow once (a scope), or Don't allow (None).
+pub struct SimAnswer(pub u32, pub Option<Scope>);
+
+impl gpui::EventEmitter<SimAnswer> for SimulatorView {}
+
+/// A bot's simulator approval waiting on you, as the tab's card shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Asking {
+    pub n: u32,
+    /// "Fern wants to use the iPhone 16 Pro simulator"
+    pub heading: String,
+    /// "For “Build the booking form” in fern/booking-form"
+    pub place: Option<String>,
+    pub will: Vec<String>,
+    /// An action that asks every time: no "Allow for this task", no "Still asks you first".
+    pub reask: bool,
+    pub why: String,
+}
+
+/// A step a bot took, for its list in the side panel.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BotStep {
+    pub text: String,
+    pub detail: Option<String>,
+    pub at: u64,
+    pub state: StepState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepState {
+    Running,
+    Done,
+    Failed,
 }
 
 /// What the device list shows.
@@ -133,6 +194,16 @@ pub struct SimulatorView {
     linking: bool,
     /// Which bot holds which device (by udid), for "Fern is using it".
     holders: HashMap<String, String>,
+    /// The bot this tab belongs to, when `loomfox simulator` drives it.
+    driver: Option<Driver>,
+    portrait: Option<PathBuf>,
+    control: Control,
+    asking: Option<Asking>,
+    steps: Vec<BotStep>,
+    /// The bot's last touch, in device points, and what it touched.
+    touch: Option<((f32, f32), String)>,
+    /// Hands the input back to you when the bot has been quiet a while.
+    _release: Option<Task<()>>,
     focus: FocusHandle,
     stage: FocusHandle,
     _poll: Option<Task<()>>,
@@ -217,6 +288,13 @@ impl SimulatorView {
             link,
             linking: false,
             holders: HashMap::new(),
+            driver: None,
+            portrait: None,
+            control: Control::You,
+            asking: None,
+            steps: Vec::new(),
+            touch: None,
+            _release: None,
             focus: cx.focus_handle(),
             stage: cx.focus_handle(),
             _poll: None,
@@ -227,6 +305,176 @@ impl SimulatorView {
 
     pub fn title(&self) -> String {
         self.device.as_ref().map(|device| device.name.clone()).unwrap_or_else(|| "Mobile".into())
+    }
+
+    /// A tab that `driver` (a bot, through `loomfox simulator`) drives.
+    pub fn for_bot(driver: Driver, portrait: Option<PathBuf>, place: Place, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut view = Self::new(place, window, cx);
+        view.driver = Some(driver);
+        view.portrait = portrait;
+        view
+    }
+
+    pub fn driver(&self) -> Option<Driver> {
+        self.driver.clone()
+    }
+
+    pub fn set_task(&mut self, task: Option<String>) {
+        if let Some(driver) = self.driver.as_mut() {
+            driver.task = task;
+        }
+    }
+
+    /// The simulator, once the tab has found it.
+    pub fn backend(&self) -> Option<Arc<dyn Backend>> {
+        self.backend.clone()
+    }
+
+    pub fn devices(&self) -> Option<Vec<Device>> {
+        self.picker.devices.clone()
+    }
+
+    pub fn device(&self) -> Option<&Device> {
+        self.device.as_ref()
+    }
+
+    /// A picture of the device is showing.
+    pub fn live(&self) -> bool {
+        self.frame.is_some()
+    }
+
+    /// The Xcode project in the tab's folder, if it has one.
+    pub fn project(&self) -> Option<&IosProject> {
+        self.project.as_ref()
+    }
+
+    pub fn app(&self) -> Option<&AppInfo> {
+        self.app.as_ref()
+    }
+
+    pub fn control(&self) -> &Control {
+        &self.control
+    }
+
+    /// Which bot uses which device (udid → bot name), for the device list.
+    pub fn set_holders(&mut self, holders: HashMap<String, String>, cx: &mut Context<Self>) {
+        if self.holders != holders {
+            self.holders = holders;
+            cx.notify();
+        }
+    }
+
+    pub fn set_asking(&mut self, asking: Option<Asking>, cx: &mut Context<Self>) {
+        if self.asking != asking {
+            self.asking = asking;
+            cx.notify();
+        }
+    }
+
+    /// Shows `device` in the toolbar, off, while the bot waits for your answer.
+    pub fn show_waiting(&mut self, device: Device, cx: &mut Context<Self>) {
+        if self.device.is_none() {
+            self.device = Some(device);
+            cx.notify();
+        }
+    }
+
+    /// The bot's next step starts: it drives, unless you took over.
+    pub fn bot_step(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        let Some(name) = self.driver.as_ref().filter(|driver| driver.fox.is_some()).map(|driver| driver.name.clone()) else {
+            return Ok(());
+        };
+        self.control.bot_step(&name)?;
+        self.press = None;
+        self._release = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(BOT_QUIET).await;
+            let _ = this.update(cx, |this, cx| {
+                if matches!(this.control, Control::Bot(_)) {
+                    this.control = Control::You;
+                    this.touch = None;
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
+        Ok(())
+    }
+
+    /// Adds a step to the bot's list, running; returns its place.
+    pub fn push_step(&mut self, text: String, detail: Option<String>, cx: &mut Context<Self>) -> usize {
+        self.steps.push(BotStep { text, detail, at: loomfox_core::time::now_secs(), state: StepState::Running });
+        cx.notify();
+        self.steps.len() - 1
+    }
+
+    pub fn rename_step(&mut self, ix: usize, text: String, cx: &mut Context<Self>) {
+        if let Some(step) = self.steps.get_mut(ix) {
+            step.text = text;
+            cx.notify();
+        }
+    }
+
+    /// The step is done (with its detail, when it has a new one) or failed with why.
+    pub fn finish_step(&mut self, ix: usize, outcome: Result<Option<String>, String>, cx: &mut Context<Self>) {
+        if let Some(step) = self.steps.get_mut(ix) {
+            match outcome {
+                Ok(detail) => {
+                    step.state = StepState::Done;
+                    if detail.is_some() {
+                        step.detail = detail;
+                    }
+                },
+                Err(error) => {
+                    step.state = StepState::Failed;
+                    step.detail = Some(error);
+                },
+            }
+        }
+        cx.notify();
+    }
+
+    /// Marks the bot's last touch, for the tag on the screen.
+    pub fn bot_touch(&mut self, point: (f32, f32), label: String, cx: &mut Context<Self>) {
+        self.touch = Some((point, label));
+        cx.notify();
+    }
+
+    /// The app the bot built and installed: Run and its log follow it.
+    pub fn set_app(&mut self, info: AppInfo, cx: &mut Context<Self>) {
+        self.app = Some(info);
+        cx.notify();
+    }
+
+    /// A line of the tab's own in the log strip ("Simulator is off").
+    pub fn log_note(&mut self, text: &str, cx: &mut Context<Self>) {
+        if self.log.last().is_none_or(|line| line.text != text) {
+            self.log.push(LogLine { time: sim::clock(loomfox_core::time::now_secs()), text: text.into(), level: Level::Info });
+            cx.notify();
+        }
+    }
+
+    /// The last log lines, for the bot's answer.
+    pub fn log_tail(&self, lines: usize) -> Vec<LogLine> {
+        self.log.iter().rev().take(lines).rev().cloned().collect()
+    }
+
+
+    #[cfg(feature = "screenshot")]
+    pub fn take_over_now(&mut self, cx: &mut Context<Self>) {
+        self.control.take_over();
+        cx.notify();
+    }
+
+    fn take_over(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.control.take_over();
+        window.focus(&self.stage, cx);
+        cx.notify();
+    }
+
+    fn give_back(&mut self, cx: &mut Context<Self>) {
+        self.control.give_back();
+        self.press = None;
+        cx.notify();
     }
 
     fn note(&mut self, text: impl Into<String>) {
@@ -332,6 +580,11 @@ impl SimulatorView {
     }
 
     fn send(&mut self, input: Input, cx: &mut Context<Self>) {
+        if let Control::Bot(bot) = &self.control {
+            self.status = Some(format!("Your input is paused while {bot} drives. Take over to use it."));
+            cx.notify();
+            return;
+        }
         if !self.idb {
             self.status = Some(sim::IDB_MISSING.into());
             cx.notify();
@@ -375,6 +628,16 @@ impl SimulatorView {
     fn toggle_dark(&mut self, cx: &mut Context<Self>) {
         let dark = !self.dark.unwrap_or(false);
         self.on_device(move |backend, udid| backend.set_dark(udid, dark), move |this, (), _| this.dark = Some(dark), cx);
+    }
+
+    /// The folder this tab builds from: a bot's task row, worked out by the app.
+    pub fn worktree(&self) -> Option<&std::path::Path> {
+        self.place.dir.as_deref()
+    }
+
+    /// Where this tab's screenshots go: the task's files, else the row's `screenshots/`.
+    pub fn saves(&self) -> Option<&std::path::Path> {
+        self.place.saves.as_deref()
     }
 
     /// Where a screenshot or video goes: the task's files, else the row's `screenshots/`.
@@ -503,7 +766,7 @@ impl SimulatorView {
         .detach();
     }
 
-    fn stream_logs(&mut self, process: String, cx: &mut Context<Self>) {
+    pub fn stream_logs(&mut self, process: String, cx: &mut Context<Self>) {
         let (Some(backend), Some(device)) = (self.backend.clone(), self.device.clone()) else { return };
         if process.is_empty() {
             return;
@@ -599,7 +862,7 @@ impl SimulatorView {
     fn stage_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.stage, cx);
         self.switching = false;
-        if !self.idb {
+        if !self.idb || !self.control.yours() {
             return;
         }
         self.press = Some(Press { at: (f32::from(event.position.x), f32::from(event.position.y)), since: Instant::now() });
@@ -627,7 +890,7 @@ impl SimulatorView {
     fn stage_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         let modifiers = keystroke.modifiers;
-        if !self.composing.is_empty() || modifiers.platform || modifiers.control || modifiers.alt {
+        if !self.composing.is_empty() || modifiers.platform || modifiers.control || modifiers.alt || !self.control.yours() {
             return;
         }
         if keystroke.key == "escape" {
@@ -701,12 +964,12 @@ pub fn merge_text(inputs: Vec<Input>) -> Vec<Input> {
     out
 }
 
-fn project_name(project: &IosProject) -> String {
+pub fn project_name(project: &IosProject) -> String {
     project.path.file_stem().map(|stem| stem.to_string_lossy().to_string()).unwrap_or_default()
 }
 
 /// Where a worktree's simulator builds go: outside it, so the build never shows in its diff.
-fn derived_dir(dir: &std::path::Path) -> PathBuf {
+pub fn derived_dir(dir: &std::path::Path) -> PathBuf {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     dir.hash(&mut hasher);
@@ -732,6 +995,7 @@ fn screenshot_fake(mode: &str) -> Arc<dyn Backend> {
         idb: !mode.contains("noidb"),
         screen: Some(Screen { width: 393.0, height: 852.0, scale: 1.0 }),
         frame: Some(png),
+        label: Some("10:30".into()),
         ..sim::Fake::default()
     })
 }
@@ -832,7 +1096,7 @@ impl EntityInputHandler for SimulatorView {
     }
 
     fn accepts_text_input(&self, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
-        self.idb && self.device.is_some()
+        self.idb && self.device.is_some() && self.control.yours()
     }
 }
 
@@ -1046,6 +1310,306 @@ impl SimulatorView {
     }
 }
 
+impl SimulatorView {
+    /// Who drives, on the right of the toolbar: "You · driving", "Fern · driving" with Take
+    /// over, "Fern · waiting for you", or "You · driving" with Give back to Fern.
+    fn render_driver(&self, theme: &crate::tokens::theme::Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let bot_pill = |name: &str, words: &str, portrait: Option<&PathBuf>| {
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(7.0))
+                .pl(px(3.0))
+                .pr(px(10.0))
+                .py(px(3.0))
+                .rounded_full()
+                .border_1()
+                .border_color(gpui::rgb(0x6a4430))
+                .bg(gpui::rgb(0x1f1610))
+                .text_size(px(12.5))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(gpui::rgb(0xffc28c))
+                .child(fox_badge(name, portrait, 22.0))
+                .child(format!("{name} · {words}"))
+        };
+        let you = || {
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(7.0))
+                .px(px(10.0))
+                .py(px(3.0))
+                .rounded_full()
+                .border_1()
+                .border_color(gpui::rgb(0x3a3a3d))
+                .bg(gpui::rgb(0x161618))
+                .text_size(px(12.5))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .child(div().size(px(6.0)).rounded_full().bg(theme.foreground))
+                .child("You · driving")
+        };
+        let row = div().ml_auto().flex_none().flex().items_center().gap(px(8.0));
+        let name = self.driver.as_ref().filter(|driver| driver.fox.is_some()).map(|driver| driver.name.clone());
+        match (&self.control, name) {
+            (_, Some(name)) if self.asking.is_some() => row.child(bot_pill(&name, "waiting for you", self.portrait.as_ref()).opacity(0.8)),
+            (Control::Bot(bot), _) => row
+                .child(bot_pill(bot, "driving", self.portrait.as_ref()))
+                .child(drive_button("sim-take-over", "Take over".into(), false).on_click(cx.listener(|this, _, window, cx| this.take_over(window, cx)))),
+            (Control::TakenOver(bot), _) => row.child(you()).child(
+                drive_button("sim-give-back", format!("Give back to {bot}").into(), false).on_click(cx.listener(|this, _, _, cx| this.give_back(cx))),
+            ),
+            _ => row.child(you()),
+        }
+        .into_any_element()
+    }
+
+    /// The bot's touch on the screen: a ring where it touched and "Fern tapped 10:30" above.
+    fn render_touch(&self, pixels: gpui::Size<gpui::DevicePixels>) -> Option<gpui::AnyElement> {
+        let ((point, label), bounds) = (self.touch.as_ref()?, self.shown.get()?);
+        let name = self.driver.as_ref()?.name.clone();
+        let pixels = (pixels.width.0 as f32, pixels.height.0 as f32);
+        let area = Rect { x: 0.0, y: 0.0, width: f32::from(bounds.size.width), height: f32::from(bounds.size.height) };
+        let shown = sim::fit_contain(area, pixels);
+        let device = self.device.as_ref().map(|device| device.name.as_str()).unwrap_or_default();
+        let screen = self.screen.unwrap_or_else(|| sim::guess_screen(device, pixels));
+        let (x, y) = sim::from_device(*point, shown, screen, sim::picture_turn(pixels, self.turned));
+        let words = if label.is_empty() { format!("{name} tapped here") } else { format!("{name} tapped {label}") };
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(x - 15.0))
+                        .top(px(y - 15.0))
+                        .size(px(30.0))
+                        .rounded_full()
+                        .bg(gpui::rgba(0xff9a4b47))
+                        .border_2()
+                        .border_color(gpui::rgb(0xff9a4b)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left(px((x - 26.0).max(4.0)))
+                        .top(px((y - 36.0).max(4.0)))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .pl(px(3.0))
+                        .pr(px(8.0))
+                        .py(px(3.0))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(gpui::rgb(0x303032))
+                        .bg(gpui::rgb(0x161618))
+                        .shadow_md()
+                        .whitespace_nowrap()
+                        .text_size(px(11.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(gpui::rgb(0xf6f5f4))
+                        .child(fox_badge(&name, self.portrait.as_ref(), 16.0))
+                        .child(words),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// "Fern’s steps": what the bot did in this tab, newest last, and who has the input.
+    fn render_steps(&self, name: &str, theme: &crate::tokens::theme::Theme) -> gpui::Div {
+        let muted = theme.muted_foreground;
+        let now = loomfox_core::time::now_secs();
+        let row = |glyph: Option<&'static [u8]>, color: gpui::Hsla, text: String, detail: Option<String>, at: u64| {
+            div()
+                .flex()
+                .items_start()
+                .gap(px(9.0))
+                .py(px(6.0))
+                .border_b_1()
+                .border_color(gpui::rgb(0x1a1a1d))
+                .text_size(px(12.5))
+                .child(match glyph {
+                    Some(glyph) => div().pt(px(1.0)).flex_none().child(icon(glyph).size(px(14.0)).text_color(color)),
+                    None => div().pt(px(1.0)).flex_none().child(icon(LOADER_CIRCLE).size(px(14.0)).text_color(brand::apricot())),
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(text)
+                        .when_some(detail, |this, detail| this.child(div().mt(px(2.0)).text_size(px(11.5)).text_color(muted).child(detail))),
+                )
+                .child(div().flex_none().text_size(px(11.5)).text_color(gpui::rgb(0x6e6d72)).font_features(crate::tokens::fonts::numeric()).child(ago(now, at)))
+        };
+        let mut steps = div().flex().flex_col().gap(px(2.0));
+        for step in self.steps.iter().rev().take(STEP_ROWS).rev() {
+            steps = steps.child(match step.state {
+                StepState::Running => row(None, muted, step.text.clone(), step.detail.clone(), step.at),
+                StepState::Done => row(Some(CHECK), gpui::rgb(0x7ad9a0).into(), step.text.clone(), step.detail.clone(), step.at),
+                StepState::Failed => row(Some(CIRCLE_X), brand::failed(), step.text.clone(), step.detail.clone(), step.at),
+            });
+        }
+        if self.asking.is_some() {
+            steps = steps.child(row(None, muted, "Waiting for you".into(), Some("to use the simulator".into()), now));
+        }
+        let note = match &self.control {
+            Control::TakenOver(bot) => Some(format!("You have the simulator. {bot} waits; give it back when you are done and {bot} picks up.")),
+            _ if self.asking.is_some() => None,
+            _ => Some(format!("Your mouse and keyboard wait while {name} drives. Take over any time; {name} stops and picks up when you hand it back.")),
+        };
+        div()
+            .w(px(250.0))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .text_size(px(13.0))
+            .when(self.asking.is_some(), |this| this.opacity(0.5))
+            .child(div().font_weight(gpui::FontWeight::SEMIBOLD).text_color(brand::done()).child(format!("{name}\u{2019}s steps")))
+            .child(steps)
+            .when_some(note, |this, note| this.child(div().text_size(px(12.5)).line_height(gpui::relative(1.45)).text_color(muted).child(note)))
+    }
+
+    /// The bot's first ask in a task, over the stage: what it will do, what still asks you,
+    /// why, and the three answers.
+    fn render_ask(&self, asking: &Asking, theme: &crate::tokens::theme::Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let muted = theme.muted_foreground;
+        let n = asking.n;
+        let name = self.driver.as_ref().map(|driver| driver.name.clone()).unwrap_or_default();
+        let item = |glyph: &'static [u8], color: gpui::Hsla, text: String, dim: bool| {
+            div()
+                .flex()
+                .gap(px(9.0))
+                .text_size(px(13.0))
+                .line_height(gpui::relative(1.4))
+                .when(dim, |this| this.text_color(muted))
+                .child(div().pt(px(2.0)).flex_none().child(icon(glyph).size(px(14.0)).text_color(color)))
+                .child(div().flex_1().min_w_0().child(text))
+        };
+        let list = |items: Vec<gpui::Div>| div().flex().flex_col().gap(px(7.0)).children(items);
+        let label = |text: String| div().text_size(px(12.0)).text_color(muted).child(text);
+        let answer = |id: &'static str, text: &'static str, primary: bool| drive_button(id, text.into(), primary).px(px(14.0)).py(px(8.0));
+        let mut card = div()
+            .id("sim-ask")
+            .w(px(420.0))
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .px(px(18.0))
+            .pt(px(18.0))
+            .pb(px(16.0))
+            .rounded(px(14.0))
+            .border_1()
+            .border_color(gpui::rgb(0x303032))
+            .bg(gpui::rgb(0x161618))
+            .shadow_lg()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(11.0))
+                    .child(fox_avatar(&name, self.portrait.as_ref(), 34.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_size(px(15.0)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(brand::done()).line_height(gpui::relative(1.3)).child(asking.heading.clone()))
+                            .when_some(asking.place.clone(), |this, place| this.child(div().mt(px(3.0)).text_size(px(12.5)).text_color(muted).child(place))),
+                    ),
+            )
+            .child(label(format!("{name} will")))
+            .child(list(asking.will.iter().map(|text| item(CHECK, gpui::rgb(0x7ad9a0).into(), text.clone(), false)).collect()));
+        if !asking.reask {
+            card = card.child(label("Still asks you first".into())).child(list(
+                ["Erasing the simulator, or changing its location, privacy or sign-in", "Installing or opening any other app"]
+                    .into_iter()
+                    .map(|text| item(CIRCLE_X, muted, text.into(), true))
+                    .collect(),
+            ));
+        }
+        if !asking.why.is_empty() {
+            card = card.child(
+                div()
+                    .px(px(11.0))
+                    .py(px(9.0))
+                    .rounded(px(9.0))
+                    .border_1()
+                    .border_color(gpui::rgb(0x232326))
+                    .bg(gpui::rgb(0x101011))
+                    .text_size(px(12.5))
+                    .line_height(gpui::relative(1.45))
+                    .text_color(muted)
+                    .child(gpui::StyledText::new(format!("Why: {}", asking.why)).with_highlights([(
+                        0..4,
+                        gpui::HighlightStyle { color: Some(theme.foreground), font_weight: Some(gpui::FontWeight::SEMIBOLD), ..Default::default() },
+                    )])),
+            );
+        }
+        let mut buttons = div().flex().items_center().gap(px(8.0));
+        if !asking.reask {
+            buttons = buttons.child(answer("sim-ask-task", "Allow for this task", true).on_click(cx.listener(move |_, _, _, cx| cx.emit(SimAnswer(n, Some(Scope::Task))))));
+        }
+        buttons = buttons
+            .child(answer("sim-ask-once", "Allow once", asking.reask).on_click(cx.listener(move |_, _, _, cx| cx.emit(SimAnswer(n, Some(Scope::Once))))))
+            .child(answer("sim-ask-no", "Don\u{2019}t allow", false).ml_auto().on_click(cx.listener(move |_, _, _, cx| cx.emit(SimAnswer(n, None)))));
+        div()
+            .id("sim-veil")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::rgba(0x0505069e))
+            .occlude()
+            .child(
+                card.child(buttons)
+                    .child(div().text_size(px(11.5)).text_color(gpui::rgb(0x6e6d72)).child("Also in Needs you and the bell. Answer in any of them.")),
+            )
+            .into_any_element()
+    }
+}
+
+/// How long after a bot's last step your mouse and keyboard reach the device again.
+const BOT_QUIET: Duration = Duration::from_secs(120);
+
+/// How many of a bot's steps the side panel lists.
+const STEP_ROWS: usize = 6;
+
+/// "now", "2m", "1h": how long ago a step started.
+fn ago(now: u64, at: u64) -> String {
+    match now.saturating_sub(at) {
+        secs if secs < 60 => "now".into(),
+        secs if secs < 3600 => format!("{}m", secs / 60),
+        secs => format!("{}h", secs / 3600),
+    }
+}
+
+/// A round button by the driver pill (the board's `.ab`, `.sb.pri` when primary).
+fn drive_button(id: &'static str, label: SharedString, primary: bool) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .min_h(px(30.0))
+        .px(px(11.0))
+        .py(px(5.0))
+        .flex()
+        .items_center()
+        .rounded_full()
+        .border_1()
+        .text_size(px(12.5))
+        .font_weight(if primary { gpui::FontWeight::SEMIBOLD } else { gpui::FontWeight::MEDIUM })
+        .cursor_pointer()
+        .when(primary, |this| this.bg(gpui::rgb(0xf6f5f4)).border_color(gpui::rgb(0xf6f5f4)).text_color(gpui::rgb(0x0b0b0c)))
+        .when(!primary, |this| {
+            this.border_color(gpui::rgb(0x3a3a3d)).text_color(gpui::rgb(0xf6f5f4)).hover(|style| style.border_color(gpui::rgb(0x5a5a5e)))
+        })
+        .child(label)
+}
+
 /// A rounded outline button (the board's `.sb`).
 fn pill_button(id: &'static str, label: &'static str, theme: &crate::tokens::theme::Theme) -> gpui::Stateful<gpui::Div> {
     div()
@@ -1214,24 +1778,7 @@ impl Render for SimulatorView {
                     },
                 )),
             )
-            .child(
-                div()
-                    .ml_auto()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(7.0))
-                    .px(px(10.0))
-                    .py(px(3.0))
-                    .rounded_full()
-                    .border_1()
-                    .border_color(gpui::rgb(0x3a3a3d))
-                    .bg(gpui::rgb(0x161618))
-                    .text_size(px(12.5))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .child(div().size(px(6.0)).rounded_full().bg(theme.foreground))
-                    .child("You · driving"),
-            );
+            .child(self.render_driver(&theme, cx));
         let link_row = self.linking.then(|| {
             div()
                 .flex_none()
@@ -1298,6 +1845,7 @@ impl Render for SimulatorView {
                             .on_mouse_down(MouseButton::Left, cx.listener(Self::stage_down))
                             .on_mouse_up(MouseButton::Left, cx.listener(Self::stage_up))
                             .child(img(ImageSource::Render(frame.clone())).size_full().rounded(px(30.0)).object_fit(ObjectFit::Contain))
+                            .children(self.render_touch(frame.size(0)))
                             .child(
                                 canvas(
                                     move |bounds, _, _| shown.set(Some(bounds)),
@@ -1329,7 +1877,7 @@ impl Render for SimulatorView {
                         .justify_center()
                         .text_size(px(12.0))
                         .text_color(gpui::rgb(0x5c5b60))
-                        .child(SharedString::from(if self.status.is_some() { "Starting…" } else { "Off" })),
+                        .child(SharedString::from(if self.status.is_some() && self.asking.is_none() { "Starting…" } else { "Off" })),
                 )
                 .into_any_element(),
         };
@@ -1386,6 +1934,33 @@ impl Render for SimulatorView {
                     .child(key(CAMERA, if self.place.task { "Screenshot to the task" } else { "Screenshot to this folder" }, "⌘S")),
             )
             .child(div().text_size(px(12.5)).text_color(muted).child("Press Esc to give the keyboard back to Loomfox."));
+        let bot = self.driver.as_ref().filter(|driver| driver.fox.is_some()).map(|driver| driver.name.clone());
+        let side = match &bot {
+            Some(name) if self.asking.is_some() || !self.steps.is_empty() || self.control != Control::You => {
+                self.render_steps(name, &theme).into_any_element()
+            },
+            _ => side.into_any_element(),
+        };
+        let paused = matches!(self.control, Control::Bot(_)).then(|| {
+            div()
+                .absolute()
+                .left(px(24.0))
+                .bottom(px(16.0))
+                .flex()
+                .items_center()
+                .gap(px(7.0))
+                .px(px(10.0))
+                .py(px(5.0))
+                .rounded_full()
+                .border_1()
+                .border_color(gpui::rgb(0x232326))
+                .bg(gpui::rgb(0x141416))
+                .text_size(px(12.0))
+                .text_color(muted)
+                .child(icon(PAUSE).size(px(13.0)).text_color(muted))
+                .child("Your input is paused")
+        });
+        let veil = self.asking.as_ref().map(|asking| self.render_ask(asking, &theme, cx));
         let stage = div()
             .id("sim-stage")
             .track_focus(&self.stage)
@@ -1400,7 +1975,9 @@ impl Render for SimulatorView {
             .px(px(24.0))
             .py(px(18.0))
             .child(div().h_full().min_w_0().flex().items_center().justify_center().child(screen))
-            .child(side);
+            .child(side)
+            .children(paused)
+            .children(veil);
         let errors = self.log.iter().filter(|line| line.level == Level::Error).count();
         let warnings = self.log.iter().filter(|line| line.level == Level::Warning).count();
         let plural = |n: usize, one: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {one}s") };
@@ -1437,7 +2014,10 @@ impl Render for SimulatorView {
                             .when(warnings > 0, |this| this.child(div().text_color(brand::apricot()).child(plural(warnings, "warning"))))
                     })
                     .when(!self.app_running, |this| this.child("Nothing running"))
-                    .when_some(self.status.clone(), |this, status| this.child(div().ml_auto().min_w_0().truncate().child(status))),
+                    .when_some(self.status.clone(), |this, status| this.child(div().ml_auto().min_w_0().truncate().child(status)))
+                    .when_some(bot.clone().filter(|_| self.status.is_none()), |this, name| {
+                        this.child(div().ml_auto().flex_none().child(format!("{name} reads these too")))
+                    }),
             )
             .child(div().py(px(4.0)).children(rows.into_iter().map(|line| {
                 div()

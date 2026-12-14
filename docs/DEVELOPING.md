@@ -1039,6 +1039,19 @@ write session records.
   mapped to device points through the fitted picture, its scale and which way it is turned),
   typing (IME included) goes to the app while the stage has focus, Esc gives the keyboard back.
   Without idb the tab mirrors the screen and shows the install line instead.
+  Bots drive it with `loomfox simulator list|boot|screenshot|tap|swipe|type|button|openurl|
+  install|launch` (`--device`, `--why`, `--worker`, `--task`): each step goes over
+  `simulator.sock` (`loomfox_host::simulator`) to `simulator_bridge.rs`, which runs it in the
+  bot's own Mobile tab in its task row. `simulator::gate` decides first: your sessions go; a
+  bot's first step in a task files a `kind = "simulator"` approval (Needs you, the bell, a
+  banner, and the card over the stage: Allow for this task / Allow once / Don't allow, exit 4
+  while it waits); erasing, location, privacy, sign-in and installing an app from outside the
+  bot's worktree (`install-other`) ask every time; a decline is refused for a day (exit 3).
+  While a bot drives the toolbar shows "Fern · driving" with Take over, its steps list in the
+  side panel, "Fern tapped 10:30" marks its last touch (`idb ui describe-point`), and your
+  input is paused. Take over refuses the bot's next step ("The user took over…", exit 3) until
+  Give back to Fern; the input comes back to you by itself 2 minutes after the bot's last step.
+  Every answer carries the app's last 20 log lines.
 - **Footer** (32px, mono): a meter per signed-in agent plan (its most used window, "23% · 5d
   18h"; the word "Plans" when there are no readings), the company's spend this month against
   its budget, "Needs a look" with up to three bots (paused first, then those past their
@@ -1342,6 +1355,9 @@ The screenshot run also understands these variables:
   `LOOMFOX_HOST_DIR` at a scratch folder), so a stub agent's steps open its Browser tab.
 - `LOOMFOX_SCREENSHOT_SIM_FAKE=1` gives Mobile tabs a made-up simulator (four iPhones and an
   iPad, a plain screen); `noidb` leaves idb out, `android` adds an emulator.
+- `LOOMFOX_SCREENSHOT_SIM_BOT=fern|boot|allow|tap 120 400|take` has that bot take simulator
+  steps for its task through the bridge (`allow` answers its approval for the task, `take`
+  takes over).
 - `LOOMFOX_SCREENSHOT_DEVICE=<text>` picks the first simulator whose name contains `text` in the
   Mobile tab, then waits `LOOMFOX_SCREENSHOT_DEVICE_WAIT` ms (30000) for it to boot.
 - `LOOMFOX_SCREENSHOT_CLICKS=<steps>` clicks with real mouse events, run through the window's
