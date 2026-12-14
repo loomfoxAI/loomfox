@@ -131,6 +131,7 @@ fn main() {
         // takes them only when asked, so it never answers for an open Loomfox.
         if !screenshot_run() || std::env::var_os("LOOMFOX_SCREENSHOT_BROWSER").is_some() {
             shell::organisms::browser_bridge::start(window, cx);
+            shell::organisms::simulator_bridge::start(window, cx);
         }
         // Dev: `LOOMFOX_OPEN_URL=https://example.com` opens a Browser tab on start; with
         // `LOOMFOX_LOG_PAGES=1` the page's address and title are printed as they change.
@@ -722,6 +723,9 @@ mod screenshot {
     /// - `LOOMFOX_SCREENSHOT_NEW_TAB=browser|markdown|mobile` opens that tab kind, as the + menu does.
     /// - `LOOMFOX_SCREENSHOT_DEVICE=text` picks the first simulator whose name contains `text` in
     ///   the Mobile tab, then waits `LOOMFOX_SCREENSHOT_DEVICE_WAIT` ms (30000) for it to boot.
+    /// - `LOOMFOX_SCREENSHOT_SIM_BOT=fern|boot|tap 200 400` has that bot take simulator steps
+    ///   for its task as `loomfox simulator` does (`allow` answers its approval for the task,
+    ///   `take` takes over); with `LOOMFOX_SCREENSHOT_SIM_FAKE` it never touches a simulator.
     /// - `LOOMFOX_SCREENSHOT_UPDATE=build-id` shows the Update Available card for that build id,
     ///   as if it had been installed over the app (Update stays disabled: there is no bundle).
     /// - `LOOMFOX_SCREENSHOT_UPDATE_STAGE=building:63:100:Compiling loomfox-term` shows build progress
@@ -946,6 +950,9 @@ mod screenshot {
                 // Booting takes a while; then a few frames.
                 let wait: u64 = env("LOOMFOX_SCREENSHOT_DEVICE_WAIT").and_then(|ms| ms.parse().ok()).unwrap_or(30_000);
                 cx.background_executor().timer(Duration::from_millis(wait)).await;
+            }
+            if let Some(spec) = env("LOOMFOX_SCREENSHOT_SIM_BOT") {
+                crate::shell::organisms::simulator_bridge::screenshot_bot(window, &spec, cx).await;
             }
             if env("LOOMFOX_SCREENSHOT_AGENTS").is_some() {
                 let _ = window.update(cx, |shell, _, cx| shell.show_agent_settings(cx));

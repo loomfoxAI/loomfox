@@ -314,7 +314,7 @@ impl Shell {
             let item = match &need {
                 Need::Approval(approval) => {
                     let mut text = match approval.kind {
-                        Kind::Publish | Kind::Hire | Kind::Connector | Kind::Browser => format!("wants to {}", lower_first(&approval.title)),
+                        Kind::Publish | Kind::Hire | Kind::Connector | Kind::Browser | Kind::Simulator => format!("wants to {}", lower_first(&approval.title)),
                         // "Mira needs your OK to work in #contribution", with what it waits on.
                         Kind::Access => match &approval.access {
                             Some(ask) => format!("{} your OK to work in {}", if ask.also.is_empty() { "needs" } else { "need" }, ask.place),
