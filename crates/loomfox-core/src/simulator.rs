@@ -466,6 +466,11 @@ pub enum Gate {
 /// its task, never a re-asked one; a once grant covers one step, of its own action. An answer
 /// with no scope recorded (approved from Needs you, whose button says "Allow for this task")
 /// is a task grant for an ordinary step and a once grant for a re-asked one.
+/// An ask's detail as it is stored: no control characters, at most 300 characters.
+fn clean_detail(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).take(300).collect()
+}
+
 pub fn grants(item: &Approval, request: &Request) -> bool {
     let Some(ask) = item.simulator.as_ref() else { return false };
     if item.kind != Kind::Simulator || item.status != Status::Approved || ask.fox != request.fox || item.task != request.task {
@@ -475,7 +480,7 @@ pub fn grants(item: &Approval, request: &Request) -> bool {
     match scope {
         Scope::Task => !reasks(&request.action) && !reasks(&ask.action),
         // A re-asked action is approved for exactly what it named: this app, this link.
-        Scope::Once => !ask.used && ask.action == request.action && (!reasks(&ask.action) || ask.detail == request.detail),
+        Scope::Once => !ask.used && ask.action == request.action && (!reasks(&ask.action) || ask.detail == clean_detail(&request.detail)),
     }
 }
 
@@ -501,10 +506,19 @@ pub fn gate(company: &Path, request: &Request) -> Result<Gate, String> {
         }
         return Ok(Gate::Go { approval: Some(item.n) });
     }
+    let detail = clean_detail(&request.detail);
+    let action_of = |item: &Approval| item.simulator.as_ref().map(|ask| ask.action.clone()).unwrap_or_default();
+    // The same ask: one waiting for exactly this app or link.
     let same = |item: &Approval| {
-        let action = item.simulator.as_ref().map(|ask| ask.action.as_str()).unwrap_or_default();
-        let detail = item.simulator.as_ref().map(|ask| ask.detail.as_str()).unwrap_or_default();
-        if reasks(&request.action) { action == request.action && detail == request.detail } else { !reasks(action) }
+        let action = action_of(item);
+        let asked = item.simulator.as_ref().map(|ask| ask.detail.as_str()).unwrap_or_default();
+        if reasks(&request.action) { action == request.action && asked == detail } else { !reasks(&action) }
+    };
+    // A decline holds for the whole action, whatever app or link the next try names, so a bot
+    // can't ask again by naming another one.
+    let same_kind = |item: &Approval| {
+        let action = action_of(item);
+        if reasks(&request.action) { action == request.action } else { !reasks(&action) }
     };
     if let Some(item) = mine.iter().rev().find(|item| item.waiting(now) && same(item)) {
         return Ok(Gate::Waiting(Box::new(item.clone())));
@@ -512,7 +526,7 @@ pub fn gate(company: &Path, request: &Request) -> Result<Gate, String> {
     let since = now.saturating_sub(crate::browser::DECLINED_SECS);
     let declined = mine.iter().rev().find(|item| {
         matches!(item.status, Status::Declined | Status::ChangesRequested)
-            && same(item)
+            && same_kind(item)
             && item.decided_at.as_deref().and_then(crate::time::parse_rfc3339).is_some_and(|at| at >= since)
     });
     if let Some(item) = declined {
@@ -523,13 +537,12 @@ pub fn gate(company: &Path, request: &Request) -> Result<Gate, String> {
         Some((_, words)) => words.to_string(),
         None => format!("Use {device} simulator"),
     };
-    let clean = |text: &str| text.chars().filter(|c| !c.is_control()).take(300).collect::<String>();
     let made = approval::create(
         company,
         &NewApproval {
             kind: Kind::Simulator,
             title,
-            summary: clean(if request.detail.is_empty() { &request.why } else { &request.detail }),
+            summary: clean_detail(if request.detail.is_empty() { &request.why } else { &request.detail }),
             on_approval: "The bot drives the simulator. Take over any time from its Mobile tab.".into(),
             requested_by: request.fox.clone(),
             project: request.project.clone(),
@@ -539,8 +552,8 @@ pub fn gate(company: &Path, request: &Request) -> Result<Gate, String> {
                 device: request.device.clone(),
                 udid: request.udid.clone(),
                 action: request.action.clone(),
-                detail: clean(&request.detail),
-                why: clean(&request.why),
+                detail: clean_detail(&request.detail),
+                why: clean_detail(&request.why),
                 scope: None,
                 used: false,
             }),
@@ -1279,6 +1292,9 @@ mod tests {
         approve(company, settings, None);
         assert!(matches!(gate(company, &open("Open com.apple.mobilesafari")).unwrap(), Gate::Waiting(_)));
         assert_eq!(gate(company, &open("Open com.apple.Preferences")).unwrap(), Gate::Go { approval: Some(settings) });
+        // Declining one holds for every app it might name next, for a day.
+        approval::decide(company, &approval::get(company, &other.to_string()).unwrap(), Status::Declined, None, None).unwrap();
+        assert!(matches!(gate(company, &open("Open com.apple.Maps")).unwrap(), Gate::Refused(_)));
     }
 
     #[test]
