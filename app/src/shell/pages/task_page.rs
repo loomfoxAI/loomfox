@@ -261,6 +261,18 @@ const RUN_END_W: f32 = 56.0;
 const PANEL_W: f32 = 320.0;
 /// The narrowest the chat gets beside the panel; narrower, the panel shows over the chat.
 const CHAT_MIN_W: f32 = 340.0;
+/// The words for showing or hiding the panel, on its header button and in ⋯.
+fn panel_words(shown: bool) -> &'static str {
+    if shown { "Hide details" } else { "Show details" }
+}
+
+/// The header's panel button: the panel glyph, lit while the panel shows, with its tooltip.
+fn panel_toggle(shown: bool, on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static) -> AnyElement {
+    let button = crate::shell::organisms::ai::trace::icon_button("tp-panel-toggle".into(), PANEL_RIGHT, shown).on_click(on_click);
+    let tip = SharedString::from(format!("{}  ]", panel_words(shown)));
+    probed("tp-panel-toggle", crate::ui::tooltip::Tooltip::new("tp-panel-toggle-tip", tip).trigger(button))
+}
+
 /// The page's width under which the header's Notify button shows only its bell.
 const HEADER_WORDS_W: f32 = 820.0;
 /// The narrowest a banner's words get before its buttons wrap under them.
@@ -1290,8 +1302,8 @@ impl Shell {
                 let rule = || div().flex_none().w(px(1.0)).h(px(18.0)).mx(px(4.0)).bg(gpui::rgb(0x2A2A2D));
                 div().flex_none().flex().items_center().child(rule()).child(action).child(rule())
             }))
-            .child(self.task_panel_button(cx))
-            .child(self.task_menu(task, run.cloned(), asks, data.steps.len(), theme, cx));
+            .child(self.task_menu(task, run.cloned(), asks, data.steps.len(), theme, cx))
+            .child(self.task_panel_button(cx));
 
         let shown = live_shown(&state);
         // Waiting, not on a question in its session: on you (the flag), a bot or a task.
@@ -1644,13 +1656,7 @@ impl Shell {
     /// The header's panel button, always shown: lit while the panel is.
     fn task_panel_button(&self, cx: &mut Context<Self>) -> AnyElement {
         let shown = self.tp_panel_shown();
-        let button = crate::shell::organisms::ai::trace::icon_button("tp-panel-toggle".into(), PANEL_RIGHT, shown).on_click(cx.listener(move |this, _, _, cx| {
-            this.set_task_panel(!shown, cx);
-        }));
-        probed(
-            "tp-panel-toggle",
-            crate::ui::tooltip::Tooltip::new("tp-panel-toggle-tip", if shown { "Hide properties  ]" } else { "Show properties  ]" }).trigger(button),
-        )
+        panel_toggle(shown, cx.listener(move |this, _, _, cx| this.set_task_panel(!shown, cx)))
     }
 
     /// ⋯: Back, the panel, Activity, Related and Browser (each in the middle column, with the
@@ -1683,7 +1689,7 @@ impl Shell {
                 this.tp.menu = false;
                 this.task_page_back(cx);
             })))
-            .item(MenuItem::new(if panel { "Hide properties" } else { "Show properties" }).shortcut("]").on_select(cx.listener(move |this, _, _, cx| {
+            .item(MenuItem::new(panel_words(panel)).shortcut("]").on_select(cx.listener(move |this, _, _, cx| {
                 this.tp.menu = false;
                 this.set_task_panel(!panel, cx);
             })))
@@ -2773,13 +2779,11 @@ impl Shell {
             .min_w_0()
             .cursor_pointer()
             .children(assignee_fox.map(face))
-            .child(div().flex_none().child(assignee))
-            .children(assignee_fox.and_then(|fox| fox.role.clone()).filter(|role| !role.is_empty()).map(|role| {
-                div().min_w_0().truncate().text_color(gpui::rgb(0x6f6e72)).child(format!("· {}", role.to_lowercase()))
-            }))
+            // No role here: in the 320px panel it only ever showed as "·…" (the bot's page has it).
+            // The name never gives way: "Mira  Profile" fits the panel's 142px value column.
+            .child(div().flex_none().whitespace_nowrap().child(assignee))
             .child(icon(CHEVRON_DOWN).size(px(12.0)).text_color(theme.muted_foreground));
         let mut assignee_menu = DropdownMenu::new("tp-assignee-menu", self.tp.assignee_menu)
-            // The role gives way (… ) so Open profile stays inside the panel.
             .full_width(true)
             .side(Side::Bottom)
             .width(px(200.0))
@@ -2995,17 +2999,17 @@ impl Shell {
             .filter_map(|key| loomfox_core::worker::ASK_BEFORE.iter().find(|(id, _)| id == key).map(|(_, label)| label.to_lowercase()))
             .collect();
         let approver = (!asks.is_empty()).then(|| prop("Approver", text(format!("You, before {}", asks.join(", ")))));
-        // The picker reassigns; Open profile beside it opens the bot's page.
+        // The picker reassigns; Profile beside it opens the bot's page.
         let open_profile = task.fox.as_deref().filter(|fox| company.profile(fox).is_some()).map(|fox| {
             div().flex_none().child(self.bot_link(
                 "tp-assignee-open",
                 fox,
                 LinkLook::Name,
-                div().whitespace_nowrap().text_xs().text_color(theme.muted_foreground).child("Open profile"),
+                div().whitespace_nowrap().text_xs().text_color(theme.muted_foreground).child("Profile"),
                 cx,
             ))
         });
-        let assignee_row = div().flex().items_center().gap_2().min_w_0().child(assignee_menu).children(open_profile).into_any_element();
+        let assignee_row = div().flex().items_center().gap_2().min_w_0().child(div().flex_none().child(assignee_menu)).children(open_profile).into_any_element();
         // Work.
         let work = group()
             .child(prop("Status", status_menu.into_any_element()))
@@ -4026,6 +4030,37 @@ mod tests {
                     .child(probe("approve", div().flex_none().w(px(180.0)).h(px(32.0)))),
             )
         }
+    }
+
+    /// A window holding the header's panel button; a click flips `shown`, as Shell's does.
+    struct PanelButton {
+        shown: bool,
+    }
+
+    impl gpui::Render for PanelButton {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let shown = self.shown;
+            div().size_full().child(panel_toggle(shown, cx.listener(move |this, _, _, cx| {
+                this.shown = !shown;
+                cx.notify();
+            })))
+        }
+    }
+
+    /// The header's panel button hides a shown panel and shows a hidden one, and says which.
+    #[gpui::test]
+    fn the_panel_button_shows_and_hides_the_panel(cx: &mut gpui::TestAppContext) {
+        cx.update(crate::tokens::theme::init);
+        let (view, cx) = cx.add_window_view(|_, _| PanelButton { shown: true });
+        cx.run_until_parked();
+        cx.simulate_click(gpui::point(px(14.0), px(14.0)), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert!(!view.read_with(cx, |view, _| view.shown), "a click hides the panel");
+        cx.simulate_click(gpui::point(px(14.0), px(14.0)), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, _| view.shown), "a second click shows it again");
+        assert_eq!(panel_words(true), "Hide details");
+        assert_eq!(panel_words(false), "Show details");
     }
 
     /// The bug where a review banner's words became one letter a line (its buttons took the
