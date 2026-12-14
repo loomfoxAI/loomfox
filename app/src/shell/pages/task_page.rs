@@ -1491,12 +1491,10 @@ impl Shell {
         // The middle column: the thread (or Activity, Related or Browser, from ⋯, with the way
         // back), what waits on you under it, then the composer.
         let column = |inner: gpui::Div| div().w_full().flex().justify_center().child(inner.w_full().max_w(px(720.0)));
-        // Bots' messages to you about this task (read once drawn, here only on the chat).
-        let mail = match (&self.tp.tab, row) {
-            (TaskTab::Chat, Some((_, info))) => self.task_mail_rows(company, &data.project_id, info, theme, cx),
-            _ => Vec::new(),
-        };
-        let banners: Vec<AnyElement> = mail.into_iter().map(Some).chain([
+        // Bots' messages to you about this task: in the thread by time, read once drawn, so
+        // only on the chat.
+        let mail = if self.tp.tab == TaskTab::Chat { self.task_mail(company, &data.project_id, data.task.id.as_deref(), &data.task.key, cx) } else { Vec::new() };
+        let banners: Vec<AnyElement> = [
             self.co.error.clone().map(|error| crate::shell::templates::companies::error_line(error, theme)),
             self.tp.notice.clone().map(|notice| quiet(&notice, theme)),
             archived_line,
@@ -1506,7 +1504,8 @@ impl Shell {
             ended,
             held.map(IntoElement::into_any_element),
             block_form.map(IntoElement::into_any_element),
-        ])
+        ]
+        .into_iter()
         .flatten()
         .collect();
         let middle = if self.tp.tab == TaskTab::Chat {
@@ -1514,11 +1513,12 @@ impl Shell {
             // one you come back to opens where you left it.
             let shown = self.tp.session_data.as_ref().filter(|_| self.tp.session.is_some()).unwrap_or(data);
             let mut rows = std::hash::DefaultHasher::new();
-            std::hash::Hash::hash(&(shown.chat.len(), shown.runs.len(), shown.detail_edits.len(), self.tp.sent.as_ref().map(|sent| sent.at), self.tp.session.is_some()), &mut rows);
+            // Mail counts too (all of it, so one read in place doesn't move the view).
+            std::hash::Hash::hash(&(shown.chat.len(), shown.runs.len(), shown.detail_edits.len(), mail.len(), self.tp.sent.as_ref().map(|sent| sent.at), self.tp.session.is_some()), &mut rows);
             let newest_yours = shown.chat.last().is_some_and(|message| message.by == GOD);
             let handle = self.tp_scroll(data, std::hash::Hasher::finish(&rows), newest_yours);
             let brief = self.task_brief(company, data, &state, run, now, theme, cx);
-            let chat = self.task_chat_part(company, data, now, theme, cx);
+            let chat = self.task_chat_part(company, data, &mail, now, theme, cx);
             div()
                 .flex_1()
                 .min_w_0()

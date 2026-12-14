@@ -10,6 +10,7 @@
 use gpui::{AnimationExt, AnyElement, Context, FontWeight, ScrollHandle, SharedString, div, point, prelude::*, px};
 use loomfox_core::activity::verb;
 use loomfox_core::fox::GOD;
+use loomfox_core::mail::Mail;
 use loomfox_core::task::TaskStatus;
 use loomfox_core::task_state::TaskState;
 
@@ -578,8 +579,9 @@ impl Shell {
 
     /// The chat part, under the brief: a hairline, then the switcher (three or more sessions)
     /// and the open session's line, or "Nadia picked up OPN-2" for the assignee's chat, then its
-    /// conversation and how it ended.
-    pub(in crate::shell) fn task_chat_part(&self, company: &CompanyView, data: &TaskPageData, now: u64, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    /// conversation, with the bots' mail to you about the task (`mail`) in it by time, and how
+    /// it ended.
+    pub(in crate::shell) fn task_chat_part(&self, company: &CompanyView, data: &TaskPageData, mail: &[Mail], now: u64, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let list = self.task_session_list(data);
         let mut parts: Vec<AnyElement> = vec![div().h(px(1.0)).mt(px(4.0)).mb(px(-4.0)).bg(gpui::rgb(0x1F1F22)).into_any_element()];
         if list.len() >= SWITCHER_FROM {
@@ -590,18 +592,26 @@ impl Shell {
         if let Some(session) = open.filter(|_| show_line) {
             parts.push(self.session_line(company, data, session, list.len(), now, theme, cx));
         }
+        // With no thread drawn, the mail still shows (it is read once drawn), under the line.
+        let mail_alone = |this: &Self, cx: &mut Context<Self>| -> Vec<AnyElement> { mail.iter().enumerate().map(|(n, one)| this.task_mail_row(company, one, n, theme, cx)).collect() };
         match (&self.tp.session, open) {
             (Some(_), Some(session)) => {
                 match &self.tp.session_data {
                     Some(shown) => {
-                        let thread = self.task_thread(company, shown, now, theme, cx);
+                        let thread = self.task_thread(company, shown, mail, now, theme, cx);
                         parts.push(selectable_text::area(&self.ch.select, "tp-session-chat", thread, cx));
                         parts.extend(self.session_end_row(shown, session, theme, cx));
                     },
-                    None => parts.push(quiet("Loading the session…", theme)),
+                    None => {
+                        parts.push(quiet("Loading the session…", theme));
+                        parts.extend(mail_alone(self, cx));
+                    },
                 }
             },
-            (Some(_), None) => parts.push(quiet("This session isn’t on the task any more.", theme)),
+            (Some(_), None) => {
+                parts.push(quiet("This session isn’t on the task any more.", theme));
+                parts.extend(mail_alone(self, cx));
+            },
             (None, _) => {
                 if !show_line && let Some(line) = self.picked_up_line(company, data, now) {
                     parts.push(line);
@@ -615,7 +625,7 @@ impl Shell {
                     let chat = data.chat.iter().filter(|message| !others.contains(&message.by)).cloned().collect();
                     TaskPageData::of_session(data.project_id.clone(), data.task.clone(), chat, runs, data.events.clone(), data.company.clone())
                 });
-                let thread = self.task_thread(company, main_only.as_ref().unwrap_or(data), now, theme, cx);
+                let thread = self.task_thread(company, main_only.as_ref().unwrap_or(data), mail, now, theme, cx);
                 parts.push(selectable_text::area(&self.ch.select, "tp-chat", thread, cx));
                 parts.extend(self.approved_row(data, now));
             },

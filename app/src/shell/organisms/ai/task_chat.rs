@@ -15,6 +15,7 @@ use gpui::{AnyElement, ClipboardItem, Context, FontWeight, InteractiveElement, S
 use loomfox_core::activity::{self, verb};
 use loomfox_core::approval::{Approval, Kind, Status};
 use loomfox_core::fox::GOD;
+use loomfox_core::mail::Mail;
 use loomfox_core::run_trace::{Item, PlanState, State, Trace};
 use loomfox_core::task::Message;
 
@@ -49,6 +50,7 @@ struct BotTurn {
 }
 
 /// What the thread shows, in order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Entry {
     /// Your message: its index in the chat.
     Yours(usize),
@@ -59,6 +61,27 @@ enum Entry {
     Edit(usize),
     /// A folder ask in no bot turn.
     Ask(usize),
+    /// A bot's mail to you about the task: its index in the page's mail.
+    Mail(usize),
+}
+
+/// The thread's entries for the task's mail, each at the time it was sent (one whose time can't
+/// be read goes last).
+fn mail_entries(mail: &[Mail]) -> impl Iterator<Item = (u64, Entry)> + '_ {
+    mail.iter().enumerate().map(|(ix, mail)| (loomfox_core::time::parse_rfc3339(&mail.at).unwrap_or(u64::MAX), Entry::Mail(ix)))
+}
+
+/// Puts the thread in time order: your message before the turn it began at the same second, and
+/// mail after what came at its second, so a bot's mail lands under the turn it came from.
+fn in_order(entries: &mut [(u64, Entry)]) {
+    entries.sort_by_key(|(when, entry)| {
+        let rank = match entry {
+            Entry::Yours(_) => 0,
+            Entry::Mail(_) => 2,
+            _ => 1,
+        };
+        (*when, rank)
+    });
 }
 
 /// The newest rating of the answer at `answer` among task `task`'s `rated` lines.
@@ -135,8 +158,9 @@ impl Shell {
         }
     }
 
-    /// The page's thread: every message and turn, oldest first, the newest at the bottom.
-    pub(in crate::shell) fn task_thread(&self, company: &CompanyView, data: &TaskPageData, now: u64, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    /// The page's thread: every message and turn, and the bots' mail to you about the task
+    /// (`mail`), oldest first, the newest at the bottom.
+    pub(in crate::shell) fn task_thread(&self, company: &CompanyView, data: &TaskPageData, mail: &[Mail], now: u64, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let task = &data.task;
         let id = task.id.clone().unwrap_or_else(|| task.key.clone());
         let at = |ts: &str| loomfox_core::time::parse_rfc3339(ts).unwrap_or(0);
@@ -218,8 +242,8 @@ impl Shell {
         for (k, turn) in turns.iter().enumerate() {
             entries.push((turn.start, Entry::Turn(k)));
         }
-        // Your message before the turn it began, at the same second.
-        entries.sort_by_key(|(when, entry)| (*when, !matches!(entry, Entry::Yours(_))));
+        entries.extend(mail_entries(mail));
+        in_order(&mut entries);
 
         // The newest turn shows its steps, unless you wrote after it: then it folds like the rest.
         let latest_turn = entries.iter().rev().take_while(|(_, entry)| !matches!(entry, Entry::Yours(_))).find_map(|(_, entry)| match entry {
@@ -283,6 +307,7 @@ impl Shell {
                     let rows = self.ask_rows(company, ask, &format!("tp-ask-{ix}"), now, theme, cx);
                     self.bot_message(&format!("tp-ask-{ix}"), head, rows)
                 },
+                Entry::Mail(ix) => self.task_mail_row(company, &mail[*ix], *ix, theme, cx),
             };
             shown.push(element);
         }
@@ -1066,5 +1091,64 @@ mod tests {
         let events = vec![rating(&format!("good {answer}"), "1"), rating(&format!("cleared {answer}"), "2")];
         assert_eq!(rated(&events, "OPN-3", answer), None);
         assert_eq!(rated(&events, "OPN-4", answer), None, "another task's rating");
+    }
+
+    fn mail_at(at: &str) -> Mail {
+        Mail {
+            id: "m1".into(),
+            from: "worker:mira".into(),
+            from_name: "Mira".into(),
+            to: GOD.into(),
+            kind: loomfox_core::mail::Kind::Done,
+            subject: "Re: Task OPN-4".into(),
+            body: "Answered in the OPN-4 chat.".into(),
+            reply_to: None,
+            task: Some("OPN-4".into()),
+            interrupt: false,
+            answered: false,
+            at: at.into(),
+            file: Default::default(),
+        }
+    }
+
+    /// A bot's mail sits in the thread at its time: under the turn it came after, above your
+    /// newer message and the turn that answers it, never under everything.
+    #[test]
+    fn mail_lands_between_the_turns_around_its_time() {
+        let at = |ts: &str| loomfox_core::time::parse_rfc3339(ts).unwrap();
+        let mail = [mail_at("2026-12-13T17:56:10Z")];
+        let mut entries = vec![
+            (at("2026-12-14T02:06:00Z"), Entry::Turn(1)),
+            (at("2026-12-14T02:05:58Z"), Entry::Yours(1)),
+            (at("2026-12-13T17:55:00Z"), Entry::Turn(0)),
+            (at("2026-12-13T17:54:40Z"), Entry::Yours(0)),
+        ];
+        entries.extend(mail_entries(&mail));
+        in_order(&mut entries);
+        let order: Vec<Entry> = entries.into_iter().map(|(_, entry)| entry).collect();
+        assert_eq!(order, [Entry::Yours(0), Entry::Turn(0), Entry::Mail(0), Entry::Yours(1), Entry::Turn(1)]);
+    }
+
+    /// Mail sent the second its turn began still reads under that turn; your message that second
+    /// still leads both.
+    #[test]
+    fn mail_at_a_turns_second_follows_it() {
+        let mail = [mail_at("2026-12-13T17:55:00Z")];
+        let when = loomfox_core::time::parse_rfc3339("2026-12-13T17:55:00Z").unwrap();
+        let mut entries = vec![(when, Entry::Turn(0)), (when, Entry::Yours(0))];
+        entries.extend(mail_entries(&mail));
+        in_order(&mut entries);
+        let order: Vec<Entry> = entries.into_iter().map(|(_, entry)| entry).collect();
+        assert_eq!(order, [Entry::Yours(0), Entry::Turn(0), Entry::Mail(0)]);
+    }
+
+    /// Mail whose time can't be read goes last rather than first.
+    #[test]
+    fn mail_with_no_time_goes_last() {
+        let mail = [mail_at("")];
+        let mut entries = vec![(10, Entry::Turn(0))];
+        entries.extend(mail_entries(&mail));
+        in_order(&mut entries);
+        assert_eq!(entries.last().map(|(_, entry)| *entry), Some(Entry::Mail(0)));
     }
 }

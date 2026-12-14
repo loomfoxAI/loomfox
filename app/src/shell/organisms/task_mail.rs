@@ -1,8 +1,8 @@
 //! A bot's mail to you about a task ("OPN-4 is ready for review", from its run on OPN-4) lives
 //! with that task, never in the bot's DM: the DM is for talking with the bot outside any task.
 //! While it waits in your box it counts on the task's row (and in Needs you and the bell, which
-//! read the same box). The task's page shows it under the thread, as the bot's message with its
-//! markdown, and reads it once drawn: out of your box, so the row, Needs you and the bell clear
+//! read the same box). The task's page shows it in the thread at the time it was sent, as the
+//! bot's message with its markdown, and reads it once drawn: out of your box, so the row, Needs you and the bell clear
 //! together. It stays on the page for the rest of the visit.
 
 use gpui::{AnyElement, Context, FontWeight, div, prelude::*};
@@ -53,13 +53,18 @@ pub(in crate::shell) fn unread_in_tasks(company: &CompanyView) -> usize {
 }
 
 impl Shell {
-    /// Your messages about the task page's task: what it read this visit, then what waits. The
-    /// waiting ones are read after this frame draws them.
-    pub(in crate::shell) fn task_mail_rows(&self, company: &CompanyView, project: &str, task: &TaskRow, theme: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let target = (project.to_string(), task.key.clone());
+    /// Your messages about task `key` (short id `id`) on `project`'s page: what it read this
+    /// visit, then what waits. The thread draws each by its time; the waiting ones are read after
+    /// this frame draws them.
+    pub(in crate::shell) fn task_mail(&self, company: &CompanyView, project: &str, id: Option<&str>, key: &str, cx: &mut Context<Self>) -> Vec<Mail> {
+        let target = (project.to_string(), key.to_string());
         let kept: &[Mail] = if self.task_mail.target.as_ref() == Some(&target) { &self.task_mail.shown } else { &[] };
-        let waiting: Vec<&Mail> =
-            company.home.mail.iter().filter(|mail| about(company, mail, task) && !kept.iter().any(|seen| seen.id == mail.id)).collect();
+        let waiting: Vec<&Mail> = company
+            .home
+            .mail
+            .iter()
+            .filter(|mail| names(task_of(company, mail).as_deref(), id, key) && !kept.iter().any(|seen| seen.id == mail.id))
+            .collect();
         if !waiting.is_empty() {
             let ids: Vec<String> = waiting.iter().map(|mail| mail.id.clone()).collect();
             let target = target.clone();
@@ -68,7 +73,7 @@ impl Shell {
                 let _ = shell.update(cx, |this, cx| this.task_mail_read(target, &ids, cx));
             });
         }
-        kept.iter().chain(waiting).enumerate().map(|(n, mail)| self.task_mail_row(company, mail, n, theme, cx)).collect()
+        kept.iter().chain(waiting).cloned().collect()
     }
 
     /// Reads messages `ids` (drawn on `target`'s page) and keeps them there for the visit; the
@@ -96,7 +101,7 @@ impl Shell {
 
     /// One message: the bot's Message (who, when), its subject, the body as markdown, and Reply,
     /// which answers it on its page (to the task's run, else the bot's box).
-    fn task_mail_row(&self, company: &CompanyView, mail: &Mail, n: usize, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    pub(in crate::shell) fn task_mail_row(&self, company: &CompanyView, mail: &Mail, n: usize, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let now = loomfox_core::time::now_secs();
         let bot = Self::mail_bot(company, mail);
         let who = bot.map(|bot| bot.name.clone()).unwrap_or_else(|| mail.from_name.clone());
@@ -126,7 +131,9 @@ impl Shell {
             ),
         );
         let parts = vec![ai::answer(div().flex().flex_col().gap_2().children(lead).child(text).into_any_element()), reply];
-        probed(format!("tp-mail-{n}"), self.bot_message(&format!("tp-mail-msg-{n}"), head, parts))
+        // The message is the thread's row itself (named tp-mail-{n}), so it spans the column as a
+        // turn does and its time lines up with theirs.
+        self.bot_message(&format!("tp-mail-{n}"), head, parts)
     }
 }
 
