@@ -1024,12 +1024,21 @@ write session records.
   sign-in step shows a banner instead of the strip: "Sign in, then hand the tab back to
   {bot}", "{bot} can't see this tab or what you type. The sign-in stays with {company}.",
   with Cancel (deny) and Hand back to {bot} (I signed in).
-- **Mobile**: the iOS Simulator through `xcrun simctl`. The tab lists the available devices
-  (booted first, then newest runtime). Picking one that is off boots it (`simctl bootstatus -b`)
-  and shuts it down again when the tab closes; a device that was already booted is left
-  running. The screen is a live picture: `simctl io <udid> screenshot` into a temp file about
-  4 times a second, drawn in a rounded frame. Buttons: Open in Simulator, Light, Dark,
-  Screenshot (to the Desktop) and Devices.
+- **Mobile**: the iOS Simulator (`loomfox_core::simulator`; every program goes through its
+  `Backend` trait, so tests use `Fake`). With no device the tab lists the iOS simulators
+  (`simctl list devices available -j`, booted first, "from Xcode 26.4", "On · Fern is using it")
+  and the Android emulators `emulator -list-avds` finds (listed only; none: "No Android emulator
+  found…" with How to set it up). Picking one that is off boots it and shuts it down again when
+  the tab closes. On a device: a toolbar (device ▾ to switch, Home ⇧⌘H, Rotate ⌘→ through the
+  Simulator app's Device › Rotate Right, Dark appearance, Screenshot ⌘S and Record video into
+  the task's files or the row's `screenshots/`, the worktree's Xcode project and Run ⌘R to
+  build, install and launch it, Open a link, "You · driving"), the stage (`simctl io
+  screenshot` 4 times a second), the "Use it like a phone" hints, and the app's log
+  (`log stream --style compact` for its process, with error and warning counts). Input goes
+  through `idb` when it is on the login shell's PATH: a click taps, a drag swipes (stage points
+  mapped to device points through the fitted picture, its scale and which way it is turned),
+  typing (IME included) goes to the app while the stage has focus, Esc gives the keyboard back.
+  Without idb the tab mirrors the screen and shows the install line instead.
 - **Footer** (32px, mono): a meter per signed-in agent plan (its most used window, "23% · 5d
   18h"; the word "Plans" when there are no readings), the company's spend this month against
   its budget, "Needs a look" with up to three bots (paused first, then those past their
@@ -1331,6 +1340,8 @@ The screenshot run also understands these variables:
 - `LOOMFOX_SCREENSHOT_NEW_TAB=browser|markdown|mobile` opens that tab kind.
 - `LOOMFOX_SCREENSHOT_BROWSER=1` listens for `loomfox browser` steps as the app does (point
   `LOOMFOX_HOST_DIR` at a scratch folder), so a stub agent's steps open its Browser tab.
+- `LOOMFOX_SCREENSHOT_SIM_FAKE=1` gives Mobile tabs a made-up simulator (four iPhones and an
+  iPad, a plain screen); `noidb` leaves idb out, `android` adds an emulator.
 - `LOOMFOX_SCREENSHOT_DEVICE=<text>` picks the first simulator whose name contains `text` in the
   Mobile tab, then waits `LOOMFOX_SCREENSHOT_DEVICE_WAIT` ms (30000) for it to boot.
 - `LOOMFOX_SCREENSHOT_CLICKS=<steps>` clicks with real mouse events, run through the window's

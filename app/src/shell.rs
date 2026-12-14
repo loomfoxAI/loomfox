@@ -1100,6 +1100,29 @@ impl Shell {
         cx.notify();
     }
 
+    /// Where a Mobile tab opened in the selected row is: its folder (to find an app to build),
+    /// and where its screenshots go: the task's files for a task's row, else `screenshots/`.
+    fn simulator_place(&self) -> crate::shell::organisms::simulator::Place {
+        use crate::shell::organisms::simulator::Place;
+        let Some(row) = self.selected_row() else { return Place::default() };
+        let (dir, note) = self.cwd(row);
+        let dir = note.is_none().then_some(dir);
+        let task = row.task.as_ref().zip(self.project_of(row)).and_then(|(task, project)| {
+            let project = loomfox_core::Project::open(project.path.clone());
+            loomfox_core::task::get(&project, &[], &task.key).ok().map(|task| loomfox_core::task::files_dir(&project, &task))
+        });
+        match (task, dir) {
+            (Some(files), dir) => Place { dir, saves: Some(files), saves_words: "the task".into(), task: true },
+            (None, Some(dir)) => {
+                let saves = dir.join("screenshots");
+                let folder = dir.file_name().map(|name| name.to_string_lossy().to_string()).unwrap_or_default();
+                let saves_words = format!("{folder}/screenshots");
+                Place { dir: Some(dir), saves: Some(saves), saves_words, task: false }
+            },
+            (None, None) => Place::default(),
+        }
+    }
+
     /// The folder new files go in: the selected fox's folder, or the project's repo for You.
     fn new_file_dir(&self) -> Option<PathBuf> {
         let row = self.selected_row()?;
@@ -1122,7 +1145,10 @@ impl Shell {
                 }
                 Tab::Markdown(cx.new(|cx| MarkdownView::new(path, root, mono, window, cx)))
             },
-            NewTabKind::Mobile => Tab::Simulator(cx.new(SimulatorView::new)),
+            NewTabKind::Mobile => {
+                let place = self.simulator_place();
+                Tab::Simulator(cx.new(|cx| SimulatorView::new(place, window, cx)))
+            },
         };
         self.open_view_tab(tab, window, cx);
     }
