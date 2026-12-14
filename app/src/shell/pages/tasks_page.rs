@@ -1243,9 +1243,8 @@ impl Shell {
     fn tasks_page_card(&self, list: &str, company: &CompanyView, item: &Item, compact: bool, now: u64, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let uid = item.uid();
         let key = format!("{list}-{uid}");
-        let mono = crate::tokens::fonts::mono(cx);
         let focused = self.tk.sel.focus.as_deref() == Some(uid.as_str());
-        let id = div().flex_none().font_family(mono.clone()).text_size(px(11.5)).text_color(theme.muted_foreground).child(item.label());
+        let id = crate::shell::atoms::task_key::task_key(item.label(), px(12.0)).text_color(theme.muted_foreground);
         let title = div().text_size(px(13.5)).font_weight(FontWeight::MEDIUM).text_color(theme.foreground);
         let pr = self.tasks_pr(item, theme).map(|(words, color)| {
             div().flex_none().flex().items_center().gap(px(4.0)).text_size(px(12.0)).text_color(color).child(icon(GIT_PULL_REQUEST).size(px(12.0)).text_color(color)).child(words)
@@ -1262,12 +1261,14 @@ impl Shell {
                 .child(format!("Waiting on {}", item.open_deps.join(", ")))
         });
         let face = self.tasks_face(format!("tasks-face-{key}"), company, item.fox(), 18.0, theme, cx);
+        // A bot's messages to you about the task, unread: they count here, not on its DM.
+        let unread = crate::shell::templates::companies::unread_badge(crate::shell::organisms::task_mail::unread(company, item.task), format!("tasks-unread-card-{}", item.label()), cx);
         let body = if compact {
             div()
                 .flex()
                 .flex_col()
                 .gap(px(5.0))
-                .child(div().flex().items_center().gap(px(8.0)).min_w_0().child(id).child(title.flex_1().min_w_0().truncate().child(item.task.title.clone())))
+                .child(div().flex().items_center().gap(px(8.0)).min_w_0().child(id).child(title.flex_1().min_w_0().truncate().child(item.task.title.clone())).children(unread))
                 .child(div().flex().items_center().gap(px(8.0)).min_w_0().child(div().min_w_0().child(line)).children(pr).children(waits))
         } else {
             let subs = Self::tasks_subs(company, item).map(|(done, total)| {
@@ -1276,7 +1277,7 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap(px(5.0))
-                    .font_family(mono.clone())
+                    .font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric())
                     .text_size(px(12.0))
                     .text_color(theme.muted_foreground)
                     .child(crate::shell::pages::settings_page::progress_ring(done, total, 12.0, theme))
@@ -1286,7 +1287,7 @@ impl Shell {
                 .flex()
                 .flex_col()
                 .gap(px(8.0))
-                .child(div().flex().items_center().justify_between().gap_2().child(id).children(face))
+                .child(div().flex().items_center().justify_between().gap_2().child(id).child(div().flex_1()).children(unread).children(face))
                 .child(title.line_clamp(2).child(item.task.title.clone()))
                 .child(line)
                 .child(
@@ -1594,7 +1595,6 @@ impl Shell {
         let uid = item.uid();
         let picked = self.tk.sel.picked.contains(&uid);
         let focused = self.tk.sel.focus.as_deref() == Some(uid.as_str());
-        let mono = crate::tokens::fonts::mono(cx);
         let cell = |w: f32| div().w(px(w)).flex_none().min_w_0().truncate();
         let tick = {
             let uid = uid.clone();
@@ -1657,6 +1657,8 @@ impl Shell {
             .child(div().flex_none().text_size(px(13.0)).child(who_name))
             .child(div().min_w_0().overflow_hidden().text_size(px(12.5)).child(glyph_word(Glyph::of(&item.state), words, format!("tasks-row-{uid}"), theme, cx)));
         let goal = item.task.goal.and_then(|n| company.home.goals.iter().find(|goal| goal.n == n)).map(|goal| goal.title.clone()).unwrap_or_default();
+        // A bot's messages to you about the task, unread: they count here, not on its DM.
+        let unread = crate::shell::templates::companies::unread_badge(crate::shell::organisms::task_mail::unread(company, item.task), format!("tasks-unread-{}", item.label()), cx);
         let cost = company.home.spend_by_task.get(&(item.project.to_string(), item.task.key.clone())).copied().flatten();
         let (project, task_key, again) = (item.project.to_string(), item.task.key.clone(), uid.clone());
         probed(
@@ -1681,22 +1683,22 @@ impl Shell {
                 .cursor_pointer()
                 .hover(|this| this.bg(hex(0x17171a)))
                 .child(tick)
-                .child(cell(ID_W).font_family(mono.clone()).text_size(px(11.5)).text_color(theme.muted_foreground).child(item.label()))
-                .child(div().flex_1().min_w_0().overflow_hidden().flex().items_center().gap(px(8.0)).child(div().flex_shrink(1.0).min_w_0().overflow_hidden().truncate().child(item.task.title.clone())).children(tag))
+                .child(cell(ID_W).child(crate::shell::atoms::task_key::task_key(item.label(), px(12.0)).text_color(theme.muted_foreground)))
+                .child(div().flex_1().min_w_0().overflow_hidden().flex().items_center().gap(px(8.0)).child(div().flex_shrink(1.0).min_w_0().overflow_hidden().truncate().child(item.task.title.clone())).children(tag).children(unread))
                 .child(who)
                 .child(div().w(px(PROJECT_W)).flex_none().min_w_0().child(chip(theme).child(icon(FOLDER).size(px(11.0)).text_color(theme.muted_foreground)).child(item.project_name.to_string())))
                 .child(cell(GOAL_W).text_size(px(13.0)).text_color(theme.muted_foreground).child(goal))
                 .child(div().w(px(LABELS_W)).flex_none().min_w_0().flex().gap_1().children(
                     item.task.labels.first().map(|label| chip(theme).border_1().border_color(hex(0x303032)).bg(gpui::transparent_black()).child(label.clone())),
                 ))
-                .child(cell(UPDATED_W).font_family(mono.clone()).text_size(px(11.5)).text_color(theme.muted_foreground).child(if item.updated == 0 { "–".to_string() } else { short_ago(item.updated, now) }))
+                .child(cell(UPDATED_W).font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).text_size(px(11.5)).text_color(theme.muted_foreground).child(if item.updated == 0 { "–".to_string() } else { short_ago(item.updated, now) }))
                 .child(
                     div()
                         .w(px(COST_W))
                         .flex_none()
                         .flex()
                         .justify_end()
-                        .font_family(mono)
+                        .font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric())
                         .text_size(px(12.5))
                         .text_color(if cost.is_some() { theme.foreground } else { theme.muted_foreground })
                         .child(cost.map_or("–".to_string(), crate::shell::pages::bots::money)),

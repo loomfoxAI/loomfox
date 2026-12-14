@@ -573,8 +573,8 @@ fn cell(width: f32) -> Div {
 }
 
 /// Code-like text (a folder, a task id, a branch) in the app's code font.
-fn mono_text(text: impl Into<SharedString>, theme: &Theme, cx: &gpui::App) -> Div {
-    div().text_xs().font_family(crate::tokens::fonts::mono(cx)).text_color(theme.muted_foreground).truncate().child(text.into())
+fn muted_text(text: impl Into<SharedString>, theme: &Theme) -> Div {
+    div().text_xs().font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).text_color(theme.muted_foreground).truncate().child(text.into())
 }
 
 /// A segmented choice on the bot page (the Tasks filter, the budget's alert and what happens when
@@ -934,7 +934,7 @@ impl Shell {
                 .items_baseline()
                 .gap_2()
                 .min_w_0()
-                .child(div().text_sm().font_family(crate::tokens::fonts::mono(cx)).font_weight(FontWeight::SEMIBOLD).child("soul.md"))
+                .child(div().text_sm().font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).font_weight(FontWeight::SEMIBOLD).child("soul.md"))
                 .child(div().min_w_0().truncate().text_xs().text_color(theme.muted_foreground).child(format!("{soul_path}{}", edited_on.unwrap_or_default()))),
             Some(self.soul_state(theme, cx)),
             self.soul_editor(window, theme, cx),
@@ -946,7 +946,7 @@ impl Shell {
             facts.push(("Joined", text(short_date(&loomfox_core::time::local(joined).date))));
         }
         facts.push(("This month", text(month_line(data.done_this_month, data.first_time_this_month))));
-        facts.push(("Folder", mono_text(folder.clone(), theme, cx).into_any_element()));
+        facts.push(("Folder", muted_text(folder.clone(), theme).into_any_element()));
         let identity = self.bot_identity(company, fox, facts, theme, cx);
         let edit = &self.co.bot.draft.edit;
         let rules = may_do(edit.may_propose_foxes, edit.may_publish_without_asking);
@@ -1017,7 +1017,7 @@ impl Shell {
                 .text_color(theme.muted_foreground.opacity(0.7))
                 .child(n.to_string())
         };
-        let body = div().px_3().py_4().font_family(crate::tokens::fonts::mono(cx)).text_size(px(12.5)).line_height(px(SOUL_LINE));
+        let body = div().px_3().py_4().font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).text_size(px(12.5)).line_height(px(SOUL_LINE));
         if focused || text.trim().is_empty() {
             return body
                 .flex()
@@ -1118,7 +1118,7 @@ impl Shell {
                 .items_baseline()
                 .gap_2()
                 .min_w_0()
-                .child(div().text_sm().font_family(crate::tokens::fonts::mono(cx)).font_weight(FontWeight::SEMIBOLD).child("MEMORY.md"))
+                .child(div().text_sm().font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).font_weight(FontWeight::SEMIBOLD).child("MEMORY.md"))
                 .child(div().min_w_0().truncate().text_xs().text_color(theme.muted_foreground).child(format!("{folder}/memories/MEMORY.md"))),
             open,
             if notes.is_empty() {
@@ -1195,7 +1195,7 @@ impl Shell {
                     .px_4()
                     .h(px(40.0))
                     .when(removing, |this| this.opacity(0.5))
-                    .child(div().flex_1().min_w_0().text_xs().font_family(crate::tokens::fonts::mono(cx)).truncate().child(name.clone()))
+                    .child(div().flex_1().min_w_0().text_xs().font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).truncate().child(name.clone()))
                     .child(cell(130.0).flex().items_center().gap_2().text_sm().child(dot(level_color(*level, theme))).child(div().truncate().child(from)))
                     .child(cell(90.0).text_xs().text_color(theme.muted_foreground).truncate().child(if removing { "Removed on save".to_string() } else { source.clone() }))
                     .child(cell(64.0).text_xs().text_color(theme.muted_foreground).truncate().child(*how))
@@ -1598,7 +1598,7 @@ impl Shell {
                     .cursor_pointer()
                     .hover(|this| this.bg(theme.accent))
                     .on_click(cx.listener(move |this, _, window, cx| this.open_task_page(&open_project, &open_key, window, cx)))
-                    .child(cell(64.0).child(mono_text(task.id.clone().unwrap_or_else(|| task.key.clone()), theme, cx)))
+                    .child(cell(64.0).child(crate::shell::atoms::task_key::task_key(task.id.clone().unwrap_or_else(|| task.key.clone()), px(12.0)).text_color(theme.muted_foreground)))
                     .child(
                         div()
                             .flex_1()
@@ -1611,7 +1611,7 @@ impl Shell {
                     )
                     .child(cell(STATE_W).flex().child(crate::shell::molecules::task_state::state_badge(&state, format!("worker-task-{ix}"), theme, cx)))
                     .child(cell(120.0).flex_shrink(1.0).text_sm().text_color(theme.muted_foreground).truncate().child(project.map(|p| p.name.clone()).unwrap_or_default()))
-                    .child(cell(200.0).flex_shrink(1.0).child(mono_text(task.branch.clone().unwrap_or_default(), theme, cx)))
+                    .child(cell(200.0).flex_shrink(1.0).child(muted_text(task.branch.clone().unwrap_or_default(), theme)))
                     .child(cell(112.0).flex().justify_end().children(action))
                     .into_any_element()
             })
@@ -2139,7 +2139,7 @@ impl Shell {
                     .gap_3()
                     .px_4()
                     .h(px(40.0))
-                    .child(cell(64.0).child(mono_text(id.clone(), theme, cx)))
+                    .child(cell(64.0).child(crate::shell::atoms::task_key::task_key(id.clone(), px(12.0)).text_color(theme.muted_foreground)))
                     .child(div().flex_1().min_w_0().text_sm().truncate().child(title.clone()))
                     // Where the task stands, in a column of its own as on the board.
                     .child(cell(16.0).flex().justify_center().when_some(state.as_ref(), |this, state| {

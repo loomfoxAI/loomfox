@@ -481,7 +481,7 @@ impl Shell {
                 column(1)
                     .truncate()
                     .text_xs()
-                    .font_family(self.mono.clone())
+                    .font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric())
                     .text_color(theme.muted_foreground)
                     .child(format!("globes/{}", globe.account)),
             )
@@ -603,7 +603,7 @@ impl Shell {
             .text_sm()
             .text_color(theme.muted_foreground)
             .child("Loomfox stops its running agents, closes its terminals, and moves the folder to the Trash, so you can still get it back.")
-            .child(div().text_xs().font_family(self.mono.clone()).child(folder));
+            .child(div().text_xs().font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).child(folder));
         let footer = div()
             .flex()
             .gap_2()

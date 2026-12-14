@@ -915,7 +915,9 @@ pub fn push_branch(dir: &Path, branch: &str) -> Result<(), String> {
 fn github_destination(dir: &Path) -> Option<String> {
     let common = git(dir, &["rev-parse", "--git-common-dir"]).ok()?;
     let common = dir.join(common.trim());
-    if ["remotes", "branches"].iter().any(|old| std::fs::symlink_metadata(common.join(old)).is_ok()) {
+    // Old-style remotes could send a push elsewhere. Debian and Ubuntu's `git init` template
+    // leaves an empty `branches/` folder, so only an empty plain folder is let through.
+    if ["remotes", "branches"].iter().any(|old| !absent_or_empty_dir(&common.join(old))) {
         return None;
     }
     if !keeps_credentials_where_they_go(dir) {
@@ -924,6 +926,13 @@ fn github_destination(dir: &Path) -> Option<String> {
     let fetch = github_url(git(dir, &["remote", "get-url", "origin"]).ok()?.trim())?;
     let push = github_url(git(dir, &["remote", "get-url", "--push", "origin"]).ok()?.trim())?;
     (fetch == push).then_some(push)
+}
+
+fn absent_or_empty_dir(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Err(_) => true,
+        Ok(meta) => meta.is_dir() && std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_none()),
+    }
 }
 
 /// A github.com repository URL over HTTPS or SSH (`https://github.com/o/n`,
@@ -1626,6 +1635,10 @@ pub(crate) mod tests {
             std::fs::remove_dir_all(&path).unwrap();
         }
         assert!(github_destination(&repo).is_some());
+        // The empty `branches/` Debian's `git init` template leaves is no remote.
+        std::fs::create_dir_all(repo.join(".git/branches")).unwrap();
+        assert!(github_destination(&repo).is_some(), "an empty branches/ folder");
+        std::fs::remove_dir_all(repo.join(".git/branches")).unwrap();
 
         // A push that lands: tracked as `push -u` would.
         let github = dir.path().join("github");
@@ -2132,7 +2145,11 @@ prunable gitdir file points to non-existent location
             std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
             let unreadable = driver_overrides(&repo);
             std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
-            assert_eq!(unreadable.unwrap_err(), HOSTILE, "an unreadable config.worktree is refused");
+            // Root reads a mode-000 file anyway (CI containers, the OSS Scanner image).
+            // SAFETY: geteuid only returns a number.
+            if unsafe { libc::geteuid() } != 0 {
+                assert_eq!(unreadable.unwrap_err(), HOSTILE, "an unreadable config.worktree is refused");
+            }
         }
     }
 

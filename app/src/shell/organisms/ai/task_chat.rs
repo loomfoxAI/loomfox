@@ -351,7 +351,7 @@ impl Shell {
             let label = self.agent_label(agent);
             (crate::shell::atoms::logos::agent_glyph(agent, &label, 13.0), label)
         });
-        ai::message_head_by(face, name, role, by, (when > 0).then(|| clock(when, now)), &self.mono)
+        ai::message_head_by(face, name, role, by, (when > 0).then(|| clock(when, now)))
     }
 
     /// One bot turn: its head and trace, folded to its summary when it is an earlier one, then
@@ -503,7 +503,7 @@ impl Shell {
                 .child(div().flex_1().min_w(px(12.0)).h(px(1.0)).bg(gpui::rgb(0x232326)))
                 .into_any_element()
         };
-        let sha_word = |sha: &str| div().font_family(self.mono.clone()).text_size(px(11.5)).child(sha.to_string()).into_any_element();
+        let sha_word = |sha: &str| div().font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).text_size(px(11.5)).child(sha.to_string()).into_any_element();
         let mut rows = Vec::new();
         let (company_path, path) = (company.path.clone(), worktree.to_path_buf());
         let event_of = move |verb: &str, fox: Option<&str>, detail: String| activity::Event { task: event_task.clone(), title: Some(title.clone()), ..activity::Event::new(verb).fox(fox).detail(detail) };

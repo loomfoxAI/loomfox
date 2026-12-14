@@ -76,6 +76,15 @@ pub enum Command {
         #[command(subcommand)]
         command: BrowserCommand,
     },
+    /// The iOS Simulator, for a bot: list and start devices, tap, swipe, type, press buttons,
+    /// open links, take screenshots, and build, install and launch the app from its own
+    /// worktree. A bot's first use in a task waits for the user's approval (exit 4); erasing,
+    /// location, privacy, sign-in and installing anything else ask every time. Refused, or
+    /// the user took over: exit 3. Needs the app open.
+    Simulator {
+        #[command(subcommand)]
+        command: SimulatorCommand,
+    },
     /// What bots' sessions cost this month, from Claude Code's transcripts.
     Usage {
         /// A month like 2026-12. Default: this month.
@@ -113,8 +122,8 @@ pub enum Command {
         #[command(subcommand)]
         command: DispatchCommand,
     },
-    /// Send a message: to `dispatch:<n>`, `worker:<id>`, `GOD` (you), `@all` (the sessions under
-    /// your goal), `@project:<id>` or `@company`. It arrives at the end of the receiver's turn.
+    /// Send a message: to `dispatch:<n>`, `worker:<id>`, `you` (the user), `@all` (the sessions
+    /// under your goal), `@project:<id>` or `@company`. It arrives at the end of the receiver's turn.
     Send {
         #[arg(long)]
         to: String,
@@ -158,7 +167,7 @@ pub enum Command {
         #[arg(long, value_name = "FILE")]
         report: Option<PathBuf>,
     },
-    /// Messages to you (GOD) from bots: questions, reports and replies.
+    /// Messages to you from bots: questions, reports and replies.
     Inbox,
     /// Channels: where you and bots talk. An @-mention in a post (`@fern`, `@you`,
     /// `@channel`) messages them, under the same rules as `send`.
@@ -371,8 +380,8 @@ pub enum FoxCommand {
         name: String,
         #[arg(long, default_value = "")]
         role: String,
-        /// A bot id, or GOD (you).
-        #[arg(long, value_name = "WORKER", default_value = "GOD")]
+        /// A bot id, or `you` (the user).
+        #[arg(long, value_name = "WORKER", default_value = "you")]
         reports_to: String,
         /// `sample:0` to `sample:14`, or a PNG, JPEG or WebP file.
         #[arg(long, value_name = "sample:N|PATH")]
@@ -426,7 +435,7 @@ pub enum FoxCommand {
         /// The bot's id.
         #[arg(value_name = "WORKER")]
         fox: String,
-        /// A bot id, or GOD (you).
+        /// A bot id, or `you` (the user).
         #[arg(long, value_name = "WORKER")]
         reports_to: Option<String>,
         /// Its monthly budget in API-equivalent US dollars.
@@ -445,6 +454,97 @@ pub struct BrowserWho {
     /// The task the step is for (default: the session's task, `LOOMFOX_TASK`).
     #[arg(long)]
     pub task: Option<String>,
+}
+
+/// Who drives the simulator, which device, and why; every simulator step takes these.
+#[derive(clap::Args, Debug, Clone, Default)]
+pub struct SimulatorWho {
+    /// The bot that drives. Default: the bot this session runs as, or you in a session of
+    /// your own; a session can't name another bot.
+    #[arg(long = "worker", value_name = "WORKER")]
+    pub worker: Option<String>,
+    /// The task the step is for (default: the session's task, `LOOMFOX_TASK`).
+    #[arg(long)]
+    pub task: Option<String>,
+    /// The device, by name or udid (default: the one the bot's Mobile tab shows, else the
+    /// first booted, else the first listed).
+    #[arg(long)]
+    pub device: Option<String>,
+    /// Why you need the simulator, in one line: the user reads it on the approval.
+    #[arg(long)]
+    pub why: Option<String>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SimulatorCommand {
+    /// The iOS simulators, on or off, and who uses each.
+    List {
+        #[command(flatten)]
+        who: SimulatorWho,
+    },
+    /// Start the device and show it in the bot's Mobile tab.
+    Boot {
+        #[command(flatten)]
+        who: SimulatorWho,
+    },
+    /// Save the screen as a PNG (default: screenshot.png in the current folder) and print its path.
+    Screenshot {
+        #[arg(long)]
+        out: Option<std::path::PathBuf>,
+        #[command(flatten)]
+        who: SimulatorWho,
+    },
+    /// Tap at a point, in the screen's points from its top left.
+    Tap {
+        x: f32,
+        y: f32,
+        #[command(flatten)]
+        who: SimulatorWho,
+    },
+    /// Swipe from one point to another.
+    Swipe {
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+        /// How long the swipe lasts, in seconds.
+        #[arg(long, default_value_t = 0.3)]
+        secs: f32,
+        #[command(flatten)]
+        who: SimulatorWho,
+    },
+    /// Type text into the focused field.
+    Type {
+        text: String,
+        #[command(flatten)]
+        who: SimulatorWho,
+    },
+    /// Press a hardware button: home, lock, side or siri.
+    Button {
+        name: String,
+        #[command(flatten)]
+        who: SimulatorWho,
+    },
+    /// Open a link (a URL or the app's own scheme) on the device.
+    Openurl {
+        url: String,
+        #[command(flatten)]
+        who: SimulatorWho,
+    },
+    /// Build the Xcode project in this worktree and install it, or install a built `.app`.
+    /// An app from outside the worktree asks the user every time.
+    Install {
+        #[arg(long)]
+        app: Option<std::path::PathBuf>,
+        #[command(flatten)]
+        who: SimulatorWho,
+    },
+    /// Launch an installed app by bundle id (default: the one last installed from the worktree).
+    Launch {
+        bundle_id: Option<String>,
+        #[command(flatten)]
+        who: SimulatorWho,
+    },
 }
 
 #[derive(Subcommand, Debug)]

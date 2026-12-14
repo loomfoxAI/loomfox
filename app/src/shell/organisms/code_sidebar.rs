@@ -1124,7 +1124,7 @@ impl Shell {
                 .on_click(cx.listener(move |this, _, window, cx| this.open_left(path.clone(), None, window, cx)))
                 .child(self.user_avatar(20.0, theme))
                 .child(div().font_weight(FontWeight::SEMIBOLD).text_color(theme.foreground).child("You"))
-                .child(div().ml_auto().min_w_0().truncate().text_xs().font_family(self.mono.clone()).text_color(theme.muted_foreground).child(branch)),
+                .child(div().ml_auto().min_w_0().truncate().text_xs().font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).text_color(theme.muted_foreground).child(branch)),
         )
         .into_any_element()
     }
@@ -1222,7 +1222,7 @@ impl Shell {
                         .child(crate::shell::glyph_mark(glyph, 12.0, format!("session-{id}"), theme, cx))
                         .child(div().flex_shrink(1.0).min_w_0().truncate().text_color(tone).child(row.words.clone()))
                         .when_some(place, |this, place| {
-                            this.child(div().flex_shrink(GIVES_WAY).min_w_0().truncate().font_family(self.mono.clone()).text_color(theme.muted_foreground).child(place))
+                            this.child(div().flex_shrink(GIVES_WAY).min_w_0().truncate().font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).text_color(theme.muted_foreground).child(place))
                         }),
                 ),
         );

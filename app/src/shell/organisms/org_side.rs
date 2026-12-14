@@ -621,7 +621,6 @@ impl Shell {
     /// One live task in the panel: its title and id, its state on one line, a question it
     /// asks, and its buttons.
     fn org_live_task(&self, company: &CompanyView, item: LiveTask, ix: usize, now: u64, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let mono: SharedString = crate::tokens::fonts::mono(cx);
         let short_id = |project: &str, key: &str| {
             company
                 .task_rows()
@@ -637,7 +636,7 @@ impl Shell {
                 .gap_2()
                 .min_w_0()
                 .child(div().flex_1().min_w_0().truncate().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(gpui::rgb(0xf6f5f4)).child(title))
-                .children(id.map(|id| div().flex_none().font_family(mono.clone()).text_size(px(12.0)).text_color(gpui::rgb(0x8e8d91)).child(id)))
+                .children(id.map(|id| crate::shell::atoms::task_key::task_key(id, px(12.0)).text_color(gpui::rgb(0x8e8d91))))
         };
         let state_row = |glyph: Glyph, text: String| {
             div()

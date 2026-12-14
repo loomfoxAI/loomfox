@@ -1042,7 +1042,7 @@ impl Shell {
                 this.child(
                     div()
                         .truncate()
-                        .font_family(self.mono.clone())
+                        .font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric())
                         .text_xs()
                         .text_color(theme.muted_foreground)
                         .child(line),
@@ -1128,7 +1128,6 @@ impl Shell {
         // The commit message uncommitted work gets.
         let title = row.and_then(|row| row.task.as_ref()).map(|task| task.title.clone()).unwrap_or_default();
         let base = form.base.clone();
-        let mono = self.mono.clone();
         let list = |items: &[String], empty: &'static str| {
             div()
                 .flex()
@@ -1136,7 +1135,7 @@ impl Shell {
                 .gap(px(2.0))
                 .max_h(px(140.0))
                 .overflow_hidden()
-                .font_family(mono.clone())
+                .font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric())
                 .text_xs()
                 .when(items.is_empty(), |this| this.text_color(theme.muted_foreground).child(empty))
                 .children(items.iter().take(12).map(|item| div().truncate().child(item.clone())))
@@ -1245,7 +1244,7 @@ impl Shell {
                         .flex()
                         .flex_col()
                         .gap(px(2.0))
-                        .font_family(self.mono.clone())
+                        .font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric())
                         .text_xs()
                         .children(form.dirty.iter().take(12).map(|file| div().truncate().child(file.clone()))),
                 )

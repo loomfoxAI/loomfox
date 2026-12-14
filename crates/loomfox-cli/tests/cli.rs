@@ -272,6 +272,16 @@ fn agent_context_is_json_covering_every_command() {
         "browser pay",
         "browser download",
         "browser sign-in",
+        "simulator list",
+        "simulator boot",
+        "simulator screenshot",
+        "simulator tap",
+        "simulator swipe",
+        "simulator type",
+        "simulator button",
+        "simulator openurl",
+        "simulator install",
+        "simulator launch",
         "devin login",
         "devin logout",
         "devin status",
@@ -279,7 +289,7 @@ fn agent_context_is_json_covering_every_command() {
     ] {
         assert!(commands.contains(&format!("loomfox {expected}").as_str()), "agent-context lacks {expected}");
     }
-    assert_eq!(commands.len(), 97, "a command was added: list it above too");
+    assert_eq!(commands.len(), 107, "a command was added: list it above too");
     let merge = context["commands"].as_array().unwrap().iter().find(|c| c["command"] == "loomfox task merge").unwrap();
     assert!(merge["args"].as_array().unwrap().iter().any(|arg| arg["long"] == "--commit-all"));
     assert!(context["global_options"].as_array().unwrap().iter().any(|arg| arg["long"] == "--json"));
@@ -504,6 +514,13 @@ fn foxes_are_made_renamed_and_validated() {
     assert!(
         env.fails(&["fox", "create", "--name", "Ada", "--portrait", "sample:15"], 1).contains("sample:0 to sample:14")
     );
+    // `you` (the default), `user` and the stored id all mean the user; the id stays "GOD".
+    let ada = env.json(&["fox", "create", "--name", "Ada"]);
+    assert_eq!((ada["reports_to"].as_str(), ada["reports_to_name"].as_str()), (Some("GOD"), Some("You")));
+    for to in ["user", "GOD", "you"] {
+        let ada = env.json(&["fox", "set", "ada", "--reports-to", to]);
+        assert_eq!(ada["reports_to"].as_str(), Some("GOD"), "{to}");
+    }
     let renamed = env.json(&["fox", "rename", "kit", "--name", "Kit Mori"]);
     assert_eq!((renamed["id"].as_str(), renamed["name"].as_str()), (Some("kit"), Some("Kit Mori")));
     assert!(env.ok(&["fox", "show", "kit"]).starts_with("Kit Mori (kit)"));

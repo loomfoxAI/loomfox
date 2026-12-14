@@ -80,15 +80,16 @@ impl Sender {
     }
 }
 
-/// Resolves a handle to mailboxes: `dispatch:<n>`, `worker:<id>`, `GOD` (or `you`), `@all` (the
-/// live dispatches under the sender's goal), `@project:<id>`, `@company` (every live dispatch).
+/// Resolves a handle to mailboxes: `dispatch:<n>`, `worker:<id>`, `you` (or `user`, or the stored
+/// id `GOD`), `@all` (the live dispatches under the sender's goal), `@project:<id>`, `@company`
+/// (every live dispatch).
 /// Whether the sender may reach them without your approval is [`needs_approval`]'s call.
 pub fn route(company: &Company, sender: &Sender, to: &str, live: Live) -> Result<Vec<Mailbox>, String> {
     let to = to.trim();
     let others = |runs: Vec<Run>| -> Vec<Mailbox> {
         runs.into_iter().filter(|run| sender.run().is_none_or(|me| me.n != run.n)).map(|run| Mailbox::Dispatch(run.n)).collect()
     };
-    let boxes = if to.eq_ignore_ascii_case(GOD) || to.eq_ignore_ascii_case("you") {
+    let boxes = if [GOD, "you", "user"].iter().any(|alias| to.eq_ignore_ascii_case(alias)) {
         vec![Mailbox::God]
     } else if let Some(n) = to.strip_prefix("dispatch:") {
         let n: u32 = n.trim().parse().map_err(|_| format!("\"{to}\" isn't a dispatch number."))?;
@@ -123,7 +124,7 @@ pub fn route(company: &Company, sender: &Sender, to: &str, live: Live) -> Result
         crate::channel::member_boxes(company, name.trim(), me, live)?
     } else {
         return Err(format!(
-            "\"{to}\" isn't someone to send to: use dispatch:<n>, worker:<id>, GOD, @all, @project:<id> or @company."
+            "\"{to}\" isn't someone to send to: use dispatch:<n>, worker:<id>, you, @all, @project:<id> or @company."
         ));
     };
     Ok(boxes)

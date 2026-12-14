@@ -379,7 +379,7 @@ impl Shell {
 
     /// The Browser rules `rules`, for a bot (its page's Browser tab) or for you (Settings ›
     /// You). `who` starts a sentence ("Rae", "Your session") and `them` goes mid-sentence.
-    pub(in crate::shell) fn ws_browser(&self, who: &str, them: &str, rules: &Browser, mono: &SharedString, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    pub(in crate::shell) fn ws_browser(&self, who: &str, them: &str, rules: &Browser, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let name = who;
         let note = |text: String| div().text_xs().text_color(theme.muted_foreground).child(text);
         let heading = |text: String| div().pt_2().text_sm().font_weight(FontWeight::SEMIBOLD).child(text);
@@ -391,7 +391,7 @@ impl Shell {
                 Policy::Ask => brand::apricot(),
                 Policy::Never => theme.destructive,
             };
-            row(
+            text_row(
                 dot(color),
                 div().text_sm().child(site.host.clone()),
                 match site.access {
@@ -414,7 +414,6 @@ impl Shell {
                         )),
                     ))
                     .into_any_element(),
-                mono,
                 theme,
             )
         })
@@ -635,13 +634,12 @@ impl Shell {
     /// the custom MCP server form with what the last change said.
     pub(in crate::shell) fn connector_parts(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<ConnectorParts> {
         let company = self.current_company()?;
-        let mono: SharedString = crate::tokens::fonts::mono(cx);
         let all = worker::connectors(&company.path);
         let added = all.iter().enumerate().map(|(ix, connector)| {
             let users: Vec<String> =
                 company.profiles.iter().filter(|p| p.connectors.contains(&connector.id)).map(|p| p.name.clone()).collect();
             let id = connector.id.clone();
-            row(
+            text_row(
                 crate::shell::atoms::logos::connector_logo(connector, 28.0).into_any_element(),
                 div().text_sm().child(connector.name.clone()),
                 format!("{} · {}", where_line(connector), if users.is_empty() { "no bot uses it".to_string() } else { users.join(", ") }),
@@ -655,7 +653,6 @@ impl Shell {
                     ),
                 )
                 .into_any_element(),
-                &mono,
                 theme,
             )
         });
@@ -740,7 +737,6 @@ impl Shell {
 
     /// Settings › Skills library: the skills.sh library and which workers have each.
     pub(in crate::shell) fn library_page(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let mono: SharedString = crate::tokens::fonts::mono(cx);
         let library = skills::home().map(|home| skills::level_skills(&skills::store(&home))).unwrap_or_default();
         let company = self.current_company();
         let rows = library.iter().map(|skill| {
@@ -755,7 +751,7 @@ impl Shell {
             let title = div().text_sm().child(skill.name.clone());
             match &skill.description {
                 Some(description) => text_row(initials_tile(&skill.name, theme), title, description.clone(), users, theme),
-                None => row(initials_tile(&skill.name, theme), title, crate::shell::display_path(&skill.path), users, &mono, theme),
+                None => text_row(initials_tile(&skill.name, theme), title, crate::shell::display_path(&skill.path), users, theme),
             }
         });
         div()
@@ -801,9 +797,8 @@ impl Shell {
             ))
             // Your own agent sessions browse as you: the same rules bots have, kept for you.
             .when(self.ws.worker == GOD, |this| {
-                let mono: SharedString = crate::tokens::fonts::mono(cx);
                 let rules = self.ws.browser.clone();
-                this.child(div().pt_4().child(section("Browser", None, theme).child(self.ws_browser("Your session", "your session", &rules, &mono, theme, cx))))
+                this.child(div().pt_4().child(section("Browser", None, theme).child(self.ws_browser("Your session", "your session", &rules, theme, cx))))
             })
             .into_any_element()
     }
@@ -998,17 +993,8 @@ pub(in crate::shell) fn initials_tile(name: &str, theme: &Theme) -> AnyElement {
         .into_any_element()
 }
 
-/// A settings row whose subline is prose (a description), in the body font.
+/// A settings row: tile, title, a subline (a description, command or path) and a control on the right.
 pub(in crate::shell) fn text_row(tile: AnyElement, title: impl IntoElement, line: String, control: AnyElement, theme: &Theme) -> AnyElement {
-    row_in(tile, title, line, control, None, theme)
-}
-
-/// A settings row: tile, title, a mono subline (a command or path), and a control on the right.
-pub(in crate::shell) fn row(tile: AnyElement, title: impl IntoElement, line: String, control: AnyElement, mono: &SharedString, theme: &Theme) -> AnyElement {
-    row_in(tile, title, line, control, Some(mono.clone()), theme)
-}
-
-fn row_in(tile: AnyElement, title: impl IntoElement, line: String, control: AnyElement, font: Option<SharedString>, theme: &Theme) -> AnyElement {
     div()
         .flex()
         .items_center()
@@ -1028,7 +1014,6 @@ fn row_in(tile: AnyElement, title: impl IntoElement, line: String, control: AnyE
                     div()
                         .truncate()
                         .text_xs()
-                        .when_some(font, |this, font| this.font_family(font))
                         .text_color(theme.muted_foreground)
                         .child(line),
                 ),

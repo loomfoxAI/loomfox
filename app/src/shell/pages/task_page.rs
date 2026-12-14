@@ -261,6 +261,18 @@ const RUN_END_W: f32 = 56.0;
 const PANEL_W: f32 = 320.0;
 /// The narrowest the chat gets beside the panel; narrower, the panel shows over the chat.
 const CHAT_MIN_W: f32 = 340.0;
+/// The words for showing or hiding the panel, on its header button and in ⋯.
+fn panel_words(shown: bool) -> &'static str {
+    if shown { "Hide details" } else { "Show details" }
+}
+
+/// The header's panel button: the panel glyph, lit while the panel shows, with its tooltip.
+fn panel_toggle(shown: bool, on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static) -> AnyElement {
+    let button = crate::shell::organisms::ai::trace::icon_button("tp-panel-toggle".into(), PANEL_RIGHT, shown).on_click(on_click);
+    let tip = SharedString::from(format!("{}  ]", panel_words(shown)));
+    probed("tp-panel-toggle", crate::ui::tooltip::Tooltip::new("tp-panel-toggle-tip", tip).trigger(button))
+}
+
 /// The page's width under which the header's Notify button shows only its bell.
 const HEADER_WORDS_W: f32 = 820.0;
 /// The narrowest a banner's words get before its buttons wrap under them.
@@ -1156,7 +1168,6 @@ impl Shell {
 
     /// The task page.
     pub(in crate::shell) fn task_page(&self, company: &CompanyView, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let mono: SharedString = crate::tokens::fonts::mono(cx);
         let Some(data) = &self.tp.data else {
             let line = if self.tp.loading { "Loading the task…" } else { "This task can't be found any more." };
             return div().p_8().child(quiet(line, theme)).into_any_element();
@@ -1278,7 +1289,7 @@ impl Shell {
             .border_b_1()
             .border_color(gpui::rgb(0x1f1f22))
             // "forge / OPN-2" over the brief; the strip (id, title, status) once its title scrolls away.
-            .child(self.task_header_lead(company, data, &state, condensed, &mono, theme, cx))
+            .child(self.task_header_lead(company, data, &state, condensed, theme, cx))
             .children(browser_pill)
             .children(who)
             .child(arrows)
@@ -1291,8 +1302,8 @@ impl Shell {
                 let rule = || div().flex_none().w(px(1.0)).h(px(18.0)).mx(px(4.0)).bg(gpui::rgb(0x2A2A2D));
                 div().flex_none().flex().items_center().child(rule()).child(action).child(rule())
             }))
-            .child(self.task_panel_button(cx))
-            .child(self.task_menu(task, run.cloned(), asks, data.steps.len(), theme, cx));
+            .child(self.task_menu(task, run.cloned(), asks, data.steps.len(), theme, cx))
+            .child(self.task_panel_button(cx));
 
         let shown = live_shown(&state);
         // Waiting, not on a question in its session: on you (the flag), a bot or a task.
@@ -1480,7 +1491,12 @@ impl Shell {
         // The middle column: the thread (or Activity, Related or Browser, from ⋯, with the way
         // back), what waits on you under it, then the composer.
         let column = |inner: gpui::Div| div().w_full().flex().justify_center().child(inner.w_full().max_w(px(720.0)));
-        let banners: Vec<AnyElement> = [
+        // Bots' messages to you about this task (read once drawn, here only on the chat).
+        let mail = match (&self.tp.tab, row) {
+            (TaskTab::Chat, Some((_, info))) => self.task_mail_rows(company, &data.project_id, info, theme, cx),
+            _ => Vec::new(),
+        };
+        let banners: Vec<AnyElement> = mail.into_iter().map(Some).chain([
             self.co.error.clone().map(|error| crate::shell::templates::companies::error_line(error, theme)),
             self.tp.notice.clone().map(|notice| quiet(&notice, theme)),
             archived_line,
@@ -1490,8 +1506,7 @@ impl Shell {
             ended,
             held.map(IntoElement::into_any_element),
             block_form.map(IntoElement::into_any_element),
-        ]
-        .into_iter()
+        ])
         .flatten()
         .collect();
         let middle = if self.tp.tab == TaskTab::Chat {
@@ -1525,7 +1540,7 @@ impl Shell {
         } else {
             let (title, body) = match self.tp.tab {
                 TaskTab::Activity => ("Activity", self.activity_tab(company, data, now, theme, cx)),
-                TaskTab::Related => ("Related", self.related_tab(company, data, &mono, theme, cx)),
+                TaskTab::Related => ("Related", self.related_tab(company, data, theme, cx)),
                 _ => ("Browser", self.browser_tab(company, data, run, now, theme, cx)),
             };
             let back = probed(
@@ -1568,7 +1583,7 @@ impl Shell {
         // The description lives in the brief now: the panel keeps properties and sessions.
         let sections: Vec<AnyElement> = self.task_sessions(company, data, now, theme, cx).into_iter().collect();
         let narrow = self.tp_narrow();
-        let panel = self.tp_panel_shown().then(|| self.task_panel(company, data, run, now, sections, &mono, theme, cx)).map(|panel| self.tp_panel_with_edge(panel, cx));
+        let panel = self.tp_panel_shown().then(|| self.task_panel(company, data, run, now, sections, theme, cx)).map(|panel| self.tp_panel_with_edge(panel, cx));
         // Narrow, the panel lies over the chat's right edge instead of squeezing it.
         let panel = panel.map(|panel| match narrow {
             true => div().absolute().top_0().right_0().bottom_0().shadow_lg().child(panel).into_any_element(),
@@ -1641,13 +1656,7 @@ impl Shell {
     /// The header's panel button, always shown: lit while the panel is.
     fn task_panel_button(&self, cx: &mut Context<Self>) -> AnyElement {
         let shown = self.tp_panel_shown();
-        let button = crate::shell::organisms::ai::trace::icon_button("tp-panel-toggle".into(), PANEL_RIGHT, shown).on_click(cx.listener(move |this, _, _, cx| {
-            this.set_task_panel(!shown, cx);
-        }));
-        probed(
-            "tp-panel-toggle",
-            crate::ui::tooltip::Tooltip::new("tp-panel-toggle-tip", if shown { "Hide properties  ]" } else { "Show properties  ]" }).trigger(button),
-        )
+        panel_toggle(shown, cx.listener(move |this, _, _, cx| this.set_task_panel(!shown, cx)))
     }
 
     /// ⋯: Back, the panel, Activity, Related and Browser (each in the middle column, with the
@@ -1680,7 +1689,7 @@ impl Shell {
                 this.tp.menu = false;
                 this.task_page_back(cx);
             })))
-            .item(MenuItem::new(if panel { "Hide properties" } else { "Show properties" }).shortcut("]").on_select(cx.listener(move |this, _, _, cx| {
+            .item(MenuItem::new(panel_words(panel)).shortcut("]").on_select(cx.listener(move |this, _, _, cx| {
                 this.tp.menu = false;
                 this.set_task_panel(!panel, cx);
             })))
@@ -2505,7 +2514,7 @@ impl Shell {
     /// Related: what waits for it, the same goal, mentions, and branches touching its files.
     /// The bots' browser steps for the task, newest first: what, where, how it went, and the
     /// approval it waited on.
-    fn related_tab(&self, company: &CompanyView, data: &TaskPageData, mono: &SharedString, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn related_tab(&self, company: &CompanyView, data: &TaskPageData, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let Some(id) = data.task.id.clone() else {
             return quiet("Nothing links to this task yet.", theme);
         };
@@ -2534,7 +2543,7 @@ impl Shell {
                     .border_color(theme.border)
                     .cursor_pointer()
                     .hover(|this| this.bg(theme.accent))
-                    .child(div().flex_none().text_xs().font_family(mono.clone()).text_color(gpui::rgb(0x6f6e72)).child(target.clone()))
+                    .child(crate::shell::atoms::task_key::task_key(target.clone(), px(12.0)).text_color(gpui::rgb(0x6f6e72)))
                     .children(fox.map(|fox| crate::shell::molecules::foxes::fox_avatar(&fox.name, fox.portrait.as_ref(), 18.0)))
                     .child(
                         div()
@@ -2617,7 +2626,7 @@ impl Shell {
                         .border_color(theme.border)
                         .cursor_pointer()
                         .hover(|this| this.bg(theme.accent))
-                        .child(div().flex_none().text_xs().font_family(mono.clone()).text_color(gpui::rgb(0x6f6e72)).child(other.clone()))
+                        .child(crate::shell::atoms::task_key::task_key(other.clone(), px(12.0)).text_color(gpui::rgb(0x6f6e72)))
                         .child(div().flex_1().min_w_0().truncate().text_size(px(13.5)).child(format!("{who}: “{text}”")))
                         .child(div().text_xs().font_features(crate::tokens::fonts::numeric()).text_color(theme.muted_foreground).child(when))
                         .on_click(cx.listener(move |this, _, window, cx| this.open_task_id(&target, window, cx))),
@@ -2682,7 +2691,6 @@ impl Shell {
         run: Option<&crate::data::RunView>,
         now: u64,
         sections: Vec<AnyElement>,
-        mono: &SharedString,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -2771,13 +2779,11 @@ impl Shell {
             .min_w_0()
             .cursor_pointer()
             .children(assignee_fox.map(face))
-            .child(div().flex_none().child(assignee))
-            .children(assignee_fox.and_then(|fox| fox.role.clone()).filter(|role| !role.is_empty()).map(|role| {
-                div().min_w_0().truncate().text_color(gpui::rgb(0x6f6e72)).child(format!("· {}", role.to_lowercase()))
-            }))
+            // No role here: in the 320px panel it only ever showed as "·…" (the bot's page has it).
+            // The name never gives way: "Mira  Profile" fits the panel's 142px value column.
+            .child(div().flex_none().whitespace_nowrap().child(assignee))
             .child(icon(CHEVRON_DOWN).size(px(12.0)).text_color(theme.muted_foreground));
         let mut assignee_menu = DropdownMenu::new("tp-assignee-menu", self.tp.assignee_menu)
-            // The role gives way (… ) so Open profile stays inside the panel.
             .full_width(true)
             .side(Side::Bottom)
             .width(px(200.0))
@@ -2917,7 +2923,7 @@ impl Shell {
                 .text_sm()
                 .cursor_pointer()
                 .hover(|this| this.bg(theme.accent))
-                .children(lead.map(|lead| div().flex_none().text_xs().font_family(mono.clone()).text_color(theme.muted_foreground).child(lead)))
+                .children(lead.map(|lead| crate::shell::atoms::task_key::task_key(lead, px(12.0)).text_color(theme.muted_foreground)))
                 .child(div().min_w_0().truncate().child(line))
         };
         let add_box = |input: Entity<TextInput>, probe: &'static str, rows: Vec<AnyElement>, close: fn(&mut Shell), cx: &mut Context<Self>| {
@@ -2993,17 +2999,17 @@ impl Shell {
             .filter_map(|key| loomfox_core::worker::ASK_BEFORE.iter().find(|(id, _)| id == key).map(|(_, label)| label.to_lowercase()))
             .collect();
         let approver = (!asks.is_empty()).then(|| prop("Approver", text(format!("You, before {}", asks.join(", ")))));
-        // The picker reassigns; Open profile beside it opens the bot's page.
+        // The picker reassigns; Profile beside it opens the bot's page.
         let open_profile = task.fox.as_deref().filter(|fox| company.profile(fox).is_some()).map(|fox| {
             div().flex_none().child(self.bot_link(
                 "tp-assignee-open",
                 fox,
                 LinkLook::Name,
-                div().whitespace_nowrap().text_xs().text_color(theme.muted_foreground).child("Open profile"),
+                div().whitespace_nowrap().text_xs().text_color(theme.muted_foreground).child("Profile"),
                 cx,
             ))
         });
-        let assignee_row = div().flex().items_center().gap_2().min_w_0().child(assignee_menu).children(open_profile).into_any_element();
+        let assignee_row = div().flex().items_center().gap_2().min_w_0().child(div().flex_none().child(assignee_menu)).children(open_profile).into_any_element();
         // Work.
         let work = group()
             .child(prop("Status", status_menu.into_any_element()))
@@ -3246,7 +3252,7 @@ impl Shell {
                     .items_center()
                     .gap_2()
                     .min_w_0()
-                    .child(div().min_w_0().truncate().text_xs().font_family(mono.clone()).child(branch.clone()))
+                    .child(div().min_w_0().truncate().text_xs().font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).child(branch.clone()))
                     .child(probed(
                         "tp-branch-copy",
                         crate::ui::tooltip::Tooltip::new("tp-branch-copy-tip", "Copy the branch name").trigger(
@@ -3352,12 +3358,12 @@ impl Shell {
                         .gap_2()
                         .py(px(4.0))
                         .text_xs()
-                        .font_family(mono.clone())
+                        .font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric())
                         .child(div().flex_1().min_w_0().truncate().child(path.clone()))
                         .child(div().flex_none().text_color(brand::working()).child(format!("+{added}")))
                         .child(div().flex_none().text_color(gpui::rgb(0xF07A6A)).child(format!("−{removed}")))
                 }))
-                .child(div().pt_2().text_xs().font_family(mono.clone()).text_color(theme.muted_foreground).truncate().child(format!("branch {branch}")))
+                .child(div().pt_2().text_xs().font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).text_color(theme.muted_foreground).truncate().child(format!("branch {branch}")))
                 .into_any_element(),
         };
 
@@ -3384,7 +3390,7 @@ impl Shell {
                             .rounded(px(6.0))
                             .cursor_pointer()
                             .hover(|this| this.bg(theme.accent))
-                            .child(div().w(px(52.0)).flex_none().text_xs().font_family(mono.clone()).text_color(theme.muted_foreground).child(other.clone()))
+                            .child(crate::shell::atoms::task_key::task_key(other.clone(), px(12.0)).w(px(52.0)).text_color(theme.muted_foreground))
                             .child(div().flex_1().min_w_0().truncate().text_sm().child(row.map(|row| row.title.clone()).unwrap_or_default()))
                             .children(row.map(|row| state_badge(&row_state(company, row, now), format!("tp-ptask-{ix}"), theme, cx)))
                             .on_click(cx.listener(move |this, _, window, cx| this.open_task_id(&target, window, cx))),
@@ -4024,6 +4030,37 @@ mod tests {
                     .child(probe("approve", div().flex_none().w(px(180.0)).h(px(32.0)))),
             )
         }
+    }
+
+    /// A window holding the header's panel button; a click flips `shown`, as Shell's does.
+    struct PanelButton {
+        shown: bool,
+    }
+
+    impl gpui::Render for PanelButton {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let shown = self.shown;
+            div().size_full().child(panel_toggle(shown, cx.listener(move |this, _, _, cx| {
+                this.shown = !shown;
+                cx.notify();
+            })))
+        }
+    }
+
+    /// The header's panel button hides a shown panel and shows a hidden one, and says which.
+    #[gpui::test]
+    fn the_panel_button_shows_and_hides_the_panel(cx: &mut gpui::TestAppContext) {
+        cx.update(crate::tokens::theme::init);
+        let (view, cx) = cx.add_window_view(|_, _| PanelButton { shown: true });
+        cx.run_until_parked();
+        cx.simulate_click(gpui::point(px(14.0), px(14.0)), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert!(!view.read_with(cx, |view, _| view.shown), "a click hides the panel");
+        cx.simulate_click(gpui::point(px(14.0), px(14.0)), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, _| view.shown), "a second click shows it again");
+        assert_eq!(panel_words(true), "Hide details");
+        assert_eq!(panel_words(false), "Show details");
     }
 
     /// The bug where a review banner's words became one letter a line (its buttons took the

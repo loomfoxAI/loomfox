@@ -73,6 +73,60 @@ pub fn code(cx: &App) -> SharedString {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
+    /// The few files that may draw text in the code font.
+    const CODE_FONT_FILES: [&str; 7] = [
+        "main.rs",
+        "shell.rs",
+        "shell/organisms/terminal_view.rs",
+        "shell/organisms/diff_view.rs",
+        "shell/organisms/viewer.rs",
+        "shell/organisms/markdown.rs",
+        "shell/pages/approval_detail.rs",
+    ];
+
+    fn rust_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                rust_files(&path, out);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    #[test]
+    fn only_code_views_draw_in_the_code_font() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        rust_files(&src, &mut files);
+        let mut offenders = Vec::new();
+        for file in files {
+            let rel = file.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
+            if rel == "tokens/fonts.rs" {
+                continue;
+            }
+            let text = std::fs::read_to_string(&file).unwrap();
+            for (ix, line) in text.lines().enumerate() {
+                let code = line.split("//").next().unwrap_or("");
+                let compact: String = code.split_whitespace().collect();
+                // The monospace font itself: only the terminal grid draws in it.
+                if compact.contains("fonts::code(") && rel != "shell/organisms/terminal_view.rs" {
+                    offenders.push(format!("{rel}:{} (fonts::code is the terminal grid's alone)", ix + 1));
+                }
+                if CODE_FONT_FILES.contains(&rel.as_str()) {
+                    continue;
+                }
+                if compact.contains("fonts::mono(") || compact.contains("font_family(mono") || compact.contains("font_family(self.mono") {
+                    offenders.push(format!("{rel}:{}", ix + 1));
+                }
+            }
+        }
+        assert!(offenders.is_empty(), "text outside a terminal, viewer or diff is drawn in the UI font (fonts::SANS with fonts::numeric()), not the code font: {offenders:?}");
+    }
+
     #[test]
     fn numbers_use_tabular_figures() {
         assert_eq!(super::numeric().tag_value_list(), [("tnum".to_string(), 1)]);

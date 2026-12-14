@@ -1199,7 +1199,7 @@ impl Shell {
                 .child(div().flex_1().min_w_0().child(self.skl.search.clone()))
                 .child(
                     div()
-                        .font_family(fonts::mono(cx))
+                        .font_family(fonts::SANS).font_features(fonts::numeric())
                         .text_size(px(11.0))
                         .text_color(hex(DIM))
                         .child("/"),
@@ -1250,7 +1250,7 @@ impl Shell {
             .child("Company skills live in")
             .child(
                 div()
-                    .font_family(fonts::mono(cx))
+                    .font_family(fonts::SANS).font_features(fonts::numeric())
                     .text_size(px(12.0))
                     .text_color(hex(MUTED))
                     .child(short_path(&company.path.join("skills"))),
@@ -1325,7 +1325,6 @@ impl Shell {
         skill: &LibrarySkill,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mono = fonts::mono(cx);
         let users = users(company, skill);
         let updating = self.skl.updating.contains(&skill.folder);
         let update_line = if updating {
@@ -1365,7 +1364,7 @@ impl Shell {
             div().text_size(px(12.5)).text_color(hex(MUTED)).child(version)
         } else {
             div()
-                .font_family(mono.clone())
+                .font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric())
                 .text_size(px(12.5))
                 .text_color(hex(FG))
                 .truncate()
@@ -1456,7 +1455,7 @@ impl Shell {
                                 )
                                 .child(
                                     div()
-                                        .font_family(mono)
+                                        .font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric())
                                         .text_size(px(12.0))
                                         .text_color(hex(DIM))
                                         .truncate()
@@ -1838,7 +1837,6 @@ impl Shell {
             })
             .or_else(|| files.first().map(|file| file.path.clone()));
 
-        let mono = fonts::mono(cx);
         let file_rows: Vec<AnyElement> = files
             .iter()
             .enumerate()
@@ -1857,7 +1855,7 @@ impl Shell {
                         .py(px(5.0))
                         .rounded(px(6.0))
                         .cursor_pointer()
-                        .font_family(mono.clone())
+                        .font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric())
                         .text_size(px(12.5))
                         .text_color(hex(if on { FG } else { MUTED }))
                         .when(on, |this| this.bg(hex(DIVIDER)))
@@ -1994,7 +1992,6 @@ impl Shell {
 
     /// The open file: SKILL.md rendered (front matter apart), or any file's text.
     fn skill_viewer(&self, skill: &LibrarySkill, file: Option<&str>, cx: &mut Context<Self>) -> Div {
-        let mono = fonts::mono(cx);
         let panel = div().flex_1().min_w_0().flex().flex_col().px(px(26.0)).py(px(18.0));
         let Some(file) = file else {
             return panel
@@ -2017,7 +2014,7 @@ impl Shell {
             .mb_3()
             .child(
                 div()
-                    .font_family(mono.clone())
+                    .font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric())
                     .text_size(px(12.0))
                     .text_color(hex(MUTED))
                     .truncate()
@@ -2042,7 +2039,7 @@ impl Shell {
             Some(text) if source_view => div()
                 .flex()
                 .flex_col()
-                .font_family(mono.clone())
+                .font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric())
                 .text_size(px(12.5))
                 .text_color(hex(0xD9D8D6))
                 .children(
@@ -2070,7 +2067,7 @@ impl Shell {
                             .border_1()
                             .border_color(hex(DIVIDER))
                             .bg(hex(FRONT_BG))
-                            .font_family(mono.clone())
+                            .font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric())
                             .text_size(px(12.5))
                             .line_height(px(20.0))
                             .text_color(hex(MUTED))
@@ -2098,10 +2095,9 @@ impl Shell {
         update: Option<&Update>,
         cx: &mut Context<Self>,
     ) -> Div {
-        let mono = fonts::mono(cx);
         let mono_text = |text: String, color: u32| {
             div()
-                .font_family(mono.clone())
+                .font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric())
                 .text_size(px(12.5))
                 .text_color(hex(color))
                 .child(text)
@@ -2401,7 +2397,6 @@ impl Shell {
         let Some(company) = self.current_company() else {
             return div().into_any_element();
         };
-        let mono = fonts::mono(cx);
         let tabs = self.skill_seg(
             "skill-add-tab",
             [(BOX, "skills.sh"), (GITHUB, "GitHub URL"), (FOLDER, "Local folder")]
@@ -2599,7 +2594,7 @@ impl Shell {
                             )
                             .child(
                                 div()
-                                    .font_family(mono.clone())
+                                    .font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric())
                                     .text_size(px(11.0))
                                     .text_color(hex(DIM))
                                     .child("esc"),
@@ -2664,7 +2659,7 @@ impl Shell {
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .font_family(mono.clone())
+                                    .font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric())
                                     .text_size(px(12.0))
                                     .text_color(hex(0xD9D8D6))
                                     .child(saved),
@@ -2775,7 +2770,6 @@ impl Shell {
                 )
                 .into_any_element();
         };
-        let mono = fonts::mono(cx);
         let rows: Vec<AnyElement> = results
             .iter()
             .enumerate()
@@ -2837,7 +2831,7 @@ impl Shell {
                                         div()
                                             .min_w_0()
                                             .truncate()
-                                            .font_family(mono.clone())
+                                            .font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric())
                                             .text_size(px(12.0))
                                             .text_color(hex(DIM))
                                             .child(found.key()),
@@ -2902,7 +2896,6 @@ impl Shell {
         let Some(company) = self.current_company() else {
             return div().into_any_element();
         };
-        let mono = fonts::mono(cx);
         let skills: Vec<(&LibrarySkill, &Update)> = folders
             .iter()
             .filter_map(|folder| {
@@ -2949,7 +2942,7 @@ impl Shell {
                         .border_1()
                         .border_color(hex(DIVIDER))
                         .bg(hex(FRONT_BG))
-                        .font_family(mono.clone())
+                        .font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric())
                         .text_size(px(12.0))
                         .when(update.diff.is_empty(), |this| {
                             this.text_color(hex(MUTED)).child("No diff to show.")

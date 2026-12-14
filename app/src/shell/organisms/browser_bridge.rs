@@ -166,7 +166,7 @@ pub fn start(window: WindowHandle<Shell>, cx: &mut App) {
 
 /// Your row for a Browser tab your session drives: the You row (no bot, no task) whose folder
 /// holds `dir`, the deepest when several do, else the first You row.
-fn you_row<'a>(rows: &'a [WorktreeRow], dir: Option<&std::path::Path>) -> Option<&'a WorktreeRow> {
+pub(in crate::shell) fn you_row<'a>(rows: &'a [WorktreeRow], dir: Option<&std::path::Path>) -> Option<&'a WorktreeRow> {
     let yours = || rows.iter().filter(|row| row.fox.is_none() && row.task.is_none());
     dir.and_then(|dir| yours().filter(|row| dir.starts_with(&row.path)).max_by_key(|row| row.path.components().count()))
         .or_else(|| yours().next())
@@ -175,7 +175,7 @@ fn you_row<'a>(rows: &'a [WorktreeRow], dir: Option<&std::path::Path>) -> Option
 impl Shell {
     /// Who a request is for (a bot, or you), checked against the companies this app shows, and
     /// the folder its session runs in.
-    fn browser_driver(&self, request: &Value) -> Result<(Driver, Option<PathBuf>), String> {
+    pub(in crate::shell) fn browser_driver(&self, request: &Value) -> Result<(Driver, Option<PathBuf>), String> {
         let path = request["company"].as_str().unwrap_or_default();
         let company = self
             .companies

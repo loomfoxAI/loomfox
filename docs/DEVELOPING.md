@@ -235,7 +235,7 @@ Reads the `~/loomfox` folder described in `~/loomfox/README.md`:
     going is woken with it. A run that couldn't start says why in `not_started`. The approval
     page's outcome says only what these fields hold ("Reed made CON-5 and gave it to Theo").
   - A connector ask (`loomfox connector request ID --access read|ask|write --why …` from a
-    bot, or from your own session or shell as `GOD` with `--for BOT`: connectors go to bots, and
+    bot, or from your own session or shell as you with `--for BOT`: connectors go to bots, and
     it still waits for your decision; `Kind::Connector` with `[connector] id/fox/access`; only ids in the bundled connectors
     list) shows as "Connect Notion · for Wren · asks before changing" with Not now (snooze) and
     Connect. Connect is `approval::decide` Approved, which adds the connector to the company
@@ -797,7 +797,7 @@ Integration tests run `/bin/sh` and check:
   - when a tab's process exits,
   - after a bot gets a folder.
 - **New fox** opens a dialog with these fields:
-  - name (checked as in loomfox-core), role, reports to (GOD or a fox), and model (optional);
+  - name (checked as in loomfox-core), role, reports to (you or a fox), and model (optional);
   - skills: a checklist of the company's and globe's skills, each marked with its level. The
     company's skill wins when both levels have the same name. With none, it says "No skills yet
     in your globe or company";
@@ -908,12 +908,12 @@ bots, memories and sign-ins. The window shows one globe at a time.
 - **Switching** (a switcher row, View › Globes, ⌥⌘1–9) saves the globe, loads its companies,
   selects the first and opens its Home page. Sessions of the other globe keep running; their tabs
   are kept by folder and come back when you switch back.
-- **The switcher** is the GOD's light at the top of the rail. It opens a menu of the globes on this
+- **The switcher** is your light at the top of the rail. It opens a menu of the globes on this
   Mac (no caption over them): one row per globe with its light, name, "N companies · M bots" (or "Empty"), its shortcut and a
   check on the active one; then New globe… (⌥⌘N), Manage globes… (Settings › Globes), Show
   globes in Finder, and the globes folder.
   File has New Globe… and Show Globes in Finder too.
-- **The GOD's picture** is the starburst (`app/assets/god.svg`, from the landing page) turned to
+- **Your picture** is the starburst (`app/assets/god.svg`, from the landing page) turned to
   the globe's `[avatar] hue`: `atoms::starburst(hue, size)` rotates every colour in the SVG and
   caches one image per hue. A photo you uploaded wins over it. The six lights offered are the
   hues 0, 40, 100, 175, 250 and 310 (`globe_new::HUES`).
@@ -970,7 +970,7 @@ Loomfox skill for each agent found: `~/.claude/skills/loomfox-cli/SKILL.md` for 
 Droid's, Grok's and Kiro's own folders when they exist) and **Done** (a summary, Open Loomfox,
 and Try it: Claude Code asked to use the CLI).
 
-The first step greets you as the globe's GOD ("Welcome, GOD."): your picture (one of six lights,
+The first step greets you as the globe's Global Operations Director ("This globe is yours."): your picture (one of six lights,
 or Upload a photo), YOUR NAME, and YOUR GLOBE, which defaults to "{first name}'s globe" (or "My
 globe") with its folder underneath. Continue names the active globe, or makes the first one with
 `globe_new` when there is none. Done says "Your globe: {name}. Make another any time from your
@@ -1024,12 +1024,34 @@ write session records.
   sign-in step shows a banner instead of the strip: "Sign in, then hand the tab back to
   {bot}", "{bot} can't see this tab or what you type. The sign-in stays with {company}.",
   with Cancel (deny) and Hand back to {bot} (I signed in).
-- **Mobile**: the iOS Simulator through `xcrun simctl`. The tab lists the available devices
-  (booted first, then newest runtime). Picking one that is off boots it (`simctl bootstatus -b`)
-  and shuts it down again when the tab closes; a device that was already booted is left
-  running. The screen is a live picture: `simctl io <udid> screenshot` into a temp file about
-  4 times a second, drawn in a rounded frame. Buttons: Open in Simulator, Light, Dark,
-  Screenshot (to the Desktop) and Devices.
+- **Mobile**: the iOS Simulator (`loomfox_core::simulator`; every program goes through its
+  `Backend` trait, so tests use `Fake`). With no device the tab lists the iOS simulators
+  (`simctl list devices available -j`, booted first, "from Xcode 26.4", "On · Fern is using it")
+  and the Android emulators `emulator -list-avds` finds (listed only; none: "No Android emulator
+  found…" with How to set it up). Picking one that is off boots it and shuts it down again when
+  the tab closes. On a device: a toolbar (device ▾ to switch, Home ⇧⌘H, Rotate ⌘→ through the
+  Simulator app's Device › Rotate Right, Dark appearance, Screenshot ⌘S and Record video into
+  the task's files or the row's `screenshots/`, the worktree's Xcode project and Run ⌘R to
+  build, install and launch it, Open a link, "You · driving"), the stage (`simctl io
+  screenshot` 4 times a second), the "Use it like a phone" hints, and the app's log
+  (`log stream --style compact` for its process, with error and warning counts). Input goes
+  through `idb` when it is on the login shell's PATH: a click taps, a drag swipes (stage points
+  mapped to device points through the fitted picture, its scale and which way it is turned),
+  typing (IME included) goes to the app while the stage has focus, Esc gives the keyboard back.
+  Without idb the tab mirrors the screen and shows the install line instead.
+  Bots drive it with `loomfox simulator list|boot|screenshot|tap|swipe|type|button|openurl|
+  install|launch` (`--device`, `--why`, `--worker`, `--task`): each step goes over
+  `simulator.sock` (`loomfox_host::simulator`) to `simulator_bridge.rs`, which runs it in the
+  bot's own Mobile tab in its task row. `simulator::gate` decides first: your sessions go; a
+  bot's first step in a task files a `kind = "simulator"` approval (Needs you, the bell, a
+  banner, and the card over the stage: Allow for this task / Allow once / Don't allow, exit 4
+  while it waits); erasing, location, privacy, sign-in and installing an app from outside the
+  bot's worktree (`install-other`) ask every time; a decline is refused for a day (exit 3).
+  While a bot drives the toolbar shows "Fern · driving" with Take over, its steps list in the
+  side panel, "Fern tapped 10:30" marks its last touch (`idb ui describe-point`), and your
+  input is paused. Take over refuses the bot's next step ("The user took over…", exit 3) until
+  Give back to Fern; the input comes back to you by itself 2 minutes after the bot's last step.
+  Every answer carries the app's last 20 log lines.
 - **Footer** (32px, mono): a meter per signed-in agent plan (its most used window, "23% · 5d
   18h"; the word "Plans" when there are no readings), the company's spend this month against
   its budget, "Needs a look" with up to three bots (paused first, then those past their
@@ -1331,6 +1353,11 @@ The screenshot run also understands these variables:
 - `LOOMFOX_SCREENSHOT_NEW_TAB=browser|markdown|mobile` opens that tab kind.
 - `LOOMFOX_SCREENSHOT_BROWSER=1` listens for `loomfox browser` steps as the app does (point
   `LOOMFOX_HOST_DIR` at a scratch folder), so a stub agent's steps open its Browser tab.
+- `LOOMFOX_SCREENSHOT_SIM_FAKE=1` gives Mobile tabs a made-up simulator (four iPhones and an
+  iPad, a plain screen); `noidb` leaves idb out, `android` adds an emulator.
+- `LOOMFOX_SCREENSHOT_SIM_BOT=fern|boot|allow|tap 120 400|take` has that bot take simulator
+  steps for its task through the bridge (`allow` answers its approval for the task, `take`
+  takes over).
 - `LOOMFOX_SCREENSHOT_DEVICE=<text>` picks the first simulator whose name contains `text` in the
   Mobile tab, then waits `LOOMFOX_SCREENSHOT_DEVICE_WAIT` ms (30000) for it to boot.
 - `LOOMFOX_SCREENSHOT_CLICKS=<steps>` clicks with real mouse events, run through the window's
@@ -1844,7 +1871,7 @@ address and title).
     to review once (a task sent back reaches review again).
   - Connectors' access is Read and write, Ask first or Read only (`[connector_access]` = `write`,
     `ask` or `read`). Like Read only, Ask first is a rule in the bot's instructions, not enforced
-    by the server: it asks you with `loomfox send --to GOD` (Needs you) before changing anything
+    by the server: it asks you with `loomfox send --to you` (Needs you) before changing anything
     through the connector; the server is told `LOOMFOX_ACCESS=write`.
   - Connectors' Last used and Recent use come from the tool calls in the bot's runs' Claude
     Code transcripts of the last two months (an MCP tool is `mcp__{connector id}__{tool}`), read
@@ -1930,7 +1957,7 @@ loomfox worker create --name NAME [--role R] [--reports-to ID] [--portrait sampl
        [--skill NAME]... [--connector NAME]... [--budget-usd N] [--why TEXT]
                                                  # from a bot: files a hire approval instead
 loomfox worker rename ID --name NAME
-loomfox worker set ID [--reports-to ID|GOD] [--monthly-usd N]   # you only
+loomfox worker set ID [--reports-to ID|you] [--monthly-usd N]   # you only
 loomfox task list [--project P] [--status S] [--worker W]
 loomfox task show N | start N | diff N
 loomfox task create --project P --title T [--body B | --body-file F] [--worker W] [--agent A] [--start]
@@ -2012,9 +2039,13 @@ loomfox browser click N | fill N --text T | send N | pay N | download N
   `browser::last_steps`).
 - **Task page.** The layout of the AI Elements task boards: a 57px header (the id in mono, the
   title, "Browser waits on you" when it does, the assignee's face and name · agent, ‹ › to the
-  tasks beside it, Notify and ⋯), the chat in the middle column (no wider than 720, the shared
-  composer under it) and the 320px panel on the right. ⋯ has Back, Hide / Show properties
-  (`]`), Activity, Related and Browser (each swaps the middle column, with Back to chat), then
+  tasks beside it, Notify, ⋯ and the panel button), the chat in the middle column (no wider than
+  720, the shared composer under it) and the 320px panel on the right. The panel button, ⋯ ›
+  Hide / Show details and `]` (while the page itself has focus) show or hide the panel; the
+  choice is `task_panel` in `ui.json`, kept for every task and launch, and open by default.
+  When the chat and panel's row is under 660pt the panel opens over the chat from the button
+  instead. Fenced code and a command's output keep their lines whole and scroll sideways in
+  their own box. ⋯ has Back, Hide / Show details, Activity, Related and Browser (each swaps the middle column, with Back to chat), then
   the task's own actions. The panel's Properties hold the description ("Edited by Mira · just
   now" after a bot's edit), Sessions (each open session on the task with its live state; a
   click opens it on the bot's page) and Sub-tasks; Plan, Files and Tasks tabs show when they

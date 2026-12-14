@@ -461,7 +461,7 @@ impl Shell {
                 let becomes = has_tasks.then(|| {
                     div()
                         .text_xs()
-                        .font_family(crate::tokens::fonts::mono(cx))
+                        .font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric())
                         .text_color(gpui::rgb(0x6f6e72))
                         .child(format!("becomes {}", company.home.next_id))
                 });
