@@ -44,7 +44,7 @@ pub(in crate::shell) const PREVIEW_MIN_WIDTH: f32 = 1100.0;
 /// The preview pane's width.
 const PREVIEW: f32 = 560.0;
 /// What "Let Reed choose" sends: the bot decides, and knows you said so.
-const LET_CHOOSE: &str = "Your call. Choose whichever you think is best.";
+pub(in crate::shell) const LET_CHOOSE: &str = "Your call. Choose whichever you think is best.";
 
 /// Whether the window is wide enough for the preview pane.
 pub(in crate::shell) fn shows_preview(width: f32) -> bool {

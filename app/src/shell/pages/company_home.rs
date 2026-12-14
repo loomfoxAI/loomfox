@@ -132,8 +132,8 @@ impl Shell {
                 .gap_4()
                 .child(self.home_composer(company, theme, cx))
                 .child(self.tasks_card(company, now, theme, cx));
-            return page_scroll(
-                "home-scroll",
+            // Home's own scroll handle, so an answer box opened in Needs you can scroll into view.
+            return crate::ui::scroll_area::ScrollArea::new("home-scroll").track_scroll(&self.rp.home_scroll).flex_1().min_h_0().child(
                 div()
                     .flex()
                     .flex_col()
@@ -147,8 +147,11 @@ impl Shell {
                     .when(!proposed.is_empty() || drafting, |this| this.children(self.ceo_card(company, theme, cx)))
                     .children(banners)
                     .children(alerts)
-                    .child(div().flex().items_start().gap(px(18.0)).child(left).child(right)),
-            );
+                    .child(div().flex().items_start().gap(px(18.0)).child(left).child(right))
+                    .px_8()
+                    .py_6(),
+            )
+            .into_any_element();
         }
 
         let need_rows: Vec<AnyElement> = needs
