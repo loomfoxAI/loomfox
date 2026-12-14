@@ -1,5 +1,7 @@
-//! Bundled fonts: Inter for the UI, JetBrains Mono as the code font until IBM Plex Mono is
-//! bundled. See assets/fonts/README.md for licenses.
+//! Bundled fonts. Inter for the UI and Georgia for headlines. No monospace in the UI, ever (the
+//! user's rule): IDs, paths, commands and code are Inter too. The one exception is the terminal
+//! grid, which needs every cell the same width: it uses `code()`, IBM Plex Mono if installed,
+//! else the bundled JetBrains Mono. See assets/fonts/README.md for licenses.
 
 use std::borrow::Cow;
 
@@ -45,7 +47,7 @@ pub fn headline() -> &'static str {
 
 /// Inter's tabular figures (OpenType `tnum`): every digit as wide as the others, so numbers
 /// that change or stack (percentages, money, durations, counts, clock times) don't jitter.
-/// UI numbers use this in Inter; the code font is only for code-ish text.
+/// UI numbers use this; the code font is only for the terminal grid.
 pub fn numeric() -> FontFeatures {
     // One shared list: text styles are built many times a frame.
     static TNUM: std::sync::LazyLock<FontFeatures> =
@@ -53,11 +55,15 @@ pub fn numeric() -> FontFeatures {
     TNUM.clone()
 }
 
-/// IBM Plex Mono if the system has it, else the bundled JetBrains Mono. Only for text that is
-/// itself code: a terminal, a file viewer or a diff body, a fenced code block. Everything else
-/// in the UI (paths, branches, ids, counts, times, commands, captions) is Inter with
-/// `numeric()`; `only_code_views_draw_in_the_code_font` enforces it.
-pub fn mono(cx: &App) -> SharedString {
+/// What IDs, paths, commands, timestamps and file contents use in the UI: Inter. Pair it with
+/// `numeric()` where digits should line up.
+pub fn mono(_cx: &App) -> SharedString {
+    SharedString::new_static(SANS)
+}
+
+/// The terminal grid's font, the only monospace in the app: IBM Plex Mono if the system has it,
+/// else the bundled JetBrains Mono.
+pub fn code(cx: &App) -> SharedString {
     let found = MONO.get_or_init(|| {
         let installed = cx.text_system().all_font_names();
         if installed.iter().any(|name| name == PREFERRED_MONO) { PREFERRED_MONO } else { BUNDLED_MONO }
@@ -99,13 +105,20 @@ mod tests {
         let mut offenders = Vec::new();
         for file in files {
             let rel = file.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
-            if rel == "tokens/fonts.rs" || CODE_FONT_FILES.contains(&rel.as_str()) {
+            if rel == "tokens/fonts.rs" {
                 continue;
             }
             let text = std::fs::read_to_string(&file).unwrap();
             for (ix, line) in text.lines().enumerate() {
                 let code = line.split("//").next().unwrap_or("");
                 let compact: String = code.split_whitespace().collect();
+                // The monospace font itself: only the terminal grid draws in it.
+                if compact.contains("fonts::code(") && rel != "shell/organisms/terminal_view.rs" {
+                    offenders.push(format!("{rel}:{} (fonts::code is the terminal grid's alone)", ix + 1));
+                }
+                if CODE_FONT_FILES.contains(&rel.as_str()) {
+                    continue;
+                }
                 if compact.contains("fonts::mono(") || compact.contains("font_family(mono") || compact.contains("font_family(self.mono") {
                     offenders.push(format!("{rel}:{}", ix + 1));
                 }
