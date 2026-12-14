@@ -175,7 +175,7 @@ pub fn done(global: &Global, report: Option<PathBuf>) -> Result<Out> {
     };
     let task = done.task.as_deref().map(|task| format!("{task} is in review. ")).unwrap_or_default();
     Ok(Out::new(
-        format!("{task}Told {}.{memory}{next_step}", done.sent_to),
+        format!("{task}Told {}.{memory}{next_step}", if done.sent_to == loomfox_core::fox::GOD { "the user" } else { &done.sent_to }),
         json!({
             "dispatch": run.n,
             "task": done.task,

@@ -444,7 +444,7 @@ impl Shell {
         let blurb = |level: Level| match level {
             Level::Fox => format!("only {fox_name}"),
             Level::Company => format!("every bot in {company}"),
-            Level::Globe => "every bot, from GOD".to_string(),
+            Level::Globe => "every bot in every company".to_string(),
         };
         let content = if sheet.tab == 0 {
             let mut seen: Vec<String> = Vec::new();

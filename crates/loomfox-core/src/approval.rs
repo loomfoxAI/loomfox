@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! +++
-//! kind = "publish"                    # publish, hire, budget, decision, browser, connector or access
+//! kind = "publish"                    # publish, hire, budget, decision, browser, connector, access or simulator
 //! title = "Publish Episode 15 to YouTube"
 //! summary = "Eight-minute episode, three acts."
 //! on_approval = "Bram uploads it as public and posts the link."
@@ -62,6 +62,16 @@
 //! prompt = "…"
 //! session = "…/sessions/2026-12-12-193507-761b78.jsonl"   # a live session stopped at the prompt
 //!
+//! [simulator]                         # kind = "simulator" only: a bot asks to drive a simulator
+//! fox = "fern"
+//! device = "iPhone 16 Pro"
+//! udid = "9726309D-…"
+//! action = "use"                      # `simulator::REASK` keys ask again every time
+//! detail = "Install /tmp/Other.app"   # what a re-ask is about
+//! why = "The task asks to check the booking flow on a phone before review."
+//! scope = "task"                      # set by the answer: task (Allow for this task) or once
+//! used = false                        # a once grant, after its step
+//!
 //! [[questions]]                       # asked before deciding: the status stays pending
 //! by = "GOD"
 //! text = "Is this for local or remote on PR?"
@@ -105,10 +115,13 @@ pub enum Kind {
     /// and later a command its agent asks to run, git's sign-in, or a macOS privacy block
     /// ([`AccessKind`]). Only you answer it: Allow (or the kind's own action), or Not now.
     Access,
+    /// A bot asks to drive an iOS simulator ([`SimulatorAsk`], `simulator::gate`).
+    Simulator,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 7] = [Self::Publish, Self::Hire, Self::Budget, Self::Decision, Self::Browser, Self::Connector, Self::Access];
+    pub const ALL: [Kind; 8] =
+        [Self::Publish, Self::Hire, Self::Budget, Self::Decision, Self::Browser, Self::Connector, Self::Access, Self::Simulator];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -119,6 +132,7 @@ impl Kind {
             Self::Browser => "browser",
             Self::Connector => "connector",
             Self::Access => "access",
+            Self::Simulator => "simulator",
         }
     }
 
@@ -132,6 +146,7 @@ impl Kind {
             Self::Browser => "Allow",
             Self::Connector => "Connect",
             Self::Access => "Allow",
+            Self::Simulator => "Allow for this task",
         }
     }
 
@@ -139,7 +154,7 @@ impl Kind {
         Self::ALL
             .into_iter()
             .find(|kind| kind.as_str() == text)
-            .ok_or_else(|| format!("An approval's kind is publish, hire, budget, decision, browser, connector or access, not {text}."))
+            .ok_or_else(|| format!("An approval's kind is publish, hire, budget, decision, browser, connector, access or simulator, not {text}."))
     }
 }
 
@@ -338,6 +353,34 @@ pub struct BrowserStep {
     pub used: bool,
 }
 
+/// How long a simulator grant lasts: the rest of the task, or one step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Scope {
+    Task,
+    Once,
+}
+
+/// What a simulator approval asks: `fox` wants to drive `device`. `action` is `use` for the
+/// first use in a task, or one of `simulator::REASK`, which ask every time. The user's answer
+/// sets `scope`; a once grant is `used` after its step.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SimulatorAsk {
+    pub fox: String,
+    pub device: String,
+    #[serde(default)]
+    pub udid: String,
+    pub action: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub why: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<Scope>,
+    #[serde(default)]
+    pub used: bool,
+}
+
 /// A message from an agent held until you approve it: one that reaches past its goal, goes to
 /// everyone, comes too fast, or comes from an agent session Loomfox doesn't know.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -456,6 +499,8 @@ struct Meta {
     connector: Option<ConnectorAsk>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     access: Option<AccessRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    simulator: Option<SimulatorAsk>,
     // An array of tables: last, after every other table.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     questions: Vec<Question>,
@@ -491,6 +536,7 @@ pub struct Approval {
     pub browser: Option<BrowserStep>,
     pub connector: Option<ConnectorAsk>,
     pub access: Option<AccessRequest>,
+    pub simulator: Option<SimulatorAsk>,
     /// The plan it is a step of: approvals filed together share it. None for one filed alone.
     pub plan: Option<String>,
     /// Its place in the plan, from 1.
@@ -586,6 +632,7 @@ pub struct NewApproval {
     pub browser: Option<BrowserStep>,
     pub connector: Option<ConnectorAsk>,
     pub access: Option<AccessRequest>,
+    pub simulator: Option<SimulatorAsk>,
     pub plan: Option<String>,
     pub step: Option<u32>,
     pub assignee: Option<String>,
@@ -644,6 +691,7 @@ fn from(n: u32, stem: String, meta: Meta, body: String, file: PathBuf) -> Approv
         browser: meta.browser,
         connector: meta.connector,
         access: meta.access,
+        simulator: meta.simulator,
         plan: meta.plan,
         step: meta.step,
         assignee: meta.assignee,
@@ -710,6 +758,9 @@ pub fn create(company: &Path, new: &NewApproval) -> Result<Approval, String> {
     if new.kind == Kind::Browser && new.browser.is_none() {
         return Err("A browser approval needs the step it asks about.".into());
     }
+    if new.kind == Kind::Simulator && new.simulator.as_ref().is_none_or(|ask| ask.fox.is_empty()) {
+        return Err("A simulator approval needs the bot that asks.".into());
+    }
     if new.kind == Kind::Access && new.access.as_ref().is_none_or(|ask| ask.fox.is_empty() || ask.target.is_empty() || ask.kind != AccessKind::FolderTrust) {
         return Err("An access request needs the bot and the folder it asks about.".into());
     }
@@ -745,6 +796,7 @@ pub fn create(company: &Path, new: &NewApproval) -> Result<Approval, String> {
         mail: new.mail.clone(),
         workflow: some(&new.workflow),
         browser: new.browser.clone(),
+        simulator: new.simulator.clone(),
         connector: new.connector.clone(),
         access: new.access.clone(),
         plan: some(&new.plan),
@@ -1278,6 +1330,25 @@ pub fn mark_used(approval: &Approval) -> Result<Approval, String> {
         return Err(format!("Approval {} isn't an approved browser step that's still unused.", approval.n));
     }
     Ok(marked)
+}
+
+/// Sets how long an approved simulator grant lasts, as the user answered: for the task, or
+/// once. Only the user's answer calls this.
+pub fn set_simulator_scope(approval: &Approval, scope: Scope) -> Result<Approval, String> {
+    update(approval, |meta| {
+        if let Some(ask) = meta.simulator.as_mut() {
+            ask.scope = Some(scope);
+        }
+    })
+}
+
+/// Marks a once grant for the simulator as used by its step.
+pub fn mark_simulator_used(approval: &Approval) -> Result<Approval, String> {
+    update(approval, |meta| {
+        if let Some(ask) = meta.simulator.as_mut() {
+            ask.used = true;
+        }
+    })
 }
 
 /// Gives back an approved browser step that was taken but didn't happen (it waits for the user

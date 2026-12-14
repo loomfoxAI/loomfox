@@ -170,6 +170,7 @@ pub(in crate::shell) fn asks_phrase(item: &Approval) -> &'static str {
         Kind::Budget => "wants more budget",
         Kind::Connector => "wants a connector",
         Kind::Access => "asks for access",
+        Kind::Simulator => "wants to use a simulator",
         Kind::Browser if item.browser.as_ref().is_some_and(|step| step.action == "signin") => "needs you to sign in",
         Kind::Browser => "wants to take a browser step",
         Kind::Decision if item.mail.is_some() => "wants to send a message",
@@ -188,6 +189,7 @@ fn kind_word(kind: Kind) -> &'static str {
         Kind::Browser => "Browser",
         Kind::Connector => "Connector",
         Kind::Access => "Access",
+        Kind::Simulator => "Simulator",
     }
 }
 
@@ -2005,6 +2007,7 @@ mod tests {
             browser: None,
             connector: None,
             access: None,
+            simulator: None,
             plan: Some("k".into()),
             step: Some(n),
             assignee: None,

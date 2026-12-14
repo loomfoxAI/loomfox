@@ -1288,6 +1288,7 @@ mod tests {
             browser: None,
             connector: None,
             access: None,
+            simulator: None,
             plan: None,
             step: None,
             assignee: None,
