@@ -642,6 +642,9 @@ impl CompanyView {
 
     /// What to call fox `id`: its display name, else the id itself.
     pub fn fox_name(&self, id: &str) -> String {
+        if id == loomfox_core::fox::GOD {
+            return "You".into();
+        }
         self.profile(id).map(|profile| profile.name.clone()).unwrap_or_else(|| id.to_string())
     }
 

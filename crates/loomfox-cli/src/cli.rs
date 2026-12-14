@@ -113,8 +113,8 @@ pub enum Command {
         #[command(subcommand)]
         command: DispatchCommand,
     },
-    /// Send a message: to `dispatch:<n>`, `worker:<id>`, `GOD` (you), `@all` (the sessions under
-    /// your goal), `@project:<id>` or `@company`. It arrives at the end of the receiver's turn.
+    /// Send a message: to `dispatch:<n>`, `worker:<id>`, `you` (the user), `@all` (the sessions
+    /// under your goal), `@project:<id>` or `@company`. It arrives at the end of the receiver's turn.
     Send {
         #[arg(long)]
         to: String,
@@ -158,7 +158,7 @@ pub enum Command {
         #[arg(long, value_name = "FILE")]
         report: Option<PathBuf>,
     },
-    /// Messages to you (GOD) from bots: questions, reports and replies.
+    /// Messages to you from bots: questions, reports and replies.
     Inbox,
     /// Channels: where you and bots talk. An @-mention in a post (`@fern`, `@you`,
     /// `@channel`) messages them, under the same rules as `send`.
@@ -371,8 +371,8 @@ pub enum FoxCommand {
         name: String,
         #[arg(long, default_value = "")]
         role: String,
-        /// A bot id, or GOD (you).
-        #[arg(long, value_name = "WORKER", default_value = "GOD")]
+        /// A bot id, or `you` (the user).
+        #[arg(long, value_name = "WORKER", default_value = "you")]
         reports_to: String,
         /// `sample:0` to `sample:14`, or a PNG, JPEG or WebP file.
         #[arg(long, value_name = "sample:N|PATH")]
@@ -426,7 +426,7 @@ pub enum FoxCommand {
         /// The bot's id.
         #[arg(value_name = "WORKER")]
         fox: String,
-        /// A bot id, or GOD (you).
+        /// A bot id, or `you` (the user).
         #[arg(long, value_name = "WORKER")]
         reports_to: Option<String>,
         /// Its monthly budget in API-equivalent US dollars.

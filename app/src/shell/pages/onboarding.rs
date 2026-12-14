@@ -1859,8 +1859,8 @@ impl Shell {
             .child(forward)
     }
 
-    /// Step 1: who the user is here (the GOD of a globe), their light (or a picture of their
-    /// own), their name and their globe's.
+    /// Step 1: who the user is here (the Global Operations Director of a globe), their light (or
+    /// a picture of their own), their name and their globe's.
     fn name_body(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let hues = loomfox_core::globe_new::HUES.into_iter().enumerate().map(|(ix, hue)| {
             let on = self.onboarding.user_hue == hue && self.onboarding.user_picture.is_none();
@@ -1905,9 +1905,9 @@ impl Shell {
                 loomfox_core::globe_new::slug(&self.chosen_globe_name(cx), &taken)
             },
         };
-        // Word by word, so the line wraps like text with its two words in bold.
-        let words = "In Loomfox, your workspace is called a *globe,* and you are its *GOD:* its Globe Operation \
-                     Director. Your companies, bots and what they remember all live in it.";
+        // Word by word, so the line wraps like text with its starred words in bold.
+        let words = "In Loomfox, your workspace is called a *globe,* and you are its *Global* *Operations* \
+                     *Director.* Your companies, bots and what they remember all live in it.";
         let intro = div().flex().flex_wrap().gap_x(px(4.0)).text_color(theme.muted_foreground).children(
             words.split_whitespace().map(|word| match word.strip_prefix('*').and_then(|word| word.strip_suffix('*')) {
                 Some(bold) => div().font_weight(FontWeight::SEMIBOLD).text_color(theme.foreground).child(bold.to_string()),
@@ -1925,7 +1925,7 @@ impl Shell {
                     .flex_col()
                     .gap(px(10.0))
                     .child(div().text_size(px(15.0)).text_color(theme.muted_foreground).child("Welcome to Loomfox."))
-                    .child(headline("Welcome,", "GOD."))
+                    .child(headline("This globe is", "yours."))
                     .child(intro),
             )
             .child(

@@ -709,7 +709,7 @@ pub fn system_prompt(soul: &str, instructions: &str, read_only: &[&str], ask_fir
         .then(|| format!("Use these connectors to read only, never to change anything: {}.", read_only.join(", ")));
     let ask = (!ask_first.is_empty()).then(|| {
         format!(
-            "Before changing anything through these connectors, ask the user with `loomfox send --to GOD` (it shows in their \
+            "Before changing anything through these connectors, ask the user with `loomfox send --to you` (it shows in their \
 Needs you) and change nothing until they answer; reading needs no asking: {}.",
             ask_first.join(", ")
         )
@@ -1253,7 +1253,7 @@ mod tests {
         set_model(&co, "fern", "").unwrap();
         let prompt = &args[args.iter().position(|a| a == "--append-system-prompt").unwrap() + 1];
         assert!(prompt.contains("read only") && prompt.contains("Linear"), "{prompt}");
-        assert!(!prompt.contains("loomfox send --to GOD"), "{prompt}");
+        assert!(!prompt.contains("loomfox send --to you"), "{prompt}");
         let file = &args[args.iter().position(|a| a == "--mcp-config").unwrap() + 1];
         let mcp: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
         assert_eq!(mcp["mcpServers"]["github"]["command"], "npx");
@@ -1446,7 +1446,7 @@ mod tests {
         assert_eq!(
             system_prompt("", "", &["Linear"], &["YouTube"], ""),
             "Use these connectors to read only, never to change anything: Linear.\n\nBefore changing anything through these \
-connectors, ask the user with `loomfox send --to GOD` (it shows in their Needs you) and change nothing until they answer; \
+connectors, ask the user with `loomfox send --to you` (it shows in their Needs you) and change nothing until they answer; \
 reading needs no asking: YouTube."
         );
         let (dir, co) = company();
