@@ -295,6 +295,12 @@ fn runs(here: &Here, fox: &loomfox_core::Fox, probe: bool) -> String {
     catalog::default_agent(&agents, &catalog::detect(&agents, &catalog::agent_path()), None).map(|spec| spec.id).unwrap_or_default()
 }
 
+/// A `--reports-to` value as stored: `you` and `user` (and the stored id itself, `GOD`, in any
+/// case) mean the user; anything else is a bot id.
+fn manager_id(to: &str) -> String {
+    if [fox::GOD, "you", "user"].iter().any(|alias| to.trim().eq_ignore_ascii_case(alias)) { fox::GOD.to_string() } else { to.to_string() }
+}
+
 pub fn fox_json(here: &Here, fox: &loomfox_core::Fox) -> Value {
     let boss = fox.reports_to.trim().to_string();
     let foxes = here.foxes();
@@ -305,7 +311,7 @@ pub fn fox_json(here: &Here, fox: &loomfox_core::Fox) -> Value {
         "role": fox.role,
         "reports_to": boss,
         "reports_to_name": match boss.as_str() {
-            fox::GOD => "GOD (you)".to_string(),
+            fox::GOD => "You".to_string(),
             "" => "nobody".to_string(),
             other => here.fox_name(other),
         },
@@ -463,6 +469,7 @@ pub fn fox(global: &Global, command: FoxCommand) -> Result<Out> {
             }
             let others: Vec<String> = here.foxes().into_iter().map(|fox| fox.name).collect();
             let name = fox::validate_display_name(&name, &others)?;
+            let reports_to = manager_id(&reports_to);
             if reports_to != fox::GOD {
                 here.fox(&reports_to)?;
             }
@@ -517,7 +524,7 @@ pub fn fox(global: &Global, command: FoxCommand) -> Result<Out> {
                 return Err("Give --reports-to or --monthly-usd.".into());
             }
             if let Some(to) = &reports_to {
-                fox::set_reports_to(&here.company.path, &current.id, to)?;
+                fox::set_reports_to(&here.company.path, &current.id, &manager_id(to))?;
             }
             if let Some(usd) = monthly_usd {
                 fox::set_monthly_budget(&here.company.path, &current.id, usd)?;

@@ -235,7 +235,7 @@ Reads the `~/loomfox` folder described in `~/loomfox/README.md`:
     going is woken with it. A run that couldn't start says why in `not_started`. The approval
     page's outcome says only what these fields hold ("Reed made CON-5 and gave it to Theo").
   - A connector ask (`loomfox connector request ID --access read|ask|write --why …` from a
-    bot, or from your own session or shell as `GOD` with `--for BOT`: connectors go to bots, and
+    bot, or from your own session or shell as you with `--for BOT`: connectors go to bots, and
     it still waits for your decision; `Kind::Connector` with `[connector] id/fox/access`; only ids in the bundled connectors
     list) shows as "Connect Notion · for Wren · asks before changing" with Not now (snooze) and
     Connect. Connect is `approval::decide` Approved, which adds the connector to the company
@@ -797,7 +797,7 @@ Integration tests run `/bin/sh` and check:
   - when a tab's process exits,
   - after a bot gets a folder.
 - **New fox** opens a dialog with these fields:
-  - name (checked as in loomfox-core), role, reports to (GOD or a fox), and model (optional);
+  - name (checked as in loomfox-core), role, reports to (you or a fox), and model (optional);
   - skills: a checklist of the company's and globe's skills, each marked with its level. The
     company's skill wins when both levels have the same name. With none, it says "No skills yet
     in your globe or company";
@@ -908,12 +908,12 @@ bots, memories and sign-ins. The window shows one globe at a time.
 - **Switching** (a switcher row, View › Globes, ⌥⌘1–9) saves the globe, loads its companies,
   selects the first and opens its Home page. Sessions of the other globe keep running; their tabs
   are kept by folder and come back when you switch back.
-- **The switcher** is the GOD's light at the top of the rail. It opens a menu of the globes on this
+- **The switcher** is your light at the top of the rail. It opens a menu of the globes on this
   Mac (no caption over them): one row per globe with its light, name, "N companies · M bots" (or "Empty"), its shortcut and a
   check on the active one; then New globe… (⌥⌘N), Manage globes… (Settings › Globes), Show
   globes in Finder, and the globes folder.
   File has New Globe… and Show Globes in Finder too.
-- **The GOD's picture** is the starburst (`app/assets/god.svg`, from the landing page) turned to
+- **Your picture** is the starburst (`app/assets/god.svg`, from the landing page) turned to
   the globe's `[avatar] hue`: `atoms::starburst(hue, size)` rotates every colour in the SVG and
   caches one image per hue. A photo you uploaded wins over it. The six lights offered are the
   hues 0, 40, 100, 175, 250 and 310 (`globe_new::HUES`).
@@ -970,7 +970,7 @@ Loomfox skill for each agent found: `~/.claude/skills/loomfox-cli/SKILL.md` for 
 Droid's, Grok's and Kiro's own folders when they exist) and **Done** (a summary, Open Loomfox,
 and Try it: Claude Code asked to use the CLI).
 
-The first step greets you as the globe's GOD ("Welcome, GOD."): your picture (one of six lights,
+The first step greets you as the globe's Global Operations Director ("This globe is yours."): your picture (one of six lights,
 or Upload a photo), YOUR NAME, and YOUR GLOBE, which defaults to "{first name}'s globe" (or "My
 globe") with its folder underneath. Continue names the active globe, or makes the first one with
 `globe_new` when there is none. Done says "Your globe: {name}. Make another any time from your
@@ -1844,7 +1844,7 @@ address and title).
     to review once (a task sent back reaches review again).
   - Connectors' access is Read and write, Ask first or Read only (`[connector_access]` = `write`,
     `ask` or `read`). Like Read only, Ask first is a rule in the bot's instructions, not enforced
-    by the server: it asks you with `loomfox send --to GOD` (Needs you) before changing anything
+    by the server: it asks you with `loomfox send --to you` (Needs you) before changing anything
     through the connector; the server is told `LOOMFOX_ACCESS=write`.
   - Connectors' Last used and Recent use come from the tool calls in the bot's runs' Claude
     Code transcripts of the last two months (an MCP tool is `mcp__{connector id}__{tool}`), read
@@ -1930,7 +1930,7 @@ loomfox worker create --name NAME [--role R] [--reports-to ID] [--portrait sampl
        [--skill NAME]... [--connector NAME]... [--budget-usd N] [--why TEXT]
                                                  # from a bot: files a hire approval instead
 loomfox worker rename ID --name NAME
-loomfox worker set ID [--reports-to ID|GOD] [--monthly-usd N]   # you only
+loomfox worker set ID [--reports-to ID|you] [--monthly-usd N]   # you only
 loomfox task list [--project P] [--status S] [--worker W]
 loomfox task show N | start N | diff N
 loomfox task create --project P --title T [--body B | --body-file F] [--worker W] [--agent A] [--start]

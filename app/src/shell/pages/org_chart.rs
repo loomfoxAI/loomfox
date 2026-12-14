@@ -379,7 +379,7 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .gap(k(3.0))
-                    .child(name_row(self.user_label(), Some("GOD".into()), scale, theme))
+                    .child(name_row(self.user_label(), (self.user_label() != "You").then(|| "You".to_string()), scale, theme))
                     .child(div().text_size(k(12.5)).text_color(theme.muted_foreground).child("Approves runs")),
             )
             .when(you_target, |this| this.border_2().border_color(brand::fox_orange()).bg(hex(0x1f1610)).shadow(drop_ring()).child(drop_chip("Reports to you", scale)))
