@@ -134,14 +134,19 @@ impl Shell {
             if session {
                 handle.scroll_to_bottom();
             }
-            TaskScroll { handle, rows }
+            TaskScroll { handle, rows, pinned: session, last: 0.0 }
         });
+        let scrolled = -f32::from(scroll.handle.offset().y);
+        let max = f32::from(scroll.handle.max_offset().y);
+        // Stuck to the bottom, it stays stuck while steps, an answer or a card grow under it;
+        // only scrolling up lets go.
+        scroll.pinned = crate::shell::molecules::chat_scroll::sticks(scroll.pinned, scroll.last, scrolled, max);
+        scroll.last = scrolled;
         if scroll.rows != rows {
             scroll.rows = rows;
-            let scrolled = -f32::from(scroll.handle.offset().y);
-            let max = f32::from(scroll.handle.max_offset().y);
-            if crate::shell::molecules::chat_scroll::follows(scrolled, max, newest_yours) {
+            if scroll.pinned || crate::shell::molecules::chat_scroll::follows(scrolled, max, newest_yours) {
                 scroll.handle.scroll_to_bottom();
+                scroll.pinned = true;
             }
         }
         scroll.handle.clone()
