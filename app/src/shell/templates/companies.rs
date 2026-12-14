@@ -522,6 +522,7 @@ fn signal_group(pid: u32, paused: bool) {
 }
 
 /// Something waiting on you.
+#[derive(Clone)]
 pub(in crate::shell) enum Need<'a> {
     Approval(&'a Approval),
     Question(&'a RunView),
@@ -689,6 +690,10 @@ impl Shell {
         if self.bot_blocks(crate::shell::pages::bot_edit::Leave::Page(page.clone(), tab), cx) {
             self.co.worker_tab = self.co.bot.tab.get();
             return;
+        }
+        // An answered row opened on Home folds when you leave, so it isn't there days later.
+        if page != Page::Home {
+            self.rp.home_open = None;
         }
         if let Page::Approval(n) = page {
             self.load_review(n, cx);
@@ -1082,8 +1087,13 @@ impl Shell {
                 if let Some(task) = &mail.task {
                     line.push(task.clone());
                 }
-                let action = if mail.kind == MailKind::Done { "Mark read" } else { "Answer" };
-                (who, None, title, line.join(" · "), action)
+                // As Needs you words it: a question is answered, anything else replied to.
+                let action = match mail.kind {
+                    MailKind::Done => "Mark read",
+                    MailKind::Question => "Answer",
+                    MailKind::Message | MailKind::Reply => "Reply",
+                };
+                (who, crate::shell::Shell::mail_bot(company, mail).and_then(|fox| fox.portrait.clone()), title, line.join(" · "), action)
             },
             Need::Memory(run) => {
                 let worker = run.worker.as_deref().unwrap_or_default();
@@ -1166,14 +1176,34 @@ impl Shell {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.need_row_look(place, ix, company, need, true, now, theme, cx)
+    }
+
+    /// [`Self::need_row`] with its button `loud` (filled) or quiet (outlined, as a list's rows).
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::shell) fn need_row_look(
+        &self,
+        place: &'static str,
+        ix: usize,
+        company: &CompanyView,
+        need: &Need,
+        loud: bool,
+        now: u64,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let NeedParts { who, portrait, title, line, action, open, act } = self.need_parts(company, need, now);
         let open_action = act.clone();
-        let button = crate::shell::pages::onboarding::chalk_button((SharedString::from(format!("{place}-act")), ix), action, cx.listener(
-            move |this, _, window, cx| {
-                cx.stop_propagation();
-                this.need_action(act.clone(), window, cx);
-            },
-        ));
+        let on_click = cx.listener(move |this: &mut Self, _: &gpui::ClickEvent, window: &mut Window, cx: &mut Context<Self>| {
+            cx.stop_propagation();
+            this.need_action(act.clone(), window, cx);
+        });
+        let id = (SharedString::from(format!("{place}-act")), ix);
+        let button = if loud {
+            crate::shell::pages::onboarding::chalk_button(id, action, on_click).into_any_element()
+        } else {
+            Button::new(id, action).variant(ButtonVariant::Outline).size(ButtonSize::Xs).on_click(on_click).into_any_element()
+        };
         let row = div()
             .id((SharedString::from(format!("{place}-need")), ix))
             .cursor_pointer()

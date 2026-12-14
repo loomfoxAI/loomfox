@@ -869,6 +869,8 @@ impl Shell {
             let name = loomfox_core::approval::requester_words(id).or_else(|| fox.map(|fox| fox.name.clone())).unwrap_or_else(|| id.to_string());
             crate::shell::molecules::foxes::fox_avatar(&name, fox.and_then(|fox| fox.portrait.as_ref()), size)
         };
+        let count = needs.len();
+        let needs = self.home_needs_shown(company, needs);
         let keys: Vec<String> = needs.iter().take(6).map(Need::key).collect();
         let rows: Vec<AnyElement> = needs
             .iter()
@@ -1097,10 +1099,11 @@ impl Shell {
                 },
                 // A message: it opens in place, with a small composer (no modal).
                 Need::Mail(mail) if mail.kind != loomfox_core::mail::Kind::Done => self.home_reply_row(ix, company, mail, now, theme, cx),
-                other => div().border_t_1().border_color(theme.border).child(self.need_row("home", ix, company, other, now, theme, cx)).into_any_element(),
+                // A report: Mark read as a quiet button, like every other row's (the loud one
+                // is kept for what holds work).
+                other => div().border_t_1().border_color(theme.border).child(self.need_row_look("home", ix, company, other, false, now, theme, cx)).into_any_element(),
             })
             .collect();
-        let count = needs.len();
         div()
             .rounded(px(12.0))
             .border_1()
@@ -1145,6 +1148,25 @@ impl Shell {
                 cx,
             ))
             .into_any_element()
+    }
+
+    /// What Home's Needs you lists: `needs`, plus the message you just answered in its opened
+    /// row. It left Needs you when you sent, but stays in its place, with your reply and how it
+    /// reached the bot, until you close it.
+    pub(in crate::shell) fn home_needs_shown<'a>(&self, company: &'a CompanyView, needs: &[Need<'a>]) -> Vec<Need<'a>> {
+        let mut shown = needs.to_vec();
+        let Some(id) = self.rp.home_open.as_deref() else { return shown };
+        match shown.iter().position(|need| matches!(need, Need::Mail(mail) if mail.id == id)) {
+            Some(at) => self.rp.home_at.set(at),
+            None => {
+                if self.rp.sent.contains_key(id)
+                    && let Some(mail) = Self::mail_by_id(company, id)
+                {
+                    shown.insert(self.rp.home_at.get().min(shown.len()), Need::Mail(mail));
+                }
+            },
+        }
+        shown
     }
 
     /// Recent activity: the latest events, newest first, and Full log → to all of them.

@@ -113,8 +113,15 @@ pub(in crate::shell) struct ReplyUi {
     pub sent: HashMap<String, SentReply>,
     /// Messages marked "Got it, no reply" here.
     pub read: Vec<String>,
-    /// Home's Needs you row opened in place, by message id.
+    /// Home's Needs you row opened in place, by message id. It stays open after you send,
+    /// showing your reply, until you close it.
     pub home_open: Option<String>,
+    /// Where the opened row last stood in Home's Needs you, so it keeps its place once sent.
+    pub home_at: Cell<usize>,
+    /// Scroll Home so the opened row's box shows (set when a row opens).
+    pub home_reveal: Cell<bool>,
+    /// Home's scroll, for that.
+    pub home_scroll: gpui::ScrollHandle,
     /// Files held in the composer, to go with the reply.
     pub files: Vec<std::path::PathBuf>,
     /// The composer's + menu is open.
@@ -915,7 +922,10 @@ impl Shell {
                 // Probe ids are static: the page's and the home row's.
                 if probe == "reply" { "reply-send" } else { "home-reply-send" },
                 can_send,
-                cx.listener(move |this, _, _, cx| this.send_reply(&id, cx)),
+                cx.listener(move |this, _, window, cx| {
+                    this.send_reply(&id, cx);
+                    this.home_sent_focus(&id, window, cx);
+                }),
             )
         };
         // One bot answers a reply, so its box has the model and effort pills.
@@ -930,16 +940,32 @@ impl Shell {
                 pills
             })
             .unwrap_or_default();
+        // Home's row says what Needs you says: a question can be left to the bot ("Let Nadia
+        // choose"; marking it read would leave its run waiting), anything else marked read (E).
         let got = {
             let id = id.clone();
-            Button::new(got_id.clone(), if compact { "Got it" } else { "Got it, no reply" })
-                .variant(ButtonVariant::Ghost)
-                .trailing(Kbd::new("E"))
-                .on_click(cx.listener(move |this, _, _, cx| this.got_it(&id, cx)))
+            if compact && mail.kind == MailKind::Question {
+                Button::new(got_id.clone(), format!("Let {who} choose"))
+                    .variant(ButtonVariant::Ghost)
+                    .size(ButtonSize::Xs)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.let_choose(&id, cx);
+                        this.home_sent_focus(&id, window, cx);
+                    }))
+            } else {
+                Button::new(got_id.clone(), if compact { "Mark read" } else { "Got it, no reply" })
+                    .variant(ButtonVariant::Ghost)
+                    .size(if compact { ButtonSize::Xs } else { ButtonSize::Md })
+                    .trailing(Kbd::new("E"))
+                    .on_click(cx.listener(move |this, _, _, cx| this.got_it(&id, cx)))
+            }
         };
-        probed_wide(
-            probe,
-            crate::shell::molecules::composer::frame(theme)
+        let sends = if compact {
+            format!("Sends to {who}{}", mail.task.as_deref().map(|task| format!(" in {task}")).unwrap_or_default())
+        } else {
+            format!("{who} reads it as mail")
+        };
+        let frame = crate::shell::molecules::composer::frame(theme)
                 .border_color(brand::fox_orange().opacity(0.7))
                 // Files dropped on the box attach as + does.
                 .on_drop(move |paths: &gpui::ExternalPaths, _, cx| {
@@ -947,18 +973,44 @@ impl Shell {
                     let _ = drop_to.update(cx, |this, cx| this.reply_hold(paths, cx));
                 })
                 .children(chips)
-                .child(crate::shell::molecules::composer::text_area(format!("{probe}-text"), input))
-                .child(
-                    // In a narrow page the row wraps, so Send never leaves the box.
-                    crate::shell::molecules::composer::footer()
-                        .flex_wrap()
-                        .child(attach)
-                        .child(div().min_w_0().flex().child(crate::shell::molecules::composer::who_line(faces, format!("{who} reads it as mail"), theme)))
-                        .child(div().flex_1())
-                        .children(pills.into_iter().map(|pill| div().flex_shrink_0().child(pill)))
-                        .child(div().flex_shrink_0().child(probed(got_id.to_string(), got)))
-                        .child(div().flex_shrink_0().child(send)),
-                ),
+                .child(crate::shell::molecules::composer::text_area(format!("{probe}-text"), input));
+        if compact {
+            // Home's column can be ~200px wide: only + and Send sit in the box, so Send never
+            // leaves it; where it goes and Mark read (Let Nadia choose) go under it, as on Needs
+            // you, the button dropping to its own line when the words need the width.
+            return probed_wide(
+                probe,
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(frame.child(crate::shell::molecules::composer::footer().child(attach).child(div().flex_1()).child(div().flex_shrink_0().child(send))))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .pl(px(4.0))
+                            .child(div().flex_1().min_w(px(150.0)).child(crate::shell::molecules::composer::who_line(faces, sends, theme)))
+                            .child(div().flex_none().child(probed(got_id.to_string(), got))),
+                    ),
+            );
+        }
+        probed_wide(
+            probe,
+            frame.child(
+                // In a narrow page the row wraps, so Send never leaves the box.
+                crate::shell::molecules::composer::footer()
+                    .flex_wrap()
+                    .child(attach)
+                    .child(div().min_w_0().flex().child(crate::shell::molecules::composer::who_line(faces, sends, theme)))
+                    .child(div().flex_1())
+                    .children(pills.into_iter().map(|pill| div().flex_shrink_0().child(pill)))
+                    .child(div().flex_shrink_0().child(probed(got_id.to_string(), got)))
+                    .child(div().flex_shrink_0().child(send)),
+            ),
         )
     }
 
@@ -1079,18 +1131,48 @@ impl Shell {
     }
 
     /// Home's Needs you row for a message, opened in place: the message, its task, a small
-    /// composer with Got it and Send, and Open ↗ to its page. Esc folds it.
+    /// composer with Mark read (Let Nadia choose, for a question) and Send, and Open to its
+    /// page. Once you send, it stays where it was with your reply under the bot's and how it
+    /// got there, until Close or Esc.
     pub(in crate::shell) fn home_reply_row(&self, ix: usize, company: &CompanyView, mail: &Mail, now: u64, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let context = mail_context(company, mail);
         let bot = Self::mail_bot(company, mail);
         let who = bot.map(|fox| fox.name.clone()).unwrap_or_else(|| mail_sender(mail));
         let open = self.rp.home_open.as_deref() == Some(mail.id.as_str());
-        let sent = self.rp.sent.get(&mail.id).cloned();
+        let sent = self.rp.sent.get(&mail.id).cloned().filter(|_| open);
         let ago = loomfox_core::time::parse_rfc3339(&mail.at).map(|at| loomfox_core::time::age(at, now)).unwrap_or_default();
         let about = context.approval.map(|item| format!("to your approval: {}", full_title(item, context.task.map(|(_, _, task)| task))));
         let line = about.unwrap_or_else(|| crate::shell::templates::companies::mail_about(mail));
         let id = mail.id.clone();
         let page = Page::Reply(mail.id.clone());
+        let question = mail.kind == MailKind::Question;
+        // One control at the right, the same size in every state, so the row never jumps:
+        // Answer (Reply for a message) folded, Open to its page while you write, Close once sent.
+        let action = match (open, &sent) {
+            (true, Some(_)) => {
+                let id = id.clone();
+                Button::new(("home-reply-close", ix), "Close").variant(ButtonVariant::Outline).size(ButtonSize::Xs).on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.close_home_reply(&id, window, cx);
+                }))
+            },
+            (true, None) => Button::new(("home-reply-open", ix), "Open").variant(ButtonVariant::Ghost).size(ButtonSize::Xs).on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.go(page.clone(), cx);
+            })),
+            (false, _) => {
+                let id = id.clone();
+                Button::new(("home-reply-answer", ix), if question { "Answer" } else { "Reply" }).variant(ButtonVariant::Outline).size(ButtonSize::Xs).on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.open_home_reply(&id, window, cx);
+                }))
+            },
+        };
+        let probe = match (open, &sent) {
+            (true, Some(_)) => format!("home-reply-close-{ix}"),
+            (true, None) => format!("home-reply-open-{ix}"),
+            (false, _) => format!("home-reply-answer-{ix}"),
+        };
         let head = div()
             .flex()
             .items_center()
@@ -1104,11 +1186,13 @@ impl Shell {
                     .flex_col()
                     .text_size(px(13.5))
                     .child(
+                        // A narrow column cuts the words, never runs them under the button.
                         div()
                             .flex()
+                            .min_w_0()
                             .gap(px(4.0))
-                            .child(div().font_weight(FontWeight::SEMIBOLD).child(who.clone()))
-                            .child(div().text_color(theme.muted_foreground).child(format!("{} · {ago}", match mail.kind {
+                            .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(who.clone()))
+                            .child(div().min_w_0().truncate().text_color(theme.muted_foreground).child(format!("{} · {ago}", match mail.kind {
                                 MailKind::Question => "asks",
                                 MailKind::Done => "finished",
                                 MailKind::Message => "wrote",
@@ -1117,32 +1201,7 @@ impl Shell {
                     )
                     .child(div().text_xs().text_color(theme.muted_foreground).truncate().child(line.clone())),
             )
-            .child(if open {
-                probed(
-                    format!("home-reply-open-{ix}"),
-                    div()
-                        .id(("home-reply-open", ix))
-                        .flex_none()
-                        .text_size(px(12.5))
-                        .text_color(theme.muted_foreground)
-                        .cursor_pointer()
-                        .hover(|this| this.text_color(theme.foreground))
-                        .child("Open ↗")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.go(page.clone(), cx);
-                        })),
-                )
-            } else {
-                let id = id.clone();
-                probed(
-                    format!("home-reply-answer-{ix}"),
-                    Button::new(("home-reply-answer", ix), "Answer").variant(ButtonVariant::Outline).size(ButtonSize::Xs).on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.open_home_reply(&id, window, cx);
-                    })),
-                )
-            });
+            .child(div().flex_none().child(probed(probe, action)));
         let mut body = div()
             .id(("home-reply", ix))
             .flex()
@@ -1152,18 +1211,27 @@ impl Shell {
             .py(px(10.0))
             .border_t_1()
             .border_color(theme.border)
-            .when(open, |this| this.border_l_2().border_color(brand::fox_orange()).bg(brand::panel()))
+            .when(open, |this| this.bg(brand::panel()))
             .when(!open, |this| this.cursor_pointer().hover(|this| this.bg(theme.accent)))
             .child(head);
         if open {
-            let fold = id.clone();
             let key = format!("home-reply-body-{}", mail.id);
             let words = self.chat_text(&key, mail.body.trim(), Some(company), theme, cx);
             let words = crate::shell::organisms::selectable_text::area(&self.ch.select, key, words, cx);
+            // Return and Esc are the row's before the box hears them (a multi-line box would
+            // take Return as a new line), as on the reply page; the rest bubble.
+            let (capture, bubble) = (id.clone(), id.clone());
             body = body
-                .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| this.home_reply_key(&fold, event, window, cx)))
+                .when_some(self.rp.focus.as_ref().filter(|_| sent.is_some()), |this, focus| this.track_focus(focus))
+                .capture_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
+                    if matches!(event.keystroke.key.as_str(), "enter" | "escape") {
+                        this.home_reply_key(&capture, event, window, cx);
+                    }
+                }))
+                .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| this.home_reply_key(&bubble, event, window, cx)))
                 .child(div().min_w_0().text_size(px(14.0)).line_height(px(22.0)).child(words))
-                .children(context.task.map(|(project, row, task)| self.task_card("home-reply-task", company, project, row, task, now, theme, cx)))
+                // The task is named in the words and under the box ("Sends to Nadia in OPN-2");
+                // its card is on the message's page (Open), as Home's column is too narrow for it.
                 .child(match &sent {
                     Some(sent) => sent_row(sent, &who, now, theme),
                     None => self.reply_composer("home-reply", mail, &who, true, theme, cx),
@@ -1172,39 +1240,85 @@ impl Shell {
             let id = id.clone();
             body = body.on_click(cx.listener(move |this, _, window, cx| this.open_home_reply(&id, window, cx)));
         }
+        // Just opened: scroll Home so the box (or as much of the row as fits) shows.
+        let reveal = open && self.rp.home_reveal.replace(false);
+        let handle = self.rp.home_scroll.clone();
+        let body = div().w_full().child(body).when(reveal, |this| {
+            this.on_children_prepainted(move |bounds, window, _| {
+                let (Some(row), view) = (bounds.first(), handle.bounds()) else { return };
+                let below = row.bottom() + px(24.0) - view.bottom();
+                // Never past the row's top: a row taller than the window shows from its head.
+                let room = row.top() - px(12.0) - view.top();
+                let shift = below.min(room);
+                if shift > px(0.0) {
+                    let offset = handle.offset();
+                    handle.set_offset(gpui::point(offset.x, offset.y - shift));
+                    window.refresh();
+                }
+            })
+        });
         probed_wide(format!("home-reply-{ix}"), body)
     }
 
-    /// Opens Home's row for message `id` in place, its composer focused.
+    /// Opens Home's row for message `id` in place, its composer focused and in sight.
     pub(in crate::shell) fn open_home_reply(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let who = self.current_company().and_then(|company| Self::mail_by_id(company, id)).map(mail_sender).unwrap_or_else(|| "them".into());
         let input = self.reply_input(id, &who, cx);
         self.rp.home_open = Some(id.to_string());
+        self.rp.home_reveal.set(true);
         window.focus(&input.focus_handle(cx), cx);
         cx.notify();
     }
 
-    /// Home's opened row: ↵ / ⌘↵ send, E (outside the box) is Got it, Esc folds it.
+    /// Folds Home's opened row; one you answered leaves Needs you now.
+    pub(in crate::shell) fn close_home_reply(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.rp.home_open.as_deref() == Some(id) {
+            self.rp.home_open = None;
+        }
+        window.blur(cx);
+        cx.notify();
+    }
+
+    /// Once Home's opened row is sent its box is gone: its keys (Esc closes) go to the row.
+    fn home_sent_focus(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.rp.home_open.as_deref() == Some(id)
+            && self.rp.sent.contains_key(id)
+            && let Some(focus) = self.rp.focus.clone()
+        {
+            window.focus(&focus, cx);
+        }
+    }
+
+    /// "Let Nadia choose": the bot decides, and knows you said so (as Needs you sends it).
+    pub(in crate::shell) fn let_choose(&mut self, id: &str, cx: &mut Context<Self>) {
+        let who = self.current_company().and_then(|company| Self::mail_by_id(company, id)).map(mail_sender).unwrap_or_else(|| "them".into());
+        let input = self.reply_input(id, &who, cx);
+        input.update(cx, |input, cx| input.prefill(crate::shell::pages::needs_you::LET_CHOOSE, cx));
+        self.send_reply(id, cx);
+    }
+
+    /// Home's opened row: ↵ / ⌘↵ send, E (outside the box, not for a question) is Mark read,
+    /// Esc folds it.
     fn home_reply_key(&mut self, id: &str, event: &gpui::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.rp.input.as_ref().is_some_and(|(_, input)| input.read(cx).is_composing()) {
             return;
         }
-        if self.reply_box_key(id, event, window, cx) {
+        let sent = self.rp.sent.contains_key(id);
+        if !sent && self.reply_box_key(id, event, window, cx) {
+            self.home_sent_focus(id, window, cx);
             cx.stop_propagation();
             return;
         }
         let keys = &event.keystroke;
         let typing = self.reply_focused(window, cx);
+        let question = self.current_company().and_then(|company| Self::mail_by_id(company, id)).is_some_and(|mail| mail.kind == MailKind::Question);
         match keys.key.as_str() {
-            "enter" if !self.rp.sent.contains_key(id) && (keys.modifiers.platform || (typing && !keys.modifiers.shift && !keys.modifiers.alt && !keys.modifiers.control)) => {
-                self.send_reply(id, cx)
+            "enter" if !sent && (keys.modifiers.platform || (typing && !keys.modifiers.shift && !keys.modifiers.alt && !keys.modifiers.control)) => {
+                self.send_reply(id, cx);
+                self.home_sent_focus(id, window, cx);
             },
-            "escape" => {
-                self.rp.home_open = None;
-                window.blur(cx);
-                cx.notify();
-            },
-            "e" if !typing && !keys.modifiers.modified() => self.got_it(id, cx),
+            "escape" => self.close_home_reply(id, window, cx),
+            "e" if !typing && !sent && !question && !keys.modifiers.modified() => self.got_it(id, cx),
             _ => return,
         }
         cx.stop_propagation();
@@ -1241,16 +1355,19 @@ fn sent_row(sent: &SentReply, who: &str, now: u64, theme: &Theme) -> AnyElement 
                             .child(div().text_size(px(12.5)).text_color(theme.muted_foreground).child(clock(sent.at, now))),
                     )
                     .child(div().text_size(px(15.5)).line_height(px(24.0)).child(sent.text.clone()))
-                    .child(
+                    .child(probed_wide(
+                        // A long "how it got there" wraps beside the check, never past the card.
+                        "reply-delivery",
                         div()
                             .flex()
-                            .items_center()
+                            .items_start()
                             .gap(px(6.0))
                             .text_size(px(12.5))
+                            .line_height(px(18.0))
                             .text_color(theme.muted_foreground)
-                            .child(icon(CHECK).size(px(12.0)))
-                            .child(probed("reply-delivery", div().child(state))),
-                    ),
+                            .child(div().flex_none().h(px(18.0)).flex().items_center().child(icon(CHECK).size(px(12.0))))
+                            .child(div().flex_1().min_w_0().child(state)),
+                    )),
             ),
     )
 }
@@ -1459,5 +1576,140 @@ mod tests {
         use crate::host::decided::Reached;
         assert_eq!(reached_words("Reed", &Reached::Woken(12)), "Reed was woken to read it");
         assert_eq!(reached_words("Reed", &Reached::AtTurnEnd), "Reed gets it when its turn ends");
+    }
+
+    /// Home's Needs you row answered in place, on the real Shell.
+    mod home_row {
+        use super::super::*;
+        use gpui::{EntityInputHandler, Modifiers, TestAppContext, VisualTestContext};
+        use std::path::{Path, PathBuf};
+
+        const QUESTION: &str = "mhomeq0000001";
+        const MESSAGE: &str = "mhomem0000001";
+
+        /// A Loomfox folder with one company, its bots Nadia and Reed, Nadia's question and
+        /// Reed's message waiting on you: (dir, root, company).
+        fn home_root() -> (tempfile::TempDir, PathBuf, PathBuf) {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("loomfox");
+            let company = root.join("globes/demo/companies/opn");
+            std::fs::create_dir_all(company.join("mail/god/new")).unwrap();
+            std::fs::write(root.join("globes/demo/globe.toml"), "name = \"demo\"\n").unwrap();
+            std::fs::write(company.join("company.toml"), "name = \"Opensource\"\nprefix = \"OPN\"\n").unwrap();
+            for (id, name) in [("nadia", "Nadia"), ("reed", "Reed")] {
+                std::fs::create_dir_all(company.join(format!("foxes/{id}/memories"))).unwrap();
+                std::fs::write(company.join(format!("foxes/{id}/fox.toml")), format!("name = \"{name}\"\nrole = \"\"\nreports_to = \"GOD\"\nmodel = \"\"\n")).unwrap();
+            }
+            let mail = |file: &str, id: &str, from: &str, name: &str, kind: &str, at: &str, body: &str| {
+                std::fs::write(
+                    company.join(format!("mail/god/new/{file}.toml")),
+                    format!("id = \"{id}\"\nfrom = \"worker:{from}\"\nfrom_name = \"{name}\"\nto = \"GOD\"\ntype = \"{kind}\"\nsubject = \"About the brief\"\nbody = \"{body}\"\ninterrupt = false\nat = \"{at}\"\n"),
+                )
+                .unwrap();
+            };
+            mail("1797260000-q", QUESTION, "nadia", "Nadia", "question", "2026-12-15T05:40:00Z", "New visitors or regulars first?");
+            mail("1797260100-m", MESSAGE, "reed", "Reed", "message", "2026-12-15T05:45:00Z", "I would store one row per reaction.");
+            (dir, root, company)
+        }
+
+        /// The app on `root`'s company Home, with message `id`'s row opened in place.
+        fn open_row<'a>(cx: &'a mut TestAppContext, root: &Path, id: &str) -> (gpui::Entity<Shell>, &'a mut VisualTestContext) {
+            cx.update(crate::tokens::theme::init);
+            let root = root.to_path_buf();
+            let (shell, cx) = cx.add_window_view(move |window, cx| Shell::new(Some(root), "Menlo".into(), window, cx));
+            let id = id.to_string();
+            shell.update_in(cx, |shell, window, cx| {
+                shell.set_mode(crate::shell::COMPANIES_MODE, window, cx);
+                shell.go(Page::Home, cx);
+                shell.open_home_reply(&id, window, cx);
+            });
+            cx.run_until_parked();
+            (shell, cx)
+        }
+
+        fn type_in(shell: &gpui::Entity<Shell>, cx: &mut VisualTestContext, text: &str) {
+            let input = shell.read_with(cx, |shell, _| shell.rp.input.as_ref().map(|(_, input)| input.clone())).expect("the row has a box");
+            input.update(cx, |input, cx| input.prefill(text, cx));
+            cx.run_until_parked();
+        }
+
+        fn shown(cx: &mut VisualTestContext, name: &'static str) -> bool {
+            cx.run_until_parked();
+            cx.debug_bounds(name).is_some()
+        }
+
+        fn waiting(company: &Path, file: &str) -> bool {
+            company.join(format!("mail/god/new/{file}.toml")).exists()
+        }
+
+        /// The bug: on Home, Return put a new line in the box and sent nothing (the box heard it
+        /// first). Return sends, as on the reply page, and the row stays where it was with your
+        /// reply under the question until Esc folds it.
+        #[gpui::test]
+        fn return_sends_from_home_and_the_row_keeps_your_reply_until_esc(cx: &mut TestAppContext) {
+            let (_dir, root, company) = home_root();
+            let (shell, cx) = open_row(cx, &root, QUESTION);
+            assert!(shown(cx, "home-reply-send") && shown(cx, "home-reply-open-0"), "the row is open with its box");
+            type_in(&shell, cx, "New visitors first.");
+            cx.simulate_keystrokes("enter");
+            cx.run_until_parked();
+            let sent = shell.read_with(cx, |shell, _| shell.rp.sent.get(QUESTION).map(|sent| sent.text.clone()));
+            assert_eq!(sent.as_deref(), Some("New visitors first."), "Return sent the reply");
+            assert!(!waiting(&company, "1797260000-q"), "the question left Needs you");
+            assert!(shown(cx, "reply-delivery") && shown(cx, "home-reply-close-0"), "the row stays, with Sent and Close");
+            assert!(shell.read_with(cx, |shell, _| shell.rp.home_open.as_deref() == Some(QUESTION)));
+
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+            assert_eq!(shell.read_with(cx, |shell, _| shell.rp.home_open.clone()), None, "Esc closes the answered row");
+        }
+
+        /// ⇧↵ is a new line, and Return while an IME composes (Korean) belongs to the IME: neither
+        /// sends.
+        #[gpui::test]
+        fn shift_return_and_a_composing_ime_never_send(cx: &mut TestAppContext) {
+            let (_dir, root, company) = home_root();
+            let (shell, cx) = open_row(cx, &root, QUESTION);
+            type_in(&shell, cx, "New visitors");
+            cx.simulate_keystrokes("shift-enter");
+            cx.run_until_parked();
+            let input = shell.read_with(cx, |shell, _| shell.rp.input.as_ref().map(|(_, input)| input.clone())).unwrap();
+            assert!(input.read_with(cx, |input, _| input.text().contains('\n')), "⇧↵ breaks the line");
+            assert!(shell.read_with(cx, |shell, _| shell.rp.sent.is_empty()), "⇧↵ sends nothing");
+
+            input.update_in(cx, |input, window, cx| input.replace_and_mark_text_in_range(None, "한", None, window, cx));
+            assert!(input.read_with(cx, |input, _| input.is_composing()));
+            cx.simulate_keystrokes("enter");
+            cx.run_until_parked();
+            assert!(shell.read_with(cx, |shell, _| shell.rp.sent.is_empty()), "Return while composing sends nothing");
+            assert!(waiting(&company, "1797260000-q"));
+        }
+
+        /// A question's row offers "Let Nadia choose" (Needs you's words), which sends the bot
+        /// its own call; it never marks the question read and leaves Nadia's run waiting.
+        #[gpui::test]
+        fn a_question_lets_the_bot_choose_instead_of_marking_it_read(cx: &mut TestAppContext) {
+            let (_dir, root, company) = home_root();
+            let (shell, cx) = open_row(cx, &root, QUESTION);
+            let bounds = cx.debug_bounds("home-reply-got-it").expect("the second action is drawn");
+            cx.simulate_click(bounds.center(), Modifiers::default());
+            cx.run_until_parked();
+            let sent = shell.read_with(cx, |shell, _| shell.rp.sent.get(QUESTION).map(|sent| sent.text.clone()));
+            assert_eq!(sent.as_deref(), Some(crate::shell::pages::needs_you::LET_CHOOSE));
+            assert!(!waiting(&company, "1797260000-q"));
+            assert!(shown(cx, "home-reply-close-0"), "and the row stays with what was sent");
+        }
+
+        /// A message's row offers Mark read, which marks it read and folds the row.
+        #[gpui::test]
+        fn a_message_is_marked_read_from_its_row(cx: &mut TestAppContext) {
+            let (_dir, root, company) = home_root();
+            let (shell, cx) = open_row(cx, &root, MESSAGE);
+            let bounds = cx.debug_bounds("home-reply-got-it").expect("Mark read is drawn");
+            cx.simulate_click(bounds.center(), Modifiers::default());
+            cx.run_until_parked();
+            assert!(!waiting(&company, "1797260100-m"), "read");
+            assert!(shell.read_with(cx, |shell, _| shell.rp.sent.is_empty() && shell.rp.home_open.is_none()), "nothing sent; the row folds");
+        }
     }
 }
