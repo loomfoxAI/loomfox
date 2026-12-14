@@ -466,13 +466,12 @@ pub enum Gate {
 /// its task, never a re-asked one; a once grant covers one step, of its own action. An answer
 /// with no scope recorded (approved from Needs you, whose button says "Allow for this task")
 /// is a task grant for an ordinary step and a once grant for a re-asked one.
-/// An ask's detail as it is stored: no control or direction-changing characters (which could
-/// make it read as something else), at most 300 characters.
+/// An ask's detail as it is stored: only characters that read as themselves (letters, digits,
+/// printable ASCII and spaces), at most 300 characters. Anything else could make it read as
+/// something it isn't: control, format and direction-changing characters, line separators.
 fn clean_detail(text: &str) -> String {
-    let hidden = |c: char| {
-        c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
-    };
-    text.chars().filter(|c| !hidden(*c)).take(300).collect()
+    let shown = |c: char| c.is_alphanumeric() || c.is_ascii_graphic() || c == ' ';
+    text.chars().filter(|c| shown(*c)).take(300).collect()
 }
 
 pub fn grants(item: &Approval, request: &Request) -> bool {
@@ -1308,6 +1307,11 @@ mod tests {
         let long = format!("Open https://example.com/{}", "a".repeat(400));
         assert!(matches!(gate(company, &open(&long)).unwrap(), Gate::Refused(_)));
         assert!(matches!(gate(company, &open("Open kitsune://book\u{202e}x")).unwrap(), Gate::Refused(_)));
+        for hidden in ["\u{2028}", "\u{061c}", "\u{e000}", "\u{00ad}", "\t"] {
+            assert!(matches!(gate(company, &open(&format!("Open kitsune://book{hidden}x"))).unwrap(), Gate::Refused(_)), "{hidden:?}");
+        }
+        let accented = Request { detail: "Install /Users/Mira/Café Apps/Kitsune.app".into(), ..step("install-other", "3") };
+        assert!(matches!(gate(company, &accented).unwrap(), Gate::Waiting(_)), "letters with accents read as themselves");
     }
 
     #[test]
