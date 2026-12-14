@@ -2691,6 +2691,120 @@ while [ ! -f '{stubs}/finish' ]; do sleep 0.1; done"#
     std::fs::write(env.stubs.join("finish"), "").unwrap();
 }
 
+/// Mail waiting for a run when the host goes is handed back to its worker; the session resumed
+/// in place takes it again and is handed it once, the usual way, even after a second restart
+/// before it was typed in.
+#[cfg(unix)]
+#[test]
+fn a_session_resumed_after_the_host_went_is_handed_the_mail_that_waited_for_it_once() {
+    use loomfox_core::mail::{Kind, Mailbox, NewMail, post, waiting};
+    use loomfox_host::upgrade::{self, Stopped};
+    use loomfox_host::wake::{self, Delivery};
+    let env = Env::new();
+    env.booking();
+    let stubs = env.stubs.to_string_lossy().into_owned();
+    // A stand-in for Claude Code at its prompt: every line typed into it is noted in seen-<n>
+    // (`<&0`: a background job of a script otherwise reads /dev/null).
+    env.stub(
+        "claude",
+        &format!(
+            r#"trap '' HUP
+n=$(ls '{stubs}' | grep -c '^started-')
+printf '%s\n' "$@" > "{stubs}/started-$n"
+cat <&0 >> "{stubs}/seen-$n" &
+echo $$ > "{stubs}/pid-$n"
+while [ ! -f '{stubs}/finish' ]; do sleep 0.1; done
+kill $! 2>/dev/null"#
+        ),
+    );
+    let company = env.company();
+    let folder = company.join("projects/booking");
+    let project = loomfox_core::Project::open(&folder);
+    let id = "2026-12-14-102659-487a48";
+    let file = folder.join(format!("sessions/{id}.jsonl"));
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let run = loomfox_core::dispatch::start(&company, loomfox_core::dispatch::NewRun {
+        project: &project,
+        task: None,
+        worker: Some("ren".into()),
+        by: Some("GOD".into()),
+        goal: None,
+        channel: None,
+        agent: "claude".into(),
+        session_id: id.into(),
+        session_file: file.clone(),
+    })
+    .unwrap();
+    let mut spec = loomfox_agents::catalog::builtins().into_iter().find(|spec| spec.id == "claude").unwrap();
+    spec.args = vec!["Reproduce the bug".into()];
+    let mut env_vars = std::collections::HashMap::new();
+    env_vars.insert("LOOMFOX_DISPATCH".to_string(), run.n.to_string());
+    let plan = loomfox_host::launch::plan(Some(&spec), folder.clone(), env_vars, Some(&file));
+    let context = loomfox_host::launch::Context {
+        session_id: id.into(),
+        session_path: Some(file.clone()),
+        fox: Some("ren".into()),
+        company: Some("Kitsune Studio".into()),
+        project: Some("booking".into()),
+        task: None,
+        prompt_arg: true,
+    };
+    loomfox_host::launch::record_start(&plan, &context).unwrap();
+    let size = loomfox_term::GridSize { cols: 100, rows: 30, cell_width: 8, cell_height: 16 };
+    let first = spawn_host(&env, Some(loomfox_host::BUILD));
+    let client = host_of(&env, first);
+    client.spawn(&plan.spec, size, loomfox_host::launch::meta(&plan, &context)).unwrap();
+    let read_stub = |name: &str| std::fs::read_to_string(env.stubs.join(name)).ok();
+    wait_until("the first start", || read_stub("pid-0").is_some_and(|pid| pid.ends_with('\n')));
+
+    // You write in the task's chat; the app quits before the run is handed it.
+    let mine = Mailbox::Dispatch(run.n);
+    let worker = Mailbox::Worker("ren".into());
+    post(&company, &mine, NewMail {
+        from: "GOD".into(),
+        from_name: "You".into(),
+        to: format!("dispatch:{}", run.n),
+        kind: Kind::Message,
+        subject: String::new(),
+        body: "how-is-the-reproduction".into(),
+        reply_to: None,
+        task: None,
+        interrupt: false,
+    })
+    .unwrap();
+    // The host goes (twice, the second time before the mail was typed in): each time the run
+    // ends with it, its mail goes back to its worker, and the session resumed in place takes it.
+    let mut host = client;
+    for (lost, start) in [(0, "pid-1"), (1, "pid-2")] {
+        let program: u32 = read_stub(&format!("pid-{lost}")).unwrap().trim().parse().unwrap();
+        assert_eq!(upgrade::retire(&env.host, &host, upgrade::STOP_GRACE).unwrap(), Stopped::Asked);
+        wait_until("its program to end", || !loomfox_core::platform::process_alive(program));
+        let ended = loomfox_core::dispatch::get(&loomfox_core::Company::open(&company).unwrap(), run.n).unwrap();
+        assert_eq!(ended.ended_how.as_deref(), Some("host_lost"));
+        assert!(waiting(&company, &mine).is_empty(), "an ended run reads no mail");
+        assert_eq!(waiting(&company, &worker).len(), 1, "it waits for the worker");
+        host = host_of(&env, spawn_host(&env, Some(loomfox_host::BUILD)));
+        let (_terminal, _info, restored) = loomfox_host::recover::respawn(&host, &file, &loomfox_agents::catalog::builtins(), size).unwrap();
+        assert!(restored);
+        wait_until("the start again", || read_stub(start).is_some_and(|pid| pid.ends_with('\n')));
+        assert_eq!(waiting(&company, &mine).len(), 1, "the resumed run has its mail again");
+        assert!(waiting(&company, &worker).is_empty(), "and only once");
+    }
+
+    // Idle at its prompt with nobody typing: typed in, once.
+    std::thread::sleep(wake::QUIET_FOR + Duration::from_millis(200));
+    assert_eq!(wake::deliver(&env.host, &file, false), Delivery::Typed(1));
+    let seen = || read_stub("seen-2").unwrap_or_default();
+    wait_until("the mail to reach the agent", || seen().contains("how-is-the-reproduction"));
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(seen().matches("how-is-the-reproduction").count(), 1, "{}", seen());
+    assert!(!read_stub("seen-0").unwrap_or_default().contains("how-is-the-reproduction"));
+    assert!(!read_stub("seen-1").unwrap_or_default().contains("how-is-the-reproduction"));
+    assert!(waiting(&company, &mine).is_empty() && waiting(&company, &worker).is_empty());
+    assert_eq!(wake::deliver(&env.host, &file, false), Delivery::Nothing);
+    std::fs::write(env.stubs.join("finish"), "").unwrap();
+}
+
 /// Runs `f` on a thread that blocks every signal, as the app's background threads (where it
 /// starts the session host) do.
 #[cfg(unix)]
