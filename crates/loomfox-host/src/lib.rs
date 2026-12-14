@@ -17,6 +17,7 @@
 //! first exchange is `Hello`/`Welcome` with [`VERSION`].
 
 pub mod browser;
+pub mod simulator;
 pub mod client;
 pub mod decided;
 pub mod launch;

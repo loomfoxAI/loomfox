@@ -83,6 +83,10 @@ pub(in crate::shell) fn trace_of_session(session: &loomfox_core::usage::Session,
 /// Codex's rollout for conversation `thread`, looked up at most every [`LOOK_AGAIN`] seconds
 /// while there is none.
 fn codex_rollout(thread: &str) -> Option<std::path::PathBuf> {
+    // Tests never read your Codex folder.
+    if cfg!(test) {
+        return None;
+    }
     let now = loomfox_core::time::now_secs();
     let mut known = ROLLOUTS.lock().ok()?;
     match known.get(thread) {
@@ -209,7 +213,7 @@ impl Shell {
                         .border_color(theme.border)
                         .text_size(px(12.0))
                         .text_color(theme.muted_foreground)
-                        .child(div().font_family(self.mono.clone()).child(lang.unwrap_or("code").to_string()))
+                        .child(div().font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).child(lang.unwrap_or("code").to_string()))
                         .child(div().ml_auto().child(copy))
                 )
                 // Lines stay whole and scroll sideways inside the box; they never widen it.
@@ -220,7 +224,7 @@ impl Shell {
                             .px(px(12.0))
                             .py(px(10.0))
                             .whitespace_nowrap()
-                            .font_family(self.mono.clone())
+                            .font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric())
                             .text_size(px(12.0))
                             .line_height(px(19.5))
                             .text_color(theme.foreground.opacity(0.85))
@@ -345,7 +349,7 @@ impl Shell {
             .p(px(12.0))
             .rounded(px(14.0))
             .bg(crate::shell::organisms::ai::trace::well())
-            .font_family(self.mono.clone())
+            .font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric())
             .text_size(px(12.0))
             .line_height(px(19.5))
             .child(selectable_text::text(&self.ch.select, format!("{key}-err"), StyledText::new(SharedString::from(text)).with_highlights(highlights)))
@@ -402,7 +406,7 @@ impl Shell {
     fn trace_note(&self, key: String, text: String, theme: &Theme, mono: bool) -> AnyElement {
         div()
             .max_w(px(620.0))
-            .when(mono, |this| this.font_family(self.mono.clone()).text_color(theme.foreground.opacity(0.85)))
+            .when(mono, |this| this.font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).text_color(theme.foreground.opacity(0.85)))
             .text_size(px(12.0))
             .line_height(px(19.5))
             .when(!mono, |this| this.text_color(theme.muted_foreground))
@@ -575,7 +579,7 @@ impl Shell {
                                 .items_center()
                                 .gap_2()
                                 .py(px(1.0))
-                                .font_family(self.mono.clone())
+                                .font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric())
                                 .text_size(px(12.0))
                                 .text_color(theme.foreground.opacity(0.85))
                                 .child(icon(FILE_TEXT).size(px(13.0)).text_color(theme.muted_foreground))
@@ -726,7 +730,7 @@ impl Shell {
                                 .text_sm()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(div().flex_none().child(verb))
-                                .child(div().min_w_0().truncate().font_family(self.mono.clone()).text_size(px(13.0)).child(selectable_text::text(
+                                .child(div().min_w_0().truncate().font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).text_size(px(13.0)).child(selectable_text::text(
                                     &self.ch.select,
                                     format!("{key}-what"),
                                     StyledText::new(SharedString::from(format!("{what}?"))),

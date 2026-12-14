@@ -169,6 +169,34 @@ pub fn entry(id: &str) -> Option<&'static Entry> {
     catalog().iter().find(|entry| entry.id == id)
 }
 
+/// The list entry a connector is, or (for one added by hand) matches: its `catalog`, else its id,
+/// else its remote URL's host or the package its command runs.
+pub fn entry_for(connector: &Connector) -> Option<&'static Entry> {
+    if let Some(found) = [connector.catalog.as_str(), connector.id.as_str()].into_iter().find_map(|id| entry(id)) {
+        return Some(found);
+    }
+    // "mcp.slack.com" and "slack.com" are the same service.
+    let host_of = |url: &str| {
+        let host = url::Url::parse(url).ok()?.host_str()?.to_ascii_lowercase();
+        Some(["mcp.", "api.", "www."].iter().find_map(|prefix| host.strip_prefix(prefix)).unwrap_or(&host).to_string())
+    };
+    // "@notionhq/notion-mcp-server@1.2.3" is "@notionhq/notion-mcp-server".
+    let package_of = |arg: &str| match arg.rfind('@') {
+        Some(at) if at > 0 => arg[..at].to_string(),
+        _ => arg.to_string(),
+    };
+    let host = host_of(&connector.url);
+    catalog().iter().find(|entry| {
+        let same_host = host.is_some() && host == host_of(&entry.server.url);
+        let same_package = entry
+            .server
+            .local
+            .as_ref()
+            .is_some_and(|local| connector.args.iter().any(|arg| package_of(arg) == local.package));
+        same_host || same_package
+    })
+}
+
 /// An MCP server the company's workers can be given.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Connector {
@@ -681,7 +709,7 @@ pub fn system_prompt(soul: &str, instructions: &str, read_only: &[&str], ask_fir
         .then(|| format!("Use these connectors to read only, never to change anything: {}.", read_only.join(", ")));
     let ask = (!ask_first.is_empty()).then(|| {
         format!(
-            "Before changing anything through these connectors, ask the user with `loomfox send --to GOD` (it shows in their \
+            "Before changing anything through these connectors, ask the user with `loomfox send --to you` (it shows in their \
 Needs you) and change nothing until they answer; reading needs no asking: {}.",
             ask_first.join(", ")
         )
@@ -1012,6 +1040,30 @@ mod tests {
     use super::*;
     use crate::fox::{NewFox, create_fox};
 
+    /// A server added by hand finds its list entry by id, URL host or package; others find none.
+    #[test]
+    fn a_hand_added_server_finds_its_entry() {
+        let by = |connector: Connector| entry_for(&connector).map(|entry| entry.id.as_str());
+        let remote = |id: &str, url: &str| Connector { id: id.into(), name: id.into(), url: url.into(), ..Connector::default() };
+        assert_eq!(by(Connector { catalog: "github".into(), ..Connector::default() }), Some("github"));
+        assert_eq!(by(remote("slack", "")), Some("slack"));
+        assert_eq!(by(remote("work", "https://mcp.linear.app/sse")), Some("linear"));
+        assert_eq!(by(remote("work", "https://slack.com/mcp")), Some("slack"));
+        assert_eq!(by(remote("work", "https://MCP.Notion.com/mcp")), Some("notion"));
+        let local = |args: &[&str]| Connector {
+            id: "mine".into(),
+            command: "npx".into(),
+            args: args.iter().map(|arg| arg.to_string()).collect(),
+            ..Connector::default()
+        };
+        assert_eq!(by(local(&["-y", "@notionhq/notion-mcp-server@1.2.3"])), Some("notion"));
+        assert_eq!(by(local(&["-y", "@stripe/mcp", "--tools=all"])), Some("stripe"));
+        assert_eq!(by(local(&["-y", "left-pad"])), None);
+        assert_eq!(by(remote("work", "https://example.com/mcp")), None);
+        assert_eq!(by(remote("work", "https://other.googleapis.com/mcp")), None);
+        assert_eq!(by(remote("work", "not a url")), None);
+    }
+
     /// The catalog's capabilities for the built-ins these tests start.
     fn caps(agent: &str) -> crate::agents::Caps {
         match agent {
@@ -1201,7 +1253,7 @@ mod tests {
         set_model(&co, "fern", "").unwrap();
         let prompt = &args[args.iter().position(|a| a == "--append-system-prompt").unwrap() + 1];
         assert!(prompt.contains("read only") && prompt.contains("Linear"), "{prompt}");
-        assert!(!prompt.contains("loomfox send --to GOD"), "{prompt}");
+        assert!(!prompt.contains("loomfox send --to you"), "{prompt}");
         let file = &args[args.iter().position(|a| a == "--mcp-config").unwrap() + 1];
         let mcp: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
         assert_eq!(mcp["mcpServers"]["github"]["command"], "npx");
@@ -1394,7 +1446,7 @@ mod tests {
         assert_eq!(
             system_prompt("", "", &["Linear"], &["YouTube"], ""),
             "Use these connectors to read only, never to change anything: Linear.\n\nBefore changing anything through these \
-connectors, ask the user with `loomfox send --to GOD` (it shows in their Needs you) and change nothing until they answer; \
+connectors, ask the user with `loomfox send --to you` (it shows in their Needs you) and change nothing until they answer; \
 reading needs no asking: YouTube."
         );
         let (dir, co) = company();

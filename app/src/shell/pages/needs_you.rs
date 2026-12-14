@@ -899,7 +899,7 @@ impl Shell {
             },
             NyKey::Changes => {
                 if let (ItemId::Approval(n), Some(kind)) = (&row.id, row.approval)
-                    && !matches!(kind, Kind::Browser | Kind::Access)
+                    && !matches!(kind, Kind::Browser | Kind::Access | Kind::Simulator)
                 {
                     self.go(Page::Approval(*n), cx);
                     self.open_detail_changes(window, cx);
@@ -1137,7 +1137,7 @@ impl Shell {
             .overflow_hidden()
             .child(div().flex_none().font_weight(FontWeight::MEDIUM).text_color(theme.foreground.opacity(0.85)).child(row.kind.clone()))
             .when_some(row.task_id.clone(), |this, id| {
-                this.child("·").child(div().flex_none().text_size(px(11.5)).font_family(crate::tokens::fonts::mono(cx)).child(id))
+                this.child("·").child(crate::shell::atoms::task_key::task_key(id, px(11.5)))
             })
             .when(!row.detail.is_empty(), |this| this.child(div().min_w_0().truncate().child(row.detail.clone())));
         let meta = if replies {
@@ -1147,7 +1147,7 @@ impl Shell {
                 .gap(px(8.0))
                 .text_size(px(12.5))
                 .text_color(theme.muted_foreground)
-                .when_some(row.task_id.clone(), |this, id| this.child(div().text_size(px(11.5)).font_family(crate::tokens::fonts::mono(cx)).child(id)))
+                .when_some(row.task_id.clone(), |this, id| this.child(crate::shell::atoms::task_key::task_key(id, px(11.5))))
                 .child(icon(CLOCK).size(px(12.0)))
                 .child(format!("{} ago", row.wait))
         } else {
@@ -1312,7 +1312,7 @@ impl Shell {
                                 .gap(px(8.0))
                                 .text_size(px(12.5))
                                 .text_color(theme.muted_foreground)
-                                .when_some(id.clone(), |this, id| this.child(div().text_size(px(12.0)).font_family(crate::tokens::fonts::mono(cx)).child(id)))
+                                .when_some(id.clone(), |this, id| this.child(crate::shell::atoms::task_key::task_key(id, px(12.0))))
                                 .child(div().flex_1())
                                 .when_some(fox, |this, fox| {
                                     this.child(fox_badge(&fox.name, fox.portrait.as_ref(), 18.0))
@@ -1531,7 +1531,7 @@ impl Shell {
             )
         };
         let changes = match (&row.id, row.approval) {
-            (ItemId::Approval(n), Some(kind)) if !matches!(kind, Kind::Browser | Kind::Access) => {
+            (ItemId::Approval(n), Some(kind)) if !matches!(kind, Kind::Browser | Kind::Access | Kind::Simulator) => {
                 let n = *n;
                 Some(probed(
                     "ny-pv-changes",

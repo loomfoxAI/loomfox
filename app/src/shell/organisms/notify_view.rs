@@ -248,8 +248,8 @@ fn line<A>(item: &Item<A>, theme: &Theme) -> AnyElement {
         .into_any_element()
 }
 
-/// Where: project and more, then the task's id in mono.
-fn place<A>(item: &Item<A>, mono: &SharedString) -> AnyElement {
+/// Where: project and more, then the task's id.
+fn place<A>(item: &Item<A>) -> AnyElement {
     let mut parts: Vec<AnyElement> = Vec::new();
     for (ix, part) in item.place.iter().enumerate() {
         if ix > 0 {
@@ -261,7 +261,7 @@ fn place<A>(item: &Item<A>, mono: &SharedString) -> AnyElement {
         if !parts.is_empty() {
             parts.push(div().text_color(hex(0x4a4a4e)).child("·").into_any_element());
         }
-        parts.push(div().font_family(mono.clone()).text_size(px(11.5)).child(id.clone()).into_any_element());
+        parts.push(crate::shell::atoms::task_key::task_key(id.clone(), px(11.5)).into_any_element());
     }
     div().mt(px(3.0)).flex().flex_wrap().items_center().gap(px(6.0)).text_size(px(12.0)).text_color(hex(MUTED)).children(parts).into_any_element()
 }
@@ -566,7 +566,6 @@ impl Shell {
         let counts = notify::counts(&real, self.notify.company.as_deref(), &today, date);
         let listing = self.notice_listing(&items);
         let now = loomfox_core::time::now_secs() as i64;
-        let mono = self.mono.clone();
         // Header: the title, Mark all read and the gear.
         let header = div()
             .flex()
@@ -685,7 +684,7 @@ impl Shell {
             for row in rows {
                 shown.extend(row.items().iter().map(|item| item.key.clone()));
                 shown.push(row.key());
-                list.push((row.key(), self.notice_row(row, ix, n == 2, now, &mono, theme, cx)));
+                list.push((row.key(), self.notice_row(row, ix, n == 2, now, theme, cx)));
                 ix += 1;
             }
         }
@@ -883,7 +882,7 @@ impl Shell {
     /// One row: who and glyph, the line, where, a question quoted, up to two buttons, the time
     /// and the unread dot. A task's several updates are one row with each update listed.
     #[allow(clippy::too_many_arguments)]
-    fn notice_row(&self, row: &Row<Act>, ix: usize, earlier: bool, now: i64, mono: &SharedString, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn notice_row(&self, row: &Row<Act>, ix: usize, earlier: bool, now: i64, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let item = row.newest();
         let members = row.items();
         let reduced = motion::reduced(cx);
@@ -911,7 +910,7 @@ impl Shell {
         let mut body = div().flex_1().min_w_0().flex().flex_col();
         match row {
             Row::One(_) => {
-                body = body.child(line(item, theme)).child(place(item, mono));
+                body = body.child(line(item, theme)).child(place(item));
                 if let Some(quote) = &item.quote {
                     body = body.child(
                         div()
@@ -958,7 +957,7 @@ impl Shell {
                             .into_any_element()
                     })
                     .collect();
-                body = body.child(line(&summary, theme)).child(place(item, mono)).child(
+                body = body.child(line(&summary, theme)).child(place(item)).child(
                     div().mt(px(8.0)).ml(px(2.0)).pl(px(10.0)).border_l_1().border_color(hex(LINE)).flex().flex_col().gap(px(4.0)).text_size(px(12.0)).text_color(hex(MUTED)).children(steps),
                 );
             },
@@ -1027,10 +1026,9 @@ impl Shell {
         }
         self.notify.drawn_toasts = live.iter().map(|(_, item)| item.clone()).collect();
         let now = Instant::now();
-        let mono = self.mono.clone();
         let mut cards: Vec<(String, AnyElement)> = Vec::new();
         for (ix, (toast, item)) in live.iter().enumerate() {
-            cards.push((item.key.clone(), self.toast_card(ix, item, Some(toast), None, now, &mono, theme, cx)));
+            cards.push((item.key.clone(), self.toast_card(ix, item, Some(toast), None, now, theme, cx)));
         }
         let mut leaving: Vec<Leaving> = self
             .notify
@@ -1041,7 +1039,7 @@ impl Shell {
             .collect();
         leaving.sort_by_key(|leaving| leaving.toast);
         for (n, leaving) in leaving.iter().enumerate() {
-            let card = self.toast_card(100 + n, &leaving.item, None, Some(leaving), now, &mono, theme, cx);
+            let card = self.toast_card(100 + n, &leaving.item, None, Some(leaving), now, theme, cx);
             let card = leaving_wrap(card, leaving, true, reduced);
             let at = leaving.toast.unwrap_or(0).min(cards.len());
             cards.insert(at, (leaving.item.key.clone(), card));
@@ -1086,7 +1084,7 @@ impl Shell {
     /// One toast: who, the line, where and its buttons (or what they did), and ×. `toast` is
     /// its timer, None while it leaves.
     #[allow(clippy::too_many_arguments)]
-    fn toast_card(&self, ix: usize, item: &Item<Act>, toast: Option<&Toast>, leaving: Option<&Leaving>, now: Instant, mono: &SharedString, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn toast_card(&self, ix: usize, item: &Item<Act>, toast: Option<&Toast>, leaving: Option<&Leaving>, now: Instant, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let reduced = motion::reduced(cx);
         let key = item.key.clone();
         let hover_key = item.key.clone();
@@ -1123,7 +1121,7 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .child(line(item, theme))
-                    .child(place(item, mono))
+                    .child(place(item))
                     .map(|this| match done {
                         Some((word, at)) => this.child(outcome_line(word, at, reduced)),
                         None => this.children(actions(item, "toast", ix, cx)).children(failed.map(|error| failure_line(error))),
@@ -1215,7 +1213,11 @@ impl Shell {
 
     /// The task page's "Notify me": how much this task tells you, always showing the current
     /// choice so it is never a hidden mute. A task never set follows Settings.
-    pub(in crate::shell) fn task_notify_button(&self, company: &std::path::Path, project: &str, key: &str, id: &str, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    ///
+    /// `compact`: only the bell and the chevron, where the header is too narrow for the words
+    /// beside the task's title; a muted task keeps its words.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::shell) fn task_notify_button(&self, company: &std::path::Path, project: &str, key: &str, id: &str, compact: bool, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let task = notify::task_key(company, project, key);
         let settings = self.notification_settings();
         let mode = settings.tasks.get(&task).copied();
@@ -1254,7 +1256,7 @@ impl Shell {
             .text_color(theme.foreground)
             .hover(|style| style.border_color(theme.ring))
             .child(icon(if muted { BELL } else { BELL_FILLED }).size(px(13.0)).text_color(if muted { theme.muted_foreground } else { brand::fox_orange() }))
-            .child(label)
+            .when(!compact || muted, |this| this.child(label))
             .child(icon(CHEVRON_DOWN).size(px(12.0)).text_color(theme.muted_foreground));
         let option = |ix: usize, title: &'static str, line: &'static str, on: bool, choose: Option<notify::TaskMode>, cx: &mut Context<Self>| {
             let task = task.clone();

@@ -135,16 +135,19 @@ impl Shell {
         }
     }
 
+    /// How many steps the task's runs' traces hold: the page's scroll follows those as they come
+    /// in, as it does messages.
+    pub(in crate::shell) fn task_steps(&self, company: &CompanyView, data: &TaskPageData) -> usize {
+        (0..data.runs.len()).map(|ix| trace_of(&self.task_run_view(company, data, ix))).map(|trace| trace.items.len() + trace.turns.len()).sum()
+    }
+
     /// The page's thread: every message and turn, oldest first, the newest at the bottom.
-    /// The thread, and how many steps its runs' traces hold: the page's scroll follows those
-    /// as they come in, as it does messages.
-    pub(in crate::shell) fn task_thread(&self, company: &CompanyView, data: &TaskPageData, now: u64, theme: &Theme, cx: &mut Context<Self>) -> (AnyElement, usize) {
+    pub(in crate::shell) fn task_thread(&self, company: &CompanyView, data: &TaskPageData, now: u64, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let task = &data.task;
         let id = task.id.clone().unwrap_or_else(|| task.key.clone());
         let at = |ts: &str| loomfox_core::time::parse_rfc3339(ts).unwrap_or(0);
         let views: Vec<DispatchView> = (0..data.runs.len()).map(|ix| self.task_run_view(company, data, ix)).collect();
         let traces: Vec<Trace> = views.iter().map(trace_of).collect();
-        let steps = traces.iter().map(|trace| trace.items.len() + trace.turns.len()).sum();
 
         let mut turns: Vec<BotTurn> = Vec::new();
         for (run, trace) in traces.iter().enumerate() {
@@ -262,7 +265,15 @@ impl Shell {
                 },
                 Entry::Said(ix) => {
                     let message = &data.chat[*ix];
-                    let head = self.turn_head(company, &message.by, at(&message.ts), &format!("tp-said-{ix}"), now, cx);
+                    // The agent its words came from: its newest run on the task that began before them.
+                    let said_at = at(&message.ts);
+                    let agent = data
+                        .runs
+                        .iter()
+                        .rev()
+                        .find(|run| run.session.fox.as_deref() == Some(message.by.as_str()) && run.session.started <= said_at)
+                        .map(|run| run.session.agent.as_str());
+                    let head = self.turn_head(company, &message.by, agent, said_at, &format!("tp-said-{ix}"), now, cx);
                     let body = ai::answer(self.message_body(company, data, *ix, theme, cx));
                     let actions = self.turn_actions(company, data, &format!("tp-said-{ix}"), &message.by, None, &[message], None, last_bot == Some(n), None, theme, cx);
                     self.bot_message(&format!("tp-said-{ix}"), head, vec![body, actions])
@@ -274,7 +285,7 @@ impl Shell {
                 Entry::Ask(ix) => {
                     let ask = asks[*ix];
                     let fox = ask.access.as_ref().map(|access| access.fox.clone()).unwrap_or_default();
-                    let head = self.turn_head(company, &fox, at(&ask.created), &format!("tp-ask-{ix}"), now, cx);
+                    let head = self.turn_head(company, &fox, None, at(&ask.created), &format!("tp-ask-{ix}"), now, cx);
                     let rows = self.ask_rows(company, ask, &format!("tp-ask-{ix}"), now, theme, cx);
                     self.bot_message(&format!("tp-ask-{ix}"), head, rows)
                 },
@@ -287,9 +298,9 @@ impl Shell {
                 Some(name) => format!("No messages yet. Write below and {name} answers here."),
                 None => "No messages yet. Write below to leave a note on the task.".to_string(),
             };
-            return (div().text_sm().text_color(dim()).child(line).into_any_element(), steps);
+            return div().text_sm().text_color(dim()).child(line).into_any_element();
         }
-        (div().w_full().flex().flex_col().gap(px(24.0)).children(shown).into_any_element(), steps)
+        div().w_full().flex().flex_col().gap(px(24.0)).children(shown).into_any_element()
     }
 
     /// A bot message: its head, then what it holds indented to its name. It is the hover group
@@ -332,14 +343,21 @@ impl Shell {
         div().flex().flex_col().child(text).child(self.message_files(ix, &named, theme, cx)).into_any_element()
     }
 
-    /// A turn's head: the bot's portrait and name (each opens its page), its role, the time.
-    fn turn_head(&self, company: &CompanyView, fox: &str, when: u64, key: &str, now: u64, cx: &mut Context<Self>) -> AnyElement {
+    /// A turn's head: the bot's portrait and name (each opens its page), its role, the agent it
+    /// ran on (its mark and name) when known, the time.
+    #[allow(clippy::too_many_arguments)]
+    fn turn_head(&self, company: &CompanyView, fox: &str, agent: Option<&str>, when: u64, key: &str, now: u64, cx: &mut Context<Self>) -> AnyElement {
         let profile = company.profile(fox);
         let name = profile.map(|fox| fox.name.clone()).unwrap_or_else(|| fox.to_string());
         let face = self.bot_link(format!("{key}-face"), fox, LinkLook::Face, fox_avatar(&name, profile.and_then(|fox| fox.portrait.as_ref()), 24.0), cx);
         let name = self.bot_link(format!("{key}-name"), fox, LinkLook::Name, name, cx);
+        let agent = agent.filter(|agent| !agent.is_empty());
         let role = profile.and_then(|fox| fox.role.clone());
-        ai::message_head(face, name, role, (when > 0).then(|| clock(when, now)), &self.mono)
+        let by = agent.map(|agent| {
+            let label = self.agent_label(agent);
+            (crate::shell::atoms::logos::agent_glyph(agent, &label, 13.0), label)
+        });
+        ai::message_head_by(face, name, role, by, (when > 0).then(|| clock(when, now)))
     }
 
     /// One bot turn: its head and trace, folded to its summary when it is an earlier one, then
@@ -431,7 +449,7 @@ impl Shell {
                 body.extend(self.checkpoint_rows(company, &at, &turn.fox, &worktree, &sha, &subject, &format!("{key}-c{sha}"), cx));
             }
         }
-        let head = self.turn_head(company, &turn.fox, turn.start, &key, now, cx);
+        let head = self.turn_head(company, &turn.fox, Some(data.runs[turn.run].session.agent.as_str()), turn.start, &key, now, cx);
         self.bot_message(&key, head, body)
     }
 
@@ -491,7 +509,7 @@ impl Shell {
                 .child(div().flex_1().min_w(px(12.0)).h(px(1.0)).bg(gpui::rgb(0x232326)))
                 .into_any_element()
         };
-        let sha_word = |sha: &str| div().font_family(self.mono.clone()).text_size(px(11.5)).child(sha.to_string()).into_any_element();
+        let sha_word = |sha: &str| div().font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).text_size(px(11.5)).child(sha.to_string()).into_any_element();
         let mut rows = Vec::new();
         let (company_path, path) = (company.path.clone(), worktree.to_path_buf());
         let event_of = move |verb: &str, fox: Option<&str>, detail: String| activity::Event { task: event_task.clone(), title: Some(title.clone()), ..activity::Event::new(verb).fox(fox).detail(detail) };
@@ -973,80 +991,17 @@ impl Shell {
             .children(row)
             .into_any_element()
     }
-
-    /// The panel's Sessions: each open session on the task (else its last run) with its bot, its
-    /// agent and its own state live ("Working 1m 48s"); a click opens it on the bot's page.
-    pub(in crate::shell) fn task_sessions(&self, company: &CompanyView, data: &TaskPageData, now: u64, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
-        use crate::shell::atoms::glyphs::Glyph;
-        let open: Vec<(loomfox_core::usage::Session, Option<loomfox_core::task_state::TaskState>)> = company
-            .home
-            .sessions
-            .iter()
-            .filter(|open| open.session.project == data.project_id && open.session.task.as_deref() == Some(data.task.key.as_str()))
-            .map(|open| (open.session.clone(), Some(open.state.clone())))
-            .collect();
-        let shown = if open.is_empty() { data.runs.last().map(|run| vec![(run.session.clone(), None)]).unwrap_or_default() } else { open };
-        if shown.is_empty() {
-            return None;
+    /// What the task's run is on while it works, for the brief's live line: the plan step it is
+    /// on ("Writing docs/pr-checklist.md") and "step 4 of 7", from its newest turn's plan.
+    pub(in crate::shell) fn live_step(&self, company: &CompanyView, data: &TaskPageData, file: &std::path::Path) -> (Option<String>, Option<String>) {
+        let Some(ix) = data.runs.iter().rposition(|run| run.session.file == file) else { return (None, None) };
+        let trace = trace_of(&self.task_run_view(company, data, ix));
+        let Some(turn) = trace.turns.len().checked_sub(1) else { return (None, None) };
+        let Some(plan) = trace.turn_plan(turn) else { return (None, None) };
+        match plan.iter().position(|step| step.state == PlanState::InProgress) {
+            Some(on) => (Some(plan[on].active.clone().unwrap_or_else(|| plan[on].text.clone())), Some(format!("step {} of {}", on + 1, plan.len()))),
+            None => (None, None),
         }
-        let rows = shown.into_iter().enumerate().map(|(ix, (session, state))| {
-            let fox = session.fox.clone().unwrap_or_default();
-            let profile = company.profile(&fox);
-            let name = profile.map(|fox| fox.name.clone()).unwrap_or_else(|| fox.clone());
-            let (glyph, word) = match &state {
-                Some(state) => {
-                    let glyph = Glyph::of(state);
-                    let word = match glyph {
-                        Glyph::Working => format!("{} {}", glyph.word(), model::elapsed(now.saturating_sub(session.turn_started.unwrap_or(session.started)))),
-                        _ => glyph.word().to_string(),
-                    };
-                    (glyph, word)
-                },
-                None => crate::shell::molecules::task_state::run_outcome(&session),
-            };
-            let file = session.file.clone();
-            probed(
-                format!("tp-session-{ix}"),
-                div()
-                    .id(("tp-session", ix))
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .px(px(10.0))
-                    .py(px(8.0))
-                    .rounded(px(12.0))
-                    .border_1()
-                    .border_color(gpui::rgb(0x2A2A2D))
-                    .text_size(px(13.0))
-                    .cursor_pointer()
-                    .hover(|this| this.bg(gpui::rgb(0x141416)))
-                    .child(fox_avatar(&name, profile.and_then(|fox| fox.portrait.as_ref()), 20.0))
-                    .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(name))
-                    .child(div().flex_1().min_w_0().truncate().text_color(gpui::rgb(0xAAA9AD)).child(format!("· {}", self.agent_label(&session.agent))))
-                    .child(div().flex_none().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).child(crate::shell::molecules::task_state::glyph_word(
-                        glyph,
-                        word,
-                        format!("tp-session-{ix}"),
-                        theme,
-                        cx,
-                    )))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if !fox.is_empty() {
-                            this.open_run_on_bot_page(&fox, file.clone(), cx);
-                        }
-                    })),
-            )
-        });
-        Some(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).child("Sessions"))
-                .children(rows)
-                .into_any_element(),
-        )
     }
 
     /// A pill that copies `text`, saying Copied for a moment.

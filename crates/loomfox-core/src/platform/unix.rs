@@ -5,7 +5,7 @@ use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command};
 
 pub fn home() -> Option<OsString> {
     std::env::var_os("HOME")
@@ -132,7 +132,14 @@ pub fn process_alive(pid: u32) -> bool {
 }
 
 pub fn kill_group(pid: u32) {
-    let _ = command(OsStr::new("/bin/kill")).args(["-KILL", &format!("-{pid}")]).stderr(Stdio::null()).status();
+    // killpg, not `/bin/kill -KILL -<pid>`: procps-ng's kill (Ubuntu 24.04) reads `-<pid>` after a
+    // signal as another option and kills nothing. Never group 0 or 1, nor our own group.
+    let Ok(group) = i32::try_from(pid) else { return };
+    // SAFETY: getpgid and killpg only read their arguments; no memory is touched.
+    if group <= 1 || group == unsafe { libc::getpgid(0) } {
+        return;
+    }
+    unsafe { libc::killpg(group, libc::SIGKILL) };
 }
 
 pub fn link_or_copy(target: &Path, link: &Path) -> io::Result<()> {

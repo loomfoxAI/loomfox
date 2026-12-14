@@ -60,6 +60,7 @@ pub mod run_trace;
 mod resolve;
 pub mod session_skills;
 pub mod setup;
+pub mod simulator;
 pub mod skill_library;
 pub mod skills;
 pub mod task;

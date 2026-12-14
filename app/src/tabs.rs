@@ -68,6 +68,13 @@ impl OpenTab {
         }
     }
 
+    pub fn simulator(&self) -> Option<&Entity<SimulatorView>> {
+        match &self.tab {
+            Tab::Simulator(view) => Some(view),
+            _ => None,
+        }
+    }
+
     pub fn browser(&self) -> Option<&Entity<BrowserView>> {
         match &self.tab {
             Tab::Browser(view) => Some(view),

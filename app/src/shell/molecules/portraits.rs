@@ -14,7 +14,7 @@ use gpui::{
 use loomfox_core::fox::{self, Portrait};
 
 use crate::shell::Shell;
-use crate::shell::pages::hire_onboard::{TINTS, tinted};
+use crate::shell::pages::hire_onboard::{TINTS, tint_thumb, tint_warm, tinted, warm_tint};
 use crate::tokens::brand;
 use crate::data;
 use crate::tokens::icons::{ARROW_UP_FROM_LINE, ROTATE_CW, icon};
@@ -245,7 +245,7 @@ impl Shell {
                 .border_2()
                 .border_color(if on { brand::fox_orange() } else { gpui::transparent_black() })
                 .hover(|style| style.opacity(0.85))
-                .child(img(tinted(ix, picker.tint).0).size_full().rounded(px(6.0)).object_fit(ObjectFit::Cover))
+                .child(img(tint_thumb(ix, picker.tint)).size_full().rounded(px(6.0)).object_fit(ObjectFit::Cover))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let picker = picker_of(this);
                     picker.choice = Choice::Sample(ix);
@@ -329,6 +329,20 @@ impl Shell {
             .into_any_element()
     }
 
+    /// Makes every sample on `tint` off the UI thread (the thumbnails show the art as drawn
+    /// until then), and draws again when they are ready.
+    pub(in crate::shell) fn warm_tints(&mut self, tint: usize, cx: &mut Context<Self>) {
+        if tint_warm(tint) {
+            return;
+        }
+        let task = cx.background_executor().spawn(async move { warm_tint(tint) });
+        cx.spawn(async move |this, cx| {
+            task.await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
     /// The tints a picked sample can be drawn on, as hiring offers them; none unless a sample
     /// is picked (an upload or the portrait kept stays as it is). `then` runs after a pick.
     pub(in crate::shell) fn tint_swatches(
@@ -361,6 +375,7 @@ impl Shell {
                             let picker = picker_of(this);
                             picker.tint = ix;
                             picker.error = None;
+                            this.warm_tints(ix, cx);
                             then(this, cx);
                             cx.notify();
                         })),
@@ -476,7 +491,7 @@ impl Shell {
                         .text_xs()
                         .text_color(theme.muted_foreground)
                         .child("Only the display name changes; the bot's folder, branch and sessions stay the same.")
-                        .child(div().font_family(self.mono.clone()).child(format!("id: {id}"))),
+                        .child(div().font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).child(format!("id: {id}"))),
                 )
                 .child(field(
                     "Portrait",

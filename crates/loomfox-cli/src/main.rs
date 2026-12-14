@@ -19,6 +19,7 @@ mod data;
 mod devin;
 mod orchestrate;
 mod schema;
+mod simulator;
 mod skill;
 
 use std::process::ExitCode;
@@ -149,6 +150,7 @@ fn run(cli: Cli) -> Result<Out> {
         Command::Connector { command } => approval::connector(&global, command),
         Command::Usage { month } => approval::usage(&global, month),
         Command::Browser { command } => browser::browser(&global, command),
+        Command::Simulator { command } => simulator::simulator(&global, command),
         Command::Agent { command } => agent::agent(&global, command),
         Command::Skills { command } => context::skills(command),
         Command::Devin { command } => devin::devin(&global, command),

@@ -486,15 +486,33 @@ impl Shell {
         cx: &mut Context<Self>,
         done: impl FnOnce(&mut Self, String, &crate::host::decided::Reached) + 'static,
     ) {
-        let name = reach.fox.as_deref().and_then(|id| company.foxes().into_iter().find(|fox| fox.id == id)).map(|fox| fox.name).unwrap_or_else(|| "The bot".into());
         let pick = reach.fox.as_deref().map(|fox| self.pick_of(fox)).unwrap_or_default();
+        self.reach_bot_on(company, reach, None, pick, cx, done);
+    }
+
+    /// [`Self::reach_bot`] with the run it wakes started on `agent` (a session's own agent, when
+    /// it resumes one), else the bot's, with `pick`'s model and effort.
+    pub(in crate::shell) fn reach_bot_on(
+        &mut self,
+        company: loomfox_core::Company,
+        reach: loomfox_core::decided::Reach,
+        agent: Option<loomfox_agents::catalog::AgentSpec>,
+        pick: crate::shell::organisms::dm_model::Pick,
+        cx: &mut Context<Self>,
+        done: impl FnOnce(&mut Self, String, &crate::host::decided::Reached) + 'static,
+    ) {
+        let name = reach.fox.as_deref().and_then(|id| company.foxes().into_iter().find(|fox| fox.id == id)).map(|fox| fox.name).unwrap_or_else(|| "The bot".into());
         let job = cx.background_executor().spawn(async move {
             let host = || crate::host::shared().ok_or_else(|| "the session host isn't running".to_string());
             let globe = loomfox_core::worker::globe_of(&company.path).unwrap_or_default();
             let claude_json = loomfox_core::folder_trust::user_claude_json().unwrap_or_default();
             crate::host::decided::reach(host, crate::host::dir().as_deref(), &claude_json, &company, reach, |worker| {
                 // A run this wakes starts with the model and effort picked in the box.
-                crate::host::summon::agent_for(&globe, &company, worker).map(|mut spec| {
+                let spec = match &agent {
+                    Some(spec) => Ok(spec.clone()),
+                    None => crate::host::summon::agent_for(&globe, &company, worker),
+                };
+                spec.map(|mut spec| {
                     crate::shell::organisms::dm_model::apply_pick(&mut spec, &pick);
                     spec
                 })
@@ -793,7 +811,6 @@ impl Shell {
     /// ("working for 6m", from its session's turn), with its state. It opens the task.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::shell) fn task_card(&self, probe: &'static str, company: &CompanyView, project: &str, row: &WorktreeRow, task: &TaskRow, now: u64, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let mono: SharedString = crate::tokens::fonts::mono(cx);
         // The live state every other view of this task shows (row_state), and its session.
         let state = crate::shell::organisms::home_work::row_state(company, task, now);
         let item = crate::shell::organisms::home_work::home_tasks(company, now).into_iter().find(|item| item.row.path == row.path);
@@ -821,7 +838,7 @@ impl Shell {
                 .bg(brand::panel())
                 .cursor_pointer()
                 .hover(|this| this.bg(theme.accent))
-                .child(div().flex_none().text_xs().font_family(mono).text_color(theme.muted_foreground).child(id))
+                .child(crate::shell::atoms::task_key::task_key(id, px(12.0)).text_color(theme.muted_foreground))
                 .child(
                     div()
                         .flex_1()
@@ -1271,6 +1288,7 @@ mod tests {
             browser: None,
             connector: None,
             access: None,
+            simulator: None,
             plan: None,
             step: None,
             assignee: None,

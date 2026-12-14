@@ -295,6 +295,12 @@ fn runs(here: &Here, fox: &loomfox_core::Fox, probe: bool) -> String {
     catalog::default_agent(&agents, &catalog::detect(&agents, &catalog::agent_path()), None).map(|spec| spec.id).unwrap_or_default()
 }
 
+/// A `--reports-to` value as stored: `you` and `user` (and the stored id itself, `GOD`, in any
+/// case) mean the user; anything else is a bot id.
+fn manager_id(to: &str) -> String {
+    if [fox::GOD, "you", "user"].iter().any(|alias| to.trim().eq_ignore_ascii_case(alias)) { fox::GOD.to_string() } else { to.to_string() }
+}
+
 pub fn fox_json(here: &Here, fox: &loomfox_core::Fox) -> Value {
     let boss = fox.reports_to.trim().to_string();
     let foxes = here.foxes();
@@ -305,7 +311,7 @@ pub fn fox_json(here: &Here, fox: &loomfox_core::Fox) -> Value {
         "role": fox.role,
         "reports_to": boss,
         "reports_to_name": match boss.as_str() {
-            fox::GOD => "GOD (you)".to_string(),
+            fox::GOD => "You".to_string(),
             "" => "nobody".to_string(),
             other => here.fox_name(other),
         },
@@ -463,6 +469,7 @@ pub fn fox(global: &Global, command: FoxCommand) -> Result<Out> {
             }
             let others: Vec<String> = here.foxes().into_iter().map(|fox| fox.name).collect();
             let name = fox::validate_display_name(&name, &others)?;
+            let reports_to = manager_id(&reports_to);
             if reports_to != fox::GOD {
                 here.fox(&reports_to)?;
             }
@@ -517,7 +524,7 @@ pub fn fox(global: &Global, command: FoxCommand) -> Result<Out> {
                 return Err("Give --reports-to or --monthly-usd.".into());
             }
             if let Some(to) = &reports_to {
-                fox::set_reports_to(&here.company.path, &current.id, to)?;
+                fox::set_reports_to(&here.company.path, &current.id, &manager_id(to))?;
             }
             if let Some(usd) = monthly_usd {
                 fox::set_monthly_budget(&here.company.path, &current.id, usd)?;
@@ -911,6 +918,33 @@ pub fn task(global: &Global, command: TaskCommand) -> Result<Out> {
             let blocked = task::set_blocked(&project, &item, Some(task::Blocked { by: by.clone(), reason }))?;
             let who = if by == "you" { "you".to_string() } else { here.fox_name(&by) };
             Ok(Out::new(format!("Task {} is blocked on {who}.", blocked.key), task_json(&here, &blocked)))
+        },
+        TaskCommand::Parent { task, to, none, project } => {
+            let (project, item) = find_task(&here, project.as_deref(), &task)?;
+            let parent = match (to, none) {
+                (Some(to), false) => {
+                    let (_, found) = find_task(&here, None, to.trim())?;
+                    Some(found.id.clone().unwrap_or(found.key.clone()))
+                },
+                _ => None,
+            };
+            let linked = task::set_parent(&project, &item, parent.as_deref())?;
+            let text = match &linked.parent {
+                Some(parent) => format!("Task {} is now a sub-task of {parent}.", linked.key),
+                None => format!("Task {} is no longer a sub-task.", linked.key),
+            };
+            Ok(Out::new(text, task_json(&here, &linked)))
+        },
+        TaskCommand::Order { task, subtasks, project } => {
+            let (project, item) = find_task(&here, project.as_deref(), &task)?;
+            let order = subtasks
+                .iter()
+                .filter(|key| !key.trim().is_empty())
+                .map(|key| find_task(&here, None, key.trim()).map(|(_, found)| found.id.clone().unwrap_or(found.key.clone())))
+                .collect::<Result<Vec<_>>>()?;
+            let ordered = task::set_subtask_order(&project, &item, &order)?;
+            let order = task::subtask_order(&ordered);
+            Ok(Out::new(format!("Task {}'s sub-tasks go {}.", ordered.key, order.join(", ")), json!({ "task": ordered.id, "subtasks": order })))
         },
         TaskCommand::Unblock { task, project } => {
             let (project, item) = find_task(&here, project.as_deref(), &task)?;

@@ -995,7 +995,7 @@ impl Shell {
                     .py_1()
                     .rounded(px(6.0))
                     .bg(brand::panel())
-                    .font_family(self.mono.clone())
+                    .font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric())
                     .text_xs()
                     .text_color(theme.muted_foreground)
                     .truncate()
@@ -1069,7 +1069,7 @@ impl Shell {
                             .child(
                                 div()
                                     .truncate()
-                                    .font_family(self.mono.clone())
+                                    .font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric())
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
                                     .child(shown_path),
@@ -1365,7 +1365,7 @@ impl Shell {
                             .flex_none()
                             .bg(if ok { brand::ready() } else { brand::idle() }),
                     )
-                    .child(div().font_family(self.mono.clone()).child(entry.clone()))
+                    .child(div().font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).child(entry.clone()))
                     .child(div().text_color(theme.muted_foreground).child(if ok {
                         "copied into each new worktree".to_string()
                     } else {

@@ -136,6 +136,18 @@ pub fn agent_mark(id: &str, name: &str, size: f32) -> Div {
     )
 }
 
+/// The agent's mark alone, in its brand colour with no tile (beside its name in a line of text:
+/// a task's header, its sessions, its turns), `size` points square.
+pub fn agent_glyph(id: &str, name: &str, size: f32) -> gpui::AnyElement {
+    match logo(id) {
+        Some(Logo::Mono(data, hex)) => {
+            let color: Hsla = if hex == 0 { gpui::rgb(0xECECEC).into() } else { gpui::rgb(hex).into() };
+            svg().data(data).flex_none().size(px(size)).text_color(color).into_any_element()
+        },
+        _ => agent_mark(id, name, size).into_any_element(),
+    }
+}
+
 /// Who makes a model, for its mark beside its name: Claude Code's are Anthropic's, Codex's
 /// OpenAI's, Gemini CLI's Google's, Grok's xAI's; an agent that runs several makers' models
 /// (Cursor Agent) is read from the model's name. None: no maker known (its agent's mark is used).
@@ -212,6 +224,13 @@ pub fn connector_mark(catalog: &str, name: &str, size: f32) -> Div {
         .border_1()
         .border_color(gpui::rgb(0x3A3A40))
         .child(svg().data(entry.logo_svg.as_bytes()).size(px(size * 0.6)).text_color(color))
+}
+
+/// A connector's mark: its list entry's, found by [`loomfox_core::worker::entry_for`] when it was
+/// added by hand, else a letter tile.
+pub fn connector_logo(connector: &loomfox_core::worker::Connector, size: f32) -> Div {
+    let catalog = loomfox_core::worker::entry_for(connector).map_or(connector.catalog.as_str(), |entry| entry.id.as_str());
+    connector_mark(catalog, &connector.name, size)
 }
 
 /// The first letter of a name's first two words, skipping marks: "Devin (cloud)" is "DC".
