@@ -135,6 +135,12 @@ impl Shell {
         }
     }
 
+    /// How many steps the task's runs' traces hold: the page's scroll follows those as they come
+    /// in, as it does messages.
+    pub(in crate::shell) fn task_steps(&self, company: &CompanyView, data: &TaskPageData) -> usize {
+        (0..data.runs.len()).map(|ix| trace_of(&self.task_run_view(company, data, ix))).map(|trace| trace.items.len() + trace.turns.len()).sum()
+    }
+
     /// The page's thread: every message and turn, oldest first, the newest at the bottom.
     pub(in crate::shell) fn task_thread(&self, company: &CompanyView, data: &TaskPageData, now: u64, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let task = &data.task;

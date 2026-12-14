@@ -23,6 +23,18 @@ pub(in crate::shell) fn follows(scrolled: f32, max: f32, yours: bool) -> bool {
     yours || max - scrolled <= NEAR_BOTTOM
 }
 
+/// Whether the list still sticks to its bottom this frame, given whether it stuck last frame
+/// (`pinned`), how far down it was then (`last`) and is now (`scrolled`) of `max`. Only your
+/// scrolling up lets go: what grows under a stuck list (a bot's steps, its answer, a card that
+/// takes room below the list) moves the bottom away from it without moving it, and it follows.
+/// Scrolling back to the bottom sticks again.
+pub(in crate::shell) fn sticks(pinned: bool, last: f32, scrolled: f32, max: f32) -> bool {
+    if max - scrolled <= 1.0 {
+        return true;
+    }
+    pinned && scrolled >= last - 1.0
+}
+
 /// "3", or "10+" past nine.
 pub(in crate::shell) fn count_words(n: usize) -> String {
     if n > 9 { "10+".to_string() } else { n.to_string() }
@@ -81,6 +93,10 @@ struct State {
     settled: bool,
     /// You just sent something: go down to it whoever else posted meanwhile.
     yours: bool,
+    /// The list sticks to its bottom: what grows under it follows, until you scroll up.
+    pinned: bool,
+    /// How far down it was scrolled last frame, to tell your scrolling up from the list growing.
+    last: f32,
 }
 
 impl ChatScroll {
@@ -94,10 +110,11 @@ impl ChatScroll {
         let max = f32::from(self.handle.max_offset().y);
         if state.key.as_deref() != Some(key) {
             let unread = loomfox_core::unread::count(arrivals, opened);
-            *state = State { key: Some(key.to_string()), rows, seen: opened, jump: unread > 0, ..State::default() };
+            *state = State { key: Some(key.to_string()), rows, seen: opened, jump: unread > 0, last: scrolled, ..State::default() };
             if unread > 0 {
                 state.line = Some(opened);
             } else {
+                state.pinned = true;
                 self.handle.scroll_to_bottom();
             }
             state.settled = true;
@@ -111,11 +128,15 @@ impl ChatScroll {
             self.go_to(top);
         }
         let settled = state.settled && !state.jump && !jumped;
+        let pinned = settled && sticks(state.pinned, state.last, scrolled, max);
+        state.pinned = pinned;
+        state.last = scrolled;
         let mut followed = false;
         if rows != state.rows {
             state.rows = rows;
             let yours = newest_yours || std::mem::take(&mut state.yours);
-            if !state.jump && follows(scrolled, max, yours) {
+            if !state.jump && (pinned || follows(scrolled, max, yours)) {
+                state.pinned = true;
                 self.handle.scroll_to_bottom();
                 followed = true;
                 if yours {
@@ -124,11 +145,11 @@ impl ChatScroll {
                     state.away = false;
                 }
             }
-        } else if settled && max - scrolled <= 1.0 {
-            // Stays at the bottom while what is there grows (a picture loading).
+        } else if pinned {
+            // Stays at the bottom while what is there grows (a picture loading, a bot's steps).
             self.handle.scroll_to_bottom();
         }
-        let up = settled && max - scrolled > NEAR_BOTTOM && !followed;
+        let up = settled && max - scrolled > NEAR_BOTTOM && !followed && !pinned;
         if up {
             state.away = true;
         }
@@ -152,6 +173,7 @@ impl ChatScroll {
         let mut state = self.state.borrow_mut();
         state.yours = true;
         state.jump = false;
+        state.pinned = true;
         self.handle.scroll_to_bottom();
     }
 
@@ -168,6 +190,7 @@ impl ChatScroll {
         let mut state = self.state.borrow_mut();
         state.seen = now;
         state.away = false;
+        state.pinned = true;
         self.handle.scroll_to_bottom();
     }
 
@@ -184,6 +207,7 @@ impl ChatScroll {
     }
 
     fn go_to(&self, top: Pixels) {
+        self.state.borrow_mut().pinned = false;
         let max = self.handle.max_offset().y;
         let y = (top - px(LINE_MARGIN)).max(px(0.0)).min(max);
         let x = self.handle.offset().x;
@@ -228,6 +252,26 @@ mod tests {
         assert!(!follows(0.0, 2_000.0, false));
         // A list too short to scroll is always at its bottom.
         assert!(follows(0.0, 0.0, false));
+    }
+
+    #[test]
+    fn a_stuck_list_follows_what_grows_under_it() {
+        // At the bottom of 1000: stuck.
+        assert!(sticks(false, 1_000.0, 1_000.0, 1_000.0));
+        // A bot's steps added 45px, then 90px more, then the review card took 110px below the
+        // list: the bottom moved off without the list moving. It still sticks, however far.
+        assert!(sticks(true, 1_000.0, 1_000.0, 1_045.0));
+        assert!(sticks(true, 1_000.0, 1_000.0, 1_245.0));
+    }
+
+    #[test]
+    fn scrolling_up_lets_go_and_the_bottom_sticks_again() {
+        // You scrolled up 5px from the bottom: let go, nothing pulls you down.
+        assert!(!sticks(true, 1_000.0, 995.0, 1_000.0));
+        // Let go, the list grows: still let go.
+        assert!(!sticks(false, 995.0, 995.0, 1_200.0));
+        // Back at the bottom: stuck again.
+        assert!(sticks(false, 995.0, 1_200.0, 1_200.0));
     }
 
     #[test]

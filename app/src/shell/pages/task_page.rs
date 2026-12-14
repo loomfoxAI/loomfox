@@ -201,6 +201,10 @@ pub(in crate::shell) struct TaskPageUi {
 pub(in crate::shell) struct TaskScroll {
     pub handle: gpui::ScrollHandle,
     pub rows: u64,
+    /// Stuck to the bottom: only your scrolling up lets go (`chat_scroll::sticks`).
+    pub pinned: bool,
+    /// How far down it was last frame.
+    pub last: f32,
 }
 
 impl TaskPageUi {
@@ -1513,8 +1517,10 @@ impl Shell {
             // One scroll: the brief on top, the conversation after it. A task opens at its brief;
             // one you come back to opens where you left it.
             let shown = self.tp.session_data.as_ref().filter(|_| self.tp.session.is_some()).unwrap_or(data);
+            // A bot's steps count as rows: its answer comes after them, and the page follows both.
+            let steps = self.task_steps(company, shown);
             let mut rows = std::hash::DefaultHasher::new();
-            std::hash::Hash::hash(&(shown.chat.len(), shown.runs.len(), shown.detail_edits.len(), self.tp.sent.as_ref().map(|sent| sent.at), self.tp.session.is_some()), &mut rows);
+            std::hash::Hash::hash(&(shown.chat.len(), shown.runs.len(), shown.detail_edits.len(), steps, self.tp.sent.as_ref().map(|sent| sent.at), self.tp.session.is_some()), &mut rows);
             let newest_yours = shown.chat.last().is_some_and(|message| message.by == GOD);
             let handle = self.tp_scroll(data, std::hash::Hasher::finish(&rows), newest_yours);
             let brief = self.task_brief(company, data, &state, run, now, theme, cx);
