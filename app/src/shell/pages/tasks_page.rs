@@ -1261,12 +1261,14 @@ impl Shell {
                 .child(format!("Waiting on {}", item.open_deps.join(", ")))
         });
         let face = self.tasks_face(format!("tasks-face-{key}"), company, item.fox(), 18.0, theme, cx);
+        // A bot's messages to you about the task, unread: they count here, not on its DM.
+        let unread = crate::shell::templates::companies::unread_badge(crate::shell::organisms::task_mail::unread(company, item.task), format!("tasks-unread-card-{}", item.label()), cx);
         let body = if compact {
             div()
                 .flex()
                 .flex_col()
                 .gap(px(5.0))
-                .child(div().flex().items_center().gap(px(8.0)).min_w_0().child(id).child(title.flex_1().min_w_0().truncate().child(item.task.title.clone())))
+                .child(div().flex().items_center().gap(px(8.0)).min_w_0().child(id).child(title.flex_1().min_w_0().truncate().child(item.task.title.clone())).children(unread))
                 .child(div().flex().items_center().gap(px(8.0)).min_w_0().child(div().min_w_0().child(line)).children(pr).children(waits))
         } else {
             let subs = Self::tasks_subs(company, item).map(|(done, total)| {
@@ -1285,7 +1287,7 @@ impl Shell {
                 .flex()
                 .flex_col()
                 .gap(px(8.0))
-                .child(div().flex().items_center().justify_between().gap_2().child(id).children(face))
+                .child(div().flex().items_center().justify_between().gap_2().child(id).child(div().flex_1()).children(unread).children(face))
                 .child(title.line_clamp(2).child(item.task.title.clone()))
                 .child(line)
                 .child(
@@ -1655,6 +1657,8 @@ impl Shell {
             .child(div().flex_none().text_size(px(13.0)).child(who_name))
             .child(div().min_w_0().overflow_hidden().text_size(px(12.5)).child(glyph_word(Glyph::of(&item.state), words, format!("tasks-row-{uid}"), theme, cx)));
         let goal = item.task.goal.and_then(|n| company.home.goals.iter().find(|goal| goal.n == n)).map(|goal| goal.title.clone()).unwrap_or_default();
+        // A bot's messages to you about the task, unread: they count here, not on its DM.
+        let unread = crate::shell::templates::companies::unread_badge(crate::shell::organisms::task_mail::unread(company, item.task), format!("tasks-unread-{}", item.label()), cx);
         let cost = company.home.spend_by_task.get(&(item.project.to_string(), item.task.key.clone())).copied().flatten();
         let (project, task_key, again) = (item.project.to_string(), item.task.key.clone(), uid.clone());
         probed(
@@ -1680,7 +1684,7 @@ impl Shell {
                 .hover(|this| this.bg(hex(0x17171a)))
                 .child(tick)
                 .child(cell(ID_W).child(crate::shell::atoms::task_key::task_key(item.label(), px(12.0)).text_color(theme.muted_foreground)))
-                .child(div().flex_1().min_w_0().overflow_hidden().flex().items_center().gap(px(8.0)).child(div().flex_shrink(1.0).min_w_0().overflow_hidden().truncate().child(item.task.title.clone())).children(tag))
+                .child(div().flex_1().min_w_0().overflow_hidden().flex().items_center().gap(px(8.0)).child(div().flex_shrink(1.0).min_w_0().overflow_hidden().truncate().child(item.task.title.clone())).children(tag).children(unread))
                 .child(who)
                 .child(div().w(px(PROJECT_W)).flex_none().min_w_0().child(chip(theme).child(icon(FOLDER).size(px(11.0)).text_color(theme.muted_foreground)).child(item.project_name.to_string())))
                 .child(cell(GOAL_W).text_size(px(13.0)).text_color(theme.muted_foreground).child(goal))

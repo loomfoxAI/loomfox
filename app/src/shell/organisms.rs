@@ -60,4 +60,5 @@ pub(super) mod approval_review;
 pub(super) mod chat_cards;
 pub(super) mod chat_text;
 pub(super) mod run_trace;
+pub(super) mod task_mail;
 pub(super) mod workflow_chat;
