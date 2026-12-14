@@ -90,9 +90,21 @@ pub fn exit_line(session_file: &Path) -> Option<(Option<i32>, Option<String>)> {
 /// The run of the session in `session_file` goes on: its program went with the host and starts
 /// again in its place (the caller writes the `resumed` line). A run that ended with the host
 /// isn't over; one that ended any other way stays ended. The run, if it is one.
+///
+/// Ending it with the host handed its waiting mail back to its worker ([`hand_back`]); the run
+/// takes that mail again here, as [`dispatch::start`] hands a new run its worker's held mail, so
+/// the recovered session is handed what was waiting for it the usual way (its tab's retry, its
+/// Stop hook). The mail moves before the run is marked live: stopped in between, the run is still
+/// one ended with the host, recovered again next time, and the mail is in its box either way.
 pub fn reopen(session_file: &Path) -> Option<Run> {
-    let (_, mut run) = dispatch::by_session_file(session_file)?;
-    if run.ended.is_some() && run.ended_how.as_deref() == Some(How::HostLost.word()) {
+    let (company, mut run) = dispatch::by_session_file(session_file)?;
+    let lost = run.ended.is_some() && run.ended_how.as_deref() == Some(How::HostLost.word());
+    if let Some(worker) = run.worker.as_ref().filter(|_| lost || run.ended.is_none())
+        && let Err(error) = mail::hand_over(&company, &Mailbox::Worker(worker.clone()), &Mailbox::Dispatch(run.n))
+    {
+        eprintln!("loomfox: could not hand dispatch {} its mail again: {error}", run.n);
+    }
+    if lost {
         run.ended = None;
         run.ended_how = None;
         run.owner = None;
