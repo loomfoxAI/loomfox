@@ -84,16 +84,36 @@ fn pick(devices: &[Device], named: Option<&str>, shown: Option<&Device>) -> Resu
         .ok_or_else(|| "There are no iOS simulators. Install one in Xcode › Settings › Components.".into())
 }
 
-/// What a step asks the gate about: `use`, or `install-other` for an app from outside the
-/// bot's worktree (with what it is).
-fn action(step: &str, args: &Value, worktree: Option<&Path>) -> (String, String) {
+/// What a step asks the gate about: `use`; `install-other` for an app from outside the bot's
+/// worktree; `launch-other` for any app but the one built from it, like Settings (with what it is).
+fn action(step: &str, args: &Value, worktree: Option<&Path>, own: Option<&str>) -> (String, String) {
     let app = args["app"].as_str().filter(|app| !app.is_empty()).map(PathBuf::from);
+    let bundle = args["bundle_id"].as_str().filter(|id| !id.is_empty());
     match (step, app) {
         ("install", Some(app)) if !worktree.is_some_and(|worktree| sim::inside(worktree, &app)) => {
             ("install-other".into(), format!("Install {}", app.display()))
         },
+        ("launch", _) if bundle.is_some_and(|bundle| Some(bundle) != own) => {
+            ("launch-other".into(), format!("Open {}", bundle.unwrap_or_default()))
+        },
         _ => ("use".into(), String::new()),
     }
+}
+
+/// Where a step's screenshot goes: only its file name is kept, in the tab's own screenshot
+/// folder, so a step can't write anywhere else.
+fn screenshot_target(saves: Option<&Path>, out: &str) -> Result<PathBuf, String> {
+    let saves = saves.ok_or("This Mobile tab has no folder to save screenshots in.")?;
+    let name = Path::new(out).file_name().map(|name| name.to_string_lossy().to_string()).unwrap_or_default();
+    let name = if name.is_empty() { "screenshot.png".to_string() } else { name };
+    if !name.to_ascii_lowercase().ends_with(".png") {
+        return Err(format!("{name}: a screenshot is saved as a .png file."));
+    }
+    let target = saves.join(&name);
+    if std::fs::symlink_metadata(&target).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(format!("{}: won't write through a link.", target.display()));
+    }
+    Ok(target)
 }
 
 /// "The task asks…" reads "the task asks…" after "Why:".
@@ -113,11 +133,25 @@ async fn run(request: &Value, window: WindowHandle<Shell>, cx: &mut AsyncApp) ->
         let view = shell.driver_simulator(driver.clone(), dir.as_deref(), window, cx)?;
         Ok::<_, String>((driver, dir, view))
     });
-    let (driver, dir, view) = match found {
-        Ok(Ok(found)) => found,
+    let (driver, view) = match found {
+        Ok(Ok((driver, _, view))) => (driver, view),
         Ok(Err(why)) => return reply("failed", why),
         Err(_) => return reply("failed", "The Loomfox app is closing."),
     };
+    let (dir, saves) = window
+        .update(cx, |_, _, cx| {
+            let view = view.read(cx);
+            (view.worktree().map(Path::to_path_buf), view.saves().map(Path::to_path_buf))
+        })
+        .unwrap_or_default();
+    // An app to install is resolved once, so the check and the install see the same bundle.
+    let mut args = args;
+    if let Some(app) = args["app"].as_str().filter(|app| !app.is_empty()) {
+        match std::fs::canonicalize(app) {
+            Ok(real) => args["app"] = json!(real),
+            Err(error) => return reply("failed", format!("{app}: {error}")),
+        }
+    }
     // The tab lists the devices in the background when it opens.
     let deadline = Instant::now() + FIND;
     let (backend, devices) = loop {
@@ -154,7 +188,8 @@ async fn run(request: &Value, window: WindowHandle<Shell>, cx: &mut AsyncApp) ->
             .join("\n");
         return json!({ "status": "done", "message": text, "devices": rows });
     }
-    let (action, detail) = action(&step, &args, dir.as_deref());
+    let own = window.update(cx, |_, _, cx| view.read(cx).app().map(|app| app.bundle_id.clone())).ok().flatten();
+    let (action, detail) = action(&step, &args, dir.as_deref(), own.as_deref());
     let gate_request = sim::Request {
         fox: driver.id().to_string(),
         task: driver.task.clone(),
@@ -213,7 +248,7 @@ async fn run(request: &Value, window: WindowHandle<Shell>, cx: &mut AsyncApp) ->
         cx.background_executor().timer(Duration::from_millis(200)).await;
     }
     let _ = window.update(cx, |shell, _, cx| shell.sync_simulator_holders(cx));
-    let outcome = act(&step, &args, &driver, dir.as_deref(), &device, &backend, &view, window, cx).await;
+    let outcome = act(&step, &args, &driver, dir.as_deref(), saves.as_deref(), &device, &backend, &view, window, cx).await;
     let logs: Vec<Value> = window
         .update(cx, |_, _, cx| view.read(cx).log_tail(LOG_LINES))
         .unwrap_or_default()
@@ -238,6 +273,7 @@ async fn act(
     args: &Value,
     driver: &Driver,
     worktree: Option<&Path>,
+    saves: Option<&Path>,
     device: &Device,
     backend: &Arc<dyn Backend>,
     view: &Entity<SimulatorView>,
@@ -268,7 +304,7 @@ async fn act(
             Ok((format!("The {} simulator is on and shows in the Mobile tab.", device.name), json!({ "udid": udid })))
         },
         "screenshot" => {
-            let out = PathBuf::from(text("out"));
+            let out = screenshot_target(saves, &text("out"))?;
             let ix = row("Took a screenshot".into(), None, cx);
             let target = out.clone();
             let done = background(
@@ -454,8 +490,10 @@ impl Shell {
         .ok_or("The company has no project to hold a Mobile tab.")?;
         let path = row.path.clone();
         let project = company.projects.get(row.project).map(|project| project.path.clone());
-        // A bot builds from the folder its session runs in; the row's folder otherwise.
-        let folder = dir.map(Path::to_path_buf).or_else(|| row.exists.then(|| row.path.clone()));
+        // A bot builds from its own row's folder, worked out here; a folder named in the request
+        // is only trusted for your own sessions.
+        let own = row.exists.then(|| row.path.clone());
+        let folder = if driver.fox.is_some() { own } else { dir.map(Path::to_path_buf).or(own) };
         let place = Place::for_row(row, project.as_deref(), folder);
         let portrait = driver.fox.as_deref().and_then(|fox| company.profile(fox)).and_then(|profile| profile.portrait.clone());
         let fox = driver.fox.clone();
@@ -637,13 +675,32 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("Other.app")).unwrap();
         let inside = json!({ "app": worktree.join("build/Kitsune.app") });
         let outside = json!({ "app": dir.path().join("Other.app") });
-        assert_eq!(action("install", &inside, Some(&worktree)).0, "use");
-        assert_eq!(action("install", &json!({}), Some(&worktree)).0, "use", "a build of the worktree's own project");
-        let (other, detail) = action("install", &outside, Some(&worktree));
+        assert_eq!(action("install", &inside, Some(&worktree), None).0, "use");
+        assert_eq!(action("install", &json!({}), Some(&worktree), None).0, "use", "a build of the worktree's own project");
+        let (other, detail) = action("install", &outside, Some(&worktree), None);
         assert_eq!(other, "install-other");
         assert!(detail.starts_with("Install ") && detail.ends_with("Other.app"));
-        assert_eq!(action("install", &inside, None).0, "install-other", "no worktree, nothing is its own");
-        assert_eq!(action("tap", &outside, Some(&worktree)).0, "use");
+        assert_eq!(action("install", &inside, None, None).0, "install-other", "no worktree, nothing is its own");
+        assert_eq!(action("tap", &outside, Some(&worktree), None).0, "use");
+    }
+
+    #[test]
+    fn opening_any_app_but_its_own_asks_every_time() {
+        let own = Some("si.loomfox.kitsune");
+        assert_eq!(action("launch", &json!({ "bundle_id": "si.loomfox.kitsune" }), None, own).0, "use");
+        assert_eq!(action("launch", &json!({}), None, own).0, "use", "the tab's own app");
+        assert_eq!(action("launch", &json!({ "bundle_id": "com.apple.Preferences" }), None, own).0, "launch-other");
+        assert_eq!(action("launch", &json!({ "bundle_id": "si.loomfox.kitsune" }), None, None).0, "launch-other", "nothing built yet");
+    }
+
+    #[test]
+    fn a_screenshot_stays_in_the_tabs_folder() {
+        let saves = Path::new("/tmp/task-files");
+        assert_eq!(screenshot_target(Some(saves), "/etc/../Users/x/.zshrc.png").unwrap(), saves.join(".zshrc.png"));
+        assert_eq!(screenshot_target(Some(saves), "../../shot.png").unwrap(), saves.join("shot.png"));
+        assert_eq!(screenshot_target(Some(saves), "").unwrap(), saves.join("screenshot.png"));
+        assert!(screenshot_target(Some(saves), "/Users/x/.zshrc").is_err());
+        assert!(screenshot_target(None, "shot.png").is_err());
     }
 
     #[test]

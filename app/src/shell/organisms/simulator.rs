@@ -630,6 +630,16 @@ impl SimulatorView {
         self.on_device(move |backend, udid| backend.set_dark(udid, dark), move |this, (), _| this.dark = Some(dark), cx);
     }
 
+    /// The folder this tab builds from: a bot's task row, worked out by the app.
+    pub fn worktree(&self) -> Option<&std::path::Path> {
+        self.place.dir.as_deref()
+    }
+
+    /// Where this tab's screenshots go: the task's files, else the row's `screenshots/`.
+    pub fn saves(&self) -> Option<&std::path::Path> {
+        self.place.saves.as_deref()
+    }
+
     /// Where a screenshot or video goes: the task's files, else the row's `screenshots/`.
     fn save_path(&self, ext: &str) -> Option<PathBuf> {
         let device = self.device.as_ref()?;
@@ -1515,7 +1525,7 @@ impl SimulatorView {
             .child(list(asking.will.iter().map(|text| item(CHECK, gpui::rgb(0x7ad9a0).into(), text.clone(), false)).collect()));
         if !asking.reask {
             card = card.child(label("Still asks you first".into())).child(list(
-                ["Erasing the simulator, or changing its location, privacy or sign-in", "Installing any other app"]
+                ["Erasing the simulator, or changing its location, privacy or sign-in", "Installing or opening any other app"]
                     .into_iter()
                     .map(|text| item(CIRCLE_X, muted, text.into(), true))
                     .collect(),
