@@ -96,8 +96,18 @@ fn action(step: &str, args: &Value, worktree: Option<&Path>, own: Option<&str>) 
         ("launch", _) if bundle.is_some_and(|bundle| Some(bundle) != own) => {
             ("launch-other".into(), format!("Open {}", bundle.unwrap_or_default()))
         },
+        // A web link opens in Safari; any other scheme (prefs:, tel:, an app's own) can open
+        // another app, so it asks every time.
+        ("openurl", _) if !web_link(args["url"].as_str().unwrap_or_default()) => {
+            ("launch-other".into(), format!("Open {}", args["url"].as_str().unwrap_or_default().trim()))
+        },
         _ => ("use".into(), String::new()),
     }
+}
+
+fn web_link(url: &str) -> bool {
+    let url = url.trim().to_ascii_lowercase();
+    url.starts_with("https://") || url.starts_with("http://")
 }
 
 /// Where a step's screenshot goes: only its file name is kept, in the tab's own screenshot
@@ -109,11 +119,35 @@ fn screenshot_target(saves: Option<&Path>, out: &str) -> Result<PathBuf, String>
     if !name.to_ascii_lowercase().ends_with(".png") {
         return Err(format!("{name}: a screenshot is saved as a .png file."));
     }
-    let target = saves.join(&name);
-    if std::fs::symlink_metadata(&target).is_ok_and(|meta| meta.file_type().is_symlink()) {
-        return Err(format!("{}: won't write through a link.", target.display()));
+    Ok(saves.join(&name))
+}
+
+/// "The task asks…" reads "the task asks…" after "Why:".
+/// Writes `bytes` at `target` without following a link: the folder must be a real folder, and
+/// the file is made new beside it and renamed into place (a rename replaces a link, never
+/// writes through it).
+fn write_screenshot(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write as _;
+    let folder = target.parent().ok_or("No folder for the screenshot.")?;
+    std::fs::create_dir_all(folder).map_err(|error| format!("{}: {error}", folder.display()))?;
+    let meta = std::fs::symlink_metadata(folder).map_err(|error| format!("{}: {error}", folder.display()))?;
+    if !meta.is_dir() {
+        return Err(format!("{}: won't save into a link.", folder.display()));
     }
-    Ok(target)
+    let name = target.file_name().map(|name| name.to_string_lossy().to_string()).unwrap_or_default();
+    let temp = folder.join(format!(".{name}.{}.part", std::process::id()));
+    let _ = std::fs::remove_file(&temp);
+    let written = (|| {
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        std::fs::rename(&temp, target)
+    })();
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&temp);
+        return Err(format!("{}: {error}", target.display()));
+    }
+    Ok(())
 }
 
 /// "The task asks…" reads "the task asks…" after "Why:".
@@ -310,10 +344,7 @@ async fn act(
             let done = background(
                 Box::new(move |backend| {
                     let bytes = backend.screenshot(&udid)?;
-                    if let Some(parent) = target.parent() {
-                        std::fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
-                    }
-                    std::fs::write(&target, bytes).map_err(|error| format!("{}: {error}", target.display()))?;
+                    write_screenshot(&target, &bytes)?;
                     Ok(json!({ "path": target }))
                 }),
                 cx,
@@ -691,6 +722,29 @@ mod tests {
         assert_eq!(action("launch", &json!({}), None, own).0, "use", "the tab's own app");
         assert_eq!(action("launch", &json!({ "bundle_id": "com.apple.Preferences" }), None, own).0, "launch-other");
         assert_eq!(action("launch", &json!({ "bundle_id": "si.loomfox.kitsune" }), None, None).0, "launch-other", "nothing built yet");
+    }
+
+    #[test]
+    fn only_a_web_link_opens_without_asking() {
+        assert_eq!(action("openurl", &json!({ "url": "https://loomfox.si" }), None, None).0, "use");
+        assert_eq!(action("openurl", &json!({ "url": "prefs:root=Privacy" }), None, None).0, "launch-other");
+        let (other, detail) = action("openurl", &json!({ "url": "kitsune://book?date=2026-12-18" }), None, None);
+        assert_eq!((other.as_str(), detail.as_str()), ("launch-other", "Open kitsune://book?date=2026-12-18"));
+    }
+
+    #[test]
+    fn a_screenshot_replaces_a_link_rather_than_writing_through_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = dir.path().join("elsewhere.txt");
+        std::fs::write(&elsewhere, "keep").unwrap();
+        let saves = dir.path().join("saves");
+        std::fs::create_dir(&saves).unwrap();
+        let target = saves.join("shot.png");
+        std::os::unix::fs::symlink(&elsewhere, &target).unwrap();
+        write_screenshot(&target, b"png").unwrap();
+        assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "keep");
+        assert_eq!(std::fs::read(&target).unwrap(), b"png");
+        assert!(!std::fs::symlink_metadata(&target).unwrap().file_type().is_symlink());
     }
 
     #[test]

@@ -474,7 +474,8 @@ pub fn grants(item: &Approval, request: &Request) -> bool {
     let scope = ask.scope.unwrap_or(if reasks(&ask.action) { Scope::Once } else { Scope::Task });
     match scope {
         Scope::Task => !reasks(&request.action) && !reasks(&ask.action),
-        Scope::Once => !ask.used && ask.action == request.action,
+        // A re-asked action is approved for exactly what it named: this app, this link.
+        Scope::Once => !ask.used && ask.action == request.action && (!reasks(&ask.action) || ask.detail == request.detail),
     }
 }
 
@@ -502,7 +503,8 @@ pub fn gate(company: &Path, request: &Request) -> Result<Gate, String> {
     }
     let same = |item: &Approval| {
         let action = item.simulator.as_ref().map(|ask| ask.action.as_str()).unwrap_or_default();
-        if reasks(&request.action) { action == request.action } else { !reasks(action) }
+        let detail = item.simulator.as_ref().map(|ask| ask.detail.as_str()).unwrap_or_default();
+        if reasks(&request.action) { action == request.action && detail == request.detail } else { !reasks(action) }
     };
     if let Some(item) = mine.iter().rev().find(|item| item.waiting(now) && same(item)) {
         return Ok(Gate::Waiting(Box::new(item.clone())));
@@ -1269,6 +1271,14 @@ mod tests {
         let install = waiting(gate(company, &step("install-other", "3")).unwrap());
         approve(company, install, Some(Scope::Task));
         assert!(matches!(gate(company, &step("use", "3")).unwrap(), Gate::Waiting(_)));
+        // A re-asked action is approved for exactly what it named.
+        let open = |detail: &str| Request { detail: detail.into(), ..step("launch-other", "3") };
+        let settings = waiting(gate(company, &open("Open com.apple.Preferences")).unwrap());
+        let other = waiting(gate(company, &open("Open com.apple.mobilesafari")).unwrap());
+        assert_ne!(other, settings, "a different app is its own ask, not the waiting one");
+        approve(company, settings, None);
+        assert!(matches!(gate(company, &open("Open com.apple.mobilesafari")).unwrap(), Gate::Waiting(_)));
+        assert_eq!(gate(company, &open("Open com.apple.Preferences")).unwrap(), Gate::Go { approval: Some(settings) });
     }
 
     #[test]
