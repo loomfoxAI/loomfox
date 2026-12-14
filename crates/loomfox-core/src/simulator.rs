@@ -429,6 +429,7 @@ pub const REASK: &[(&str, &str)] = &[
     ("privacy", "Change the simulator's privacy settings"),
     ("signin", "Sign in on the simulator"),
     ("install-other", "Install an app from outside its worktree"),
+    ("launch-other", "Open an app it didn't build, like Settings"),
 ];
 
 pub fn reasks(action: &str) -> bool {
