@@ -197,9 +197,10 @@ pub(in crate::shell) fn message_head_by(face: AnyElement, name: AnyElement, role
         .text_color(dim())
         .child(div().flex_none().child(face))
         .child(div().flex_none().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).text_color(gpui::rgb(0xF6F5F4)).child(name))
-        // Role and who wrote it wrap onto a second row in a narrow column instead of an ellipsis.
-        .child(div().flex().flex_1().flex_wrap().items_center().gap_x(px(8.0)).min_w_0().children(role.map(|role| div().flex_none().child(role))).children(by))
-        .children(time.map(|time| div().flex_none().font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).text_size(px(11.5)).child(time)))
+        // Role and who wrote it wrap onto a second row in a narrow column; a role too long for
+        // its row on its own ends in …, so it never runs under the time.
+        .child(div().flex().flex_1().flex_wrap().items_center().gap_x(px(8.0)).min_w_0().children(role.map(|role| div().min_w_0().truncate().debug_selector(|| "head-role".into()).child(role))).children(by))
+        .children(time.map(|time| div().flex_none().debug_selector(|| "head-time".into()).font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).text_size(px(11.5)).child(time)))
         .into_any_element()
 }
 
@@ -502,5 +503,38 @@ impl Shell {
                 )
                 .child(div().flex_none().flex().items_center().gap(px(8.0)).children(actions)),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A turn's head in a column `width` wide, with a role too long for it.
+    struct Head {
+        width: f32,
+    }
+
+    impl gpui::Render for Head {
+        fn render(&mut self, _: &mut gpui::Window, _: &mut Context<Self>) -> impl IntoElement {
+            let face = div().size(px(24.0)).into_any_element();
+            let name = div().child("Mira").into_any_element();
+            let by = (div().size(px(13.0)).into_any_element(), "Claude Code".to_string());
+            div().w(px(self.width)).child(message_head_by(face, name, Some("Frontend engineer and design reviewer".into()), Some(by), Some("22:10".into())))
+        }
+    }
+
+    /// The bug where a long role ran into the time: the role ends before the time starts, and
+    /// the time keeps its whole width at the column's end.
+    #[gpui::test]
+    fn a_long_role_never_covers_the_time(cx: &mut gpui::TestAppContext) {
+        for width in [300.0, 360.0, 420.0] {
+            let (_, cx) = cx.add_window_view(move |_, _| Head { width });
+            cx.run_until_parked();
+            let role = cx.debug_bounds("head-role").expect("the role is drawn");
+            let time = cx.debug_bounds("head-time").expect("the time is drawn");
+            assert!(role.right() <= time.left(), "at {width}: role {role:?} runs into the time {time:?}");
+            assert!(f32::from(time.right()) <= width + 0.5, "at {width}: the time {time:?} stays in the column");
+        }
     }
 }
