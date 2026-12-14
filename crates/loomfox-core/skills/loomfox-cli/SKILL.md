@@ -160,6 +160,29 @@ loomfox browser sign-in                                # Loomfox types the saved
 - Never type a password with `fill`. On a sign-in page, run `loomfox browser sign-in`: Loomfox
   types the saved sign-in, or (exit 4) the user signs in for you.
 
+## The iOS Simulator
+
+A bot can check its app on an iPhone simulator (the app must be open). Every step shows in your
+Mobile tab in the task's row, where the user watches and can take over.
+
+```sh
+loomfox simulator list                                 # devices, on or off, and who uses each
+loomfox simulator boot --device "iPhone 16 Pro" --why "Check the booking flow on a phone before review."
+loomfox simulator install                              # builds this worktree's Xcode project and installs it
+loomfox simulator launch                               # the app just installed; its log comes back with every step
+loomfox simulator openurl "kitsune://book?date=2026-12-18"
+loomfox simulator tap 120 400                          # screen points from the top left
+loomfox simulator type "test@example.com"
+loomfox simulator screenshot --out shots/booking.png
+```
+
+- Your first step in a task waits for the user's approval (exit 4). Say why with `--why`, in one
+  line: the user reads it. Run the step again once it is approved.
+- Installing an app from outside your worktree, erasing the simulator, or changing its location,
+  privacy or sign-in asks every time.
+- Exit 3: the user said no, or took the simulator over. Don't work round it; wait until they
+  give it back, or tell whoever gave you the task.
+
 ## Channels
 
 The user and bots talk in channels (`#shop-launch`). When someone @-mentions you there, it

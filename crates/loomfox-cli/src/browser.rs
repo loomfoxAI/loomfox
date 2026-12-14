@@ -19,7 +19,7 @@ use crate::{Fail, Out, Result};
 
 /// Who browses: a bot's session as its bot, a session of yours as you ([`GOD`]); outside a
 /// session, `--worker`, else `LOOMFOX_FOX`.
-fn who(here: &Here, named: Option<String>) -> Result<String> {
+pub(crate) fn who(here: &Here, named: Option<String>) -> Result<String> {
     let id = match agent_session() {
         Some(session) => match (session.fox.clone().filter(|fox| !fox.is_empty()), named) {
             (Some(own), Some(named)) if own != named => {

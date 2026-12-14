@@ -42,7 +42,12 @@ fn write_line(mut stream: impl Write, value: &Value) -> io::Result<()> {
 /// Sends `request` to the app's browser and returns its reply. Fails with `NotFound` or
 /// `ConnectionRefused` when no app is listening.
 pub fn request(dir: &Path, request: &Value, timeout: Duration) -> io::Result<Value> {
-    let stream = transport::connect(&socket(dir))?;
+    request_at(&socket(dir), request, timeout)
+}
+
+/// [`request`] on the socket at `path` (the simulator's uses the same lines).
+pub fn request_at(path: &Path, request: &Value, timeout: Duration) -> io::Result<Value> {
+    let stream = transport::connect(path)?;
     stream.set_read_timeout(Some(timeout))?;
     write_line(&stream, request)?;
     read_line(&stream)
@@ -51,10 +56,15 @@ pub fn request(dir: &Path, request: &Value, timeout: Duration) -> io::Result<Val
 /// Listens on `browser.sock` in `dir` and answers each request with `handle` on a thread of its
 /// own. Runs until the process ends; the socket is replaced by the next app that listens.
 pub fn serve(dir: &Path, handle: impl Fn(Value) -> Value + Send + Sync + 'static) -> io::Result<()> {
+    serve_at(dir, &socket(dir), "browser-socket", handle)
+}
+
+/// [`serve`] on the socket at `path` in `dir`, on a thread named `name`.
+pub fn serve_at(dir: &Path, path: &Path, name: &str, handle: impl Fn(Value) -> Value + Send + Sync + 'static) -> io::Result<()> {
     transport::prepare_dir(dir)?;
-    let listener: Listener = transport::listen(&socket(dir), || Ok(()))?;
+    let listener: Listener = transport::listen(path, || Ok(()))?;
     let handle = Arc::new(handle);
-    std::thread::Builder::new().name("browser-socket".into()).spawn(move || {
+    std::thread::Builder::new().name(name.into()).spawn(move || {
         for stream in listener.incoming() {
             let Ok(stream) = stream else { continue };
             if !transport::same_user(&stream) {

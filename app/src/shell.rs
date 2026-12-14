@@ -663,6 +663,7 @@ impl Shell {
         }
         self.enforce_budgets(cx);
         self.sync_browser_asks(cx);
+        self.sync_simulator_asks(cx);
         // The page you are on in Companies is read as things arrive; counting begins on the
         // first load.
         let page = (self.mode == COMPANIES_MODE).then(|| self.co.page.clone());
@@ -1103,6 +1104,14 @@ impl Shell {
         cx.notify();
     }
 
+    /// Where a Mobile tab opened in the selected row is: its folder (to find an app to build),
+    /// and where its screenshots go: the task's files for a task's row, else `screenshots/`.
+    fn simulator_place(&self) -> crate::shell::organisms::simulator::Place {
+        let Some(row) = self.selected_row() else { return Default::default() };
+        let (dir, note) = self.cwd(row);
+        crate::shell::organisms::simulator::Place::for_row(row, self.project_of(row).map(|project| project.path.as_path()), note.is_none().then_some(dir))
+    }
+
     /// The folder new files go in: the selected fox's folder, or the project's repo for You.
     fn new_file_dir(&self) -> Option<PathBuf> {
         let row = self.selected_row()?;
@@ -1125,7 +1134,10 @@ impl Shell {
                 }
                 Tab::Markdown(cx.new(|cx| MarkdownView::new(path, root, mono, window, cx)))
             },
-            NewTabKind::Mobile => Tab::Simulator(cx.new(SimulatorView::new)),
+            NewTabKind::Mobile => {
+                let place = self.simulator_place();
+                Tab::Simulator(cx.new(|cx| SimulatorView::new(place, window, cx)))
+            },
         };
         self.open_view_tab(tab, window, cx);
     }

@@ -80,7 +80,7 @@ pub fn schema() -> Value {
             "session": "A program running in the session host, named by its number; the app shows it as a tab in its task.",
             "approval": "A decision only the user makes (publish, hire, budget, decision), named by its number. Bots file them with `approval request` and must not decide them; publishing waits for approval unless the bot's permissions allow publishing without asking.",
             "budget": "A bot's monthly budget in API-equivalent US dollars ([budget] monthly_usd in fox.toml); at its hard stop the app pauses the bot's sessions and launching it is refused until the user raises it.",
-            "reports_to": "Who a bot reports to: GOD (the user) or another bot. A bot with no manager, a missing one or a circular line can't take tasks.",
+            "reports_to": "Who a bot reports to: the user (stored as the id \"GOD\") or another bot. A bot with no manager, a missing one or a circular line can't take tasks.",
         },
     })
 }

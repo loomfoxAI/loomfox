@@ -41,6 +41,7 @@ pub(super) mod prompt_input;
 pub(super) mod selectable_text;
 pub(super) mod setup_guide;
 pub(crate) mod simulator;
+pub(crate) mod simulator_bridge;
 pub(super) mod skills_sheet;
 pub(super) mod storage;
 pub(super) mod subtasks;

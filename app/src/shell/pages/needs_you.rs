@@ -899,7 +899,7 @@ impl Shell {
             },
             NyKey::Changes => {
                 if let (ItemId::Approval(n), Some(kind)) = (&row.id, row.approval)
-                    && !matches!(kind, Kind::Browser | Kind::Access)
+                    && !matches!(kind, Kind::Browser | Kind::Access | Kind::Simulator)
                 {
                     self.go(Page::Approval(*n), cx);
                     self.open_detail_changes(window, cx);
@@ -1531,7 +1531,7 @@ impl Shell {
             )
         };
         let changes = match (&row.id, row.approval) {
-            (ItemId::Approval(n), Some(kind)) if !matches!(kind, Kind::Browser | Kind::Access) => {
+            (ItemId::Approval(n), Some(kind)) if !matches!(kind, Kind::Browser | Kind::Access | Kind::Simulator) => {
                 let n = *n;
                 Some(probed(
                     "ny-pv-changes",
