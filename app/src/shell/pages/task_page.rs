@@ -2776,10 +2776,10 @@ impl Shell {
             .cursor_pointer()
             .children(assignee_fox.map(face))
             // No role here: in the 320px panel it only ever showed as "·…" (the bot's page has it).
-            .child(div().min_w_0().truncate().child(assignee))
+            // The name never gives way: "Mira  Profile" fits the panel's 142px value column.
+            .child(div().flex_none().whitespace_nowrap().child(assignee))
             .child(icon(CHEVRON_DOWN).size(px(12.0)).text_color(theme.muted_foreground));
         let mut assignee_menu = DropdownMenu::new("tp-assignee-menu", self.tp.assignee_menu)
-            // The role gives way (… ) so Open profile stays inside the panel.
             .full_width(true)
             .side(Side::Bottom)
             .width(px(200.0))
@@ -2995,17 +2995,17 @@ impl Shell {
             .filter_map(|key| loomfox_core::worker::ASK_BEFORE.iter().find(|(id, _)| id == key).map(|(_, label)| label.to_lowercase()))
             .collect();
         let approver = (!asks.is_empty()).then(|| prop("Approver", text(format!("You, before {}", asks.join(", ")))));
-        // The picker reassigns; Open profile beside it opens the bot's page.
+        // The picker reassigns; Profile beside it opens the bot's page.
         let open_profile = task.fox.as_deref().filter(|fox| company.profile(fox).is_some()).map(|fox| {
             div().flex_none().child(self.bot_link(
                 "tp-assignee-open",
                 fox,
                 LinkLook::Name,
-                div().whitespace_nowrap().text_xs().text_color(theme.muted_foreground).child("Open profile"),
+                div().whitespace_nowrap().text_xs().text_color(theme.muted_foreground).child("Profile"),
                 cx,
             ))
         });
-        let assignee_row = div().flex().items_center().gap_2().min_w_0().child(assignee_menu).children(open_profile).into_any_element();
+        let assignee_row = div().flex().items_center().gap_2().min_w_0().child(div().flex_none().child(assignee_menu)).children(open_profile).into_any_element();
         // Work.
         let work = group()
             .child(prop("Status", status_menu.into_any_element()))
