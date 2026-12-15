@@ -1092,7 +1092,22 @@ pub fn init_repo(dir: &Path, name: &str) -> Result<(), String> {
 /// `git clone --progress url dir`, passing each progress line (git's `\r`-separated updates
 /// too) to `progress`. Returns git's last lines as the error.
 pub fn clone_repo(url: &str, dir: &Path, progress: &mut dyn FnMut(&str)) -> Result<(), String> {
+    clone_repo_until(url, dir, progress, &std::sync::atomic::AtomicBool::new(false))
+}
+
+/// Said when a clone was stopped by [`clone_repo_until`]'s flag.
+pub const CLONE_STOPPED: &str = "Stopped.";
+
+/// [`clone_repo`] that ends git as soon as `stop` is set (checked at each output line, which
+/// `--progress` writes several times a second), returning [`CLONE_STOPPED`].
+pub fn clone_repo_until(
+    url: &str,
+    dir: &Path,
+    progress: &mut dyn FnMut(&str),
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<(), String> {
     use std::io::Read;
+    use std::sync::atomic::Ordering;
     if url.trim().is_empty() || url.starts_with('-') {
         return Err("Enter a repository URL.".into());
     }
@@ -1108,6 +1123,11 @@ pub fn clone_repo(url: &str, dir: &Path, progress: &mut dyn FnMut(&str)) -> Resu
     let mut byte = [0u8; 1];
     while stderr.read(&mut byte).map_err(|error| error.to_string())? == 1 {
         if byte[0] == b'\r' || byte[0] == b'\n' {
+            if stop.load(Ordering::Relaxed) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(CLONE_STOPPED.into());
+            }
             let text = String::from_utf8_lossy(&line).trim().to_string();
             if !text.is_empty() {
                 progress(&text);
@@ -1122,12 +1142,81 @@ pub fn clone_repo(url: &str, dir: &Path, progress: &mut dyn FnMut(&str)) -> Resu
         }
     }
     let status = child.wait().map_err(|error| error.to_string())?;
+    if stop.load(Ordering::Relaxed) {
+        return Err(CLONE_STOPPED.into());
+    }
     if !status.success() {
         return Err(tail.join(" "));
     }
     // Not trusted by itself: a repository from a URL runs its hooks only if the user says so
     // (`NewProject::trust_hooks`).
     Ok(())
+}
+
+/// How far a clone is, from one of git's `--progress` lines.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CloneStep {
+    /// The remote answered ("remote: Enumerating objects…", "Cloning into…").
+    Found,
+    /// "Receiving objects:  62% (…), 48.00 MiB | …": the percent and the megabytes so far.
+    Copying { percent: u8, mb: Option<f64> },
+    /// "Resolving deltas" or "Updating files": everything is here.
+    Unpacking,
+}
+
+/// Reads a `git clone --progress` line; None for lines that say nothing about progress.
+pub fn clone_step(line: &str) -> Option<CloneStep> {
+    let line = line.trim();
+    if let Some(rest) = line.strip_prefix("Receiving objects:") {
+        let percent = rest.trim_start().split('%').next()?.trim().parse::<u8>().ok()?.min(100);
+        // ", 48.00 MiB | 5.00 MiB/s" (KiB early on, GiB for large repositories).
+        let mb = rest.split(", ").nth(1).and_then(|size| {
+            let size = size.split('|').next()?.trim();
+            let (number, unit) = size.split_once(' ')?;
+            let number: f64 = number.parse().ok()?;
+            match unit.trim() {
+                "KiB" => Some(number / 1024.0),
+                "MiB" => Some(number),
+                "GiB" => Some(number * 1024.0),
+                "bytes" => Some(number / (1024.0 * 1024.0)),
+                _ => None,
+            }
+        });
+        return Some(CloneStep::Copying { percent, mb });
+    }
+    if line.starts_with("Resolving deltas:") || line.starts_with("Updating files:") || line.starts_with("Checking out files:") {
+        return Some(CloneStep::Unpacking);
+    }
+    if line.starts_with("remote:") || line.starts_with("Cloning into") {
+        return Some(CloneStep::Found);
+    }
+    None
+}
+
+/// The branch `HEAD` names in `git ls-remote --symref` output ("ref: refs/heads/main\tHEAD").
+pub fn symref_head(text: &str) -> Option<String> {
+    text.lines().find_map(|line| {
+        let rest = line.strip_prefix("ref: refs/heads/")?;
+        let (branch, target) = rest.split_once('\t')?;
+        (target.trim() == "HEAD" && !branch.is_empty()).then(|| branch.to_string())
+    })
+}
+
+/// The default branch of the repository at `url` (`git ls-remote --symref url HEAD`, no
+/// prompts, no hooks): Ok(None) when it answers without naming one, Err when it can't be read.
+pub fn remote_head(url: &str) -> Result<Option<String>, String> {
+    if url.trim().is_empty() || url.starts_with('-') {
+        return Err("Enter a repository URL.".into());
+    }
+    let output = command(None, &["ls-remote", "--symref", "--", url, "HEAD"], Hooks::Off)?
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|error| format!("could not run git: {error}"))?;
+    if !output.status.success() {
+        let said = String::from_utf8_lossy(&output.stderr);
+        return Err(said.lines().rfind(|line| !line.trim().is_empty()).unwrap_or("git could not read it").trim().to_string());
+    }
+    Ok(symref_head(&String::from_utf8_lossy(&output.stdout)))
 }
 
 /// The top folder of the git repository containing `dir`, if any.
@@ -1488,6 +1577,45 @@ pub(crate) mod tests {
     thread_local! {
         /// Each test thread's own trust file, never the user's.
         pub(crate) static TRUST_FILE: PathBuf = tempfile::tempdir().unwrap().keep().join("trusted-repos.toml");
+    }
+
+    #[test]
+    fn clone_progress_lines_read_as_steps() {
+        assert_eq!(clone_step("remote: Enumerating objects: 1284, done."), Some(CloneStep::Found));
+        assert_eq!(
+            clone_step("Receiving objects:  62% (797/1284), 48.00 MiB | 5.10 MiB/s"),
+            Some(CloneStep::Copying { percent: 62, mb: Some(48.0) })
+        );
+        assert_eq!(clone_step("Receiving objects:   3% (39/1284), 512.00 KiB | 1 MiB/s"), Some(CloneStep::Copying { percent: 3, mb: Some(0.5) }));
+        assert_eq!(clone_step("Receiving objects: 100% (1284/1284), done."), Some(CloneStep::Copying { percent: 100, mb: None }));
+        assert_eq!(clone_step("Resolving deltas:  40% (10/25)"), Some(CloneStep::Unpacking));
+        assert_eq!(clone_step("warning: templates not found"), None);
+    }
+
+    #[test]
+    fn the_default_branch_comes_from_ls_remote_symref() {
+        let text = "ref: refs/heads/main\tHEAD\n0123456789abcdef0123456789abcdef01234567\tHEAD\n";
+        assert_eq!(symref_head(text), Some("main".into()));
+        assert_eq!(symref_head("0123\tHEAD\n"), None);
+    }
+
+    #[test]
+    fn a_stopped_clone_ends_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        run(&source, &["init", "-q", "-b", "main"]);
+        std::fs::write(source.join("a.txt"), "a").unwrap();
+        run(&source, &["add", "a.txt"]);
+        run(&source, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "a"]);
+        let stop = std::sync::atomic::AtomicBool::new(true);
+        let target = dir.path().join("target");
+        let said = clone_repo_until(&source.to_string_lossy(), &target, &mut |_| {}, &stop);
+        assert_eq!(said, Err(CLONE_STOPPED.to_string()));
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let other = dir.path().join("other");
+        clone_repo_until(&source.to_string_lossy(), &other, &mut |_| {}, &stop).unwrap();
+        assert!(other.join("a.txt").exists());
     }
 
     #[test]

@@ -142,6 +142,17 @@ fn project_toml(name: &str, kind: ProjectKind, lead: Option<&str>, external: Opt
 /// `new.source`. Clone progress lines go to `progress`. If a step fails, the half-made project
 /// folder is removed and nothing else changed.
 pub fn create_project(company: &Path, new: &NewProject, progress: &mut dyn FnMut(&str)) -> Result<Project, String> {
+    create_project_until(company, new, progress, &std::sync::atomic::AtomicBool::new(false))
+}
+
+/// [`create_project`] whose clone ends when `stop` is set ([`git::clone_repo_until`]); the
+/// half-made project folder is removed then too.
+pub fn create_project_until(
+    company: &Path,
+    new: &NewProject,
+    progress: &mut dyn FnMut(&str),
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<Project, String> {
     let projects = company.join("projects");
     let existing: Vec<(String, PathBuf)> = subdirs(&projects);
     // Every folder keeps its id taken; removed projects free their name and folder.
@@ -185,7 +196,7 @@ pub fn create_project(company: &Path, new: &NewProject, progress: &mut dyn FnMut
         match &new.source {
             Source::Init => git::init_repo(&dir.join("repo"), &name),
             Source::Clone(url) => {
-                git::clone_repo(url, &dir.join("repo"), progress)?;
+                git::clone_repo_until(url, &dir.join("repo"), progress, stop)?;
                 if new.trust_hooks { git::trust(&dir.join("repo")).map(|_| ()) } else { Ok(()) }
             },
             Source::Existing(_) | Source::Empty => Ok(()),
@@ -209,6 +220,57 @@ pub fn create_project(company: &Path, new: &NewProject, progress: &mut dyn FnMut
             Err(error)
         },
     }
+}
+
+/// The projects `company` lists (not removed), hidden ones too.
+pub fn listed(company: &Path) -> Vec<Project> {
+    subdirs(&company.join("projects")).into_iter().map(|(_, path)| Project::open(path)).filter(|project| !project.removed).collect()
+}
+
+/// The project already linked to `folder` (compared by real path), hidden or not.
+pub fn linked_to(company: &Path, folder: &Path) -> Option<Project> {
+    let folder = folder.real_path().ok()?;
+    listed(company)
+        .into_iter()
+        .find(|project| project.external.as_ref().and_then(|path| path.real_path().ok()).as_ref() == Some(&folder))
+}
+
+/// The name a project from `base` (a folder's or a repository's name) gets: `base`, else
+/// "`base` 2", "`base` 3"… the first no listed project has as its name (ignoring case) or id.
+pub fn free_name(base: &str, projects: &[Project]) -> String {
+    let taken = |name: &str| {
+        let id = fox::slug_or(name, "project");
+        projects.iter().any(|project| project.name.eq_ignore_ascii_case(name) || project.id == id)
+    };
+    (1..).map(|n| if n == 1 { base.to_string() } else { format!("{base} {n}") }).find(|name| !taken(name)).unwrap_or_default()
+}
+
+/// The folder id a new project called `name` gets in `company`: `projects/{id}`.
+pub fn next_id(company: &Path, name: &str) -> String {
+    let ids: Vec<String> = subdirs(&company.join("projects")).into_iter().map(|(id, _)| id).collect();
+    unique_id(&fox::slug_or(name, "project"), &ids)
+}
+
+/// Undoes adding project `id` right after it was added: only Loomfox's entry goes, never the
+/// files of a folder of the user's own. A linked folder's entry with no tasks or sessions yet
+/// (`projects/{id}/` holds only Loomfox's own files) is deleted, so the id is free again;
+/// otherwise it is taken out as [`remove`] does without a Trash.
+pub fn undo_add(company: &Path, id: &str) -> Result<(), String> {
+    let project = listed_project(company, id)?;
+    let empty = |sub: &str| {
+        std::fs::read_dir(project.path.join(sub)).map_or(true, |mut entries| {
+            entries.all(|entry| entry.is_ok_and(|entry| entry.file_name() == ".DS_Store"))
+        })
+    };
+    let only_ours = std::fs::read_dir(&project.path).is_ok_and(|entries| {
+        entries.filter_map(|entry| entry.ok()).all(|entry| {
+            ["project.toml", "tasks", "sessions", ".DS_Store"].contains(&entry.file_name().to_string_lossy().as_ref())
+        })
+    });
+    if project.external.is_some() && only_ours && empty("tasks") && empty("sessions") {
+        return std::fs::remove_dir_all(&project.path).map_err(|error| format!("{}: {error}", project.path.display()));
+    }
+    remove(company, id, None).map(|_| ())
 }
 
 /// The project `id` in `company`, unless it was removed.
@@ -530,6 +592,58 @@ pub(crate) mod tests {
         // The user added it and trusted it.
         git::trust(&repo).unwrap();
         repo
+    }
+
+    fn link(company: &Path, folder: &Path, kind: ProjectKind) -> Result<Project, String> {
+        let name = free_name(&folder.file_name().unwrap().to_string_lossy(), &listed(company));
+        create_project(company, &NewProject { name, kind, source: Source::Existing(folder.to_path_buf()), lead: None, trust_hooks: false }, &mut |_| {})
+    }
+
+    #[test]
+    fn a_linked_folder_is_named_for_itself_then_with_a_number() {
+        let (dir, company) = company();
+        let repo = outside_repo(dir.path());
+        let first = link(&company, &repo, ProjectKind::Code).unwrap();
+        assert_eq!((first.name.as_str(), first.id.as_str()), ("site", "site"));
+        let other = dir.path().join("work/site");
+        std::fs::create_dir_all(&other).unwrap();
+        let second = link(&company, &other, ProjectKind::Folder).unwrap();
+        assert_eq!((second.name.as_str(), second.id.as_str()), ("site 2", "site-2"));
+        assert_eq!(free_name("SITE", &listed(&company)), "SITE 3", "names are compared ignoring case");
+        assert_eq!(next_id(&company, "Booking widget"), "booking-widget");
+        assert_eq!(next_id(&company, "site"), "site-3", "every folder keeps its id taken");
+    }
+
+    #[test]
+    fn a_folder_already_linked_is_found_even_hidden_or_by_another_path() {
+        let (dir, company) = company();
+        let repo = outside_repo(dir.path());
+        assert!(linked_to(&company, &repo).is_none());
+        let made = link(&company, &repo, ProjectKind::Code).unwrap();
+        set_hidden(&company, &made.id, true).unwrap();
+        let by_dots = repo.join("..").join("site");
+        assert_eq!(linked_to(&company, &by_dots).map(|project| project.id), Some(made.id.clone()));
+        assert!(link(&company, &repo, ProjectKind::Code).unwrap_err().contains("already the project site"));
+    }
+
+    #[test]
+    fn undo_takes_the_link_away_and_leaves_the_folder() {
+        let (dir, company) = company();
+        let repo = outside_repo(dir.path());
+        let made = link(&company, &repo, ProjectKind::Code).unwrap();
+        undo_add(&company, &made.id).unwrap();
+        assert!(!made.path.exists(), "Loomfox's entry is gone");
+        assert!(repo.join("README.md").is_file() && repo.join(".git").is_dir(), "the user's folder is untouched");
+        assert!(listed(&company).is_empty());
+        // Adding it again gets the same name and id back.
+        let again = link(&company, &repo, ProjectKind::Code).unwrap();
+        assert_eq!(again.id, made.id);
+        // Once it has a task, undo only takes it out of the list.
+        std::fs::create_dir_all(again.path.join("tasks/opn-1")).unwrap();
+        undo_add(&company, &again.id).unwrap();
+        assert!(again.path.join("tasks/opn-1").is_dir());
+        assert!(listed(&company).is_empty());
+        assert!(repo.join("README.md").is_file());
     }
 
     #[test]

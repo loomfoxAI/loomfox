@@ -1273,7 +1273,9 @@ impl Shell {
         )
     }
 
-    /// The Add project menu: Clone from GitHub, Open a folder, New empty project, New group.
+    /// The Add project menu: Clone from GitHub, Open a folder, New empty project, New group. In
+    /// Companies mode its items add a project without leaving the page: Clone from a git repo,
+    /// Open a folder and New empty project.
     pub(in crate::shell) fn add_project_menu(&self, trigger: AnyElement, cx: &mut Context<Self>) -> AnyElement {
         self.add_project_menu_in("add-project", self.projects.add_open, |this, open| this.projects.add_open = open, false, trigger, cx)
     }
@@ -1295,16 +1297,38 @@ impl Shell {
                 this.tasks.new_task.open = false;
             }
         };
-        DropdownMenu::new(id, open)
+        let menu = DropdownMenu::new(id, open)
             .side(Side::Bottom)
             .align(Align::End)
-            .width(px(220.0))
+            .width(px(240.0))
             .trigger(trigger)
             .on_open_change(cx.listener(move |this, open: &bool, _, cx| {
                 set_open(this, *open);
                 cx.notify();
-            }))
-            .item(MenuItem::new("Clone from GitHub").icon_svg(GITHUB).on_select(cx.listener(move |this, _, window, cx| {
+            }));
+        if self.mode == crate::shell::COMPANIES_MODE {
+            return menu
+                .item(MenuItem::new("Clone from a git repo").icon_svg(GITHUB).shortcut("⌘⇧G").on_select(cx.listener(
+                    move |this, _, window, cx| {
+                        close(this);
+                        this.open_clone_sheet(window, cx);
+                    },
+                )))
+                .item(MenuItem::new("Open a folder").icon_svg(FOLDER_OPEN).shortcut("⌘O").on_select(cx.listener(
+                    move |this, _, window, cx| {
+                        close(this);
+                        this.open_folder_here(window, cx);
+                    },
+                )))
+                .item(MenuItem::new("New empty project").icon_svg(FOLDER_PLUS).on_select(cx.listener(
+                    move |this, _, window, cx| {
+                        close(this);
+                        this.open_empty_sheet(window, cx);
+                    },
+                )))
+                .into_any_element();
+        }
+        menu.item(MenuItem::new("Clone from GitHub").icon_svg(GITHUB).on_select(cx.listener(move |this, _, window, cx| {
                 close(this);
                 this.open_clone_github(None, window, cx);
             })))

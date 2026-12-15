@@ -1269,6 +1269,8 @@ Add MCP server button. Model tokens are on Spend.
 - ⌘K: in Companies mode, search inside the company; in Code, the + menu's search.
 - ⌥⌘N: New globe. ⌥⌘1–⌥⌘9: switch to that globe (in folder order). ⇧⌘N is already New project
   and ⌃⌘1–3 switch modes, so globes use ⌥⌘. The bindings are in `app_menu.rs`.
+- ⌘O: Open a folder, ⇧⌘G: Clone from a git repo. In Companies mode they add the project where you
+  are (the sidebar's Projects "+" menu); in Code mode they are Code's Open a folder and Clone from GitHub.
 
 These work with a terminal focused: the terminal passes ⌘-keys it doesn't use on to the app.
 
