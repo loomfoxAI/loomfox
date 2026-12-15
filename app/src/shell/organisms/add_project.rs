@@ -206,7 +206,8 @@ impl Shell {
 
     /// Opening a project takes its New mark away.
     pub(in crate::shell) fn seen_new_project(&mut self, id: &str) {
-        self.projects.add.new_ids.retain(|(_, new)| new != id);
+        let Some(company) = self.current_company().map(|company| company.path.clone()) else { return };
+        self.projects.add.new_ids.remove(&(company, id.to_string()));
     }
 
     fn show_add_toast(&mut self, mut toast: AddToast, cx: &mut Context<Self>) {
@@ -266,7 +267,10 @@ impl Shell {
             if let Some(taken) = project::linked_to(&company, &path) {
                 return (company, Err((folder, Some(taken.id), format!("It’s already the project {}.", taken.name))));
             }
-            let kind = if git::top_level(&path).is_some() { ProjectKind::Code } else { ProjectKind::Folder };
+            // A repository's top folder is code; a folder inside one, or any other, is a folder.
+            let real = |dir: &Path| loomfox_core::platform::RealPath::real_path(dir).ok();
+            let top = git::top_level(&path).and_then(|top| real(&top));
+            let kind = if top.is_some() && top == real(&path) { ProjectKind::Code } else { ProjectKind::Folder };
             let name = project::free_name(&folder, &project::listed(&company));
             let new = NewProject { name, kind, source: Source::Existing(path.clone()), lead: None, trust_hooks: false };
             match project::create_project(&company, &new, &mut |_| {}) {
