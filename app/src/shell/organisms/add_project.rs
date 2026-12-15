@@ -112,6 +112,8 @@ pub(in crate::shell) struct AddUi {
     pub empty_error: Option<String>,
     /// Return in the two fields, once the sheets have a window to listen in.
     submits: Vec<gpui::Subscription>,
+    /// Import existing projects.
+    pub import: crate::shell::organisms::import_projects::ImportUi,
 }
 
 impl AddUi {
@@ -137,6 +139,7 @@ impl AddUi {
             empty_busy: false,
             empty_error: None,
             submits: Vec::new(),
+            import: Default::default(),
         }
     }
 }

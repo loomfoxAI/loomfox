@@ -3,6 +3,7 @@
 
 pub(super) mod activity;
 pub(super) mod add_project;
+pub(super) mod import_projects;
 pub(super) mod ai;
 pub(super) mod agent_cards;
 pub(super) mod agent_install;

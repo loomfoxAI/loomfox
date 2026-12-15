@@ -712,15 +712,6 @@ pub fn forget(project_dir: &Path, conversation: &str) -> Result<(), String> {
     save_waiting(project_dir, sessions)
 }
 
-/// The arguments that resume `conversation` in `agent` (Claude Code's `--resume <id>`, Codex's
-/// `resume <id>`).
-pub fn resume_args(agent: &str, conversation: &str) -> Vec<String> {
-    match agent {
-        "codex" => vec!["resume".into(), conversation.into()],
-        _ => vec!["--resume".into(), conversation.into()],
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -918,11 +909,5 @@ mod tests {
         let outcome = import(&second, &found[..1], false, "Orca");
         assert_eq!(outcome.imported[0].sessions, 0);
         assert!(waiting(&project::listed(&second)[0].path).is_empty());
-    }
-
-    #[test]
-    fn resume_flags_are_the_agents_own() {
-        assert_eq!(resume_args("claude", ID_A), ["--resume", ID_A]);
-        assert_eq!(resume_args("codex", ID_A), ["resume", ID_A]);
     }
 }

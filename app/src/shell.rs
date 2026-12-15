@@ -798,6 +798,20 @@ impl Shell {
         prompt: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.open_tab_in(path, None, launch, fox, prompt, cx);
+    }
+
+    /// [`Self::open_tab_with`] on row `path`, running in folder `cwd` when given (a session
+    /// brought from another app resumes where it ran, which may be a folder with no row).
+    pub(in crate::shell) fn open_tab_in(
+        &mut self,
+        path: &Path,
+        cwd: Option<PathBuf>,
+        launch: Launch,
+        fox: Option<String>,
+        prompt: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(row) = self.rows().iter().find(|row| row.path == path).cloned() else {
             return;
         };
@@ -820,7 +834,7 @@ impl Shell {
         let Some(project) = self.project_of(&row) else {
             return;
         };
-        let (cwd, _) = self.cwd(&row);
+        let cwd = cwd.unwrap_or_else(|| self.cwd(&row).0);
         let mut env = HashMap::new();
         env.insert("LOOMFOX_COMPANY".to_string(), company.name.clone());
         env.insert("LOOMFOX_PROJECT".to_string(), project.id.clone());
