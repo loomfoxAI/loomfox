@@ -23,7 +23,7 @@ use crate::shell::{SIDEBAR, Shell};
 use crate::tokens::brand;
 use crate::tokens::icons::{
     BELL, CHEVRON_DOWN, CHEVRON_RIGHT, CHEVRONS_UP_DOWN, ELLIPSIS, EYE, EYE_OFF, FOLDER_OPEN,
-    FOLDER_PLUS, GITHUB, IMAGE, LAYERS, PENCIL, PLUS, SETTINGS, TRASH_2, ARROW_RIGHT, icon,
+    DOWNLOAD, FOLDER_PLUS, GITHUB, IMAGE, LAYERS, PENCIL, PLUS, SETTINGS, TRASH_2, ARROW_RIGHT, icon,
 };
 use crate::tokens::theme::Theme;
 use crate::ui::dropdown_menu::{DropdownMenu, MenuItem, Submenu};
@@ -1055,10 +1055,13 @@ impl Shell {
             .filter_map(|item| match item {
                 NestItem::You(inside) => main.map(|row| {
                     let you = self.you_row(ix, row, theme, cx);
-                    if inside.is_empty() {
+                    // Sessions brought from another app wait here until opened.
+                    let waiting = company.projects.get(ix).map(|project| self.waiting_sessions(&project.path)).unwrap_or_default();
+                    if inside.is_empty() && waiting.is_empty() {
                         return you;
                     }
-                    let nested = inside.into_iter().map(|n| self.session_row(ix, n, &sessions[n], true, theme, cx)).collect();
+                    let mut nested: Vec<AnyElement> = inside.into_iter().map(|n| self.session_row(ix, n, &sessions[n], true, theme, cx)).collect();
+                    nested.extend(waiting.iter().enumerate().map(|(n, waiting)| self.waiting_row(ix, n, waiting, true, theme, cx)));
                     div().min_w_0().flex().flex_col().gap(px(2.0)).child(you).child(nest_group(nested)).into_any_element()
                 }),
                 NestItem::Session(n) => Some(self.session_row(ix, n, &sessions[n], false, theme, cx)),
@@ -1324,6 +1327,13 @@ impl Shell {
                     move |this, _, window, cx| {
                         close(this);
                         this.open_empty_sheet(window, cx);
+                    },
+                )))
+                .separator()
+                .item(MenuItem::new("Import existing projects…").icon_svg(DOWNLOAD).on_select(cx.listener(
+                    move |this, _, _, cx| {
+                        close(this);
+                        this.open_import_sheet(cx);
                     },
                 )))
                 .into_any_element();

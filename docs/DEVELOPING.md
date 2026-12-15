@@ -1271,6 +1271,10 @@ Add MCP server button. Model tokens are on Spend.
   and ⌃⌘1–3 switch modes, so globes use ⌥⌘. The bindings are in `app_menu.rs`.
 - ⌘O: Open a folder, ⇧⌘G: Clone from a git repo. In Companies mode they add the project where you
   are (the sidebar's Projects "+" menu); in Code mode they are Code's Open a folder and Clone from GitHub.
+  The same menu's Import existing projects… (and `loomfox import folders|orca|claude-code|cursor`)
+  links many at once (`loomfox_core::import`); the other app is only read (Orca's database from a
+  copy). Sessions it brings wait in the project's `imported.toml` as Idle rows under You in Code
+  mode, and resume with the agent's own flag only when clicked; they never go through recovery.
 
 These work with a terminal focused: the terminal passes ⌘-keys it doesn't use on to the app.
 

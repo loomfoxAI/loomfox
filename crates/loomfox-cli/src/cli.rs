@@ -180,6 +180,24 @@ pub enum Command {
         #[command(subcommand)]
         command: CleanupCommand,
     },
+    /// Bring projects you already have into the company, linked where they are: the repos in a
+    /// folder (`loomfox import folders ~/code`), or what another app knows (`orca`,
+    /// `claude-code`, `cursor`, `paseo`, `conductor`). The other app is only read, never changed.
+    Import {
+        /// `folders`, or the app to read.
+        from: String,
+        /// With `folders`: the folder to look in (default ~/code).
+        dir: Option<PathBuf>,
+        /// Only these folders of what was found (by path or name); default all of them.
+        #[arg(long = "pick", value_name = "PATH_OR_NAME")]
+        pick: Vec<String>,
+        /// Leave the app's sessions behind (by default they wait in Code mode, to resume).
+        #[arg(long)]
+        no_sessions: bool,
+        /// Only say what would come.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]

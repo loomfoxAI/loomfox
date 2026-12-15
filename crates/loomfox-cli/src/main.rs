@@ -17,6 +17,7 @@ mod cli;
 mod context;
 mod data;
 mod devin;
+mod import;
 mod orchestrate;
 mod schema;
 mod simulator;
@@ -156,6 +157,7 @@ fn run(cli: Cli) -> Result<Out> {
         Command::Devin { command } => devin::devin(&global, command),
         Command::Setup { command } => context::setup(command),
         Command::Cleanup { command } => cleanup::cleanup(command),
+        Command::Import { from, dir, pick, no_sessions, dry_run } => import::import(&global, &from, dir, &pick, !no_sessions, dry_run),
         Command::Goal { command } => orchestrate::goal(&global, command),
         Command::Dispatch { command } => orchestrate::dispatches(&global, command),
         Command::Send { to, subject, body, body_file, task, interrupt } => {

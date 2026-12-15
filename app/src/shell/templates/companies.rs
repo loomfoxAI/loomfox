@@ -656,6 +656,7 @@ impl Shell {
             .child(self.new_project_dialog(theme, cx))
             .child(self.clone_sheet(theme, cx))
             .child(self.empty_sheet(theme, cx))
+            .child(self.import_sheet(theme, cx))
             .child(self.skill_add_dialog(theme, cx))
             .child(self.skill_remove_dialog(theme, cx))
             .when(self.co.page == Page::Task, |this| this.child(self.discard_dialog(theme, cx)))

@@ -286,10 +286,11 @@ fn agent_context_is_json_covering_every_command() {
         "devin logout",
         "devin status",
         "devin run",
+        "import",
     ] {
         assert!(commands.contains(&format!("loomfox {expected}").as_str()), "agent-context lacks {expected}");
     }
-    assert_eq!(commands.len(), 107, "a command was added: list it above too");
+    assert_eq!(commands.len(), 108, "a command was added: list it above too");
     let merge = context["commands"].as_array().unwrap().iter().find(|c| c["command"] == "loomfox task merge").unwrap();
     assert!(merge["args"].as_array().unwrap().iter().any(|arg| arg["long"] == "--commit-all"));
     assert!(context["global_options"].as_array().unwrap().iter().any(|arg| arg["long"] == "--json"));
@@ -315,6 +316,30 @@ fn companies_status_and_choosing_one() {
     let output = env.cmd(&["--json", "--company", "Acme", "fox", "list"]).output().unwrap();
     let error: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert!(error["error"].as_str().unwrap().starts_with("No company"));
+}
+
+/// `loomfox import folders`: the repos in a folder, linked where they are; --dry-run adds
+/// nothing, and a second import skips what already is a project.
+#[test]
+fn import_brings_the_repos_in_a_folder() {
+    let env = Env::new();
+    let code = env.home.join("code");
+    let repo = code.join("kitsune-booking");
+    std::fs::create_dir_all(&repo).unwrap();
+    assert!(std::process::Command::new("git").args(["init", "-q", "-b", "main"]).current_dir(&repo).status().unwrap().success());
+    std::fs::create_dir_all(code.join("notes")).unwrap();
+    let dry = env.json(&["import", "folders", code.to_str().unwrap(), "--dry-run"]);
+    assert_eq!(dry["found"].as_array().unwrap().len(), 2);
+    assert_eq!(env.json(&["project", "list"]).as_array().unwrap().len(), 0, "--dry-run adds nothing");
+    let done = env.json(&["import", "folders", code.to_str().unwrap(), "--pick", "kitsune-booking"]);
+    assert_eq!(done["imported"][0]["name"], "kitsune-booking");
+    let listed = env.json(&["project", "list"]);
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert_eq!(listed[0]["kind"], "code");
+    let again = env.json(&["import", "folders", code.to_str().unwrap()]);
+    assert_eq!(again["already"][0]["project"], "kitsune-booking");
+    assert_eq!(again["imported"][0]["name"], "notes");
+    assert!(env.fails(&["import", "nosuchapp"], 1).contains("isn't an app Loomfox imports from"));
 }
 
 #[test]

@@ -17,6 +17,8 @@ serde_json = "1"
 toml = "0.8"
 tempfile = "3"
 url = "2"
+# Orca keeps its state in SQLite (WAL); its importer reads a copy, read-only.
+rusqlite = { version = "0.32", features = ["bundled"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
