@@ -251,6 +251,7 @@ mod tests {
         assert!(line.contains("hard.txt") && line.contains("isn't a plain file"), "{line}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_link_to_a_plain_file_is_refused_and_a_listed_path_elsewhere_is_ignored() {
         let (scratch, state, company) = setup();
