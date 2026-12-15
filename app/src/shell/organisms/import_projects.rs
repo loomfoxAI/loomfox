@@ -26,6 +26,10 @@ const FOLDERS: &str = "folders";
 const RECENT_SECS: u64 = 14 * 24 * 60 * 60;
 /// Session lines a project shows on the From another app sheet before "and N more".
 const SESSION_LINES: usize = 3;
+/// The dialog's own padding, which the lists bleed through to its edges.
+const PAD: f32 = 24.0;
+/// The sources sheet: 760 wide, less its padding, two cards and the gap between.
+const CARD_W: f32 = (760.0 - 2.0 * PAD - 12.0) / 2.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::shell) enum Step {
@@ -403,7 +407,7 @@ impl Shell {
                     this.close_import(cx);
                 }
             }))
-            .child(div().flex().flex_col().child(header).child(body));
+            .child(div().w_full().min_w_0().flex().flex_col().child(header).child(body));
         if let Some(footer) = footer {
             dialog = dialog.footer(footer);
         }
@@ -495,12 +499,12 @@ impl Shell {
             apps.push(chip(if looking { "Looking…".into() } else { "No apps found".into() }).into_any_element());
         }
         let card = |id: &'static str, glyph: &'static [u8], title: &'static str, line: &'static str, chips: Vec<AnyElement>, step: Step| {
-            probed(
-                id,
-                div()
+            // Half the sheet each: text wraps only in a box of known width. The probe sits on the
+            // title (a wrapper around the card would size it to its text).
+            div()
                     .id(id)
-                    .flex_1()
-                    .min_w_0()
+                    .w(px(CARD_W))
+                    .flex_none()
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
@@ -522,12 +526,12 @@ impl Shell {
                             .bg(theme.background)
                             .child(icon(glyph).size(px(16.0)).text_color(theme.foreground)),
                     )
-                    .child(div().pt(px(4.0)).text_base().font_weight(FontWeight::SEMIBOLD).child(title))
-                    .child(div().text_sm().text_color(theme.muted_foreground).child(line))
-                    .child(div().pt(px(10.0)).mt_auto().flex().flex_wrap().gap(px(6.0)).children(chips)),
-            )
+                    .child(probed(id, div().w_full().pt(px(4.0)).text_base().font_weight(FontWeight::SEMIBOLD).child(title)))
+                    .child(div().w_full().text_sm().text_color(theme.muted_foreground).child(line))
+                    .child(div().pt(px(10.0)).mt_auto().flex().flex_wrap().gap(px(6.0)).children(chips))
         };
         let body = div()
+            .w_full()
             .pt(px(16.0))
             .border_t_1()
             .border_color(theme.border)
@@ -621,7 +625,7 @@ impl Shell {
             .flex()
             .items_start()
             .gap(px(12.0))
-            .px(px(20.0))
+            .px(px(PAD))
             .py(px(10.0))
             .border_t_1()
             .border_color(theme.border)
@@ -695,7 +699,7 @@ impl Shell {
             .flex()
             .items_center()
             .gap(px(10.0))
-            .px(px(20.0))
+            .px(px(PAD))
             .py(px(10.0))
             .border_t_1()
             .border_color(theme.border)
@@ -710,12 +714,12 @@ impl Shell {
             ))
             .child(div().ml_auto().text_color(theme.muted_foreground).font_features(crate::tokens::fonts::numeric()).child(found_line));
         let body = div()
-            .mx(px(-20.0))
+            .mx(px(-PAD))
             .flex()
             .flex_col()
             .child(looking)
             .child(Self::pick_list(rows, "import-folder-list", 400.0))
-            .when_some(ui.error.clone(), |this, error| this.child(div().px(px(20.0)).pt(px(10.0)).child(crate::shell::organisms::tasks::error_box(error, theme))))
+            .when_some(ui.error.clone(), |this, error| this.child(div().px(px(PAD)).pt(px(10.0)).child(crate::shell::organisms::tasks::error_box(error, theme))))
             .into_any_element();
         let footer = self.import_footer(
             Some("Bots work in new worktrees beside your checkout. Your own branch and changes are left alone.".into()),
@@ -727,7 +731,7 @@ impl Shell {
     }
 
     fn quiet_line(&self, text: &str, theme: &Theme) -> AnyElement {
-        div().px(px(20.0)).py(px(14.0)).text_sm().text_color(theme.muted_foreground).child(text.to_string()).into_any_element()
+        div().px(px(PAD)).py(px(14.0)).text_sm().text_color(theme.muted_foreground).child(text.to_string()).into_any_element()
     }
 
     fn app_sheet(&self, theme: &Theme, cx: &mut Context<Self>) -> (f32, AnyElement, AnyElement, Option<AnyElement>) {
@@ -759,7 +763,7 @@ impl Shell {
                     "conductor" => "Co".into(),
                     _ => importer.name().chars().take(1).collect(),
                 };
-                probed(
+                crate::shell::templates::companies::probed_wide(
                     format!("import-app-{id}"),
                     div()
                         .id(("import-app", n))
@@ -832,13 +836,13 @@ impl Shell {
             Some(Seen::Looking) | None => (self.quiet_line("Looking…", theme), None, None),
         };
         let body = div()
-            .mx(px(-20.0))
+            .mx(px(-PAD))
             .border_t_1()
             .border_color(theme.border)
             .flex()
             .child(left)
             .child(div().flex_1().min_w_0().flex().flex_col().child(right).when_some(ui.error.clone(), |this, error| {
-                this.child(div().px(px(20.0)).pb(px(10.0)).child(crate::shell::organisms::tasks::error_box(error, theme)))
+                this.child(div().px(px(PAD)).pb(px(10.0)).child(crate::shell::organisms::tasks::error_box(error, theme)))
             }))
             .into_any_element();
         let footer = self.import_footer(note, n, theme, cx);
@@ -872,7 +876,7 @@ impl Shell {
             ),
         };
         let intro = div()
-            .px(px(20.0))
+            .px(px(PAD))
             .py(px(12.0))
             .text_sm()
             .text_color(theme.muted_foreground)
@@ -915,14 +919,14 @@ impl Shell {
             .collect();
         let sessions_toggle = has_sessions(id).then(|| {
             let on = self.projects.add.import.sessions;
-            probed(
+            crate::shell::templates::companies::probed_wide(
                 "import-sessions",
                 div()
                     .id("import-sessions")
                     .flex()
                     .items_start()
                     .gap(px(10.0))
-                    .px(px(20.0))
+                    .px(px(PAD))
                     .py(px(12.0))
                     .border_t_1()
                     .border_color(theme.border)
@@ -1025,7 +1029,7 @@ impl Shell {
             .flex_col()
             .child(
                 div()
-                    .px(px(20.0))
+                    .px(px(PAD))
                     .py(px(12.0))
                     .border_b_1()
                     .border_color(theme.border)
@@ -1080,7 +1084,7 @@ impl Shell {
                 .flex()
                 .items_start()
                 .gap(px(12.0))
-                .px(px(20.0))
+                .px(px(PAD))
                 .py(px(10.0))
                 .border_t_1()
                 .border_color(theme.border)
@@ -1118,7 +1122,7 @@ impl Shell {
                 .flex()
                 .items_center()
                 .gap(px(10.0))
-                .px(px(20.0))
+                .px(px(PAD))
                 .py(px(12.0))
                 .border_t_1()
                 .border_color(theme.border)
@@ -1127,7 +1131,7 @@ impl Shell {
                 .child(div().min_w_0().child(line))
         });
         let body = div()
-            .mx(px(-20.0))
+            .mx(px(-PAD))
             .flex()
             .flex_col()
             .child(Self::pick_list(rows, "import-done-list", 360.0))
@@ -1163,7 +1167,9 @@ impl Shell {
     pub(in crate::shell) fn waiting_row(&self, ix: usize, n: usize, waiting: &Waiting, nested: bool, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let glyph = if waiting.done { crate::shell::atoms::glyphs::Glyph::Done } else { crate::shell::atoms::glyphs::Glyph::Idle };
         let name = agent_name(&waiting.agent);
-        let place = (!nested).then(|| {
+        // Nested under You it names where it resumes only when that isn't your checkout.
+        let main = self.current_company().and_then(|company| company.projects.get(ix)).and_then(|project| project.repo.clone());
+        let place = (!nested || main.as_deref() != Some(waiting.cwd.as_path())).then(|| {
             loomfox_core::git::current_branch(&waiting.cwd)
                 .unwrap_or_else(|| waiting.cwd.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default())
         });
@@ -1225,8 +1231,11 @@ impl Shell {
                         .min_w_0()
                         .text_xs()
                         .child(crate::shell::glyph_mark(glyph, 12.0, format!("waiting-{id}"), theme, cx))
-                        .child(div().flex_shrink(1.0).min_w_0().truncate().text_color(theme.muted_foreground).child(format!("{} · from {}", glyph.word(), waiting.from)))
-                        .when_some(place, |this, place| this.child(div().min_w_0().truncate().text_color(theme.muted_foreground).child(place))),
+                        // One line in a narrow sidebar: where it resumes beats which app it came from.
+                        .child(div().flex_1().min_w_0().truncate().text_color(theme.muted_foreground).child(match place {
+                            Some(place) => format!("{} · {place}", glyph.word()),
+                            None => format!("{} · from {}", glyph.word(), waiting.from),
+                        })),
                 ),
         )
         .into_any_element()

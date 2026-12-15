@@ -200,7 +200,9 @@ fn project_folder(cwd: &Path) -> PathBuf {
 /// Folders an app may have run in that are no one's project: temporary ones, the home folder
 /// itself, and Loomfox's own.
 fn passing(path: &Path, roots: &Roots) -> bool {
-    path == roots.home || path.starts_with(roots.home.join("loomfox")) || roots.temp.iter().any(|temp| path.starts_with(temp))
+    // A folder in your home folder is never a temporary one (even when home is under /tmp).
+    let temp = !path.starts_with(&roots.home) && roots.temp.iter().any(|temp| path.starts_with(temp));
+    path == roots.home || path.starts_with(roots.home.join("loomfox")) || temp
 }
 
 /// The git repositories in `dir` (and one level down), and its other folders as plain folder
