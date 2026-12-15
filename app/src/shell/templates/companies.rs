@@ -654,6 +654,8 @@ impl Shell {
             .child(self.new_worktree_dialog(theme, cx))
             .child(self.new_channel_dialog(theme, cx))
             .child(self.new_project_dialog(theme, cx))
+            .child(self.clone_sheet(theme, cx))
+            .child(self.empty_sheet(theme, cx))
             .child(self.skill_add_dialog(theme, cx))
             .child(self.skill_remove_dialog(theme, cx))
             .when(self.co.page == Page::Task, |this| this.child(self.discard_dialog(theme, cx)))
@@ -813,6 +815,7 @@ impl Shell {
             company.projects.iter().enumerate().filter(|(_, project)| !project.hidden).map(|(ix, project)| {
                 let id = project.id.clone();
                 let selected = page == Page::Project(project.id.clone());
+                let new = self.project_is_new(&project.id);
                 probed(
                     format!("co-project-{ix}"),
                     div()
@@ -830,6 +833,9 @@ impl Shell {
                         .hover(|this| this.bg(theme.accent).text_color(theme.foreground))
                         .child(icon(FOLDER).size(px(14.0)).flex_none().text_color(if selected { theme.accent_foreground } else { theme.muted_foreground }))
                         .child(div().flex_1().min_w_0().truncate().child(project.name.clone()))
+                        .when(new, |this| {
+                            this.child(div().flex_none().text_xs().font_weight(FontWeight::MEDIUM).text_color(brand::success()).child("New"))
+                        })
                         // A project's page is in Companies; its folder and terminals are in Code.
                         .on_click(cx.listener(move |this, _, _, cx| this.open_project_page(&id, cx))),
                 )

@@ -2105,6 +2105,7 @@ impl Render for Shell {
             .child(self.install_sheet(&theme, cx))
             .children(toasts)
             .children(self.flash_toast(&theme, cx))
+            .children(self.add_toast(&theme, cx))
             .children(notices)
     }
 }

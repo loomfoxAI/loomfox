@@ -347,9 +347,39 @@ pub fn repos(owner: &str) -> Result<Vec<Repo>, String> {
     parse_repos(&gh(&["repo", "list", owner, "--limit", "200", "--json", REPO_FIELDS])?)
 }
 
+/// The `gh` arguments that make `name` a private repository under the signed-in account, with
+/// `repo` (a repository Loomfox made) as its source and `origin` as its remote. Nothing is pushed.
+pub fn create_private_args(name: &str, repo: &std::path::Path) -> Vec<String> {
+    vec![
+        "repo".into(),
+        "create".into(),
+        name.into(),
+        "--private".into(),
+        format!("--source={}", repo.display()),
+        "--remote=origin".into(),
+    ]
+}
+
+/// Makes the private repository of [`create_private_args`]; returns gh's line (its URL).
+pub fn create_private(name: &str, repo: &std::path::Path) -> Result<String, String> {
+    if name.is_empty() || name.starts_with('-') {
+        return Err("Name the repository.".into());
+    }
+    let args = create_private_args(name, repo);
+    gh(&args.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_repo_on_github_is_private_and_not_pushed() {
+        let args = create_private_args("booking-widget", std::path::Path::new("/c/projects/booking-widget/repo"));
+        assert_eq!(args, ["repo", "create", "booking-widget", "--private", "--source=/c/projects/booking-widget/repo", "--remote=origin"]);
+        assert!(!args.iter().any(|arg| arg == "--push" || arg == "--public"));
+        assert!(create_private("--public", std::path::Path::new("/x")).is_err());
+    }
 
     const LISTED: &str = r#"[
       {"nameWithOwner":"kitsune-studio/book-cover-gen","description":"Cover art experiments","primaryLanguage":{"name":"Python"},"updatedAt":"2026-11-28T10:00:00Z","isPrivate":false,"url":"https://github.com/kitsune-studio/book-cover-gen","defaultBranchRef":{"name":"main"}},

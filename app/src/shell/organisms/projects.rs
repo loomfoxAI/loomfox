@@ -54,6 +54,8 @@ pub(in crate::shell) struct ProjectsUi {
     /// Add a project… from a group's menu: the group the next new project joins.
     pub add_to_group: Option<usize>,
     pub clone: crate::shell::organisms::clone_github::CloneUi,
+    /// Companies mode's Add a project: its sheets, its toast and the New marks.
+    pub add: crate::shell::organisms::add_project::AddUi,
     /// New empty project and New group.
     pub forms: crate::shell::organisms::project_forms::ProjectForms,
     pub remove: RemoveForm,
@@ -93,6 +95,7 @@ impl ProjectsUi {
             group_menu: None,
             add_to_group: None,
             clone: crate::shell::organisms::clone_github::CloneUi::new(cx),
+            add: crate::shell::organisms::add_project::AddUi::new(cx),
             forms: crate::shell::organisms::project_forms::ProjectForms::new(cx),
             remove: RemoveForm { open: false, project: 0, trash: false, busy: false, error: None },
             group_edit: None,
