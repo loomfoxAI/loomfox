@@ -141,6 +141,8 @@ mod tests {
         run(repo, &["config", "user.name", "t"]);
         run(repo, &["config", "user.email", "t@example.com"]);
         run(repo, &["config", "commit.gpgsign", "false"]);
+        // Windows runners set core.autocrlf=true, which would check "1\n" out as "1\r\n".
+        run(repo, &["config", "core.autocrlf", "false"]);
         std::fs::write(repo.join("f.txt"), "1\n").unwrap();
         run(repo, &["add", "."]);
         run(repo, &["commit", "-q", "-m", "one"]);

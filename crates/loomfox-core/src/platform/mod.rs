@@ -164,6 +164,44 @@ pub fn has_glob_chars(path: &Path) -> bool {
     path.to_string_lossy().contains(GLOB_CHARS)
 }
 
+/// `path` as text when it is a plain absolute path: on Unix one that starts with `/`; on
+/// Windows a drive path (`C:\x\y`) with no `\\?\` or UNC prefix, no `/`, and no `.` or `..`
+/// part. None otherwise: such a path is never handed to an agent as a grant.
+pub fn plain_absolute(path: &Path) -> Option<&str> {
+    let text = path.to_str()?;
+    if cfg!(windows) { windows_drive_path(text).then_some(text) } else { text.starts_with('/').then_some(text) }
+}
+
+/// `path` as a Claude Code permission-rule path from the filesystem root, for `Read({rule}/**)`:
+/// `//co/x` for `/co/x`, and on Windows `//c/co/x` for `C:\co\x` (Claude Code matches
+/// Windows paths in POSIX form, `C:\Users\alice` as `/c/Users/alice`). None when `path`
+/// isn't [`plain_absolute`].
+pub fn claude_rule_root(path: &Path) -> Option<String> {
+    let text = plain_absolute(path)?;
+    if cfg!(windows) { windows_rule_root(text) } else { Some(format!("/{text}")) }
+}
+
+/// Whether `text` is `X:\` followed by plain parts separated by `\`.
+fn windows_drive_path(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && bytes[2] == b'\\'
+        && !text.contains('/')
+        && text[3..].split('\\').all(|part| part != "." && part != "..")
+}
+
+/// [`claude_rule_root`] for a Windows drive path: `C:\co\x` as `//c/co/x`.
+fn windows_rule_root(text: &str) -> Option<String> {
+    if !windows_drive_path(text) {
+        return None;
+    }
+    let drive = text[..1].to_ascii_lowercase();
+    let rest: Vec<&str> = text[3..].split('\\').filter(|part| !part.is_empty()).collect();
+    Some(if rest.is_empty() { format!("//{drive}") } else { format!("//{drive}/{}", rest.join("/")) })
+}
+
 /// The real path of `dir` when it lies under `company_root` with no link in `dir` or any folder
 /// between and its real path stays inside the company's real path; None otherwise.
 pub fn real_dir_inside(company_root: &Path, dir: &Path) -> Option<PathBuf> {
@@ -360,6 +398,27 @@ mod tests {
             std::fs::create_dir_all(&files).unwrap();
             assert_eq!(super::safe_read_grant(&company, &files), None, "{odd}");
         }
+    }
+
+    #[test]
+    fn a_windows_drive_path_becomes_claude_codes_posix_rule_form() {
+        assert_eq!(super::windows_rule_root(r"C:\Users\mina\loomfox\dm-read\1-a-0").as_deref(), Some("//c/Users/mina/loomfox/dm-read/1-a-0"));
+        assert_eq!(super::windows_rule_root(r"d:\x\").as_deref(), Some("//d/x"));
+        assert_eq!(super::windows_rule_root(r"C:\").as_deref(), Some("//c"));
+        for refused in [r"\\?\C:\x", r"\\server\share\x", r"\co\x", r"C:x", r"C:/x", r"C:\x\..\y", r"C:\.\y", "/co/x", "co"] {
+            assert_eq!(super::windows_rule_root(refused), None, "{refused}");
+        }
+    }
+
+    #[test]
+    fn a_plain_absolute_path_is_a_rule_from_the_root() {
+        if cfg!(windows) {
+            assert_eq!(super::claude_rule_root(Path::new(r"C:\co\files")).as_deref(), Some("//c/co/files"));
+            assert_eq!(super::claude_rule_root(Path::new("/co/files")), None);
+        } else {
+            assert_eq!(super::claude_rule_root(Path::new("/co/files")).as_deref(), Some("//co/files"));
+        }
+        assert_eq!(super::claude_rule_root(Path::new("files")), None);
     }
 
     #[test]

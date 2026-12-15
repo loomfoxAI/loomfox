@@ -255,17 +255,20 @@ pub fn one_shot_args_reading(caps: &crate::agents::Caps, model: &str, reading: O
         return Err(format!("{} can't be shared: its path has characters a permission rule would read as a pattern.", dir.display()));
     }
     check_model(model)?;
-    let reading = reading.map(|dir| dir.to_str().filter(|dir| dir.starts_with('/')).ok_or("The files' folder can't be shared: its path isn't a plain absolute path.")).transpose()?;
+    const NOT_PLAIN: &str = "The files' folder can't be shared: its path isn't a plain absolute path.";
+    let reading = reading.map(|dir| crate::platform::plain_absolute(dir).ok_or(NOT_PLAIN)).transpose()?;
     let mut args: Vec<String> = Vec::new();
     match caps.one_shot {
         OneShot::Claude => {
             // Not saved as a Claude Code session: one-shot calls stay out of the user's history.
             args.extend(["-p", "--no-session-persistence", "--output-format=text"].map(String::from));
             match reading {
-                // A rule's leading `//` is the filesystem's root; the folder is added so it is in reach.
+                // A rule's leading `//` is the filesystem's root (on Windows `//c/…` for `C:\…`);
+                // the folder is added, as the path it is, so it is in reach.
                 Some(dir) => {
+                    let rule = crate::platform::claude_rule_root(Path::new(dir)).ok_or(NOT_PLAIN)?;
                     args.push("--tools=Read".into());
-                    args.push(format!("--allowedTools=Read(/{dir}/**)"));
+                    args.push(format!("--allowedTools=Read({rule}/**)"));
                     args.push(format!("--add-dir={dir}"));
                 },
                 None => args.push("--tools=".into()),
@@ -795,9 +798,15 @@ mod tests {
 
     #[test]
     fn a_call_with_files_may_read_that_folder_and_nothing_else() {
-        let dir = std::path::Path::new("/co/direct/mira/files");
+        // Claude Code matches a Windows path in POSIX form: `C:\co` as `/c/co`.
+        let (dir, rule, add) = if cfg!(windows) {
+            (r"C:\co\direct\mira\files", "--allowedTools=Read(//c/co/direct/mira/files/**)", r"--add-dir=C:\co\direct\mira\files")
+        } else {
+            ("/co/direct/mira/files", "--allowedTools=Read(//co/direct/mira/files/**)", "--add-dir=/co/direct/mira/files")
+        };
+        let dir = std::path::Path::new(dir);
         let claude = one_shot_args_reading(&crate::agents::CLAUDE, "", Some(dir)).unwrap();
-        for flag in ["--tools=Read", "--allowedTools=Read(//co/direct/mira/files/**)", "--add-dir=/co/direct/mira/files", "--permission-mode=dontAsk"] {
+        for flag in ["--tools=Read", rule, add, "--permission-mode=dontAsk"] {
             assert!(claude.iter().any(|arg| arg == flag), "{flag} in {claude:?}");
         }
         assert!(!claude.iter().any(|arg| arg.contains("Bash") || arg.contains("Write") || arg.contains("Edit")));
@@ -808,7 +817,13 @@ mod tests {
         assert!(codex.iter().any(|arg| arg == "--sandbox=read-only"));
         // A relative folder, or one Gemini CLI would split at a comma, is refused.
         assert!(one_shot_args_reading(&crate::agents::CLAUDE, "", Some(Path::new("files"))).is_err());
-        assert!(one_shot_args_reading(&crate::agents::GEMINI, "", Some(Path::new("/co/a,b"))).is_err());
+        assert!(one_shot_args_reading(&crate::agents::GEMINI, "", Some(Path::new(if cfg!(windows) { r"C:\co\a,b" } else { "/co/a,b" }))).is_err());
+        // On Windows a verbatim, UNC or drive-less path is refused too.
+        if cfg!(windows) {
+            for odd in [r"\\?\C:\co\files", r"\\server\share\files", r"\co\files", "/co/files"] {
+                assert!(one_shot_args_reading(&crate::agents::CLAUDE, "", Some(Path::new(odd))).is_err(), "{odd}");
+            }
+        }
     }
 
     #[test]
@@ -838,7 +853,7 @@ mod tests {
         let seen = std::fs::read_to_string(&record).unwrap();
         let lines: Vec<&str> = seen.lines().collect();
         assert!(lines.contains(&"--tools=Read"));
-        assert!(lines.contains(&format!("--allowedTools=Read(/{}/**)", real.display()).as_str()));
+        assert!(lines.contains(&format!("--allowedTools=Read({}/**)", crate::platform::claude_rule_root(&real).unwrap()).as_str()));
         assert!(lines.contains(&format!("--add-dir={}", real.display()).as_str()));
         assert!(!lines.iter().any(|line| ["Bash", "Write", "Edit", "Grep", "Glob"].iter().any(|tool| line.contains(tool))));
     }
