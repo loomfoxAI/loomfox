@@ -245,7 +245,7 @@ impl TerminalView {
                 //
                 // [`with_signals_unblocked`]: loomfox_core::platform::with_signals_unblocked
                 let terminal = loomfox_core::platform::with_signals_unblocked(|| Terminal::spawn(spec, GridSize::default()));
-                (terminal.map_err(|error| format!("Could not start {name}: {error}")), None)
+                (terminal.map_err(|error| t!("term.could_not_start", name = name, error = error).into_owned()), None)
             },
         };
         let own = (host.is_none() && terminal.is_ok()).then(|| session_path.clone()).flatten();
@@ -284,7 +284,7 @@ impl TerminalView {
             title: None,
         };
         let terminal = loomfox_core::platform::with_signals_unblocked(|| Terminal::spawn(spec, GridSize::default()))
-            .map_err(|error| format!("Could not start {name}: {error}"));
+            .map_err(|error| t!("term.could_not_start", name = name, error = error).into_owned());
         let mut view = Self::with_terminal(terminal, Launch::Shell, None, name, mono, cx);
         view.one_off = true;
         view
@@ -300,7 +300,7 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) -> Self {
         let name = info.meta["name"].as_str().unwrap_or(&info.program).to_string();
-        let terminal = host.attach(info).map_err(|error| format!("Could not show {name}: {error}"));
+        let terminal = host.attach(info).map_err(|error| t!("term.could_not_show", name = name, error = error).into_owned());
         Self::hosted(host, terminal, info, launch, mono, cx)
     }
 
@@ -1132,8 +1132,8 @@ impl Render for TerminalView {
 
         // In the UI font: these are Loomfox's words, not the program's.
         let resume_line = self.waiting.then(|| match &self.launch {
-            Launch::Agent(spec) => format!("Idle. Click or press a key to resume {} where it left off.", spec.name),
-            Launch::Shell => "Idle. Click or press a key to open the shell again here.".to_string(),
+            Launch::Agent(spec) => t!("term.resume_agent", agent = spec.name).into_owned(),
+            Launch::Shell => t!("term.resume_shell").into_owned(),
         });
         if self.terminal.is_none()
             && let Some(line) = resume_line.clone()
@@ -1167,12 +1167,12 @@ impl Render for TerminalView {
         let grid = self.grid.clone();
         let one_off = self.one_off;
         let exit_line = exit.map(|code| match code {
-            Some(code) if one_off => format!("Finished with code {code}."),
-            None if one_off => "Stopped by a signal.".to_string(),
+            Some(code) if one_off => t!("term.finished_code", code = code).into_owned(),
+            None if one_off => t!("term.stopped_signal").into_owned(),
             Some(code) => {
-                format!("Process exited with code {code}. Close the tab, or open a new one with +.")
+                t!("term.exited_code", code = code).into_owned()
             },
-            None => "Process was stopped by a signal. Close the tab, or open a new one with +.".to_string(),
+            None => t!("term.exited_signal").into_owned(),
         });
         // Waiting to resume, it shows what it last showed and how to go on.
         let exit_line = resume_line.or(exit_line);
