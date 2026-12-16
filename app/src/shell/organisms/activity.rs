@@ -54,7 +54,7 @@ impl ActivityUi {
             filter: Filter::All,
             seen: HashMap::new(),
             changed: HashMap::new(),
-            search: cx.new(|cx| TextInput::new(cx).bare().placeholder("Filter by project or bot")),
+            search: cx.new(|cx| TextInput::new(cx).bare().placeholder(t!("activity.filter_placeholder"))),
             menu: None,
             dock: None,
         }
@@ -111,7 +111,7 @@ impl Shell {
                 if view.is_one_off() || (agent.is_none() && status == SessionStatus::Idle) {
                     continue;
                 }
-                let (agent_id, agent) = agent.unwrap_or_else(|| ("shell".into(), "Terminal".into()));
+                let (agent_id, agent) = agent.unwrap_or_else(|| ("shell".into(), t!("session.terminal").into()));
                 let id = entity.entity_id();
                 let key = thread_key(view, path, id);
                 let latest = self.activity.log.latest(&key, path);
@@ -123,11 +123,11 @@ impl Shell {
                     .map(str::to_string)
                     .or_else(|| latest.map(|event| event.text.clone()))
                     .unwrap_or_else(|| match status {
-                        SessionStatus::NeedsYou => format!("{agent} needs you."),
-                        SessionStatus::Failed => format!("{agent} failed."),
-                        SessionStatus::Working => format!("{agent} is working."),
-                        SessionStatus::Ready => format!("{agent} finished its turn."),
-                        SessionStatus::Idle => format!("{agent} is idle."),
+                        SessionStatus::NeedsYou => t!("activity.needs_you", who = agent).into(),
+                        SessionStatus::Failed => t!("activity.failed", who = agent).into(),
+                        SessionStatus::Working => t!("activity.working", who = agent).into(),
+                        SessionStatus::Ready => t!("activity.finished", who = agent).into(),
+                        SessionStatus::Idle => t!("activity.idle", who = agent).into(),
                     });
                 let at = [latest.map(|event| event.at), self.activity.changed.get(&id).copied(), Some(view.opened() as i64)]
                     .into_iter()
@@ -222,9 +222,9 @@ impl Shell {
                 self.activity.changed.insert(id, now);
                 continue;
             };
-            let who = agent.clone().unwrap_or_else(|| "The shell".into());
+            let who = agent.clone().unwrap_or_else(|| t!("activity.the_shell").into());
             if rang {
-                bells.push((path.clone(), key.clone(), id, format!("{who} rang the bell.")));
+                bells.push((path.clone(), key.clone(), id, t!("activity.rang_bell", who = who).to_string()));
             }
             if before == status && exited == exit.is_some() {
                 continue;
@@ -233,27 +233,27 @@ impl Shell {
             match (status, exit) {
                 // Exit 0 reads as Ready, any other end as Failed.
                 (SessionStatus::Failed, Some(code)) if !exited => {
-                    let how = code.map(|code| format!("exit code {code}")).unwrap_or_else(|| "a signal".into());
-                    events.push((path, Kind::Failed, format!("{who} ended with {how}."), agent, key, id));
+                    let how = code.map(|code| String::from(t!("activity.exit_code", code = code))).unwrap_or_else(|| t!("activity.a_signal").into());
+                    events.push((path, Kind::Failed, t!("activity.ended_with", who = who, how = how).into(), agent, key, id));
                 },
                 // An agent's turn failed while it runs on (or one in front of a shell left).
                 (SessionStatus::Failed, None) if agent.is_some() && before != SessionStatus::Failed => {
                     let text = match code {
-                        Some(code) => format!("{who} failed with exit code {code}."),
-                        None => format!("{who}'s turn failed."),
+                        Some(code) => t!("activity.failed_exit", who = who, code = code).into(),
+                        None => t!("activity.turn_failed", who = who).into(),
                     };
                     events.push((path, Kind::Failed, text, agent, key, id));
                 },
                 (SessionStatus::NeedsYou, None) if agent.is_some() => {
-                    let text = detail.filter(|detail| !detail.trim().is_empty()).unwrap_or(format!("{who} needs you."));
+                    let text = detail.filter(|detail| !detail.trim().is_empty()).unwrap_or(t!("activity.needs_you", who = who).into());
                     events.push((path, Kind::NeedsYou, text, agent, key, id));
                 },
                 (SessionStatus::Ready, None) if agent.is_some() && before == SessionStatus::Working => {
                     let changes = self.git.get(&path).map(|status| status.changed).unwrap_or(0);
                     let text = match changes {
-                        0 => format!("{who} finished its turn."),
-                        1 => format!("{who} finished its turn with 1 file changed."),
-                        n => format!("{who} finished its turn with {n} files changed."),
+                        0 => t!("activity.finished", who = who).into(),
+                        1 => t!("activity.finished_one_file", who = who).into(),
+                        n => t!("activity.finished_n_files", who = who, count = n).into(),
                     };
                     events.push((path, Kind::Finished, text, agent, key, id));
                 },
@@ -321,7 +321,7 @@ impl Shell {
                 let was = old.rows.iter().filter_map(|old| old.task.as_ref().filter(|_| old.project == row.project));
                 let was = was.into_iter().find(|old| old.key == task.key)?;
                 (task.status == TaskStatus::Review && was.status != TaskStatus::Review)
-                    .then(|| (row.path.clone(), format!("\"{}\" is ready for review.", task.title)))
+                    .then(|| (row.path.clone(), String::from(t!("activity.ready_for_review", title = task.title))))
             })
             .collect();
         for (path, text) in moved {
@@ -375,13 +375,13 @@ impl Shell {
                     .gap(px(2.0))
                     .child(probed(
                         "activity-back",
-                        Tooltip::new("activity-back-tip", "Back to Projects").trigger(
+                        Tooltip::new("activity-back-tip", t!("sidebar.back_to_projects")).trigger(
                             head_button("activity-back", false)
                                 .on_click(cx.listener(|this, _, window, cx| this.toggle_activity(window, cx)))
                                 .child(icon(CHEVRON_LEFT).size(px(16.0)).text_color(theme.foreground)),
                         ),
                     ))
-                    .child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).text_color(theme.foreground).child("Activity")),
+                    .child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).text_color(theme.foreground).child(t!("activity.title"))),
             )
             .child(div().flex().gap(px(2.0)).child(self.notify_bell(theme, cx)).child(add))
             .into_any_element()
@@ -439,7 +439,7 @@ impl Shell {
                     .items_center()
                     .gap(px(4.0))
                     .text_xs()
-                    .child(div().mr(px(2.0)).text_color(theme.muted_foreground).child("Projects"))
+                    .child(div().mr(px(2.0)).text_color(theme.muted_foreground).child(t!("sidebar.projects")))
                     .children(projects.into_iter().enumerate().map(|(ix, (id, name, count))| {
                         let on = picked.as_deref() == Some(id.as_str());
                         probed(
@@ -499,7 +499,7 @@ impl Shell {
                         cx.notify();
                     }))
                     .children(glyph.map(|glyph| crate::shell::glyph_mark(glyph, 13.0, format!("activity-chip-{}", choice as usize), theme, cx)))
-                    .when(glyph.is_none(), |this| this.child(choice.label()))
+                    .when(glyph.is_none(), |this| this.child(choice.text()))
                     .child(count.to_string()),
             ))
         });
@@ -515,12 +515,12 @@ impl Shell {
                     .flex_col()
                     .gap_1()
                     .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(if nothing {
-                        "You’re all caught up"
+                        t!("activity.caught_up")
                     } else {
-                        "No matching activity"
+                        t!("activity.no_matching")
                     }))
                     .child(div().text_xs().text_color(theme.muted_foreground).child(
-                        "Each agent you start shows here with what it is doing: waiting on you, working, done or failed.",
+                        t!("activity.empty_help"),
                     ))
                     .into_any_element(),
             );
@@ -535,7 +535,7 @@ impl Shell {
             out.push(div().w_full().min_w_0().flex().flex_col().gap(px(6.0)).children(cards).into_any_element());
         }
         // Mark all read, Clear done.
-        let foot = |id: &'static str, label: &'static str| {
+        let foot = |id: &'static str, label: std::borrow::Cow<'static, str>| {
             div()
                 .id(id)
                 .px(px(11.0))
@@ -559,7 +559,7 @@ impl Shell {
                 .border_color(gpui::rgb(0x232326))
                 .child(probed(
                     "activity-mark-read",
-                    foot("activity-mark-read", "Mark all read").on_click(cx.listener(|this, _, _, cx| {
+                    foot("activity-mark-read", t!("activity.mark_all_read")).on_click(cx.listener(|this, _, _, cx| {
                         let company = this.company_path_key();
                         for thread in this.threads(true, cx) {
                             this.activity.log.mark_thread_read(&thread.key, &thread.path);
@@ -571,7 +571,7 @@ impl Shell {
                 ))
                 .child(probed(
                     "activity-clear-done",
-                    foot("activity-clear-done", "Clear done").on_click(cx.listener(|this, _, _, cx| {
+                    foot("activity-clear-done", t!("activity.clear_done")).on_click(cx.listener(|this, _, _, cx| {
                         for thread in this.threads(true, cx).iter().filter(|thread| activity::completed(thread)) {
                             this.activity.log.clear_thread(&thread.key, &thread.path, thread.at);
                         }
@@ -640,7 +640,7 @@ impl Shell {
             .child(div().flex_none().text_xs().text_color(theme.muted_foreground).child(activity::ago(thread.at, now)))
             .child(self.activity_row_menu(n, &thread, menu_open, theme, cx));
         // What you can do now.
-        let button = |id: &'static str, label: &'static str, primary: bool| {
+        let button = |id: &'static str, label: std::borrow::Cow<'static, str>, primary: bool| {
             div()
                 .id((id, n))
                 .px(px(11.0))
@@ -655,7 +655,7 @@ impl Shell {
                 .child(label)
         };
         let mut buttons: Vec<AnyElement> = Vec::new();
-        let opener = |label: &'static str, primary: bool, id: &'static str| {
+        let opener = |label: std::borrow::Cow<'static, str>, primary: bool, id: &'static str| {
             let open = thread.clone();
             probed(
                 format!("{id}-{n}"),
@@ -667,8 +667,8 @@ impl Shell {
         };
         let needs_you = thread.status == SessionStatus::NeedsYou;
         match thread.status {
-            SessionStatus::Failed => buttons.push(opener("Open terminal", false, "activity-terminal")),
-            SessionStatus::Ready => buttons.push(opener("Review", false, "activity-review")),
+            SessionStatus::Failed => buttons.push(opener(t!("activity.open_terminal"), false, "activity-terminal")),
+            SessionStatus::Ready => buttons.push(opener(t!("activity.review"), false, "activity-review")),
             _ => {},
         }
         let card = div()
@@ -752,26 +752,26 @@ impl Shell {
                 this.activity.menu = open.then(|| key.clone());
                 cx.notify();
             }))
-            .label("Agent")
-            .item(MenuItem::new("Open").on_select(cx.listener(move |this, _, window, cx| this.open_thread(&open_thread, window, cx))))
-            .item(MenuItem::new("Go to Workspace").on_select(cx.listener(move |this, _, window, cx| {
+            .label(t!("activity.agent"))
+            .item(MenuItem::new(t!("common.open")).on_select(cx.listener(move |this, _, window, cx| this.open_thread(&open_thread, window, cx))))
+            .item(MenuItem::new(t!("activity.go_to_workspace")).on_select(cx.listener(move |this, _, window, cx| {
                 this.activity.menu = None;
                 this.activity.showing = false;
                 this.select_worktree(Some(go.clone()), window, cx);
             })))
             .separator()
-            .item(MenuItem::new("Copy Title").on_select(cx.listener(move |this, _, _, cx| {
+            .item(MenuItem::new(t!("activity.copy_title")).on_select(cx.listener(move |this, _, _, cx| {
                 this.activity.menu = None;
                 cx.write_to_clipboard(ClipboardItem::new_string(copy_title.clone()));
                 cx.notify();
             })))
-            .item(MenuItem::new("Copy Path").on_select(cx.listener(move |this, _, _, cx| {
+            .item(MenuItem::new(t!("files.copy_path")).on_select(cx.listener(move |this, _, _, cx| {
                 this.activity.menu = None;
                 cx.write_to_clipboard(ClipboardItem::new_string(copy_path.to_string_lossy().to_string()));
                 cx.notify();
             })))
             .separator()
-            .item(MenuItem::new(if unread { "Mark Read" } else { "Mark Unread" }).on_select(cx.listener(move |this, _, _, cx| {
+            .item(MenuItem::new(if unread { t!("activity.mark_read") } else { t!("activity.mark_unread") }).on_select(cx.listener(move |this, _, _, cx| {
                 this.activity.menu = None;
                 if unread {
                     this.activity.log.mark_thread_read(&toggle.key, &read_path);
@@ -782,7 +782,7 @@ impl Shell {
                 cx.notify();
             })))
             .separator()
-            .item(MenuItem::new("Clear from List").on_select(cx.listener(move |this, _, _, cx| {
+            .item(MenuItem::new(t!("activity.clear_from_list")).on_select(cx.listener(move |this, _, _, cx| {
                 this.activity.menu = None;
                 this.activity.log.clear_thread(&clear.key, &clear.path, clear.at);
                 this.activity.log.save();

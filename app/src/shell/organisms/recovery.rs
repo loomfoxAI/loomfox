@@ -71,7 +71,7 @@ impl Shell {
         let Some(host) = crate::host::shared() else { return };
         let Ok(listed) = host.list() else { return };
         if !loomfox_host::recover::lost_with_host(&file) {
-            let why = "This session ended. Close the tab, or open a new one with +.".to_string();
+            let why = t!("term.session_ended").into_owned();
             view.update(cx, |view, cx| view.resume_failed(why, cx));
             return;
         }
@@ -134,7 +134,7 @@ impl Shell {
                 let view = if waits {
                     cx.new(|cx| TerminalView::waiting(file.clone(), launch, name, mono, cx))
                 } else {
-                    let why = format!("This session {}. Close the tab, or open a new one with +.", ended_words(&session));
+                    let why = ended_line(&session);
                     cx.new(|cx| TerminalView::ended(file.clone(), launch, name, why, mono, cx))
                 };
                 self.add_terminal_tab(&path, view, fox, cx);
@@ -194,7 +194,7 @@ impl Shell {
                 .cursor_pointer()
                 .hover(|style| style.bg(brand::panel_raised()))
                 .text_color(theme.foreground)
-                .child("Finish update: restart sessions")
+                .child(t!("term.finish_update"))
                 .on_click(cx.listener(|this, _, _, cx| this.swap_host(cx)))
                 .into_any_element(),
         )
@@ -224,11 +224,12 @@ fn saved_as(file: &Path, session: &loomfox_core::usage::Session, listed: &[crate
 }
 
 /// How a session ended, in a tab's words: "exited with code 2", "finished".
-fn ended_words(session: &loomfox_core::usage::Session) -> String {
+/// How a session that won't resume ended, and what to do with its tab.
+fn ended_line(session: &loomfox_core::usage::Session) -> String {
     match session.exit_code {
-        Some(0) | None if session.exited => "finished".to_string(),
-        Some(code) => format!("exited with code {code}"),
-        None => "ended".to_string(),
+        Some(0) | None if session.exited => t!("term.session_finished").into_owned(),
+        Some(code) => t!("term.session_exited", code = code).into_owned(),
+        None => t!("term.session_ended").into_owned(),
     }
 }
 

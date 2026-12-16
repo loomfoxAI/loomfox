@@ -619,7 +619,7 @@ impl Shell {
             .child(div().flex_1().min_w_0().child(self.menu.search.clone()));
 
         let quick =
-            |id: &'static str, glyph: &'static [u8], tip: &'static str, kind: NewTabKind, cx: &mut Context<Shell>| {
+            |id: &'static str, glyph: &'static [u8], tip: SharedString, kind: NewTabKind, cx: &mut Context<Shell>| {
                 Tooltip::new(SharedString::from(format!("{id}-tip")), tip).trigger(
                     Button::new(id, "")
                         .variant(ButtonVariant::Ghost)
@@ -639,7 +639,7 @@ impl Shell {
             .border_b_1()
             .border_color(theme.border)
             .child(
-                Tooltip::new("menu-new-terminal-tip", "Terminal ⌘T").trigger(
+                Tooltip::new("menu-new-terminal-tip", t!("plus.terminal_tip")).trigger(
                     Button::new("menu-new-terminal", "")
                         .variant(ButtonVariant::Ghost)
                         .size(ButtonSize::Sm)
@@ -651,12 +651,12 @@ impl Shell {
                         })),
                 ),
             )
-            .child(quick("menu-browser", GLOBE, "Browser", NewTabKind::Browser, cx))
-            .child(quick("menu-new-file", FILE_TEXT, "Markdown file…", NewTabKind::Markdown, cx))
-            .child(quick("menu-mobile", SMARTPHONE, "Mobile (iOS Simulator)", NewTabKind::Mobile, cx))
+            .child(quick("menu-browser", GLOBE, t!("plus.browser").into(), NewTabKind::Browser, cx))
+            .child(quick("menu-new-file", FILE_TEXT, t!("plus.markdown_file").into(), NewTabKind::Markdown, cx))
+            .child(quick("menu-mobile", SMARTPHONE, t!("plus.mobile").into(), NewTabKind::Mobile, cx))
             .child(div().flex_1())
             .child(
-                Tooltip::new("menu-settings-tip", "Agent settings").trigger(
+                Tooltip::new("menu-settings-tip", t!("plus.agent_settings_tip")).trigger(
                     Button::new("menu-settings", "")
                         .variant(ButtonVariant::Ghost)
                         .size(ButtonSize::Sm)
@@ -725,7 +725,7 @@ impl Shell {
                     .flex()
                     .items_center()
                     .text_color(theme.muted_foreground)
-                    .child("Looking for agents…")
+                    .child(t!("plus.looking_for_agents"))
                     .into_any_element(),
             );
         } else if items.len() == 1 {
@@ -737,7 +737,7 @@ impl Shell {
                     .items_center()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child("No agents found on your PATH.")
+                    .child(t!("plus.no_agents"))
                     .into_any_element(),
             );
         }
@@ -783,7 +783,7 @@ impl Shell {
                         self.row_base("agent-settings-row", highlighted, theme)
                             .on_click(cx.listener(|this, _, _, cx| this.open_agent_settings(cx)))
                             .child(icon(SETTINGS).size(px(15.0)).text_color(theme.muted_foreground))
-                            .child(div().flex_1().text_color(theme.muted_foreground).child("Agent settings…"))
+                            .child(div().flex_1().text_color(theme.muted_foreground).child(t!("plus.agent_settings")))
                             .into_any_element(),
                     );
                 },
@@ -822,7 +822,7 @@ impl Shell {
                         .border_1()
                         .border_color(theme.muted_foreground),
                 )
-                .child(div().flex_1().child("Other agent CLIs"))
+                .child(div().flex_1().child(t!("plus.other_agent_clis")))
                 .child(icon(if open { CHEVRON_DOWN } else { CHEVRON_RIGHT }).size(px(14.0)).text_color(theme.muted_foreground))
                 .into_any_element(),
         ];
@@ -830,7 +830,7 @@ impl Shell {
             return rows;
         }
         for spec in missing {
-            let install = spec.install.clone().unwrap_or_else(|| format!("Put `{}` on your PATH", spec.command));
+            let install = spec.install.clone().unwrap_or_else(|| t!("plus.put_on_path", command = spec.command).into());
             let installable = catalog::install_method(&spec.id).is_some();
             let id = spec.id.clone();
             rows.push(
@@ -862,9 +862,9 @@ impl Shell {
                             )
                             .child(
                                 div().text_xs().text_color(theme.muted_foreground.opacity(0.7)).child(if installable {
-                                    "Install"
+                                    t!("plus.install")
                                 } else {
-                                    "Not installed"
+                                    t!("plus.not_installed")
                                 }),
                             ),
                     )
@@ -932,7 +932,7 @@ impl Shell {
                     let name = available.iter().find(|spec| &spec.id == id).map(|spec| spec.name.clone());
                     row.child(agent_mark(id, name.as_deref().unwrap_or(id), 18.0))
                         .child(div().flex_1().child(name.unwrap_or_default()))
-                        .child(div().text_xs().text_color(theme.muted_foreground).child("Start"))
+                        .child(div().text_xs().text_color(theme.muted_foreground).child(t!("plus.start")))
                 },
                 Item::File(file) => {
                     let file = &self.menu.files[*file];
@@ -967,12 +967,12 @@ impl Shell {
                 },
                 Item::Run(text) => row
                     .child(icon(TERMINAL).size(px(14.0)).text_color(brand::apricot()))
-                    .child(div().flex_1().min_w_0().truncate().child(format!("Run `{text}` in a new terminal"))),
+                    .child(div().flex_1().min_w_0().truncate().child(t!("plus.run_in_terminal", command = text))),
                 Item::Settings => row,
                 Item::Setup => row
                     .child(icon(SPARKLES).size(px(14.0)).text_color(brand::apricot()))
-                    .child(div().flex_1().child("Set up Loomfox…"))
-                    .child(div().text_xs().text_color(theme.muted_foreground).child("command line, skills")),
+                    .child(div().flex_1().child(t!("plus.set_up_loomfox")))
+                    .child(div().text_xs().text_color(theme.muted_foreground).child(t!("plus.set_up_line"))),
             };
             rows.push(row.into_any_element());
         }
@@ -1023,7 +1023,7 @@ impl Shell {
                 let name = crate::shell::molecules::foxes::display(profile, &fox);
                 let budget = budgets.iter().find(|bot| bot.id == fox).filter(|bot| bot.warns).and_then(|bot| bot.percent);
                 let hint = if Some(&fox) == here.as_ref() {
-                    Some(format!("this worktree · {open_here} open"))
+                    Some(t!("plus.this_worktree_open", count = open_here).into())
                 } else {
                     budget.map(|pct| format!("{pct}%"))
                 };
@@ -1047,7 +1047,7 @@ impl Shell {
                         this.menu.all_bots = true;
                         cx.notify();
                     }))
-                    .child(format!("All {total} bots…"))
+                    .child(t!("plus.all_bots", count = total))
                     .into_any_element(),
             );
         }
@@ -1060,12 +1060,12 @@ impl Shell {
             .justify_center()
             .child(icon(TERMINAL).size(px(14.0)).text_color(theme.muted_foreground))
             .into_any_element();
-        rows.push(choice(0, None, plain, format!("No bot, plain {spec_name}"), None, cx));
+        rows.push(choice(0, None, plain, t!("plus.no_bot_plain", agent = spec_name).into(), None, cx));
         div()
             .py(px(LIST_PADDING))
             .flex()
             .flex_col()
-            .child(div().px_3().pt_2().pb_1().text_sm().font_weight(FontWeight::MEDIUM).child(format!("{spec_name}, as a bot")))
+            .child(div().px_3().pt_2().pb_1().text_sm().font_weight(FontWeight::MEDIUM).child(t!("plus.as_a_bot", agent = spec_name)))
             .child(
                 div()
                     .flex()

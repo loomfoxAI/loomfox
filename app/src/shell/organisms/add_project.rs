@@ -77,8 +77,8 @@ impl CloneProgress {
     pub fn copying_line(&self) -> Option<String> {
         let percent = self.percent?;
         Some(match self.mb {
-            Some(mb) if mb >= 1.0 => format!("{percent}% · {} MB", mb.round() as u64),
-            Some(_) => format!("{percent}% · under 1 MB"),
+            Some(mb) if mb >= 1.0 => t!("add.copy_mb", percent = percent, mb = mb.round() as u64).into(),
+            Some(_) => t!("add.copy_under_mb", percent = percent).into(),
             None => format!("{percent}%"),
         })
     }
@@ -165,20 +165,20 @@ fn clone_url(typed: &str) -> String {
 /// The toast's second line for a linked folder: in Code mode a git repo's shell is open in it.
 fn linked_line(path: &Path, branch: Option<&str>, kind: ProjectKind, code: bool) -> String {
     let at = crate::shell::display_path(path);
-    let what = match (kind, branch) {
-        (ProjectKind::Code, Some(branch)) => format!("a git repo on {branch}"),
-        (ProjectKind::Code, None) => "a git repo".to_string(),
-        (ProjectKind::Folder, _) => "a folder, not a git repo".to_string(),
+    let what: String = match (kind, branch) {
+        (ProjectKind::Code, Some(branch)) => t!("add.git_repo_on", branch = branch).into(),
+        (ProjectKind::Code, None) => t!("add.git_repo").into(),
+        (ProjectKind::Folder, _) => t!("add.folder_not_git").into(),
     };
     if code && kind == ProjectKind::Code {
-        return format!("Linked at {at}, {what}. A shell is open in it.");
+        return t!("add.linked_shell_open", at = at, what = what).into();
     }
-    format!("Linked at {at}, {what}. Give it a lead bot or a task when you’re ready.")
+    t!("add.linked_give_lead", at = at, what = what).into()
 }
 
 /// "Alex’s company’s": the company's name as a possessive.
 fn possessive(name: &str) -> String {
-    if name.ends_with('s') { format!("{name}’") } else { format!("{name}’s") }
+    if name.ends_with('s') { t!("common.possessive_s", name = name).into() } else { t!("common.possessive", name = name).into() }
 }
 
 impl Shell {
@@ -273,7 +273,7 @@ impl Shell {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some(format!("Choose a folder to add to {company}").into()),
+            prompt: Some(String::from(t!("add.choose_folder", company = company)).into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = paths.await else { return };
@@ -293,7 +293,7 @@ impl Shell {
         let job = cx.background_executor().spawn(async move {
             let folder = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
             if let Some(taken) = project::linked_to(&company, &path) {
-                return (company, Err((folder, Some(taken.id), format!("It’s already the project {}.", taken.name))));
+                return (company, Err((folder, Some(taken.id), t!("add.already_project", name = taken.name).into())));
             }
             // A repository's top folder is code; a folder inside one, or any other, is a folder.
             let real = |dir: &Path| loomfox_core::platform::RealPath::real_path(dir).ok();
@@ -315,13 +315,13 @@ impl Shell {
             let (company, result) = job.await;
             let _ = this.update_in(cx, |this, window, cx| match result {
                 Ok((id, name, line)) => {
-                    this.project_added(company, id.clone(), format!("{name} added"), line, true, cx);
+                    this.project_added(company, id.clone(), t!("add.added", name = name).into(), line, true, cx);
                     if code {
                         this.land_on_project(&id, window, cx);
                     }
                 },
                 Err((folder, id, error)) => {
-                    let title = if id.is_some() { format!("{folder} is already here") } else { format!("{folder} wasn’t added") };
+                    let title = if id.is_some() { String::from(t!("add.already_here", folder = folder)) } else { String::from(t!("add.wasnt_added", folder = folder)) };
                     if let Some(id) = id.as_deref().filter(|_| code) {
                         this.land_on_project(id, window, cx);
                     }
@@ -373,7 +373,7 @@ impl Shell {
             Ok(()) => self.reload(cx),
             Err(error) => {
                 self.reload(cx);
-                self.show_add_toast(AddToast { seq: 0, company: toast.company, id: None, title: "Couldn’t undo".into(), line: error, undo: Vec::new(), ok: false }, cx);
+                self.show_add_toast(AddToast { seq: 0, company: toast.company, id: None, title: t!("add.couldnt_undo").into(), line: error, undo: Vec::new(), ok: false }, cx);
             },
         }
         cx.notify();
@@ -395,7 +395,7 @@ impl Shell {
         if let Some(id) = toast.id.clone().filter(|_| self.mode != crate::shell::CODE_MODE) {
             actions = actions.child(probed(
                 "add-toast-open",
-                Button::new("add-toast-open", "Open project").variant(ButtonVariant::Outline).on_click(cx.listener(move |this, _, _, cx| {
+                Button::new("add-toast-open", t!("add.open_project")).variant(ButtonVariant::Outline).on_click(cx.listener(move |this, _, _, cx| {
                     this.open_added(&id, cx);
                 })),
             ));
@@ -403,7 +403,7 @@ impl Shell {
         if !toast.undo.is_empty() {
             actions = actions.child(probed(
                 "add-toast-undo",
-                Button::new("add-toast-undo", "Undo").variant(ButtonVariant::Outline).on_click(cx.listener(|this, _, _, cx| this.undo_added(cx))),
+                Button::new("add-toast-undo", t!("common.undo")).variant(ButtonVariant::Outline).on_click(cx.listener(|this, _, _, cx| this.undo_added(cx))),
             ));
         }
         let mark = if toast.ok {
@@ -470,7 +470,7 @@ impl Shell {
         let typed = self.projects.add.clone_url.read(cx).text().to_string();
         let url = clone_url(&typed);
         let Some(base) = crate::shell::organisms::tasks::repo_name(&url) else {
-            self.projects.add.clone_error = Some("Paste the repo’s link, like github.com/owner/repo.".into());
+            self.projects.add.clone_error = Some(t!("add.paste_link").into());
             cx.notify();
             return;
         };
@@ -543,8 +543,8 @@ impl Shell {
                         this.projects.add.new_ids.insert((company.clone(), made.id.clone()));
                         // Closed while it ran: the toast says it's done.
                         if !shown {
-                            let line = "It’s cloned into the company’s projects folder. Give it a lead bot or a task when you’re ready.".to_string();
-                            this.show_add_toast(AddToast { seq: 0, company, id: Some(made.id), title: format!("{} added", made.name), line, undo: Vec::new(), ok: true }, cx);
+                            let line = t!("add.cloned_line").to_string();
+                            this.show_add_toast(AddToast { seq: 0, company, id: Some(made.id), title: t!("add.added", name = made.name).into(), line, undo: Vec::new(), ok: true }, cx);
                         }
                     },
                     Err(error) => {
@@ -552,7 +552,7 @@ impl Shell {
                         if error != git::CLONE_STOPPED {
                             add.clone_error = Some(error);
                             if !add.clone_open {
-                                let title = "The clone didn’t finish".to_string();
+                                let title = t!("add.clone_didnt_finish").to_string();
                                 this.show_add_toast(AddToast { seq: 0, company, id: None, title, line: this.projects.add.clone_error.clone().unwrap_or_default(), undo: Vec::new(), ok: false }, cx);
                             }
                         }
@@ -586,11 +586,11 @@ impl Shell {
         let run = add.clone.as_ref();
         let typed = add.clone_url.read(cx).text().to_string();
         let shown_url = run.map(|run| run.url.clone()).unwrap_or_else(|| clone_url(&typed));
-        let what = repo_path(&shown_url).unwrap_or_else(|| "a repo".into());
+        let what = repo_path(&shown_url).unwrap_or_else(|| t!("add.a_repo").into());
         let line = match run {
-            Some(run) if run.done.is_some() => format!("Cloned {what} into {} projects folder.", possessive(&company)),
-            Some(_) => format!("Cloning {what} into {} projects folder.", possessive(&company)),
-            None => format!("Paste a repo’s link. It’s cloned into {} projects folder.", possessive(&company)),
+            Some(run) if run.done.is_some() => String::from(t!("add.cloned_into", what = what, company = possessive(&company))),
+            Some(_) => String::from(t!("add.cloning_into", what = what, company = possessive(&company))),
+            None => String::from(t!("add.paste_cloned_into", company = possessive(&company))),
         };
         let running = run.is_some_and(|run| run.done.is_none());
         let field = div()
@@ -612,7 +612,7 @@ impl Shell {
             )
             .child(probed(
                 "clone-go",
-                Button::new("clone-go", "Clone").variant(ButtonVariant::Outline).disabled(running || typed.trim().is_empty()).on_click(
+                Button::new("clone-go", t!("add.clone")).variant(ButtonVariant::Outline).disabled(running || typed.trim().is_empty()).on_click(
                     cx.listener(|this, _, window, cx| this.start_clone(window, cx)),
                 ),
             ));
@@ -623,9 +623,9 @@ impl Shell {
             let found_line = seen.branch.clone();
             let copying_line = seen.copying_line();
             let steps = [
-                ("Found the repo".to_string(), seen.found, !seen.found, found_line),
-                ("Copying files".to_string(), seen.copied || linked, seen.found && !seen.copied && !linked, copying_line),
-                (format!("Link it as the project {}", run.name), linked, seen.copied && !linked, None),
+                (t!("add.found_repo"), seen.found, !seen.found, found_line),
+                (t!("add.copying_files"), seen.copied || linked, seen.found && !seen.copied && !linked, copying_line),
+                (t!("add.link_as_project", name = run.name), linked, seen.copied && !linked, None),
             ];
             let rows = steps.into_iter().enumerate().map(|(ix, (title, done, now, sub))| {
                 let mark = if done {
@@ -673,7 +673,7 @@ impl Shell {
                 let this = cx.entity().downgrade();
                 probed(
                     "clone-open",
-                    crate::shell::pages::onboarding::pill_button("clone-open", "Open project".into(), false, move |_, _, cx| {
+                    crate::shell::pages::onboarding::pill_button("clone-open", t!("add.open_project").into(), false, move |_, _, cx| {
                         let _ = this.update(cx, |this, cx| {
                             this.projects.add.clone = None;
                             this.open_added(&id, cx);
@@ -681,7 +681,7 @@ impl Shell {
                     }),
                 )
             },
-            None => probed("clone-open", Button::new("clone-open", "Open project").disabled(true)),
+            None => probed("clone-open", Button::new("clone-open", t!("add.open_project")).disabled(true)),
         };
         let footer = div()
             .w_full()
@@ -689,15 +689,15 @@ impl Shell {
             .flex()
             .items_center()
             .gap(px(12.0))
-            .child(div().flex_1().min_w_0().text_xs().text_color(theme.muted_foreground).child("It’s cloned into the company’s projects folder. Closing this keeps it going in the background."))
+            .child(div().flex_1().min_w_0().text_xs().text_color(theme.muted_foreground).child(t!("add.cloning_background")))
             .child(probed(
                 "clone-stop",
-                Button::new("clone-stop", "Stop").variant(ButtonVariant::Outline).disabled(!running).on_click(cx.listener(|this, _, _, cx| this.stop_clone(cx))),
+                Button::new("clone-stop", t!("add.stop")).variant(ButtonVariant::Outline).disabled(!running).on_click(cx.listener(|this, _, _, cx| this.stop_clone(cx))),
             ))
             .child(open);
         Dialog::new("clone-sheet", add.clone_open)
             .width(px(560.0))
-            .title("Clone from a git repo")
+            .title(t!("plus.clone_git_repo"))
             .description(line)
             .initial_focus(add.clone_url.read(cx).focus_handle(cx))
             .on_open_change(cx.listener(|this, open: &bool, _, cx| {
@@ -750,13 +750,13 @@ impl Shell {
         let Some((company, _)) = self.add_company() else { return };
         let name = self.projects.add.empty_name.read(cx).text().trim().to_string();
         if name.is_empty() {
-            self.projects.add.empty_error = Some("Name the project.".into());
+            self.projects.add.empty_error = Some(t!("add.name_the_project").into());
             cx.notify();
             return;
         }
         let channel = self.projects.add.empty_channel.then(|| loomfox_core::channel::clean_name(&name)).filter(|channel| !channel.is_empty());
         if let Some(taken) = channel.as_ref().filter(|channel| loomfox_core::channel::get(&company, channel).is_some()) {
-            self.projects.add.empty_error = Some(format!("There is already a #{taken}. Untick the channel, or name the project differently."));
+            self.projects.add.empty_error = Some(t!("add.channel_taken", channel = taken).into());
             cx.notify();
             return;
         }
@@ -769,8 +769,8 @@ impl Shell {
             async move {
                 let new = NewProject { name, kind: ProjectKind::Code, source: Source::Init, lead: None, trust_hooks: false };
                 let made = project::create_project(&company, &new, &mut |_| {})?;
-                let mut said = vec![format!("A new git repo at projects/{}", made.id)];
-                let mut problems = Vec::new();
+                let mut said = vec![String::from(t!("add.made_repo_at", id = made.id))];
+                let mut problems: Vec<String> = Vec::new();
                 if let Some(channel) = channel {
                     let new = loomfox_core::channel::NewChannel { name: channel, project: Some(made.id.clone()), ..Default::default() };
                     match loomfox_core::channel::create(&company, &new) {
@@ -781,20 +781,20 @@ impl Shell {
                             {
                                 eprintln!("loomfox: {error}");
                             }
-                            said.push(format!("with #{}", made_channel.name));
+                            said.push(t!("add.with_channel", channel = made_channel.name).into());
                         },
-                        Err(error) => problems.push(format!("The channel wasn’t made: {error}")),
+                        Err(error) => problems.push(t!("add.channel_not_made", error = error).into()),
                     }
                 }
                 if github && let Some(repo) = made.repo() {
                     match loomfox_core::github::create_private(&made.id, &repo) {
-                        Ok(_) => said.push("and a private repo on GitHub".into()),
-                        Err(error) => problems.push(format!("It isn’t on GitHub: {error}")),
+                        Ok(_) => said.push(t!("add.and_private_github").into()),
+                        Err(error) => problems.push(t!("add.not_on_github", error = error).into()),
                     }
                 }
                 let mut line = format!("{}.", said.join(", "));
                 if problems.is_empty() {
-                    line.push_str(" Nothing runs until you give it a task.");
+                    line.push_str(&t!("add.nothing_runs_sentence"));
                 } else {
                     line.push(' ');
                     line.push_str(&problems.join(" "));
@@ -809,7 +809,7 @@ impl Shell {
                 match result {
                     Ok((id, name, line)) => {
                         this.projects.add.empty_open = false;
-                        this.project_added(company, id, format!("{name} added"), line, false, cx);
+                        this.project_added(company, id, t!("add.added", name = name).into(), line, false, cx);
                     },
                     Err(error) => this.projects.add.empty_error = Some(error),
                 }
@@ -828,7 +828,7 @@ impl Shell {
         let id = company.map(|company| project::next_id(&company.path, &shown)).unwrap_or_default();
         let channel = loomfox_core::channel::clean_name(&shown);
         let section = || div().py(px(12.0)).border_t_1().border_color(theme.border);
-        let check_row = |id: &'static str, on: bool, title: String, line: &'static str, toggle: fn(&mut Shell)| {
+        let check_row = |id: &'static str, on: bool, title: String, line: std::borrow::Cow<'static, str>, toggle: fn(&mut Shell)| {
             probed(
                 id,
                 div()
@@ -861,23 +861,23 @@ impl Shell {
                     .flex_col()
                     .gap(px(6.0))
                     .pb(px(12.0))
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Name"))
+                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(t!("add.name")))
                     .child(name_field)
-                    .child(div().text_xs().text_color(theme.muted_foreground).child(format!("Its folder is projects/{id} in the company."))),
+                    .child(div().text_xs().text_color(theme.muted_foreground).child(t!("add.folder_is", id = id))),
             )
             .child(section().child(check_row(
                 "empty-sheet-channel",
                 add.empty_channel,
-                if channel.is_empty() { "Make a channel".into() } else { format!("Make a channel, #{channel}") },
-                "Posts with no @-mention go to every bot in it.",
+                if channel.is_empty() { t!("add.make_channel").into() } else { t!("add.make_channel_named", channel = channel).into() },
+                t!("add.channel_help"),
                 |this| this.projects.add.empty_channel = !this.projects.add.empty_channel,
             )))
             .when(add.github_ready, |this| {
                 this.child(section().child(check_row(
                     "empty-sheet-github",
                     add.empty_github,
-                    "Also make it on GitHub".into(),
-                    "A private repo under your account; push when you’re ready.",
+                    t!("add.also_github").into(),
+                    t!("add.github_help"),
                     |this| this.projects.add.empty_github = !this.projects.add.empty_github,
                 )))
             })
@@ -887,10 +887,10 @@ impl Shell {
             .flex()
             .items_center()
             .gap(px(8.0))
-            .child(div().flex_1().min_w_0().text_xs().text_color(theme.muted_foreground).child("Nothing runs until you give it a task."))
+            .child(div().flex_1().min_w_0().text_xs().text_color(theme.muted_foreground).child(t!("add.nothing_runs")))
             .child(probed(
                 "empty-sheet-cancel",
-                Button::new("empty-sheet-cancel", "Cancel").variant(ButtonVariant::Outline).on_click(cx.listener(|this, _, _, cx| {
+                Button::new("empty-sheet-cancel", t!("common.cancel")).variant(ButtonVariant::Outline).on_click(cx.listener(|this, _, _, cx| {
                     this.projects.add.empty_open = false;
                     cx.notify();
                 })),
@@ -901,7 +901,7 @@ impl Shell {
                     "empty-sheet-make",
                     crate::shell::pages::onboarding::pill_button(
                         "empty-sheet-make",
-                        if add.empty_busy { "Making…" } else { "Make project" }.to_string(),
+                        if add.empty_busy { t!("add.making") } else { t!("add.make_project") }.to_string(),
                         false,
                         move |_, window, cx| {
                             let _ = this.update(cx, |this, cx| this.make_empty_project(window, cx));
@@ -911,8 +911,8 @@ impl Shell {
             });
         Dialog::new("empty-sheet", add.empty_open)
             .width(px(560.0))
-            .title("New empty project")
-            .description(format!("An empty git repo in {company_name}, ready for its first task. Bots pick up work from the project’s tasks."))
+            .title(t!("plus.new_empty_project"))
+            .description(t!("add.empty_description", company = company_name))
             .initial_focus(add.empty_name.read(cx).focus_handle(cx))
             .on_open_change(cx.listener(|this, open: &bool, _, cx| {
                 if !*open {

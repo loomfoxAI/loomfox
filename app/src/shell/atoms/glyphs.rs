@@ -112,6 +112,28 @@ impl Glyph {
         }
     }
 
+    /// [`Glyph::word`] in the app's language, for what the user reads (`word` stays the English
+    /// name the code compares against).
+    pub(crate) fn label(self) -> gpui::SharedString {
+        let key = match self {
+            Glyph::Queued => "session.state.queued",
+            Glyph::Working => "session.state.working",
+            Glyph::Monitoring => "session.state.monitoring",
+            Glyph::NoUpdate => "session.state.no_update",
+            Glyph::AfterRestart => "session.state.after_restart",
+            Glyph::NeedsYou => "session.state.needs_you",
+            Glyph::Stopped => "session.state.stopped",
+            Glyph::Interrupted => "session.state.interrupted",
+            Glyph::Failed => "session.state.failed",
+            Glyph::Review => "session.state.review",
+            Glyph::Done => "session.state.done",
+            Glyph::WaitingOn => "session.state.waiting_on",
+            Glyph::Paused => "session.state.paused",
+            Glyph::Idle => "session.state.idle",
+        };
+        t!(key).into()
+    }
+
     /// Nothing happens and nothing is wrong: grey shape, muted words.
     pub(crate) fn quiet(self) -> bool {
         matches!(self, Glyph::Queued | Glyph::NoUpdate | Glyph::AfterRestart | Glyph::WaitingOn | Glyph::Paused | Glyph::Idle)

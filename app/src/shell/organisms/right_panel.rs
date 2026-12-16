@@ -23,7 +23,7 @@ use crate::ui::scroll_area::ScrollArea;
 use crate::ui::tooltip::Tooltip;
 
 /// The tabs: icon and name.
-const TABS: [(&[u8], &str); 4] = [(FILE, "Files"), (LAYOUT_GRID, "Agents"), (GIT_BRANCH, "Source control"), (LIST_CHECKS, "Checks")];
+const TABS: [(&[u8], &str); 4] = [(FILE, "panel.files"), (LAYOUT_GRID, "panel.agents"), (GIT_BRANCH, "panel.source_control"), (LIST_CHECKS, "panel.checks")];
 
 /// The section headings' warm white, and the cards' border.
 fn heading() -> Hsla {
@@ -62,7 +62,7 @@ fn help(text: String, theme: &Theme) -> Div {
 }
 
 /// The panel's main action: a light pill, as the board's primary button.
-fn light_pill(id: &'static str, label: &'static str, disabled: bool, theme: &Theme) -> gpui::Stateful<Div> {
+fn light_pill(id: &'static str, label: SharedString, disabled: bool, theme: &Theme) -> gpui::Stateful<Div> {
     div()
         .id(id)
         .h(px(40.0))
@@ -91,7 +91,7 @@ impl Shell {
         }
         let tabs = TABS.iter().enumerate().map(|(ix, (glyph, label))| {
             let selected = ix == self.right_tab;
-            Tooltip::new(("right-tab-tip", ix), *label).trigger(
+            Tooltip::new(("right-tab-tip", ix), t!(*label)).trigger(
                 div()
                     .id(("right-tab", ix))
                     .h_full()
@@ -135,7 +135,7 @@ impl Shell {
             .flex()
             .flex_col()
             .child(
-                section_head("Files", None, theme).child(
+                section_head(&t!("panel.files"), None, theme).child(
                     div()
                         .id("files-search")
                         .cursor_pointer()
@@ -147,7 +147,7 @@ impl Shell {
             )
             .child(div().flex_1().min_h_0().flex().flex_col().child(self.files_body(cx)))
             .when_some(folder, |this, folder| {
-                this.child(help(format!("{folder}, the whole company folder. Click a file to open it in a tab."), theme).px_4().pb_3())
+                this.child(help(t!("panel.files_help", folder = folder).into(), theme).px_4().pb_3())
             })
             .into_any_element()
     }
@@ -205,27 +205,27 @@ impl Shell {
         let sessions = needs.len() + running.len();
         let bots = needs.iter().chain(&running).filter_map(|run| run.fox.clone()).collect::<std::collections::HashSet<_>>().len();
         let right = (sessions > 0).then(|| {
-            let bots = if bots == 1 { "1 bot".to_string() } else { format!("{bots} bots") };
-            format!("{sessions} session{} · {bots}", if sessions == 1 { "" } else { "s" })
+            let bots = crate::i18n::count(bots, "panel.bots");
+            format!("{} · {bots}", crate::i18n::count(sessions, "panel.sessions"))
         });
         let mut body: Vec<AnyElement> = Vec::new();
         if !needs.is_empty() {
-            body.push(group_name("Needs you".into(), theme).into_any_element());
+            body.push(group_name(t!("session.state.needs_you").into(), theme).into_any_element());
             body.extend(needs.iter().enumerate().map(|(ix, run)| self.run_card(ix, run, true, theme, cx)));
         }
         if !running.is_empty() {
-            body.push(group_name("Running".into(), theme).into_any_element());
+            body.push(group_name(t!("panel.running").into(), theme).into_any_element());
             body.extend(running.iter().enumerate().map(|(ix, run)| self.run_card(100 + ix, run, false, theme, cx)));
         }
         if sessions == 0 {
-            body.push(group_name("No agents running".into(), theme).into_any_element());
+            body.push(group_name(t!("panel.no_agents_running").into(), theme).into_any_element());
         }
-        body.push(help("Open another session from + on the tab bar. A bot can run several at once.".into(), theme).into_any_element());
+        body.push(help(t!("panel.no_agents_help").into(), theme).into_any_element());
         div()
             .size_full()
             .flex()
             .flex_col()
-            .child(section_head("Agents", right, theme))
+            .child(section_head(&t!("panel.agents"), right, theme))
             .child(ScrollArea::new("agents-scroll").flex_1().min_h_0().child(div().px_3().pb_4().flex().flex_col().gap(px(8.0)).children(body)))
             .into_any_element()
     }
@@ -281,11 +281,11 @@ impl Shell {
                             .gap(px(6.0))
                             .when(needs, |this| {
                                 let run = open.clone();
-                                this.child(pill(("agents-answer", ix), "Answer").on_click(cx.listener(move |this, _, window, cx| this.open_run(&run, window, cx))))
+                                this.child(pill(("agents-answer", ix), t!("panel.answer")).on_click(cx.listener(move |this, _, window, cx| this.open_run(&run, window, cx))))
                             })
                             .child({
                                 let run = open.clone();
-                                pill(("agents-open", ix), "Open").on_click(cx.listener(move |this, _, window, cx| this.open_run(&run, window, cx)))
+                                pill(("agents-open", ix), t!("common.open")).on_click(cx.listener(move |this, _, window, cx| this.open_run(&run, window, cx)))
                             }),
                     ),
             )
@@ -320,7 +320,7 @@ impl Shell {
 
     fn source_control_tab(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let Some(row) = self.selected_row().cloned() else {
-            return help("Select a worktree to see its changes.".into(), theme).p_4().into_any_element();
+            return help(t!("panel.select_for_changes").into(), theme).p_4().into_any_element();
         };
         let path = row.path.clone();
         let work = self.right.work.get(&path).cloned().unwrap_or_default();
@@ -332,13 +332,13 @@ impl Shell {
         });
         let ahead = work.ahead.unwrap_or(0);
         let ahead_line = if is_main {
-            "your own checkout".to_string()
+            t!("panel.own_checkout").to_string()
         } else if work.base.is_empty() {
             "…".to_string()
         } else if ahead == 0 {
-            format!("even with {}", work.base)
+            t!("panel.even_with", base = work.base).into()
         } else {
-            format!("{ahead} commit{} ahead of {}", if ahead == 1 { "" } else { "s" }, work.base)
+            crate::i18n::count(ahead, "panel.commits_ahead").replace("%{base}", &work.base)
         };
         let branch = div()
             .flex()
@@ -365,7 +365,7 @@ impl Shell {
             .flex_col()
             .gap(px(8.0))
             .child(card(theme).child(branch))
-            .child(div().px_1().pt_1().text_size(px(12.0)).text_color(theme.muted_foreground).child("Commit message"))
+            .child(div().px_1().pt_1().text_size(px(12.0)).text_color(theme.muted_foreground).child(t!("panel.commit_message")))
             .child(self.right.commit_message.clone())
             .child(
                 div()
@@ -373,7 +373,7 @@ impl Shell {
                     .gap(px(6.0))
                     .child(
                         div().flex_1().child(
-                            light_pill("sc-commit", if busy { "Committing…" } else { "Commit" }, busy || changes.is_empty(), theme)
+                            light_pill("sc-commit", if busy { t!("panel.committing").into() } else { t!("panel.commit").into() }, busy || changes.is_empty(), theme)
                                 .when(!(busy || changes.is_empty()), |this| {
                                     this.on_click(cx.listener(move |this, _, _, cx| this.commit_work(commit_path.clone(), cx)))
                                 }),
@@ -382,7 +382,7 @@ impl Shell {
                     .when_some(bot.clone().filter(|_| row.task.is_some()), |this, bot| {
                         this.child(
                             div().flex_1().child(
-                                Button::new("sc-ask", format!("Ask {bot} to commit"))
+                                Button::new("sc-ask", t!("panel.ask_bot_commit", bot = bot))
                                     .variant(ButtonVariant::Outline)
                                     .rounded_full()
                                     .full_width()
@@ -395,7 +395,7 @@ impl Shell {
                                         } else {
                                             format!("Please commit your work with the message: {typed}")
                                         };
-                                        this.post_to_task(&ask_path, text, "Asked.", cx);
+                                        this.post_to_task(&ask_path, text, &t!("panel.asked"), cx);
                                     })),
                             ),
                         )
@@ -403,9 +403,9 @@ impl Shell {
             )
             .when_some(self.right.error.clone(), |this, error| this.child(help(error, theme).text_color(brand::apricot())))
             .when_some(self.right.notice.clone(), |this, notice| this.child(help(notice, theme)))
-            .child(group_name(format!("Changes · {}", changes.len()), theme));
+            .child(group_name(t!("panel.changes_count", count = changes.len()).into(), theme));
         if changes.is_empty() {
-            body = body.child(help("Nothing uncommitted.".into(), theme));
+            body = body.child(help(t!("panel.nothing_uncommitted").into(), theme));
         }
         let shown_file = self.active_tab().and_then(|tab| match &tab.tab {
             crate::tabs::Tab::Diff(view) => view.read(cx).files().first().map(|_| view.read(cx).title()),
@@ -441,7 +441,7 @@ impl Shell {
         if !is_main {
             // An empty base is a reading still on its way: no branch is named until it lands.
             let base = (!work.base.is_empty()).then(|| loomfox_core::task::merge_target(&work.base).to_string());
-            let into = base.as_ref().map(|base| format!("Into {base}"));
+            let into = base.as_ref().map(|base| t!("panel.into_base", base = base).to_string());
             let (pr_path, merge_path) = (path.clone(), path.clone());
             let pr = self.tasks.prs.get(&path).map(|pr| pr.summary());
             body = body
@@ -453,7 +453,7 @@ impl Shell {
                         .when(row.task.is_some(), |this| {
                             this.child(
                                 div().flex_1().child(
-                                    Button::new("sc-pr", if pr.is_some() { "Pull request" } else { "Open pull request" })
+                                    Button::new("sc-pr", if pr.is_some() { t!("panel.pull_request") } else { t!("panel.open_pull_request") })
                                         .variant(ButtonVariant::Outline)
                                         .rounded_full()
                                         .full_width()
@@ -466,7 +466,7 @@ impl Shell {
                         .when(row.task.is_some(), |this| {
                             this.child(
                                 div().flex_1().child(
-                                    Button::new("sc-merge", "Merge")
+                                    Button::new("sc-merge", t!("panel.merge"))
                                         .variant(ButtonVariant::Outline)
                                         .rounded_full()
                                         .full_width()
@@ -478,8 +478,8 @@ impl Shell {
                 )
                 .when_some(pr, |this, pr| this.child(help(pr, theme)))
                 .child(help(match &base {
-                    Some(base) => format!("Merging moves the work into repo/ on {base}. The worktree can then be removed."),
-                    None => "Merging moves the work into repo/ on its base branch. The worktree can then be removed.".into(),
+                    Some(base) => t!("panel.merge_help_base", base = base).into(),
+                    None => t!("panel.merge_help").into(),
                 }, theme));
         }
         let right = totals.map(|(added, removed)| format!("+{added} −{removed}"));
@@ -487,7 +487,7 @@ impl Shell {
             .size_full()
             .flex()
             .flex_col()
-            .child(section_head("Source control", right, theme))
+            .child(section_head(&t!("panel.source_control"), right, theme))
             .child(ScrollArea::new("sc-scroll").flex_1().min_h_0().child(body))
             .into_any_element()
     }
@@ -496,7 +496,7 @@ impl Shell {
 
     fn checks_tab(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let Some(row) = self.selected_row().cloned() else {
-            return help("Select a worktree to see its checks.".into(), theme).p_4().into_any_element();
+            return help(t!("panel.select_for_checks").into(), theme).p_4().into_any_element();
         };
         let path: PathBuf = row.path.clone();
         let configured = self.configured_checks(&path);
@@ -504,13 +504,13 @@ impl Shell {
         let state_of = |name: &str| states.iter().find(|(check, _)| check.name == name).map(|(_, state)| state.clone());
         let passed = states.iter().filter(|(_, state)| matches!(state, CheckState::Done(outcome) if outcome.passed)).count();
         let ran = states.iter().any(|(_, state)| matches!(state, CheckState::Done(_)));
-        let right = (ran && !configured.is_empty()).then(|| format!("{passed} of {} passed", configured.len()));
+        let right = (ran && !configured.is_empty()).then(|| t!("panel.checks_passed", passed = passed, total = configured.len()).into());
         let running = states.iter().any(|(_, state)| *state == CheckState::Running);
         let mut body = div().px_3().pb_4().flex().flex_col().gap(px(8.0));
         if configured.is_empty() {
             body = body
-                .child(group_name("No checks yet".into(), theme))
-                .child(help("Name the commands that check this project under [checks] in its project.toml, such as tests = \"pnpm test\".".into(), theme));
+                .child(group_name(t!("panel.no_checks").into(), theme))
+                .child(help(t!("panel.no_checks_help").into(), theme));
         }
         for (ix, check) in configured.iter().enumerate() {
             let state = state_of(&check.name);
@@ -523,7 +523,7 @@ impl Shell {
                     let (glyph, word) = check_glyph(state);
                     crate::shell::molecules::task_state::glyph_badge(glyph, word, format!("check-{ix}"), theme, cx)
                 },
-                None => crate::shell::molecules::task_state::glyph_badge(Glyph::Queued, "Not run", format!("check-{ix}"), theme, cx),
+                None => crate::shell::molecules::task_state::glyph_badge(Glyph::Queued, t!("panel.not_run"), format!("check-{ix}"), theme, cx),
             };
             body = body.child(
                 card(theme).flex().items_center().gap(px(10.0)).child(
@@ -546,17 +546,17 @@ impl Shell {
             body = body
                 .child(
                     div().pt_1().flex().child(
-                        pill("checks-run", if running { "Running…" } else if ran { "Run again" } else { "Run checks" })
+                        pill("checks-run", if running { t!("panel.running_dots") } else if ran { t!("panel.run_again") } else { t!("panel.run_checks") })
                             .disabled(running)
                             .on_click(cx.listener(move |this, _, _, cx| this.maybe_run_checks(&run_path, true, cx))),
                     ),
                 )
-                .child(group_name("Run on every change".into(), theme))
+                .child(group_name(t!("panel.run_every_change").into(), theme))
                 .child(help(
                     if trusted {
-                        "Set in project.toml under [checks]. They run again whenever the changes do.".to_string()
+                        t!("panel.checks_set_trusted").to_string()
                     } else {
-                        "Set in project.toml under [checks]. This repository isn't trusted, so they run only when you ask.".to_string()
+                        t!("panel.checks_set_untrusted").to_string()
                     },
                     theme,
                 ));
@@ -565,7 +565,7 @@ impl Shell {
             .size_full()
             .flex()
             .flex_col()
-            .child(section_head("Checks", right, theme))
+            .child(section_head(&t!("panel.checks"), right, theme))
             .child(ScrollArea::new("checks-scroll").flex_1().min_h_0().child(body))
             .into_any_element()
     }

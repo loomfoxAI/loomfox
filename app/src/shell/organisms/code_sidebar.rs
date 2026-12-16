@@ -92,33 +92,33 @@ pub(in crate::shell) fn session_face(
     now: u64,
 ) -> (Glyph, String) {
     match exit {
-        Some(Some(0)) => return (Glyph::Done, Glyph::Done.word().into()),
-        Some(Some(code)) => return (Glyph::Failed, format!("Failed: exit {code}")),
-        Some(None) => return (Glyph::Interrupted, Glyph::Interrupted.word().into()),
+        Some(Some(0)) => return (Glyph::Done, Glyph::Done.label().into()),
+        Some(Some(code)) => return (Glyph::Failed, t!("session.face.failed_exit", code = code).into()),
+        Some(None) => return (Glyph::Interrupted, Glyph::Interrupted.label().into()),
         None => {},
     }
     if paused {
-        return (Glyph::Paused, Glyph::Paused.word().into());
+        return (Glyph::Paused, Glyph::Paused.label().into());
     }
     // A session at its prompt is just idle (a bot's "Idle · no task" is about the bot).
     if let Some(TaskState::Idle) = state {
-        return (Glyph::Idle, Glyph::Idle.word().into());
+        return (Glyph::Idle, Glyph::Idle.label().into());
     }
     if let Some(state) = state {
-        return (Glyph::of(state), state.face(now).label);
+        return (Glyph::of(state), crate::i18n::state_line(state, now));
     }
     match status {
-        SessionStatus::Working => (Glyph::Working, Glyph::Working.word().into()),
+        SessionStatus::Working => (Glyph::Working, Glyph::Working.label().into()),
         SessionStatus::NeedsYou => match question.filter(|question| !question.is_empty()) {
-            Some(question) => (Glyph::NeedsYou, format!("Needs you: {question}")),
-            None => (Glyph::NeedsYou, Glyph::NeedsYou.word().into()),
+            Some(question) => (Glyph::NeedsYou, crate::i18n::needs_you(question)),
+            None => (Glyph::NeedsYou, Glyph::NeedsYou.label().into()),
         },
         SessionStatus::Failed => match failed_code {
-            Some(code) => (Glyph::Failed, format!("Failed: exit {code}")),
-            None => (Glyph::Failed, Glyph::Failed.word().into()),
+            Some(code) => (Glyph::Failed, t!("session.face.failed_exit", code = code).into()),
+            None => (Glyph::Failed, Glyph::Failed.label().into()),
         },
-        SessionStatus::Ready => (Glyph::Done, Glyph::Done.word().into()),
-        SessionStatus::Idle => (Glyph::Idle, Glyph::Idle.word().into()),
+        SessionStatus::Ready => (Glyph::Done, Glyph::Done.label().into()),
+        SessionStatus::Idle => (Glyph::Idle, Glyph::Idle.label().into()),
     }
 }
 
@@ -222,7 +222,7 @@ pub(in crate::shell) fn roll_up(glyphs: impl IntoIterator<Item = Glyph>) -> Vec<
 
 /// "1 project", "8 projects".
 pub(in crate::shell) fn project_count(n: usize) -> String {
-    if n == 1 { "1 project".into() } else { format!("{n} projects") }
+    if n == 1 { t!("sidebar.project_count_one").into() } else { t!("sidebar.project_count_other", count = n).into() }
 }
 
 /// A hover-only square button for a row (its "⋯" or "+").
@@ -467,7 +467,7 @@ impl Shell {
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .child(div().text_color(theme.foreground).child("No projects yet"))
+                        .child(div().text_color(theme.foreground).child(t!("sidebar.no_projects")))
                         .child(self.first_project_actions("sidebar", cx))
                         .into_any_element(),
                 );
@@ -567,7 +567,7 @@ impl Shell {
                 .cursor_pointer()
                 .hover(|style| style.bg(hover_bg()))
                 .child(icon(CHEVRON_DOWN).size(px(14.0)).text_color(theme.muted_foreground))
-                .child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).text_color(theme.foreground).child("Projects")),
+                .child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).text_color(theme.foreground).child(t!("sidebar.projects"))),
         );
         let add = self.add_project_menu(
             probed(
@@ -600,10 +600,10 @@ impl Shell {
                 this.projects.options_open = *open;
                 cx.notify();
             }))
-            .item(MenuItem::new("Collapse all projects").icon_svg(CHEVRONS_UP_DOWN).on_select(
+            .item(MenuItem::new(t!("sidebar.collapse_all_projects")).icon_svg(CHEVRONS_UP_DOWN).on_select(
                 cx.listener(|this, _, _, cx| this.collapse_left_projects(None, cx)),
             ))
-            .item(MenuItem::new("Show hidden projects").icon_svg(EYE).checked(ui.show_hidden).on_select(
+            .item(MenuItem::new(t!("sidebar.show_hidden_projects")).icon_svg(EYE).checked(ui.show_hidden).on_select(
                 cx.listener(|this, _, _, cx| this.update_company_ui(|ui| ui.show_hidden = !ui.show_hidden, cx)),
             ))
             .into_any_element()
@@ -795,20 +795,20 @@ impl Shell {
                 this.projects.group_menu = open.then_some(group);
                 cx.notify();
             }))
-            .item(MenuItem::new("Rename").icon_svg(PENCIL).on_select(cx.listener(move |this, _, window, cx| {
+            .item(MenuItem::new(t!("common.rename")).icon_svg(PENCIL).on_select(cx.listener(move |this, _, window, cx| {
                 close(this);
                 this.start_group_edit(group, window, cx);
             })))
-            .item(MenuItem::new("Add a project…").icon_svg(PLUS).on_select(cx.listener(move |this, _, window, cx| {
+            .item(MenuItem::new(t!("sidebar.add_a_project")).icon_svg(PLUS).on_select(cx.listener(move |this, _, window, cx| {
                 close(this);
                 this.open_empty_project(Some(group), window, cx);
             })))
-            .item(MenuItem::new("Collapse all").icon_svg(CHEVRONS_UP_DOWN).on_select(cx.listener(move |this, _, _, cx| {
+            .item(MenuItem::new(t!("sidebar.collapse_all")).icon_svg(CHEVRONS_UP_DOWN).on_select(cx.listener(move |this, _, _, cx| {
                 close(this);
                 this.collapse_left_projects(Some(group), cx);
             })))
             .separator()
-            .item(MenuItem::new("Ungroup").icon_svg(LAYERS).on_select(cx.listener(move |this, _, _, cx| {
+            .item(MenuItem::new(t!("sidebar.ungroup")).icon_svg(LAYERS).on_select(cx.listener(move |this, _, _, cx| {
                 close(this);
                 this.update_company_ui(move |ui| ui.ungroup(group), cx);
             })))
@@ -838,7 +838,7 @@ impl Shell {
         let progress = form.progress.as_deref().and_then(clone_progress);
         let (phase, percent, total) = match &progress {
             Some(progress) => (progress.phase.clone(), progress.percent, progress.total),
-            None => ("Starting the clone".to_string(), None, None),
+            None => (t!("sidebar.starting_clone").to_string(), None, None),
         };
         let row = div()
             .flex()
@@ -977,7 +977,7 @@ impl Shell {
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(brand::success())
-                            .child("New"),
+                            .child(t!("sidebar.new_chip")),
                     ))
                 })
                 // The counts give way to the row's buttons on hover.
@@ -1010,7 +1010,7 @@ impl Shell {
         let ui = self.company_ui();
         let in_group = ui.group_of(&id);
         let close = |this: &mut Shell| this.projects.menu = None;
-        let mut move_to = Submenu::new("Move to group").icon_svg(ARROW_RIGHT).width(px(188.0));
+        let mut move_to = Submenu::new(t!("sidebar.move_to_group")).icon_svg(ARROW_RIGHT).width(px(188.0));
         for (group_ix, group) in ui.groups.iter().enumerate() {
             let id = id.clone();
             move_to = move_to.item(MenuItem::new(group.name.clone()).checked(in_group == Some(group_ix)).on_select(cx.listener(
@@ -1022,7 +1022,7 @@ impl Shell {
             )));
         }
         move_to = move_to
-            .item(MenuItem::new("No group").checked(in_group.is_none()).on_select(cx.listener({
+            .item(MenuItem::new(t!("sidebar.no_group")).checked(in_group.is_none()).on_select(cx.listener({
                 let id = id.clone();
                 move |this, _, _, cx| {
                     close(this);
@@ -1031,7 +1031,7 @@ impl Shell {
                 }
             })))
             .separator()
-            .item(MenuItem::new("New group…").icon_svg(PLUS).on_select(cx.listener({
+            .item(MenuItem::new(t!("sidebar.new_group_dots")).icon_svg(PLUS).on_select(cx.listener({
                 let (id, name) = (id.clone(), project.name.clone());
                 move |this, _, window, cx| {
                     close(this);
@@ -1051,23 +1051,23 @@ impl Shell {
                 this.projects.menu = open.then_some(ix);
                 cx.notify();
             }))
-            .item(MenuItem::new("Project settings").icon_svg(SETTINGS).on_select(cx.listener(move |this, _, window, cx| {
+            .item(MenuItem::new(t!("sidebar.project_settings")).icon_svg(SETTINGS).on_select(cx.listener(move |this, _, window, cx| {
                 close(this);
                 this.open_project_settings(ix, window, cx);
             })))
-            .item(MenuItem::new("Change icon").icon_svg(IMAGE).on_select(cx.listener(move |this, _, window, cx| {
+            .item(MenuItem::new(t!("sidebar.change_icon")).icon_svg(IMAGE).on_select(cx.listener(move |this, _, window, cx| {
                 close(this);
                 this.open_project_settings(ix, window, cx);
             })))
             .submenu(move_to)
-            .item(MenuItem::new(if hidden { "Show in sidebar" } else { "Hide from sidebar" }).icon_svg(if hidden { EYE } else { EYE_OFF }).on_select(
+            .item(MenuItem::new(if hidden { t!("sidebar.show_in_sidebar") } else { t!("sidebar.hide_from_sidebar") }).icon_svg(if hidden { EYE } else { EYE_OFF }).on_select(
                 cx.listener(move |this, _, _, cx| {
                     close(this);
                     this.set_project_hidden(ix, !hidden, cx);
                 }),
             ))
             .separator()
-            .item(MenuItem::new("Remove project…").icon_svg(TRASH_2).destructive(true).on_select(cx.listener(
+            .item(MenuItem::new(t!("sidebar.remove_project")).icon_svg(TRASH_2).destructive(true).on_select(cx.listener(
                 move |this, _, window, cx| {
                     close(this);
                     this.open_remove_project(ix, window, cx);
@@ -1116,7 +1116,7 @@ impl Shell {
                             .hover(|style| style.bg(hover_bg()).text_color(theme.foreground))
                             .on_click(cx.listener(move |this, _, window, cx| this.open_new_task(ix, window, cx)))
                             .child(icon(PLUS).size(px(14.0)).text_color(theme.muted_foreground))
-                            .child("New worktree"),
+                            .child(t!("sidebar.new_worktree")),
                     )
                     .into_any_element(),
                 ),
@@ -1140,7 +1140,7 @@ impl Shell {
         // A main checkout on a detached HEAD reads as its commit.
         let detached = self.current_company().and_then(|company| company.projects.get(row.project)?.detached.clone());
         let branch = match detached {
-            Some(sha) => format!("detached at {sha}"),
+            Some(sha) => t!("sidebar.detached_at", sha = sha).into(),
             None => self.git.get(&path).and_then(|status| status.branch.clone()).unwrap_or_else(|| row.label.clone()),
         };
         row_probe(
@@ -1162,7 +1162,7 @@ impl Shell {
                     this.open_left(path.clone(), None, window, cx)
                 }))
                 .child(self.user_avatar(20.0, theme))
-                .child(div().font_weight(FontWeight::SEMIBOLD).text_color(theme.foreground).child("You"))
+                .child(div().font_weight(FontWeight::SEMIBOLD).text_color(theme.foreground).child(t!("common.you")))
                 .child(div().ml_auto().min_w_0().truncate().text_xs().font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).text_color(theme.muted_foreground).child(branch)),
         )
         .into_any_element()
@@ -1176,7 +1176,7 @@ impl Shell {
                 let name = company.fox_name(fox);
                 (fox_badge(&name, profile.and_then(|p| p.portrait.as_ref()), size), name)
             },
-            None => (self.user_avatar(size, theme), "You".into()),
+            None => (self.user_avatar(size, theme), t!("common.you").into()),
         }
     }
 
@@ -1191,7 +1191,7 @@ impl Shell {
             Some((agent, name)) => (agent_mark(agent, name, 13.0).into_any_element(), name.clone()),
             None => (
                 icon(crate::tokens::icons::SQUARE_TERMINAL).size(px(13.0)).text_color(theme.muted_foreground).into_any_element(),
-                "Terminal".to_string(),
+                t!("session.terminal").to_string(),
             ),
         };
         let place = (!nested).then(|| session_place(&row.path, self.git.get(&row.path).and_then(|status| status.branch.as_deref())));
@@ -1347,26 +1347,26 @@ impl Shell {
             }));
         if self.mode == crate::shell::COMPANIES_MODE {
             return menu
-                .item(MenuItem::new("Clone from a git repo").icon_svg(GITHUB).shortcut("⌘⇧G").on_select(cx.listener(
+                .item(MenuItem::new(t!("plus.clone_git_repo")).icon_svg(GITHUB).shortcut("⌘⇧G").on_select(cx.listener(
                     move |this, _, window, cx| {
                         close(this);
                         this.open_clone_sheet(window, cx);
                     },
                 )))
-                .item(MenuItem::new("Open a folder").icon_svg(FOLDER_OPEN).shortcut("⌘O").on_select(cx.listener(
+                .item(MenuItem::new(t!("plus.open_folder")).icon_svg(FOLDER_OPEN).shortcut("⌘O").on_select(cx.listener(
                     move |this, _, window, cx| {
                         close(this);
                         this.open_folder_here(window, cx);
                     },
                 )))
-                .item(MenuItem::new("New empty project").icon_svg(FOLDER_PLUS).on_select(cx.listener(
+                .item(MenuItem::new(t!("plus.new_empty_project")).icon_svg(FOLDER_PLUS).on_select(cx.listener(
                     move |this, _, window, cx| {
                         close(this);
                         this.open_empty_sheet(window, cx);
                     },
                 )))
                 .separator()
-                .item(MenuItem::new("Import existing projects…").icon_svg(DOWNLOAD).on_select(cx.listener(
+                .item(MenuItem::new(t!("plus.import_projects")).icon_svg(DOWNLOAD).on_select(cx.listener(
                     move |this, _, _, cx| {
                         close(this);
                         this.open_import_sheet(cx);
@@ -1374,30 +1374,30 @@ impl Shell {
                 )))
                 .into_any_element();
         }
-        menu.item(MenuItem::new("Clone from GitHub").icon_svg(GITHUB).shortcut("⌘⇧G").on_select(cx.listener(move |this, _, window, cx| {
+        menu.item(MenuItem::new(t!("plus.clone_github")).icon_svg(GITHUB).shortcut("⌘⇧G").on_select(cx.listener(move |this, _, window, cx| {
                 close(this);
                 this.open_clone_github(None, window, cx);
             })))
             // The folder is added at once, a shell opens in it and a toast offers Undo.
-            .item(MenuItem::new("Open a folder").icon_svg(FOLDER_OPEN).shortcut("⌘O").on_select(cx.listener(
+            .item(MenuItem::new(t!("plus.open_folder")).icon_svg(FOLDER_OPEN).shortcut("⌘O").on_select(cx.listener(
                 move |this, _, window, cx| {
                     close(this);
                     this.open_folder_here(window, cx);
                 },
             )))
-            .item(MenuItem::new("New empty project").icon_svg(FOLDER_PLUS).shortcut("⇧⌘N").on_select(cx.listener(
+            .item(MenuItem::new(t!("plus.new_empty_project")).icon_svg(FOLDER_PLUS).shortcut("⇧⌘N").on_select(cx.listener(
                 move |this, _, window, cx| {
                     close(this);
                     this.open_empty_project(None, window, cx);
                 },
             )))
             .separator()
-            .item(MenuItem::new("Import existing projects…").icon_svg(DOWNLOAD).on_select(cx.listener(move |this, _, _, cx| {
+            .item(MenuItem::new(t!("plus.import_projects")).icon_svg(DOWNLOAD).on_select(cx.listener(move |this, _, _, cx| {
                 close(this);
                 this.open_import_sheet(cx);
             })))
             .separator()
-            .item(MenuItem::new("New group").icon_svg(LAYERS).on_select(cx.listener(move |this, _, window, cx| {
+            .item(MenuItem::new(t!("sidebar.new_group")).icon_svg(LAYERS).on_select(cx.listener(move |this, _, window, cx| {
                 close(this);
                 this.open_new_group(window, cx);
             })))
@@ -1432,7 +1432,7 @@ impl Shell {
                         .child(count.to_string()),
                 )))
             });
-        let label = if on { "Back to Projects" } else { "Activity" };
+        let label = if on { t!("sidebar.back_to_projects") } else { t!("activity.title") };
         let tip = match badge.summary() {
             Some(summary) => format!("{label}\n{summary}"),
             None => label.to_string(),

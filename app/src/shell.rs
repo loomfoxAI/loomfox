@@ -89,7 +89,8 @@ pub fn bind_keys(cx: &mut App) {
     ]);
 }
 
-const MODES: [&str; 3] = ["Companies", "Code", "Market"];
+/// The top nav's modes, by their words' keys (`nav.*` in locales/).
+const MODES: [&str; 3] = ["nav.companies", "nav.code", "nav.market"];
 const COMPANIES_MODE: usize = 0;
 const CODE_MODE: usize = 1;
 
@@ -278,7 +279,7 @@ impl Shell {
                 }
             },
         });
-        let search = cx.new(|cx| TextInput::new(cx).placeholder("Search open tabs, files, agents…"));
+        let search = cx.new(|cx| TextInput::new(cx).placeholder(t!("search.placeholder")));
         let search_events = cx.subscribe(&search, |this: &mut Self, _, event: &InputEvent, cx| {
             if let InputEvent::Change(_) = event {
                 this.menu.highlight = 0;
@@ -1771,6 +1772,12 @@ impl Shell {
         self.open_agent_settings(cx);
     }
 
+    /// Settings › General (Language).
+    pub fn show_general_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_agent_settings(cx);
+        self.open_settings_section(crate::shell::pages::settings_page::SettingsSection::General, window, cx);
+    }
+
     /// Settings › Setup.
     pub fn show_setup_settings(&mut self, cx: &mut Context<Self>) {
         self.open_agent_settings(cx);
@@ -2039,8 +2046,8 @@ impl Render for Shell {
                 Some(globe) => self.empty_globe(&globe.name.clone(), globe.hue, &theme, cx),
                 None => {
                     let root = self.root.as_deref().map(display_path).unwrap_or_else(|| "~/loomfox".into());
-                    let line = format!("Loomfox reads companies from {root}/globes/{{account}}/companies/.");
-                    empty_state("No companies yet", &line, &theme).into_any_element()
+                    let line = t!("main.reads_companies_from", root = root);
+                    empty_state(&t!("main.no_companies"), &line, &theme).into_any_element()
                 },
             };
             div().flex_1().min_h_0().flex().child(self.rail(&theme, cx)).child(body).into_any_element()
@@ -2130,7 +2137,12 @@ impl Render for Shell {
 /// what there is none of (None for an empty company).
 fn code_sidebar_subtitle(company: &CompanyView) -> Option<String> {
     let projects = company.code_projects().filter(|(_, project)| !project.hidden).count();
-    templates::companies::counts(&[(projects, "code project", "code projects"), (company.foxes.len(), "agent", "agents")])
+    let parts: Vec<String> = [(projects, "sidebar.code_projects"), (company.foxes.len(), "sidebar.agents")]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, key)| crate::i18n::count(n, key))
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 /// A part of a sidebar row (the avatar or the name) that opens Edit profile for the row's fox

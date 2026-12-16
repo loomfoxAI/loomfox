@@ -354,6 +354,9 @@ pub struct AppView {
     /// None: [`TASK_PANEL_WIDTH`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task_panel_width: Option<f32>,
+    /// Settings › General › Language. Automatic follows the system's preferred languages.
+    #[serde(skip_serializing_if = "crate::i18n::Language::is_automatic")]
+    pub language: crate::i18n::Language,
 }
 
 impl Default for AppView {
@@ -373,6 +376,7 @@ impl Default for AppView {
             thread_width: None,
             task_panel: true,
             task_panel_width: None,
+            language: crate::i18n::Language::Automatic,
         }
     }
 }
