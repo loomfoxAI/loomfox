@@ -132,7 +132,7 @@ impl PanesUi {
 }
 
 /// The saved-layout key of a terminal tab: its session file. Every terminal tab you haven't
-/// closed is kept by it, so an app that starts again shows it, or starts it again in its place
+/// closed is kept by it, so an app that starts again shows it, or shows it waiting to resume
 /// when its program went with the host (`Shell::restore_saved`).
 pub(in crate::shell) const SESSION_KEY: &str = "session:";
 

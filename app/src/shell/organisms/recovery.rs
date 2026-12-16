@@ -303,6 +303,10 @@ mod tests {
             assert!(!std::fs::read_to_string(file).unwrap().contains("\"resumed\""));
         }
         assert_eq!(saved(&killed, &[running(&killed)]), Saved::Skip, "the host runs it: shown by pick_up");
+        // The settle at start ends the killed one's run as the host's loss: still waiting.
+        loomfox_core::run_end::end_session(&killed, loomfox_core::run_end::How::HostLost);
+        assert!(loomfox_host::recover::lost_with_host(&killed));
+        assert_eq!(saved(&killed, &[]), Saved::Waits);
 
         let shell = session_file(&dir.path().join("shell"), "shell", &[host_lost()]);
         assert_eq!(saved(&shell, &[]), Saved::Waits);
