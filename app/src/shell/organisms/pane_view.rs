@@ -296,6 +296,10 @@ impl Shell {
             tabs.active = ix;
             layout.focused = pane;
         }
+        // Opening a tab whose session went with the host starts it again.
+        if let Some(view) = self.active_tab().and_then(|tab| tab.terminal()).filter(|view| view.read(cx).is_waiting()).cloned() {
+            self.resume_waiting(&view, cx);
+        }
         self.focus_active(window, cx);
         cx.notify();
     }

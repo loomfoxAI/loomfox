@@ -970,6 +970,7 @@ impl Shell {
         // Titles and statuses change the tab bar and the sidebar.
         cx.observe(&view, |_, _, cx| cx.notify()).detach();
         cx.subscribe(&view, |this, _, _: &Exited, cx| this.refresh(cx)).detach();
+        cx.subscribe(&view, |this, view, _: &crate::shell::organisms::terminal_view::Resume, cx| this.resume_waiting(&view, cx)).detach();
         // A turn that ends often sends mail first (a done report): count every tab's mail now,
         // so the lead's mail pops as the worker's check draws, not up to two seconds later.
         cx.subscribe(&view, |this, changed, _: &crate::shell::organisms::terminal_view::StatusChanged, cx| {

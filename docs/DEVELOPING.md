@@ -2208,6 +2208,13 @@ command's `platform::catch_stop`): it hangs up on every program's process group,
 still there after 2 s, ends each run "host lost", removes `host.sock` and `host.pid` and exits 0.
 The app's link then starts a fresh host as after any other loss. Quit and updates never signal it.
 
+A tab whose program went with the host (killed, a logout, a reboot, an update's swap) keeps its
+row: when Loomfox opens, or when a new host answers, it comes back idle with nothing running
+(`TerminalView::waiting`, `shell/organisms/recovery.rs`). Opening it (its row, its tab, a click or
+a key in it) starts it again on the host in its place (`loomfox_host::recover::respawn`): an agent
+with its resume flag on its own conversation (`claude --resume <id>`, no prompt sent), a shell in
+its folder. Nothing starts until then.
+
 For testing, `LOOMFOX_BUNDLE_OUT`, `LOOMFOX_INSTALL_DIR` and `LOOMFOX_UPDATE_STATUS` move the bundle,
 the install folder and the progress file; `LOOMFOX_UPDATE_POLL_SECS` sets how often the app looks
 at its bundle (30 s by default).
