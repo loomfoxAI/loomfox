@@ -94,6 +94,31 @@ impl Shell {
         cx.notify();
     }
 
+    /// A session the host runs again that a tab here waits for (its bot got mail or a wake, and
+    /// it was resumed in place): that tab shows it, never a second tab. Whether one did.
+    pub(in crate::shell) fn adopt_waiting(
+        &mut self,
+        host: &std::sync::Arc<crate::host::client::Host>,
+        info: &crate::host::Info,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(file) = info.meta["session"].as_str().map(|file| canonical(Path::new(file))) else { return false };
+        let waiting = self
+            .tab_sets
+            .values()
+            .flat_map(|layout| layout.tabs())
+            .filter_map(|tab| tab.terminal())
+            .find(|view| view.read(cx).is_waiting() && view.read(cx).session_path().is_some_and(|path| canonical(path) == file))
+            .cloned();
+        let Some(view) = waiting else { return false };
+        match host.attach(info) {
+            Ok(terminal) => view.update(cx, |view, cx| view.resume_with(host, terminal, info, cx)),
+            Err(error) => view.update(cx, |view, cx| view.resume_failed(format!("Could not show it: {error}"), cx)),
+        }
+        cx.notify();
+        true
+    }
+
     /// At start, after the tabs the host still runs are shown: the other tabs you hadn't closed.
     /// One whose program went with the host waits in its place, idle, until you open it; one
     /// whose program ended shows how it ended, until you close it.
@@ -178,8 +203,8 @@ impl Shell {
             .detach();
     }
 
-    /// "Finish update: restart sessions": the host is of another build and something is working
-    /// or asking, so it waits; a click swaps it now.
+    /// "Finish update: sessions resume when opened": the host is of another build and something
+    /// is working or asking, so it waits; a click swaps it now, and what it ran waits in place.
     pub(in crate::shell) fn restart_chip(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         self.stale_host?;
         Some(

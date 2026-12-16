@@ -298,6 +298,19 @@ pub fn start(host: &Arc<Host>, company: &Company, spec: AgentSpec, start: Start)
         None if project.kind == ProjectKind::Code => project.repo().ok_or_else(|| format!("{} has no repository.", project.name))?,
         None => project.work_dir(),
     };
+    // Its session in this folder went with the host and waits there: resumed in place, with this
+    // as its mail, never a fresh run beside it. It already worked in this folder, so nothing
+    // about its trust changed.
+    if let Ok(listed) = host.list()
+        && let Some(run) = crate::recover::waiting_run(company, worker, Some(&folder), &listed)
+    {
+        let subject = match (channel, task) {
+            (Some(channel), _) => format!("#{channel}"),
+            (None, Some(task)) => task.key.clone(),
+            (None, None) => "Loomfox".to_string(),
+        };
+        return crate::recover::resume_with_mail(host, company, &run, std::slice::from_ref(&spec), subject, prompt);
+    }
     // A bot's run in a project folder its agent hasn't been told to trust is held here, before
     // anything starts: it would only stop at the agent's question. You answer in Needs you.
     let trusted = if project.id.is_empty() || !company.foxes().iter().any(|fox| fox.id == worker) {

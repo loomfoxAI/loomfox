@@ -5,6 +5,10 @@
 //! prompt: no prompt is sent. An agent that can't resume (or whose id isn't known) starts fresh
 //! in its place, saying so; a shell starts again in its folder. Nothing here starts a new run or
 //! a new session: only a session you haven't closed comes back, and only when the host lost it.
+//!
+//! A bot that gets mail or a wake while its session waits ([`waiting_run`]) has that session
+//! resumed in place and the message typed into it ([`resume_with_mail`]): the work goes on in
+//! the same row and conversation, never in a fresh run beside it.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -58,6 +62,85 @@ pub fn to_recover(file: &Path, listed: &[Info]) -> bool {
         .any(|listed| canonical(Path::new(listed)) == file_key);
     !running && lost_with_host(file)
 }
+
+/// The latest run of `worker` whose session went with the host and waits in its place to
+/// resume ([`to_recover`] against `listed`, the host's sessions now); with `folder`, only one
+/// working there.
+pub fn waiting_run(company: &loomfox_core::Company, worker: &str, folder: Option<&Path>, listed: &[Info]) -> Option<loomfox_core::dispatch::Run> {
+    let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let folder = folder.map(canonical);
+    lost_runs(company, worker)
+        .filter(|run| {
+            folder.as_ref().is_none_or(|folder| {
+                loomfox_core::usage::read_session(&run.session_file, "")
+                    .and_then(|session| session.worktree)
+                    .is_some_and(|worktree| canonical(&worktree) == *folder)
+            })
+        })
+        .filter(|run| to_recover(&run.session_file, listed))
+        .max_by_key(|run| run.n)
+}
+
+/// The runs of `worker` whose session went with a host, by their own records alone.
+fn lost_runs(company: &loomfox_core::Company, worker: &str) -> impl Iterator<Item = loomfox_core::dispatch::Run> {
+    loomfox_core::dispatch::list(company)
+        .into_iter()
+        .filter(move |run| run.worker.as_deref() == Some(worker))
+        .filter(|run| run.ended.is_none() || run.ended_how.as_deref() == Some(loomfox_core::run_end::How::HostLost.word()))
+        .filter(|run| lost_with_host(&run.session_file))
+}
+
+/// Whether `worker` may have a session waiting to resume, asking no host: when not, there is
+/// nothing to look for.
+pub fn may_wait(company: &loomfox_core::Company, worker: &str) -> bool {
+    lost_runs(company, worker).next().is_some()
+}
+
+/// Resumes `run`'s waiting session in place on `host` (its agent on its own conversation) and
+/// sends it `subject` and `body` as mail from you, typed in once it is back at its prompt (else
+/// at the end of its next turn, as any mail). The run's number, or why it couldn't start.
+pub fn resume_with_mail(
+    host: &Arc<Host>,
+    company: &loomfox_core::Company,
+    run: &loomfox_core::dispatch::Run,
+    agents: &[AgentSpec],
+    subject: String,
+    body: String,
+) -> Result<u32, String> {
+    respawn(host, &run.session_file, agents, GridSize::default())?;
+    let live: Vec<PathBuf> = vec![run.session_file.clone()];
+    let message = loomfox_core::orchestrate::Message {
+        to: &format!("dispatch:{}", run.n),
+        kind: loomfox_core::mail::Kind::Message,
+        subject,
+        body,
+        reply_to: None,
+        task: None,
+        interrupt: false,
+    };
+    loomfox_core::orchestrate::send(company, &loomfox_core::orchestrate::Sender::You, message, &live)?;
+    // Its agent draws its resumed conversation first; the mail waits for the prompt.
+    std::thread::sleep(RESUME_SETTLE);
+    let _ = crate::wake::deliver_on(host, &run.session_file, false, crate::wake::QUIET_FOR);
+    Ok(run.n)
+}
+
+/// The mail waiting for `worker`, which has no live run, reaches its session that waits to
+/// resume (its latest, [`waiting_run`]): resumed in place, the mail handed over and typed in
+/// once it is back at its prompt (else at the end of its next turn). Whether the mail was typed
+/// in now.
+pub fn resume_for_mail(host: &Arc<Host>, company: &loomfox_core::Company, worker: &str, agents: &[AgentSpec]) -> Result<bool, String> {
+    let listed = host.list().map_err(|error| error.to_string())?;
+    let Some(run) = waiting_run(company, worker, None, &listed) else { return Ok(false) };
+    // Reopening its run hands it the mail held for the bot ([`loomfox_core::run_end::reopen`]).
+    respawn(host, &run.session_file, agents, GridSize::default())?;
+    std::thread::sleep(RESUME_SETTLE);
+    Ok(matches!(crate::wake::deliver_on(host, &run.session_file, false, crate::wake::QUIET_FOR), crate::wake::Delivery::Typed(_)))
+}
+
+/// How long a resumed agent is given to come back to its prompt before its mail is typed in:
+/// past [`crate::wake::QUIET_FOR`], which the host counts from the spawn.
+const RESUME_SETTLE: std::time::Duration = crate::wake::QUIET_FOR.saturating_add(std::time::Duration::from_millis(500));
 
 /// How the session in `file` starts again, from its start record: `agents` are the agents
 /// known (Settings › Agents), the built-ins when it isn't one of them.

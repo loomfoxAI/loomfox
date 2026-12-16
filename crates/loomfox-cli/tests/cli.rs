@@ -2606,6 +2606,80 @@ sleep 60"#
 /// A session host started by hand in `env`'s host folder, with the stub agents first on PATH,
 /// saying it is of `build` (None: of no build, as hosts before builds were in the handshake).
 /// Reaped when it exits; its pid.
+/// A bot whose session went with the host gets mail, or a wake that would start its run in the
+/// same folder: that session resumes in place on its own conversation (`--resume <id>`) and the
+/// message is typed into it. The same row and run go on; no fresh run starts beside it.
+#[cfg(unix)]
+#[test]
+fn mail_or_a_wake_for_a_bot_whose_session_waits_resumes_it_in_place() {
+    let env = Env::new();
+    let stubs = env.stubs.to_string_lossy().into_owned();
+    // A stand-in for Claude Code: notes each start's arguments and keeps every line typed in.
+    let (n, file) = start_one(
+        &env,
+        &format!(
+            r#"trap '' HUP
+n=$(ls '{stubs}' | grep -c '^started-')
+printf '%s\n' "$@" > "{stubs}/started-$n"
+echo $$ > "{stubs}/pid-$n"
+while IFS= read -r line; do printf '%s\n' "$line" >> "{stubs}/got-$n"; done"#
+        ),
+    );
+    let read_stub = |name: &str| std::fs::read_to_string(env.stubs.join(name)).ok();
+    let args_of = |k: usize| -> Vec<String> { read_stub(&format!("started-{k}")).unwrap().lines().map(str::to_string).collect() };
+    wait_until("the first start", || read_stub("pid-0").is_some_and(|pid| pid.ends_with('\n')));
+    let first = args_of(0);
+    let at = first.iter().position(|arg| arg == "--session-id").expect("an id chosen at launch");
+    let chosen = first[at + 1].clone();
+    let company = env.company();
+    let runs = || loomfox_core::dispatch::list(&loomfox_core::Company::open(&company).unwrap());
+    let lose_host = || {
+        let pid = host_pid(&env);
+        Process::new("kill").args(["-9", &pid.to_string()]).status().unwrap();
+        wait_until("the host to go", || !loomfox_core::platform::process_alive(pid as u32));
+        assert!(loomfox_host::recover::lost_with_host(&file));
+    };
+    lose_host();
+
+    // Mail to the bot: its waiting session resumes and gets it.
+    let sent = env.json(&["send", "--to", "worker:ren", "--subject", "Calendar", "--body", "Also add a week view"]);
+    assert_eq!(sent["delivered_now"], serde_json::json!(["worker:ren"]), "{sent}");
+    let resumed = args_of(1);
+    assert_eq!(resumed[..2], ["--resume".to_string(), chosen.clone()], "{resumed:?}");
+    wait_until("the mail typed in", || read_stub("got-1").is_some_and(|got| got.contains("Also add a week view")));
+    assert_eq!(runs().len(), 1, "no new run");
+    assert_eq!((runs()[0].n as u64, runs()[0].ended.as_deref()), (n, None), "the same run goes on");
+    assert!(hosted(&env, &file).is_some_and(|info| info.exited.is_none()), "the host runs it again");
+
+    // A wake that would start its run in that folder again: the same.
+    lose_host();
+    let open = loomfox_core::Company::open(&company).unwrap();
+    let project = loomfox_core::Project::open(&company.join("projects/booking"));
+    let foxes: Vec<String> = open.foxes().into_iter().map(|fox| fox.id).collect();
+    let key = runs()[0].task.clone().unwrap();
+    let task = loomfox_core::task::get(&project, &foxes, &key).unwrap();
+    let host = host_of(&env, spawn_host(&env, Some(loomfox_host::BUILD)));
+    let spec = loomfox_agents::catalog::builtins().into_iter().find(|spec| spec.id == "claude").unwrap();
+    let claude_json = env.home.join(".claude.json");
+    let start = loomfox_host::summon::Start {
+        project: &project,
+        worker: "ren",
+        prompt: "Pick the calendar up again".into(),
+        task: Some(&task),
+        by: Some("GOD".into()),
+        goal: None,
+        channel: None,
+        thread: None,
+        post: None,
+        claude_json: &claude_json,
+    };
+    assert_eq!(loomfox_host::summon::start(&host, &open, spec, start).map(u64::from), Ok(n), "its own run, resumed");
+    assert_eq!(args_of(2)[..2], ["--resume".to_string(), chosen], "{:?}", args_of(2));
+    wait_until("the wake typed in", || read_stub("got-2").is_some_and(|got| got.contains("Pick the calendar up again")));
+    assert_eq!(runs().len(), 1, "no fresh run beside it");
+    host.close();
+}
+
 #[cfg(unix)]
 fn spawn_host(env: &Env, build: Option<&str>) -> u32 {
     let mut host = Process::new(assert_cmd::cargo::cargo_bin("loomfox"))

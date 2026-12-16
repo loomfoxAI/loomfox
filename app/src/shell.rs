@@ -218,7 +218,7 @@ pub struct Shell {
     /// The host connection whose sessions were last picked up ([`crate::host::generation`]).
     host_generation: u64,
     /// The host answering now is of another build (its pid): swapped at a quiet moment, or by
-    /// "Finish update: restart sessions".
+    /// "Finish update: sessions resume when opened".
     stale_host: Option<u32>,
     /// This app has swapped a host once: the one it started is its own build, and another
     /// build's app sharing the folder isn't fought over.
@@ -1059,6 +1059,9 @@ impl Shell {
             standing.into_iter().filter(|info| self.seen_sessions.insert((host.host_pid, info.id))).collect();
         let mut restored = Vec::new();
         for info in unseen {
+            if self.adopt_waiting(&host, &info, cx) {
+                continue;
+            }
             let Some(path) = info.meta["worktree"].as_str().map(PathBuf::from) else { continue };
             // A session whose folder is gone (its project was removed or trashed): not a tab.
             if !path.is_dir() {
