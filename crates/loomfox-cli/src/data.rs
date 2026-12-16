@@ -179,6 +179,24 @@ pub fn project(global: &Global, command: ProjectCommand) -> Result<Out> {
                     .into());
             }
             let path = path.map(|path| absolute(&path)).transpose()?;
+            // A folder that already is a project stays the one project, as in the app.
+            if let Some(taken) = path.as_deref().and_then(|path| project::linked_to(&here.company.path, path)) {
+                let folder = path.as_deref().and_then(|path| path.file_name()).map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+                return Err(format!("{folder} is already the project {} ({}).", taken.name, taken.id).into());
+            }
+            // Named for its folder or repository when --name is left off.
+            let name = match name {
+                Some(name) => name,
+                None => {
+                    let base = match (&clone, &path) {
+                        (Some(url), _) => repo_name(url),
+                        (None, Some(path)) => path.file_name().map(|name| name.to_string_lossy().into_owned()),
+                        (None, None) => None,
+                    }
+                    .ok_or("Name the project with --name (it can be left off with --path or --clone).")?;
+                    project::free_name(&base, &project::listed(&here.company.path))
+                },
+            };
             let kind = match kind {
                 Some(KindArg::Code) => ProjectKind::Code,
                 Some(KindArg::Folder) => ProjectKind::Folder,
@@ -1063,4 +1081,11 @@ pub fn task(global: &Global, command: TaskCommand) -> Result<Out> {
             ))
         },
     }
+}
+
+/// A repository's name from its URL: "https://github.com/acme/site.git" → "site".
+fn repo_name(url: &str) -> Option<String> {
+    let last = url.trim().trim_end_matches('/').rsplit(['/', ':']).next()?;
+    let name = last.strip_suffix(".git").unwrap_or(last);
+    (!name.is_empty()).then(|| name.to_string())
 }

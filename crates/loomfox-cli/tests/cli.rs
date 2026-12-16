@@ -296,6 +296,41 @@ fn agent_context_is_json_covering_every_command() {
     assert!(context["global_options"].as_array().unwrap().iter().any(|arg| arg["long"] == "--json"));
 }
 
+/// Whether `line` has `word` with no letter, digit or dash right before or after it.
+fn has_word(line: &str, word: &str) -> bool {
+    let inside = |c: char| c.is_alphanumeric() || c == '-';
+    line.match_indices(word).any(|(at, _)| {
+        !line[..at].chars().next_back().is_some_and(inside) && !line[at + word.len()..].chars().next().is_some_and(inside)
+    })
+}
+
+#[test]
+fn the_loomfox_cli_skill_mentions_every_command() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let skill = std::fs::read_to_string(root.join("crates/loomfox-core/skills/loomfox-cli/SKILL.md")).unwrap();
+    if let Ok(top) = std::fs::read_to_string(root.join("skills/loomfox-cli/SKILL.md")) {
+        assert_eq!(top, skill, "skills/loomfox-cli/SKILL.md and the copy in loomfox-core differ");
+    }
+    let env = Env::new();
+    let context: Value = serde_json::from_str(&env.ok(&["agent-context"])).unwrap();
+    let mut missing = Vec::new();
+    for command in context["commands"].as_array().unwrap().iter().map(|c| c["command"].as_str().unwrap()) {
+        let words: Vec<&str> = command.split_whitespace().skip(1).collect();
+        let (group, rest) = (words[0], words[1..].join(" "));
+        // A line naming the group (`loomfox task` or `loomfox task …`) that names the subcommand.
+        let named = skill.lines().any(|line| {
+            line.match_indices(&format!("`loomfox {group}")).any(|(at, found)| {
+                let after = line[at + found.len()..].chars().next();
+                matches!(after, Some(' ' | '`')) && (rest.is_empty() || has_word(&line[at..], &rest))
+            })
+        });
+        if !named {
+            missing.push(command);
+        }
+    }
+    assert!(missing.is_empty(), "the loomfox-cli skill doesn't mention: {missing:?}");
+}
+
 #[test]
 fn companies_status_and_choosing_one() {
     let env = Env::new();
@@ -377,6 +412,34 @@ fn projects_from_every_source() {
     assert!(env.ok(&["project", "show", "booking"]).contains("No tasks."));
     assert!(env.fails(&["project", "show", "../kitsune_studio"], 1).contains("no project"));
     assert!(env.fails(&["project", "show", "payments"], 1).contains("no project payments"));
+}
+
+#[test]
+fn a_folder_or_clone_is_named_for_itself_as_in_the_app() {
+    let env = Env::new();
+    env.booking();
+    let site = env.home.join("code/site");
+    std::fs::create_dir_all(&site).unwrap();
+    git(&site, &["init", "-q", "-b", "main"]);
+    // --path: the folder's name.
+    let made = env.json(&["project", "create", "--path", site.to_str().unwrap()]);
+    assert_eq!((made["name"].as_str(), made["id"].as_str()), (Some("site"), Some("site")));
+    // The same folder again: already the project, and a failure.
+    assert!(env.fails(&["project", "create", "--path", site.to_str().unwrap()], 1).contains("site is already the project site"));
+    assert!(env.fails(&["project", "create", "--name", "Other", "--path", site.to_str().unwrap()], 1).contains("already the project site"));
+    // A taken name gets " 2".
+    let other = env.home.join("elsewhere/site");
+    std::fs::create_dir_all(&other).unwrap();
+    git(&other, &["init", "-q", "-b", "main"]);
+    assert_eq!(env.json(&["project", "create", "--path", other.to_str().unwrap()])["name"], "site 2");
+    // --clone: the repository's name; --name still wins.
+    let repo = env.company().join("projects/booking/repo");
+    let origin = env.home.join("shop.git");
+    git(&env.home, &["clone", "-q", "--bare", repo.to_str().unwrap(), origin.to_str().unwrap()]);
+    assert_eq!(env.json(&["project", "create", "--clone", origin.to_str().unwrap()])["name"], "shop");
+    assert_eq!(env.json(&["project", "create", "--name", "Shop web", "--clone", origin.to_str().unwrap()])["id"], "shop-web");
+    // A new repository needs its name.
+    assert!(env.fails(&["project", "create"], 1).contains("--name"));
 }
 
 #[test]

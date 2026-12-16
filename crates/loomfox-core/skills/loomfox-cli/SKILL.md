@@ -1,6 +1,6 @@
 ---
 name: loomfox-cli
-description: "Manage Loomfox from the command line through `loomfox`: companies, projects, bots and tasks, hiring, handing a task to a bot, approvals, channels, reviewing a task's diff and merging it. Use when the user mentions Loomfox, a Loomfox task or bot, or asks to hand work to another bot in Loomfox. To split work across bots and get their results back (dispatch, --deps, mail, done reports), use loomfox-orchestration."
+description: "Manage Loomfox from the command line through `loomfox`: companies, projects (add, import), bots and tasks, hiring, handing a task to a bot, approvals, channels, reviewing a task's diff and merging it. Use when the user mentions Loomfox, a Loomfox task or bot, or asks to hand work to another bot in Loomfox. To split work across bots and get their results back (dispatch, --deps, mail, done reports), use loomfox-orchestration."
 ---
 
 # Loomfox CLI
@@ -47,6 +47,32 @@ loomfox task merge 5 --commit-all                      # into its base; folder a
 ```
 
 Handing out several pieces, with some waiting on others, is loomfox-orchestration's job.
+
+## Add or import projects
+
+```sh
+loomfox project create --path ~/code/foo               # a folder of the user's, linked where it is; named foo
+loomfox project create --clone https://github.com/acme/site   # cloned into the company; named site
+loomfox project create --init --name "Booking widget"  # a new, empty git repository
+```
+
+`--path` and `--clone` name the project for its folder or repository ("foo 2" when foo is
+taken); `--name` overrides that. A folder that already is a project fails with "already the
+project X"; tell the user which one instead of adding it again.
+
+To bring many at once, from a folder of repos or from another coding app, import. Always run
+it with `--dry-run` first, show the user what will come, and import only what they want:
+
+```sh
+loomfox import folders ~/code --dry-run                # the repos in ~/code
+loomfox import orca --dry-run                          # or claude-code, cursor, paseo, conductor
+loomfox import orca --pick kitsune-booking --pick slot-api   # only these, by name or path
+loomfox import orca --no-sessions                      # the projects without their sessions
+```
+
+The other app is only read, never changed. Sessions that come along wait in Code mode as
+Idle rows under their project; importing never starts them, and each resumes its own
+conversation only when the user opens it.
 
 ## Managing the company
 
@@ -219,6 +245,26 @@ loomfox channel post shop-launch --thread p18f2c… --body "API is up: POST /gif
 - To reach another bot, use `send`, `ask` and `reply` (they arrive at the end of its turn).
   `agent send` and `agent keys` type into a session's terminal: only for the user's own
   sessions, and only when asked.
+
+## Every command
+
+`loomfox agent-context` has every option. When to reach for each group:
+
+- `loomfox status`, `loomfox open`, `loomfox setup` (cli, status), `loomfox skills` (install, status): where Loomfox keeps its data, open the app, link the command and install these skills.
+- `loomfox company` (list, show, skill add, skill remove): the companies; one's projects and bots; its skill library.
+- `loomfox project` (list, show, create, rename, hide, unhide, trust, remove) and `loomfox import`: projects, one at a time or many at once (see above).
+- `loomfox worker` (list, show, create, rename, set, soul, skill add, skill remove): bots; `set` changes who one reports to or its monthly budget.
+- `loomfox task` (list, show, ready, create, start, move, assign, block, unblock, parent, order, say, edit, diff, merge, pr, archive, unarchive, discard): a task's whole life; `ready` lists the ones whose waits are done, `pr` opens or shows its pull request, `archive` keeps the branch, `discard` drops it.
+- `loomfox approval` (request, list, show, answer, approve, decline, request-changes, snooze, folder-access, revoke-folders): bots request and answer; approve, decline, request-changes, snooze and revoke-folders are the user's alone. `folder-access` shows what bots may do in folders unasked.
+- `loomfox connector` (list, request): connectors a bot can ask for.
+- `loomfox channel` (list, read, post, allow): channels; `allow` is the user's OK for bots to work in channel folders.
+- `loomfox goal` (list, create, done) and `loomfox dispatch list`, `loomfox send`, `loomfox ask`, `loomfox reply`, `loomfox done`, `loomfox inbox`: goals and the mail loop (loomfox-orchestration).
+- `loomfox agent` (installed, launch, list, read, send, keys, wait, kill): agents on this Mac and sessions in the host; read, send, keys and wait are for people and debugging (below).
+- `loomfox browser` (rules, check, open, read, back, click, fill, send, pay, download, sign-in): the bot's browser; `check` asks the rules without acting. `pay` and `download` always wait for the user (exit 4).
+- `loomfox simulator` (list, boot, install, launch, openurl, tap, swipe, type, button, screenshot): the iOS Simulator (above).
+- `loomfox devin` (login, logout, status, run): Devin cloud sessions; `login` reads the key from a pipe.
+- `loomfox usage`: what bots' sessions cost this month.
+- `loomfox cleanup` (scan, run): which task worktrees can go; `scan` changes nothing, `run` clears only what Settings › Storage allows.
 
 ## For people and debugging only
 
