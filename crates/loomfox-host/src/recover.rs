@@ -126,14 +126,19 @@ pub fn resume_with_mail(
 /// The mail waiting for `worker`, which has no live run, reaches its session that waits to
 /// resume (its latest, [`waiting_run`]): resumed in place, the mail handed over and typed in
 /// once it is back at its prompt (else at the end of its next turn). Whether the mail was typed
-/// in now.
-pub fn resume_for_mail(host: &Arc<Host>, company: &loomfox_core::Company, worker: &str, agents: &[AgentSpec]) -> Result<bool, String> {
-    // A bot that may not start now (paused, over budget, not hired) keeps its mail for later.
+/// in now. Only past a fresh run's gates ([`crate::summon::may_resume`], with Claude Code's
+/// state file `claude_json`): a bot that may not start now (paused, over budget, not hired)
+/// keeps its mail for later, and one whose folder trust was taken back keeps it too while an
+/// access request asks you.
+pub fn resume_for_mail(host: &Arc<Host>, claude_json: &Path, company: &loomfox_core::Company, worker: &str, agents: &[AgentSpec]) -> Result<bool, String> {
     if crate::summon::refusal(company, worker).is_some() {
         return Ok(false);
     }
     let listed = host.list().map_err(|error| error.to_string())?;
     let Some(run) = waiting_run(company, worker, None, &listed) else { return Ok(false) };
+    if crate::summon::may_resume(claude_json, company, &run, agents, Default::default(), None).is_err() {
+        return Ok(false);
+    }
     // Reopening its run hands it the mail held for the bot ([`loomfox_core::run_end::reopen`]).
     respawn(host, &run.session_file, agents, GridSize::default())?;
     Ok(matches!(deliver_resumed(host, &run.session_file), crate::wake::Delivery::Typed(_)))
@@ -155,10 +160,11 @@ pub fn resume_held(host_dir: &Path, company: &loomfox_core::Company) -> Vec<Path
     }
     let Ok(host) = crate::summon::host_in(host_dir) else { return Vec::new() };
     let globe = loomfox_core::worker::globe_of(&company.path).unwrap_or_default();
+    let claude_json = loomfox_core::folder_trust::user_claude_json().unwrap_or_default();
     let mut reached = Vec::new();
     for worker in held {
         let resumed = crate::summon::agent_for(&globe, company, &worker)
-            .and_then(|spec| resume_for_mail(&host, company, &worker, std::slice::from_ref(&spec)));
+            .and_then(|spec| resume_for_mail(&host, &claude_json, company, &worker, std::slice::from_ref(&spec)));
         if let Ok(true) = resumed
             && let Some(run) = loomfox_core::dispatch::list(company).into_iter().filter(|run| run.worker.as_deref() == Some(worker.as_str()) && run.ended.is_none()).max_by_key(|run| run.n)
         {

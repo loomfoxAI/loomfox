@@ -2217,7 +2217,10 @@ its folder. Nothing starts until then, except that a bot whose session waits and
 (`loomfox send`, a reply) or a wake that would start its run in that folder (a channel mention,
 a task sent back) has that session resumed in place and the message typed in
 (`loomfox_host::recover::resume_for_mail` / `resume_with_mail`, from the CLI's send and
-`summon::start`): the same row, run and conversation go on, never a fresh run beside it. The app
+`summon::start`): the same row, run and conversation go on, never a fresh run beside it. Every
+such resume first passes a fresh run's gates on the session's own folder (`summon::may_resume`):
+a paused, over-budget or unhired bot keeps its mail, and one whose folder trust was taken back is
+held with an access request in Needs you, whatever folder the wake came from. The app
 shows the resumed session in the waiting tab (`Shell::adopt_waiting`). Until then the session,
 and its task in Companies, read Idle (`task_state`: a `host_lost` exit with its tab kept and its
 folder there). An update's swap leaves them waiting the same way; the status bar's chip says

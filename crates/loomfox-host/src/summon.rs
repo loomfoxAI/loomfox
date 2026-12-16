@@ -288,6 +288,60 @@ pub struct Start<'a> {
     pub claude_json: &'a Path,
 }
 
+/// Whether `run`, a bot's session that waits to resume after a host loss, may resume now: the
+/// gates its fresh run passes, on the folder it would resume in. A paused, over-budget or
+/// unhired bot: no ([`refusal`]). A folder its agent may not work in now (its trust taken back):
+/// no, and an access request asks you, as [`start`] holds a run; `held` carries what waits on it
+/// (its post, thread or prompt) and `channel` where it was asked. Its agent is the one the
+/// session runs, from `agents` else the built-ins, as [`crate::recover::plan`] finds it. Every
+/// resume for mail or a wake goes through here first.
+pub fn may_resume(claude_json: &Path, company: &Company, run: &dispatch::Run, agents: &[AgentSpec], held: approval::AccessRequest, channel: Option<&str>) -> Result<(), String> {
+    let worker = run.worker.as_deref().unwrap_or_default();
+    if let Some(why) = refusal(company, worker) {
+        return Err(why);
+    }
+    let name = name_of(company, worker);
+    let spec = agents
+        .iter()
+        .find(|spec| spec.id == run.agent)
+        .cloned()
+        .or_else(|| catalog::builtins().into_iter().find(|spec| spec.id == run.agent))
+        .ok_or_else(|| format!("{} isn't set up in Settings › Agents", run.agent))?;
+    let spec = &spec;
+    let place = if run.project.is_empty() {
+        run.channel.as_deref().and_then(|channel| channel::get(&company.path, channel)).map(|channel| channel.folder())
+    } else {
+        company.projects().into_iter().find(|project| project.id == run.project && !project.removed)
+    };
+    let Some(place) = place else { return Err(format!("{name}'s session has no folder to go back to.")) };
+    // Where its session works: its task's worktree, else the place's own folder.
+    let folder = loomfox_core::usage::read_session(&run.session_file, "").and_then(|session| session.worktree).unwrap_or_else(|| place.path.clone());
+    let trusted = if place.id.is_empty() { trust_for(claude_json, company, &place, worker, spec) } else { project_trust(claude_json, company, &place, &folder, worker, spec) };
+    match trusted {
+        Ok(_) => {
+            if !place.id.is_empty() {
+                approval::project_allowed(&company.path, worker, &place.id);
+            }
+            Ok(())
+        },
+        Err(Why::NeedsOk) => {
+            let ask = approval::AccessRequest {
+                fox: worker.to_string(),
+                agent: spec.name.clone(),
+                target: if place.id.is_empty() { place.path.to_string_lossy().into_owned() } else { folder.to_string_lossy().into_owned() },
+                place: place.name.clone(),
+                project: (!place.id.is_empty()).then(|| place.id.clone()),
+                task: run.task.clone(),
+                ..held
+            };
+            let new = approval::NewAccessRequest { ask, name: name.clone(), channel: channel.or(run.channel.as_deref()).map(str::to_string) };
+            approval::ask_folder(&company.path, &new)?;
+            Err(format!("{name} {HELD}."))
+        },
+        Err(why) => Err(Refusal { name, why }.line()),
+    }
+}
+
 /// Starts a worker's run, as every launch does: the worker's model, instructions and skills
 /// before the prompt, a dispatch record, Loomfox's hooks and env. Returns the run's number, or
 /// why it couldn't start (nothing is left running or recorded as live).
@@ -338,9 +392,10 @@ pub fn start(host: &Arc<Host>, company: &Company, spec: AgentSpec, start: Start)
     if let Ok(listed) = host.list()
         && let Some(run) = crate::recover::waiting_run(company, worker, same_folder, &listed)
     {
-        if let Some(why) = refusal(company, worker) {
-            return Err(why);
-        }
+        // The session resumed may be in another folder than the one checked above (a channel
+        // wake takes the bot's latest): its own folder is checked again.
+        let held = approval::AccessRequest { post: post.clone(), thread: thread.clone(), prompt: post.is_none().then(|| prompt.clone()), ..approval::AccessRequest::default() };
+        may_resume(claude_json, company, &run, std::slice::from_ref(&spec), held, channel)?;
         let subject = match (channel, task) {
             (Some(channel), _) => format!("#{channel}"),
             (None, Some(task)) => task.key.clone(),

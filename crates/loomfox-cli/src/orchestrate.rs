@@ -68,7 +68,8 @@ fn wake(here: &Here, posted: &[(Mailbox, mail::Mail)], interrupt: bool) -> Vec<S
             let resumed = loomfox_host::summon::agent_for(&here.globe, &here.company, worker)
                 .and_then(|spec| {
                     let host = loomfox_host::summon::host_in(&dir)?;
-                    loomfox_host::recover::resume_for_mail(&host, &here.company, worker, std::slice::from_ref(&spec))
+                    let claude_json = loomfox_core::folder_trust::user_claude_json().unwrap_or_default();
+                    loomfox_host::recover::resume_for_mail(&host, &claude_json, &here.company, worker, std::slice::from_ref(&spec))
                 });
             match resumed {
                 Ok(true) => reached.push(mailbox.handle()),

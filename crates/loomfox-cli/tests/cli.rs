@@ -2706,11 +2706,11 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "{stubs}/got-$n"; done"#
     // The gates a fresh run has hold a resume too: nothing below starts it again.
     lose_host();
     let host = host_of(&env, spawn_host(&env, Some(loomfox_host::BUILD)));
+    let spec_of = || loomfox_agents::catalog::builtins().into_iter().find(|spec| spec.id == "claude").unwrap();
     let wake = |prompt: &str| {
         let open = loomfox_core::Company::open(&company).unwrap();
         let task = loomfox_core::task::get(&project, &foxes, &key).unwrap();
-        let spec = loomfox_agents::catalog::builtins().into_iter().find(|spec| spec.id == "claude").unwrap();
-        loomfox_host::summon::start(&host, &open, spec, loomfox_host::summon::Start {
+        loomfox_host::summon::start(&host, &open, spec_of(), loomfox_host::summon::Start {
             project: &project,
             worker: "ren",
             prompt: prompt.into(),
@@ -2733,11 +2733,53 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "{stubs}/got-$n"; done"#
     let granted = std::fs::read_to_string(&fox_toml).unwrap();
     std::fs::write(&fox_toml, granted.lines().filter(|line| !line.starts_with("trust_projects")).map(|line| format!("{line}\n")).collect::<String>()).unwrap();
     loomfox_core::folder_trust::untrust_claude(&claude_json, &task.dir).unwrap();
+    // The project's own Agent folder trust, kept in the app's state in the test's home: off too.
+    let found = Process::new("find").arg(&env.home).args(["-name", "trusted-repos.toml"]).output().unwrap();
+    let repo_trust: Vec<(PathBuf, String)> = String::from_utf8_lossy(&found.stdout).lines().map(PathBuf::from).map(|file| {
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        (file, text)
+    }).collect();
     let held = wake("Back to the calendar");
     assert!(held.as_ref().is_err_and(|why| why.contains(loomfox_host::summon::HELD)), "{held:?}");
-    assert!(loomfox_core::approval::list(&company).iter().any(|item| item.access.is_some()), "an access request asks you");
+    let asks_for_booking = || {
+        loomfox_core::approval::list(&company).iter().filter(|item| item.status == loomfox_core::approval::Status::Pending).filter_map(|item| item.access.clone()).any(|ask| ask.fox == "ren" && ask.project.as_deref() == Some("booking") && Path::new(&ask.target).canonicalize().ok() == task.dir.canonicalize().ok())
+    };
+    assert!(asks_for_booking(), "an access request asks you for the session's own folder");
     not_started("trust revoked");
+    // A clean Needs you, so the next path is seen asking on its own.
+    std::fs::remove_dir_all(loomfox_core::approval::dir(&company)).unwrap();
+    assert!(!asks_for_booking());
+    // Mail with no task to the bot: not resumed in that folder either; you are asked.
+    let sent = env.json(&["send", "--to", "worker:ren", "--body", "And the month view"]);
+    assert_eq!(sent["delivered_now"], serde_json::json!([]), "trust revoked: {sent}");
+    assert!(asks_for_booking(), "mail: you are asked for the session's folder");
+    not_started("mail, trust revoked");
+    // A clean Needs you, so the next path is seen asking on its own.
+    std::fs::remove_dir_all(loomfox_core::approval::dir(&company)).unwrap();
+    assert!(!asks_for_booking());
+    // A wake in a folder it may work in (a channel's own), with no task: the session it would
+    // resume works in the project, whose trust is gone, so it is held there too.
+    let general = loomfox_core::channel::create(&company, &loomfox_core::channel::NewChannel { name: "general".into(), ..Default::default() }).unwrap();
+    let in_channel = loomfox_host::summon::start(&host, &loomfox_core::Company::open(&company).unwrap(), spec_of(), loomfox_host::summon::Start {
+        project: &general.folder(),
+        worker: "ren",
+        prompt: "Kai in #general: the calendar?".into(),
+        task: None,
+        by: Some("GOD".into()),
+        goal: None,
+        channel: Some("general"),
+        thread: None,
+        post: None,
+        claude_json: &claude_json,
+    });
+    assert!(in_channel.as_ref().is_err_and(|why| why.contains(loomfox_host::summon::HELD)), "{in_channel:?}");
+    assert!(asks_for_booking(), "a channel wake: you are asked for the session's folder");
+    not_started("channel wake, trust revoked");
     std::fs::write(&fox_toml, &granted).unwrap();
+    for (file, text) in &repo_trust {
+        std::fs::write(file, text).unwrap();
+    }
     // Paused, or at its budget's hard stop: neither a wake nor mail resumes it.
     for reason in ["you", "budget"] {
         loomfox_core::fox::set_paused_reason(&company, "ren", Some(reason)).unwrap();
