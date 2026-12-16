@@ -128,9 +128,9 @@ pub fn resume_with_mail(
 /// once it is back at its prompt (else at the end of its next turn). Whether the mail was typed
 /// in now.
 pub fn resume_for_mail(host: &Arc<Host>, company: &loomfox_core::Company, worker: &str, agents: &[AgentSpec]) -> Result<bool, String> {
-    // A bot that may not start now (paused, over budget) keeps its mail for later, as before.
-    if let Some(why) = crate::summon::refusal(company, worker) {
-        return Err(why);
+    // A bot that may not start now (paused, over budget, not hired) keeps its mail for later.
+    if crate::summon::refusal(company, worker).is_some() {
+        return Ok(false);
     }
     let listed = host.list().map_err(|error| error.to_string())?;
     let Some(run) = waiting_run(company, worker, None, &listed) else { return Ok(false) };

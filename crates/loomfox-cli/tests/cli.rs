@@ -2661,6 +2661,8 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "{stubs}/got-$n"; done"#
     let host = host_of(&env, spawn_host(&env, Some(loomfox_host::BUILD)));
     let spec = loomfox_agents::catalog::builtins().into_iter().find(|spec| spec.id == "claude").unwrap();
     let claude_json = env.home.join(".claude.json");
+    // You let Ren work in the project, as Allow on a held run does.
+    loomfox_core::fox::trust_project(&company, "ren", "booking").unwrap();
     let start = loomfox_host::summon::Start {
         project: &project,
         worker: "ren",
@@ -2701,13 +2703,58 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "{stubs}/got-$n"; done"#
     assert_eq!(runs().len(), 1, "no fresh run beside it");
     host.close();
 
-    // A paused bot keeps its mail for later: its session isn't resumed.
+    // The gates a fresh run has hold a resume too: nothing below starts it again.
     lose_host();
-    loomfox_core::fox::set_paused_reason(&company, "ren", Some("you")).unwrap();
+    let host = host_of(&env, spawn_host(&env, Some(loomfox_host::BUILD)));
+    let wake = |prompt: &str| {
+        let open = loomfox_core::Company::open(&company).unwrap();
+        let task = loomfox_core::task::get(&project, &foxes, &key).unwrap();
+        let spec = loomfox_agents::catalog::builtins().into_iter().find(|spec| spec.id == "claude").unwrap();
+        loomfox_host::summon::start(&host, &open, spec, loomfox_host::summon::Start {
+            project: &project,
+            worker: "ren",
+            prompt: prompt.into(),
+            task: Some(&task),
+            by: Some("GOD".into()),
+            goal: None,
+            channel: None,
+            thread: None,
+            post: None,
+            claude_json: &claude_json,
+        })
+    };
+    let fox_toml = company.join("foxes/ren/fox.toml");
+    let not_started = |what: &str| {
+        assert!(read_stub("started-4").is_none(), "{what}: not started");
+        assert!(loomfox_host::recover::to_recover(&file, &host.list().unwrap()), "{what}: still waiting");
+        assert_eq!(runs().len(), 1, "{what}: no run either");
+    };
+    // Its folder trust taken back (no grant, no record of the folder): held for you to allow.
+    let granted = std::fs::read_to_string(&fox_toml).unwrap();
+    std::fs::write(&fox_toml, granted.lines().filter(|line| !line.starts_with("trust_projects")).map(|line| format!("{line}\n")).collect::<String>()).unwrap();
+    loomfox_core::folder_trust::untrust_claude(&claude_json, &task.dir).unwrap();
+    let held = wake("Back to the calendar");
+    assert!(held.as_ref().is_err_and(|why| why.contains(loomfox_host::summon::HELD)), "{held:?}");
+    assert!(loomfox_core::approval::list(&company).iter().any(|item| item.access.is_some()), "an access request asks you");
+    not_started("trust revoked");
+    std::fs::write(&fox_toml, &granted).unwrap();
+    // Paused, or at its budget's hard stop: neither a wake nor mail resumes it.
+    for reason in ["you", "budget"] {
+        loomfox_core::fox::set_paused_reason(&company, "ren", Some(reason)).unwrap();
+        assert!(wake("Back to the calendar").is_err(), "{reason}");
+        let sent = env.json(&["send", "--to", "worker:ren", "--body", "And the month view"]);
+        assert_eq!(sent["delivered_now"], serde_json::json!([]), "{reason}: {sent}");
+        not_started(reason);
+    }
+    loomfox_core::fox::set_paused_reason(&company, "ren", None).unwrap();
+    // A hire still waiting for your approval: not resumed either.
+    loomfox_core::fox::set_pending(&company, "ren", true).unwrap();
+    assert!(loomfox_core::Company::open(&company).unwrap().foxes().iter().any(|fox| fox.id == "ren" && fox.pending));
+    assert!(wake("Back to the calendar").is_err(), "not hired");
     let sent = env.json(&["send", "--to", "worker:ren", "--body", "And the month view"]);
-    assert_eq!(sent["delivered_now"], serde_json::json!([]), "{sent}");
-    assert!(read_stub("started-4").is_none(), "not started");
-    assert!(loomfox_host::recover::lost_with_host(&file));
+    assert_eq!(sent["delivered_now"], serde_json::json!([]), "not hired: {sent}");
+    not_started("not hired");
+    host.close();
 }
 
 #[cfg(unix)]

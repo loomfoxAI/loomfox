@@ -61,7 +61,8 @@ fn wake(here: &Here, posted: &[(Mailbox, mail::Mail)], interrupt: bool) -> Vec<S
         // A bot with no live run whose session waits after a host loss: that session resumes in
         // place and gets the mail, rather than it waiting for a fresh run.
         if let Mailbox::Worker(worker) = mailbox {
-            if !loomfox_host::recover::may_wait(&here.company, worker) {
+            // A paused, over-budget or unhired bot keeps its mail for later: nothing resumes.
+            if loomfox_host::summon::refusal(&here.company, worker).is_some() || !loomfox_host::recover::may_wait(&here.company, worker) {
                 continue;
             }
             let resumed = loomfox_host::summon::agent_for(&here.globe, &here.company, worker)

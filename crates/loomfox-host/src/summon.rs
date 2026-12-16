@@ -298,21 +298,6 @@ pub fn start(host: &Arc<Host>, company: &Company, spec: AgentSpec, start: Start)
         None if project.kind == ProjectKind::Code => project.repo().ok_or_else(|| format!("{} has no repository.", project.name))?,
         None => project.work_dir(),
     };
-    // Its session went with the host and waits: resumed in place, with this as its mail, never a
-    // fresh run beside it (as a live run gets a mention as mail). A task's run resumes only its
-    // session in the task's folder; anything else, its latest. It already worked in that folder,
-    // so nothing about its trust changed.
-    let same_folder = task.map(|_| folder.as_path());
-    if let Ok(listed) = host.list()
-        && let Some(run) = crate::recover::waiting_run(company, worker, same_folder, &listed)
-    {
-        let subject = match (channel, task) {
-            (Some(channel), _) => format!("#{channel}"),
-            (None, Some(task)) => task.key.clone(),
-            (None, None) => "Loomfox".to_string(),
-        };
-        return crate::recover::resume_with_mail(host, company, &run, std::slice::from_ref(&spec), subject, prompt);
-    }
     // A bot's run in a project folder its agent hasn't been told to trust is held here, before
     // anything starts: it would only stop at the agent's question. You answer in Needs you.
     let trusted = if project.id.is_empty() || !company.foxes().iter().any(|fox| fox.id == worker) {
@@ -344,6 +329,25 @@ pub fn start(host: &Arc<Host>, company: &Company, spec: AgentSpec, start: Start)
             Err(why) => return Err(Refusal { name: name_of(company, worker), why }.line()),
         }
     };
+    // Its session went with the host and waits: resumed in place, with this as its mail, never a
+    // fresh run beside it (as a live run gets a mention as mail). A task's run resumes only its
+    // session in the task's folder; anything else, its latest. Only after the same gates as a
+    // fresh run: a paused, over-budget or unhired bot isn't resumed, and one whose folder trust
+    // was taken back is held above.
+    let same_folder = task.map(|_| folder.as_path());
+    if let Ok(listed) = host.list()
+        && let Some(run) = crate::recover::waiting_run(company, worker, same_folder, &listed)
+    {
+        if let Some(why) = refusal(company, worker) {
+            return Err(why);
+        }
+        let subject = match (channel, task) {
+            (Some(channel), _) => format!("#{channel}"),
+            (None, Some(task)) => task.key.clone(),
+            (None, None) => "Loomfox".to_string(),
+        };
+        return crate::recover::resume_with_mail(host, company, &run, std::slice::from_ref(&spec), subject, prompt);
+    }
     let mut spec = spec;
     let file = SessionFile::new(&project.sessions_dir()).map_err(|error| format!("Could not make a session file: {error}"))?;
     let skills = crate::dir().map(|dir| loomfox_core::session_skills::scratch(&dir));
