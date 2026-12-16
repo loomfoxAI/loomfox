@@ -394,6 +394,13 @@ impl Shell {
         holds_selected && !ui.collapsed_projects.contains(&project.id)
     }
 
+    /// Project `ix` was opened by hand: it isn't New any more.
+    fn seen_left_project(&mut self, ix: usize) {
+        if let Some(id) = self.current_company().and_then(|company| company.projects.get(ix)).map(|project| project.id.clone()) {
+            self.seen_new_project(&id);
+        }
+    }
+
     fn toggle_left_project(&mut self, ix: usize, cx: &mut Context<Self>) {
         let open = self.left_project_open(ix);
         let Some(id) = self.current_company().and_then(|company| company.projects.get(ix)).map(|p| p.id.clone()) else { return };
@@ -471,6 +478,11 @@ impl Shell {
             let cloning = self.cloning_row(theme, cx);
             let cloning_group = cloning.as_ref().and(self.projects.add_to_group);
             let mut cloning = cloning;
+            // Projects just added (and in no group) come first, right under the company.
+            let is_new = |ix: &usize| ui.group_of(&company.projects[*ix].id).is_none() && self.project_is_new(&company.projects[*ix].id);
+            for ix in listed.iter().copied().filter(is_new) {
+                list.extend(self.left_project(ix, theme, cx));
+            }
             for (group_ix, group) in ui.groups.iter().enumerate() {
                 let members: Vec<usize> =
                     listed.iter().copied().filter(|ix| group.projects.contains(&company.projects[*ix].id)).collect();
@@ -497,7 +509,7 @@ impl Shell {
                     );
                 }
             }
-            for ix in listed.iter().copied().filter(|ix| ui.group_of(&company.projects[*ix].id).is_none()) {
+            for ix in listed.iter().copied().filter(|ix| ui.group_of(&company.projects[*ix].id).is_none() && !is_new(ix)) {
                 list.extend(self.left_project(ix, theme, cx));
             }
             list.extend(cloning);
@@ -517,6 +529,7 @@ impl Shell {
         list.push(self.command_dialog(theme, cx));
         list.push(self.command_confirm_dialog(theme, cx));
         list.push(self.remove_project_dialog(theme, cx));
+        list.push(self.import_sheet(theme, cx));
         div()
             .flex_none()
             .w(px(SIDEBAR))
@@ -884,7 +897,8 @@ impl Shell {
         let hover = format!("project-header-{ix}");
         let menu_open = self.projects.menu == Some(ix);
         let code = project.repo.is_some();
-        let roll = (!open).then(|| self.roll(self.project_roll(ix, cx), format!("project-{ix}"), theme, cx));
+        let new = self.project_is_new(&project.id);
+        let roll = (!open && !new).then(|| self.roll(self.project_roll(ix, cx), format!("project-{ix}"), theme, cx));
         let new_worktree = div()
             .id(("project-new-worktree", ix))
             .on_click(cx.listener(move |this, _, window, cx| {
@@ -925,7 +939,10 @@ impl Shell {
                 .when(project.hidden, |this| this.opacity(0.5))
                 .when(menu_open, |this| this.bg(hover_bg()))
                 .hover(|style| style.bg(hover_bg()))
-                .on_click(cx.listener(move |this, _, _, cx| this.toggle_left_project(ix, cx)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.seen_left_project(ix);
+                    this.toggle_left_project(ix, cx)
+                }))
                 .on_mouse_down(gpui::MouseButton::Right, self.on_project_right_click(ix, cx))
                 // Dropped on another project, it takes that place (and joins its group).
                 .on_drag(
@@ -947,6 +964,22 @@ impl Shell {
                 .child(project_tile(project, 22.0))
                 .child(div().flex_shrink(1.0).min_w(px(NAME_MIN)).truncate().child(project.name.clone()))
                 .child(div().flex_1())
+                .when(new, |this| {
+                    this.child(probed(
+                        format!("project-new-{ix}"),
+                        div()
+                            .flex_none()
+                            .when(!menu_open, |this| this.group_hover(SharedString::from(hover.clone()), |s| s.invisible()))
+                            .when(menu_open, |this| this.invisible())
+                            .px(px(6.0))
+                            .rounded(px(5.0))
+                            .bg(brand::success().opacity(0.16))
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(brand::success())
+                            .child("New"),
+                    ))
+                })
                 // The counts give way to the row's buttons on hover.
                 .children(roll.map(|roll| {
                     div()
@@ -1124,7 +1157,10 @@ impl Shell {
                 .cursor_pointer()
                 .when(selected, |this| this.bg(selected_bg()))
                 .hover(|style| style.bg(hover_bg()))
-                .on_click(cx.listener(move |this, _, window, cx| this.open_left(path.clone(), None, window, cx)))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.seen_left_project(ix);
+                    this.open_left(path.clone(), None, window, cx)
+                }))
                 .child(self.user_avatar(20.0, theme))
                 .child(div().font_weight(FontWeight::SEMIBOLD).text_color(theme.foreground).child("You"))
                 .child(div().ml_auto().min_w_0().truncate().text_xs().font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).text_color(theme.muted_foreground).child(branch)),
@@ -1338,14 +1374,15 @@ impl Shell {
                 )))
                 .into_any_element();
         }
-        menu.item(MenuItem::new("Clone from GitHub").icon_svg(GITHUB).on_select(cx.listener(move |this, _, window, cx| {
+        menu.item(MenuItem::new("Clone from GitHub").icon_svg(GITHUB).shortcut("⌘⇧G").on_select(cx.listener(move |this, _, window, cx| {
                 close(this);
                 this.open_clone_github(None, window, cx);
             })))
-            .item(MenuItem::new("Open a folder").icon_svg(FOLDER_OPEN).shortcut("⇧⌘O").on_select(cx.listener(
+            // The folder is added at once, a shell opens in it and a toast offers Undo.
+            .item(MenuItem::new("Open a folder").icon_svg(FOLDER_OPEN).shortcut("⌘O").on_select(cx.listener(
                 move |this, _, window, cx| {
                     close(this);
-                    this.browse_for_project(window, cx);
+                    this.open_folder_here(window, cx);
                 },
             )))
             .item(MenuItem::new("New empty project").icon_svg(FOLDER_PLUS).shortcut("⇧⌘N").on_select(cx.listener(
@@ -1354,6 +1391,11 @@ impl Shell {
                     this.open_empty_project(None, window, cx);
                 },
             )))
+            .separator()
+            .item(MenuItem::new("Import existing projects…").icon_svg(DOWNLOAD).on_select(cx.listener(move |this, _, _, cx| {
+                close(this);
+                this.open_import_sheet(cx);
+            })))
             .separator()
             .item(MenuItem::new("New group").icon_svg(LAYERS).on_select(cx.listener(move |this, _, window, cx| {
                 close(this);

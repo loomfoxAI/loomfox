@@ -36,8 +36,9 @@ pub(in crate::shell) struct AddToast {
     pub id: Option<String>,
     pub title: String,
     pub line: String,
-    /// Undo takes the link away again (Open a folder only).
-    pub undo: bool,
+    /// The projects Undo takes away again (Open a folder, or a whole import): only their links
+    /// and waiting sessions, never a folder. Empty: no Undo.
+    pub undo: Vec<String>,
     pub ok: bool,
 }
 
@@ -161,14 +162,17 @@ fn clone_url(typed: &str) -> String {
     if bare_host && !typed.starts_with('/') { format!("https://{typed}") } else { typed.to_string() }
 }
 
-/// The toast's second line for a linked folder.
-fn linked_line(path: &Path, branch: Option<&str>, kind: ProjectKind) -> String {
+/// The toast's second line for a linked folder: in Code mode a git repo's shell is open in it.
+fn linked_line(path: &Path, branch: Option<&str>, kind: ProjectKind, code: bool) -> String {
     let at = crate::shell::display_path(path);
     let what = match (kind, branch) {
         (ProjectKind::Code, Some(branch)) => format!("a git repo on {branch}"),
         (ProjectKind::Code, None) => "a git repo".to_string(),
         (ProjectKind::Folder, _) => "a folder, not a git repo".to_string(),
     };
+    if code && kind == ProjectKind::Code {
+        return format!("Linked at {at}, {what}. A shell is open in it.");
+    }
     format!("Linked at {at}, {what}. Give it a lead bot or a task when you’re ready.")
 }
 
@@ -213,7 +217,7 @@ impl Shell {
         self.projects.add.new_ids.remove(&(company, id.to_string()));
     }
 
-    fn show_add_toast(&mut self, mut toast: AddToast, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn show_add_toast(&mut self, mut toast: AddToast, cx: &mut Context<Self>) {
         self.projects.add.toast_seq += 1;
         let seq = self.projects.add.toast_seq;
         toast.seq = seq;
@@ -235,7 +239,26 @@ impl Shell {
     fn project_added(&mut self, company: PathBuf, id: String, title: String, line: String, undo: bool, cx: &mut Context<Self>) {
         self.reload(cx);
         self.projects.add.new_ids.insert((company.clone(), id.clone()));
+        let undo = if undo { vec![id.clone()] } else { Vec::new() };
         self.show_add_toast(AddToast { seq: 0, company, id: Some(id), title, line, undo, ok: true }, cx);
+    }
+
+    /// Code mode lands on project `id`: it opens in the sidebar with its You row selected, which
+    /// opens a shell there. A folder project (no repo) has no row to select.
+    pub(in crate::shell) fn land_on_project(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(repo) = self.current_company().and_then(|company| company.projects.iter().find(|project| project.id == id)).and_then(|project| project.repo.clone()) else {
+            return;
+        };
+        let id = id.to_string();
+        self.update_company_ui(
+            move |ui| {
+                ui.collapsed_projects.remove(&id);
+                ui.open_projects.insert(id);
+            },
+            cx,
+        );
+        let row = self.row_path(&repo).unwrap_or(repo);
+        self.select_worktree(Some(row), window, cx);
     }
 
     /// Open a folder in Companies mode: the Mac's folder picker, then [`Shell::link_folder`].
@@ -263,8 +286,10 @@ impl Shell {
     /// Links `path` as a project of the current company at once, named for the folder: a git
     /// repo's top folder as code, anything else as a folder. The page stays; a toast says it.
     /// A folder that already is a project says which one. The repository's hooks stay off.
+    /// In Code mode it then lands on the project ([`Shell::land_on_project`]), as on an existing one.
     pub(in crate::shell) fn link_folder(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let Some((company, _)) = self.add_company() else { return };
+        let code = self.mode == crate::shell::CODE_MODE;
         let job = cx.background_executor().spawn(async move {
             let folder = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
             if let Some(taken) = project::linked_to(&company, &path) {
@@ -280,7 +305,7 @@ impl Shell {
                 Ok(made) => {
                     let at = made.external.clone().unwrap_or(path);
                     let branch = (made.kind == ProjectKind::Code).then(|| git::current_branch(&at)).flatten();
-                    let line = linked_line(&at, branch.as_deref(), made.kind);
+                    let line = linked_line(&at, branch.as_deref(), made.kind, code);
                     (company, Ok((made.id, made.name, line)))
                 },
                 Err(error) => (company, Err((folder, None, error))),
@@ -288,26 +313,67 @@ impl Shell {
         });
         cx.spawn_in(window, async move |this, cx| {
             let (company, result) = job.await;
-            let _ = this.update(cx, |this, cx| match result {
-                Ok((id, name, line)) => this.project_added(company, id, format!("{name} added"), line, true, cx),
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok((id, name, line)) => {
+                    this.project_added(company, id.clone(), format!("{name} added"), line, true, cx);
+                    if code {
+                        this.land_on_project(&id, window, cx);
+                    }
+                },
                 Err((folder, id, error)) => {
                     let title = if id.is_some() { format!("{folder} is already here") } else { format!("{folder} wasn’t added") };
-                    this.show_add_toast(AddToast { seq: 0, company, id, title, line: error, undo: false, ok: false }, cx);
+                    if let Some(id) = id.as_deref().filter(|_| code) {
+                        this.land_on_project(id, window, cx);
+                    }
+                    this.show_add_toast(AddToast { seq: 0, company, id, title, line: error, undo: Vec::new(), ok: false }, cx);
                 },
             });
         })
         .detach();
     }
 
-    /// Undo on the toast: the project's link goes; the folder stays as it is.
+    /// Undo on the toast: the shells open in those projects close, their waiting sessions and
+    /// links go; the folders stay as they are.
     fn undo_added(&mut self, cx: &mut Context<Self>) {
         let Some(toast) = self.projects.add.toast.take() else { return };
-        let Some(id) = toast.id.clone() else { return };
-        self.projects.add.new_ids.remove(&(toast.company.clone(), id.clone()));
-        match project::undo_add(&toast.company, &id) {
+        if toast.undo.is_empty() {
+            return;
+        }
+        let places: Vec<(PathBuf, Option<PathBuf>)> = self
+            .companies
+            .iter()
+            .find(|company| company.path == toast.company)
+            .map(|company| {
+                company.projects.iter().filter(|project| toast.undo.contains(&project.id)).map(|project| (project.path.clone(), project.repo.clone())).collect()
+            })
+            .unwrap_or_default();
+        let shown: Vec<PathBuf> = self
+            .tab_sets
+            .keys()
+            .filter(|path| places.iter().any(|(dir, repo)| crate::shell::organisms::code_sidebar::in_project(path, dir, repo.as_deref())))
+            .cloned()
+            .collect();
+        for path in shown {
+            if let Some(set) = self.tab_sets.remove(&path) {
+                for tab in set.panes.into_values().flat_map(|pane| pane.tabs) {
+                    if let Some(view) = tab.terminal() {
+                        view.update(cx, |view, _| view.close());
+                    }
+                }
+            }
+            if self.selected.as_ref() == Some(&path) {
+                self.selected = None;
+            }
+        }
+        for id in &toast.undo {
+            self.projects.add.new_ids.remove(&(toast.company.clone(), id.clone()));
+            self.projects.add.import.waiting.borrow_mut().clear();
+        }
+        match loomfox_core::import::undo(&toast.company, &toast.undo) {
             Ok(()) => self.reload(cx),
             Err(error) => {
-                self.show_add_toast(AddToast { seq: 0, company: toast.company, id: None, title: "Couldn’t undo".into(), line: error, undo: false, ok: false }, cx);
+                self.reload(cx);
+                self.show_add_toast(AddToast { seq: 0, company: toast.company, id: None, title: "Couldn’t undo".into(), line: error, undo: Vec::new(), ok: false }, cx);
             },
         }
         cx.notify();
@@ -323,7 +389,10 @@ impl Shell {
     pub(in crate::shell) fn add_toast(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let toast = self.projects.add.toast.clone()?;
         let mut actions = div().flex().gap(px(8.0)).pt(px(8.0));
-        if let Some(id) = toast.id.clone() {
+        let open_shown = toast.id.is_some() && self.mode != crate::shell::CODE_MODE;
+        let has_actions = open_shown || !toast.undo.is_empty();
+        // A project page is Companies mode's: Code mode's toast never jumps there.
+        if let Some(id) = toast.id.clone().filter(|_| self.mode != crate::shell::CODE_MODE) {
             actions = actions.child(probed(
                 "add-toast-open",
                 Button::new("add-toast-open", "Open project").variant(ButtonVariant::Outline).on_click(cx.listener(move |this, _, _, cx| {
@@ -331,7 +400,7 @@ impl Shell {
                 })),
             ));
         }
-        if toast.undo {
+        if !toast.undo.is_empty() {
             actions = actions.child(probed(
                 "add-toast-undo",
                 Button::new("add-toast-undo", "Undo").variant(ButtonVariant::Outline).on_click(cx.listener(|this, _, _, cx| this.undo_added(cx))),
@@ -366,7 +435,7 @@ impl Shell {
                         .gap(px(2.0))
                         .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(toast.title.clone()))
                         .child(div().text_sm().text_color(theme.muted_foreground).child(toast.line.clone()))
-                        .child(actions),
+                        .when(has_actions, |this| this.child(actions)),
                 ),
         );
         // Above the Code status bar there.
@@ -475,7 +544,7 @@ impl Shell {
                         // Closed while it ran: the toast says it's done.
                         if !shown {
                             let line = "It’s cloned into the company’s projects folder. Give it a lead bot or a task when you’re ready.".to_string();
-                            this.show_add_toast(AddToast { seq: 0, company, id: Some(made.id), title: format!("{} added", made.name), line, undo: false, ok: true }, cx);
+                            this.show_add_toast(AddToast { seq: 0, company, id: Some(made.id), title: format!("{} added", made.name), line, undo: Vec::new(), ok: true }, cx);
                         }
                     },
                     Err(error) => {
@@ -484,7 +553,7 @@ impl Shell {
                             add.clone_error = Some(error);
                             if !add.clone_open {
                                 let title = "The clone didn’t finish".to_string();
-                                this.show_add_toast(AddToast { seq: 0, company, id: None, title, line: this.projects.add.clone_error.clone().unwrap_or_default(), undo: false, ok: false }, cx);
+                                this.show_add_toast(AddToast { seq: 0, company, id: None, title, line: this.projects.add.clone_error.clone().unwrap_or_default(), undo: Vec::new(), ok: false }, cx);
                             }
                         }
                     },
@@ -887,9 +956,13 @@ mod tests {
 
     #[test]
     fn the_toast_says_where_it_is_linked_and_on_what() {
-        let line = linked_line(Path::new("/work/kitsune-booking"), Some("main"), ProjectKind::Code);
+        let line = linked_line(Path::new("/work/kitsune-booking"), Some("main"), ProjectKind::Code, false);
         assert_eq!(line, "Linked at /work/kitsune-booking, a git repo on main. Give it a lead bot or a task when you’re ready.");
-        assert!(linked_line(Path::new("/work/notes"), None, ProjectKind::Folder).contains("a folder, not a git repo"));
+        assert!(linked_line(Path::new("/work/notes"), None, ProjectKind::Folder, false).contains("a folder, not a git repo"));
+        // In Code mode a shell is open in the repo.
+        let line = linked_line(Path::new("/work/kitsune-booking"), Some("main"), ProjectKind::Code, true);
+        assert_eq!(line, "Linked at /work/kitsune-booking, a git repo on main. A shell is open in it.");
+        assert!(!linked_line(Path::new("/work/notes"), None, ProjectKind::Folder, true).contains("shell"));
         assert_eq!(possessive("Alex’s company"), "Alex’s company’s");
         assert_eq!(possessive("Kilns"), "Kilns’");
     }

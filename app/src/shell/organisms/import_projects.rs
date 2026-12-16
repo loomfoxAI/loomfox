@@ -1,4 +1,4 @@
-//! Import existing projects, from the Companies + menu: many at once, from the repos in a folder
+//! Import existing projects, from the + menu in Companies and Code mode: many at once, from the repos in a folder
 //! of yours or from what another coding app knows ([`loomfox_core::import`]). Each comes in linked
 //! where it is; the other app is only read. Sessions that come with them wait in Code mode as
 //! Idle (or Done) rows under their project and resume their own conversation when opened, never
@@ -144,6 +144,41 @@ fn waiting_line(imported: &[import::Imported]) -> Option<String> {
     Some(format!("{them} in Code mode under {under}, as {rows}. Switch with Code at the top."))
 }
 
+/// Code mode's toast after an import, which it shows in place of the done sheet: its title, and
+/// where the sessions wait (or that the projects are just linked), with what wasn't imported.
+fn code_import_toast(from: &str, outcome: &Outcome) -> (String, String) {
+    let imported = &outcome.imported;
+    let title = format!("{} imported from {from}", count(imported.len(), "project", "projects"));
+    let with: Vec<&import::Imported> = imported.iter().filter(|made| made.sessions > 0).collect();
+    let total: usize = with.iter().map(|made| made.sessions).sum();
+    let their = if imported.len() == 1 { "Its" } else { "Their" };
+    let mut line = match with.as_slice() {
+        [] if imported.len() == 1 => "It’s linked where it is. Nothing runs until you open it.".to_string(),
+        [] => "They’re linked where they are. Nothing runs until you open one.".to_string(),
+        with => {
+            let under = match with {
+                [one] => one.name.clone(),
+                [a, b] => format!("{} and {}", a.name, b.name),
+                many => format!("{} projects", many.len()),
+            };
+            if total == 1 {
+                format!("{their} session waits under {under} as an Idle row. Click it to resume it; nothing runs until you do.")
+            } else {
+                format!("{their} {total} sessions wait under {under} as Idle rows. Click one to resume it; nothing runs until you do.")
+            }
+        },
+    };
+    match outcome.failed.as_slice() {
+        [] => {},
+        [(path, why)] => {
+            let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+            line.push_str(&format!(" {name} wasn’t imported: {why}"));
+        },
+        failed => line.push_str(&format!(" {} weren’t imported.", failed.len())),
+    }
+    (title, line)
+}
+
 /// A row's line on the done sheet: "Linked at ~/code/x · 3 worktrees · 2 sessions ready to resume".
 fn done_line(made: &import::Imported) -> String {
     let mut line = format!("Linked at {}", crate::shell::display_path(&made.path));
@@ -280,8 +315,10 @@ impl Shell {
         (key, picked)
     }
 
-    /// Import N projects: links each ticked folder, then the done sheet.
-    fn import_now(&mut self, cx: &mut Context<Self>) {
+    /// Import N projects: links each ticked folder, then the done sheet. In Code mode there is no
+    /// done sheet: the sheet closes on the first project (the one with sessions, if any) open
+    /// in the sidebar with its You row selected, and a toast with Undo says it.
+    fn import_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (key, mut picked) = self.import_picked();
         let Some(company) = self.current_company().map(|company| company.path.clone()) else { return };
         if picked.is_empty() || self.projects.add.import.busy {
@@ -304,16 +341,15 @@ impl Shell {
         ui.error = None;
         cx.notify();
         let job_from = from.clone();
-        let job = cx.background_executor().spawn(async move { import::import(&company, &picked, sessions, &job_from) });
-        cx.spawn(async move |this, cx| {
+        let code = self.mode == crate::shell::CODE_MODE;
+        let job_company = company.clone();
+        let job = cx.background_executor().spawn(async move { import::import(&job_company, &picked, sessions, &job_from) });
+        cx.spawn_in(window, async move |this, cx| {
             let outcome = job.await;
-            let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 this.reload(cx);
-                let company = this.current_company().map(|company| company.path.clone());
-                if let Some(company) = company {
-                    for made in &outcome.imported {
-                        this.projects.add.new_ids.insert((company.clone(), made.id.clone()));
-                    }
+                for made in &outcome.imported {
+                    this.projects.add.new_ids.insert((company.clone(), made.id.clone()));
                 }
                 let ui = &mut this.projects.add.import;
                 ui.busy = false;
@@ -323,12 +359,22 @@ impl Shell {
                         Some((_, why)) => why.clone(),
                         None => "Nothing was imported: each one already is a project here.".into(),
                     });
+                } else if code {
+                    ui.open = false;
+                    let (title, line) = code_import_toast(&from, &outcome);
+                    let first = outcome.imported.iter().find(|made| made.sessions > 0).or(outcome.imported.first()).map(|made| made.id.clone());
+                    let undo = outcome.imported.iter().map(|made| made.id.clone()).collect();
+                    if let Some(first) = &first {
+                        this.land_on_project(first, window, cx);
+                    }
+                    let toast = crate::shell::organisms::add_project::AddToast { seq: 0, company: company.clone(), id: first, title, line, undo, ok: true };
+                    this.show_add_toast(toast, cx);
                 } else {
                     ui.done = Some((from, outcome));
                     ui.step = Step::Done;
                 }
                 // What is a project now shows so on the sheets.
-                let keys: Vec<String> = ui.scans.keys().cloned().collect();
+                let keys: Vec<String> = this.projects.add.import.scans.keys().cloned().collect();
                 for key in keys {
                     this.scan_source(key, cx);
                 }
@@ -575,8 +621,8 @@ impl Shell {
                 let shell = cx.entity().downgrade();
                 this.child(probed(
                     "import-go",
-                    pill_button("import-go", label, false, move |_, _, cx| {
-                        let _ = shell.update(cx, |this, cx| this.import_now(cx));
+                    pill_button("import-go", label, false, move |_, window, cx| {
+                        let _ = shell.update(cx, |this, cx| this.import_now(window, cx));
                     })
                     .when(n == 0, |this| this.opacity(0.5)),
                 ))
@@ -870,6 +916,11 @@ impl Shell {
             ),
             "cursor" => format!(" remembers {total} recent folders. Only the folders come over: Cursor’s chats stay in Cursor."),
             "paseo" => format!(" has {}. Each comes over linked where it is, with its sessions in Code mode.", count(total, "project", "projects")),
+            // Over Code mode the sessions resume right here.
+            _ if self.mode == crate::shell::CODE_MODE => format!(
+                " has {}. Each comes over linked where it is, with its worktrees and its open sessions, ready to resume here.",
+                count(total, "project", "projects")
+            ),
             _ => format!(
                 " has {}. Each comes over linked where it is, with its open sessions ready to resume in Code mode.",
                 count(total, "project", "projects")
@@ -1248,6 +1299,29 @@ mod tests {
 
     fn made(name: &str, worktrees: usize, sessions: usize) -> import::Imported {
         import::Imported { id: name.into(), name: name.into(), path: PathBuf::from(format!("/Users/a/code/{name}")), worktrees, sessions }
+    }
+
+    #[test]
+    fn code_mode_lands_with_a_toast_that_says_where_the_sessions_wait() {
+        let outcome = |imported: Vec<import::Imported>| Outcome { imported, ..Default::default() };
+        let three = outcome(vec![made("kitsune-booking", 1, 2), made("slot-api", 0, 0), made("admin-site", 1, 0)]);
+        assert_eq!(
+            code_import_toast("Orca", &three),
+            (
+                "3 projects imported from Orca".to_string(),
+                "Their 2 sessions wait under kitsune-booking as Idle rows. Click one to resume it; nothing runs until you do.".to_string()
+            )
+        );
+        let one = outcome(vec![made("kitsune-booking", 0, 1)]);
+        assert_eq!(
+            code_import_toast("Orca", &one).1,
+            "Its session waits under kitsune-booking as an Idle row. Click it to resume it; nothing runs until you do."
+        );
+        let none = outcome(vec![made("slot-api", 0, 0), made("admin-site", 0, 0)]);
+        assert_eq!(code_import_toast("~/code", &none).1, "They’re linked where they are. Nothing runs until you open one.");
+        let mut failed = outcome(vec![made("slot-api", 0, 0)]);
+        failed.failed.push((PathBuf::from("/code/notes"), "No such folder.".into()));
+        assert!(code_import_toast("Orca", &failed).1.ends_with("notes wasn’t imported: No such folder."));
     }
 
     #[test]

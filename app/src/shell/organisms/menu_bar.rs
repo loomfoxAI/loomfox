@@ -508,14 +508,13 @@ impl Shell {
                 this.go_code(cx);
                 this.browse_for_project(window, cx);
             }))
-            // The + menu's shortcuts: in Companies mode the project is added where you are.
+            // The + menu's shortcuts: in Companies mode the project is added where you are; in
+            // Code mode a shell opens in it.
             .on_action(cx.listener(|this, _: &OpenFolder, window, cx| {
-                if this.mode == COMPANIES_MODE {
-                    this.open_folder_here(window, cx);
-                } else {
+                if this.mode != COMPANIES_MODE {
                     this.go_code(cx);
-                    this.browse_for_project(window, cx);
                 }
+                this.open_folder_here(window, cx);
             }))
             .on_action(cx.listener(|this, _: &CloneRepo, window, cx| {
                 if this.mode == COMPANIES_MODE {
