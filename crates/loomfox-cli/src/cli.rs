@@ -325,9 +325,10 @@ pub enum ProjectCommand {
     },
     /// Create a project.
     Create {
-        /// Display name; the id is made from it.
+        /// Display name; the id is made from it. With --path or --clone it defaults to the
+        /// folder's or the repository's name (" 2", " 3"… when a project has it).
         #[arg(long)]
-        name: String,
+        name: Option<String>,
         /// Code (git) or folder. Default: code, or folder for --path to a folder without git.
         #[arg(long, value_enum)]
         kind: Option<KindArg>,
