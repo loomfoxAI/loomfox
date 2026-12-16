@@ -1211,6 +1211,7 @@ impl Shell {
             || self.profile.open
             || self.tasks.new_task.open
             || self.tasks.new_project.open
+            || self.projects.add.import.open
             || self.tasks.merge.open
             || self.tasks.discard.open
             || self.tasks.status_open

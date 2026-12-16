@@ -714,6 +714,19 @@ pub fn forget(project_dir: &Path, conversation: &str) -> Result<(), String> {
     save_waiting(project_dir, sessions)
 }
 
+/// Undoes an import right after it: each project's waiting sessions go, then its link
+/// ([`project::undo_add`]). The folders themselves, and the other app, are never touched.
+pub fn undo(company: &Path, ids: &[String]) -> Result<(), String> {
+    let mut problems = Vec::new();
+    for id in ids {
+        let dir = company.join("projects").join(id);
+        if let Err(error) = save_waiting(&dir, Vec::new()).and_then(|()| project::undo_add(company, id)) {
+            problems.push(error);
+        }
+    }
+    if problems.is_empty() { Ok(()) } else { Err(problems.join(" ")) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -911,5 +924,30 @@ mod tests {
         let outcome = import(&second, &found[..1], false, "Orca");
         assert_eq!(outcome.imported[0].sessions, 0);
         assert!(waiting(&project::listed(&second)[0].path).is_empty());
+    }
+
+    #[test]
+    fn undoing_an_import_drops_its_links_and_waiting_sessions_and_leaves_the_folders() {
+        let (dir, company) = crate::project::tests::company();
+        let booking = dir.path().join("code/kitsune-booking");
+        repo(&booking, "main");
+        std::fs::write(booking.join("README.md"), "mine").unwrap();
+        let mut found = scan_folders(&dir.path().join("code"));
+        found[0].sessions =
+            vec![FoundSession { agent: "claude".into(), conversation: ID_A.into(), cwd: booking.clone(), done: false, last: 1 }];
+        let outcome = import(&company, &found, true, "Orca");
+        let made = &outcome.imported[0];
+        let project_dir = company.join("projects").join(&made.id);
+        assert_eq!(waiting(&project_dir).len(), 1);
+        // A shell opened on it meanwhile leaves a session record.
+        std::fs::create_dir_all(project_dir.join("sessions")).unwrap();
+        std::fs::write(project_dir.join("sessions/shell.toml"), "").unwrap();
+        undo(&company, std::slice::from_ref(&made.id)).unwrap();
+        assert!(waiting(&project_dir).is_empty(), "no session waits any more");
+        assert!(project::listed(&company).is_empty(), "the link is gone");
+        assert_eq!(std::fs::read_to_string(booking.join("README.md")).unwrap(), "mine", "the folder is untouched");
+        assert!(booking.join(".git").is_dir());
+        // The folder can be imported again.
+        assert_eq!(import(&company, &found, true, "Orca").imported.len(), 1);
     }
 }
