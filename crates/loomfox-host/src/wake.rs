@@ -173,28 +173,13 @@ pub fn deliver_after(host_dir: &Path, session_file: &Path, interrupt: bool, quie
     if run.ended.is_some() {
         return Delivery::Nothing;
     }
-    let waiting = mail::waiting(&company, &mail::Mailbox::Dispatch(run.n)).len();
-    if waiting == 0 {
-        return Delivery::Nothing;
-    }
-    let Ok(host) = Host::connect(host_dir) else { return Delivery::Waiting(waiting, "no session host".into()) };
-    let delivery = deliver_on(&host, session_file, interrupt, quiet);
-    host.close();
-    delivery
-}
-
-/// [`deliver_after`] over a connection to the host already open (left open).
-pub fn deliver_on(host: &Arc<Host>, session_file: &Path, interrupt: bool, quiet: Duration) -> Delivery {
-    let Some((company, run)) = dispatch::by_session_file(session_file) else { return Delivery::Nothing };
-    if run.ended.is_some() {
-        return Delivery::Nothing;
-    }
     let mailbox = mail::Mailbox::Dispatch(run.n);
     let waiting = mail::waiting(&company, &mailbox).len();
     if waiting == 0 {
         return Delivery::Nothing;
     }
-    let Some(info) = live_session(host, session_file) else {
+    let Ok(host) = Host::connect(host_dir) else { return Delivery::Waiting(waiting, "no session host".into()) };
+    let Some(info) = live_session(&host, session_file) else {
         return Delivery::Waiting(waiting, "the session isn't open".into());
     };
     let records = session::read(session_file).unwrap_or_default();
@@ -206,6 +191,7 @@ pub fn deliver_on(host: &Arc<Host>, session_file: &Path, interrupt: bool, quiet:
         let Ok(mut terminal) = host.attach(&info) else { return Delivery::Waiting(waiting, "no session host".into()) };
         let screen = settled_text(&mut terminal);
         if shows_choice(&screen) {
+            host.close();
             return Delivery::Waiting(waiting, asking_detail(agent_of(&records), session_file).into());
         }
         let _ = session::append(session_file, session::SessionEvent::Status { status: SessionStatus::Ready, detail: None });
@@ -213,6 +199,7 @@ pub fn deliver_on(host: &Arc<Host>, session_file: &Path, interrupt: bool, quiet:
         seen = Some((terminal, screen));
     }
     if let Err(reason) = may_type_after(&info, turn, interrupt, quiet) {
+        host.close();
         return Delivery::Waiting(waiting, reason.into());
     }
     // A choice on screen (a dialog, a menu): never typed into, as Enter would pick an option.
@@ -231,6 +218,7 @@ pub fn deliver_on(host: &Arc<Host>, session_file: &Path, interrupt: bool, quiet:
             status: SessionStatus::NeedsYou,
             detail: Some(asking.clone()),
         });
+        host.close();
         return Delivery::Waiting(waiting, asking.into());
     }
     if interrupt {
@@ -244,6 +232,7 @@ pub fn deliver_on(host: &Arc<Host>, session_file: &Path, interrupt: bool, quiet:
         host.inject(info.id, b"\r").is_ok()
     });
     std::thread::sleep(Duration::from_millis(100));
+    host.close();
     delivery
 }
 
@@ -333,6 +322,8 @@ pub fn deliver_all_except(host_dir: &Path, company: &Path, interrupt: bool, skip
             reached.push(run.session_file.clone());
         }
     }
+    // Mail held for a bot whose session waits after a host loss resumes that session.
+    reached.extend(crate::recover::resume_held(host_dir, &company));
     reached
 }
 

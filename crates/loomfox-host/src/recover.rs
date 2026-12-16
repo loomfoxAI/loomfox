@@ -119,9 +119,7 @@ pub fn resume_with_mail(
         interrupt: false,
     };
     loomfox_core::orchestrate::send(company, &loomfox_core::orchestrate::Sender::You, message, &live)?;
-    // Its agent draws its resumed conversation first; the mail waits for the prompt.
-    std::thread::sleep(RESUME_SETTLE);
-    let _ = crate::wake::deliver_on(host, &run.session_file, false, crate::wake::QUIET_FOR);
+    let _ = deliver_resumed(host, &run.session_file);
     Ok(run.n)
 }
 
@@ -130,12 +128,52 @@ pub fn resume_with_mail(
 /// once it is back at its prompt (else at the end of its next turn). Whether the mail was typed
 /// in now.
 pub fn resume_for_mail(host: &Arc<Host>, company: &loomfox_core::Company, worker: &str, agents: &[AgentSpec]) -> Result<bool, String> {
+    // A bot that may not start now (paused, over budget) keeps its mail for later, as before.
+    if let Some(why) = crate::summon::refusal(company, worker) {
+        return Err(why);
+    }
     let listed = host.list().map_err(|error| error.to_string())?;
     let Some(run) = waiting_run(company, worker, None, &listed) else { return Ok(false) };
     // Reopening its run hands it the mail held for the bot ([`loomfox_core::run_end::reopen`]).
     respawn(host, &run.session_file, agents, GridSize::default())?;
+    Ok(matches!(deliver_resumed(host, &run.session_file), crate::wake::Delivery::Typed(_)))
+}
+
+/// Every bot of `company` with mail held for it (no live run) whose session waits after a host
+/// loss: that session resumes in place on the host in `host_dir` and gets the mail
+/// ([`resume_for_mail`]). The session files whose mail was typed in now.
+pub fn resume_held(host_dir: &Path, company: &loomfox_core::Company) -> Vec<PathBuf> {
+    let held: Vec<String> = company
+        .foxes()
+        .into_iter()
+        .map(|fox| fox.id)
+        .filter(|id| loomfox_core::mail::waiting_count(&company.path, &loomfox_core::mail::Mailbox::Worker(id.clone())) > 0)
+        .filter(|id| may_wait(company, id))
+        .collect();
+    if held.is_empty() {
+        return Vec::new();
+    }
+    let Ok(host) = crate::summon::host_in(host_dir) else { return Vec::new() };
+    let globe = loomfox_core::worker::globe_of(&company.path).unwrap_or_default();
+    let mut reached = Vec::new();
+    for worker in held {
+        let resumed = crate::summon::agent_for(&globe, company, &worker)
+            .and_then(|spec| resume_for_mail(&host, company, &worker, std::slice::from_ref(&spec)));
+        if let Ok(true) = resumed
+            && let Some(run) = loomfox_core::dispatch::list(company).into_iter().filter(|run| run.worker.as_deref() == Some(worker.as_str()) && run.ended.is_none()).max_by_key(|run| run.n)
+        {
+            reached.push(run.session_file);
+        }
+    }
+    reached
+}
+
+/// Types the mail waiting for the session in `file`, just resumed on `host`, once its agent has
+/// drawn its conversation and is back at its prompt; over a connection of its own to that host,
+/// so a tab showing the session over `host`'s connection keeps its stream.
+fn deliver_resumed(host: &Host, file: &Path) -> crate::wake::Delivery {
     std::thread::sleep(RESUME_SETTLE);
-    Ok(matches!(crate::wake::deliver_on(host, &run.session_file, false, crate::wake::QUIET_FOR), crate::wake::Delivery::Typed(_)))
+    crate::wake::deliver(&host.dir, file, false)
 }
 
 /// How long a resumed agent is given to come back to its prompt before its mail is typed in:

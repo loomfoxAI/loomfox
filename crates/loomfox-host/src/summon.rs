@@ -298,11 +298,13 @@ pub fn start(host: &Arc<Host>, company: &Company, spec: AgentSpec, start: Start)
         None if project.kind == ProjectKind::Code => project.repo().ok_or_else(|| format!("{} has no repository.", project.name))?,
         None => project.work_dir(),
     };
-    // Its session in this folder went with the host and waits there: resumed in place, with this
-    // as its mail, never a fresh run beside it. It already worked in this folder, so nothing
-    // about its trust changed.
+    // Its session went with the host and waits: resumed in place, with this as its mail, never a
+    // fresh run beside it (as a live run gets a mention as mail). A task's run resumes only its
+    // session in the task's folder; anything else, its latest. It already worked in that folder,
+    // so nothing about its trust changed.
+    let same_folder = task.map(|_| folder.as_path());
     if let Ok(listed) = host.list()
-        && let Some(run) = crate::recover::waiting_run(company, worker, Some(&folder), &listed)
+        && let Some(run) = crate::recover::waiting_run(company, worker, same_folder, &listed)
     {
         let subject = match (channel, task) {
             (Some(channel), _) => format!("#{channel}"),

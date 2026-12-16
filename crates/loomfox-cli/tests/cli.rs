@@ -2654,7 +2654,7 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "{stubs}/got-$n"; done"#
     // A wake that would start its run in that folder again: the same.
     lose_host();
     let open = loomfox_core::Company::open(&company).unwrap();
-    let project = loomfox_core::Project::open(&company.join("projects/booking"));
+    let project = loomfox_core::Project::open(company.join("projects/booking"));
     let foxes: Vec<String> = open.foxes().into_iter().map(|fox| fox.id).collect();
     let key = runs()[0].task.clone().unwrap();
     let task = loomfox_core::task::get(&project, &foxes, &key).unwrap();
@@ -2673,11 +2673,41 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "{stubs}/got-$n"; done"#
         post: None,
         claude_json: &claude_json,
     };
-    assert_eq!(loomfox_host::summon::start(&host, &open, spec, start).map(u64::from), Ok(n), "its own run, resumed");
-    assert_eq!(args_of(2)[..2], ["--resume".to_string(), chosen], "{:?}", args_of(2));
+    assert_eq!(loomfox_host::summon::start(&host, &open, spec.clone(), start).map(u64::from), Ok(n), "its own run, resumed");
+    assert_eq!(args_of(2)[..2], ["--resume".to_string(), chosen.clone()], "{:?}", args_of(2));
     wait_until("the wake typed in", || read_stub("got-2").is_some_and(|got| got.contains("Pick the calendar up again")));
     assert_eq!(runs().len(), 1, "no fresh run beside it");
     host.close();
+
+    // A channel mention wakes it in the project's folder, not the task's: its waiting session
+    // still takes it, as a live run takes a mention as mail.
+    lose_host();
+    let host = host_of(&env, spawn_host(&env, Some(loomfox_host::BUILD)));
+    let mention = loomfox_host::summon::Start {
+        project: &project,
+        worker: "ren",
+        prompt: "Kai in #general: is the calendar done?".into(),
+        task: None,
+        by: Some("GOD".into()),
+        goal: None,
+        channel: Some("general"),
+        thread: None,
+        post: None,
+        claude_json: &claude_json,
+    };
+    assert_eq!(loomfox_host::summon::start(&host, &open, spec, mention).map(u64::from), Ok(n));
+    assert_eq!(args_of(3)[..2], ["--resume".to_string(), chosen], "{:?}", args_of(3));
+    wait_until("the mention typed in", || read_stub("got-3").is_some_and(|got| got.contains("is the calendar done?")));
+    assert_eq!(runs().len(), 1, "no fresh run beside it");
+    host.close();
+
+    // A paused bot keeps its mail for later: its session isn't resumed.
+    lose_host();
+    loomfox_core::fox::set_paused_reason(&company, "ren", Some("you")).unwrap();
+    let sent = env.json(&["send", "--to", "worker:ren", "--body", "And the month view"]);
+    assert_eq!(sent["delivered_now"], serde_json::json!([]), "{sent}");
+    assert!(read_stub("started-4").is_none(), "not started");
+    assert!(loomfox_host::recover::lost_with_host(&file));
 }
 
 #[cfg(unix)]

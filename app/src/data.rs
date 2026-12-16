@@ -2158,8 +2158,8 @@ mod rederive_tests {
 
     /// A session whose program died (the host lost it, or it was killed) ends on one reconcile
     /// pass: its run ends "host lost" (and one with no run record gets its exit line). It keeps
-    /// its row, linked to its task (whose status stays Doing) with how it ended, until you close
-    /// it; Needs you has nothing for it, and the activity log gets one line, once.
+    /// its row, linked to its task (whose status stays Doing), waiting idle to resume until you
+    /// open or close it; Needs you has nothing for it, and the activity log nothing either.
     #[test]
     fn a_dead_session_ends_on_one_reconcile_pass_and_keeps_its_row() {
         use loomfox_core::task::{self, NewTask};
@@ -2215,16 +2215,16 @@ mod rederive_tests {
         // Needs you's questions are these runs' (`companies::needs`): none.
         assert!(!home.runs.iter().any(|run| run.needs_you), "{:?}", home.runs.iter().map(|run| &run.state).collect::<Vec<_>>());
         assert_eq!(home.sessions.len(), 2, "both keep their rows until closed");
-        assert!(home.sessions.iter().all(|open| matches!(open.state, TaskState::Interrupted { .. })), "{:?}", home.sessions.iter().map(|open| &open.state).collect::<Vec<_>>());
+        // Gone with the host, they wait in place to resume: idle, not interrupted.
+        assert!(home.sessions.iter().all(|open| open.state == TaskState::Idle), "{:?}", home.sessions.iter().map(|open| &open.state).collect::<Vec<_>>());
         let row = companies[0].task_rows().find(|row| row.task.as_ref().is_some_and(|task| task.key == made.key)).unwrap();
         assert_eq!(row.task.as_ref().unwrap().status, TaskStatus::Doing, "its task is unchanged");
-        // At most one informational line in the activity log (one per task and moment), never
-        // written twice.
+        // Waiting to resume isn't news: no Interrupted line in the activity log.
         note_states(&companies);
         note_states(&companies);
         let lines = loomfox_core::activity::recent(&company, 20);
         let interrupted = lines.iter().filter(|event| event.verb == loomfox_core::activity::verb::INTERRUPTED).count();
-        assert_eq!(interrupted, 1, "{lines:?}");
+        assert_eq!(interrupted, 0, "{lines:?}");
     }
 
     /// A task formed from two sessions, by two bots: closing one unlinks only that one, and the
