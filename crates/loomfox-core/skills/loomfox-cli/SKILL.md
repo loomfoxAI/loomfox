@@ -260,7 +260,7 @@ loomfox channel post shop-launch --thread p18f2c… --body "API is up: POST /gif
 - `loomfox channel` (list, read, post, allow): channels; `allow` is the user's OK for bots to work in channel folders.
 - `loomfox goal` (list, create, done) and `loomfox dispatch list`, `loomfox send`, `loomfox ask`, `loomfox reply`, `loomfox done`, `loomfox inbox`: goals and the mail loop (loomfox-orchestration).
 - `loomfox agent` (installed, launch, list, read, send, keys, wait, kill): agents on this Mac and sessions in the host; read, send, keys and wait are for people and debugging (below).
-- `loomfox browser` (rules, check, open, read, back, click, fill, send, pay, download, sign-in): the bot's browser; `check` asks the rules without acting. `pay` and `download` always wait for the user (exit 4).
+- `loomfox browser` (rules, check, open, read, back, click, fill, send, pay, download, sign-in): the bot's browser; `check` asks the rules without acting. `pay` always waits for the user (exit 4); `download` and `send` ask first unless the user let this bot do them on its own.
 - `loomfox simulator` (list, boot, install, launch, openurl, tap, swipe, type, button, screenshot): the iOS Simulator (above).
 - `loomfox devin` (login, logout, status, run): Devin cloud sessions; `login` reads the key from a pipe.
 - `loomfox usage`: what bots' sessions cost this month.
