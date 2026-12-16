@@ -32,10 +32,10 @@ impl ProjectForms {
     pub fn new(cx: &mut Context<Shell>) -> Self {
         Self {
             empty_open: false,
-            empty_name: cx.new(|cx| TextInput::new(cx).placeholder("Project name")),
+            empty_name: cx.new(|cx| TextInput::new(cx).placeholder(t!("forms.project_name"))),
             empty_group: None,
             group_open: false,
-            group_name: cx.new(|cx| TextInput::new(cx).bare().placeholder("New group")),
+            group_name: cx.new(|cx| TextInput::new(cx).bare().placeholder(t!("sidebar.new_group"))),
             group_picked: BTreeSet::new(),
         }
     }
@@ -44,15 +44,15 @@ impl ProjectForms {
 /// A new group's name: what was typed, else "New group".
 fn group_name_or_default(typed: &str) -> String {
     let typed = typed.trim();
-    if typed.is_empty() { "New group".into() } else { typed.to_string() }
+    if typed.is_empty() { t!("sidebar.new_group").into() } else { typed.to_string() }
 }
 
 /// What New group's button says: it makes an empty group, or moves the ticked projects in.
 fn create_group_label(picked: usize) -> String {
     match picked {
-        0 => "Create empty group".into(),
-        1 => "Create with 1 project".into(),
-        n => format!("Create with {n} projects"),
+        0 => t!("forms.create_empty_group").into(),
+        1 => t!("forms.create_with_one").into(),
+        n => t!("forms.create_with_n", count = n).into(),
     }
 }
 
@@ -73,7 +73,7 @@ impl Shell {
     fn create_empty_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.projects.forms.empty_name.read(cx).text().trim().to_string();
         if name.is_empty() {
-            self.tasks.new_project.error = Some("Name the project.".into());
+            self.tasks.new_project.error = Some(t!("add.name_the_project").into());
             cx.notify();
             return;
         }
@@ -93,8 +93,8 @@ impl Shell {
         let group = forms.empty_group.and_then(|ix| self.company_ui().groups.get(ix).map(|group| group.name.clone()));
         let company = self.current_company().map(|company| company.name.clone()).unwrap_or_default();
         let place = match group {
-            Some(group) => format!("In {group}, {company}"),
-            None => format!("In {company}"),
+            Some(group) => String::from(t!("forms.in_group_company", group = group, company = company)),
+            None => String::from(t!("forms.in_company", company = company)),
         };
         let footer = div()
             .w_full()
@@ -103,13 +103,13 @@ impl Shell {
             .justify_end()
             .gap_2()
             .on_children_prepainted(|bounds, _, _| crate::probe::record_all("empty-footer-", &bounds))
-            .child(Button::new("empty-cancel", "Cancel").variant(ButtonVariant::Outline).on_click(cx.listener(|this, _, _, cx| {
+            .child(Button::new("empty-cancel", t!("common.cancel")).variant(ButtonVariant::Outline).on_click(cx.listener(|this, _, _, cx| {
                 this.projects.forms.empty_open = false;
                 cx.notify();
             })))
             .child({
                 let this = cx.entity().downgrade();
-                crate::shell::pages::onboarding::pill_button("empty-create", if busy { "Creating…" } else { "Create" }.to_string(), false, move |_, window, cx| {
+                crate::shell::pages::onboarding::pill_button("empty-create", if busy { t!("forms.creating") } else { t!("forms.create") }.to_string(), false, move |_, window, cx| {
                     let _ = this.update(cx, |this, cx| {
                         if !this.tasks.new_project.busy {
                             this.create_empty_project(window, cx);
@@ -121,7 +121,7 @@ impl Shell {
             .flex()
             .flex_col()
             .gap(px(12.0))
-            .child(div().text_size(px(16.0)).font_weight(FontWeight::BOLD).child("New empty project"))
+            .child(div().text_size(px(16.0)).font_weight(FontWeight::BOLD).child(t!("plus.new_empty_project")))
             .child(
                 div()
                     .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
@@ -195,7 +195,7 @@ impl Shell {
             let project = &company.projects[ix];
             let id = project.id.clone();
             let on = forms.group_picked.contains(&id);
-            let now = ui.group_of(&id).and_then(|group| ui.groups.get(group)).map(|group| group.name.clone()).unwrap_or_else(|| "No group".into());
+            let now = ui.group_of(&id).and_then(|group| ui.groups.get(group)).map(|group| group.name.clone()).unwrap_or_else(|| t!("sidebar.no_group").into());
             probed(
                 format!("new-group-pick-{ix}"),
                 div()
@@ -267,9 +267,9 @@ impl Shell {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(crate::shell::templates::companies::probed_wide("new-group-name", div().w_full().child(forms.group_name.clone()))),
                     )
-                    .child(div().flex_none().text_xs().text_color(theme.muted_foreground).child(format!("in {}", company.name))),
+                    .child(div().flex_none().text_xs().text_color(theme.muted_foreground).child(t!("forms.in_name", name = company.name))),
             )
-            .child(div().text_xs().text_color(theme.muted_foreground).child("Move projects in now, or leave them all unticked to start empty."))
+            .child(div().text_xs().text_color(theme.muted_foreground).child(t!("forms.move_in_now")))
             .child(div().id("new-group-list").max_h(px(200.0)).overflow_y_scroll().flex().flex_col().children(rows))
             .child(
                 div()
@@ -281,7 +281,7 @@ impl Shell {
                     .border_t_1()
                     .border_color(theme.border)
                     .on_children_prepainted(|bounds, _, _| crate::probe::record_all("new-group-footer-", &bounds))
-                    .child(Button::new("new-group-cancel", "Cancel").variant(ButtonVariant::Outline).on_click(cx.listener(|this, _, _, cx| {
+                    .child(Button::new("new-group-cancel", t!("common.cancel")).variant(ButtonVariant::Outline).on_click(cx.listener(|this, _, _, cx| {
                         this.projects.forms.group_open = false;
                         cx.notify();
                     })))
@@ -317,7 +317,7 @@ impl Shell {
                 .hover(|style| style.bg(brand::panel_raised()).text_color(theme.foreground))
                 .on_click(cx.listener(move |this, _, window, cx| this.open_empty_project(Some(group), window, cx)))
                 .child(icon(PLUS).size(px(12.0)))
-                .child("Add a project"),
+                .child(t!("forms.add_a_project")),
         )
     }
 }

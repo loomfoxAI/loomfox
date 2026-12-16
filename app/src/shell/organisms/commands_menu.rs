@@ -31,7 +31,7 @@ const SEARCH_FROM: usize = 2;
 pub(in crate::shell) struct CommandsUi {
     /// The pane whose menu is open.
     pub open: Option<PaneId>,
-    query: Entity<TextInput>,
+    pub(in crate::shell) query: Entity<TextInput>,
     /// Each project folder's commands, read when first needed and again when the menu opens.
     cache: RefCell<HashMap<PathBuf, Vec<Command>>>,
     /// The command last run, by project folder: its label and [`Command::key`].
@@ -55,7 +55,7 @@ pub(in crate::shell) struct CommandForm {
     /// The command being edited, else a new one.
     editing: Option<usize>,
     project: PathBuf,
-    label: Entity<TextInput>,
+    pub(in crate::shell) label: Entity<TextInput>,
     command: Entity<TextInput>,
     enter: bool,
     error: Option<String>,
@@ -63,7 +63,7 @@ pub(in crate::shell) struct CommandForm {
 
 impl CommandsUi {
     pub fn new(cx: &mut Context<Shell>) -> Self {
-        let query = cx.new(|cx| TextInput::new(cx).placeholder("Search quick commands..."));
+        let query = cx.new(|cx| TextInput::new(cx).placeholder(t!("commands.search")));
         let query_events = cx.subscribe(&query, |_, _, event: &InputEvent, cx| {
             if let InputEvent::Change(_) = event {
                 cx.notify();
@@ -79,7 +79,7 @@ impl CommandsUi {
                 open: false,
                 editing: None,
                 project: PathBuf::new(),
-                label: cx.new(|cx| TextInput::new(cx).placeholder("Start dev server")),
+                label: cx.new(|cx| TextInput::new(cx).placeholder(t!("commands.label_placeholder"))),
                 command: cx.new(|cx| TextInput::new(cx).placeholder("npm run dev").multi_line(3)),
                 enter: true,
                 error: None,
@@ -206,7 +206,7 @@ impl Shell {
         let command = form.command.read(cx).text().trim().to_string();
         let label = form.label.read(cx).text().trim().to_string();
         if command.is_empty() {
-            self.commands.form.error = Some("Type the command to run.".into());
+            self.commands.form.error = Some(t!("commands.type_command").into());
             cx.notify();
             return;
         }
@@ -220,7 +220,7 @@ impl Shell {
             None => list.push(new),
         }
         if let Err(error) = commands::save(&project, &list) {
-            self.commands.form.error = Some(format!("Couldn't save {}: {error}", commands::FILE));
+            self.commands.form.error = Some(t!("commands.couldnt_save", file = commands::FILE, error = error).into());
             cx.notify();
             return;
         }
@@ -258,7 +258,7 @@ impl Shell {
         let last =
             self.commands.last.get(&project).filter(|(label, _)| list.iter().any(|command| &command.label == label));
         let open = self.commands.open == Some(pane);
-        let run_label = last.map(|(label, _)| label.clone()).unwrap_or_else(|| "Run".into());
+        let run_label = last.map(|(label, _)| label.clone()).unwrap_or_else(|| t!("commands.run").into());
         let play = div()
             .id(("qc-play", pane as usize))
             .h(px(24.0))
@@ -316,7 +316,7 @@ impl Shell {
                     crate::probe::record(format!("qc-play-{pane}"), *bounds);
                 }
             })
-            .child(Tooltip::new(("qc-play-tip", pane as usize), "Run quick command").trigger(play))
+            .child(Tooltip::new(("qc-play-tip", pane as usize), t!("commands.run_quick")).trigger(play))
             .child(menu)
             .into_any_element()
     }
@@ -325,11 +325,11 @@ impl Shell {
         let query = self.commands.query.read(cx).text().to_string();
         let shown: Vec<(usize, &Command)> =
             list.iter().enumerate().filter(|(_, command)| command.matches(&query)).collect();
-        let empty = if list.is_empty() { "No commands yet" } else { "No commands match" };
+        let empty = if list.is_empty() { t!("commands.none_yet") } else { t!("commands.none_match") };
         let action = |name: &'static str,
                       ix: usize,
                       glyph: &'static [u8],
-                      tip: &'static str,
+                      tip: gpui::SharedString,
                       theme: &Theme,
                       handler: ClickHandler| {
             Tooltip::new((name, ix), tip).trigger(
@@ -394,7 +394,7 @@ impl Shell {
                             "qc-copy",
                             ix,
                             COPY,
-                            "Copy command",
+                            t!("commands.copy").into(),
                             theme,
                             Box::new(cx.listener(move |_, _, _, cx| {
                                 cx.stop_propagation();
@@ -405,7 +405,7 @@ impl Shell {
                             "qc-edit",
                             ix,
                             PENCIL,
-                            "Edit",
+                            t!("commands.edit").into(),
                             theme,
                             Box::new(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
@@ -416,7 +416,7 @@ impl Shell {
                             "qc-remove",
                             ix,
                             TRASH_2,
-                            "Remove",
+                            t!("commands.remove").into(),
                             theme,
                             Box::new(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
@@ -473,7 +473,7 @@ impl Shell {
                             .text_sm()
                             .hover(|style| style.bg(theme.accent))
                             .child(icon(PLUS).size(px(12.0)).text_color(theme.muted_foreground))
-                            .child("Add command…")
+                            .child(t!("commands.add"))
                             .on_click(cx.listener(|this, _, window, cx| this.open_command_form(None, window, cx))),
                     ),
             )
@@ -486,17 +486,17 @@ impl Shell {
             .flex()
             .gap_2()
             .on_children_prepainted(|bounds, _, _| crate::probe::record_all("qc-footer-", &bounds))
-            .child(Button::new("qc-cancel", "Cancel").variant(ButtonVariant::Outline).on_click(cx.listener(
+            .child(Button::new("qc-cancel", t!("common.cancel")).variant(ButtonVariant::Outline).on_click(cx.listener(
                 |this, _, _, cx| {
                     this.commands.form.open = false;
                     cx.notify();
                 },
             )))
             .child(
-                Button::new("qc-save", "Save")
+                Button::new("qc-save", t!("common.save"))
                     .on_click(cx.listener(|this, _, window, cx| this.save_command_form(window, cx))),
             );
-        let field = |label: &'static str, input: AnyElement| {
+        let field = |label: std::borrow::Cow<'static, str>, input: AnyElement| {
             div()
                 .flex()
                 .flex_col()
@@ -506,8 +506,8 @@ impl Shell {
         };
         Dialog::new("quick-command", form.open)
             .width(px(440.0))
-            .title(if form.editing.is_some() { "Edit Quick Command" } else { "Add Quick Command" })
-            .description(format!("Saved for everyone on this project in {}.", commands::FILE))
+            .title(if form.editing.is_some() { t!("commands.edit_title") } else { t!("commands.add_title") })
+            .description(t!("commands.saved_for_everyone", file = commands::FILE))
             .on_open_change(cx.listener(|this, open: &bool, _, cx| {
                 if !*open {
                     this.commands.form.open = false;
@@ -520,9 +520,9 @@ impl Shell {
                     .flex_col()
                     .gap_4()
                     .on_children_prepainted(|bounds, _, _| crate::probe::record_all("qc-field-", &bounds))
-                    .child(field("Label", form.label.clone().into_any_element()))
-                    .child(field("Command", form.command.clone().into_any_element()))
-                    .child(Checkbox::new("qc-enter", form.enter).label("Append Enter — run immediately").on_toggle(
+                    .child(field(t!("commands.label"), form.label.clone().into_any_element()))
+                    .child(field(t!("commands.command"), form.command.clone().into_any_element()))
+                    .child(Checkbox::new("qc-enter", form.enter).label(t!("commands.append_enter")).on_toggle(
                         cx.listener(|this, on: &bool, _, cx| {
                             this.commands.form.enter = *on;
                             cx.notify();
@@ -550,36 +550,36 @@ impl Shell {
             Some(confirm) => {
                 let label = commands::shown(&confirm.command.label);
                 let description = if confirm.changed {
-                    format!(
-                        "\u{201c}{label}\u{201d} changed in {} since you last ran it. Check what it runs now.",
-                        commands::FILE
-                    )
+                    t!(
+                        "commands.changed_since", label = label,
+                        file = commands::FILE
+                    ).into()
                 } else {
-                    format!("This is the first time you run \u{201c}{label}\u{201d} here. Check what it runs.")
+                    t!("commands.first_time", label = label).into()
                 };
-                let title = if confirm.changed { "Run the changed command?" } else { "Run this command?" };
+                let title = if confirm.changed { t!("commands.run_changed") } else { t!("commands.run_this") };
                 (title, description, commands::shown(&confirm.command.text()), confirm.command.enter)
             },
-            None => ("Run this command?", String::new(), String::new(), true),
+            None => (t!("commands.run_this"), String::new(), String::new(), true),
         };
         // Lookalikes: letters outside ASCII that read as ASCII ones.
         let unusual = confirm.map(|confirm| commands::non_ascii(&confirm.command.text())).unwrap_or_default();
         let unusual = (!unusual.is_empty()).then(|| {
             let list: Vec<String> =
                 unusual.iter().map(|c| format!("\u{201c}{c}\u{201d} U+{:04X}", *c as u32)).collect();
-            format!("Has characters outside ASCII, which can look like others: {}", list.join(", "))
+            t!("commands.non_ascii", chars = list.join(", ")).to_string()
         });
         let footer = div()
             .flex()
             .gap_2()
             .on_children_prepainted(|bounds, _, _| crate::probe::record_all("qc-confirm-", &bounds))
-            .child(Button::new("qc-confirm-cancel", "Cancel").variant(ButtonVariant::Outline).on_click(cx.listener(
+            .child(Button::new("qc-confirm-cancel", t!("common.cancel")).variant(ButtonVariant::Outline).on_click(cx.listener(
                 |this, _, _, cx| {
                     this.commands.confirm = None;
                     cx.notify();
                 },
             )))
-            .child(Button::new("qc-confirm-run", "Run").on_click(cx.listener(|this, _, window, cx| {
+            .child(Button::new("qc-confirm-run", t!("commands.run")).on_click(cx.listener(|this, _, window, cx| {
                 let Some(confirm) = this.commands.confirm.take() else { return };
                 if let Some(project) = this.command_project() {
                     this.approve(&project, &confirm.command);
@@ -615,9 +615,9 @@ impl Shell {
                         this.child(div().text_xs().text_color(theme.destructive).child(unusual))
                     })
                     .child(div().text_xs().text_color(theme.muted_foreground).child(if enter {
-                        "It runs as soon as it's pasted (Enter is on)."
+                        t!("commands.runs_on_paste")
                     } else {
-                        "It's pasted without Enter: nothing runs until you press it."
+                        t!("commands.pasted_no_enter")
                     })),
             )
             .footer(footer)

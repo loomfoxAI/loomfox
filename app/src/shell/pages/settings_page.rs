@@ -13,7 +13,7 @@ use crate::shell::Shell;
 use crate::shell::pages::onboarding::probed;
 use crate::shell::molecules::project_tile::{ICONS, SWATCHES, auto_swatch, tile};
 use crate::tokens::brand;
-use crate::tokens::icons::{ARROW_LEFT, BELL, BOOK_OPEN, BUILDING_2, COPY, FOLDER_OPEN, HARD_DRIVE, IMAGE, ROTATE_CCW, PLUG, SEARCH, SETTINGS, SHIELD, SQUARE_TERMINAL, TRASH_2, icon};
+use crate::tokens::icons::{ARROW_LEFT, BELL, BOOK_OPEN, BUILDING_2, COPY, FOLDER_OPEN, HARD_DRIVE, LANGUAGES, IMAGE, ROTATE_CCW, PLUG, SEARCH, SETTINGS, SHIELD, SQUARE_TERMINAL, TRASH_2, icon};
 use crate::tokens::theme::Theme;
 use crate::ui::button::{Button, ButtonSize, ButtonVariant};
 use crate::ui::scroll_area::ScrollArea;
@@ -27,6 +27,8 @@ const EMOJI: [&str; 24] = [
 /// Settings' pages.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::shell) enum SettingsSection {
+    /// Settings › General: the app's language.
+    General,
     Agents,
     /// Settings › Globes.
     Globes,
@@ -72,7 +74,8 @@ impl Shell {
     /// Opens Settings at `section`.
     pub(in crate::shell) fn open_settings_section(&mut self, section: SettingsSection, window: &mut Window, cx: &mut Context<Self>) {
         self.ws.page = match section {
-            SettingsSection::Globes
+            SettingsSection::General
+            | SettingsSection::Globes
             | SettingsSection::Hire
             | SettingsSection::You
             | SettingsSection::Company
@@ -136,7 +139,8 @@ impl Shell {
                 self.projects.company_name.update(cx, |input, cx| input.set_text(name, window, cx));
                 self.projects.company_error = None;
             },
-            SettingsSection::Agents
+            SettingsSection::General
+            | SettingsSection::Agents
             | SettingsSection::Hire
             | SettingsSection::Connectors
             | SettingsSection::Library
@@ -144,6 +148,84 @@ impl Shell {
             | SettingsSection::Notifications => {},
         }
         cx.notify();
+    }
+
+    /// Settings › General: the language the app speaks. Automatic follows the system's preferred
+    /// languages; a pick applies at once, without a restart.
+    fn general_page(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        use crate::i18n::Language;
+        let current = self.projects.state.view.language;
+        let radio = |on: bool| {
+            div()
+                .flex_none()
+                .size(px(16.0))
+                .rounded_full()
+                .border_1()
+                .border_color(if on { brand::fox_orange() } else { theme.border })
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(on, |this| this.child(div().size(px(8.0)).rounded_full().bg(brand::fox_orange())))
+        };
+        // Each language by its own name, so it can be found whatever the app speaks now.
+        let choices: [(&'static str, Language, SharedString); 3] = [
+            ("settings-language-auto", Language::Automatic, t!("settings.language_automatic").into()),
+            ("settings-language-en", Language::English, "English".into()),
+            ("settings-language-ko", Language::Korean, "한국어".into()),
+        ];
+        let rows = choices.into_iter().map(|(id, language, label)| {
+            div().flex().child(probed(
+                id,
+                div()
+                    .id(id)
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .py_2()
+                    .cursor_pointer()
+                    .child(radio(current == language))
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, window, cx| this.set_language(language, window, cx))),
+            ))
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child(t!("settings.language")))
+            .child(div().text_sm().text_color(theme.muted_foreground).child(t!("settings.language_line")))
+            .child(div().pt_2().flex().flex_col().children(rows))
+            .into_any_element()
+    }
+
+    /// Saves the language and redraws the app in it, inputs' placeholders too.
+    fn set_language(&mut self, language: crate::i18n::Language, window: &mut Window, cx: &mut Context<Self>) {
+        self.projects.state.view.language = language;
+        self.projects.state.save();
+        crate::i18n::apply(language);
+        self.relabel_inputs(cx);
+        window.refresh();
+        cx.notify();
+    }
+
+    /// Sets the placeholders of the inputs made once at start to the app's language.
+    pub(in crate::shell) fn relabel_inputs(&mut self, cx: &mut Context<Self>) {
+        let inputs = [
+            (self.menu.search.clone(), t!("search.placeholder")),
+            (self.activity.search.clone(), t!("activity.filter_placeholder")),
+            (self.budgets.query.clone(), t!("budgets.find_bot")),
+            (self.commands.query.clone(), t!("commands.search")),
+            (self.projects.clone.query.clone(), t!("clone.search")),
+            (self.projects.forms.empty_name.clone(), t!("forms.project_name")),
+            (self.projects.forms.group_name.clone(), t!("sidebar.new_group")),
+            (self.panes.rename.name.clone(), t!("tabs.rename_placeholder")),
+            (self.projects.group_name.clone(), t!("sidebar.group_name")),
+            (self.commands.form.label.clone(), t!("commands.label_placeholder")),
+        ];
+        for (input, text) in inputs {
+            input.update(cx, |input, cx| input.set_placeholder(text, cx));
+        }
+        self.files.update(cx, |files, cx| files.relabel(cx));
     }
 
     /// Back to the app from Settings.
@@ -178,6 +260,7 @@ impl Shell {
     pub(in crate::shell) fn settings_page(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let section = self.settings_section();
         let page = match section {
+            SettingsSection::General => self.page_frame(&t!("settings.general"), None, self.general_page(theme, cx), theme),
             SettingsSection::Agents => self.page_frame(
                 "Agents",
                 Some(format!("Agents the + menu can start. Saved in {}.", self.agents_file())),
@@ -343,6 +426,19 @@ impl Shell {
                 .child(text.to_string())
         };
         let mut loomfox = Vec::new();
+        if shown(&["general", "language", "english", "korean", "일반", "언어", "한국어"]) {
+            loomfox.push(probed(
+                "settings-tab-general",
+                nav_row(
+                    "settings-tab-general".into(),
+                    section == SettingsSection::General,
+                    icon(LANGUAGES).size(px(16.0)).text_color(theme.muted_foreground).into_any_element(),
+                    t!("settings.general").into(),
+                    None,
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.open_settings_section(SettingsSection::General, window, cx))),
+            ));
+        }
         if shown(&["runtimes", "agents", "claude", "codex", "command", "custom runtime", "custom agent"]) {
             loomfox.push(probed(
                 "settings-tab-0",

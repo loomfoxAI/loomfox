@@ -76,31 +76,31 @@ pub(in crate::shell) fn when_words(then: u64, now: u64) -> String {
     let (at, today) = (loomfox_core::time::local(then), loomfox_core::time::local(now));
     let days = now.saturating_sub(then) / 86_400;
     if at.date == today.date {
-        return "today".into();
+        return t!("import.when.today").into();
     }
     if days < 2 && today.weekday == (at.weekday + 1) % 7 {
-        return "yesterday".into();
+        return t!("import.when.yesterday").into();
     }
     if days < 7 {
-        return ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"][at.weekday].into();
+        let key = format!("import.when.weekday_{}", at.weekday % 7);
+        return t!(&key).into();
     }
-    const MONTHS: [&str; 12] =
-        ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
     let month = at.date.get(5..7).and_then(|month| month.parse::<usize>().ok()).unwrap_or(1);
-    format!("in {}", MONTHS[month.saturating_sub(1) % 12])
+    let key = format!("import.when.month_{}", (month.saturating_sub(1) % 12) + 1);
+    t!("import.when.in_month", month = t!(&key)).into()
 }
 
-/// "1 project", "3 projects".
-fn count(n: usize, one: &str, many: &str) -> String {
-    format!("{n} {}", if n == 1 { one } else { many })
+/// "1 project", "3 projects": `import.{noun}_one` / `_other` in the app's language.
+fn count(n: usize, noun: &str) -> String {
+    crate::i18n::count(n, &format!("import.{noun}"))
 }
 
 /// The word under each app on the left: "5 projects", "14 folders", "9 recent".
 fn app_count(id: &str, n: usize) -> String {
     match id {
-        "claude-code" => count(n, "folder", "folders"),
-        "cursor" => format!("{n} recent"),
-        _ => count(n, "project", "projects"),
+        "claude-code" => count(n, "folders"),
+        "cursor" => t!("import.recent", count = n).into(),
+        _ => count(n, "projects"),
     }
 }
 
@@ -134,59 +134,60 @@ fn waiting_line(imported: &[import::Imported]) -> Option<String> {
     if total == 0 {
         return None;
     }
-    let under = match with.as_slice() {
-        [one] => one.name.clone(),
-        [a, b] => format!("{} and {}", a.name, b.name),
-        many => format!("{} projects", many.len()),
-    };
-    let them = if total == 1 { "The session waits".to_string() } else { format!("The {total} sessions wait") };
-    let rows = if total == 1 { "an Idle row" } else { "Idle rows" };
-    Some(format!("{them} in Code mode under {under}, as {rows}. Switch with Code at the top."))
+    let under = under_words(&with);
+    Some(if total == 1 { t!("import.waits_one", under = under) } else { t!("import.waits_other", count = total, under = under) }.into())
 }
 
 /// Code mode's toast after an import, which it shows in place of the done sheet: its title, and
 /// where the sessions wait (or that the projects are just linked), with what wasn't imported.
 fn code_import_toast(from: &str, outcome: &Outcome) -> (String, String) {
     let imported = &outcome.imported;
-    let title = format!("{} imported from {from}", count(imported.len(), "project", "projects"));
+    let title = t!("import.imported_from", projects = count(imported.len(), "projects"), from = from).into();
     let with: Vec<&import::Imported> = imported.iter().filter(|made| made.sessions > 0).collect();
     let total: usize = with.iter().map(|made| made.sessions).sum();
-    let their = if imported.len() == 1 { "Its" } else { "Their" };
-    let mut line = match with.as_slice() {
-        [] if imported.len() == 1 => "It’s linked where it is. Nothing runs until you open it.".to_string(),
-        [] => "They’re linked where they are. Nothing runs until you open one.".to_string(),
+    let one = imported.len() == 1;
+    let mut line: String = match with.as_slice() {
+        [] if one => t!("import.linked_one").into(),
+        [] => t!("import.linked_other").into(),
         with => {
-            let under = match with {
-                [one] => one.name.clone(),
-                [a, b] => format!("{} and {}", a.name, b.name),
-                many => format!("{} projects", many.len()),
-            };
-            if total == 1 {
-                format!("{their} session waits under {under} as an Idle row. Click it to resume it; nothing runs until you do.")
-            } else {
-                format!("{their} {total} sessions wait under {under} as Idle rows. Click one to resume it; nothing runs until you do.")
+            let under = under_words(with);
+            match (one, total == 1) {
+                (true, true) => t!("import.toast_its_session", under = under),
+                (false, true) => t!("import.toast_their_session", under = under),
+                (true, false) => t!("import.toast_its_sessions", count = total, under = under),
+                (false, false) => t!("import.toast_their_sessions", count = total, under = under),
             }
+            .into()
         },
     };
     match outcome.failed.as_slice() {
         [] => {},
         [(path, why)] => {
             let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-            line.push_str(&format!(" {name} wasn’t imported: {why}"));
+            line.push_str(&t!("import.one_failed", name = name, why = why));
         },
-        failed => line.push_str(&format!(" {} weren’t imported.", failed.len())),
+        failed => line.push_str(&t!("import.some_failed", count = failed.len())),
     }
     (title, line)
 }
 
+/// Where imported sessions wait: "clinic-portal", "a and b", "3 projects".
+fn under_words(with: &[&import::Imported]) -> String {
+    match with {
+        [one] => one.name.clone(),
+        [a, b] => t!("import.a_and_b", a = a.name, b = b.name).into(),
+        many => count(many.len(), "projects"),
+    }
+}
+
 /// A row's line on the done sheet: "Linked at ~/code/x · 3 worktrees · 2 sessions ready to resume".
 fn done_line(made: &import::Imported) -> String {
-    let mut line = format!("Linked at {}", crate::shell::display_path(&made.path));
+    let mut line: String = t!("import.linked_at", path = crate::shell::display_path(&made.path)).into();
     if made.worktrees > 0 {
-        line.push_str(&format!(" · {}", count(made.worktrees, "worktree", "worktrees")));
+        line.push_str(&format!(" · {}", count(made.worktrees, "worktrees")));
     }
     if made.sessions > 0 {
-        line.push_str(&format!(" · {} ready to resume", count(made.sessions, "session", "sessions")));
+        line.push_str(&format!(" · {}", count(made.sessions, "ready_sessions")));
     }
     line
 }
@@ -275,7 +276,7 @@ impl Shell {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Choose a folder to look in".into()),
+            prompt: Some(String::from(t!("import.choose_folder")).into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = paths.await else { return };
@@ -357,7 +358,7 @@ impl Shell {
                 if outcome.imported.is_empty() {
                     ui.error = Some(match outcome.failed.first() {
                         Some((_, why)) => why.clone(),
-                        None => "Nothing was imported: each one already is a project here.".into(),
+                        None => t!("import.nothing_imported").into(),
                     });
                 } else if code {
                     ui.open = false;
@@ -503,8 +504,8 @@ impl Shell {
         let ui = &self.projects.add.import;
         let company = self.current_company().map(|company| company.name.clone()).unwrap_or_default();
         let header = self.import_header(
-            "Import existing projects".into(),
-            format!("Bring the repos you already work on into {company}, many at once. They stay where they are; nothing is copied or moved."),
+            t!("import.title").into(),
+            t!("import.subtitle", company = company).into(),
             false,
             theme,
             cx,
@@ -522,13 +523,13 @@ impl Shell {
                 .child(text)
         };
         let dir = ui.dir.as_deref().map(crate::shell::display_path).unwrap_or_else(|| "~/code".into());
-        let folders_chip = match ui.scans.get(FOLDERS) {
+        let folders_chip: String = match ui.scans.get(FOLDERS) {
             Some(Seen::Found { projects, .. }) => {
                 let repos = projects.iter().filter(|project| project.repo).count();
-                format!("{} in {dir}", count(repos, "repo", "repos"))
+                t!("import.repos_in", repos = count(repos, "repos"), dir = dir).into()
             },
-            Some(Seen::Looking) | None => format!("Looking in {dir}…"),
-            _ => format!("Nothing in {dir}"),
+            Some(Seen::Looking) | None => t!("import.looking_in_dir", dir = dir).into(),
+            _ => t!("import.nothing_in_dir", dir = dir).into(),
         };
         let mut apps: Vec<AnyElement> = Vec::new();
         let mut looking = false;
@@ -542,9 +543,9 @@ impl Shell {
             }
         }
         if apps.is_empty() {
-            apps.push(chip(if looking { "Looking…".into() } else { "No apps found".into() }).into_any_element());
+            apps.push(chip(if looking { t!("import.looking").into() } else { t!("import.no_apps").into() }).into_any_element());
         }
-        let card = |id: &'static str, glyph: &'static [u8], title: &'static str, line: &'static str, chips: Vec<AnyElement>, step: Step| {
+        let card = |id: &'static str, glyph: &'static [u8], title: std::borrow::Cow<'static, str>, line: std::borrow::Cow<'static, str>, chips: Vec<AnyElement>, step: Step| {
             // Half the sheet each: text wraps only in a box of known width. The probe sits on the
             // title (a wrapper around the card would size it to its text).
             div()
@@ -586,16 +587,16 @@ impl Shell {
             .child(card(
                 "import-folders-card",
                 FOLDER,
-                "Folders on this Mac",
-                "Pick a folder like ~/code. Loomfox finds the repos inside it and you tick the ones to bring.",
+                t!("import.folders_on_mac"),
+                t!("import.folders_card_line"),
                 vec![chip(folders_chip).into_any_element()],
                 Step::Folders,
             ))
             .child(card(
                 "import-app-card",
                 LAYOUT_GRID,
-                "From another app",
-                "Bring the projects, worktrees and open sessions you have in another coding app.",
+                t!("import.from_app"),
+                t!("import.from_app_card_line"),
                 apps,
                 Step::FromApp,
             ))
@@ -614,10 +615,10 @@ impl Shell {
             .child(div().flex_1().min_w_0().text_xs().text_color(theme.muted_foreground).children(note))
             .child(probed(
                 "import-cancel",
-                Button::new("import-cancel", "Cancel").variant(ButtonVariant::Outline).on_click(cx.listener(|this, _, _, cx| this.close_import(cx))),
+                Button::new("import-cancel", t!("common.cancel")).variant(ButtonVariant::Outline).on_click(cx.listener(|this, _, _, cx| this.close_import(cx))),
             ))
             .when_some(n, |this, n| {
-                let label = if busy { "Importing…".to_string() } else { format!("Import {}", count(n, "project", "projects")) };
+                let label: String = if busy { t!("import.importing").into() } else { t!("import.import_n", projects = count(n, "projects")).into() };
                 let shell = cx.entity().downgrade();
                 this.child(probed(
                     "import-go",
@@ -706,8 +707,8 @@ impl Shell {
         let ui = &self.projects.add.import;
         let company = self.current_company().map(|company| company.name.clone()).unwrap_or_default();
         let header = self.import_header(
-            "Folders on this Mac".into(),
-            format!("Each one you tick becomes a project in {company}, linked where it is."),
+            t!("import.folders_on_mac").into(),
+            t!("import.folders_sub", company = company).into(),
             true,
             theme,
             cx,
@@ -722,24 +723,24 @@ impl Shell {
                     .map(|(n, project)| {
                         let taken = already.get(&project.path);
                         let sub = match taken {
-                            Some(name) => format!("Already the project {name}"),
-                            None if !project.repo => "A folder, not a git repo · added as a folder project".into(),
+                            Some(name) => t!("import.already_project", name = name).into(),
+                            None if !project.repo => t!("import.folder_not_repo").into(),
                             None if project.worktrees.is_empty() => crate::shell::display_path(&project.path),
                             None => format!(
                                 "{} · {}",
                                 crate::shell::display_path(&project.path),
-                                count(project.worktrees.len(), "worktree", "worktrees")
+                                count(project.worktrees.len(), "worktrees")
                             ),
                         };
                         let chip = project.branch.clone().filter(|_| taken.is_none()).map(|branch| (Some(GIT_BRANCH), branch));
                         self.pick_row(FOLDERS, n, project, taken, sub, Vec::new(), chip, theme, cx)
                     })
                     .collect();
-                (rows, format!("{} found · {} ticked", projects.len(), ticked))
+                (rows, t!("import.found_ticked", found = projects.len(), ticked = ticked).into())
             },
-            Some(Seen::Looking) | None => (vec![self.quiet_line("Looking…", theme)], String::new()),
+            Some(Seen::Looking) | None => (vec![self.quiet_line(&t!("import.looking"), theme)], String::new()),
             Some(Seen::Failed(error)) => (vec![self.quiet_line(error, theme)], String::new()),
-            Some(Seen::NotFound) => (vec![self.quiet_line("That folder isn’t there any more. Pick another with Change….", theme)], String::new()),
+            Some(Seen::NotFound) => (vec![self.quiet_line(&t!("import.folder_gone"), theme)], String::new()),
         };
         let looking = div()
             .flex()
@@ -750,11 +751,11 @@ impl Shell {
             .border_t_1()
             .border_color(theme.border)
             .text_sm()
-            .child(div().text_color(theme.muted_foreground).child("Looking in"))
+            .child(div().text_color(theme.muted_foreground).child(t!("import.looking_in")))
             .child(div().font_weight(FontWeight::SEMIBOLD).child(dir))
             .child(probed(
                 "import-change-dir",
-                Button::new("import-change-dir", "Change…")
+                Button::new("import-change-dir", t!("import.change"))
                     .variant(ButtonVariant::Outline)
                     .on_click(cx.listener(|this, _, window, cx| this.change_import_dir(window, cx))),
             ))
@@ -768,7 +769,7 @@ impl Shell {
             .when_some(ui.error.clone(), |this, error| this.child(div().px(px(PAD)).pt(px(10.0)).child(crate::shell::organisms::tasks::error_box(error, theme))))
             .into_any_element();
         let footer = self.import_footer(
-            Some("Bots work in new worktrees beside your checkout. Your own branch and changes are left alone.".into()),
+            Some(t!("import.worktrees_note").into()),
             Some(ticked),
             theme,
             cx,
@@ -783,8 +784,8 @@ impl Shell {
     fn app_sheet(&self, theme: &Theme, cx: &mut Context<Self>) -> (f32, AnyElement, AnyElement, Option<AnyElement>) {
         let ui = &self.projects.add.import;
         let header = self.import_header(
-            "From another app".into(),
-            "Loomfox reads what the app knows and changes nothing in it. Both apps can keep working on the same folders.".into(),
+            t!("import.from_app").into(),
+            t!("import.from_app_sub").into(),
             true,
             theme,
             cx,
@@ -796,11 +797,11 @@ impl Shell {
             .enumerate()
             .map(|(n, importer)| {
                 let id = importer.id().to_string();
-                let (words, missing) = match ui.scans.get(&id) {
+                let (words, missing): (String, bool) = match ui.scans.get(&id) {
                     Some(Seen::Found { projects, .. }) => (app_count(&id, projects.len()), false),
-                    Some(Seen::NotFound) => ("Not found".to_string(), true),
-                    Some(Seen::Failed(_)) => ("Couldn’t read".to_string(), true),
-                    Some(Seen::Looking) | None => ("Looking…".to_string(), false),
+                    Some(Seen::NotFound) => (t!("import.not_found").into(), true),
+                    Some(Seen::Failed(_)) => (t!("import.couldnt_read").into(), true),
+                    Some(Seen::Looking) | None => (t!("import.looking").into(), false),
                 };
                 let on = id == picked_id;
                 let letters: String = match importer.id() {
@@ -873,13 +874,13 @@ impl Shell {
                 self.app_projects(&picked_id, name, projects, note.clone(), already, theme, cx)
             },
             Some(Seen::Found { note, .. }) => {
-                let text = note.clone().unwrap_or_else(|| format!("{name} has no projects Loomfox can bring."));
-                (self.app_missing(&picked_id, name, Some(text), theme, cx), Some("Nothing is added from an app Loomfox can’t find.".into()), None)
+                let text = note.clone().unwrap_or_else(|| t!("import.no_projects_to_bring", name = name).into());
+                (self.app_missing(&picked_id, name, Some(text), theme, cx), Some(t!("import.nothing_from_missing").into()), None)
             },
             Some(Seen::NotFound) | Some(Seen::Failed(_)) => {
-                (self.app_missing(&picked_id, name, None, theme, cx), Some("Nothing is added from an app Loomfox can’t find.".into()), None)
+                (self.app_missing(&picked_id, name, None, theme, cx), Some(t!("import.nothing_from_missing").into()), None)
             },
-            Some(Seen::Looking) | None => (self.quiet_line("Looking…", theme), None, None),
+            Some(Seen::Looking) | None => (self.quiet_line(&t!("import.looking"), theme), None, None),
         };
         let body = div()
             .mx(px(-PAD))
@@ -910,21 +911,12 @@ impl Shell {
         let now = loomfox_core::time::now_secs();
         let total = projects.len();
         let intro_rest = match id {
-            "claude-code" => format!(
-                " has run in {}. Pick the ones that are projects; each conversation can be picked up again from its row in Code mode.",
-                count(total, "folder", "folders")
-            ),
-            "cursor" => format!(" remembers {total} recent folders. Only the folders come over: Cursor’s chats stay in Cursor."),
-            "paseo" => format!(" has {}. Each comes over linked where it is, with its sessions in Code mode.", count(total, "project", "projects")),
+            "claude-code" => t!("import.intro_claude", folders = count(total, "folders")),
+            "cursor" => t!("import.intro_cursor", count = total),
+            "paseo" => t!("import.intro_paseo", projects = count(total, "projects")),
             // Over Code mode the sessions resume right here.
-            _ if self.mode == crate::shell::CODE_MODE => format!(
-                " has {}. Each comes over linked where it is, with its worktrees and its open sessions, ready to resume here.",
-                count(total, "project", "projects")
-            ),
-            _ => format!(
-                " has {}. Each comes over linked where it is, with its open sessions ready to resume in Code mode.",
-                count(total, "project", "projects")
-            ),
+            _ if self.mode == crate::shell::CODE_MODE => t!("import.intro_code", projects = count(total, "projects")),
+            _ => t!("import.intro_companies", projects = count(total, "projects")),
         };
         let intro = div()
             .px(px(PAD))
@@ -943,26 +935,26 @@ impl Shell {
                 let path = crate::shell::display_path(&project.path);
                 let (sub, chip, lines) = match id {
                     "claude-code" => {
-                        let last = project.last.map(|last| format!(" · last {}", when_words(last, now))).unwrap_or_default();
-                        let talks = count(project.conversations, "conversation", "conversations");
+                        let last = project.last.map(|last| String::from(t!("import.last_when", when = when_words(last, now)))).unwrap_or_default();
+                        let talks = count(project.conversations, "conversations");
                         match taken {
-                            Some(project_name) => (format!("{path}{last}"), Some((None, format!("Already the project {project_name}"))), Vec::new()),
-                            None if !project.repo => (format!("{path} · {talks}"), Some((None, "Not a repo".to_string())), Vec::new()),
+                            Some(project_name) => (format!("{path}{last}"), Some((None, t!("import.already_project", name = project_name).into())), Vec::new()),
+                            None if !project.repo => (format!("{path} · {talks}"), Some((None, t!("import.not_a_repo").into())), Vec::new()),
                             None => (format!("{path}{last}"), Some((None, talks)), Vec::new()),
                         }
                     },
                     "cursor" => {
                         let opened = project.last.map(|last| when_words(last, now)).unwrap_or_default();
-                        let sub = if project.repo {
-                            format!("{path} · Opened {opened}")
+                        let sub: String = if project.repo {
+                            t!("import.path_opened", path = path, when = opened).into()
                         } else {
-                            format!("{path} · Not a repo · opened {opened}")
+                            t!("import.path_not_repo_opened", path = path, when = opened).into()
                         };
-                        (sub, taken.map(|name| (None, format!("Already the project {name}"))), Vec::new())
+                        (sub, taken.map(|name| (None, t!("import.already_project", name = name).into())), Vec::new())
                     },
                     _ => {
                         let lines = if taken.is_some() { Vec::new() } else { self.app_project_lines(project, theme) };
-                        (path, taken.map(|name| (None, format!("Already the project {name}"))), lines)
+                        (path, taken.map(|name| (None, t!("import.already_project", name = name).into())), lines)
                     },
                 };
                 self.pick_row(id, n, project, taken, sub, lines, chip, theme, cx)
@@ -991,23 +983,23 @@ impl Shell {
                         div()
                             .flex()
                             .flex_col()
-                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child("Bring open sessions too"))
+                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(t!("import.bring_sessions")))
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
-                                    .child("They come in as Idle and pick up their own history when you open them. Nothing starts on its own."),
+                                    .child(t!("import.bring_sessions_help")),
                             ),
                     ),
             )
         });
         let skipped = projects.iter().filter(|project| already.contains_key(&project.path)).count();
-        let footer_note = match id {
-            "claude-code" => Some("Folders that aren’t repos, like Downloads, are left unticked.".to_string()),
-            "cursor" => Some("Cursor’s settings and chats are left as they are.".to_string()),
-            "paseo" => Some("A session that already finished comes in as Done, so you can read it and close it.".to_string()),
-            _ if skipped == 1 => Some("One project is already in this company and is skipped.".to_string()),
-            _ if skipped > 1 => Some(format!("{skipped} projects are already in this company and are skipped.")),
+        let footer_note: Option<String> = match id {
+            "claude-code" => Some(t!("import.note_claude").into()),
+            "cursor" => Some(t!("import.note_cursor").into()),
+            "paseo" => Some(t!("import.note_paseo").into()),
+            _ if skipped == 1 => Some(t!("import.skipped_one").into()),
+            _ if skipped > 1 => Some(t!("import.skipped_other", count = skipped).into()),
             _ => None,
         };
         let footer_note = match (footer_note, note) {
@@ -1043,35 +1035,32 @@ impl Shell {
         let branch = || icon(GIT_BRANCH).size(px(11.0)).text_color(theme.muted_foreground).into_any_element();
         let mut out = Vec::new();
         out.push(match project.worktrees.len() {
-            0 => line(branch(), format!("{} only", project.branch.as_deref().unwrap_or("main"))),
-            n => line(branch(), format!("{}: {}", count(n, "worktree", "worktrees"), project.worktrees.join(", "))),
+            0 => line(branch(), t!("import.branch_only", branch = project.branch.as_deref().unwrap_or("main")).into()),
+            n => line(branch(), format!("{}: {}", count(n, "worktrees"), project.worktrees.join(", "))),
         });
         if project.sessions.is_empty() {
-            out.push(line(dot(theme.muted_foreground), "No open sessions".into()));
+            out.push(line(dot(theme.muted_foreground), t!("import.no_open_sessions").into()));
         }
         for session in project.sessions.iter().take(SESSION_LINES) {
             let place = loomfox_core::git::current_branch(&session.cwd)
                 .unwrap_or_else(|| session.cwd.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default());
             let (color, tail) = if session.done {
-                (brand::success(), "finished; comes in as Done")
+                (brand::success(), t!("import.session_finished"))
             } else {
-                (brand::fox_orange(), "resumes with its own history")
+                (brand::fox_orange(), t!("import.session_resumes"))
             };
-            out.push(line(dot(color), format!("{} on {place} · {tail}", agent_name(&session.agent))));
+            out.push(line(dot(color), t!("import.session_line", agent = agent_name(&session.agent), place = place, tail = tail).into()));
         }
         if project.sessions.len() > SESSION_LINES {
-            out.push(line(div().into_any_element(), format!("and {} more", project.sessions.len() - SESSION_LINES)));
+            out.push(line(div().into_any_element(), t!("import.and_more", count = project.sessions.len() - SESSION_LINES).into()));
         }
         out
     }
 
     /// An app that isn't on this Mac (or has nothing to read): where to go instead.
     fn app_missing(&self, id: &str, name: &str, text: Option<String>, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let place = if id == "conductor" { "its workspaces" } else { "its projects" };
         let text = text.unwrap_or_else(|| {
-            format!(
-                "Loomfox looked where {name} keeps {place} and found nothing. If you use it on another Mac, add the repos from there, or pick their folders here with Folders on this Mac."
-            )
+            if id == "conductor" { t!("import.missing_workspaces", name = name) } else { t!("import.missing_projects", name = name) }.into()
         });
         let found = matches!(self.projects.add.import.scans.get(id), Some(Seen::Found { .. }));
         let key = id.to_string();
@@ -1086,7 +1075,7 @@ impl Shell {
                     .border_color(theme.border)
                     .text_sm()
                     .text_color(theme.muted_foreground)
-                    .child("Pick another app on the left, or add the folders yourself."),
+                    .child(t!("import.pick_another")),
             )
             .child(
                 div()
@@ -1095,7 +1084,7 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .gap(px(10.0))
-                    .when(!found, |this| this.child(div().text_base().font_weight(FontWeight::SEMIBOLD).child(format!("{name} isn’t on this Mac"))))
+                    .when(!found, |this| this.child(div().text_base().font_weight(FontWeight::SEMIBOLD).child(t!("import.not_on_mac", name = name))))
                     .child(div().text_sm().text_color(theme.muted_foreground).child(text))
                     .child(
                         div()
@@ -1104,13 +1093,13 @@ impl Shell {
                             .gap(px(8.0))
                             .child(probed(
                                 "import-missing-folders",
-                                Button::new("import-missing-folders", "Folders on this Mac")
+                                Button::new("import-missing-folders", t!("import.folders_on_mac"))
                                     .variant(ButtonVariant::Outline)
                                     .on_click(cx.listener(|this, _, _, cx| this.import_go(Step::Folders, cx))),
                             ))
                             .child(probed(
                                 "import-look-again",
-                                Button::new("import-look-again", "Look again")
+                                Button::new("import-look-again", t!("import.look_again"))
                                     .variant(ButtonVariant::Outline)
                                     .on_click(cx.listener(move |this, _, _, cx| this.scan_source(key.clone(), cx))),
                             )),
@@ -1124,8 +1113,8 @@ impl Shell {
             return (560.0, div().into_any_element(), div().into_any_element(), None);
         };
         let header = self.import_header(
-            format!("{} imported from {from}", count(outcome.imported.len(), "project", "projects")),
-            "They’re in the sidebar. Give each a lead bot and a channel when you’re ready; nothing runs until you do.".into(),
+            t!("import.imported_from", projects = count(outcome.imported.len(), "projects"), from = from).into(),
+            t!("import.done_line").into(),
             false,
             theme,
             cx,
@@ -1189,7 +1178,7 @@ impl Shell {
             .children(waiting)
             .into_any_element();
         let from_app = import::importers().iter().any(|importer| importer.name() == from);
-        let note = from_app.then(|| format!("{from} is unchanged and still lists them."));
+        let note = from_app.then(|| String::from(t!("import.app_unchanged", from = from)));
         let shell = cx.entity().downgrade();
         let footer = div()
             .w_full()
@@ -1199,13 +1188,13 @@ impl Shell {
             .child(div().flex_1().min_w_0().text_xs().text_color(theme.muted_foreground).children(note))
             .child(probed(
                 "import-more",
-                Button::new("import-more", "Import more")
+                Button::new("import-more", t!("import.import_more"))
                     .variant(ButtonVariant::Outline)
                     .on_click(cx.listener(|this, _, _, cx| this.import_go(Step::Sources, cx))),
             ))
             .child(probed(
                 "import-done",
-                pill_button("import-done", "Done".into(), false, move |_, _, cx| {
+                pill_button("import-done", t!("import.done").into(), false, move |_, _, cx| {
                     let _ = shell.update(cx, |this, cx| this.close_import(cx));
                 }),
             ))
@@ -1284,8 +1273,8 @@ impl Shell {
                         .child(crate::shell::glyph_mark(glyph, 12.0, format!("waiting-{id}"), theme, cx))
                         // One line in a narrow sidebar: where it resumes beats which app it came from.
                         .child(div().flex_1().min_w_0().truncate().text_color(theme.muted_foreground).child(match place {
-                            Some(place) => format!("{} · {place}", glyph.word()),
-                            None => format!("{} · from {}", glyph.word(), waiting.from),
+                            Some(place) => format!("{} · {place}", glyph.label()),
+                            None => t!("import.waiting_from", state = glyph.label(), from = waiting.from).into(),
                         })),
                 ),
         )

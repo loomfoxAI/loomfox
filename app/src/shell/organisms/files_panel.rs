@@ -132,11 +132,24 @@ impl Focusable for FilesPanel {
 }
 
 impl FilesPanel {
+    /// Its inputs' placeholders in the app's language, after Settings › General › Language.
+    pub fn relabel(&mut self, cx: &mut Context<Self>) {
+        let inputs = [
+            (self.filter.clone(), t!("files.find_files")),
+            (self.query.clone(), t!("common.search")),
+            (self.include.clone(), t!("files.include")),
+            (self.exclude.clone(), t!("files.exclude")),
+        ];
+        for (input, text) in inputs {
+            input.update(cx, |input, cx| input.set_placeholder(text, cx));
+        }
+    }
+
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let filter = cx.new(|cx| TextInput::new(cx).placeholder("Find files"));
-        let query = cx.new(|cx| TextInput::new(cx).placeholder("Search"));
-        let include = cx.new(|cx| TextInput::new(cx).placeholder("files to include, e.g. src/**, *.js"));
-        let exclude = cx.new(|cx| TextInput::new(cx).placeholder("files to exclude"));
+        let filter = cx.new(|cx| TextInput::new(cx).placeholder(t!("files.find_files")));
+        let query = cx.new(|cx| TextInput::new(cx).placeholder(t!("common.search")));
+        let include = cx.new(|cx| TextInput::new(cx).placeholder(t!("files.include")));
+        let exclude = cx.new(|cx| TextInput::new(cx).placeholder(t!("files.exclude")));
         let mut subscriptions = vec![cx.subscribe(&filter, |this: &mut Self, _, event: &InputEvent, cx| {
             if let InputEvent::Change(_) = event {
                 this.run_filter(cx);
@@ -790,8 +803,8 @@ impl FilesPanel {
                         this.root_open = *open;
                         cx.notify();
                     }))
-                    .label("Show files of")
-                    .item(MenuItem::new(format!("Company · {}", shown(&company_name))).radio(!self.on_code).on_select(
+                    .label(t!("files.show_files_of"))
+                    .item(MenuItem::new(t!("files.company_of", name = shown(&company_name))).radio(!self.on_code).on_select(
                         cx.listener(|this, _, _, cx| {
                             this.root_open = false;
                             if this.on_code {
@@ -800,7 +813,7 @@ impl FilesPanel {
                             }
                         }),
                     ))
-                    .item(MenuItem::new(format!("Task code · {}", shown(&code_name))).radio(self.on_code).on_select(
+                    .item(MenuItem::new(t!("files.task_code_of", name = shown(&code_name))).radio(self.on_code).on_select(
                         cx.listener(|this, _, _, cx| {
                             this.root_open = false;
                             if !this.on_code {
@@ -824,13 +837,13 @@ impl FilesPanel {
                 this.more_open = *open;
                 cx.notify();
             }))
-            .item(MenuItem::new("Show Dotfiles").checked(self.dotfiles).on_select(cx.listener(|this, _, _, cx| {
+            .item(MenuItem::new(t!("files.show_dotfiles")).checked(self.dotfiles).on_select(cx.listener(|this, _, _, cx| {
                 this.more_open = false;
                 this.dotfiles = !this.dotfiles;
                 this.refresh(cx);
                 this.run_search(cx);
             })))
-            .item(MenuItem::new("Show Git Ignored Files").checked(self.show_ignored).on_select(cx.listener(
+            .item(MenuItem::new(t!("files.show_ignored")).checked(self.show_ignored).on_select(cx.listener(
                 |this, _, _, cx| {
                     this.more_open = false;
                     this.show_ignored = !this.show_ignored;
@@ -839,12 +852,12 @@ impl FilesPanel {
                 },
             )))
             .separator()
-            .item(MenuItem::new("Reveal in Finder").on_select(cx.listener(move |this, _, _, cx| {
+            .item(MenuItem::new(t!("files.reveal_in_finder")).on_select(cx.listener(move |this, _, _, cx| {
                 this.more_open = false;
                 run_open(&[reveal.as_os_str()]);
                 cx.notify();
             })))
-            .item(MenuItem::new("Copy Path").on_select(cx.listener(move |this, _, _, cx| {
+            .item(MenuItem::new(t!("files.copy_path")).on_select(cx.listener(move |this, _, _, cx| {
                 this.more_open = false;
                 copy_text(copy.to_string_lossy().into_owned(), cx);
                 cx.notify();
@@ -871,13 +884,13 @@ impl FilesPanel {
                     .items_center()
                     .on_children_prepainted(|bounds, _, _| crate::probe::record_all("files-tool-", &bounds))
                     .child(
-                        Tooltip::new("files-collapse-tip", "Collapse All").trigger(
+                        Tooltip::new("files-collapse-tip", t!("files.collapse_all")).trigger(
                             self.small_button("files-collapse", CHEVRONS_UP_DOWN, theme)
                                 .on_click(cx.listener(|this, _, _, cx| this.collapse_all(cx))),
                         ),
                     )
                     .child(
-                        Tooltip::new("files-refresh-tip", "Refresh Explorer").trigger(
+                        Tooltip::new("files-refresh-tip", t!("files.refresh")).trigger(
                             self.small_button("files-refresh", REFRESH_CCW, theme)
                                 .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
                         ),
@@ -889,7 +902,7 @@ impl FilesPanel {
 
     fn switch(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         // Names / Contents: the chosen one filled in fox orange, as Code mode's boards draw it.
-        let tab = |id: &'static str, label: &'static str, on: bool| {
+        let tab = |id: &'static str, label: gpui::SharedString, on: bool| {
             div()
                 .id(id)
                 .flex_1()
@@ -915,12 +928,12 @@ impl FilesPanel {
             .border_1()
             .border_color(theme.border)
             .on_children_prepainted(|bounds, _, _| crate::probe::record_all("files-mode-", &bounds))
-            .child(tab("files-names", "Names", !self.contents).on_click(cx.listener(|this, _, window, cx| {
+            .child(tab("files-names", t!("files.names").into(), !self.contents).on_click(cx.listener(|this, _, window, cx| {
                 this.contents = false;
                 this.filter.update(cx, |input, cx| input.focus_handle(cx).focus(window, cx));
                 cx.notify();
             })))
-            .child(tab("files-contents", "Contents", self.contents).on_click(cx.listener(|this, _, window, cx| {
+            .child(tab("files-contents", t!("files.contents").into(), self.contents).on_click(cx.listener(|this, _, window, cx| {
                 this.contents = true;
                 this.query.update(cx, |input, cx| input.focus_handle(cx).focus(window, cx));
                 cx.notify();
@@ -933,14 +946,14 @@ impl FilesPanel {
         let filtering = !self.filter_words(cx).is_empty();
         let empty = if filtering && self.matches.as_ref().is_some_and(Vec::is_empty) {
             Some(if self.names_truncated {
-                "No file names match in the first 20,000 files."
+                t!("files.no_names_match_truncated")
             } else {
-                "No file names match."
+                t!("files.no_names_match")
             })
         } else if !filtering && lines.is_empty() {
-            Some("This folder is empty.")
+            Some(t!("files.folder_empty"))
         } else if filtering && self.names_truncated {
-            Some("Matches in the first 20,000 files only.")
+            Some(t!("files.matches_truncated"))
         } else {
             None
         };
@@ -1156,43 +1169,43 @@ impl FilesPanel {
                     cx.notify();
                 }
             }))
-            .item(MenuItem::new("Open").disabled(is_dir).on_select(cx.listener(move |this, _, _, cx| {
+            .item(MenuItem::new(t!("common.open")).disabled(is_dir).on_select(cx.listener(move |this, _, _, cx| {
                 close(this);
                 cx.emit(FilesEvent::Open(open.clone(), None, true));
                 cx.notify();
             })))
-            .item(MenuItem::new("Open With Default App").on_select(cx.listener(move |this, _, _, cx| {
+            .item(MenuItem::new(t!("files.open_default")).on_select(cx.listener(move |this, _, _, cx| {
                 close(this);
                 run_open(&[ide.as_os_str()]);
                 cx.notify();
             })))
-            .item(MenuItem::new("Reveal in Finder").on_select(cx.listener(move |this, _, _, cx| {
+            .item(MenuItem::new(t!("files.reveal_in_finder")).on_select(cx.listener(move |this, _, _, cx| {
                 close(this);
                 run_open(&["-R".as_ref(), reveal.as_os_str()]);
                 cx.notify();
             })))
             .separator()
-            .item(MenuItem::new("Copy Path").on_select(cx.listener(move |this, _, _, cx| {
+            .item(MenuItem::new(t!("files.copy_path")).on_select(cx.listener(move |this, _, _, cx| {
                 close(this);
                 copy_text(copy.to_string_lossy().into_owned(), cx);
                 cx.notify();
             })))
-            .item(MenuItem::new("Copy Relative Path").on_select(cx.listener(move |this, _, _, cx| {
+            .item(MenuItem::new(t!("files.copy_relative")).on_select(cx.listener(move |this, _, _, cx| {
                 close(this);
                 copy_text(relative.clone(), cx);
                 cx.notify();
             })))
             .separator()
-            .item(MenuItem::new("New File…").on_select(cx.listener(move |this, _, window, cx| {
+            .item(MenuItem::new(t!("files.new_file")).on_select(cx.listener(move |this, _, window, cx| {
                 this.start_inline(InlineKind::NewFile, new_file.clone(), window, cx);
             })))
-            .item(MenuItem::new("New Folder…").on_select(cx.listener(move |this, _, window, cx| {
+            .item(MenuItem::new(t!("files.new_folder")).on_select(cx.listener(move |this, _, window, cx| {
                 this.start_inline(InlineKind::NewFolder, new_folder.clone(), window, cx);
             })))
-            .item(MenuItem::new("Rename…").on_select(cx.listener(move |this, _, window, cx| {
+            .item(MenuItem::new(t!("files.rename")).on_select(cx.listener(move |this, _, window, cx| {
                 this.start_inline(InlineKind::Rename, rename.clone(), window, cx);
             })))
-            .item(MenuItem::new("Duplicate").on_select(cx.listener(move |this, _, _, cx| {
+            .item(MenuItem::new(t!("files.duplicate")).on_select(cx.listener(move |this, _, _, cx| {
                 close(this);
                 match files::duplicate(&duplicate) {
                     Ok(copy) => {
@@ -1204,7 +1217,7 @@ impl FilesPanel {
                 this.changed(&duplicate.clone(), cx);
             })))
             .separator()
-            .item(MenuItem::new("Move to Trash…").destructive(true).on_select(cx.listener(move |this, _, _, cx| {
+            .item(MenuItem::new(t!("files.move_to_trash_dots")).destructive(true).on_select(cx.listener(move |this, _, _, cx| {
                 close(this);
                 this.confirm_delete = Some(delete.clone());
                 cx.notify();
@@ -1223,7 +1236,7 @@ impl FilesPanel {
             .justify_end()
             .on_children_prepainted(|bounds, _, _| crate::probe::record_all("files-delete-", &bounds))
             .child(
-                Button::new("files-delete-cancel", "Cancel")
+                Button::new("files-delete-cancel", t!("common.cancel"))
                     .variant(ButtonVariant::Outline)
                     .size(ButtonSize::Sm)
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1232,7 +1245,7 @@ impl FilesPanel {
                     })),
             )
             .child(
-                Button::new("files-delete-confirm", "Move to Trash")
+                Button::new("files-delete-confirm", t!("files.move_to_trash"))
                     .variant(ButtonVariant::Destructive)
                     .size(ButtonSize::Sm)
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1247,8 +1260,8 @@ impl FilesPanel {
         let _ = theme;
         Some(
             Dialog::new("files-delete", true)
-                .title(format!("Move \u{201c}{}\u{201d} to the Trash?", shown(&name)))
-                .description(format!("The {kind} can be put back from the Trash in Finder."))
+                .title(t!("files.trash_title", name = shown(&name)))
+                .description(if kind == "folder" { t!("files.trash_folder_line") } else { t!("files.trash_file_line") })
                 .width(px(380.0))
                 .footer(footer)
                 .on_open_change(cx.listener(|this, open: &bool, _, cx| {
@@ -1264,7 +1277,7 @@ impl FilesPanel {
     fn toggle_button(
         id: &'static str,
         label: &'static str,
-        tip: &'static str,
+        tip: gpui::SharedString,
         on: bool,
         flip: fn(&mut Self),
         theme: &Theme,
@@ -1305,7 +1318,7 @@ impl FilesPanel {
             .child(Self::toggle_button(
                 "files-case",
                 "Aa",
-                "Match Case",
+                t!("files.match_case").into(),
                 self.case,
                 |this| this.case = !this.case,
                 theme,
@@ -1314,7 +1327,7 @@ impl FilesPanel {
             .child(Self::toggle_button(
                 "files-word",
                 "ab",
-                "Match Whole Word",
+                t!("files.whole_word").into(),
                 self.word,
                 |this| this.word = !this.word,
                 theme,
@@ -1323,7 +1336,7 @@ impl FilesPanel {
             .child(Self::toggle_button(
                 "files-regex",
                 ".*",
-                "Use Regular Expression",
+                t!("files.regex").into(),
                 self.regex,
                 |this| this.regex = !this.regex,
                 theme,
@@ -1332,15 +1345,13 @@ impl FilesPanel {
         let summary = match &self.results {
             Err(error) => div().text_color(theme.destructive).child(error.clone()),
             Ok(_) if self.query.read(cx).text().is_empty() => div(),
-            Ok(_) if self.searching => div().child("Searching…"),
-            Ok(results) if results.files.is_empty() => div().child("No results."),
-            Ok(results) => div().child(format!(
-                "{} result{} in {} file{}{}",
-                results.matches,
-                if results.matches == 1 { "" } else { "s" },
-                results.files.len(),
-                if results.files.len() == 1 { "" } else { "s" },
-                if results.truncated { " (stopped early; narrow the search)" } else { "" }
+            Ok(_) if self.searching => div().child(t!("files.searching")),
+            Ok(results) if results.files.is_empty() => div().child(t!("files.no_results")),
+            Ok(results) => div().child(t!(
+                "files.results",
+                results = crate::i18n::count(results.matches, "files.results"),
+                files = crate::i18n::count(results.files.len(), "files.in_files"),
+                truncated = if results.truncated { t!("files.stopped_early") } else { "".into() }
             )),
         };
         // Flattened: a header per file, then its lines unless closed.
