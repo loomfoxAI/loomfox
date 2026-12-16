@@ -337,7 +337,7 @@ impl Shell {
         let state = view
             .session_path()
             .and_then(|file| company.home.sessions.iter().find(|open| same_session(&open.session.file, file)))
-            .filter(|open| agent || open.session.status.is_some())
+            .filter(|open| (agent || open.session.status.is_some()) && !view.is_waiting())
             .map(|open| &open.state);
         let paused = fox
             .and_then(|fox| company.profile(fox))

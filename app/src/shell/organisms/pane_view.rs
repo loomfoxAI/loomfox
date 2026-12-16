@@ -132,7 +132,7 @@ impl PanesUi {
 }
 
 /// The saved-layout key of a terminal tab: its session file. Every terminal tab you haven't
-/// closed is kept by it, so an app that starts again shows it, or starts it again in its place
+/// closed is kept by it, so an app that starts again shows it, or shows it waiting to resume
 /// when its program went with the host (`Shell::restore_saved`).
 pub(in crate::shell) const SESSION_KEY: &str = "session:";
 
@@ -295,6 +295,10 @@ impl Shell {
         {
             tabs.active = ix;
             layout.focused = pane;
+        }
+        // Opening a tab whose session went with the host starts it again.
+        if let Some(view) = self.active_tab().and_then(|tab| tab.terminal()).filter(|view| view.read(cx).is_waiting()).cloned() {
+            self.resume_waiting(&view, cx);
         }
         self.focus_active(window, cx);
         cx.notify();

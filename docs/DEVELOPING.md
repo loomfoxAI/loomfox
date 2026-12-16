@@ -2181,11 +2181,11 @@ While Loomfox runs from `/Applications`, run `scripts/bundle-macos.sh --install`
 
 `app/src/status_item.rs` puts the fox in the macOS menu bar (an `NSStatusItem`, through the
 `tray-icon` crate; macOS only for now). Its menu: **Open Loomfox**, the Needs you count (also the
-title beside the icon when it isn't 0), **Settings…**, **Check for Updates…**, **Quit
-Completely…** and **Quit**. Every item but Open and Quit shows the window and dispatches the same
-action as the app menu, so the Shell's menu handlers do the work. **Quit** leaves the session host
-running (agents keep working); **Quit Completely…** (also in the Loomfox menu) asks, ends every tab
-in the host, stops the host and quits. The icon is `app/assets/icon/MenuBarTemplate@2x.png`, the
+title beside the icon when it isn't 0), **Settings…**, **Check for Updates…** and **Quit**. Every
+item but Open and Quit shows the window and dispatches the same action as the app menu, so the
+Shell's menu handlers do the work. **Quit** (⌘Q, here and in the Loomfox menu) is the only quit: it
+leaves the session host running, so agents keep working and every row is there when Loomfox opens
+again. There is no quit that ends the sessions. The icon is `app/assets/icon/MenuBarTemplate@2x.png`, the
 brandbook's fox glyph as a black template image that macOS tints for the bar. View › Show in Menu
 Bar hides it (`view.menu_bar_icon` in `ui.json`).
 
@@ -2201,11 +2201,19 @@ doesn't. The host ends each session (`run_end`: its exit line and its dispatch) 
 ends, ends the runs an earlier host left going when it starts, and leaves
 once nothing runs and no app has been connected for 10 minutes (`LOOMFOX_HOST_IDLE_SECS`).
 `LOOMFOX_HOST_DIR` moves its folder; `LOOMFOX_NO_HOST=1` runs tabs inside the app as before.
-To stop it: `kill $(cat ~/Library/Application\ Support/Loomfox/host.pid)` (this ends every tab).
+To stop it: `kill $(cat ~/Library/Application\ Support/Loomfox/host.pid)` (its programs end; their rows
+stay and resume when opened, see below).
 SIGTERM, SIGINT and SIGHUP stop it within a few seconds (`server::stop`, after the `session-host`
 command's `platform::catch_stop`): it hangs up on every program's process group, kills the groups
 still there after 2 s, ends each run "host lost", removes `host.sock` and `host.pid` and exits 0.
 The app's link then starts a fresh host as after any other loss. Quit and updates never signal it.
+
+A tab whose program went with the host (killed, a logout, a reboot, an update's swap) keeps its
+row: when Loomfox opens, or when a new host answers, it comes back idle with nothing running
+(`TerminalView::waiting`, `shell/organisms/recovery.rs`). Opening it (its row, its tab, a click or
+a key in it) starts it again on the host in its place (`loomfox_host::recover::respawn`): an agent
+with its resume flag on its own conversation (`claude --resume <id>`, no prompt sent), a shell in
+its folder. Nothing starts until then.
 
 For testing, `LOOMFOX_BUNDLE_OUT`, `LOOMFOX_INSTALL_DIR` and `LOOMFOX_UPDATE_STATUS` move the bundle,
 the install folder and the progress file; `LOOMFOX_UPDATE_POLL_SECS` sets how often the app looks

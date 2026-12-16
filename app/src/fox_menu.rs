@@ -100,7 +100,6 @@ pub enum FoxCommand {
     DoNotDisturb,
     Settings,
     Quit,
-    QuitCompletely,
 }
 
 /// One line of the menu, as [`layout`] places it; `status_item` draws each as macOS does.
@@ -275,7 +274,6 @@ pub fn layout(menu: &FoxMenu) -> Vec<Entry> {
     out.push(Entry::Item(Item::new("settings", "Settings…", FoxCommand::Settings).keys("Cmd+Comma")));
     out.push(Entry::Separator);
     out.push(Entry::Item(Item::new("quit", "Quit Loomfox", FoxCommand::Quit).keys("Cmd+Q")));
-    out.push(Entry::Item(Item::new("quit-completely", "Quit Completely…", FoxCommand::QuitCompletely)));
     out
 }
 
@@ -418,7 +416,6 @@ mod tests {
                 "Settings…  Cmd+Comma",
                 "----",
                 "Quit Loomfox  Cmd+Q",
-                "Quit Completely…",
             ]
         );
     }
@@ -467,6 +464,11 @@ mod tests {
         assert_eq!(command(&entries, "need-0"), Some(FoxCommand::Row(FoxTarget::Need { company: 0, key: "mail-0".into() })));
         assert_eq!(command(&entries, "globe-1"), Some(FoxCommand::Globe(1)), "found inside the globe's submenu");
         assert_eq!(command(&entries, "spend"), None, "today's spend only shows");
+        // Quit keeps every session: there is no quit that ends them.
+        assert_eq!(command(&entries, "quit"), Some(FoxCommand::Quit));
+        assert!(outline(&entries).contains(&"Quit Loomfox  Cmd+Q".to_string()));
+        assert_eq!(command(&entries, "quit-completely"), None);
+        assert!(!outline(&entries).iter().any(|line| line.contains("Quit Completely")));
     }
 
     #[test]

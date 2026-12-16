@@ -6,11 +6,6 @@ use std::time::UNIX_EPOCH;
 /// Windows can't stop a console program from outside the way SIGSTOP does.
 pub fn pause_group(_pid: u32, _paused: bool) {}
 
-/// The host and every program under it (`taskkill /F /T`, by its full path).
-pub fn terminate(pid: u32) {
-    loomfox_core::platform::kill_group(pid);
-}
-
 pub fn entry_id(path: &Path) -> Option<(u64, u64)> {
     loomfox_core::platform::file_id(path).map(|id| (0, id as u64))
 }

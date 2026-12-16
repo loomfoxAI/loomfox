@@ -151,6 +151,9 @@ pub struct TerminalView {
     /// Notified when only the screen changed. Only this view's own render reads it, so new
     /// output in a hidden tab redraws nothing, though panels read this view for its status.
     screen: Entity<Screen>,
+    /// Its program went with the session host and comes back only when you open it
+    /// ([`Resume`]): until then it is idle, with nothing running.
+    waiting: bool,
 }
 
 /// See [`TerminalView::screen`].
@@ -179,6 +182,11 @@ impl EventEmitter<Exited> for TerminalView {}
 pub struct StatusChanged;
 
 impl EventEmitter<StatusChanged> for TerminalView {}
+
+/// A tab waiting to resume was opened (a click or a key in it): its session starts again now.
+pub struct Resume;
+
+impl EventEmitter<Resume> for TerminalView {}
 
 impl TerminalView {
     pub fn new(
@@ -319,6 +327,111 @@ impl TerminalView {
         Self::with_terminal(Err(why), launch, Some(followed(file)), name, mono, cx)
     }
 
+    /// A tab for a session whose program went with the session host: idle, with nothing
+    /// running, until you open it ([`Resume`]).
+    pub fn waiting(file: PathBuf, launch: Launch, name: String, mono: SharedString, cx: &mut Context<Self>) -> Self {
+        let mut view = Self::with_terminal(Err(String::new()), launch, Some(followed(file)), name, mono, cx);
+        view.error = None;
+        view.waiting = true;
+        view
+    }
+
+    /// Its program went with the host: it waits, idle, keeping what it last showed, until you
+    /// open it.
+    pub fn wait_to_resume(&mut self, cx: &mut Context<Self>) {
+        self.waiting = true;
+        self.host_id = None;
+        cx.notify();
+    }
+
+    /// Waiting to be opened before its session starts again.
+    pub fn is_waiting(&self) -> bool {
+        self.waiting
+    }
+
+    /// The session started again on `host` as `info`: this tab shows it from now on.
+    pub fn resume_with(
+        &mut self,
+        host: &std::sync::Arc<crate::host::client::Host>,
+        terminal: Terminal,
+        info: &crate::host::Info,
+        cx: &mut Context<Self>,
+    ) {
+        Self::follow(&terminal, cx);
+        self.terminal = Some(terminal);
+        self.error = None;
+        self.waiting = false;
+        self.host_id = Some(info.id);
+        self.host = Some(host.clone());
+        cx.notify();
+    }
+
+    /// It couldn't start again: the tab says why, until you close it.
+    pub fn resume_failed(&mut self, why: String, cx: &mut Context<Self>) {
+        self.waiting = false;
+        self.terminal = None;
+        self.error = Some(why);
+        cx.notify();
+    }
+
+    /// Applies what `terminal` sends (output, title, bell, exit) to this view as it comes.
+    fn follow(terminal: &Terminal, cx: &mut Context<Self>) {
+        let events = terminal.events();
+        cx.spawn(async move |this, cx| {
+            while let Ok(first) = events.recv().await {
+                let mut batch = vec![first];
+                while let Ok(event) = events.try_recv() {
+                    batch.push(event);
+                }
+                let applied = this.update(cx, |view, cx| {
+                    if batch.iter().any(|event| matches!(event, TermEvent::Wakeup))
+                        && view.typed.is_none_or(|at| at.elapsed() >= ECHO)
+                    {
+                        view.printed = Some(Instant::now());
+                    }
+                    if let Some(terminal) = view.terminal.as_mut() {
+                        batch.iter().for_each(|event| terminal.apply(event));
+                    }
+                    for event in &batch {
+                        match event {
+                            TermEvent::Bell => view.bell = true,
+                            TermEvent::CommandFinished(code) => view.front_tracker.finished(*code),
+                            _ => {},
+                        }
+                    }
+                    // The front agent's own report or title moved: look again now, not at
+                    // the next foreground check.
+                    if view.front.is_some()
+                        && batch.iter().any(|event| matches!(event, TermEvent::ProgramStatus(_) | TermEvent::Title(_)))
+                    {
+                        view.look_at_front();
+                    }
+                    if let Some(code) = batch.iter().find_map(|event| match event {
+                        TermEvent::Exited(code) => Some(*code),
+                        _ => None,
+                    }) {
+                        view.record_exit(code);
+                        cx.emit(Exited);
+                    }
+                    let shown = view.shown;
+                    view.announce_status(cx);
+                    // Only new output: redraw where the screen shows, not every panel that
+                    // reads this view.
+                    if view.shown == shown && batch.iter().all(|event| matches!(event, TermEvent::Wakeup)) {
+                        view.screen.update(cx, |_, cx| cx.notify());
+                    } else {
+                        cx.notify();
+                    }
+                });
+                if applied.is_err() {
+                    break;
+                }
+                cx.background_executor().timer(REDRAW_THROTTLE).await;
+            }
+        })
+        .detach();
+    }
+
     fn with_terminal(
         terminal: Result<Terminal, String>,
         launch: Launch,
@@ -332,60 +445,7 @@ impl TerminalView {
             Err(error) => (None, Some(error)),
         };
         if let Some(terminal) = &terminal {
-            let events = terminal.events();
-            cx.spawn(async move |this, cx| {
-                while let Ok(first) = events.recv().await {
-                    let mut batch = vec![first];
-                    while let Ok(event) = events.try_recv() {
-                        batch.push(event);
-                    }
-                    let applied = this.update(cx, |view, cx| {
-                        if batch.iter().any(|event| matches!(event, TermEvent::Wakeup))
-                            && view.typed.is_none_or(|at| at.elapsed() >= ECHO)
-                        {
-                            view.printed = Some(Instant::now());
-                        }
-                        if let Some(terminal) = view.terminal.as_mut() {
-                            batch.iter().for_each(|event| terminal.apply(event));
-                        }
-                        for event in &batch {
-                            match event {
-                                TermEvent::Bell => view.bell = true,
-                                TermEvent::CommandFinished(code) => view.front_tracker.finished(*code),
-                                _ => {},
-                            }
-                        }
-                        // The front agent's own report or title moved: look again now, not at
-                        // the next foreground check.
-                        if view.front.is_some()
-                            && batch.iter().any(|event| matches!(event, TermEvent::ProgramStatus(_) | TermEvent::Title(_)))
-                        {
-                            view.look_at_front();
-                        }
-                        if let Some(code) = batch.iter().find_map(|event| match event {
-                            TermEvent::Exited(code) => Some(*code),
-                            _ => None,
-                        }) {
-                            view.record_exit(code);
-                            cx.emit(Exited);
-                        }
-                        let shown = view.shown;
-                        view.announce_status(cx);
-                        // Only new output: redraw where the screen shows, not every panel that
-                        // reads this view.
-                        if view.shown == shown && batch.iter().all(|event| matches!(event, TermEvent::Wakeup)) {
-                            view.screen.update(cx, |_, cx| cx.notify());
-                        } else {
-                            cx.notify();
-                        }
-                    });
-                    if applied.is_err() {
-                        break;
-                    }
-                    cx.background_executor().timer(REDRAW_THROTTLE).await;
-                }
-            })
-            .detach();
+            Self::follow(terminal, cx);
         }
         if session.is_some() {
             // Follow the statuses the agent's hooks append.
@@ -429,6 +489,7 @@ impl TerminalView {
             shown: SessionStatus::Idle,
             bell: false,
             opened: loomfox_core::time::now_secs(),
+            waiting: false,
         }
     }
 
@@ -486,7 +547,8 @@ impl TerminalView {
 
     /// Its program went with the session host that ran it: a host that no longer answers.
     pub fn lost_with_host(&self) -> bool {
-        self.terminal.as_ref().is_some_and(|terminal| terminal.exit().is_some()) && self.host.as_ref().is_some_and(|host| host.went_away())
+        !self.waiting
+            && self.terminal.as_ref().is_some_and(|terminal| terminal.exit().is_some()) && self.host.as_ref().is_some_and(|host| host.went_away())
     }
 
     /// The session host's id for this tab's program, if the host runs it.
@@ -690,6 +752,9 @@ impl TerminalView {
     /// agent or a one-off command). A shell with an agent typed into it (no hooks) shows that
     /// agent's status, and once it left, how it ended (done or failed).
     pub fn status(&self) -> SessionStatus {
+        if self.waiting {
+            return SessionStatus::Idle;
+        }
         // Its program couldn't be started or shown: failed (the tab offers Close), never a
         // question nobody is asking.
         let Some(terminal) = &self.terminal else {
@@ -711,6 +776,9 @@ impl TerminalView {
     /// The non-zero exit code behind a failed status, when known: the tab's program's, or for a
     /// shell the agent that ran in front of it (only shells with prompt marks, OSC 133 D, say).
     pub fn failed_exit_code(&self) -> Option<i32> {
+        if self.waiting {
+            return None;
+        }
         let terminal = self.terminal.as_ref()?;
         terminal.exit().flatten().or_else(|| self.front_tracker.exit_code()).filter(|code| *code != 0)
     }
@@ -718,6 +786,9 @@ impl TerminalView {
     /// How the program ended: `None` while it runs, `Some(code)` after (`code` is `None` for a
     /// signal).
     pub fn exit(&self) -> Option<Option<i32>> {
+        if self.waiting {
+            return None;
+        }
         self.terminal.as_ref().and_then(|terminal| terminal.exit())
     }
 
@@ -758,6 +829,10 @@ impl TerminalView {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.waiting {
+            cx.emit(Resume);
+            return;
+        }
         self.typed = Some(Instant::now());
         let Some(terminal) = &self.terminal else {
             return;
@@ -880,6 +955,10 @@ impl TerminalView {
 
     fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
+        if self.waiting {
+            cx.emit(Resume);
+            return;
+        }
         // Command-click opens a link in the browser, even while the program tracks the mouse;
         // the program never sees that click.
         if event.button == MouseButton::Left
@@ -1051,6 +1130,23 @@ impl Render for TerminalView {
                 }))
             });
 
+        // In the UI font: these are Loomfox's words, not the program's.
+        let resume_line = self.waiting.then(|| match &self.launch {
+            Launch::Agent(spec) => format!("Idle. Click or press a key to resume {} where it left off.", spec.name),
+            Launch::Shell => "Idle. Click or press a key to open the shell again here.".to_string(),
+        });
+        if self.terminal.is_none()
+            && let Some(line) = resume_line.clone()
+        {
+            return root.child(
+                div()
+                    .px(px(PADDING_X))
+                    .py(px(PADDING_Y))
+                    .text_size(px(FONT_SIZE))
+                    .text_color(hsla(self.palette.ansi[8]))
+                    .child(line),
+            );
+        }
         if let Some(error) = &self.error {
             return root.child(
                 div()
@@ -1078,6 +1174,8 @@ impl Render for TerminalView {
             },
             None => "Process was stopped by a signal. Close the tab, or open a new one with +.".to_string(),
         });
+        // Waiting to resume, it shows what it last showed and how to go on.
+        let exit_line = resume_line.or(exit_line);
         root.flex()
             .flex_col()
             .child(

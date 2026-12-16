@@ -137,7 +137,8 @@ impl Shell {
                                 .filter_map(|view| view.read(cx).exit().is_none().then(|| view.read(cx).host_key()).flatten())
                                 .collect();
                             this.seen_sessions.retain(|key| held.contains(key));
-                            // What went with the old host starts again in place on this one.
+                            // What went with the old host waits in place, to resume on this one
+                            // when opened.
                             this.recover_lost(cx);
                         }
                         let new = sessions.iter().any(|info| !this.seen_sessions.contains(&(pid, info.id)));

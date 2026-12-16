@@ -4,7 +4,7 @@
 use gpui::{Context, Window};
 use loomfox_core::task::TaskStatus;
 
-use crate::app_menu::{FindCompany, NeedsYou, NewGlobe, NewTask, OpenSettings, PauseAllWorkers, QuitCompletely, Search};
+use crate::app_menu::{FindCompany, NeedsYou, NewGlobe, NewTask, OpenSettings, PauseAllWorkers, Search};
 use crate::data::CompanyView;
 use crate::fox_menu::{FoxCommand, FoxGroup, FoxMenu, FoxRow, FoxTarget, clip};
 use crate::shell::pages::settings_page::SettingsSection;
@@ -95,7 +95,6 @@ impl Shell {
                 self.change_notifications(cx, |settings| settings.do_not_disturb = !settings.do_not_disturb)
             },
             FoxCommand::Settings => window.dispatch_action(Box::new(OpenSettings), cx),
-            FoxCommand::QuitCompletely => window.dispatch_action(Box::new(QuitCompletely), cx),
         }
     }
 
