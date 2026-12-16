@@ -113,7 +113,11 @@ impl Shell {
         let Some(view) = waiting else { return false };
         match host.attach(info) {
             Ok(terminal) => view.update(cx, |view, cx| view.resume_with(host, terminal, info, cx)),
-            Err(error) => view.update(cx, |view, cx| view.resume_failed(format!("Could not show it: {error}"), cx)),
+            Err(error) => {
+                let name = info.meta["name"].as_str().unwrap_or(&info.program);
+                let why = t!("term.could_not_show", name = name, error = error).into_owned();
+                view.update(cx, |view, cx| view.resume_failed(why, cx))
+            },
         }
         cx.notify();
         true
