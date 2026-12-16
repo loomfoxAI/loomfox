@@ -24,7 +24,6 @@ gpui::actions!(
         HideApp,
         HideOthers,
         QuitApp,
-        QuitCompletely,
         NewTask,
         NewProject,
         AddFolder,
@@ -250,7 +249,6 @@ pub fn menus(state: &MenuState) -> Vec<Menu> {
             item("Hide Others", HideOthers),
             MenuItem::separator(),
             item("Quit Loomfox", QuitApp),
-            item("Quit Completely…", QuitCompletely),
         ]),
         Menu::new("File").items([
             item("New Task…", NewTask),
@@ -421,6 +419,9 @@ mod tests {
             assert!(paths.contains(&wanted), "{wanted} missing from {paths:?}");
         }
         assert!(!paths.contains(&"Window › Go to Tab › Tab 3"), "Tab 3 of 2 is greyed out");
+        // Quit keeps every session: there is no quit that ends them.
+        assert!(paths.contains(&"Loomfox › Quit Loomfox"), "{paths:?}");
+        assert!(!paths.iter().any(|path| path.contains("Quit Completely")), "{paths:?}");
         // Names are unique, so a path finds one item.
         let mut sorted = paths.clone();
         sorted.sort();

@@ -3,11 +3,6 @@
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
-pub fn terminate(pid: u32) {
-    // SAFETY: kill only sends a signal.
-    unsafe { libc::kill(pid as i32, libc::SIGTERM) };
-}
-
 pub fn pause_group(pid: u32, paused: bool) {
     let Ok(pid) = libc::pid_t::try_from(pid) else { return };
     if pid <= 1 {
