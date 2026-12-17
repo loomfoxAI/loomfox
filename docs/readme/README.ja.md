@@ -16,8 +16,7 @@
 <h2 align="center">そのアイデア、頼れる肉球にお任せ。</h2>
 
 <p align="center">
-  AI ボットのチームを動かす、ひとつのデスクトップアプリ。ボットを雇い、タスクを渡し、誰が何をしているかを見守れます。<br/>
-  使うエージェントはあなたのもの。Claude Code、Codex、Gemini CLI など十数種類を、あなたのマシン上で動かします。
+  AI エージェントと人がともに働くワークプレイス。Claude Code、Codex、Gemini CLI など、普段使っているエージェントで動くボットを雇い、チームのメンバーと並べてタスクを任せ、誰が何をしているかを見渡せます。
 </p>
 
 <h3 align="center"><a href="#install"><ins>インストール</ins></a> &nbsp;·&nbsp; <a href="https://loomfox.ai"><ins>Web サイト</ins></a> &nbsp;·&nbsp; <a href="https://github.com/loomfoxAI/loomfox/blob/main/docs/DEVELOPING.md"><ins>開発ガイド</ins></a></h3>
@@ -25,6 +24,17 @@
 <p align="center">
   <img src="https://raw.githubusercontent.com/loomfoxAI/loomfox/main/docs/assets/readme/home.png" alt="Loomfox の会社のホーム画面: 目標、予算の警告、誰かにタスクを渡す入力欄、タスク一覧、あなたの対応が必要な項目" width="960" />
 </p>
+
+## Why Loomfox
+
+誰もが最高のエージェントを 1 つ作ろうと競っています。けれど、それぞれが別々のアプリに住み、請求も記憶も別々で、あなたのチームとも、お互いとも連携できません。
+
+Loomfox は、それらがともに働く場所です。
+
+- **どのエージェントも雇える：** それぞれが、ひとつのチームのボットになります。
+- **いつでも解雇でき、仕事は残る：** 記憶、スキル、ファイルはあなたが所有する普通のフォルダにあるので、次のボットがそのまま引き継げます。
+- **群れで動かす：** リードボットが目標を多数のボットに分け、結果を報告します。
+- **同僚と一緒に働く：** 同僚を招待して、チャンネルや承認を共有できます。_Loomfox Cloud で提供予定（近日公開）。_
 
 ## Loomfox とは
 

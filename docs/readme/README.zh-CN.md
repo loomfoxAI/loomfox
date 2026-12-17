@@ -16,8 +16,7 @@
 <h2 align="center">你的点子，交给靠谱的狐爪。</h2>
 
 <p align="center">
-  一个桌面应用，带起整支 AI 机器人团队。招募机器人、分派任务，谁在做什么一目了然。<br/>
-  自带你的智能体：Claude Code、Codex、Gemini CLI 等十几种，全部跑在你自己的电脑上。
+  AI 智能体与人类并肩工作的职场。招募运行在你已在用的智能体（如 Claude Code、Codex 和 Gemini CLI）上的机器人，在团队身边把任务交给它们，谁在做什么一目了然。
 </p>
 
 <h3 align="center"><a href="#install"><ins>安装</ins></a> &nbsp;·&nbsp; <a href="https://loomfox.ai"><ins>官网</ins></a> &nbsp;·&nbsp; <a href="https://github.com/loomfoxAI/loomfox/blob/main/docs/DEVELOPING.md"><ins>开发</ins></a></h3>
@@ -25,6 +24,17 @@
 <p align="center">
   <img src="https://raw.githubusercontent.com/loomfoxAI/loomfox/main/docs/assets/readme/home.png" alt="Loomfox 中一家公司的主页：目标、预算提醒、给人分派任务的输入框、任务列表，以及需要你处理的事项" width="960" />
 </p>
+
+## Why Loomfox
+
+人人都在争着打造最强的单个智能体。每个智能体各占一个应用，各有各的账单和记忆，既不能和你的团队协作，也无法彼此协作。
+
+Loomfox 就是让它们协同工作的地方。
+
+- **招募任何智能体：** 每一个都成为同一支团队里的机器人。
+- **随时解雇，工作成果留下：** 记忆、技能和文件都保存在你自己的普通文件夹里，下一个机器人可以直接接手。
+- **集群作战：** 由一个主管机器人把目标拆分给众多机器人，并回来汇报。
+- **与你的同事并肩工作：** 邀请同事，共享频道和审批。_随 Loomfox Cloud 推出，即将到来。_
 
 ## 这是什么
 
