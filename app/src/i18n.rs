@@ -217,7 +217,7 @@ mod tests {
     }
 
     /// Code mode's files, every word of their UI in the locale files.
-    const CONVERTED: [(&str, &str); 30] = [
+    const CONVERTED: [(&str, &str); 33] = [
         ("code_sidebar.rs", include_str!("shell/organisms/code_sidebar.rs")),
         ("code_mode.rs", include_str!("shell/templates/code_mode.rs")),
         ("right_panel.rs", include_str!("shell/organisms/right_panel.rs")),
@@ -248,6 +248,9 @@ mod tests {
         ("task_page.rs", include_str!("shell/pages/task_page.rs")),
         ("task_brief.rs", include_str!("shell/pages/task_brief.rs")),
         ("subtasks.rs", include_str!("shell/organisms/subtasks.rs")),
+        ("bots.rs", include_str!("shell/pages/bots.rs")),
+        ("org_chart.rs", include_str!("shell/pages/org_chart.rs")),
+        ("org_side.rs", include_str!("shell/organisms/org_side.rs")),
     ];
 
     /// Literals those files may show as they are: the brand, example input and a font sample.
@@ -293,7 +296,8 @@ mod tests {
     fn code_mode_shows_no_bare_english() {
         let mut bare = Vec::new();
         for (file, source) in CONVERTED {
-            let code = source.split("#[cfg(test)]").next().unwrap_or_default();
+            // A file's tests start at `mod tests`; an earlier `#[cfg(test)]` item is not the end of its UI.
+            let code = source.split("#[cfg(test)]\nmod tests").next().unwrap_or_default();
             for (ix, line) in code.lines().enumerate() {
                 if line.trim_start().starts_with("//") {
                     continue;
