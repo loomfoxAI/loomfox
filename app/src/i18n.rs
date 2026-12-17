@@ -55,6 +55,62 @@ fn supported(tag: &str) -> Option<&'static str> {
     LOCALES.into_iter().find(|locale| *locale == language)
 }
 
+/// The Korean particles a translation writes both ways after a filled-in word ("%{who}이(가)",
+/// "%{name}을(를)", "%{id}(으)로"), each cut to the one that fits the word before it. Text with
+/// none comes back as it was.
+pub fn particles(text: std::borrow::Cow<'_, str>) -> std::borrow::Cow<'_, str> {
+    const PAIRS: [(&str, &str, &str); 5] =
+        [("이(가)", "이", "가"), ("을(를)", "을", "를"), ("은(는)", "은", "는"), ("과(와)", "과", "와"), ("와(과)", "과", "와")];
+    if !text.contains('(') {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest: &str = &text;
+    'scan: while !rest.is_empty() {
+        for (both, closed, open) in PAIRS {
+            if let Some(after) = rest.strip_prefix(both) {
+                out.push_str(if ends_closed(&out).is_some() { closed } else { open });
+                rest = after;
+                continue 'scan;
+            }
+        }
+        if let Some(after) = rest.strip_prefix("(으)로") {
+            // 으로 after a closed syllable, but 로 after ㄹ, as after a vowel.
+            out.push_str(if ends_closed(&out).is_some_and(|rieul| !rieul) { "으로" } else { "로" });
+            rest = after;
+            continue;
+        }
+        let ch = rest.chars().next().unwrap_or_default();
+        out.push(ch);
+        rest = &rest[ch.len_utf8()..];
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// Whether `text` ends in a closed syllable (one with a final consonant), and if so whether
+/// that consonant is ㄹ. Quotes and brackets are looked past. A Latin word counts as closed when
+/// it ends in l, m, n or ng ("Fern" 펀, "Will" 윌), as Korean reads most names; a digit by how
+/// it is read (1 일, 3 삼, 6 육, 7 칠, 8 팔, 0 영).
+fn ends_closed(text: &str) -> Option<bool> {
+    let last = text.trim_end_matches(|ch: char| ch.is_whitespace() || "'\"’”)]".contains(ch));
+    let ch = last.chars().last()?;
+    match ch {
+        '가'..='힣' => {
+            let final_consonant = (ch as u32 - 0xAC00) % 28;
+            (final_consonant != 0).then_some(final_consonant == 8)
+        },
+        '1' | '7' | '8' => Some(true),
+        '0' | '3' | '6' => Some(false),
+        _ if ch.is_ascii_alphabetic() => match ch.to_ascii_lowercase() {
+            'l' => Some(true),
+            'm' | 'n' => Some(false),
+            'g' if last.to_ascii_lowercase().ends_with("ng") => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// A count with its noun: `{prefix}_one` for 1, else `{prefix}_other`, given `%{count}`. English
 /// says "1 skill", "3 skills"; Korean has the same words in both keys.
 pub fn count(n: usize, prefix: &str) -> String {
@@ -317,6 +373,25 @@ mod tests {
     fn the_scan_sees_bare_text() {
         assert_eq!(ui_literals(r#"div().child("Hello").child(t!("x"))"#), ["Hello"]);
         assert_eq!(ui_literals(r#"Button::new("id", "Save").label("a \"b\"")"#), ["a \\\"b\\\"", "Save"]);
+    }
+
+    #[test]
+    fn a_particle_fits_the_word_before_it() {
+        let fit = |text: &str| particles(text.to_string().into()).into_owned();
+        assert_eq!(fit("Fern이(가) 맡아요"), "Fern이 맡아요");
+        assert_eq!(fit("Reed이(가) 맡아요"), "Reed가 맡아요");
+        assert_eq!(fit("나이(가)"), "나가");
+        assert_eq!(fit("작업을(를) 열어요"), "작업을 열어요");
+        assert_eq!(fit("KIT-2을(를)"), "KIT-2를");
+        assert_eq!(fit("KIT-3을(를)"), "KIT-3을");
+        assert_eq!(fit("Paul은(는)"), "Paul은");
+        assert_eq!(fit("main(으)로"), "main으로");
+        assert_eq!(fit("Will(으)로"), "Will로");
+        assert_eq!(fit("서울(으)로"), "서울로");
+        assert_eq!(fit("집(으)로"), "집으로");
+        assert_eq!(fit("“Reed”이(가)"), "“Reed”가");
+        assert_eq!(fit("Fern와(과) Reed"), "Fern과 Reed");
+        assert_eq!(fit("No particle (here)"), "No particle (here)");
     }
 
     #[test]

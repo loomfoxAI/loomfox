@@ -2,6 +2,15 @@
 // A Windows release build is a GUI program, so opening it shows no console window behind it.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+// `t!` everywhere in the app: rust-i18n's lookup, then the Korean particle after a filled-in
+// name picked to fit it ("Fern이", "Reed가"; see `i18n::particles`). Defined before the modules
+// so it is the `t!` they see.
+macro_rules! t {
+    ($($all:tt)*) => {
+        $crate::i18n::particles(rust_i18n::t!($($all)*))
+    };
+}
+
 mod activity;
 mod app_menu;
 mod commands;
@@ -28,8 +37,7 @@ mod host;
 mod i18n;
 mod update;
 mod ui_state;
-// `t!` in every module.
-#[macro_use]
+// rust-i18n's `t!` is wrapped by the app's own (top of this file).
 extern crate rust_i18n;
 
 mod window_state;
