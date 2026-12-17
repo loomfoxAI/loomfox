@@ -122,7 +122,7 @@ pub(in crate::shell) fn live_in(company: &CompanyView, worktree: &std::path::Pat
             company.home.dispatches.iter().find(|run| run.live && run.session.as_ref().and_then(|session| session.worktree.as_deref()) == Some(worktree)).map(|run| run.worker.clone())
         })?;
     let fox = fox.unwrap_or_default();
-    Some(company.profile(&fox).map(|profile| profile.name.clone()).unwrap_or(if fox.is_empty() { "A bot".into() } else { fox }))
+    Some(company.profile(&fox).map(|profile| profile.name.clone()).unwrap_or(if fox.is_empty() { t!("tchat.a_bot").into_owned() } else { fox }))
 }
 
 /// Now as `yyyymmdd-hhmmss` (UTC), for the branches Restore and Undo save to.
@@ -275,7 +275,7 @@ impl Shell {
                     if retried(&data.events, &id, &message.ts) {
                         let dim_text: gpui::Hsla = gpui::rgb(0xAAA9AD).into();
                         let mark = icon(REFRESH_CCW).size(px(12.0)).text_color(dim_text).into_any_element();
-                        let said = ai::delivery_line(mark, "Retried".into(), dim_text);
+                        let said = ai::delivery_line(mark, t!("tchat.retried").into_owned(), dim_text);
                         line = Some(div().flex().items_center().gap(px(10.0)).child(said).children(line).into_any_element());
                     }
                     let body = self.message_body(company, data, *ix, theme, cx);
@@ -438,12 +438,12 @@ impl Shell {
         }
         if running {
             let step = trace.turn_plan(turn.turn).and_then(|plan| {
-                plan.iter().position(|step| step.state == PlanState::InProgress).map(|on| format!("step {} of {}", on + 1, plan.len()))
+                plan.iter().position(|step| step.state == PlanState::InProgress).map(|on| t!("tchat.step_of", n = on + 1, total = plan.len()).into_owned())
             });
             let stop = view.session.as_ref().and_then(|session| company.home.runs.iter().find(|run| run.file == session.file)).cloned().map(|stop| {
                 probed(
                     "tp-stop",
-                    ai::pill("tp-stop".into(), "Stop", false, true).on_click(cx.listener(move |this, _, _, cx| {
+                    ai::pill("tp-stop".into(), t!("tchat.stop").to_string(), false, true).on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         this.co.stop = Some(stop.clone());
                         cx.notify();
@@ -469,7 +469,7 @@ impl Shell {
         }
         if !running && let Some(worktree) = view.session.as_ref().and_then(|session| session.worktree.clone()) {
             let id = data.task.id.clone().unwrap_or_else(|| data.task.key.clone());
-            let at = RestoreAt { events: data.events.clone(), task: Some(id.clone()), title: data.task.title.clone(), folder: format!("{id}'s folder") };
+            let at = RestoreAt { events: data.events.clone(), task: Some(id.clone()), title: data.task.title.clone(), folder: t!("tchat.folder_of", id = id).into_owned() };
             for (sha, subject) in model::checkpoints(items.iter().copied()) {
                 body.extend(self.checkpoint_rows(company, &at, &turn.fox, &worktree, &sha, &subject, &format!("{key}-c{sha}"), cx));
             }
@@ -539,11 +539,11 @@ impl Shell {
         let (company_path, path) = (company.path.clone(), worktree.to_path_buf());
         let event_of = move |verb: &str, fox: Option<&str>, detail: String| activity::Event { task: event_task.clone(), title: Some(title.clone()), ..activity::Event::new(verb).fox(fox).detail(detail) };
         if let Some(saved) = restored {
-            let said = div().flex().items_center().gap(px(4.0)).child("Restored to").child(sha_word(sha)).into_any_element();
+            let said = div().flex().items_center().gap(px(4.0)).child(t!("tchat.restored_to").to_string()).child(sha_word(sha)).into_any_element();
             let (key_undo, live) = (key.to_string(), live.clone());
             let undo = probed(
                 format!("{key}-undo"),
-                ai::pill(format!("{key}-undo"), "Undo", false, true).on_click(cx.listener(move |this, _, _, cx| {
+                ai::pill(format!("{key}-undo"), t!("common.undo").to_string(), false, true).on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     let stamp = restore_stamp();
                     match checkpoint::undo(&path, &saved, &stamp, live.as_deref()) {
@@ -561,18 +561,18 @@ impl Shell {
             );
             rows.push(line(said, vec![undo]));
         } else {
-            let said = div().flex().items_center().gap(px(4.0)).min_w_0().child(div().min_w_0().truncate().child(format!("{name} committed {subject} ·"))).child(div().flex_none().child(sha_word(sha))).into_any_element();
+            let said = div().flex().items_center().gap(px(4.0)).min_w_0().child(div().min_w_0().truncate().child(t!("tchat.committed", name = name, subject = subject).to_string())).child(div().flex_none().child(sha_word(sha))).into_any_element();
             let ask = format!("{key}-ask");
             let asking = self.ai_open(&ask, false);
             let (busy, key_busy) = (live.clone(), key.to_string());
             let restore = probed(
                 format!("{key}-restore"),
-                ai::pill(format!("{key}-restore"), "Restore", false, true).on_click(cx.listener(move |this, _, _, cx| {
+                ai::pill(format!("{key}-restore"), t!("tchat.restore").to_string(), false, true).on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     // A run working in the folder now: said at once, before any question.
                     match &busy {
                         Some(name) => {
-                            this.ch.restore_said.insert(key_busy.clone(), format!("{name} is working in this folder now. Stop the run first, then restore."));
+                            this.ch.restore_said.insert(key_busy.clone(), t!("tchat.restore_busy", name = name).into_owned());
                         },
                         None => {
                             this.ch.restore_said.remove(&key_busy);
@@ -590,7 +590,7 @@ impl Shell {
                     let ask = ask.clone();
                     probed(
                         format!("{key}-cancel"),
-                        ai::pill(format!("{key}-cancel"), "Cancel", false, false).on_click(cx.listener(move |this, _, _, cx| {
+                        ai::pill(format!("{key}-cancel"), t!("common.cancel").to_string(), false, false).on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.ch.trace_open.insert(ask.clone(), false);
                             cx.notify();
@@ -600,7 +600,7 @@ impl Shell {
                 let (key_go, sha_go, fox_go, live) = (key.to_string(), sha.to_string(), fox.to_string(), live.clone());
                 let go = probed(
                     format!("{key}-confirm"),
-                    ai::pill(format!("{key}-confirm"), "Restore", true, false).on_click(cx.listener(move |this, _, _, cx| {
+                    ai::pill(format!("{key}-confirm"), t!("tchat.restore").to_string(), true, false).on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         this.ch.trace_open.insert(ask.clone(), false);
                         let stamp = restore_stamp();
@@ -620,8 +620,8 @@ impl Shell {
                 rows.push(self.ai_item_card(
                     &format!("{key}-card"),
                     GIT_COMMIT_VERTICAL,
-                    format!("Reset {folder} to {sha}?"),
-                    "Your current state is saved and can be brought back.".into(),
+                    t!("tchat.reset_q", folder = folder, sha = sha).into_owned(),
+                    t!("tchat.reset_line").into_owned(),
                     vec![cancel, go],
                 ));
             }
@@ -664,7 +664,7 @@ impl Shell {
         let at_of = |ix: usize| trace.meta.get(ix).and_then(|meta| meta.at).unwrap_or(turn.start);
         let mut rows: Vec<(u64, Vec<AnyElement>)> = Vec::new();
         let received = icon(INBOX).size(px(14.0)).text_color(gpui::rgb(0xAAA9AD)).into_any_element();
-        rows.push((turn.start, vec![self.ai_line(&format!("{key}-recv"), false, false, received, State::Done, words("Received", None, Some(clock(turn.start, now))), false, cx)]));
+        rows.push((turn.start, vec![self.ai_line(&format!("{key}-recv"), false, false, received, State::Done, words(t!("tchat.received"), None, Some(clock(turn.start, now))), false, cx)]));
         let item_rows = |this: &Self, ix: usize, cx: &mut Context<Self>| -> Vec<AnyElement> {
             let item = &trace.items[ix];
             // A row its run left running when the turn is over says it stopped.
@@ -730,14 +730,14 @@ impl Shell {
                 let n = ask.n;
                 let not_now = probed(
                     format!("{key}-not-now"),
-                    ai::pill(format!("{key}-not-now"), "Not now", false, false).on_click(cx.listener(move |this, _, _, cx| {
+                    ai::pill(format!("{key}-not-now"), t!("tchat.not_now").to_string(), false, false).on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         this.decide(n, Status::Declined, None, cx);
                     })),
                 );
                 let allow = probed(
                     format!("{key}-allow"),
-                    ai::pill(format!("{key}-allow"), "Allow", true, false).on_click(cx.listener(move |this, _, _, cx| {
+                    ai::pill(format!("{key}-allow"), t!("tchat.allow").to_string(), true, false).on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         this.decide(n, Status::Approved, None, cx);
                     })),
@@ -750,7 +750,7 @@ impl Shell {
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(brand::fox_orange())
                     .child(icon(CIRCLE_DOT).size(px(12.0)).text_color(brand::fox_orange()))
-                    .child("Nothing runs until you answer. Also in Needs you.")
+                    .child(t!("tchat.nothing_runs").to_string())
                     .into_any_element();
                 let _ = theme;
                 vec![self.ai_item_card(key, LOCK, title, line, vec![not_now, allow]), note]
@@ -764,18 +764,19 @@ impl Shell {
 
     /// "Mira updated the description · 06:31", open on what changed.
     fn edit_row(&self, company: &CompanyView, data: &TaskPageData, event: &activity::Event, key: &str, now: u64, cx: &mut Context<Self>) -> AnyElement {
-        let who = if event.by == GOD { "You".to_string() } else { company.profile(&event.by).map(|fox| fox.name.clone()).unwrap_or_else(|| event.by.clone()) };
+        let who = if event.by == GOD { t!("common.you").into_owned() } else { company.profile(&event.by).map(|fox| fox.name.clone()).unwrap_or_else(|| event.by.clone()) };
         let what = match event.detail.as_deref() {
-            Some("title") => "renamed the task".to_string(),
-            Some(detail) => format!("updated the {detail}"),
-            None => "updated the task".to_string(),
+            Some("title") => t!("tchat.renamed", who = who).into_owned(),
+            Some("description") => t!("tchat.updated_field", who = who, field = t!("tchat.field_description")).into_owned(),
+            Some(detail) => t!("tchat.updated_field", who = who, field = detail).into_owned(),
+            None => t!("tchat.updated", who = who).into_owned(),
         };
         let when = loomfox_core::time::parse_rfc3339(&event.ts).map(|at| clock(at, now));
         let changes: Vec<&loomfox_core::task::Edit> = data.detail_edits.iter().filter(|edit| edit.ts == event.ts).collect();
         let more = !changes.is_empty();
         let open = self.ai_open(key, more);
         let mark = icon(PENCIL).size(px(14.0)).text_color(gpui::rgb(0xAAA9AD)).into_any_element();
-        let line = self.ai_line(key, more, open, mark, State::Done, words(format!("{who} {what}"), None, when), false, cx);
+        let line = self.ai_line(key, more, open, mark, State::Done, words(what, None, when), false, cx);
         if !(open && more) {
             return line;
         }
@@ -793,9 +794,9 @@ impl Shell {
     fn diff_card(&self, key: &str, edit: &loomfox_core::task::Edit) -> AnyElement {
         let (lines, count) = model::edit_diff(&edit.before, &edit.after);
         let field = match edit.field.as_str() {
-            "title" => "Title",
-            "description" => "Description",
-            other => other,
+            "title" => t!("tchat.title").into_owned(),
+            "description" => t!("tchat.description").into_owned(),
+            other => other.to_string(),
         };
         let rows = lines.into_iter().enumerate().map(|(n, (mark, text))| {
             let (bg, color, mark_color) = match mark {
@@ -1024,7 +1025,7 @@ impl Shell {
         let Some(turn) = trace.turns.len().checked_sub(1) else { return (None, None) };
         let Some(plan) = trace.turn_plan(turn) else { return (None, None) };
         match plan.iter().position(|step| step.state == PlanState::InProgress) {
-            Some(on) => (Some(plan[on].active.clone().unwrap_or_else(|| plan[on].text.clone())), Some(format!("step {} of {}", on + 1, plan.len()))),
+            Some(on) => (Some(plan[on].active.clone().unwrap_or_else(|| plan[on].text.clone())), Some(t!("tchat.step_of", n = on + 1, total = plan.len()).into_owned())),
             None => (None, None),
         }
     }
@@ -1060,10 +1061,17 @@ impl Shell {
     #[allow(clippy::too_many_arguments)]
     fn copy_pill_saying(&self, name: &str, label: &'static str, glyph: &'static [u8], text: String, small: bool, said: Option<String>, cx: &mut Context<Self>) -> AnyElement {
         let done = crate::shell::atoms::changes::confirm_label(name, label, "Copied", cx) == "Copied";
+        // `label` is the English word; the pill says it in the app's language.
+        let shown = match (done, label) {
+            (true, _) => t!("tchat.copied"),
+            (false, "Copy log") => t!("tchat.copy_log"),
+            (false, "Copy sha") => t!("tchat.copy_sha"),
+            (false, _) => t!("tchat.copy"),
+        };
         let mark = name.to_string();
         probed(
             name.to_string(),
-            ai::pill(name.to_string(), if done { "Copied" } else { label }, false, small)
+            ai::pill(name.to_string(), shown.to_string(), false, small)
                 .child(icon(if done { CIRCLE_CHECK } else { glyph }).size(px(if small { 12.0 } else { 14.0 })).text_color(if small { gpui::rgb(0xAAA9AD) } else { gpui::rgb(0xE8E7EA) }))
                 .flex_row_reverse()
                 .on_click(cx.listener(move |this, _, _, cx| {

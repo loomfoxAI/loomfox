@@ -578,12 +578,12 @@ impl Shell {
         &self,
         company: &CompanyView,
         fox: &FoxView,
-        facts: Vec<(&'static str, AnyElement)>,
+        facts: Vec<(gpui::SharedString, AnyElement)>,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let edit = &self.co.bot.draft.edit;
-        let row = |label: &'static str, value: AnyElement| {
+        let row = |label: gpui::SharedString, value: AnyElement| {
             div()
                 .flex()
                 .items_center()
@@ -642,9 +642,9 @@ impl Shell {
             })));
         }
         let mut rows = vec![
-            row("Name", probed("worker-name", self.ws.name.clone()).into_any_element()),
-            row("Role", probed("worker-role", self.ws.role.clone()).into_any_element()),
-            row("Reports to", reports.into_any_element()),
+            row(t!("bot.name").into(), probed("worker-name", self.ws.name.clone()).into_any_element()),
+            row(t!("bot.role").into(), probed("worker-role", self.ws.role.clone()).into_any_element()),
+            row(t!("bot.reports_to").into(), reports.into_any_element()),
         ];
         rows.extend(facts.into_iter().map(|(label, value)| row(label, value)));
         let portrait_open = self.co.bot.portrait_open;

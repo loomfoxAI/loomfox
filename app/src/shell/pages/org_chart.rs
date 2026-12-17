@@ -471,7 +471,7 @@ impl Shell {
                                         .children(line.glyph.map(|glyph| {
                                             div().flex_none().mt(k(2.0)).child(glyph_mark(glyph, 12.0 * scale, format!("org-node-glyph-{ix}"), theme, cx))
                                         }))
-                                        .child(div().min_w_0().line_clamp(2).child(line.text)),
+                                        .child(div().min_w_0().line_clamp(2).text_ellipsis().child(line.text)),
                                 ),
                         )
                         // A handle to drag by, over the card's right edge: on hover, and on every
