@@ -309,7 +309,7 @@ impl Shell {
                 Button::new(SharedString::from(probe), label).variant(ButtonVariant::Ghost).size(ButtonSize::Sm).on_click(cx.listener(
                     move |this, _, _, cx| {
                         let id = id.clone();
-                        this.ws_save("the connectors", cx, move |co, _| change(co, &id));
+                        this.ws_save(&t!("ws.what_connectors"), cx, move |co, _| change(co, &id));
                     },
                 )),
             )
@@ -335,7 +335,7 @@ impl Shell {
                 .child(if on { pill("switched on", brand::ready()) } else { pill("off here", brand::fox_orange()) })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let id = id.clone();
-                    this.ws_save("the connectors", cx, move |co, _| worker::set_shared(co, &id, !on));
+                    this.ws_save(&t!("ws.what_connectors"), cx, move |co, _| worker::set_shared(co, &id, !on));
                 }));
             let from = if on { line("Shared from your globe", users(&connector.id)) } else { "Shared from your globe".to_string() };
             rows.push(row(connector, from, vec![probed(format!("connectors-shared-{ix}"), toggle)]));
