@@ -166,6 +166,19 @@ pub fn deliver(host_dir: &Path, session_file: &Path, interrupt: bool) -> Deliver
     deliver_after(host_dir, session_file, interrupt, QUIET_FOR)
 }
 
+/// Whether the agent of a session started again in place (resumed or restarted) has said
+/// anything itself since: a hook's status, its transcript or its conversation. Until then what
+/// its screen shows is unknown (a dialog may still come up, where Enter would pick an option),
+/// so nothing is typed in. What Loomfox writes at the resume ([`crate::recover::RECOVERED`])
+/// isn't the agent's word. A session never started again: yes.
+pub fn agent_back(records: &[session::Record]) -> bool {
+    let restarted = |record: &session::Record| matches!(record.event, session::SessionEvent::Resumed { .. } | session::SessionEvent::Restarted { .. });
+    let Some(at) = records.iter().rposition(restarted) else { return true };
+    records[at + 1..].iter().any(|record| {
+        !matches!(&record.event, session::SessionEvent::Status { detail, .. } if detail.as_deref() == Some(crate::recover::RECOVERED))
+    })
+}
+
 /// [`deliver`], typing in only after nobody has typed for `quiet` ([`RETRY_QUIET`] for a tab's
 /// retry).
 pub fn deliver_after(host_dir: &Path, session_file: &Path, interrupt: bool, quiet: Duration) -> Delivery {
@@ -183,6 +196,10 @@ pub fn deliver_after(host_dir: &Path, session_file: &Path, interrupt: bool, quie
         return Delivery::Waiting(waiting, "the session isn't open".into());
     };
     let records = session::read(session_file).unwrap_or_default();
+    if !agent_back(&records) {
+        host.close();
+        return Delivery::Waiting(waiting, "its agent is still starting".into());
+    }
     let mut turn = Turn::of(&records);
     // Held for a choice on screen (see below): back at the prompt, it's Ready again.
     let held = turn.status == Some(SessionStatus::NeedsYou) && latest_detail(&records).as_deref().is_some_and(is_asking);
@@ -329,6 +346,22 @@ pub fn deliver_all_except(host_dir: &Path, company: &Path, interrupt: bool, skip
 
 #[cfg(test)]
 mod tests {
+    /// A session started again in place is typed into only once its agent has said something
+    /// itself since; Loomfox's own "Recovered" isn't its word.
+    #[test]
+    fn a_resumed_agent_is_typed_into_only_once_it_speaks() {
+        use loomfox_agents::session::{Record, SessionEvent};
+        let record = |event: SessionEvent| Record { ts: "2026-12-17T10:00:00Z".into(), event };
+        let status = |status, detail: Option<&str>| record(SessionEvent::Status { status, detail: detail.map(str::to_string) });
+        let idle = status(super::SessionStatus::Idle, None);
+        assert!(super::agent_back(std::slice::from_ref(&idle)), "never started again");
+        let resumed = record(SessionEvent::Resumed { cmd: "claude --resume x".into(), restored: true, conversation: None });
+        let recovered = status(super::SessionStatus::Idle, Some(crate::recover::RECOVERED));
+        assert!(!super::agent_back(&[idle.clone(), resumed.clone(), recovered.clone()]));
+        assert!(super::agent_back(&[resumed.clone(), recovered.clone(), idle.clone()]), "its SessionStart hook");
+        assert!(!super::agent_back(&[resumed.clone(), recovered.clone(), idle, resumed, recovered]), "started again once more");
+    }
+
     #[test]
     fn asking_names_the_agent() {
         let root = tempfile::tempdir().unwrap();

@@ -2614,7 +2614,9 @@ sleep 60"#
 fn mail_or_a_wake_for_a_bot_whose_session_waits_resumes_it_in_place() {
     let env = Env::new();
     let stubs = env.stubs.to_string_lossy().into_owned();
-    // A stand-in for Claude Code: notes each start's arguments and keeps every line typed in.
+    let bin = assert_cmd::cargo::cargo_bin("loomfox").to_string_lossy().into_owned();
+    // A stand-in for Claude Code: notes each start's arguments, says it is up as Claude Code's
+    // SessionStart hook does (unless told to keep quiet), and keeps every line typed in.
     let (n, file) = start_one(
         &env,
         &format!(
@@ -2622,6 +2624,7 @@ fn mail_or_a_wake_for_a_bot_whose_session_waits_resumes_it_in_place() {
 n=$(ls '{stubs}' | grep -c '^started-')
 printf '%s\n' "$@" > "{stubs}/started-$n"
 echo $$ > "{stubs}/pid-$n"
+[ -e '{stubs}/silent' ] || '{bin}' hook --session "$LOOMFOX_SESSION" --claude SessionStart < /dev/null
 while IFS= read -r line; do printf '%s\n' "$line" >> "{stubs}/got-$n"; done"#
         ),
     );
@@ -2640,6 +2643,13 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "{stubs}/got-$n"; done"#
         assert!(loomfox_host::recover::lost_with_host(&file));
     };
     lose_host();
+
+    // Just launched, with nothing said of an end: its launch may be under way, and nothing
+    // starts it a second time. The mail waits for the bot.
+    let early = env.json(&["send", "--to", "worker:ren", "--body", "Before anything else"]);
+    assert_eq!(early["delivered_now"], serde_json::json!([]), "{early}");
+    assert!(read_stub("started-1").is_none(), "not started again while it may be launching");
+    backdate(&env, n);
 
     // Mail to the bot: its waiting session resumes and gets it.
     let sent = env.json(&["send", "--to", "worker:ren", "--subject", "Calendar", "--body", "Also add a week view"]);
@@ -2700,6 +2710,14 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "{stubs}/got-$n"; done"#
     assert_eq!(loomfox_host::summon::start(&host, &open, spec, mention).map(u64::from), Ok(n));
     assert_eq!(args_of(3)[..2], ["--resume".to_string(), chosen], "{:?}", args_of(3));
     wait_until("the mention typed in", || read_stub("got-3").is_some_and(|got| got.contains("is the calendar done?")));
+    // Who each one is from: your hand-off from you, a wake Loomfox put together from a channel
+    // from Loomfox, never you.
+    let from_of = |text: &str| {
+        let mailbox = loomfox_core::mail::Mailbox::Dispatch(n as u32);
+        loomfox_core::mail::delivered(&company, &mailbox).into_iter().chain(loomfox_core::mail::waiting(&company, &mailbox)).find(|mail| mail.body.contains(text)).map(|mail| mail.from_name)
+    };
+    assert_eq!(from_of("Pick the calendar up again").as_deref(), Some("You"));
+    assert_eq!(from_of("is the calendar done?").as_deref(), Some("Loomfox"));
     assert_eq!(runs().len(), 1, "no fresh run beside it");
     host.close();
 
@@ -2796,7 +2814,61 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "{stubs}/got-$n"; done"#
     let sent = env.json(&["send", "--to", "worker:ren", "--body", "And the month view"]);
     assert_eq!(sent["delivered_now"], serde_json::json!([]), "not hired: {sent}");
     not_started("not hired");
+    loomfox_core::fox::set_pending(&company, "ren", false).unwrap();
+    let starts = || std::fs::read_dir(&env.stubs).unwrap().filter_map(Result::ok).filter(|entry| entry.file_name().to_string_lossy().starts_with("started-")).count();
+
+    // Two mails at once (two processes): it resumes once; the other finds it running.
+    assert_eq!(starts(), 4);
+    std::thread::scope(|scope| {
+        for body in ["One", "Two"] {
+            scope.spawn(|| env.json(&["send", "--to", "worker:ren", "--body", body]));
+        }
+    });
+    wait_until("both mails typed in", || read_stub("got-4").is_some_and(|got| got.contains("One") && got.contains("Two")));
+    assert_eq!(starts(), 5, "started again once");
+    assert_eq!(runs().len(), 1);
     host.close();
+
+    // Its agent says nothing once resumed (no hook, no transcript): what it shows is unknown, a
+    // dialog may be up, and the mail isn't typed in; it waits for the end of its turn.
+    lose_host();
+    std::fs::write(env.stubs.join("silent"), "").unwrap();
+    let quiet = env.cmd(&["--json", "send", "--to", "worker:ren", "--body", "Not typed blind"]).env("LOOMFOX_RESUME_WAIT_SECS", "1").output().unwrap();
+    let quiet: serde_json::Value = serde_json::from_slice(&quiet.stdout).unwrap();
+    assert_eq!(quiet["delivered_now"], serde_json::json!([]), "{quiet}");
+    assert!(read_stub("started-5").is_some(), "resumed");
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    assert!(!read_stub("got-5").unwrap_or_default().contains("Not typed blind"), "nothing typed before its agent says it is up");
+    assert_eq!(loomfox_core::mail::waiting_count(&company, &loomfox_core::mail::Mailbox::Dispatch(n as u32)), 1, "the mail waits");
+    std::fs::remove_file(env.stubs.join("silent")).unwrap();
+
+    // A session file whose start names a folder outside its project: never started there, and
+    // no agent trust is written for that folder.
+    lose_host();
+    let outside = env.home.join("elsewhere");
+    std::fs::create_dir_all(&outside).unwrap();
+    if !claude_json.exists() {
+        std::fs::write(&claude_json, "{}").unwrap();
+    }
+    let text = std::fs::read_to_string(&file).unwrap();
+    let mut moved = false;
+    let lines: Vec<String> = text
+        .lines()
+        .map(|line| {
+            let mut record: serde_json::Value = serde_json::from_str(line).unwrap();
+            if !moved && record["event"] == "start" {
+                record["worktree"] = serde_json::json!(outside.to_string_lossy());
+                moved = true;
+            }
+            record.to_string()
+        })
+        .collect();
+    assert!(moved);
+    std::fs::write(&file, lines.join("\n") + "\n").unwrap();
+    let sent = env.json(&["send", "--to", "worker:ren", "--body", "Over there"]);
+    assert_eq!(sent["delivered_now"], serde_json::json!([]), "{sent}");
+    assert!(read_stub("started-6").is_none(), "not started outside its project");
+    assert!(!loomfox_core::folder_trust::claude_trusted(&claude_json, &outside), "no trust written for it");
 }
 
 #[cfg(unix)]
@@ -2984,8 +3056,10 @@ fn a_session_resumed_after_the_host_went_is_handed_the_mail_that_waited_for_it_o
     let env = Env::new();
     env.booking();
     let stubs = env.stubs.to_string_lossy().into_owned();
+    let bin = assert_cmd::cargo::cargo_bin("loomfox").to_string_lossy().into_owned();
     // A stand-in for Claude Code at its prompt: every line typed into it is noted in seen-<n>
-    // (`<&0`: a background job of a script otherwise reads /dev/null).
+    // (`<&0`: a background job of a script otherwise reads /dev/null). It says it is up, as
+    // Claude Code's SessionStart hook does.
     env.stub(
         "claude",
         &format!(
@@ -2994,6 +3068,7 @@ n=$(ls '{stubs}' | grep -c '^started-')
 printf '%s\n' "$@" > "{stubs}/started-$n"
 cat <&0 >> "{stubs}/seen-$n" &
 echo $$ > "{stubs}/pid-$n"
+'{bin}' hook --session "$LOOMFOX_SESSION" --claude SessionStart < /dev/null
 while [ ! -f '{stubs}/finish' ]; do sleep 0.1; done
 kill $! 2>/dev/null"#
         ),

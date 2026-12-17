@@ -288,39 +288,42 @@ pub struct Start<'a> {
     pub claude_json: &'a Path,
 }
 
-/// Whether `run`, a bot's session that waits to resume after a host loss, may resume now: the
-/// gates its fresh run passes, on the folder it would resume in. A paused, over-budget or
-/// unhired bot: no ([`refusal`]). A folder its agent may not work in now (its trust taken back):
-/// no, and an access request asks you, as [`start`] holds a run; `held` carries what waits on it
-/// (its post, thread or prompt) and `channel` where it was asked. Its agent is the one the
-/// session runs, from `agents` else the built-ins, as [`crate::recover::plan`] finds it. Every
-/// resume for mail or a wake goes through here first.
-pub fn may_resume(claude_json: &Path, company: &Company, run: &dispatch::Run, agents: &[AgentSpec], held: approval::AccessRequest, channel: Option<&str>) -> Result<(), String> {
+/// Whether `run`, a bot's session that waits to resume after a host loss, may resume now as
+/// `recovery` (its plan from its start record) would start it: the gates its fresh run passes,
+/// on that exact folder and agent. A paused, over-budget or unhired bot: no ([`refusal`]). A
+/// folder its agent may not work in now (its trust taken back): no, and an access request asks
+/// you, as [`start`] holds a run; `held` carries what waits on it (its post, thread or prompt)
+/// and `channel` where it was asked. Every resume for mail or a wake is asked here
+/// ([`crate::recover::resume_run`]).
+pub fn may_resume(
+    claude_json: &Path,
+    company: &Company,
+    run: &dispatch::Run,
+    recovery: &crate::recover::Recovery,
+    held: approval::AccessRequest,
+    channel: Option<&str>,
+) -> Result<(), String> {
     let worker = run.worker.as_deref().unwrap_or_default();
     if let Some(why) = refusal(company, worker) {
         return Err(why);
     }
     let name = name_of(company, worker);
-    let spec = agents
-        .iter()
-        .find(|spec| spec.id == run.agent)
-        .cloned()
-        .or_else(|| catalog::builtins().into_iter().find(|spec| spec.id == run.agent))
-        .ok_or_else(|| format!("{} isn't set up in Settings › Agents", run.agent))?;
-    let spec = &spec;
+    // A shell asks nothing about its folder.
+    let Some(spec) = recovery.agent.as_ref() else { return Ok(()) };
     let place = if run.project.is_empty() {
         run.channel.as_deref().and_then(|channel| channel::get(&company.path, channel)).map(|channel| channel.folder())
     } else {
         company.projects().into_iter().find(|project| project.id == run.project && !project.removed)
     };
     let Some(place) = place else { return Err(format!("{name}'s session has no folder to go back to.")) };
-    // Where its session works: its task's worktree, else the place's own folder.
-    let folder = loomfox_core::usage::read_session(&run.session_file, "").and_then(|session| session.worktree).unwrap_or_else(|| place.path.clone());
-    let trusted = if place.id.is_empty() { trust_for(claude_json, company, &place, worker, spec) } else { project_trust(claude_json, company, &place, &folder, worker, spec) };
+    // Where it starts again: in a channel's own folder that folder (`resume_run` sees to it).
+    let folder = &recovery.plan.spec.cwd;
+    let trusted = if place.id.is_empty() { trust_for(claude_json, company, &place, worker, spec) } else { project_trust(claude_json, company, &place, folder, worker, spec) };
+    let target = folder.to_string_lossy().into_owned();
     match trusted {
         Ok(_) => {
             if !place.id.is_empty() {
-                approval::project_allowed(&company.path, worker, &place.id);
+                approval::project_folder_allowed(&company.path, worker, &place.id, &target);
             }
             Ok(())
         },
@@ -328,7 +331,7 @@ pub fn may_resume(claude_json: &Path, company: &Company, run: &dispatch::Run, ag
             let ask = approval::AccessRequest {
                 fox: worker.to_string(),
                 agent: spec.name.clone(),
-                target: if place.id.is_empty() { place.path.to_string_lossy().into_owned() } else { folder.to_string_lossy().into_owned() },
+                target,
                 place: place.name.clone(),
                 project: (!place.id.is_empty()).then(|| place.id.clone()),
                 task: run.task.clone(),
@@ -339,6 +342,31 @@ pub fn may_resume(claude_json: &Path, company: &Company, run: &dispatch::Run, ag
             Err(format!("{name} {HELD}."))
         },
         Err(why) => Err(Refusal { name, why }.line()),
+    }
+}
+
+/// Every agent known in `globe` (Settings › Agents, then the built-ins): what a session that
+/// starts again may run, whichever agent its bot has now.
+pub fn known_agents(globe: &Path) -> Vec<AgentSpec> {
+    catalog::agents(&AgentsFile::load(&AgentsFile::path(globe)).unwrap_or_default())
+}
+
+/// Who a wake's text is from, as mail to a session that takes it in place of a fresh run (a
+/// handle and the name people see): a channel post's author; Loomfox for a wake it put together
+/// from a channel; you only for your own hand-off; a bot for its.
+fn wake_sender(company: &Company, by: Option<&str>, channel: Option<&str>, post: Option<&str>) -> (String, String) {
+    let posted = channel.zip(post).and_then(|(name, id)| {
+        let channel = channel::get(&company.path, name)?;
+        channel::posts(&channel).into_iter().find(|posted| posted.id == id)
+    });
+    match (posted, channel, by) {
+        (Some(post), _, _) => {
+            let name = if post.by_name.is_empty() { post.by.clone() } else { post.by_name.clone() };
+            (post.by, name)
+        },
+        (None, Some(_), _) | (None, None, None) => ("loomfox".to_string(), "Loomfox".to_string()),
+        (None, None, Some(by)) if by == loomfox_core::fox::GOD => (by.to_string(), "You".to_string()),
+        (None, None, Some(by)) => (by.to_string(), name_of(company, by)),
     }
 }
 
@@ -392,16 +420,24 @@ pub fn start(host: &Arc<Host>, company: &Company, spec: AgentSpec, start: Start)
     if let Ok(listed) = host.list()
         && let Some(run) = crate::recover::waiting_run(company, worker, same_folder, &listed)
     {
-        // The session resumed may be in another folder than the one checked above (a channel
-        // wake takes the bot's latest): its own folder is checked again.
-        let held = approval::AccessRequest { post: post.clone(), thread: thread.clone(), prompt: post.is_none().then(|| prompt.clone()), ..approval::AccessRequest::default() };
-        may_resume(claude_json, company, &run, std::slice::from_ref(&spec), held, channel)?;
         let subject = match (channel, task) {
             (Some(channel), _) => format!("#{channel}"),
             (None, Some(task)) => task.key.clone(),
             (None, None) => "Loomfox".to_string(),
         };
-        return crate::recover::resume_with_mail(host, company, &run, std::slice::from_ref(&spec), subject, prompt);
+        let from = wake_sender(company, by.as_deref(), channel, post.as_deref());
+        // The session resumed may be in another folder than the one checked above (a channel
+        // wake takes the bot's latest): its own folder is checked again, as it starts.
+        let held = approval::AccessRequest { post: post.clone(), thread: thread.clone(), prompt: post.is_none().then(|| prompt.clone()), ..approval::AccessRequest::default() };
+        let agents = known_agents(&loomfox_core::worker::globe_of(&company.path).unwrap_or_default());
+        let gate = |recovery: &crate::recover::Recovery| may_resume(claude_json, company, &run, recovery, held, channel);
+        match crate::recover::resume_run(host, company, &run, &agents, gate) {
+            // Resumed, or running again by now (another resumed it meanwhile): it gets this as mail.
+            Ok(()) | Err(crate::recover::NotResumed::Live) => return crate::recover::mail_run(host, company, &run, from, subject, prompt),
+            Err(crate::recover::NotResumed::Held(why)) => return Err(why),
+            // It can't come back as it was (its agent or folder): a fresh run instead, below.
+            Err(crate::recover::NotResumed::Cannot(_)) => {},
+        }
     }
     let mut spec = spec;
     let file = SessionFile::new(&project.sessions_dir()).map_err(|error| format!("Could not make a session file: {error}"))?;
@@ -1116,6 +1152,38 @@ mod tests {
         }
         std::fs::write(company.join("company.toml"), "name = \"Co\"\n").unwrap();
         (tmp, Host::connect(&host_dir).unwrap(), Company::open(&company).unwrap())
+    }
+
+    /// Mail that takes a wake's place in a resumed session says who the text is from: a post's
+    /// author, Loomfox for a wake it put together, you only for your own hand-off, a bot for its.
+    #[test]
+    fn a_wake_taken_as_mail_is_from_whoever_wrote_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("companies/co");
+        let fox = path.join("foxes/fern");
+        std::fs::create_dir_all(&fox).unwrap();
+        std::fs::write(fox.join("fox.toml"), "name = \"Fern\"\nreports_to = \"GOD\"\n").unwrap();
+        std::fs::write(path.join("company.toml"), "name = \"Co\"\n").unwrap();
+        let company = Company::open(&path).unwrap();
+        let general = channel::create(&company.path, &NewChannel { name: "general".into(), ..Default::default() }).unwrap();
+        let posted = channel::post(&company, &general, &Sender::You, "How is it going?", None, &[]).unwrap().post;
+        let you = (loomfox_core::fox::GOD.to_string(), "You".to_string());
+        assert_eq!(wake_sender(&company, None, Some("general"), Some(&posted.id)), (posted.by.clone(), posted.by_name.clone()));
+        let loomfox = ("loomfox".to_string(), "Loomfox".to_string());
+        assert_eq!(wake_sender(&company, Some(loomfox_core::fox::GOD), Some("general"), None), loomfox);
+        assert_eq!(wake_sender(&company, None, None, None), loomfox);
+        assert_eq!(wake_sender(&company, Some(loomfox_core::fox::GOD), None, None), you);
+        assert_eq!(wake_sender(&company, Some("fern"), None, None), ("fern".to_string(), "Fern".to_string()));
+    }
+
+    /// A session started again may run an agent of your own from Settings › Agents, whatever its
+    /// bot runs now: every one known is offered, the built-ins too.
+    #[test]
+    fn a_resume_knows_your_own_agents() {
+        let globe = tempfile::tempdir().unwrap();
+        std::fs::write(globe.path().join("agents.toml"), "[[agent]]\nid = \"mine\"\nname = \"Mine\"\ncommand = \"/bin/sh\"\n").unwrap();
+        let ids: Vec<String> = known_agents(globe.path()).into_iter().map(|spec| spec.id).collect();
+        assert!(ids.iter().any(|id| id == "mine") && ids.iter().any(|id| id == "claude"), "{ids:?}");
     }
 
     fn mention(host: &Arc<Host>, company: &Company, channel: &Channel, text: &str) -> (Post, Vec<Outcome>) {

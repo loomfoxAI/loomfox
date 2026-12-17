@@ -2216,11 +2216,18 @@ with its resume flag on its own conversation (`claude --resume <id>`, no prompt 
 its folder. Nothing starts until then, except that a bot whose session waits and gets mail
 (`loomfox send`, a reply) or a wake that would start its run in that folder (a channel mention,
 a task sent back) has that session resumed in place and the message typed in
-(`loomfox_host::recover::resume_for_mail` / `resume_with_mail`, from the CLI's send and
-`summon::start`): the same row, run and conversation go on, never a fresh run beside it. Every
-such resume first passes a fresh run's gates on the session's own folder (`summon::may_resume`):
-a paused, over-budget or unhired bot keeps its mail, and one whose folder trust was taken back is
-held with an access request in Needs you, whatever folder the wake came from. The app
+(`loomfox_host::recover::resume_for_mail`, and `resume_run` + `mail_run` from `summon::start`):
+the same row, run and conversation go on, never a fresh run beside it. `resume_run` holds a lock
+per session (in the host folder's `resuming/`) and looks at the host again under it, so two
+callers never start it twice; a run younger than `SPAWN_GRACE` with no end or resume recorded
+may still be launching and isn't resumed. It plans the session once from its first start
+record, starts it only in a folder of its own project or channel, and asks a fresh run's gates
+about that exact folder and agent (`summon::may_resume`): a paused, over-budget or unhired bot
+keeps its mail, and one whose folder trust was taken back is held with an access request in
+Needs you, whatever folder the wake came from. Its mail is typed in only once its agent says it
+is back itself (`wake::agent_back`: a hook or its transcript, not the "Recovered" Loomfox
+writes; `LOOMFOX_RESUME_WAIT_SECS`, 20 s by default), else it waits for the end of a turn. A
+wake taken as mail is from whoever wrote it (a post's author, Loomfox, you, a bot). The app
 shows the resumed session in the waiting tab (`Shell::adopt_waiting`). Until then the session,
 and its task in Companies, read Idle (`task_state`: a `host_lost` exit with its tab kept and its
 folder there). An update's swap leaves them waiting the same way; the status bar's chip says

@@ -86,6 +86,8 @@ impl Shell {
                 self.seen_sessions.insert((host.host_pid, info.id));
                 view.update(cx, |view, cx| view.resume_with(&host, terminal, &info, cx));
             },
+            // Resumed meanwhile by its bot's mail or a wake: `pick_up` shows it in this tab.
+            Err(why) if why == loomfox_host::recover::RUNS_AGAIN => {},
             Err(why) => {
                 eprintln!("loomfox: {} wasn't started again: {why}", file.display());
                 view.update(cx, |view, cx| view.resume_failed(why, cx));
@@ -112,7 +114,11 @@ impl Shell {
             .cloned();
         let Some(view) = waiting else { return false };
         match host.attach(info) {
-            Ok(terminal) => view.update(cx, |view, cx| view.resume_with(host, terminal, info, cx)),
+            Ok(terminal) => {
+                // Not ended again by a settle before the host next lists it.
+                crate::data::host_session_started(&file);
+                view.update(cx, |view, cx| view.resume_with(host, terminal, info, cx))
+            },
             Err(error) => {
                 let name = info.meta["name"].as_str().unwrap_or(&info.program);
                 let why = t!("term.could_not_show", name = name, error = error).into_owned();

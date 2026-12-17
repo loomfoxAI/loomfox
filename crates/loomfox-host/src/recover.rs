@@ -7,7 +7,7 @@
 //! a new session: only a session you haven't closed comes back, and only when the host lost it.
 //!
 //! A bot that gets mail or a wake while its session waits ([`waiting_run`]) has that session
-//! resumed in place and the message typed into it ([`resume_with_mail`]): the work goes on in
+//! resumed in place ([`resume_run`]) and the message typed into it ([`mail_run`]): the work goes on in
 //! the same row and conversation, never in a fresh run beside it.
 
 use std::collections::HashMap;
@@ -33,6 +33,8 @@ pub struct Recovery {
     pub meta: Value,
     /// The agent resumes its own conversation (a shell has none: true).
     pub restored: bool,
+    /// The agent it starts, as known (None: a shell).
+    pub agent: Option<AgentSpec>,
 }
 
 /// Whether the session in `file` went with the host and nothing else ended it: it is to be
@@ -53,14 +55,18 @@ pub fn lost_with_host(file: &Path) -> bool {
 /// [`lost_with_host`], and the host answering now (which listed `listed`) doesn't run it: a
 /// session it runs is shown, never started a second time on the same conversation.
 pub fn to_recover(file: &Path, listed: &[Info]) -> bool {
+    !hosted(file, listed) && lost_with_host(file)
+}
+
+/// Whether the host (which listed `listed`) runs the session in `file`.
+fn hosted(file: &Path, listed: &[Info]) -> bool {
     let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let file_key = canonical(file);
-    let running = listed
+    listed
         .iter()
         .filter(|info| info.exited.is_none())
         .filter_map(|info| info.meta["session"].as_str())
-        .any(|listed| canonical(Path::new(listed)) == file_key);
-    !running && lost_with_host(file)
+        .any(|listed| canonical(Path::new(listed)) == file_key)
 }
 
 /// The latest run of `worker` whose session went with the host and waits in its place to
@@ -96,21 +102,56 @@ pub fn may_wait(company: &loomfox_core::Company, worker: &str) -> bool {
     lost_runs(company, worker).next().is_some()
 }
 
-/// Resumes `run`'s waiting session in place on `host` (its agent on its own conversation) and
-/// sends it `subject` and `body` as mail from you, typed in once it is back at its prompt (else
-/// at the end of its next turn, as any mail). The run's number, or why it couldn't start.
-pub fn resume_with_mail(
+/// Why a session that waited after a host loss wasn't resumed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotResumed {
+    /// It runs: the host has it again (resumed meanwhile by someone else), or its launch is
+    /// still under way. Mail for it reaches it there.
+    Live,
+    /// It can't come back as recorded (its start record, agent or folder), or it doesn't wait
+    /// any more: why.
+    Cannot(String),
+    /// A fresh run's gate holds it (paused, over budget, not hired, its folder's trust): why.
+    Held(String),
+}
+
+/// Resumes `run`'s session that waits after a host loss, in place on `host`, once: while one
+/// caller (a mail, a wake, a click in the app, in any process) resumes it, the others wait, and
+/// then find it running. It is planned once, from its first start record ([`plan`]); only a
+/// folder of its own project or channel is started in ([`confined`]), and `gate` (a fresh run's
+/// gates, [`crate::summon::may_resume`]) is asked about that exact folder and agent before
+/// anything starts. A run still being launched isn't resumed (it is [`NotResumed::Live`]).
+pub fn resume_run(
     host: &Arc<Host>,
     company: &loomfox_core::Company,
     run: &loomfox_core::dispatch::Run,
     agents: &[AgentSpec],
-    subject: String,
-    body: String,
-) -> Result<u32, String> {
-    respawn(host, &run.session_file, agents, GridSize::default())?;
-    let live: Vec<PathBuf> = vec![run.session_file.clone()];
-    let message = loomfox_core::orchestrate::Message {
-        to: &format!("dispatch:{}", run.n),
+    gate: impl FnOnce(&Recovery) -> Result<(), String>,
+) -> Result<(), NotResumed> {
+    let file = &run.session_file;
+    let _claim = claim(&host.dir, file).map_err(NotResumed::Cannot)?;
+    let listed = host.list().map_err(|error| NotResumed::Cannot(error.to_string()))?;
+    if hosted(file, &listed) || launching(run) {
+        return Err(NotResumed::Live);
+    }
+    if !lost_with_host(file) {
+        return Err(NotResumed::Cannot("it doesn't wait to resume".into()));
+    }
+    let recovery = plan(file, agents).map_err(NotResumed::Cannot)?;
+    confined(company, run, &recovery.plan.spec.cwd).map_err(NotResumed::Cannot)?;
+    gate(&recovery).map_err(NotResumed::Held)?;
+    spawn(host, file, recovery, GridSize::default()).map(|_| ()).map_err(NotResumed::Cannot)
+}
+
+/// Puts `subject` and `body` in the mailbox of `run` (just resumed, or running), from `from`
+/// (a handle and the name people see: never you for text you didn't write), and types it in
+/// once its agent is back at its prompt (else at the end of its next turn, as any mail).
+pub fn mail_run(host: &Host, company: &loomfox_core::Company, run: &loomfox_core::dispatch::Run, from: (String, String), subject: String, body: String) -> Result<u32, String> {
+    let to = loomfox_core::mail::Mailbox::Dispatch(run.n);
+    let new = loomfox_core::mail::NewMail {
+        from: from.0,
+        from_name: from.1,
+        to: to.handle(),
         kind: loomfox_core::mail::Kind::Message,
         subject,
         body,
@@ -118,30 +159,32 @@ pub fn resume_with_mail(
         task: None,
         interrupt: false,
     };
-    loomfox_core::orchestrate::send(company, &loomfox_core::orchestrate::Sender::You, message, &live)?;
+    loomfox_core::mail::post(&company.path, &to, new)?;
     let _ = deliver_resumed(host, &run.session_file);
     Ok(run.n)
 }
 
 /// The mail waiting for `worker`, which has no live run, reaches its session that waits to
-/// resume (its latest, [`waiting_run`]): resumed in place, the mail handed over and typed in
-/// once it is back at its prompt (else at the end of its next turn). Whether the mail was typed
-/// in now. Only past a fresh run's gates ([`crate::summon::may_resume`], with Claude Code's
-/// state file `claude_json`): a bot that may not start now (paused, over budget, not hired)
-/// keeps its mail for later, and one whose folder trust was taken back keeps it too while an
-/// access request asks you.
+/// resume (its latest, [`waiting_run`]): resumed in place ([`resume_run`]), the mail handed
+/// over and typed in once its agent is back at its prompt (else at the end of its next turn).
+/// Whether the mail was typed in now. Only past a fresh run's gates
+/// ([`crate::summon::may_resume`], with Claude Code's state file `claude_json`): a bot that may
+/// not start now (paused, over budget, not hired) keeps its mail for later, and one whose folder
+/// trust was taken back keeps it too while an access request asks you. `agents`: every agent
+/// known (Settings › Agents), as the session may run another than the bot's current one.
 pub fn resume_for_mail(host: &Arc<Host>, claude_json: &Path, company: &loomfox_core::Company, worker: &str, agents: &[AgentSpec]) -> Result<bool, String> {
     if crate::summon::refusal(company, worker).is_some() {
         return Ok(false);
     }
     let listed = host.list().map_err(|error| error.to_string())?;
     let Some(run) = waiting_run(company, worker, None, &listed) else { return Ok(false) };
-    if crate::summon::may_resume(claude_json, company, &run, agents, Default::default(), None).is_err() {
-        return Ok(false);
-    }
     // Reopening its run hands it the mail held for the bot ([`loomfox_core::run_end::reopen`]).
-    respawn(host, &run.session_file, agents, GridSize::default())?;
-    Ok(matches!(deliver_resumed(host, &run.session_file), crate::wake::Delivery::Typed(_)))
+    let gate = |recovery: &Recovery| crate::summon::may_resume(claude_json, company, &run, recovery, Default::default(), None);
+    match resume_run(host, company, &run, agents, gate) {
+        Ok(()) => Ok(matches!(deliver_resumed(host, &run.session_file), crate::wake::Delivery::Typed(_))),
+        Err(NotResumed::Cannot(why)) => Err(why),
+        Err(NotResumed::Live | NotResumed::Held(_)) => Ok(false),
+    }
 }
 
 /// Every bot of `company` with mail held for it (no live run) whose session waits after a host
@@ -160,12 +203,11 @@ pub fn resume_held(host_dir: &Path, company: &loomfox_core::Company) -> Vec<Path
     }
     let Ok(host) = crate::summon::host_in(host_dir) else { return Vec::new() };
     let globe = loomfox_core::worker::globe_of(&company.path).unwrap_or_default();
+    let agents = crate::summon::known_agents(&globe);
     let claude_json = loomfox_core::folder_trust::user_claude_json().unwrap_or_default();
     let mut reached = Vec::new();
     for worker in held {
-        let resumed = crate::summon::agent_for(&globe, company, &worker)
-            .and_then(|spec| resume_for_mail(&host, &claude_json, company, &worker, std::slice::from_ref(&spec)));
-        if let Ok(true) = resumed
+        if let Ok(true) = resume_for_mail(&host, &claude_json, company, &worker, &agents)
             && let Some(run) = loomfox_core::dispatch::list(company).into_iter().filter(|run| run.worker.as_deref() == Some(worker.as_str()) && run.ended.is_none()).max_by_key(|run| run.n)
         {
             reached.push(run.session_file);
@@ -175,15 +217,81 @@ pub fn resume_held(host_dir: &Path, company: &loomfox_core::Company) -> Vec<Path
 }
 
 /// Types the mail waiting for the session in `file`, just resumed on `host`, once its agent has
-/// drawn its conversation and is back at its prompt; over a connection of its own to that host,
-/// so a tab showing the session over `host`'s connection keeps its stream.
+/// said it is back itself ([`crate::wake::agent_back`]: a hook, its transcript), never on a
+/// screen nobody has seen yet, where a dialog may still come up; at most [`resume_wait`] is
+/// waited, then it is left for the end of its next turn. Over a connection of its own to that
+/// host, so a tab showing the session over `host`'s connection keeps its stream.
 fn deliver_resumed(host: &Host, file: &Path) -> crate::wake::Delivery {
-    std::thread::sleep(RESUME_SETTLE);
+    let begun = std::time::Instant::now();
+    let wait = resume_wait();
+    while begun.elapsed() < wait && !session::read(file).is_ok_and(|records| crate::wake::agent_back(&records)) {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    if let Some(rest) = RESUME_SETTLE.checked_sub(begun.elapsed()) {
+        std::thread::sleep(rest);
+    }
     crate::wake::deliver(&host.dir, file, false)
 }
 
-/// How long a resumed agent is given to come back to its prompt before its mail is typed in:
-/// past [`crate::wake::QUIET_FOR`], which the host counts from the spawn.
+/// How long a resumed agent is waited for to say it is back before its mail is typed in:
+/// `LOOMFOX_RESUME_WAIT_SECS`, else 20 s.
+fn resume_wait() -> std::time::Duration {
+    let secs = std::env::var("LOOMFOX_RESUME_WAIT_SECS").ok().and_then(|secs| secs.parse().ok()).unwrap_or(20);
+    std::time::Duration::from_secs(secs)
+}
+
+/// What the session file says at a resume, before its agent says anything ([`respawn`]).
+pub const RECOVERED: &str = "Recovered";
+
+/// The one claim on resuming the session in `file`, among every process that talks to the host
+/// in `host_dir`: a lock on a file of its own there, held until dropped (also when the process
+/// dies). The session file itself isn't locked, so its records are written as ever.
+fn claim(host_dir: &Path, file: &Path) -> Result<std::fs::File, String> {
+    let dir = host_dir.join("resuming");
+    std::fs::create_dir_all(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+    let name = file.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    let path = dir.join(format!("{name}.lock"));
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+    lock.lock().map_err(|error| format!("{}: {error}", path.display()))?;
+    Ok(lock)
+}
+
+/// Whether a run's launch may still be under way: its record is younger than
+/// [`loomfox_core::run_end::SPAWN_GRACE`] and its session file says nothing of an end or a
+/// resume yet (the record is written before its program is spawned).
+fn launching(run: &loomfox_core::dispatch::Run) -> bool {
+    let settled = session::read(&run.session_file)
+        .unwrap_or_default()
+        .iter()
+        .any(|record| matches!(record.event, SessionEvent::Exit { .. } | SessionEvent::Resumed { .. } | SessionEvent::Restarted { .. }));
+    let now = loomfox_core::time::now_secs();
+    !settled && loomfox_core::time::parse_rfc3339(&run.started).is_some_and(|started| now < started + loomfox_core::run_end::SPAWN_GRACE)
+}
+
+/// Whether `cwd`, where `run`'s session would start again, is a folder of its own: in its
+/// project's folder (its repository, its task worktrees) or its external repository; for a run
+/// in a channel's own folder, that folder. Never a folder its session file merely names.
+fn confined(company: &loomfox_core::Company, run: &loomfox_core::dispatch::Run, cwd: &Path) -> Result<(), String> {
+    let real = |path: &Path| path.canonicalize().ok();
+    let Some(at) = real(cwd) else { return Err(format!("{} is gone", cwd.display())) };
+    let inside = if run.project.is_empty() {
+        run.channel
+            .as_deref()
+            .and_then(|name| loomfox_core::channel::get(&company.path, name))
+            .and_then(|channel| real(&channel.dir))
+            .is_some_and(|dir| at == dir)
+    } else {
+        company
+            .projects()
+            .into_iter()
+            .find(|project| project.id == run.project && !project.removed)
+            .is_some_and(|project| [Some(project.path.clone()), project.external.clone()].into_iter().flatten().filter_map(|root| real(&root)).any(|root| at.starts_with(root)))
+    };
+    if inside { Ok(()) } else { Err(format!("{} isn't a folder of its project or channel", cwd.display())) }
+}
+
+/// The least a resumed agent is given before its mail is typed in: past
+/// [`crate::wake::QUIET_FOR`], which the host counts from the spawn.
 const RESUME_SETTLE: std::time::Duration = crate::wake::QUIET_FOR.saturating_add(std::time::Duration::from_millis(500));
 
 /// How the session in `file` starts again, from its start record: `agents` are the agents
@@ -226,7 +334,7 @@ pub fn plan(file: &Path, agents: &[AgentSpec]) -> Result<Recovery, String> {
     if agent == "shell" {
         let plan = launch::plan(None, cwd, env, Some(file));
         let meta = launch::meta(&plan, &context);
-        return Ok(Recovery { plan, meta, restored: true });
+        return Ok(Recovery { plan, meta, restored: true, agent: None });
     }
     let mut spec = agents
         .iter()
@@ -234,6 +342,7 @@ pub fn plan(file: &Path, agents: &[AgentSpec]) -> Result<Recovery, String> {
         .cloned()
         .or_else(|| catalog::builtins().into_iter().find(|spec| spec.id == agent))
         .ok_or_else(|| format!("{agent} isn't set up in Settings › Agents"))?;
+    let known = spec.clone();
     let (mut resumed, restored) = launch::resume_args(spec.caps, &args, session::conversation(&records).as_deref());
     plugin_again(&mut resumed, skills_of);
     spec.args = resumed;
@@ -242,7 +351,7 @@ pub fn plan(file: &Path, agents: &[AgentSpec]) -> Result<Recovery, String> {
         say_fresh(&mut plan);
     }
     let meta = launch::meta(&plan, &context);
-    Ok(Recovery { plan, meta, restored })
+    Ok(Recovery { plan, meta, restored, agent: Some(known) })
 }
 
 /// The worker's skills plugin (`--plugin-dir`) the host removed when the session ended, made
@@ -277,8 +386,23 @@ fn say_fresh(plan: &mut Plan) {
 /// Starts the session in `file` again on `host`, in its place: its run goes on (it ended only
 /// with the host), its file says it was resumed and is idle, and the host runs it. The terminal,
 /// the host's word on it, and whether it resumed its conversation.
+/// Not while another resumes it ([`resume_run`]'s claim): one the host runs by then isn't
+/// started a second time.
 pub fn respawn(host: &Arc<Host>, file: &Path, agents: &[AgentSpec], size: GridSize) -> Result<(Terminal, Info, bool), String> {
-    let Recovery { plan, meta, restored } = plan(file, agents)?;
+    let _claim = claim(&host.dir, file)?;
+    if hosted(file, &host.list().map_err(|error| error.to_string())?) {
+        return Err(RUNS_AGAIN.into());
+    }
+    spawn(host, file, plan(file, agents)?, size)
+}
+
+/// What [`respawn`] says of a session the host runs again by the time it would start it.
+pub const RUNS_AGAIN: &str = "It runs again already.";
+
+/// Starts `recovery`, the session in `file` planned to start again ([`plan`]), on `host`: what
+/// [`respawn`] and [`resume_run`] do once they hold the claim on it.
+fn spawn(host: &Arc<Host>, file: &Path, recovery: Recovery, size: GridSize) -> Result<(Terminal, Info, bool), String> {
+    let Recovery { plan, meta, restored, .. } = recovery;
     loomfox_core::run_end::reopen(file);
     // A resume goes on with its conversation; with no id known it is a restart, said plainly.
     let started = if restored {
@@ -288,7 +412,7 @@ pub fn respawn(host: &Arc<Host>, file: &Path, agents: &[AgentSpec], size: GridSi
     };
     session::append(file, started).map_err(|error| format!("{}: {error}", file.display()))?;
     // At its prompt, waiting for you: also for agents with no hook to say so.
-    session::append(file, SessionEvent::Status { status: SessionStatus::Idle, detail: Some("Recovered".into()) })
+    session::append(file, SessionEvent::Status { status: SessionStatus::Idle, detail: Some(RECOVERED.into()) })
         .map_err(|error| format!("{}: {error}", file.display()))?;
     match host.spawn(&plan.spec, size, meta) {
         Ok((terminal, info)) => Ok((terminal, info, restored)),
