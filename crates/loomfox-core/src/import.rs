@@ -770,7 +770,8 @@ mod tests {
         let file = dir.join(format!("{name}.jsonl"));
         let lines = [
             format!(r#"{{"type":"permission-mode","sessionId":"{id}"}}"#),
-            format!(r#"{{"type":"user","cwd":"{}","sessionId":"{id}","message":{{"content":"secret words"}}}}"#, cwd.display()),
+            // As JSON, so a Windows path's backslashes are escaped the way Claude Code writes them.
+            format!(r#"{{"type":"user","cwd":{},"sessionId":"{id}","message":{{"content":"secret words"}}}}"#, serde_json::to_string(&cwd.display().to_string()).unwrap()),
         ];
         std::fs::write(&file, lines.join("\n")).unwrap();
         file
