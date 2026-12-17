@@ -728,7 +728,7 @@ impl Shell {
             )
         };
         let when = boxed()
-            .child(div().flex_1().min_w_0().text_sm().child(draft.when.label()))
+            .child(div().flex_1().min_w_0().text_sm().child(crate::shell::organisms::workflow_status::when_label(&draft.when)))
             .child(probed(
                 "dm-when-change",
                 Button::new("dm-when-change", t!("dm.change").to_string())
