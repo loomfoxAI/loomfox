@@ -2631,6 +2631,11 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "{stubs}/got-$n"; done"#
     let read_stub = |name: &str| std::fs::read_to_string(env.stubs.join(name)).ok();
     let args_of = |k: usize| -> Vec<String> { read_stub(&format!("started-{k}")).unwrap().lines().map(str::to_string).collect() };
     wait_until("the first start", || read_stub("pid-0").is_some_and(|pid| pid.ends_with('\n')));
+    // Ren's agent, as hiring sets it: what a resume by itself starts again, and only that.
+    let ren_toml = env.company().join("foxes/ren/fox.toml");
+    let mut ren = std::fs::read_to_string(&ren_toml).unwrap();
+    ren.push_str("agent = \"claude\"\n");
+    std::fs::write(&ren_toml, ren).unwrap();
     let first = args_of(0);
     let at = first.iter().position(|arg| arg == "--session-id").expect("an id chosen at launch");
     let chosen = first[at + 1].clone();
@@ -2708,7 +2713,7 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "{stubs}/got-$n"; done"#
         claude_json: &claude_json,
     };
     assert_eq!(loomfox_host::summon::start(&host, &open, spec, mention).map(u64::from), Ok(n));
-    assert_eq!(args_of(3)[..2], ["--resume".to_string(), chosen], "{:?}", args_of(3));
+    assert_eq!(args_of(3)[..2], ["--resume".to_string(), chosen.clone()], "{:?}", args_of(3));
     wait_until("the mention typed in", || read_stub("got-3").is_some_and(|got| got.contains("is the calendar done?")));
     // Who each one is from: your hand-off from you, a wake Loomfox put together from a channel
     // from Loomfox, never you.
@@ -2869,6 +2874,46 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "{stubs}/got-$n"; done"#
     assert_eq!(sent["delivered_now"], serde_json::json!([]), "{sent}");
     assert!(read_stub("started-6").is_none(), "not started outside its project");
     assert!(!loomfox_core::folder_trust::claude_trusted(&claude_json, &outside), "no trust written for it");
+
+    // Its start record changed by something other than Loomfox (its agent can write the file):
+    // another program, a flag Loomfox never gives, a shell, an id that reads as a flag. None is
+    // started again by mail: a resume by itself is made from Loomfox's own records only.
+    let tampered = |change: &dyn Fn(&mut serde_json::Value)| {
+        let lines: Vec<String> = text
+            .lines()
+            .map(|line| {
+                let mut record: serde_json::Value = serde_json::from_str(line).unwrap();
+                if record["event"] == "start" {
+                    change(&mut record);
+                }
+                record.to_string()
+            })
+            .collect();
+        std::fs::write(&file, lines.join("\n") + "\n").unwrap();
+    };
+    let flag = |record: &mut serde_json::Value| record["args"].as_array_mut().unwrap().push("--dangerously-skip-permissions".into());
+    let dash_id = |record: &mut serde_json::Value| record["conversation"] = "-rf".into();
+    type Change<'a> = &'a dyn Fn(&mut serde_json::Value);
+    let changes: [(&str, Change); 4] = [
+        ("another program", &|record| record["agent"] = "codex".into()),
+        ("a flag of its own", &flag),
+        ("a shell", &|record| record["agent"] = "shell".into()),
+        ("an id that reads as a flag", &dash_id),
+    ];
+    for (what, change) in changes {
+        tampered(change);
+        let sent = env.json(&["send", "--to", "worker:ren", "--body", what]);
+        assert_eq!(sent["delivered_now"], serde_json::json!([]), "{what}: {sent}");
+        assert_eq!(starts(), 6, "{what}: nothing runs");
+        assert!(loomfox_host::recover::lost_with_host(&file), "{what}: it still waits");
+    }
+    // As Loomfox left it, it resumes, without anything the file was given meanwhile.
+    std::fs::write(&file, &text).unwrap();
+    let sent = env.json(&["send", "--to", "worker:ren", "--body", "As it was"]);
+    assert_eq!(sent["delivered_now"], serde_json::json!(["worker:ren"]), "{sent}");
+    let again = args_of(6);
+    assert_eq!(again[..2], ["--resume".to_string(), chosen.clone()], "{again:?}");
+    assert!(!again.iter().any(|arg| arg.starts_with("--dangerously")), "{again:?}");
 }
 
 #[cfg(unix)]
@@ -2909,9 +2954,9 @@ fn host_of(env: &Env, pid: u32) -> std::sync::Arc<loomfox_host::client::Host> {
 /// hosts before 0.1.3+eb2bf9b), with a worker's Claude Code in it. It is stale: it gets
 /// SIGTERM, then SIGKILL after the grace; its run ends "host lost", its socket and pid file go
 /// and the program it left behind is killed. A host of this build then starts the session
-/// again in place: the same session file and run, the arguments it was first started with,
-/// minus its first prompt and its launch id, plus `--resume <id>` with the id Loomfox chose at
-/// launch. No prompt is sent; it lands on Idle. That host stops on SIGTERM by itself, its run
+/// again in place: the same session file and run, its launch made again as Loomfox makes one
+/// (its worker's settings, never the arguments its file keeps), no first prompt and no launch
+/// id, plus `--resume <id>` with the id Loomfox chose at launch. No prompt is sent; it lands on Idle. That host stops on SIGTERM by itself, its run
 /// ending "host lost" again, ready to resume. A session you closed, and one whose program
 /// exited by itself, are never started again.
 #[cfg(unix)]
@@ -2921,6 +2966,9 @@ fn a_stale_host_is_swapped_and_its_sessions_resume_in_place() {
     use loomfox_host::upgrade::{self, Stopped};
     let env = Env::new();
     env.booking();
+    // Ren's model, from its own settings.
+    let ren_toml = env.company().join("foxes/ren/fox.toml");
+    std::fs::write(&ren_toml, std::fs::read_to_string(&ren_toml).unwrap().replace("model = \"\"", "model = \"haiku\"")).unwrap();
     let stubs = env.stubs.to_string_lossy().into_owned();
     // A stand-in for Claude Code: notes each start's arguments and its pid, and waits at its
     // prompt (deaf to the hang-up a dying host's terminal sends, as a busy program can be).
@@ -3000,7 +3048,8 @@ while [ ! -f '{stubs}/finish' ]; do sleep 0.1; done"#
     assert!(restored);
     wait_until("the second start", || read_stub("pid-1").is_some_and(|pid| pid.ends_with('\n')));
     let args: Vec<String> = read_stub("started-1").unwrap().lines().map(str::to_string).collect();
-    assert_eq!(args[..4], ["--resume".to_string(), chosen.clone(), "--model".into(), "haiku".into()], "{args:?}");
+    assert_eq!(args[..2], ["--resume".to_string(), chosen.clone()], "{args:?}");
+    assert!(args.windows(2).any(|pair| pair == ["--model", "haiku"]), "its worker's model: {args:?}");
     assert!(!args.iter().any(|arg| arg == "--session-id" || arg == "Fix the calendar"), "no new id, no prompt: {args:?}");
     assert!(args.iter().any(|arg| arg == "--settings"), "its hooks again: {args:?}");
     // The same session file and run, idle at its prompt.

@@ -2220,9 +2220,13 @@ a task sent back) has that session resumed in place and the message typed in
 the same row, run and conversation go on, never a fresh run beside it. `resume_run` holds a lock
 per session (in the host folder's `resuming/`) and looks at the host again under it, so two
 callers never start it twice; a run younger than `SPAWN_GRACE` with no end or resume recorded
-may still be launching and isn't resumed. It plans the session once from its first start
-record, starts it only in a folder of its own project or channel, and asks a fresh run's gates
-about that exact folder and agent (`summon::may_resume`): a paused, over-budget or unhired bot
+may still be launching and isn't resumed. Its launch is made again from Loomfox's own records,
+never from the session file (its agent can write it): the bot's agent now, the run's own folder,
+the bot's settings and the resume flag with a valid conversation id. A shell, another agent than
+the bot's, a file that names another folder or agent, a flag Loomfox doesn't give, or an id that
+can't be resumed: not started again by itself. Opening a waiting tab also makes its launch again
+(`recover::plan`), so a file's arguments are never replayed. `resume_run` asks a fresh run's
+gates about that exact folder and agent (`summon::may_resume`): a paused, over-budget or unhired bot
 keeps its mail, and one whose folder trust was taken back is held with an access request in
 Needs you, whatever folder the wake came from. Its mail is typed in only once its agent says it
 is back itself (`wake::agent_back`: a hook or its transcript, not the "Recovered" Loomfox

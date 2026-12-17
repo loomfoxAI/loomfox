@@ -67,9 +67,7 @@ fn wake(here: &Here, posted: &[(Mailbox, mail::Mail)], interrupt: bool) -> Vec<S
             }
             let resumed = loomfox_host::summon::host_in(&dir).and_then(|host| {
                 let claude_json = loomfox_core::folder_trust::user_claude_json().unwrap_or_default();
-                // Whatever agent the session runs, not only the bot's agent now.
-                let agents = loomfox_host::summon::known_agents(&here.globe);
-                loomfox_host::recover::resume_for_mail(&host, &claude_json, &here.company, worker, &agents)
+                loomfox_host::recover::resume_for_mail(&host, &claude_json, &here.company, worker)
             });
             match resumed {
                 Ok(true) => reached.push(mailbox.handle()),

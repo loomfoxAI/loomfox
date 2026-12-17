@@ -288,44 +288,41 @@ pub struct Start<'a> {
     pub claude_json: &'a Path,
 }
 
-/// Whether `run`, a bot's session that waits to resume after a host loss, may resume now as
-/// `recovery` (its plan from its start record) would start it: the gates its fresh run passes,
-/// on that exact folder and agent. A paused, over-budget or unhired bot: no ([`refusal`]). A
-/// folder its agent may not work in now (its trust taken back): no, and an access request asks
-/// you, as [`start`] holds a run; `held` carries what waits on it (its post, thread or prompt)
-/// and `channel` where it was asked. Every resume for mail or a wake is asked here
-/// ([`crate::recover::resume_run`]).
+/// Whether `run`, a bot's session that waits to resume after a host loss, may resume now with
+/// `spec` in `folder` (what it is started again with, from Loomfox's own records): the gates its
+/// fresh run passes, on that exact agent and folder. A paused, over-budget or unhired bot: no
+/// ([`refusal`]). A folder its agent may not work in now (its trust taken back): no, and an
+/// access request asks you, as [`start`] holds a run; `held` carries what waits on it (its post,
+/// thread or prompt) and `channel` where it was asked. Returns the arguments that let its agent
+/// work there. Every resume for mail or a wake is asked here ([`crate::recover::resume_run`]).
 pub fn may_resume(
     claude_json: &Path,
     company: &Company,
     run: &dispatch::Run,
-    recovery: &crate::recover::Recovery,
+    spec: &AgentSpec,
+    folder: &Path,
     held: approval::AccessRequest,
     channel: Option<&str>,
-) -> Result<(), String> {
+) -> Result<Vec<String>, String> {
     let worker = run.worker.as_deref().unwrap_or_default();
     if let Some(why) = refusal(company, worker) {
         return Err(why);
     }
     let name = name_of(company, worker);
-    // A shell asks nothing about its folder.
-    let Some(spec) = recovery.agent.as_ref() else { return Ok(()) };
     let place = if run.project.is_empty() {
         run.channel.as_deref().and_then(|channel| channel::get(&company.path, channel)).map(|channel| channel.folder())
     } else {
         company.projects().into_iter().find(|project| project.id == run.project && !project.removed)
     };
     let Some(place) = place else { return Err(format!("{name}'s session has no folder to go back to.")) };
-    // Where it starts again: in a channel's own folder that folder (`resume_run` sees to it).
-    let folder = &recovery.plan.spec.cwd;
     let trusted = if place.id.is_empty() { trust_for(claude_json, company, &place, worker, spec) } else { project_trust(claude_json, company, &place, folder, worker, spec) };
     let target = folder.to_string_lossy().into_owned();
     match trusted {
-        Ok(_) => {
+        Ok(args) => {
             if !place.id.is_empty() {
                 approval::project_folder_allowed(&company.path, worker, &place.id, &target);
             }
-            Ok(())
+            Ok(args)
         },
         Err(Why::NeedsOk) => {
             let ask = approval::AccessRequest {
@@ -343,12 +340,6 @@ pub fn may_resume(
         },
         Err(why) => Err(Refusal { name, why }.line()),
     }
-}
-
-/// Every agent known in `globe` (Settings › Agents, then the built-ins): what a session that
-/// starts again may run, whichever agent its bot has now.
-pub fn known_agents(globe: &Path) -> Vec<AgentSpec> {
-    catalog::agents(&AgentsFile::load(&AgentsFile::path(globe)).unwrap_or_default())
 }
 
 /// Who a wake's text is from, as mail to a session that takes it in place of a fresh run (a
@@ -429,13 +420,12 @@ pub fn start(host: &Arc<Host>, company: &Company, spec: AgentSpec, start: Start)
         // The session resumed may be in another folder than the one checked above (a channel
         // wake takes the bot's latest): its own folder is checked again, as it starts.
         let held = approval::AccessRequest { post: post.clone(), thread: thread.clone(), prompt: post.is_none().then(|| prompt.clone()), ..approval::AccessRequest::default() };
-        let agents = known_agents(&loomfox_core::worker::globe_of(&company.path).unwrap_or_default());
-        let gate = |recovery: &crate::recover::Recovery| may_resume(claude_json, company, &run, recovery, held, channel);
-        match crate::recover::resume_run(host, company, &run, &agents, gate) {
+        let gate = |spec: &AgentSpec, folder: &Path| may_resume(claude_json, company, &run, spec, folder, held, channel);
+        match crate::recover::resume_run(host, company, &run, gate) {
             // Resumed, or running again by now (another resumed it meanwhile): it gets this as mail.
             Ok(()) | Err(crate::recover::NotResumed::Live) => return crate::recover::mail_run(host, company, &run, from, subject, prompt),
             Err(crate::recover::NotResumed::Held(why)) => return Err(why),
-            // It can't come back as it was (its agent or folder): a fresh run instead, below.
+            // It can't come back as Loomfox would start it (its agent or folder): a fresh run below.
             Err(crate::recover::NotResumed::Cannot(_)) => {},
         }
     }
@@ -1174,16 +1164,6 @@ mod tests {
         assert_eq!(wake_sender(&company, None, None, None), loomfox);
         assert_eq!(wake_sender(&company, Some(loomfox_core::fox::GOD), None, None), you);
         assert_eq!(wake_sender(&company, Some("fern"), None, None), ("fern".to_string(), "Fern".to_string()));
-    }
-
-    /// A session started again may run an agent of your own from Settings › Agents, whatever its
-    /// bot runs now: every one known is offered, the built-ins too.
-    #[test]
-    fn a_resume_knows_your_own_agents() {
-        let globe = tempfile::tempdir().unwrap();
-        std::fs::write(globe.path().join("agents.toml"), "[[agent]]\nid = \"mine\"\nname = \"Mine\"\ncommand = \"/bin/sh\"\n").unwrap();
-        let ids: Vec<String> = known_agents(globe.path()).into_iter().map(|spec| spec.id).collect();
-        assert!(ids.iter().any(|id| id == "mine") && ids.iter().any(|id| id == "claude"), "{ids:?}");
     }
 
     fn mention(host: &Arc<Host>, company: &Company, channel: &Channel, text: &str) -> (Post, Vec<Outcome>) {
