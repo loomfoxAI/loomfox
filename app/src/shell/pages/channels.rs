@@ -1523,7 +1523,7 @@ impl Shell {
                 .text_sm()
                 .text_color(theme.muted_foreground)
                 .hover(|this| this.bg(theme.accent).text_color(theme.foreground))
-                .child("+ New channel")
+                .child(t!("co.new_channel_row"))
                 .on_click(cx.listener(|this, _, _, cx| this.open_new_channel(cx))),
         )
     }
@@ -2830,8 +2830,8 @@ impl Shell {
                 .when(selected, |this| this.bg(theme.accent).text_color(theme.accent_foreground))
                 .hover(|this| this.bg(theme.accent))
                 .child(self.user_avatar(18.0, theme))
-                .child(div().truncate().child("You"))
-                .child(div().flex_1().text_xs().text_color(theme.muted_foreground).child("notes"))
+                .child(div().truncate().child(t!("common.you")))
+                .child(div().flex_1().text_xs().text_color(theme.muted_foreground).child(t!("co.notes")))
                 .children(crate::shell::templates::companies::unread_badge(unread, "co-unread-notes".to_string(), cx))
                 .on_click(cx.listener(|this, _, _, cx| this.open_notes(cx))),
         )

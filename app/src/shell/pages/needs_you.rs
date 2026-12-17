@@ -171,8 +171,8 @@ pub(in crate::shell) struct Row {
     pub quote: Option<(String, String)>,
     pub card: Card,
     pub held_now: Option<String>,
-    pub behind: Option<(&'static str, String)>,
-    pub page_label: &'static str,
+    pub behind: Option<(SharedString, String)>,
+    pub page_label: SharedString,
     /// Which approval kind it is, for the keys that differ (R: Request changes).
     pub approval: Option<Kind>,
 }
@@ -203,7 +203,7 @@ impl Need<'_> {
 
 fn name_of(company: &CompanyView, id: &str) -> String {
     if id == GOD {
-        return "You".into();
+        return t!("common.you").into_owned();
     }
     loomfox_core::approval::requester_words(id).or_else(|| company.profile(id).map(|fox| fox.name.clone())).unwrap_or_else(|| id.to_string())
 }
@@ -217,19 +217,19 @@ fn task_named<'a>(company: &'a CompanyView, name: &str) -> Option<&'a TaskRow> {
 fn recipient_words(company: &CompanyView, to: &str) -> String {
     let to = to.trim();
     if to == "@company" || to.is_empty() {
-        return "the whole team".into();
+        return t!("needs.whole_team").into_owned();
     }
     if let Some(n) = to.strip_prefix("dispatch:").and_then(|n| n.parse::<u32>().ok()) {
         return match company.home.dispatches.iter().find(|run| run.n == n).and_then(|run| run.worker.clone()) {
             Some(worker) => name_of(company, &worker),
-            None => format!("run #{n}"),
+            None => t!("needs.run_n", n = n).into_owned(),
         };
     }
     if let Some(id) = to.strip_prefix("worker:") {
         return name_of(company, id);
     }
     if let Some(project) = to.strip_prefix("@project:") {
-        return format!("the {project} sessions");
+        return t!("needs.project_sessions", project = project).into_owned();
     }
     to.to_string()
 }
@@ -245,16 +245,16 @@ pub(in crate::shell) fn plain_ask(company: &CompanyView, item: &Approval) -> Str
         return match ask.kind {
             // One request for the folder, naming every bot that waits on it.
             loomfox_core::approval::AccessKind::FolderTrust if !ask.also.is_empty() => {
-                format!("{} need your OK to work in {place}'s folder", waiting_names(company, ask))
+                t!("needs.folder_many", who = waiting_names(company, ask), place = place).into_owned()
             },
-            loomfox_core::approval::AccessKind::FolderTrust => format!("{who} needs your OK to work in {place}'s folder"),
-            loomfox_core::approval::AccessKind::Command => format!("{who} needs your OK to run {}", ask.target),
-            loomfox_core::approval::AccessKind::Git => format!("{who} needs you to sign in to git"),
-            loomfox_core::approval::AccessKind::Macos => format!("{who} needs your OK to use {}", ask.target),
+            loomfox_core::approval::AccessKind::FolderTrust => t!("needs.folder_one", who = who, place = place).into_owned(),
+            loomfox_core::approval::AccessKind::Command => t!("needs.ok_run", who = who, target = ask.target).into_owned(),
+            loomfox_core::approval::AccessKind::Git => t!("needs.sign_in_git", who = who).into_owned(),
+            loomfox_core::approval::AccessKind::Macos => t!("needs.ok_use", who = who, target = ask.target).into_owned(),
         };
     }
     if let Some(held) = &item.mail {
-        return format!("Let {who} message {}", recipient_words(company, &held.to));
+        return t!("needs.let_message", who = who, to = recipient_words(company, &held.to)).into_owned();
     }
     if loomfox_core::decided::starts_task(item) {
         let task = step_task(company, item).map(|(_, task)| task);
@@ -263,18 +263,27 @@ pub(in crate::shell) fn plain_ask(company: &CompanyView, item: &Approval) -> Str
             None => format!("“{}”", short(&loomfox_core::decided::task_title(item), 60)),
         };
         return match worker_of(company, item) {
-            Some(fox) => format!("Let {} start {what}", fox.name),
-            None => format!("Let {who} start {what}"),
+            Some(fox) => t!("needs.let_start", who = fox.name, what = what).into_owned(),
+            None => t!("needs.let_start", who = who, what = what).into_owned(),
         };
     }
     match (item.kind, &item.hire) {
-        (Kind::Hire, Some(hire)) => return format!("Let {who} hire {}", hire.name),
+        (Kind::Hire, Some(hire)) => return t!("needs.let_hire", who = who, name = hire.name).into_owned(),
         (Kind::Browser, _) if item.browser.as_ref().is_some_and(|step| step.action == "signin") => {
-            return format!("{who} needs you to sign in");
+            return t!("needs.sign_in", who = who).into_owned();
         },
         _ => {},
     }
     crate::shell::pages::approval_detail::heading(item).to_string()
+}
+
+/// "Sends to Reed in OPN-4": under an inline answer box.
+fn sends_to(who: &str, task: Option<&str>) -> String {
+    match task {
+        Some(id) => t!("needs.sends_to_in", who = who, id = id),
+        None => t!("needs.sends_to", who = who),
+    }
+    .into_owned()
 }
 
 fn short(text: &str, max: usize) -> String {
@@ -296,8 +305,11 @@ pub(in crate::shell) fn behind_task(company: &CompanyView, id: &str) -> Option<S
         .collect();
     let first = waiting.first()?;
     let name = first.id.clone().unwrap_or_else(|| first.key.clone());
-    let more = if waiting.len() > 1 { format!(" and {} more", waiting.len() - 1) } else { String::new() };
-    Some(format!("{name}, {}{more}, can’t start before {id} is done.", first.title))
+    Some(if waiting.len() > 1 {
+        t!("needs.behind_task_more", name = name, title = first.title, more = waiting.len() - 1, id = id).into_owned()
+    } else {
+        t!("needs.behind_task", name = name, title = first.title, id = id).into_owned()
+    })
 }
 
 /// The steps of the plan an approval belongs to that wait behind it.
@@ -310,8 +322,8 @@ fn behind_steps(company: &CompanyView, item: &Approval, now: u64) -> Option<Stri
         .collect();
     match later.len() {
         0 => None,
-        1 => Some(format!("Step {} of the plan waits for this one.", later[0])),
-        _ => Some(format!("{} later steps of the plan wait for this one.", later.len())),
+        1 => Some(t!("needs.behind_step", step = later[0]).into_owned()),
+        _ => Some(t!("needs.behind_steps", count = later.len()).into_owned()),
     }
 }
 
@@ -357,31 +369,33 @@ fn approval_row(company: &CompanyView, item: &Approval, parts: NeedParts, now: u
     let assignee = worker_of(company, item).map(|fox| fox.name.clone());
     let (kind, detail, held) = match access {
         Some(ask) => (
-            "Access".to_string(),
-            format!("{} asked to {}", ask.agent, access_verb(ask)),
-            if many { format!("{who} are held") } else { format!("{who}’s next step is held") },
+            t!("needs.access").into_owned(),
+            t!("needs.agent_asked", agent = ask.agent, verb = access_verb(ask)).into_owned(),
+            if many { t!("needs.many_held", who = who).into_owned() } else { t!("needs.next_step_held", who = who).into_owned() },
         ),
         None => (
-            format!("{who}’s approval"),
+            t!("needs.whose_approval", who = who).into_owned(),
             task.map(|task| task.title.clone()).unwrap_or_else(|| item.summary.clone()),
             match (&assignee, &item.hire, &item.mail) {
-                (Some(name), _, _) if loomfox_core::decided::starts_task(item) => format!("{name}’s run is held"),
-                (_, Some(hire), _) => format!("{} can’t join until you approve", hire.name),
-                (_, _, Some(_)) => "The message is held".to_string(),
-                _ => format!("{who}’s request is held"),
+                (Some(name), _, _) if loomfox_core::decided::starts_task(item) => t!("needs.run_held", who = name).into_owned(),
+                (_, Some(hire), _) => t!("needs.cant_join", name = hire.name).into_owned(),
+                (_, _, Some(_)) => t!("needs.message_held").into_owned(),
+                _ => t!("needs.request_held", who = who).into_owned(),
             },
         ),
     };
     let task_id = task.and_then(|task| task.id.clone().or_else(|| Some(task.key.clone())));
-    let wait = asked_at.map(|at| loomfox_core::time::age(at, now)).unwrap_or_default();
+    let wait = asked_at.map(|at| crate::i18n::age(now.saturating_sub(at))).unwrap_or_default();
     let (primary, secondary) = if item.kind == Kind::Access {
-        (btn("Allow", Act::Decide(item.n, Status::Approved)), Some(btn("Not now", Act::Decide(item.n, Status::Declined))))
+        (btn(t!("needs.allow"), Act::Decide(item.n, Status::Approved)), Some(btn(t!("needs.not_now"), Act::Decide(item.n, Status::Declined))))
     } else {
-        (btn(parts.action, Act::Decide(item.n, Status::Approved)), Some(btn("Decline", Act::Decide(item.n, Status::Declined))))
+        (btn(parts.action, Act::Decide(item.n, Status::Approved)), Some(btn(t!("needs.decline"), Act::Decide(item.n, Status::Declined))))
     };
     let head = match access {
-        Some(_) => format!("{who} {} access", if many { "need" } else { "needs" }),
-        None => format!("{who} {}", if item.kind == Kind::Decision && !loomfox_core::decided::starts_task(item) && item.mail.is_none() { "asks you" } else { approval_phrase(item) }),
+        Some(_) if many => t!("needs.head_access_many", who = who).into_owned(),
+        Some(_) => t!("needs.head_access", who = who).into_owned(),
+        None if item.kind == Kind::Decision && !loomfox_core::decided::starts_task(item) && item.mail.is_none() => t!("needs.head_asks", who = who).into_owned(),
+        None => approval_phrase(item, &who),
     };
     let body = if !item.summary.trim().is_empty() {
         item.summary.trim().to_string()
@@ -393,10 +407,10 @@ fn approval_row(company: &CompanyView, item: &Approval, parts: NeedParts, now: u
     // The text as it was filed, when the ask above is not it: a held message quotes its subject.
     let quote = match &item.mail {
         Some(held) => Some((
-            format!("{}’s message · {}", name_of(company, &item.requested_by), held.to.trim()),
+            t!("needs.whose_message", who = name_of(company, &item.requested_by), to = held.to.trim()).into_owned(),
             if held.subject.trim().is_empty() { held.body.trim().to_string() } else { held.subject.trim().to_string() },
         )),
-        None if item.title.trim() != ask && access.is_none() && !loomfox_core::decided::starts_task(item) => Some((format!("{who}’s request, as written"), item.title.trim().to_string())),
+        None if item.title.trim() != ask && access.is_none() && !loomfox_core::decided::starts_task(item) => Some((t!("needs.as_written", who = who).into_owned(), item.title.trim().to_string())),
         None => None,
     };
     let card = match access {
@@ -404,7 +418,7 @@ fn approval_row(company: &CompanyView, item: &Approval, parts: NeedParts, now: u
             what: access_title(ask),
             who: waiting_names(company, ask),
             who_id: ask.fox.clone(),
-            scope: "This folder only, nothing above it".to_string(),
+            scope: t!("needs.folder_scope").into_owned(),
         },
         Some(ask) => Card::Access {
             what: access_title(ask),
@@ -416,7 +430,7 @@ fn approval_row(company: &CompanyView, item: &Approval, parts: NeedParts, now: u
             ),
             who_id: ask.fox.clone(),
             scope: match ask.kind {
-                loomfox_core::approval::AccessKind::FolderTrust => "This folder only, nothing above it".to_string(),
+                loomfox_core::approval::AccessKind::FolderTrust => t!("needs.folder_scope").into_owned(),
                 _ => ask.target.clone(),
             },
         },
@@ -432,27 +446,25 @@ fn approval_row(company: &CompanyView, item: &Approval, parts: NeedParts, now: u
         },
     };
     let held_now = Some(match (access, &assignee) {
-        (Some(_), _) if many => format!("{who} are held, each at its next step."),
+        (Some(_), _) if many => t!("needs.held_each", who = who).into_owned(),
         (Some(_), _) => match task {
-            Some(task) => format!("{who}’s next step in {}, {}.", task.id.clone().unwrap_or_else(|| task.key.clone()), task.title),
-            None => format!("{who}’s next step."),
+            Some(task) => t!("needs.next_step_in", who = who, id = task.id.clone().unwrap_or_else(|| task.key.clone()), title = task.title).into_owned(),
+            None => t!("needs.next_step", who = who).into_owned(),
         },
-        (None, Some(name)) if loomfox_core::decided::starts_task(item) => format!("{name}’s run. {name} stays idle until you answer."),
+        (None, Some(name)) if loomfox_core::decided::starts_task(item) => t!("needs.run_idle", who = name).into_owned(),
         _ => held.clone() + ".",
     });
     let behind = match (access, task_id.as_deref()) {
         (Some(_), id) => Some((
-            "If you wait",
-            format!(
-                "{who} {} stopped. Nothing is lost{}",
-                if many { "stay" } else { "stays" },
-                match id.and_then(|id| behind_task(company, id)) {
-                    Some(line) => format!(", but {line}"),
-                    None => ", and nothing else is blocked.".to_string(),
-                }
-            ),
+            t!("needs.if_you_wait").into(),
+            match (id.and_then(|id| behind_task(company, id)), many) {
+                (Some(line), true) => t!("needs.wait_but_many", who = who, line = line).into_owned(),
+                (Some(line), false) => t!("needs.wait_but", who = who, line = line).into_owned(),
+                (None, true) => t!("needs.wait_free_many", who = who).into_owned(),
+                (None, false) => t!("needs.wait_free", who = who).into_owned(),
+            },
         )),
-        (None, id) => id.and_then(|id| behind_task(company, id)).or_else(|| behind_steps(company, item, now)).map(|line| ("Behind it", line)),
+        (None, id) => id.and_then(|id| behind_task(company, id)).or_else(|| behind_steps(company, item, now)).map(|line| (t!("needs.behind_it").into(), line)),
     };
     Row {
         id: ItemId::Approval(item.n),
@@ -480,26 +492,27 @@ fn approval_row(company: &CompanyView, item: &Approval, parts: NeedParts, now: u
         card,
         held_now,
         behind,
-        page_label: if access.is_some() { "Open the access page" } else { "Open the approval page" },
+        page_label: if access.is_some() { t!("needs.open_access_page").into() } else { t!("needs.open_approval_page").into() },
         approval: Some(item.kind),
     }
 }
 
-fn approval_phrase(item: &Approval) -> &'static str {
+fn approval_phrase(item: &Approval, who: &str) -> String {
     match item.kind {
-        Kind::Hire => "asks you to approve a hire",
-        Kind::Publish => "asks you to approve a post",
-        _ => "asks you to approve",
+        Kind::Hire => t!("needs.head_hire", who = who),
+        Kind::Publish => t!("needs.head_post", who = who),
+        _ => t!("needs.head_approve", who = who),
     }
+    .into_owned()
 }
 
 fn access_verb(ask: &loomfox_core::approval::AccessRequest) -> String {
     use loomfox_core::approval::AccessKind;
     match ask.kind {
-        AccessKind::FolderTrust => "read and edit files there".into(),
-        AccessKind::Command => format!("run {}", ask.target),
-        AccessKind::Git => "sign in to git".into(),
-        AccessKind::Macos => format!("use {}", ask.target),
+        AccessKind::FolderTrust => t!("needs.verb_folder").into_owned(),
+        AccessKind::Command => t!("needs.verb_run", target = ask.target).into_owned(),
+        AccessKind::Git => t!("needs.verb_git").into_owned(),
+        AccessKind::Macos => t!("needs.verb_use", target = ask.target).into_owned(),
     }
 }
 
@@ -507,10 +520,10 @@ fn access_title(ask: &loomfox_core::approval::AccessRequest) -> String {
     use loomfox_core::approval::AccessKind;
     let place = if ask.place.is_empty() { ask.target.clone() } else { ask.place.clone() };
     match ask.kind {
-        AccessKind::FolderTrust => format!("Read and edit files in the {place} folder"),
-        AccessKind::Command => format!("Run {}", ask.target),
-        AccessKind::Git => format!("Sign in to git at {}", ask.target),
-        AccessKind::Macos => format!("Use {}", ask.target),
+        AccessKind::FolderTrust => t!("needs.title_folder", place = place).into_owned(),
+        AccessKind::Command => t!("needs.title_run", target = ask.target).into_owned(),
+        AccessKind::Git => t!("needs.title_git", target = ask.target).into_owned(),
+        AccessKind::Macos => t!("needs.title_use", target = ask.target).into_owned(),
     }
 }
 
@@ -535,22 +548,22 @@ fn run_row(company: &CompanyView, run: &RunView, parts: NeedParts, now: u64) -> 
     };
     let task = run.task_key.as_deref().and_then(|key| task_named(company, key)).or_else(|| run.task.as_deref().and_then(|name| task_named(company, name)));
     let task_id = task.and_then(|task| task.id.clone().or_else(|| Some(task.key.clone())));
-    let answerable = run.task_key.is_some() && matches!(parts.action, "Answer" | "Reply") && matches!(run.state, TaskState::NeedsYou { .. });
+    let answerable = run.task_key.is_some() && (parts.action.as_ref() == t!("needs.answer") || parts.action.as_ref() == t!("needs.reply")) && matches!(run.state, TaskState::NeedsYou { .. });
     let options: Vec<String> = replies.map(|(_, options)| options.into_iter().map(str::to_string).collect()).unwrap_or_default();
     let (primary, secondary, inline) = if answerable {
         (
-            btn("Answer", Act::Answer),
-            Some(btn(format!("Let {who} choose"), Act::Choose)),
+            btn(t!("needs.answer"), Act::Answer),
+            Some(btn(t!("needs.let_choose", who = who), Act::Choose)),
             Some(Inline {
                 target: Target::Run(run.file.clone()),
                 options,
-                sends: format!("Sends to {who}{}", task_id.as_deref().map(|id| format!(" in {id}")).unwrap_or_default()),
+                sends: sends_to(&who, task_id.as_deref()),
             }),
         )
     } else {
         (btn(parts.action, Act::Do(parts.act.clone())), None, None)
     };
-    let behind = task_id.as_deref().and_then(|id| behind_task(company, id)).map(|line| ("Behind it", line));
+    let behind = task_id.as_deref().and_then(|id| behind_task(company, id)).map(|line| (t!("needs.behind_it").into(), line));
     Row {
         id: ItemId::Run(run.file.clone()),
         key: Need::Question(run).key(),
@@ -559,11 +572,11 @@ fn run_row(company: &CompanyView, run: &RunView, parts: NeedParts, now: u64) -> 
         who: who.clone(),
         portrait: parts.portrait.clone(),
         ask: ask.clone(),
-        kind: format!("{who}’s question"),
+        kind: t!("needs.whose_question", who = who).into_owned(),
         task_id: task_id.clone(),
         detail: task.map(|task| task.title.clone()).unwrap_or_default(),
-        held: Some(format!("{who}’s run is paused")),
-        wait: loomfox_core::time::age(since, now),
+        held: Some(t!("needs.run_paused", who = who).into_owned()),
+        wait: crate::i18n::age(now.saturating_sub(since)),
         asked_at: Some(since),
         snippet: None,
         primary,
@@ -571,16 +584,16 @@ fn run_row(company: &CompanyView, run: &RunView, parts: NeedParts, now: u64) -> 
         inline,
         page: parts.open,
         open: parts.act,
-        head: format!("{who} asks you"),
+        head: t!("needs.head_asks", who = who).into_owned(),
         body: String::new(),
         quote: None,
         card: Card::None,
         held_now: Some(match &task_id {
-            Some(id) => format!("{who}’s run on {id}."),
-            None => format!("{who}’s run."),
+            Some(id) => t!("needs.run_on", who = who, id = id).into_owned(),
+            None => t!("needs.whose_run", who = who).into_owned(),
         }),
         behind,
-        page_label: "Open the task page",
+        page_label: t!("needs.open_task_page").into(),
         approval: None,
     }
 }
@@ -592,18 +605,18 @@ fn mail_row(company: &CompanyView, mail: &Mail, parts: NeedParts, now: u64) -> R
     let who_id = bot.map(|fox| fox.id.clone());
     let portrait = bot.and_then(|fox| fox.portrait.clone());
     let at = loomfox_core::time::parse_rfc3339(&mail.at);
-    let wait = at.map(|at| loomfox_core::time::age(at, now)).unwrap_or_default();
+    let wait = at.map(|at| crate::i18n::age(now.saturating_sub(at))).unwrap_or_default();
     let holds = mail.kind == MailKind::Question;
     let ask = mail_about(mail);
     let task = mail.task.as_deref().and_then(|name| task_named(company, name));
     let task_id = mail.task.clone();
     let (primary, secondary, inline) = (
-        btn(if holds { "Answer" } else { "Reply" }, Act::Answer),
-        Some(if holds { btn(format!("Let {who} choose"), Act::Choose) } else { btn("Mark read", Act::MarkRead(mail.clone())) }),
+        btn(if holds { t!("needs.answer") } else { t!("needs.reply") }, Act::Answer),
+        Some(if holds { btn(t!("needs.let_choose", who = who), Act::Choose) } else { btn(t!("needs.mark_read"), Act::MarkRead(mail.clone())) }),
         Some(Inline {
             target: Target::Mail(mail.id.clone()),
             options: Vec::new(),
-            sends: format!("Sends to {who}{}", task_id.as_deref().map(|id| format!(" in {id}")).unwrap_or_default()),
+            sends: sends_to(&who, task_id.as_deref()),
         }),
     );
     Row {
@@ -614,10 +627,10 @@ fn mail_row(company: &CompanyView, mail: &Mail, parts: NeedParts, now: u64) -> R
         who: who.clone(),
         portrait,
         ask,
-        kind: if holds { format!("{who}’s question") } else { format!("{who}’s reply") },
+        kind: if holds { t!("needs.whose_question", who = who).into_owned() } else { t!("needs.whose_reply", who = who).into_owned() },
         task_id,
         detail: task.map(|task| task.title.clone()).unwrap_or_default(),
-        held: holds.then(|| format!("{who}’s run is paused")),
+        held: holds.then(|| t!("needs.run_paused", who = who).into_owned()),
         wait,
         asked_at: at,
         snippet: Some(mail_excerpt(&mail.body)),
@@ -626,13 +639,13 @@ fn mail_row(company: &CompanyView, mail: &Mail, parts: NeedParts, now: u64) -> R
         inline,
         page: parts.open,
         open: parts.act,
-        head: format!("{who} {}", if holds { "asks you" } else { "wrote to you" }),
+        head: if holds { t!("needs.head_asks", who = who).into_owned() } else { t!("needs.head_wrote", who = who).into_owned() },
         body: String::new(),
         quote: None,
         card: Card::Said { text: mail.body.trim().to_string() },
-        held_now: holds.then(|| format!("{who}’s run.")),
+        held_now: holds.then(|| t!("needs.whose_run", who = who).into_owned()),
         behind: None,
-        page_label: "Open the reply page",
+        page_label: t!("needs.open_reply_page").into(),
         approval: None,
     }
 }
@@ -648,9 +661,9 @@ fn other_row(need: &Need, parts: NeedParts) -> Row {
         portrait: parts.portrait.clone(),
         ask: parts.title.clone(),
         kind: match need {
-            Need::Budget(_) => "Budget".into(),
-            Need::Memory(_) => "Memory".into(),
-            _ => "Setup".into(),
+            Need::Budget(_) => t!("needs.kind_budget").into_owned(),
+            Need::Memory(_) => t!("needs.kind_memory").into_owned(),
+            _ => t!("co.setup").into_owned(),
         },
         task_id: None,
         detail: parts.line.clone(),
@@ -669,7 +682,7 @@ fn other_row(need: &Need, parts: NeedParts) -> Row {
         card: Card::None,
         held_now: None,
         behind: None,
-        page_label: "Open it",
+        page_label: t!("needs.open_it").into(),
         approval: None,
     }
 }
@@ -816,7 +829,7 @@ impl Shell {
             self.co.nyd.focus_next.set(false);
         }
         if row.inline.is_some() && self.co.ny.input.borrow().as_ref().is_none_or(|(at, _)| *at != row.id) {
-            let placeholder = if row.inline.as_ref().is_some_and(|inline| !inline.options.is_empty()) { "Add a note (optional)" } else { "Write your answer" };
+            let placeholder = if row.inline.as_ref().is_some_and(|inline| !inline.options.is_empty()) { t!("needs.add_note") } else { t!("needs.write_answer") };
             let input = cx.new(|cx| TextInput::new(cx).multi_line(3).bare().placeholder(placeholder));
             *self.co.ny.input.borrow_mut() = Some((row.id.clone(), input));
         }
@@ -1012,8 +1025,8 @@ impl Shell {
         let wide = shows_preview(f32::from(window.viewport_size().width));
         let tab = self.co.ny.tab;
         let tabs = Tabs::new("ny-tabs", if tab == NyTab::Open { 0 } else { 1 })
-            .tab(if rows.is_empty() { "Open".to_string() } else { format!("Open {}", rows.len()) })
-            .tab("History")
+            .tab(if rows.is_empty() { t!("needs.tab_open").into_owned() } else { t!("needs.tab_open_n", count = rows.len()).into_owned() })
+            .tab(t!("needs.tab_history").into_owned())
             .on_select(cx.listener(|this, ix: &usize, _, cx| {
                 this.co.ny.tab = if *ix == 0 { NyTab::Open } else { NyTab::History };
                 cx.notify();
@@ -1027,7 +1040,7 @@ impl Shell {
             .gap(px(14.0))
             .border_b_1()
             .border_color(theme.border)
-            .child(div().text_size(px(17.0)).font_weight(FontWeight::SEMIBOLD).child("Needs you"))
+            .child(div().text_size(px(17.0)).font_weight(FontWeight::SEMIBOLD).child(t!("co.needs_you")))
             .child(div().flex_1())
             .child(probed("ny-tabs", tabs));
         let body = match tab {
@@ -1066,8 +1079,8 @@ impl Shell {
             if shown != Some(row.group) {
                 shown = Some(row.group);
                 let (name, count, hint, glyph) = match row.group {
-                    Group::Waiting => ("Waiting on you", waiting, "Oldest first. Nothing starts until you answer.", Glyph::Paused),
-                    Group::Replies => ("Replies to read", replies, "Nobody is waiting on these.", Glyph::Review),
+                    Group::Waiting => (t!("needs.group_waiting").into(), waiting, t!("needs.group_waiting_hint").into(), Glyph::Paused),
+                    Group::Replies => (t!("needs.group_replies").into(), replies, t!("needs.group_replies_hint").into(), Glyph::Review),
                 };
                 items.push((format!("ny-head-{name}"), self.ny_group_head(name, count, hint, glyph, theme, cx)));
             }
@@ -1093,7 +1106,7 @@ impl Shell {
             .into_any_element()
     }
 
-    fn ny_group_head(&self, name: &'static str, count: usize, hint: &'static str, glyph: Glyph, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn ny_group_head(&self, name: SharedString, count: usize, hint: SharedString, glyph: Glyph, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         probed(
             format!("ny-group-{count}-{name}"),
             div()
@@ -1149,7 +1162,7 @@ impl Shell {
                 .text_color(theme.muted_foreground)
                 .when_some(row.task_id.clone(), |this, id| this.child(crate::shell::atoms::task_key::task_key(id, px(11.5))))
                 .child(icon(CLOCK).size(px(12.0)))
-                .child(format!("{} ago", row.wait))
+                .child(t!("time.ago", age = row.wait))
         } else {
             // What gives way when the row is narrow or the held text long: the text (cut with an
             // ellipsis), never the buttons beside it.
@@ -1247,7 +1260,7 @@ impl Shell {
     }
 
     fn ny_footer(&self, waiting: usize, replies: usize, wide: bool, theme: &Theme) -> AnyElement {
-        let key = |keys: &'static str, what: &'static str| {
+        let key = |keys: &'static str, what: std::borrow::Cow<'static, str>| {
             div().flex().items_center().gap(px(6.0)).child(Kbd::new(keys)).child(what)
         };
         div()
@@ -1262,12 +1275,12 @@ impl Shell {
             .text_size(px(12.5))
             .text_color(theme.muted_foreground)
             .child(
-                div().flex().items_center().gap(px(4.0)).child(Kbd::new("J")).child(Kbd::new("K")).child(div().ml(px(2.0)).child("move")),
+                div().flex().items_center().gap(px(4.0)).child(Kbd::new("J")).child(Kbd::new("K")).child(div().ml(px(2.0)).child(t!("needs.key_move"))),
             )
-            .child(key("↵", if wide { "open the full page" } else { "open" }))
-            .child(key("⌘↵", if wide { "do the main action" } else { "main action" }))
-            .child(key("E", "mark read"))
-            .when(wide, |this| this.child(div().ml_auto().child(format!("{waiting} hold up work · {replies} to read"))))
+            .child(key("↵", if wide { t!("needs.key_open_page") } else { t!("needs.key_open") }))
+            .child(key("⌘↵", if wide { t!("needs.key_main_action_long") } else { t!("needs.key_main_action") }))
+            .child(key("E", t!("needs.key_mark_read")))
+            .when(wide, |this| this.child(div().ml_auto().child(t!("needs.footer_counts", waiting = waiting, replies = replies))))
             .into_any_element()
     }
 
@@ -1277,8 +1290,8 @@ impl Shell {
             Some(Need::Approval(item)) => Some(*item),
             _ => None,
         };
-        let asked = row.asked_at.map(|at| format!("Asked {} · waiting {}", clock(at, now), row.wait));
-        let status = (row.group == Group::Waiting).then(|| glyph_badge(Glyph::NeedsYou, "Waiting for you", format!("ny-{}", row.key), theme, cx));
+        let asked = row.asked_at.map(|at| t!("needs.asked_waiting", at = clock(at, now), wait = row.wait).into_owned());
+        let status = (row.group == Group::Waiting).then(|| glyph_badge(Glyph::NeedsYou, t!("needs.waiting_for_you").into_owned(), format!("ny-{}", row.key), theme, cx));
         let head = div()
             .flex()
             .items_center()
@@ -1290,7 +1303,7 @@ impl Shell {
                     .min_w_0()
                     .text_size(px(13.5))
                     .child(div().font_weight(FontWeight::SEMIBOLD).child(row.head.clone()))
-                    .when_some(asked.or_else(|| (!row.wait.is_empty()).then(|| format!("{} ago", row.wait))), |this, line| {
+                    .when_some(asked.or_else(|| (!row.wait.is_empty()).then(|| t!("time.ago", age = row.wait).into_owned())), |this, line| {
                         this.child(div().text_size(px(12.5)).text_color(theme.muted_foreground).child(line))
                     }),
             )
@@ -1328,14 +1341,14 @@ impl Shell {
                                 .text_size(px(12.0))
                                 .text_color(theme.muted_foreground)
                                 .when_some(project.clone(), |this, project| this.child(ny_chip(project, theme)))
-                                .when_some(*step, |this, (step, of)| this.child(ny_chip(format!("Step {step} of {of}"), theme))),
+                                .when_some(*step, |this, (step, of)| this.child(ny_chip(t!("needs.step_of", step = step, of = of).into_owned(), theme))),
                         ),
                     theme,
                 ))
             },
             Card::Access { what, who, who_id, scope } => {
                 let fox = company.profile(who_id);
-                let key = |name: &'static str, value: AnyElement| {
+                let key = |name: SharedString, value: AnyElement| {
                     div().flex().items_center().gap(px(12.0)).child(div().w(px(80.0)).text_color(theme.muted_foreground).child(name)).child(value)
                 };
                 Some(self.ny_card(
@@ -1359,7 +1372,7 @@ impl Shell {
                                 .gap(px(8.0))
                                 .text_size(px(13.0))
                                 .child(key(
-                                    "Who",
+                                    t!("needs.who").into(),
                                     div()
                                         .flex()
                                         .items_center()
@@ -1368,7 +1381,7 @@ impl Shell {
                                         .child(who.clone())
                                         .into_any_element(),
                                 ))
-                                .child(key("Scope", div().child(scope.clone()).into_any_element())),
+                                .child(key(t!("needs.scope").into(), div().child(scope.clone()).into_any_element())),
                         ),
                     theme,
                 ))
@@ -1401,7 +1414,7 @@ impl Shell {
                 theme,
             )
         });
-        let line = |glyph: AnyElement, label: &'static str, text: String| {
+        let line = |glyph: AnyElement, label: SharedString, text: String| {
             div()
                 .flex()
                 .gap(px(10.0))
@@ -1409,9 +1422,9 @@ impl Shell {
                 .text_size(px(13.5))
                 .line_height(px(20.0))
                 .child(div().pt(px(3.0)).child(glyph))
-                .child(div().flex_1().min_w_0().flex().gap(px(4.0)).child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(format!("{label}:"))).child(div().flex_1().min_w_0().child(text)))
+                .child(div().flex_1().min_w_0().flex().gap(px(4.0)).child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(t!("needs.label_colon", label = label))).child(div().flex_1().min_w_0().child(text)))
         };
-        let held = row.held_now.clone().map(|text| line(crate::shell::glyph_mark(Glyph::Paused, 13.0, "ny-pv-held", theme, cx), "Held now", text));
+        let held = row.held_now.clone().map(|text| line(crate::shell::glyph_mark(Glyph::Paused, 13.0, "ny-pv-held", theme, cx), t!("needs.held_now").into(), text));
         let behind = row.behind.clone().map(|(label, text)| line(icon(LINK).size(px(13.0)).text_color(brand::fox_orange()).into_any_element(), label, text));
         // A long message scrolls here; the buttons below stay put.
         let mut column = div()
@@ -1510,8 +1523,8 @@ impl Shell {
         let primary = {
             let (row_c, act) = (row.clone(), row.primary.act.clone());
             let label = match (&row.inline, &row.id) {
-                (Some(_), _) if row.group == Group::Waiting => "Send answer".to_string(),
-                (Some(_), _) => "Send reply".to_string(),
+                (Some(_), _) if row.group == Group::Waiting => t!("needs.send_answer").into_owned(),
+                (Some(_), _) => t!("needs.send_reply").into_owned(),
                 (None, ItemId::Approval(_)) => row.primary.label.clone(),
                 _ => row.primary.label.clone(),
             };
@@ -1535,7 +1548,7 @@ impl Shell {
                 let n = *n;
                 Some(probed(
                     "ny-pv-changes",
-                    Button::new("ny-pv-changes", if item.is_some_and(|item| item.workflow.is_some()) { "Send back" } else { "Request changes" })
+                    Button::new("ny-pv-changes", if item.is_some_and(|item| item.workflow.is_some()) { t!("co.send_back") } else { t!("co.request_changes") })
                         .variant(ButtonVariant::Outline)
                         .size(ButtonSize::Lg)
                         .trailing(Kbd::new("R"))
@@ -1562,7 +1575,7 @@ impl Shell {
             let (page, act) = (row.page.clone(), row.open.clone());
             probed(
                 "ny-pv-open",
-                Button::new("ny-pv-open", row.page_label)
+                Button::new("ny-pv-open", row.page_label.clone())
                     .variant(ButtonVariant::Ghost)
                     .size(ButtonSize::Sm)
                     .trailing(Kbd::new("↵"))
@@ -1625,13 +1638,13 @@ impl Shell {
                     task_run(company, &project.id, &task?.key).map(|run| run.started)
                 });
                 let status = match (&face, since) {
-                    (Some(face), Some(since)) if running => format!("{} {}", face.label, loomfox_core::time::age(since, now)),
+                    (Some(face), Some(since)) if running => format!("{} {}", face.label, crate::i18n::age(now.saturating_sub(since))),
                     (Some(face), _) => face.label.clone(),
-                    (None, _) => "Idle".to_string(),
+                    (None, _) => t!("session.state.idle").into_owned(),
                 };
                 let line = match task {
                     Some(task) => format!("{} {}", task.id.clone().unwrap_or_else(|| task.key.clone()), task.title),
-                    None => "Nothing assigned. Free to plan the next step.".to_string(),
+                    None => t!("needs.nothing_assigned").into_owned(),
                 };
                 probed_wide(
                     format!("ny-meanwhile-{ix}"),
@@ -1697,16 +1710,16 @@ impl Shell {
                                     .justify_center()
                                     .child(icon(CHECK).size(px(15.0)).text_color(theme.foreground)),
                             )
-                            .child(div().text_size(px(24.0)).font_weight(FontWeight::SEMIBOLD).child("Nothing needs you"))
+                            .child(div().text_size(px(24.0)).font_weight(FontWeight::SEMIBOLD).child(t!("needs.nothing_needs_you")))
                             .child(
                                 div()
                                     .text_size(px(15.0))
                                     .line_height(px(24.0))
                                     .text_color(theme.muted_foreground)
                                     .child(if bots.is_empty() {
-                                        "No bots are hired yet. When they ask for an approval, an answer or access, it lands here.".to_string()
+                                        t!("needs.empty_no_bots").into_owned()
                                     } else {
-                                        "The bots are not waiting on any approval, answer or access. New asks land here and show on the Needs you badge.".to_string()
+                                        t!("needs.empty_bots").into_owned()
                                     }),
                             ),
                     )
@@ -1730,9 +1743,9 @@ impl Shell {
                                         .px(px(4.0))
                                         .pt(px(10.0))
                                         .pb(px(8.0))
-                                        .child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).child("Meanwhile"))
+                                        .child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).child(t!("needs.meanwhile")))
                                         .child(div().flex_1())
-                                        .child(div().text_size(px(12.5)).text_color(theme.muted_foreground).child(format!("{working} working · {idle} idle"))),
+                                        .child(div().text_size(px(12.5)).text_color(theme.muted_foreground).child(t!("needs.working_idle", working = working, idle = idle))),
                                 )
                                 .children(rows),
                         )
@@ -1744,10 +1757,10 @@ impl Shell {
                             .gap(px(10.0))
                             .text_size(px(13.0))
                             .text_color(theme.muted_foreground)
-                            .child(if decided == 0 { "Nothing decided yet.".to_string() } else { format!("{decided} in History.") })
+                            .child(if decided == 0 { t!("needs.nothing_decided").into_owned() } else { t!("needs.in_history", count = decided).into_owned() })
                             .child(probed(
                                 "ny-open-history",
-                                Button::new("ny-open-history", "Open History").variant(ButtonVariant::Outline).size(ButtonSize::Sm).on_click(cx.listener(|this, _, _, cx| {
+                                Button::new("ny-open-history", t!("needs.open_history")).variant(ButtonVariant::Outline).size(ButtonSize::Sm).on_click(cx.listener(|this, _, _, cx| {
                                     this.co.ny.tab = NyTab::History;
                                     cx.notify();
                                 })),
@@ -1762,7 +1775,7 @@ impl Shell {
         let now = loomfox_core::time::now_secs();
         let past = history(company);
         if past.is_empty() {
-            return div().px(px(24.0)).py(px(24.0)).child(quiet("Nothing decided yet.", theme)).into_any_element();
+            return div().px(px(24.0)).py(px(24.0)).child(quiet(&t!("needs.nothing_decided"), theme)).into_any_element();
         }
         let rows: Vec<AnyElement> = past
             .into_iter()
@@ -1784,7 +1797,7 @@ impl Shell {
                                 .child(crate::shell::templates::companies::list_row(
                                     fox_badge(&who, None, 28.0),
                                     &mail_about(mail),
-                                    &format!("{who} · read · {when}"),
+                                    &t!("needs.read_at", who = who, when = when),
                                     theme,
                                 ))
                                 .on_click(cx.listener(move |this, _, _, cx| this.go(Page::Reply(id.clone()), cx))),
@@ -1868,7 +1881,7 @@ mod tests {
             portrait: None,
             title: "t".into(),
             line: "l".into(),
-            action: "Approve",
+            action: "Approve".into(),
             open: Page::Inbox,
             act: match need {
                 Need::Approval(item) => NeedAction::Approve(item.n),

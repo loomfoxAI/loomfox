@@ -706,9 +706,9 @@ impl Shell {
                 if answering.is_none() {
                     for (n, (label, action)) in run_need_actions(run, now).into_iter().enumerate() {
                         // A question on a task is answered here; the answer goes to its chat and its session.
-                        let inline = matches!(label, "Answer" | "Reply") && run.task_key.is_some() && matches!(action, NeedAction::Answer(_));
+                        let inline = (label.as_ref() == t!("needs.answer") || label.as_ref() == t!("needs.reply")) && run.task_key.is_some() && matches!(action, NeedAction::Answer(_));
                         let file = run.file.clone();
-                        let button = action_pill(SharedString::from(format!("org-live-{ix}-{n}")), label, n == 0 && label != "Open terminal").on_click(cx.listener(
+                        let button = action_pill(SharedString::from(format!("org-live-{ix}-{n}")), label.clone(), n == 0 && label.as_ref() != t!("activity.open_terminal")).on_click(cx.listener(
                             move |this, _, window, cx| {
                                 cx.stop_propagation();
                                 if inline {

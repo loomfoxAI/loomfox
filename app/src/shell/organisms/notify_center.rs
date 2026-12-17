@@ -86,7 +86,7 @@ pub(in crate::shell) const OUTCOME_HOLD: Duration = Duration::from_millis(750);
 pub(in crate::shell) struct Leaving {
     pub item: Item<Act>,
     /// What was done, held in place first; None when it went elsewhere and only leaves.
-    pub outcome: Option<&'static str>,
+    pub outcome: Option<gpui::SharedString>,
     pub at: Instant,
     /// Its place in the toast stack, when it was a toast.
     pub toast: Option<usize>,
@@ -130,7 +130,7 @@ pub(in crate::shell) fn settle(
     failed: &mut BTreeMap<String, String>,
     leaving: &mut Vec<Leaving>,
     item: Item<Act>,
-    outcome: Option<&'static str>,
+    outcome: Option<gpui::SharedString>,
     toast: Option<usize>,
     error: Option<String>,
     now: Instant,
@@ -146,12 +146,12 @@ pub(in crate::shell) fn settle(
 }
 
 /// What a button that acts in place says it did, as its row shows before it goes.
-fn outcome_word(act: &Act) -> Option<&'static str> {
+fn outcome_word(act: &Act) -> Option<gpui::SharedString> {
     match act {
-        Act::Need(_, NeedAction::Approve(_)) => Some("Approved"),
-        Act::Need(_, NeedAction::Allow(_)) => Some("Allowed"),
-        Act::Need(_, NeedAction::Raise(..)) => Some("Budget raised"),
-        Act::Need(_, NeedAction::Read(_)) => Some("Marked read"),
+        Act::Need(_, NeedAction::Approve(_)) => Some(t!("notify.approved").into()),
+        Act::Need(_, NeedAction::Allow(_)) => Some(t!("notify.allowed").into()),
+        Act::Need(_, NeedAction::Raise(..)) => Some(t!("notify.budget_raised").into()),
+        Act::Need(_, NeedAction::Read(_)) => Some(t!("notify.marked_read").into()),
         _ => None,
     }
 }
@@ -222,10 +222,12 @@ fn lower_first(text: &str) -> String {
 /// The first day of the month after `month` (`yyyy-mm`), as "Jan 1": when a monthly budget
 /// starts again.
 pub(in crate::shell) fn resets(month: &str) -> Option<String> {
-    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     let (_, m) = month.split_once('-')?;
     let m: usize = m.parse().ok()?;
-    (1..=12).contains(&m).then(|| format!("resets {} 1", MONTHS[m % 12]))
+    (1..=12).contains(&m).then(|| {
+        let key = format!("time.month_{}", m % 12 + 1);
+        t!("notify.resets", month = t!(&key)).into_owned()
+    })
 }
 
 /// A task of `company` by its short id: (project id, key, title).
@@ -267,17 +269,18 @@ impl Shell {
                 who: format!("Loomfox {}", ready.version),
                 portrait: None,
                 app: true,
-                text: "is ready".into(),
-                place: vec!["Restart to update · sessions keep running".into()],
+                text: t!("notify.update_ready").into(),
+                place: vec![t!("notify.update_ready_line").into()],
                 task_id: None,
                 task: None,
                 quote: None,
                 mention: false,
+                access: false,
                 group: None,
                 group_title: None,
                 step: String::new(),
                 at: now as i64,
-                actions: vec![("Restart now".into(), Act::Restart), ("Later".into(), Act::Later(ready.id.clone()))],
+                actions: vec![(t!("notify.restart_now").into(), Act::Restart), (t!("notify.later").into(), Act::Later(ready.id.clone()))],
                 open: Some(Act::ReleaseNotes),
             });
         }
@@ -304,6 +307,7 @@ impl Shell {
                 task: None,
                 quote: None,
                 mention: false,
+                access: false,
                 group: None,
                 group_title: None,
                 step: String::new(),
@@ -314,18 +318,19 @@ impl Shell {
             let item = match &need {
                 Need::Approval(approval) => {
                     let mut text = match approval.kind {
-                        Kind::Publish | Kind::Hire | Kind::Connector | Kind::Browser | Kind::Simulator => format!("wants to {}", lower_first(&approval.title)),
+                        Kind::Publish | Kind::Hire | Kind::Connector | Kind::Browser | Kind::Simulator => t!("notify.wants_to", what = lower_first(&approval.title)).into_owned(),
                         // "Mira needs your OK to work in #contribution", with what it waits on.
                         Kind::Access => match &approval.access {
-                            Some(ask) => format!("{} your OK to work in {}", if ask.also.is_empty() { "needs" } else { "need" }, ask.place),
+                            Some(ask) if ask.also.is_empty() => t!("notify.needs_ok_one", place = ask.place).into_owned(),
+                            Some(ask) => t!("notify.needs_ok_many", place = ask.place).into_owned(),
                             None => approval.title.clone(),
                         },
-                        Kind::Budget | Kind::Decision => format!("needs your decision: {}", approval.title),
+                        Kind::Budget | Kind::Decision => t!("notify.needs_decision", title = approval.title).into_owned(),
                     };
                     // Answered what you asked: the same item, with the answer.
                     let answer = approval.questions.iter().rev().find_map(|asked| asked.answer.as_deref()).map(quoted);
                     if answer.is_some() {
-                        text = format!("answered your question on {}", approval.title);
+                        text = t!("notify.answered_on", title = approval.title).into_owned();
                     }
                     let task = match (&approval.project, &approval.task) {
                         (Some(project), Some(key)) => Some((project.clone(), key.clone())),
@@ -339,20 +344,19 @@ impl Shell {
                     let at = loomfox_core::time::parse_rfc3339(&approval.created).unwrap_or(now) as i64;
                     let mut actions = vec![(parts.action.to_string(), Act::Need(co.clone(), parts.act.clone()))];
                     actions.push(match &task {
-                        Some((project, key)) => ("Open task".into(), Act::OpenTask(co.clone(), project.clone(), key.clone())),
-                        None => ("Open".into(), Act::OpenNeed(co.clone(), parts.open.clone(), parts.act.clone())),
+                        Some((project, key)) => (t!("notify.open_task").into(), Act::OpenTask(co.clone(), project.clone(), key.clone())),
+                        None => (t!("notify.open").into(), Act::OpenNeed(co.clone(), parts.open.clone(), parts.act.clone())),
                     });
                     let at = approval.questions.iter().rev().find_map(|asked| asked.answered_at.as_deref()).and_then(loomfox_core::time::parse_rfc3339).map_or(at, |at| at as i64);
                     // An access request: under it, what waits on your answer.
                     if let Some(ask) = approval.access.as_ref().filter(|_| approval.kind == Kind::Access) {
-                        let waits = if ask.post.is_some() { "your message waits" } else { "its run is held" };
-                        place = vec![if ask.also.is_empty() {
-                            format!("{} asks once per folder; {waits}.", ask.agent)
-                        } else {
-                            "One answer lets them all in; their messages wait.".to_string()
+                        place = vec![match (ask.also.is_empty(), ask.post.is_some()) {
+                            (true, true) => t!("notify.asks_once_message", agent = ask.agent).into_owned(),
+                            (true, false) => t!("notify.asks_once_run", agent = ask.agent).into_owned(),
+                            (false, _) => t!("notify.one_answer_all").into_owned(),
                         }];
                     }
-                    Item { text, quote: answer, place, task_id, task, at, actions, ..base }
+                    Item { text, quote: answer, place, task_id, task, at, actions, access: approval.kind == Kind::Access, ..base }
                 },
                 Need::Question(run) => {
                     if failure(&run.state) {
@@ -360,11 +364,12 @@ impl Shell {
                         continue;
                     }
                     let (text, quote) = match &run.state {
-                        TaskState::NeedsYou { question, .. } if !question.is_empty() => ("asked a question".to_string(), Some(quoted(question))),
-                        TaskState::NeedsYou { .. } | TaskState::WaitingOnYou { .. } => ("is waiting for your answer".to_string(), None),
+                        TaskState::NeedsYou { question, .. } if !question.is_empty() => (t!("notify.asked_question").into_owned(), Some(quoted(question))),
+                        TaskState::NeedsYou { .. } | TaskState::WaitingOnYou { .. } => (t!("notify.waiting_answer").into_owned(), None),
                         _ => {
                             let title = run_need_title(run, &parts.who, now);
-                            (title.strip_prefix(&format!("{} ", parts.who)).map(str::to_string).unwrap_or(title), None)
+                            // English "Mira asks: …" loses "Mira "; Korean "Mira님이 …" keeps "님이 …", joined to the name.
+                            (title.strip_prefix(parts.who.as_str()).map(|rest| rest.trim_start().to_string()).unwrap_or(title), None)
                         },
                     };
                     let task = run.task_key.clone().map(|key| (run.project.clone(), key));
@@ -376,7 +381,7 @@ impl Shell {
                     let mut actions: Vec<(String, Act)> =
                         answer.map(|(label, act)| (label.to_string(), Act::Need(co.clone(), act))).into_iter().collect();
                     if let Some((project, key)) = &task {
-                        actions.push(("Open task".into(), Act::OpenTask(co.clone(), project.clone(), key.clone())));
+                        actions.push((t!("notify.open_task").into(), Act::OpenTask(co.clone(), project.clone(), key.clone())));
                     }
                     let open = Some(Act::Need(co.clone(), NeedAction::Answer((*run).clone())));
                     Item { text, quote, place, task_id, task, at: run.last as i64, actions, open, ..base }
@@ -385,10 +390,10 @@ impl Shell {
                     use loomfox_core::mail::Kind as MailKind;
                     let about = mail_about(mail);
                     let (level, text) = match mail.kind {
-                        MailKind::Question => (Level::NeedsYou, "asked a question".to_string()),
-                        MailKind::Reply => (Level::NeedsYou, "replied".to_string()),
-                        MailKind::Message => (Level::NeedsYou, "sent you a message".to_string()),
-                        MailKind::Done => (Level::Done, format!("finished: {about}")),
+                        MailKind::Question => (Level::NeedsYou, t!("notify.asked_question").into_owned()),
+                        MailKind::Reply => (Level::NeedsYou, t!("notify.replied").into_owned()),
+                        MailKind::Message => (Level::NeedsYou, t!("notify.sent_message").into_owned()),
+                        MailKind::Done => (Level::Done, t!("notify.finished_about", about = about).into_owned()),
                     };
                     let words = if mail.body.trim().is_empty() { about } else { quoted(&mail.body) };
                     let quote = (level == Level::NeedsYou).then_some(words);
@@ -401,7 +406,7 @@ impl Shell {
                     Item { level, who: mail_sender(mail), text, quote, mention: level == Level::NeedsYou, place, task_id, task, at, actions, ..base }
                 },
                 Need::Memory(_) => Item {
-                    text: "needs you to settle its memory".into(),
+                    text: t!("notify.settle_memory").into(),
                     actions: vec![(parts.action.to_string(), Act::Need(co.clone(), parts.act.clone()))],
                     ..base
                 },
@@ -410,18 +415,18 @@ impl Shell {
                     let spent = company.home.spend_by_fox.get(&fox.id).copied().unwrap_or(limit);
                     let ask = fox.budget.is_some_and(|budget| budget.on_limit == loomfox_core::usage::OnLimit::Ask);
                     let text = if ask {
-                        format!("asks to spend more, {} of {}", dollars(spent), dollars(limit))
+                        t!("notify.asks_spend", spent = dollars(spent), limit = dollars(limit)).into_owned()
                     } else {
-                        format!("paused at budget, {} of {}", dollars(spent), dollars(limit))
+                        t!("notify.paused_budget", spent = dollars(spent), limit = dollars(limit)).into_owned()
                     };
-                    let mut place = vec!["Spend".to_string()];
+                    let mut place = vec![t!("notify.spend").into_owned()];
                     place.extend(resets(&company.home.month));
                     let first = if ask {
                         (parts.action.to_string(), Act::Need(co.clone(), parts.act.clone()))
                     } else {
-                        ("Raise budget".to_string(), Act::Need(co.clone(), NeedAction::Raise(fox.id.clone(), budget_raise(fox.budget))))
+                        (t!("notify.raise_budget").into_owned(), Act::Need(co.clone(), NeedAction::Raise(fox.id.clone(), budget_raise(fox.budget))))
                     };
-                    let actions = vec![first, ("Open Spend".into(), Act::OpenSpend(co.clone()))];
+                    let actions = vec![first, (t!("notify.open_spend").into(), Act::OpenSpend(co.clone()))];
                     // A pause that started this month: when it was written, else now.
                     let at = company
                         .home
@@ -435,7 +440,7 @@ impl Shell {
                 Need::Setup(failed) => Item {
                     level: Level::Failed,
                     who: String::new(),
-                    text: format!("Setup failed in {}", failed.task),
+                    text: t!("notify.setup_failed", task = failed.task).into_owned(),
                     place: vec![parts.line.clone()],
                     actions: vec![(parts.action.to_string(), Act::Need(co.clone(), parts.act.clone()))],
                     open: Some(Act::Need(co.clone(), parts.act.clone())),
@@ -589,12 +594,10 @@ impl Shell {
         let line = item.line();
         let (title, body) = match item.level {
             // An access request: "Mira needs your OK to work in #contribution".
-            Level::NeedsYou if !item.who.is_empty() && (item.text.starts_with("needs your OK") || item.text.starts_with("need your OK")) => {
-                (format!("{} {}", item.who, item.text), sentence(&item.place.join(" ")))
-            },
+            Level::NeedsYou if !item.who.is_empty() && item.access => (line.clone(), sentence(&item.place.join(" "))),
             Level::NeedsYou if !item.who.is_empty() => {
                 let what = item.quote.clone().unwrap_or_else(|| capitalized(&item.text));
-                (format!("{} needs you", item.who), sentence(&what))
+                (t!("notify.who_needs_you", who = item.who).into_owned(), sentence(&what))
             },
             _ => match line.split_once(": ") {
                 Some((head, rest)) => (head.to_string(), sentence(&capitalized(rest))),
@@ -608,7 +611,7 @@ impl Shell {
         };
         let (key, title, body) = if group.len() > 1 {
             let steps: Vec<String> = group.iter().map(|other| other.step.clone()).filter(|step| !step.is_empty()).collect();
-            (format!("group:{}", item.group.clone().unwrap_or_default()), format!("{} · {} updates", item.who, group.len()), sentence(&steps.join(". ")))
+            (format!("group:{}", item.group.clone().unwrap_or_default()), t!("notify.who_updates", who = item.who, count = group.len()).into_owned(), sentence(&steps.join(". ")))
         } else {
             (item.key.clone(), title, body)
         };
@@ -725,7 +728,7 @@ impl Shell {
             self.co.error = None;
             self.run_notice_act(act, window, cx);
             let error = self.co.error.clone();
-            if settle(&mut self.notify.failed, &mut self.notify.leaving, item.clone(), outcome, toast, error, Instant::now()) {
+            if settle(&mut self.notify.failed, &mut self.notify.leaving, item.clone(), outcome.clone(), toast, error, Instant::now()) {
                 self.redraw_after_leaving(outcome.is_some(), cx);
                 self.read_notices(&[key.to_string(), item.key.clone()], cx);
             }
@@ -743,8 +746,8 @@ impl Shell {
 
     /// `item` leaves its row (and its toast, at `toast`): it shows `outcome` for
     /// [`OUTCOME_HOLD`] if there is one, then fades, then its list closes its space.
-    pub(in crate::shell) fn leave_notice(&mut self, item: Item<Act>, outcome: Option<&'static str>, toast: Option<usize>, cx: &mut Context<Self>) {
-        settle(&mut self.notify.failed, &mut self.notify.leaving, item, outcome, toast, None, Instant::now());
+    pub(in crate::shell) fn leave_notice(&mut self, item: Item<Act>, outcome: Option<gpui::SharedString>, toast: Option<usize>, cx: &mut Context<Self>) {
+        settle(&mut self.notify.failed, &mut self.notify.leaving, item, outcome.clone(), toast, None, Instant::now());
         self.redraw_after_leaving(outcome.is_some(), cx);
     }
 
@@ -922,11 +925,11 @@ fn event_items(company: &CompanyView, now: i64, items: &mut Vec<Item<Act>>) {
             verb::FAILED | verb::INTERRUPTED | verb::STOPPED => {
                 let text = match event.verb.as_str() {
                     verb::FAILED => match event.detail.as_deref().filter(|why| !why.is_empty()) {
-                        Some(why) => format!("’s task failed: {why}"),
-                        None => "’s task failed".to_string(),
+                        Some(why) => t!("notify.task_failed_why", why = why).into_owned(),
+                        None => t!("notify.task_failed").into_owned(),
                     },
-                    verb::INTERRUPTED => "’s task was interrupted".to_string(),
-                    _ => "’s task stopped without reporting".to_string(),
+                    verb::INTERRUPTED => t!("notify.task_interrupted").into_owned(),
+                    _ => t!("notify.task_stopped").into_owned(),
                 };
                 let run = task.and_then(|(project, key, _)| {
                     company
@@ -939,32 +942,32 @@ fn event_items(company: &CompanyView, now: i64, items: &mut Vec<Item<Act>>) {
                 });
                 let mut actions = Vec::new();
                 if let Some(run) = run {
-                    actions.push(("Open log".to_string(), Act::OpenLog(co.clone(), run.clone())));
+                    actions.push((t!("notify.open_log").into_owned(), Act::OpenLog(co.clone(), run.clone())));
                 }
-                actions.extend(open_task.clone().map(|open| ("Open task".to_string(), open)));
-                (Level::Failed, text, format!("Failed: {title}"), actions)
+                actions.extend(open_task.clone().map(|open| (t!("notify.open_task").into_owned(), open)));
+                (Level::Failed, text, t!("notify.step_failed", title = title).into_owned(), actions)
             },
             verb::REVIEW => (
                 Level::Review,
-                format!("finished “{title}”, ready for review"),
-                format!("Ready for review: {title}"),
-                open_task.clone().map(|open| ("Review changes".to_string(), open)).into_iter().collect(),
+                t!("notify.finished_review", title = title).into_owned(),
+                t!("notify.step_review", title = title).into_owned(),
+                open_task.clone().map(|open| (t!("notify.review_changes").into_owned(), open)).into_iter().collect(),
             ),
             verb::DONE => (
                 Level::Done,
-                format!("finished “{title}”"),
-                format!("Done: {title}"),
-                open_task.clone().map(|open| ("Open".to_string(), open)).into_iter().collect(),
+                t!("notify.finished_title", title = title).into_owned(),
+                t!("notify.step_done", title = title).into_owned(),
+                open_task.clone().map(|open| (t!("notify.open").into_owned(), open)).into_iter().collect(),
             ),
             verb::BUDGET_ALERT => {
-                place = vec!["Spend".to_string()];
+                place = vec![t!("notify.spend").into_owned()];
                 place.extend(resets(&company.home.month));
                 let used = event.detail.clone().unwrap_or_default();
-                (Level::Paused, format!("passed {used} of its budget"), String::new(), vec![("Open Spend".to_string(), Act::OpenSpend(co.clone()))])
+                (Level::Paused, t!("notify.passed_budget", used = used).into_owned(), String::new(), vec![(t!("notify.open_spend").into_owned(), Act::OpenSpend(co.clone()))])
             },
             verb::HIRED => {
-                place = vec![format!("Hired by {}", name_of(company, &event.by))];
-                (Level::Info, format!("joined {}", company.name), String::new(), Vec::new())
+                place = vec![t!("notify.hired_by", who = name_of(company, &event.by)).into_owned()];
+                (Level::Info, t!("notify.joined", company = company.name).into_owned(), String::new(), Vec::new())
             },
             _ => continue,
         };
@@ -986,6 +989,7 @@ fn event_items(company: &CompanyView, now: i64, items: &mut Vec<Item<Act>>) {
             task: task.map(|(project, key, _)| (project.to_string(), key.to_string())),
             quote: None,
             mention: false,
+            access: false,
             group: event.task.as_ref().map(|id| format!("{}#task:{id}", co.display())),
             group_title: (!title.is_empty()).then_some(title),
             step,
@@ -1091,6 +1095,7 @@ mod tests {
             task: None,
             quote: None,
             mention: false,
+            access: false,
             group: None,
             group_title: None,
             step: String::new(),
@@ -1129,26 +1134,26 @@ mod tests {
         let (mut failed, mut leaving) = (BTreeMap::new(), Vec::new());
         let item = approval_item();
         let now = Instant::now();
-        let left = settle(&mut failed, &mut leaving, item.clone(), Some("Approved"), None, Some("Approval 3 was already decided".into()), now);
+        let left = settle(&mut failed, &mut leaving, item.clone(), Some("Approved".into()), None, Some("Approval 3 was already decided".into()), now);
         assert!(!left, "a failure never exits");
         assert!(leaving.is_empty());
         assert_eq!(failed.get(&item.key).map(String::as_str), Some("Approval 3 was already decided"));
         // Tried again and done: the reason goes, the row leaves showing what was done.
-        assert!(settle(&mut failed, &mut leaving, item.clone(), Some("Approved"), Some(0), None, now));
+        assert!(settle(&mut failed, &mut leaving, item.clone(), Some("Approved".into()), Some(0), None, now));
         assert!(failed.is_empty());
         assert_eq!(leaving.len(), 1);
-        assert_eq!(leaving[0].outcome, Some("Approved"));
+        assert_eq!(leaving[0].outcome, Some("Approved".into()));
         assert_eq!(leaving[0].toast, Some(0));
         // Once only: settling again replaces it rather than adding a second.
-        assert!(settle(&mut failed, &mut leaving, item, Some("Approved"), None, None, now));
+        assert!(settle(&mut failed, &mut leaving, item, Some("Approved".into()), None, None, now));
         assert_eq!(leaving.len(), 1);
     }
 
     #[test]
     fn only_buttons_that_act_in_place_hold_an_outcome() {
         let co = PathBuf::from("/c/kitsune");
-        assert_eq!(outcome_word(&Act::Need(co.clone(), NeedAction::Approve(3))), Some("Approved"));
-        assert_eq!(outcome_word(&Act::Need(co.clone(), NeedAction::Allow("wren".into()))), Some("Allowed"));
+        assert_eq!(outcome_word(&Act::Need(co.clone(), NeedAction::Approve(3))).as_deref(), Some("Approved"));
+        assert_eq!(outcome_word(&Act::Need(co.clone(), NeedAction::Allow("wren".into()))).as_deref(), Some("Allowed"));
         let approve = Act::Need(co.clone(), NeedAction::Approve(3));
         assert!(!foreground(&approve), "Approve answers in place");
         assert!(foreground(&Act::OpenSpend(co)), "opening a page closes the bell as before");

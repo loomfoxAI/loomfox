@@ -341,7 +341,7 @@ impl Shell {
             .and_then(|company| company.home.approvals.iter().find(|item| item.n == n).map(|item| self.asker_name(company, item)))
             .unwrap_or_else(|| "them".into());
         if self.co.nyd.note.as_ref().is_none_or(|(at, _)| *at != n) {
-            let input = cx.new(|cx| TextInput::new(cx).multi_line(2).placeholder(format!("Add a note for {who} (optional)")));
+            let input = cx.new(|cx| TextInput::new(cx).multi_line(2).placeholder(t!("needs.add_note_for", who = who).into_owned()));
             self.co.nyd.note = Some((n, input));
         }
         self.co.nyd.changes = false;
@@ -479,7 +479,7 @@ impl Shell {
                 .current_company()
                 .and_then(|company| company.home.approvals.iter().find(|item| item.n == n).map(|item| self.asker_name(company, item)))
                 .unwrap_or_default();
-            input.update(cx, |input, cx| input.set_placeholder(format!("Add a note for {who} (optional)"), cx));
+            input.update(cx, |input, cx| input.set_placeholder(t!("needs.add_note_for", who = who).into_owned(), cx));
         }
         if let Some(focus) = &self.co.nyd.focus {
             window.focus(focus, cx);

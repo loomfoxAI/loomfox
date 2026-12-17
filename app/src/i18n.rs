@@ -217,7 +217,7 @@ mod tests {
     }
 
     /// Code mode's files, every word of their UI in the locale files.
-    const CONVERTED: [(&str, &str); 16] = [
+    const CONVERTED: [(&str, &str); 25] = [
         ("code_sidebar.rs", include_str!("shell/organisms/code_sidebar.rs")),
         ("code_mode.rs", include_str!("shell/templates/code_mode.rs")),
         ("right_panel.rs", include_str!("shell/organisms/right_panel.rs")),
@@ -234,6 +234,15 @@ mod tests {
         ("activity.rs", include_str!("shell/organisms/activity.rs")),
         ("terminal_view.rs", include_str!("shell/organisms/terminal_view.rs")),
         ("recovery.rs", include_str!("shell/organisms/recovery.rs")),
+        ("notify.rs", include_str!("notify.rs")),
+        ("notify_center.rs", include_str!("shell/organisms/notify_center.rs")),
+        ("notify_view.rs", include_str!("shell/organisms/notify_view.rs")),
+        ("companies.rs", include_str!("shell/templates/companies.rs")),
+        ("company_home.rs", include_str!("shell/pages/company_home.rs")),
+        ("home_work.rs", include_str!("shell/organisms/home_work.rs")),
+        ("needs_you.rs", include_str!("shell/pages/needs_you.rs")),
+        ("update_card.rs", include_str!("shell/organisms/update_card.rs")),
+        ("task_state.rs", include_str!("shell/molecules/task_state.rs")),
     ];
 
     /// Literals those files may show as they are: the brand, example input and a font sample.

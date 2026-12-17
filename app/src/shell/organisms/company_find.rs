@@ -967,11 +967,11 @@ mod tests {
         });
         // Held: the badge says why ("interrupted", not "in progress"), the line its own words.
         let (flow, shown) = task_marks(&company, "site", "1", TaskStatus::Doing, true);
-        assert_eq!((flow, flow.label()), (Flow::Held(Badge::Interrupted), "Interrupted"));
+        assert_eq!((flow, &*flow.label()), (Flow::Held(Badge::Interrupted), "Interrupted"));
         assert_eq!((Glyph::of(&shown), shown), (Glyph::Interrupted, state));
         // In review is blue "in review", with the half circle.
         let (flow, shown) = task_marks(&company, "site", "2", TaskStatus::Review, true);
-        assert_eq!((flow, flow.label(), Glyph::of(&shown)), (Flow::Review, "In review", Glyph::Review));
+        assert_eq!((flow, &*flow.label(), Glyph::of(&shown)), (Flow::Review, "In review", Glyph::Review));
         assert_eq!(shown.badge_word(), "In review");
         let blue: gpui::Hsla = gpui::rgb(0x8AB4FF).into();
         assert_eq!(flow.color(), blue);
@@ -1002,7 +1002,7 @@ mod tests {
         assert_eq!(Glyph::of(&shown), Glyph::NeedsYou);
         let (flow, shown) = task_marks(&company, "site", "4", TaskStatus::Todo, true);
         assert_eq!((flow, shown.badge_word()), (Flow::Waiting, "Waiting on KTS-9".to_string()));
-        assert_eq!((flow.label(), Glyph::of(&shown)), ("Waiting on", Glyph::WaitingOn));
+        assert_eq!((&*flow.label(), Glyph::of(&shown)), ("Waiting on", Glyph::WaitingOn));
         if let Some(task) = company.rows.iter_mut().filter_map(|row| row.task.as_mut()).find(|task| task.key == "9") {
             task.status = TaskStatus::Done;
         }

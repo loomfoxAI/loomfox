@@ -3221,23 +3221,23 @@ impl Shell {
         let mut lines = Vec::new();
         if !status.cli_done() {
             lines.push(match status.link {
-                CliLink::Linked => format!("{} isn't on your PATH yet.", status.short(&status.bin)),
-                _ => "The loomfox command isn't installed.".into(),
+                CliLink::Linked => t!("setup.not_on_path", bin = status.short(&status.bin)).into_owned(),
+                _ => t!("setup.cli_missing").into_owned(),
             });
         }
         for row in &status.skills {
             match &row.state {
                 SkillState::Missing => {
-                    lines.push(format!("The Loomfox skills aren't installed for {}.", row.target.name))
+                    lines.push(t!("setup.skills_missing", target = row.target.name).into_owned())
                 },
                 SkillState::Outdated(_) => {
-                    lines.push(format!("The Loomfox skills for {} have an update.", row.target.name))
+                    lines.push(t!("setup.skills_outdated", target = row.target.name).into_owned())
                 },
                 SkillState::New(names) => {
-                    lines.push(format!("{} for {}: {}.", agent_skill::new_label(names), row.target.name, names.join(", ")))
+                    lines.push(t!("setup.skills_new", new = crate::i18n::count(names.len(), "setup.new_skills"), target = row.target.name, names = names.join(", ")).into_owned())
                 },
                 SkillState::Edited => {
-                    lines.push(format!("Your edited skill for {} differs from this version.", row.target.name))
+                    lines.push(t!("setup.skills_edited", target = row.target.name).into_owned())
                 },
                 _ => {},
             }
@@ -3270,11 +3270,11 @@ impl Shell {
         // A skill new in this build is never written from the card: it opens the skills step,
         // which names each folder, and Install there writes it.
         let new = self.onboarding.status.as_ref().map(SetupStatus::new_skills).unwrap_or_default();
-        let new_title = agent_skill::new_label(&new);
+        let new_title = crate::i18n::count(new.len(), "setup.new_skills");
         let (title, button) = match (update_only, new.is_empty()) {
-            (true, false) => (new_title, "Review and install"),
-            (true, true) => ("Update Loomfox skill".to_string(), "Update skill"),
-            _ => ("Finish setup".to_string(), "Finish setup"),
+            (true, false) => (new_title, t!("setup.review_install")),
+            (true, true) => (t!("setup.update_skill_title").into_owned(), t!("setup.update_skill")),
+            _ => (t!("setup.finish").into_owned(), t!("setup.finish")),
         };
         let install_now = update_only && new.is_empty();
         Some(
@@ -3336,7 +3336,7 @@ impl Shell {
                     new.iter()
                         .map(|name| {
                             let about = agent_skill::bundled(name).map(|skill| skill.about).unwrap_or_default();
-                            let text = format!("{name} — {about}. It's added for {}.", targets.join(" and for "));
+                            let text = t!("setup.new_skill_line", name = name, about = about, targets = targets.join(&t!("setup.and_for"))).into_owned();
                             let bold = gpui::HighlightStyle {
                                 font_weight: Some(FontWeight::SEMIBOLD),
                                 color: Some(theme.foreground),
@@ -3375,9 +3375,9 @@ impl Shell {
         let update = self.update_only();
         let new = self.onboarding.status.as_ref().map(SetupStatus::new_skills).unwrap_or_default();
         let label = match (update, new.is_empty()) {
-            (true, false) => format!("{} · Install", agent_skill::new_label(&new)),
-            (true, true) => "Update Loomfox skill".to_string(),
-            _ => "Setup incomplete · Finish".to_string(),
+            (true, false) => t!("setup.chip_install", new = crate::i18n::count(new.len(), "setup.new_skills")).into_owned(),
+            (true, true) => t!("setup.update_skill_title").into_owned(),
+            _ => t!("setup.chip_finish").into_owned(),
         };
         Some(
             div()
