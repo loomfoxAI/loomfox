@@ -110,8 +110,8 @@ impl Shell {
             None => crate::shell::molecules::foxes::fox_avatar(&who, None, 24.0),
         };
         let name = match bot {
-            Some(bot) => self.bot_link(format!("tp-mail-name-{n}"), &bot.id, LinkLook::Name, format!("{} wrote to you", bot.name), cx),
-            None => div().child(format!("{who} wrote to you")).into_any_element(),
+            Some(bot) => self.bot_link(format!("tp-mail-name-{n}"), &bot.id, LinkLook::Name, t!("mail.wrote", name = bot.name).into_owned(), cx),
+            None => div().child(t!("mail.wrote", name = who).into_owned()).into_any_element(),
         };
         let when = loomfox_core::time::parse_rfc3339(&mail.at).map(|at| clock(at, now));
         let head = ai::message_head_by(face, name, None, None, when);
@@ -124,7 +124,7 @@ impl Shell {
         let reply = probed(
             format!("tp-mail-reply-{n}"),
             div().flex().child(
-                Button::new(("tp-mail-reply", n), if mail.answered { "Reply again" } else { "Reply" })
+                Button::new(("tp-mail-reply", n), if mail.answered { t!("mail.reply_again").to_string() } else { t!("mail.reply").to_string() })
                     .variant(ButtonVariant::Ghost)
                     .size(ButtonSize::Xs)
                     .on_click(cx.listener(move |this, _, _, cx| this.go(Page::Reply(id.clone()), cx))),

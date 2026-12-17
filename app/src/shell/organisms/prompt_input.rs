@@ -24,7 +24,7 @@ pub(in crate::shell) struct PromptInput {
 }
 
 impl PromptInput {
-    pub fn new(placeholder: &'static str, cx: &mut Context<Shell>) -> Self {
+    pub fn new(placeholder: impl Into<gpui::SharedString>, cx: &mut Context<Shell>) -> Self {
         Self { text: cx.new(|cx| Textarea::new(cx).multi_line(3).placeholder(placeholder).bare()), files: Vec::new() }
     }
 

@@ -37,7 +37,7 @@ pub(in crate::shell) fn model_choices(caps: &Caps, saved: &str) -> Vec<(String, 
         return Vec::new();
     }
     let mut choices: Vec<(String, String)> = if caps.models.is_empty() {
-        vec![(String::new(), "Default".into())]
+        vec![(String::new(), t!("dm.default").into_owned())]
     } else {
         caps.models.iter().map(|(value, label)| (value.to_string(), label.to_string())).collect()
     };
@@ -53,14 +53,15 @@ pub(in crate::shell) fn effort_choices(caps: &Caps) -> Vec<(String, String)> {
     if matches!(caps.effort, loomfox_core::agents::Effort::None) || caps.efforts.is_empty() {
         return Vec::new();
     }
-    std::iter::once((String::new(), "Default".to_string()))
+    std::iter::once((String::new(), t!("dm.default").to_string()))
         .chain(caps.efforts.iter().map(|level| (level.to_string(), capitalised(level))))
         .collect()
 }
 
 fn capitalised(word: &str) -> String {
-    if word == "xhigh" {
-        return "Extra high".into();
+    if let "minimal" | "low" | "medium" | "high" | "xhigh" | "max" = word {
+        let key = format!("dm.effort_{word}");
+        return t!(&key).into_owned();
     }
     let mut chars = word.chars();
     chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
@@ -159,6 +160,16 @@ pub(in crate::shell) const NOT_INSTALLED: &str = "Not installed";
 pub(in crate::shell) const NOT_SAFE: &str = "Can't answer DMs safely";
 pub(in crate::shell) const NO_DMS: &str = "Can't answer DMs";
 
+/// A reason above ([`NOT_INSTALLED`], …) as the menu shows it, in the app's language.
+fn why_word(why: &str) -> String {
+    match why {
+        NOT_INSTALLED => t!("dm.why_not_installed").into_owned(),
+        NOT_SAFE => t!("dm.why_not_safe").into_owned(),
+        NO_DMS => t!("dm.why_no_dms").into_owned(),
+        other => other.to_string(),
+    }
+}
+
 /// An agent in the DM's menu: its id, name and capabilities, and why it can't be chosen.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::shell) struct AgentRow {
@@ -201,7 +212,7 @@ pub(in crate::shell) fn agent_rows(specs: &[loomfox_agents::catalog::AgentSpec],
 /// own agent), or only its default when it can't be given one.
 pub(in crate::shell) fn dm_models(caps: &Caps, saved: &str) -> Vec<(String, String)> {
     let choices = model_choices(caps, saved);
-    if choices.is_empty() { vec![(String::new(), "Default".into())] } else { choices }
+    if choices.is_empty() { vec![(String::new(), t!("dm.default").into_owned())] } else { choices }
 }
 
 /// `choices` and then the `known` models they don't have yet, each named as it is: an agent
@@ -221,7 +232,7 @@ pub(in crate::shell) fn with_known(mut choices: Vec<(String, String)>, known: &[
 
 /// "Default", or the model's label from its agent's list.
 pub(in crate::shell) fn model_words(caps: &Caps, model: &str) -> String {
-    if model.is_empty() { "Default".into() } else { label_of(&dm_models(caps, model), model) }
+    if model.is_empty() { t!("dm.default").into_owned() } else { label_of(&dm_models(caps, model), model) }
 }
 
 /// Remembers an edit to the choice of conversation `key`.
@@ -284,7 +295,7 @@ impl Shell {
     pub(in crate::shell) fn dm_writer(&self, company: &std::path::Path, fox: &FoxView) -> Result<(crate::shell::pages::hire_page::Writer, WrittenBy), String> {
         let choice = self.dm_choice_of(company, fox);
         if let Some(spec) = self.agents.spec(&choice.agent).filter(|spec| self.agents.detected && self.agents.location(spec).is_none()) {
-            return Err(format!("{} isn't installed on this computer. Pick another agent from the model menu, or install it in Settings › Agents.", spec.name));
+            return Err(t!("dm.not_installed_here", name = spec.name).into_owned());
         }
         let mut writer = self.writer_on(company, fox, &choice.agent)?;
         writer.model = choice.model.clone();
@@ -299,7 +310,7 @@ impl Shell {
         let model = model.unwrap_or_default();
         let words = match self.agents.spec(agent) {
             Some(spec) => format!("{} · {}", spec.name, model_words(spec.caps, model)),
-            None => format!("{agent} · {}", if model.is_empty() { "Default" } else { model }),
+            None => format!("{agent} · {}", if model.is_empty() { t!("dm.default").into_owned() } else { model.to_string() }),
         };
         Some(words)
     }
@@ -364,7 +375,7 @@ impl Shell {
             let mark = agent_mark(&row.id, &row.name, 16.0);
             if let Some(why) = row.why {
                 // The reason in the row's own words, plain and greyed ("Codex · Not installed").
-                menu = menu.item(MenuItem::new(format!("{} · {why}", row.name)).icon(mark).disabled(true));
+                menu = menu.item(MenuItem::new(format!("{} · {}", row.name, why_word(why))).icon(mark).disabled(true));
                 continue;
             }
             let (id, agent, own) = (fox.id.clone(), row.id.clone(), own.clone());
@@ -375,7 +386,7 @@ impl Shell {
         }
         if choice.agent != own {
             let id = fox.id.clone();
-            menu = menu.separator().item(MenuItem::new(format!("Use for {} from now on", fox.name)).on_select(cx.listener(
+            menu = menu.separator().item(MenuItem::new(t!("dm.use_from_now", name = fox.name).into_owned()).on_select(cx.listener(
                 move |this, _, _, cx| this.bot_use_from_now_on(&id, cx),
             )));
         }
@@ -399,7 +410,7 @@ impl Shell {
         }
         if choice.agent == own && choice.model != saved {
             let id = fox.id.clone();
-            menu = menu.separator().item(MenuItem::new(format!("Make default for {}", fox.name)).on_select(cx.listener(
+            menu = menu.separator().item(MenuItem::new(t!("dm.make_default", name = fox.name).into_owned()).on_select(cx.listener(
                 move |this, _, _, cx| this.bot_use_from_now_on(&id, cx),
             )));
         }
@@ -409,8 +420,8 @@ impl Shell {
         let efforts = effort_choices(chosen.caps);
         if !efforts.is_empty() {
             let current = choice.effort.clone();
-            let shown = if current.is_empty() { "Default".to_string() } else { label_of(&efforts, &current) };
-            let mut menu = self.pill_menu(SURFACE, None, (Some("Effort"), shown), Menu::Effort, theme, cx).label("Effort");
+            let shown = if current.is_empty() { t!("dm.default").to_string() } else { label_of(&efforts, &current) };
+            let mut menu = self.pill_menu(SURFACE, None, (Some(t!("dm.effort").to_string()), shown), Menu::Effort, theme, cx).label(t!("dm.effort").to_string());
             for (value, label) in efforts {
                 let selected = value == current;
                 let (id, own) = (fox.id.clone(), own.clone());
@@ -452,8 +463,8 @@ impl Shell {
         let context = crate::shell::organisms::run_trace::trace_of_session(&run.session, false).context?;
         let agent = self.agents.spec(&self.agents.worker_agent(&fox.agent)).map(|spec| spec.name.clone()).unwrap_or_else(|| "agent".into());
         let line = match task {
-            Some((_, label)) => format!("{}'s {agent} session for {label}.", fox.name),
-            None => format!("{}'s latest {agent} session.", fox.name),
+            Some((_, label)) => t!("dm.session_for", name = fox.name, agent = agent, label = label).into_owned(),
+            None => t!("dm.latest_session", name = fox.name, agent = agent).into_owned(),
         };
         crate::shell::molecules::composer::context_pill(surface, &context, line, theme)
     }
@@ -478,7 +489,7 @@ impl Shell {
         let models = with_known(model_choices(spec.caps, &saved), &known);
         if !models.is_empty() {
             let current = effective_model(&saved, &pick);
-            let shown = if current.is_empty() { "Default".into() } else { label_of(&models, &current) };
+            let shown = if current.is_empty() { t!("dm.default").into_owned() } else { label_of(&models, &current) };
             let lead = crate::shell::atoms::logos::model_mark(&agent, &spec.name, &current, 14.0, theme.foreground);
             let mut menu = self.pill_menu(surface, Some(lead), (None, shown), Menu::Model, theme, cx).label(spec.name.clone());
             for (value, label) in models {
@@ -492,7 +503,7 @@ impl Shell {
             }
             if current != saved {
                 let id = fox.id.clone();
-                menu = menu.separator().item(MenuItem::new(format!("Make default for {}", fox.name)).on_select(cx.listener(
+                menu = menu.separator().item(MenuItem::new(t!("dm.make_default", name = fox.name).into_owned()).on_select(cx.listener(
                     move |this, _, _, cx| this.bot_make_default(&id, cx),
                 )));
             }
@@ -502,8 +513,8 @@ impl Shell {
         let efforts = effort_choices(spec.caps);
         if !efforts.is_empty() {
             let current = pick.effort.clone().unwrap_or_default();
-            let shown = if current.is_empty() { "Default".to_string() } else { label_of(&efforts, &current) };
-            let mut menu = self.pill_menu(surface, None, (Some("Effort"), shown), Menu::Effort, theme, cx).label("Effort");
+            let shown = if current.is_empty() { t!("dm.default").to_string() } else { label_of(&efforts, &current) };
+            let mut menu = self.pill_menu(surface, None, (Some(t!("dm.effort").to_string()), shown), Menu::Effort, theme, cx).label(t!("dm.effort").to_string());
             for (value, label) in efforts {
                 let selected = value == current;
                 let id = fox.id.clone();
@@ -530,7 +541,7 @@ impl Shell {
         let models = with_known(model_choices(spec.caps, ran), &known);
         if !models.is_empty() {
             let current = effective_model(ran, &pick);
-            let shown = if current.is_empty() { "Default".into() } else { label_of(&models, &current) };
+            let shown = if current.is_empty() { t!("dm.default").into_owned() } else { label_of(&models, &current) };
             let lead = crate::shell::atoms::logos::model_mark(agent, &spec.name, &current, 14.0, theme.foreground);
             let lead = probed(format!("tp-model-mark-{agent}"), lead);
             let mut menu = self.pill_menu(surface, Some(lead), (None, shown), Menu::Model, theme, cx).label(spec.name.clone());
@@ -548,8 +559,8 @@ impl Shell {
         let efforts = effort_choices(spec.caps);
         if !efforts.is_empty() {
             let current = pick.effort.clone().unwrap_or_default();
-            let shown = if current.is_empty() { "Default".to_string() } else { label_of(&efforts, &current) };
-            let mut menu = self.pill_menu(surface, None, (Some("Effort"), shown), Menu::Effort, theme, cx).label("Effort");
+            let shown = if current.is_empty() { t!("dm.default").to_string() } else { label_of(&efforts, &current) };
+            let mut menu = self.pill_menu(surface, None, (Some(t!("dm.effort").to_string()), shown), Menu::Effort, theme, cx).label(t!("dm.effort").to_string());
             for (value, label) in efforts {
                 let selected = value == current;
                 let slot = slot.to_string();
@@ -570,7 +581,7 @@ impl Shell {
     }
 
     /// A pill and its menu, opening above it, left-aligned.
-    fn pill_menu(&self, surface: &'static str, lead: Option<AnyElement>, (name, value): (Option<&'static str>, String), which: Menu, theme: &Theme, cx: &mut Context<Self>) -> DropdownMenu {
+    fn pill_menu(&self, surface: &'static str, lead: Option<AnyElement>, (name, value): (Option<String>, String), which: Menu, theme: &Theme, cx: &mut Context<Self>) -> DropdownMenu {
         let what = match which {
             Menu::Agent => "agent",
             Menu::Model => "model",
