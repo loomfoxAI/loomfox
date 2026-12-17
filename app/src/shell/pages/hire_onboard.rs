@@ -252,7 +252,7 @@ fn tint_png(png: &[u8], paper: u32, tint: u32) -> Option<Vec<u8>> {
 pub(in crate::shell) const MONO_STYLES: [(&str, u16, f32, f32, bool); 4] = [
     ("Inter", 600, 0.42, -0.04, false),
     ("Inter", 400, 0.34, 0.08, false),
-    ("JetBrains Mono", 500, 0.3, 0.0, false),
+    ("Inter", 500, 0.36, 0.02, false),
     ("Inter", 600, 0.42, -0.02, true),
 ];
 
