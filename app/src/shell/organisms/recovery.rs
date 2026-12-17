@@ -86,8 +86,9 @@ impl Shell {
                 self.seen_sessions.insert((host.host_pid, info.id));
                 view.update(cx, |view, cx| view.resume_with(&host, terminal, &info, cx));
             },
-            // Resumed meanwhile by its bot's mail or a wake: `pick_up` shows it in this tab.
-            Err(why) if why == loomfox_host::recover::RUNS_AGAIN => {},
+            // Resumed meanwhile by its bot's mail or a wake (`pick_up` shows it in this tab), or
+            // being resumed elsewhere right now: the tab waits as it was.
+            Err(why) if why == loomfox_host::recover::RUNS_AGAIN || why == loomfox_host::recover::BUSY => {},
             Err(why) => {
                 eprintln!("loomfox: {} wasn't started again: {why}", file.display());
                 view.update(cx, |view, cx| view.resume_failed(why, cx));
@@ -347,7 +348,7 @@ mod tests {
         let shell = session_file(&dir.path().join("shell"), "shell", &[host_lost()]);
         assert_eq!(saved(&shell, &[]), Saved::Waits);
         let plan = loomfox_host::recover::plan(&shell, &[]).unwrap();
-        assert_eq!(plan.plan.spec.cwd, dir.path().join("shell").join("repo"), "a shell comes back in its folder");
+        assert_eq!(plan.plan.spec.cwd, dir.path().join("shell").join("repo").canonicalize().unwrap(), "a shell comes back in its folder");
 
         let closed = session_file(&dir.path().join("closed"), "claude", &[json!({"ts": "2026-12-16T10:30:00Z", "event": "closed"})]);
         assert_eq!(saved(&closed, &[]), Saved::Skip);

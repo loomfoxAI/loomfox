@@ -113,6 +113,9 @@ pub enum NotResumed {
     Cannot(String),
     /// A fresh run's gate holds it (paused, over budget, not hired, its folder's trust): why.
     Held(String),
+    /// Something went wrong on the way (its lock, the host, the spawn): why. It may still
+    /// wait, so nothing else is started in its place.
+    Failed(String),
 }
 
 /// Resumes `run`'s session that waits after a host loss, in place on `host`, once: while one
@@ -129,8 +132,8 @@ pub fn resume_run(
     gate: impl FnOnce(&AgentSpec, &Path) -> Result<Vec<String>, String>,
 ) -> Result<(), NotResumed> {
     let file = &run.session_file;
-    let _claim = claim(&host.dir, file).map_err(NotResumed::Cannot)?;
-    let listed = host.list().map_err(|error| NotResumed::Cannot(error.to_string()))?;
+    let _claim = claim(&host.dir, file, resume_wait()).map_err(NotResumed::Failed)?;
+    let listed = host.list().map_err(|error| NotResumed::Failed(error.to_string()))?;
     if hosted(file, &listed) || launching(run) {
         return Err(NotResumed::Live);
     }
@@ -148,7 +151,7 @@ pub fn resume_run(
     if !only_loomfox_flags(&recorded, &recovery.plan.args, caps) {
         return Err(NotResumed::Cannot("its session file names flags Loomfox doesn't give it".into()));
     }
-    spawn(host, file, recovery, GridSize::default()).map(|_| ()).map_err(NotResumed::Cannot)
+    spawn(host, file, recovery, GridSize::default()).map(|_| ()).map_err(NotResumed::Failed)
 }
 
 /// The agent and folder `run`, a bot's run, is started again with by itself: the bot's agent now
@@ -178,12 +181,14 @@ fn trusted_launch(company: &loomfox_core::Company, run: &loomfox_core::dispatch:
             None => project.work_dir(),
         }
     };
+    // The folder as it really is, used from here on: the gates and the spawn see the same one.
+    let folder = folder.canonicalize().map_err(|error| format!("{}: {error}", folder.display()))?;
     let records = session::read(&run.session_file).map_err(|error| format!("{}: {error}", run.session_file.display()))?;
     let Some(SessionEvent::Start { agent, worktree, args, .. }) = records.iter().find(|record| matches!(record.event, SessionEvent::Start { .. })).map(|record| &record.event) else {
         return Err("it has no start record".into());
     };
     let real = |path: &Path| path.canonicalize().ok();
-    if *agent != run.agent || real(Path::new(worktree)).is_none_or(|recorded| Some(recorded) != real(&folder)) {
+    if *agent != run.agent || real(Path::new(worktree)).is_none_or(|recorded| recorded != folder) {
         return Err("its session file doesn't match its run".into());
     }
     Ok((spec, folder, args.clone()))
@@ -309,7 +314,7 @@ pub fn resume_for_mail(host: &Arc<Host>, claude_json: &Path, company: &loomfox_c
     let gate = |spec: &AgentSpec, folder: &Path| crate::summon::may_resume(claude_json, company, &run, spec, folder, Default::default(), None);
     match resume_run(host, company, &run, gate) {
         Ok(()) => Ok(matches!(deliver_resumed(host, &run.session_file), crate::wake::Delivery::Typed(_))),
-        Err(NotResumed::Cannot(why)) => Err(why),
+        Err(NotResumed::Cannot(why) | NotResumed::Failed(why)) => Err(why),
         Err(NotResumed::Live | NotResumed::Held(_)) => Ok(false),
     }
 }
@@ -342,14 +347,15 @@ pub fn resume_held(host_dir: &Path, company: &loomfox_core::Company) -> Vec<Path
 }
 
 /// Types the mail waiting for the session in `file`, just resumed on `host`, once its agent has
-/// said it is back itself ([`crate::wake::agent_back`]: a hook, its transcript), never on a
+/// said it is back itself ([`crate::wake::agent_back`]: a hook, its transcript, or a quiet
+/// while after it started), never on a
 /// screen nobody has seen yet, where a dialog may still come up; at most [`resume_wait`] is
 /// waited, then it is left for the end of its next turn. Over a connection of its own to that
 /// host, so a tab showing the session over `host`'s connection keeps its stream.
 fn deliver_resumed(host: &Host, file: &Path) -> crate::wake::Delivery {
     let begun = std::time::Instant::now();
     let wait = resume_wait();
-    while begun.elapsed() < wait && !session::read(file).is_ok_and(|records| crate::wake::agent_back(&records)) {
+    while begun.elapsed() < wait && !session::read(file).is_ok_and(|records| crate::wake::agent_back(&records, crate::wake::epoch_now())) {
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
     if let Some(rest) = RESUME_SETTLE.checked_sub(begun.elapsed()) {
@@ -359,7 +365,8 @@ fn deliver_resumed(host: &Host, file: &Path) -> crate::wake::Delivery {
 }
 
 /// How long a resumed agent is waited for to say it is back before its mail is typed in:
-/// `LOOMFOX_RESUME_WAIT_SECS`, else 20 s.
+/// `LOOMFOX_RESUME_WAIT_SECS`, else 20 s. Also how long a resume by itself waits for another to
+/// let go of the same session.
 fn resume_wait() -> std::time::Duration {
     let secs = std::env::var("LOOMFOX_RESUME_WAIT_SECS").ok().and_then(|secs| secs.parse().ok()).unwrap_or(20);
     std::time::Duration::from_secs(secs)
@@ -368,17 +375,67 @@ fn resume_wait() -> std::time::Duration {
 /// What the session file says at a resume, before its agent says anything ([`respawn`]).
 pub const RECOVERED: &str = "Recovered";
 
+/// A lock left under `resuming/` this long ago is of a session nobody resumes any more.
+const STALE_CLAIM: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
+
 /// The one claim on resuming the session in `file`, among every process that talks to the host
 /// in `host_dir`: a lock on a file of its own there, held until dropped (also when the process
-/// dies). The session file itself isn't locked, so its records are written as ever.
-fn claim(host_dir: &Path, file: &Path) -> Result<std::fs::File, String> {
+/// dies). The session file itself isn't locked, so its records are written as ever. Waits at
+/// most `wait` for another to let go (none: the app's click, never held up), then says
+/// [`BUSY`]. Locks of sessions untouched for [`STALE_CLAIM`] are cleared on the way.
+fn claim(host_dir: &Path, file: &Path, wait: std::time::Duration) -> Result<std::fs::File, String> {
     let dir = host_dir.join("resuming");
     std::fs::create_dir_all(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+    clear_stale_claims(&dir);
     let name = file.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
     let path = dir.join(format!("{name}.lock"));
-    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).map_err(|error| format!("{}: {error}", path.display()))?;
-    lock.lock().map_err(|error| format!("{}: {error}", path.display()))?;
-    Ok(lock)
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+        match lock.try_lock() {
+            // Cleared as stale between its opening and its lock: a lock on nothing, so again.
+            Ok(()) if !still_there(&lock, &path) => {},
+            Ok(()) => {
+                // Touched, so it isn't taken for stale while in use.
+                let _ = lock.set_modified(std::time::SystemTime::now());
+                return Ok(lock);
+            },
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(100)),
+            Err(std::fs::TryLockError::WouldBlock) => return Err(BUSY.into()),
+            Err(std::fs::TryLockError::Error(error)) => return Err(format!("{}: {error}", path.display())),
+        }
+    }
+}
+
+/// Whether `lock` is still the file at `path`. Only Unix removes a file another has open.
+#[cfg(unix)]
+fn still_there(lock: &std::fs::File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    matches!((lock.metadata(), std::fs::metadata(path)), (Ok(held), Ok(there)) if held.dev() == there.dev() && held.ino() == there.ino())
+}
+
+#[cfg(not(unix))]
+fn still_there(_: &std::fs::File, _: &Path) -> bool {
+    true
+}
+
+/// What a resume says when another holds the same session: it waits as it was.
+pub const BUSY: &str = "It is being started again elsewhere.";
+
+/// Removes the locks in `dir` untouched for [`STALE_CLAIM`] that nobody holds.
+fn clear_stale_claims(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let old = entry.metadata().and_then(|meta| meta.modified()).ok().and_then(|at| at.elapsed().ok()).is_some_and(|age| age > STALE_CLAIM);
+        if !old {
+            continue;
+        }
+        if let Ok(lock) = std::fs::File::open(entry.path())
+            && lock.try_lock().is_ok()
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// Whether a run's launch may still be under way: its record is younger than
@@ -414,10 +471,8 @@ fn plan_in(host_dir: &Path, file: &Path, agents: &[AgentSpec]) -> Result<Recover
     else {
         return Err(format!("{} has no start record", file.display()));
     };
-    let cwd = PathBuf::from(&worktree);
-    if !cwd.is_dir() {
-        return Err(format!("{worktree} is gone"));
-    }
+    // The folder as it really is, so what is checked is what it starts in.
+    let cwd = PathBuf::from(&worktree).canonicalize().ok().filter(|cwd| cwd.is_dir()).ok_or_else(|| format!("{worktree} is gone"))?;
     let mut env = HashMap::new();
     for (key, value) in [("LOOMFOX_COMPANY", &company), ("LOOMFOX_PROJECT", &project), ("LOOMFOX_FOX", &fox), ("LOOMFOX_TASK", &task)] {
         if let Some(value) = value.as_ref().filter(|value| !value.is_empty()) {
@@ -470,7 +525,8 @@ fn say_fresh(plan: &mut Plan) {
 /// Not while another resumes it ([`resume_run`]'s claim): one the host runs by then isn't
 /// started a second time.
 pub fn respawn(host: &Arc<Host>, file: &Path, agents: &[AgentSpec], size: GridSize) -> Result<(Terminal, Info, bool), String> {
-    let _claim = claim(&host.dir, file)?;
+    // Never waits: the app's click runs on its window's thread.
+    let _claim = claim(&host.dir, file, std::time::Duration::ZERO)?;
     if hosted(file, &host.list().map_err(|error| error.to_string())?) {
         return Err(RUNS_AGAIN.into());
     }
@@ -538,6 +594,31 @@ mod tests {
             serde_json::json!({"ts": "2026-12-12T16:10:00Z", "event": "status", "status": "ready", "detail": "Stop"}),
             serde_json::json!({"ts": "2026-12-12T17:26:42Z", "event": "exit", "code": null, "how": "host_lost"}),
         ]
+    }
+
+    /// A resume's lock left for a week by nobody is cleared; one held, or recent, stays. A held
+    /// one is never waited on by a click.
+    #[test]
+    fn old_resume_locks_nobody_holds_are_cleared() {
+        let host = tempfile::tempdir().unwrap();
+        let dir = host.path().join("resuming");
+        std::fs::create_dir_all(&dir).unwrap();
+        let week_ago = std::time::SystemTime::now() - super::STALE_CLAIM - std::time::Duration::from_secs(60);
+        let old = |name: &str| {
+            let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(name)).unwrap();
+            file.set_modified(week_ago).unwrap();
+            file
+        };
+        drop(old("gone.jsonl.lock"));
+        let held = old("held.jsonl.lock");
+        held.lock().unwrap();
+        std::fs::write(dir.join("recent.jsonl.lock"), "").unwrap();
+        assert_eq!(super::claim(host.path(), std::path::Path::new("held.jsonl"), std::time::Duration::ZERO).err().as_deref(), Some(super::BUSY));
+        assert!(!dir.join("gone.jsonl.lock").exists(), "cleared");
+        assert!(dir.join("held.jsonl.lock").exists(), "held");
+        assert!(dir.join("recent.jsonl.lock").exists(), "recent");
+        drop(held);
+        assert!(super::claim(host.path(), std::path::Path::new("held.jsonl"), std::time::Duration::ZERO).is_ok(), "let go");
     }
 
     /// Opening a waiting tab makes its launch again as Loomfox makes one: a flag its session

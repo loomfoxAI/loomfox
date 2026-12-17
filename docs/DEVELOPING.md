@@ -2219,7 +2219,12 @@ a task sent back) has that session resumed in place and the message typed in
 (`loomfox_host::recover::resume_for_mail`, and `resume_run` + `mail_run` from `summon::start`):
 the same row, run and conversation go on, never a fresh run beside it. `resume_run` holds a lock
 per session (in the host folder's `resuming/`) and looks at the host again under it, so two
-callers never start it twice; a run younger than `SPAWN_GRACE` with no end or resume recorded
+callers never start it twice. A resume by itself waits at most `LOOMFOX_RESUME_WAIT_SECS` for that
+lock; opening a tab doesn't wait at all (`recover::BUSY`: the tab stays waiting). A lock, host or
+spawn failure (`NotResumed::Failed`) holds the mail or fails the wake, never a fresh run beside the
+waiting session; only a session that can't go back to its folder or agent leaves the wake to a
+fresh run. Locks untouched for a week are cleared. The folder is resolved once (symlinks
+followed), and the gates and the spawn use that path. A run younger than `SPAWN_GRACE` with no end or resume recorded
 may still be launching and isn't resumed. Its launch is made again from Loomfox's own records,
 never from the session file (its agent can write it): the bot's agent now, the run's own folder,
 the bot's settings and the resume flag with a valid conversation id. A shell, another agent than
@@ -2230,7 +2235,8 @@ gates about that exact folder and agent (`summon::may_resume`): a paused, over-b
 keeps its mail, and one whose folder trust was taken back is held with an access request in
 Needs you, whatever folder the wake came from. Its mail is typed in only once its agent says it
 is back itself (`wake::agent_back`: a hook or its transcript, not the "Recovered" Loomfox
-writes; `LOOMFOX_RESUME_WAIT_SECS`, 20 s by default), else it waits for the end of a turn. A
+writes; Claude Code's SessionStart, which may come before a dialog draws, counts only once nothing
+else came for `wake::START_QUIET`; `LOOMFOX_RESUME_WAIT_SECS`, 20 s by default), else it waits for the end of a turn. A
 wake taken as mail is from whoever wrote it (a post's author, Loomfox, you, a bot). The app
 shows the resumed session in the waiting tab (`Shell::adopt_waiting`). Until then the session,
 and its task in Companies, read Idle (`task_state`: a `host_lost` exit with its tab kept and its

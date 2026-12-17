@@ -424,7 +424,9 @@ pub fn start(host: &Arc<Host>, company: &Company, spec: AgentSpec, start: Start)
         match crate::recover::resume_run(host, company, &run, gate) {
             // Resumed, or running again by now (another resumed it meanwhile): it gets this as mail.
             Ok(()) | Err(crate::recover::NotResumed::Live) => return crate::recover::mail_run(host, company, &run, from, subject, prompt),
-            Err(crate::recover::NotResumed::Held(why)) => return Err(why),
+            // Held by a gate, or the resume went wrong on the way (it may still wait): never a
+            // second run beside it.
+            Err(crate::recover::NotResumed::Held(why) | crate::recover::NotResumed::Failed(why)) => return Err(why),
             // It can't come back as Loomfox would start it (its agent or folder): a fresh run below.
             Err(crate::recover::NotResumed::Cannot(_)) => {},
         }

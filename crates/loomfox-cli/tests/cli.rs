@@ -2914,6 +2914,40 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "{stubs}/got-$n"; done"#
     let again = args_of(6);
     assert_eq!(again[..2], ["--resume".to_string(), chosen.clone()], "{again:?}");
     assert!(!again.iter().any(|arg| arg.starts_with("--dangerously")), "{again:?}");
+
+    // Another holds its resume (a stuck process): mail neither waits on it for ever nor starts a
+    // second run beside it, and the app's click doesn't wait at all; it still waits as it was.
+    lose_host();
+    let name = file.file_name().unwrap().to_string_lossy().into_owned();
+    let held = std::fs::OpenOptions::new().write(true).open(env.host.join("resuming").join(format!("{name}.lock"))).unwrap();
+    held.lock().unwrap();
+    let busy = env.cmd(&["--json", "send", "--to", "worker:ren", "--body", "While held"]).env("LOOMFOX_RESUME_WAIT_SECS", "1").output().unwrap();
+    let busy: serde_json::Value = serde_json::from_slice(&busy.stdout).unwrap();
+    assert_eq!(busy["delivered_now"], serde_json::json!([]), "{busy}");
+    // The host the mail brought up.
+    let host = loomfox_host::client::Host::connect(&env.host).unwrap();
+    // A task wake gives up after its wait (20 s here) and says so, never a fresh run.
+    let task = loomfox_core::task::get(&project, &foxes, &key).unwrap();
+    let woken = loomfox_host::summon::start(&host, &loomfox_core::Company::open(&company).unwrap(), spec_of(), loomfox_host::summon::Start {
+        project: &project,
+        worker: "ren",
+        prompt: "While held".into(),
+        task: Some(&task),
+        by: Some("GOD".into()),
+        goal: None,
+        channel: None,
+        thread: None,
+        post: None,
+        claude_json: &claude_json,
+    });
+    assert_eq!(woken.map(|_| ()), Err(loomfox_host::recover::BUSY.to_string()));
+    assert_eq!(starts(), 7, "nothing started beside it");
+    assert_eq!(runs().len(), 1);
+    let clicked = loomfox_host::recover::respawn(&host, &file, &[], loomfox_term::GridSize::default()).map(|_| ());
+    assert_eq!(clicked, Err(loomfox_host::recover::BUSY.to_string()));
+    assert!(loomfox_host::recover::lost_with_host(&file), "it still waits");
+    drop(held);
+    host.close();
 }
 
 #[cfg(unix)]
