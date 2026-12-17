@@ -379,10 +379,15 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .gap(k(3.0))
-                    .child(name_row(self.user_label(), (self.user_label() != "You").then(|| "You".to_string()), scale, theme))
-                    .child(div().text_size(k(12.5)).text_color(theme.muted_foreground).child("Approves runs")),
+                    .child(name_row(
+                        if self.user_label() == "You" { t!("common.you").into_owned() } else { self.user_label() },
+                        (self.user_label() != "You").then(|| t!("common.you").into_owned()),
+                        scale,
+                        theme,
+                    ))
+                    .child(div().text_size(k(12.5)).text_color(theme.muted_foreground).child(t!("org.approves_runs").to_string())),
             )
-            .when(you_target, |this| this.border_2().border_color(brand::fox_orange()).bg(hex(0x1f1610)).shadow(drop_ring()).child(drop_chip("Reports to you", scale)))
+            .when(you_target, |this| this.border_2().border_color(brand::fox_orange()).bg(hex(0x1f1610)).shadow(drop_ring()).child(drop_chip(t!("bots.reports_to_you").to_string(), scale)))
             .when(you_dim, |this| this.opacity(0.38))
             .on_drag_move::<OrgDrag>(cx.listener(|this, event: &gpui::DragMoveEvent<OrgDrag>, _, cx| this.drag_over(event, GOD, cx)))
             .on_drop(cx.listener(|this, drag: &OrgDrag, window, cx| this.drop_on(&drag.id, GOD, window, cx)));
@@ -484,7 +489,7 @@ impl Shell {
                             )
                         }),
                 )
-                .when(target, |this| this.child(drop_chip(format!("Reports to {}", fox.name), scale)))
+                .when(target, |this| this.child(drop_chip(t!("org.drop_reports_to", name = fox.name).to_string(), scale)))
                 // The ⋯ menu shows on hover, over the card's top right.
                 .when(hired, |this| {
                     this.child(
@@ -553,7 +558,7 @@ impl Shell {
                     .group_hover(group.clone(), |this| this.visible())
                     .child(probed(
                         format!("org-add-{ix}"),
-                        Tooltip::new(("org-add-tip", ix), format!("Hire someone who reports to {}", fox.name)).side(Side::Bottom).trigger(plus),
+                        Tooltip::new(("org-add-tip", ix), t!("bots.hire_under", name = fox.name).to_string()).side(Side::Bottom).trigger(plus),
                     ))
             });
             nodes.push(
@@ -590,14 +595,14 @@ impl Shell {
                             && approval.hire.as_ref().is_some_and(|hire| hire.fox == fox.id)
                     });
                     if let Some(n) = hire.map(|approval| approval.n) {
-                        let link = link("Review hire request".into())
+                        let link = link(t!("org.review_hire").into_owned())
                             .id(("org-hire", ix))
                             .on_click(cx.listener(move |this, _, _, cx| this.go(Page::Approval(n), cx)));
                         hanging.push(under(probed(format!("org-hire-{ix}"), link)));
                     }
                 },
                 WorkerState::NoManager => {
-                    hanging.push(under(self.reports_picker(ix, company, fox, link(format!("Choose who {} reports to", fox.name)), cx)));
+                    hanging.push(under(self.reports_picker(ix, company, fox, link(t!("org.choose_manager", name = fox.name).into_owned()), cx)));
                 },
                 _ => {},
             }
@@ -622,7 +627,7 @@ impl Shell {
                 .cursor_pointer()
                 .hover(|this| this.text_color(brand::fox_orange()).border_color(brand::fox_orange()))
                 .child(icon(PLUS).size(k(14.0)).text_color(brand::apricot()))
-                .child("Hire your first bot")
+                .child(t!("org.hire_first").to_string())
                 .on_click(cx.listener(|this, _, window, cx| this.open_new_fox(window, cx)));
             nodes.push(div().absolute().left(k(x)).top(k(y)).child(probed("org-hire-first", hire)).into_any_element());
         }
@@ -720,12 +725,12 @@ impl Shell {
     fn org_header(&self, company: &CompanyView, theme: &Theme, cx: &mut Context<Self>) -> Div {
         let bots = company.profiles.iter().filter(|fox| !fox.pending).count();
         let waiting = company.profiles.iter().filter(|fox| fox.pending).count();
-        let summary = crate::shell::templates::companies::counts(&[
-            (bots, "bot", "bots"),
-            (waiting, "waiting for approval", "waiting for approval"),
-            (company.workflows.len(), "workflow", "workflows"),
-        ])
-        .unwrap_or_default();
+        let summary = [(bots, "org.bots"), (waiting, "org.waiting_approval"), (company.workflows.len(), "org.workflows")]
+            .into_iter()
+            .filter(|(n, _)| *n > 0)
+            .map(|(n, key)| crate::i18n::count(n, key))
+            .collect::<Vec<_>>()
+            .join(" · ");
         div()
             .flex_none()
             .h(px(64.0))
@@ -741,13 +746,13 @@ impl Shell {
                     .text_size(px(16.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(cream())
-                    .child("Org chart & workflows"),
+                    .child(t!("org.title").to_string()),
             )
             // The summary gives way (truncates) before the actions do.
             .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).text_color(theme.muted_foreground).child(summary))
             .child(probed(
                 "org-new-workflow",
-                Button::new("org-new-workflow", "New workflow")
+                Button::new("org-new-workflow", t!("org.new_workflow").to_string())
                     .variant(ButtonVariant::Outline)
                     .size(ButtonSize::Sm)
                     .rounded_full()
@@ -755,7 +760,7 @@ impl Shell {
             ))
             .child(probed(
                 "org-new-worker",
-                org_side::action_pill("org-new-worker", "New bot", true)
+                org_side::action_pill("org-new-worker", t!("org.new_bot").to_string(), true)
                     .h(px(34.0))
                     .px(px(14.0))
                     .text_size(px(13.5))
@@ -802,8 +807,8 @@ impl Shell {
                     cx.notify();
                 }
             }))
-            .label(format!("{} reports to", fox.name));
-        let mut options: Vec<(String, String)> = vec![(GOD.to_string(), "You".to_string())];
+            .label(t!("org.reports_to_label", name = fox.name).to_string());
+        let mut options: Vec<(String, String)> = vec![(GOD.to_string(), t!("common.you").into_owned())];
         options.extend(
             company
                 .profiles
@@ -869,8 +874,8 @@ impl Shell {
         let id = fox.id.clone();
         // You, then every worker that isn't this one or under it.
         let you = match self.user_label().as_str() {
-            "You" => "You".to_string(),
-            name => format!("{name} (you)"),
+            "You" => t!("common.you").into_owned(),
+            name => t!("org.name_you", name = name).into_owned(),
         };
         let mut managers: Vec<(String, String)> = vec![(GOD.to_string(), you)];
         managers.extend(
@@ -881,10 +886,10 @@ impl Shell {
                 .map(|other| (other.id.clone(), other.name.clone())),
         );
         let manager = match crate::shell::templates::companies::manager_name(company, fox).as_str() {
-            "You" => "you".to_string(),
+            "You" => t!("tasks.you_lower").into_owned(),
             name => name.to_string(),
         };
-        let mut reports = Submenu::new(format!("Reports to {manager}")).width(px(200.0));
+        let mut reports = Submenu::new(t!("org.drop_reports_to", name = manager).to_string()).width(px(200.0));
         for (to, label) in managers {
             let checked = fox.reports_to == to;
             let id = id.clone();
@@ -903,7 +908,7 @@ impl Shell {
                 this.co.org_menu = open.then(|| key.clone());
                 cx.notify();
             }))
-            .item(MenuItem::new(format!("Open {name}’s page")).on_select(cx.listener({
+            .item(MenuItem::new(t!("bots.open_page", name = name).to_string()).on_select(cx.listener({
                 let id = id.clone();
                 move |this, _, _, cx| {
                     this.co.org_menu = None;
@@ -911,7 +916,7 @@ impl Shell {
                     this.go(Page::Worker(id.clone()), cx);
                 }
             })))
-            .item(MenuItem::new("Edit profile").on_select(cx.listener({
+            .item(MenuItem::new(t!("bots.edit_profile").to_string()).on_select(cx.listener({
                 let id = id.clone();
                 move |this, _, window, cx| {
                     this.co.org_menu = None;
@@ -919,7 +924,7 @@ impl Shell {
                 }
             })))
             .submenu(reports)
-            .item(MenuItem::new(format!("Hire someone who reports to {name}")).on_select(cx.listener({
+            .item(MenuItem::new(t!("bots.hire_under", name = name).to_string()).on_select(cx.listener({
                 let id = id.clone();
                 move |this, _, window, cx| {
                     this.co.org_menu = None;
@@ -927,7 +932,7 @@ impl Shell {
                 }
             })))
             .separator()
-            .item(MenuItem::new(if paused { format!("Resume {name}") } else { format!("Pause {name}") }).on_select(
+            .item(MenuItem::new(if paused { t!("bots.resume", name = name) } else { t!("bots.pause", name = name) }.to_string()).on_select(
                 cx.listener({
                     let id = id.clone();
                     move |this, _, _, cx| {
@@ -936,7 +941,7 @@ impl Shell {
                     }
                 }),
             ))
-            .item(MenuItem::new(format!("Remove {name} from the company…")).destructive(true).on_select(cx.listener(
+            .item(MenuItem::new(t!("bots.remove", name = name).to_string()).destructive(true).on_select(cx.listener(
                 move |this, _, _, cx| {
                     this.co.org_menu = None;
                     this.co.org_remove = Some((id.clone(), true));
@@ -1066,13 +1071,13 @@ impl Shell {
             .flex()
             .gap_2()
             .on_children_prepainted(|bounds, _, _| crate::probe::record_all("org-remove-footer-", &bounds))
-            .child(Button::new("org-remove-cancel", "Cancel").variant(ButtonVariant::Ghost).on_click(cx.listener(
+            .child(Button::new("org-remove-cancel", t!("common.cancel").to_string()).variant(ButtonVariant::Ghost).on_click(cx.listener(
                 |this, _, _, cx| {
                     this.co.org_remove = None;
                     cx.notify();
                 },
             )))
-            .child(Button::new("org-remove-confirm", format!("Remove {name}")).variant(ButtonVariant::Destructive).on_click(
+            .child(Button::new("org-remove-confirm", t!("org.remove_button", name = name).to_string()).variant(ButtonVariant::Destructive).on_click(
                 cx.listener(|this, _, _, cx| {
                     if let Some((id, keep)) = this.co.org_remove.take() {
                         this.remove_worker(&id, keep, cx);
@@ -1081,7 +1086,7 @@ impl Shell {
             ));
         Dialog::new("org-remove", fox.is_some())
             .width(px(420.0))
-            .title(format!("Remove {name} from the company?"))
+            .title(t!("org.remove_title", name = name).to_string())
             .on_open_change(cx.listener(|this, open: &bool, _, cx| {
                 if !*open {
                     this.co.org_remove = None;
@@ -1097,7 +1102,7 @@ impl Shell {
                     .child(probed(
                         "org-remove-keep",
                         Checkbox::new("org-remove-keep", keep)
-                            .label(format!("Keep {name}’s skills and memory in the company archive"))
+                            .label(t!("org.keep_archive", name = name).to_string())
                             .on_toggle(cx.listener(|this, on: &bool, _, cx| {
                                 if let Some((_, keep)) = this.co.org_remove.as_mut() {
                                     *keep = *on;
@@ -1119,16 +1124,16 @@ pub(in crate::shell) fn loop_refusal(company: &CompanyView, id: &str, to: &str) 
     }
     let name = |id: &str| company.profile(id).map(|fox| fox.name.clone()).unwrap_or_else(|| id.to_string());
     Some(if to == id {
-        format!("{} can’t report to themselves.", name(id))
+        t!("org.loop_self", name = name(id)).into_owned()
     } else {
-        format!("{} reports to {}, so {} can’t report to {}.", name(to), name(id), name(id), name(to))
+        t!("org.loop", to = name(to), id = name(id)).into_owned()
     })
 }
 
 /// What removing `fox` does, in a few sentences: where its tasks and reports go.
 fn remove_words(company: &CompanyView, fox: &FoxView) -> String {
     let manager = crate::shell::templates::companies::manager_name(company, fox);
-    let manager = if manager == "You" { "you".to_string() } else { manager };
+    let manager = if manager == "You" { t!("tasks.you_lower").into_owned() } else { manager };
     let name = &fox.name;
     let tasks = company
         .task_rows()
@@ -1139,16 +1144,16 @@ fn remove_words(company: &CompanyView, fox: &FoxView) -> String {
                 })
         })
         .count();
-    let mut words = format!("{name} stops working and leaves the chart.");
+    let mut words = t!("org.remove_stops", name = name).into_owned();
     match tasks {
         0 => {},
-        1 => words.push_str(&format!(" {name}’s 1 open task is stopped and goes back to {manager}, with its branch kept.")),
-        n => words.push_str(&format!(" {name}’s {n} open tasks are stopped and go back to {manager}, with their branches kept.")),
+        1 => words.push_str(&t!("org.remove_task_one", name = name, manager = manager)),
+        n => words.push_str(&t!("org.remove_task_other", name = name, count = n, manager = manager)),
     }
     let reports: Vec<String> =
         company.profiles.iter().filter(|other| other.reports_to == fox.id).map(|other| other.name.clone()).collect();
     if !reports.is_empty() {
-        words.push_str(&format!(" {} will report to {manager} instead.", crate::shell::templates::companies::and_list(&reports)));
+        words.push_str(&t!("org.remove_reports", names = crate::shell::templates::companies::and_list(&reports), manager = manager));
     }
     words
 }
@@ -1333,7 +1338,7 @@ impl Render for OrgDrag {
                             .text_size(px(12.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(hex(0xaaa9ad))
-                            .child(format!("Moving from {}", self.from)),
+                            .child(t!("org.moving_from", name = if self.from == "You" { t!("tasks.you_lower").into_owned() } else { self.from.clone() }).to_string()),
                     ),
             )
             .child(div().absolute().right(px(8.0)).top(px(25.0)).child(grip(1.0)))

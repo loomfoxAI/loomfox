@@ -51,14 +51,14 @@ pub(in crate::shell) enum BotFilter {
 impl BotFilter {
     pub(in crate::shell) const ALL: [Self; 6] = [Self::All, Self::Working, Self::NeedsYou, Self::Review, Self::Idle, Self::Paused];
 
-    pub(in crate::shell) fn label(self) -> &'static str {
+    pub(in crate::shell) fn label(self) -> SharedString {
         match self {
-            Self::All => "All",
-            Self::Working => "Working",
-            Self::NeedsYou => "Needs you",
-            Self::Review => "In review",
-            Self::Idle => "Idle",
-            Self::Paused => "Paused",
+            Self::All => t!("bots.filter_all").into(),
+            Self::Working => Glyph::Working.label(),
+            Self::NeedsYou => Glyph::NeedsYou.label(),
+            Self::Review => Glyph::Review.label(),
+            Self::Idle => Glyph::Idle.label(),
+            Self::Paused => Glyph::Paused.label(),
         }
     }
 
@@ -99,11 +99,11 @@ pub(in crate::shell) enum BotGroup {
 impl BotGroup {
     pub(in crate::shell) const ALL: [Self; 3] = [Self::Team, Self::Status, Self::None];
 
-    pub(in crate::shell) fn label(self) -> &'static str {
+    pub(in crate::shell) fn label(self) -> SharedString {
         match self {
-            Self::Team => "Team",
-            Self::Status => "Status",
-            Self::None => "None",
+            Self::Team => t!("bots.group_team").into(),
+            Self::Status => t!("bots.group_status").into(),
+            Self::None => t!("bots.group_none").into(),
         }
     }
 }
@@ -121,7 +121,7 @@ pub(in crate::shell) struct BotsUi {
 impl BotsUi {
     pub fn new(cx: &mut Context<Shell>) -> Self {
         Self {
-            search: cx.new(|cx| TextInput::new(cx).placeholder("Search bots, roles, skills")),
+            search: cx.new(|cx| TextInput::new(cx).placeholder(t!("bots.search").to_string())),
             filter: BotFilter::All,
             group: BotGroup::Team,
             group_open: false,
@@ -150,9 +150,11 @@ pub(in crate::shell) fn spend_share(used: f64, limit: Option<f64>) -> Option<f32
 
 /// "2026-12" → "Jan 1": the day a monthly budget starts over.
 pub(in crate::shell) fn resets_on(month: &str) -> Option<String> {
-    const NAMES: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     let m: usize = month.get(5..7)?.parse().ok()?;
-    (1..=12).contains(&m).then(|| format!("{} 1", NAMES[m % 12]))
+    (1..=12).contains(&m).then(|| {
+        let key = format!("time.month_{}", m % 12 + 1);
+        t!("bots.resets_on", month = t!(&key)).into_owned()
+    })
 }
 
 /// Whether a bot matches the search: its name, role or one of its skills, any case.
@@ -195,8 +197,8 @@ pub(in crate::shell) fn last_seen(fox: &FoxView, company: &CompanyView) -> Optio
 pub(in crate::shell) fn last_words(at: Option<u64>, now: u64) -> String {
     match at {
         None => "–".into(),
-        Some(at) if now.saturating_sub(at) < 60 => "now".into(),
-        Some(at) => format!("{} ago", loomfox_core::time::age(at, now)),
+        Some(at) if now.saturating_sub(at) < 60 => t!("time.now").into_owned(),
+        Some(at) => crate::i18n::ago(at, now),
     }
 }
 
@@ -232,9 +234,9 @@ pub(in crate::shell) fn now_line(fox: &FoxView, company: &CompanyView, now: u64)
         let tail = if asks {
             None
         } else if runs.len() > 1 {
-            Some(format!("{} sessions", runs.len()))
+            Some(t!("bots.n_sessions", n = runs.len()).into_owned())
         } else {
-            Some(loomfox_core::time::age(run.started, now))
+            Some(crate::i18n::age(now.saturating_sub(run.started)))
         };
         return Some(NowLine { id, title, tail });
     }
@@ -245,7 +247,7 @@ pub(in crate::shell) fn now_line(fox: &FoxView, company: &CompanyView, now: u64)
         .filter(|task| !task.archived)
         .collect();
     if let Some(task) = tasks.iter().find(|task| task.status == TaskStatus::Review) {
-        return Some(NowLine { id: task.id.clone(), title: task.title.clone(), tail: Some("ready to review".into()) });
+        return Some(NowLine { id: task.id.clone(), title: task.title.clone(), tail: Some(t!("bots.ready_to_review").into_owned()) });
     }
     tasks
         .iter()
@@ -297,17 +299,17 @@ pub(in crate::shell) fn groups<'a>(
             .collect(),
         BotGroup::Team => {
             let to_you = |fox: &&FoxView| fox.reports_to == GOD || fox.reports_to.is_empty();
-            let mut out = vec![("you".to_string(), "Reports to you".to_string(), None, shown.iter().copied().filter(to_you).collect::<Vec<_>>())];
+            let mut out = vec![("you".to_string(), t!("bots.reports_to_you").into_owned(), None, shown.iter().copied().filter(to_you).collect::<Vec<_>>())];
             for manager in &company.profiles {
                 let members: Vec<&FoxView> = shown.iter().copied().filter(|fox| fox.reports_to == manager.id).collect();
-                out.push((format!("team-{}", manager.id), format!("{}\u{2019}s team", manager.name), Some(manager), members));
+                out.push((format!("team-{}", manager.id), t!("bots.team_of", name = manager.name).into_owned(), Some(manager), members));
             }
             let loose: Vec<&FoxView> = shown
                 .iter()
                 .copied()
                 .filter(|fox| !to_you(fox) && company.profile(&fox.reports_to).is_none())
                 .collect();
-            out.push(("loose".into(), "No manager".into(), None, loose));
+            out.push(("loose".into(), t!("co.state_no_manager").into_owned(), None, loose));
             out.retain(|(.., members)| !members.is_empty());
             out
         },
@@ -315,9 +317,9 @@ pub(in crate::shell) fn groups<'a>(
 }
 
 /// The pill's words: a budget stop reads "Paused · budget", as on the board.
-fn pill_word(standing: Standing) -> &'static str {
+fn pill_word(standing: Standing) -> SharedString {
     match standing {
-        Standing::OverBudget => "Paused · budget",
+        Standing::OverBudget => t!("bots.paused_budget").into(),
         other => other.label(),
     }
 }
@@ -376,8 +378,8 @@ impl Render for Tip {
     }
 }
 
-fn tip(text: &'static str) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static {
-    move |_, cx| cx.new(|_| Tip(text.into())).into()
+fn tip(text: SharedString) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static {
+    move |_, cx| cx.new(|_| Tip(text.clone())).into()
 }
 
 /// One of the five tiles: a number and what it counts.
@@ -448,18 +450,18 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
-                    .child(div().text_size(px(22.0)).font_weight(FontWeight::SEMIBOLD).text_color(brand::done()).child("Bots"))
+                    .child(div().text_size(px(22.0)).font_weight(FontWeight::SEMIBOLD).text_color(brand::done()).child(t!("bots.title").to_string()))
                     .child(
                         div()
                             .text_size(px(13.0))
                             .text_color(theme.muted_foreground)
-                            .child("Who\u{2019}s on the team, what each one is doing, and what it costs."),
+                            .child(t!("bots.subtitle").to_string()),
                     ),
             )
             .child(div().flex_1())
             .child(probed(
                 "bots-org",
-                ghost_pill("bots-org", "Org chart", false, theme).on_click(cx.listener(|this, _, _, cx| this.go(Page::Org, cx))),
+                ghost_pill("bots-org", t!("co.org_chart").to_string(), false, theme).on_click(cx.listener(|this, _, _, cx| this.go(Page::Org, cx))),
             ))
             // An empty team has Hire bot in its empty state instead.
             .when(!company.profiles.is_empty(), |this| this.child(probed(
@@ -468,7 +470,7 @@ impl Shell {
                     .h(px(30.0))
                     .gap(px(6.0))
                     .child(icon(PLUS).size(px(14.0)).text_color(hex(0x0b0b0c)))
-                    .child("Hire a bot"),
+                    .child(t!("bots.hire").to_string()),
             )));
 
         let mut page = div()
@@ -483,7 +485,7 @@ impl Shell {
         if company.profiles.is_empty() {
             return page_scroll(
                 "bots-scroll",
-                page.child(self.hire_line("workers", "No bots yet", "Hire a bot to take tasks with the agent you choose. It reports to you.", theme, cx)),
+                page.child(self.hire_line("workers", &t!("bots.none_yet"), &t!("bots.none_yet_line"), theme, cx)),
             );
         }
 
@@ -493,13 +495,13 @@ impl Shell {
         let working = company.profiles.iter().filter(|fox| bot_working(fox, company, now)).count();
         let budget = company.home.budget.map(|budget| budget.monthly_usd);
         let spend_label = match budget {
-            Some(budget) => format!("spent this month · of {}", limit_money(budget)),
-            None => "spent this month".into(),
+            Some(budget) => t!("bots.spent_of", limit = limit_money(budget)).into_owned(),
+            None => t!("bots.spent").into_owned(),
         };
         let tiles = div()
             .flex()
             .gap_3()
-            .child(tile(hired.to_string(), brand::done(), div().child(if hired == 1 { "bot" } else { "bots" }).into_any_element(), theme))
+            .child(tile(hired.to_string(), brand::done(), div().child(if hired == 1 { t!("bots.tile_bots_one") } else { t!("bots.tile_bots_other") }.to_string()).into_any_element(), theme))
             .child(tile(
                 working.to_string(),
                 brand::working(),
@@ -508,15 +510,15 @@ impl Shell {
                     .items_center()
                     .gap(px(6.0))
                     .when(working > 0, |this| this.child(crate::shell::glyph_mark(Glyph::Working, 10.0, "bots-tile-working", theme, cx)))
-                    .child("working")
+                    .child(t!("bots.tile_working").to_string())
                     .into_any_element(),
                 theme,
             ))
-            .child(tile(count(BotFilter::NeedsYou).to_string(), brand::fox_orange(), div().child("needs you").into_any_element(), theme))
+            .child(tile(count(BotFilter::NeedsYou).to_string(), brand::fox_orange(), div().child(t!("bots.tile_needs_you").to_string()).into_any_element(), theme))
             .child(tile(
                 count(BotFilter::Idle).to_string(),
                 brand::done(),
-                div().child(format!("idle · {} paused", count(BotFilter::Paused))).into_any_element(),
+                div().child(t!("bots.tile_idle", n = count(BotFilter::Paused)).to_string()).into_any_element(),
                 theme,
             ))
             .child(tile(money(company.home.spend), brand::done(), div().child(spend_label).into_any_element(), theme));
@@ -565,7 +567,7 @@ impl Shell {
                 .width(px(180.0))
                 .trigger(probed(
                     "bots-group",
-                    ghost_pill("bots-group-trigger", format!("Group: {}", self.bots.group.label()), false, theme)
+                    ghost_pill("bots-group-trigger", t!("bots.group_by", group = self.bots.group.label()).to_string(), false, theme)
                         .child(icon(CHEVRON_DOWN).size(px(12.0)).text_color(theme.muted_foreground)),
                 ))
                 .on_open_change(cx.listener(|this, open: &bool, _, cx| {
@@ -608,10 +610,10 @@ impl Shell {
             .text_size(px(12.0))
             .font_weight(FontWeight::MEDIUM)
             .text_color(brand::quiet())
-            .child(div().flex_1().min_w_0().child("Bot"))
-            .child(div().flex_1().min_w_0().child("Now"))
-            .child(div().w(px(SPEND_W)).flex_none().child("This month"))
-            .child(div().w(px(LAST_W)).flex_none().child("Last active"))
+            .child(div().flex_1().min_w_0().child(t!("bots.col_bot").to_string()))
+            .child(div().flex_1().min_w_0().child(t!("bots.col_now").to_string()))
+            .child(div().w(px(SPEND_W)).flex_none().child(t!("bots.col_month").to_string()))
+            .child(div().w(px(LAST_W)).flex_none().child(t!("bots.col_last").to_string()))
             .child(div().w(px(ACTIONS_W)).flex_none());
         let mut table = div()
             .flex()
@@ -623,7 +625,7 @@ impl Shell {
             .overflow_hidden()
             .child(head);
         if shown.is_empty() {
-            table = table.child(div().px_4().py_4().child(quiet("No bots match.", theme)));
+            table = table.child(div().px_4().py_4().child(quiet(&t!("bots.no_match"), theme)));
         }
         let mut ix = 0;
         for (key, words, manager, members) in groups(company, &shown, self.bots.group) {
@@ -680,7 +682,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let agent = if fox.agent.is_empty() {
-            self.agents.default_agent().map(|spec| spec.name).unwrap_or_else(|| "Default agent".into())
+            self.agents.default_agent().map(|spec| spec.name).unwrap_or_else(|| t!("bots.default_agent").into())
         } else {
             self.agent_label(&fox.agent)
         };
@@ -717,7 +719,7 @@ impl Shell {
                                     .border_color(brand::fox_orange().opacity(0.55))
                                     .text_size(px(11.5))
                                     .text_color(brand::fox_orange())
-                                    .child("no role")
+                                    .child(t!("bots.no_role").to_string())
                                     .into_any_element(),
                             })
                             .child(div().min_w_0().truncate().child(format!("· {agent}"))),
@@ -727,7 +729,7 @@ impl Shell {
         let id = fox.id.clone();
         // What it's on, or the nudge that unblocks it.
         let line = now_line(fox, company, now);
-        let nudge = |text: String, action: &'static str, probe: String, on: NudgeAction| {
+        let nudge = |text: String, action: String, probe: String, on: NudgeAction| {
             div()
                 .flex()
                 .items_center()
@@ -755,20 +757,20 @@ impl Shell {
         };
         let detail: AnyElement = if state == Standing::OverBudget {
             let limit = limit_usd(fox).map(limit_money).unwrap_or_default();
-            let resets = resets_on(&company.home.month).map(|day| format!(" · resets {day}")).unwrap_or_default();
+            let resets = resets_on(&company.home.month).map(|day| format!(" · {}", t!("bots.resets", day = day))).unwrap_or_default();
             let raise_to = budget_raise(fox.budget);
             let id = id.clone();
             nudge(
-                format!("Hit {limit} budget{resets} ·"),
-                "Raise",
+                t!("bots.hit_budget", limit = limit, resets = resets).into_owned(),
+                t!("budgets.raise").into_owned(),
                 format!("bots-raise-{ix}"),
                 Box::new(move |this, _, cx| this.raise_and_resume(&id, raise_to, cx)),
             )
         } else if line.is_none() && roleless(fox) && !fox.pending {
             let id = id.clone();
             nudge(
-                format!("Give {} a role so others can hand it work ·", fox.name),
-                "Set role",
+                t!("bots.give_role", name = fox.name).into_owned(),
+                t!("bots.set_role").into_owned(),
                 format!("bots-set-role-{ix}"),
                 Box::new(move |this, window, cx| this.open_profile(id.clone(), window, cx)),
             )
@@ -786,7 +788,7 @@ impl Shell {
                         None => line.title,
                     }))
                     .into_any_element(),
-                None => div().text_size(px(13.0)).text_color(brand::idle()).child("No task").into_any_element(),
+                None => div().text_size(px(13.0)).text_color(brand::idle()).child(t!("bots.no_task").to_string()).into_any_element(),
             }
         };
         let now_cell = div()
@@ -852,7 +854,7 @@ impl Shell {
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(probed(
                 format!("bots-message-{ix}"),
-                row_icon(format!("bots-message-{ix}").into(), MESSAGE_SQUARE, theme).tooltip(tip("Message")).on_click(cx.listener(
+                row_icon(format!("bots-message-{ix}").into(), MESSAGE_SQUARE, theme).tooltip(tip(t!("bots.message").into())).on_click(cx.listener(
                     move |this, _, _, cx| {
                         cx.stop_propagation();
                         this.open_direct(message_id.clone(), cx);
@@ -862,7 +864,7 @@ impl Shell {
             .child(probed(
                 format!("bots-assign-{ix}"),
                 row_icon(format!("bots-assign-{ix}").into(), PLUS, theme)
-                    .tooltip(tip(if pending { "Approve the hire first" } else { "Assign a task" }))
+                    .tooltip(tip(if pending { t!("bots.approve_hire_first") } else { t!("bots.assign_task") }.into()))
                     .when(pending, |this| this.opacity(0.5).cursor_default())
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
@@ -913,12 +915,12 @@ impl Shell {
             .side(Side::Bottom)
             .align(Align::End)
             .width(px(250.0))
-            .trigger(probed(format!("bots-more-{ix}"), row_icon(format!("bots-more-{ix}").into(), ELLIPSIS, theme).tooltip(tip("More"))))
+            .trigger(probed(format!("bots-more-{ix}"), row_icon(format!("bots-more-{ix}").into(), ELLIPSIS, theme).tooltip(tip(t!("bots.more").into()))))
             .on_open_change(cx.listener(move |this, open: &bool, _, cx| {
                 this.co.org_menu = open.then(|| key.clone());
                 cx.notify();
             }))
-            .item(MenuItem::new(format!("Open {name}\u{2019}s page")).on_select(cx.listener({
+            .item(MenuItem::new(t!("bots.open_page", name = name).to_string()).on_select(cx.listener({
                 let id = id.clone();
                 move |this, _, _, cx| {
                     close(this);
@@ -926,14 +928,14 @@ impl Shell {
                     this.go(Page::Worker(id.clone()), cx);
                 }
             })))
-            .item(MenuItem::new("Edit profile").on_select(cx.listener({
+            .item(MenuItem::new(t!("bots.edit_profile").to_string()).on_select(cx.listener({
                 let id = id.clone();
                 move |this, _, window, cx| {
                     close(this);
                     this.open_profile(id.clone(), window, cx);
                 }
             })))
-            .item(MenuItem::new("Budget").on_select(cx.listener({
+            .item(MenuItem::new(t!("bots.budget").to_string()).on_select(cx.listener({
                 let id = id.clone();
                 move |this, _, _, cx| {
                     close(this);
@@ -943,7 +945,7 @@ impl Shell {
             })));
         if hired {
             menu = menu
-                .item(MenuItem::new(format!("Hire someone who reports to {name}")).on_select(cx.listener({
+                .item(MenuItem::new(t!("bots.hire_under", name = name).to_string()).on_select(cx.listener({
                     let id = id.clone();
                     move |this, _, window, cx| {
                         close(this);
@@ -951,7 +953,7 @@ impl Shell {
                     }
                 })))
                 .separator()
-                .item(MenuItem::new(if paused { format!("Resume {name}") } else { format!("Pause {name}") }).on_select(
+                .item(MenuItem::new(if paused { t!("bots.resume", name = name) } else { t!("bots.pause", name = name) }.to_string()).on_select(
                     cx.listener({
                         let id = id.clone();
                         move |this, _, _, cx| {
@@ -960,7 +962,7 @@ impl Shell {
                         }
                     }),
                 ))
-                .item(MenuItem::new(format!("Remove {name} from the company\u{2026}")).destructive(true).on_select(cx.listener(
+                .item(MenuItem::new(t!("bots.remove", name = name).to_string()).destructive(true).on_select(cx.listener(
                     move |this, _, _, cx| {
                         close(this);
                         this.co.org_remove = Some((id.clone(), true));
@@ -994,11 +996,10 @@ impl Shell {
                     .flex()
                     .items_baseline()
                     .gap(px(6.0))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Waiting for a bot"))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(t!("bots.waiting_for_bot").to_string()))
                     .child(div().text_color(brand::idle()).child(match n {
-                        0 => "every task has someone".to_string(),
-                        1 => "1 task nobody owns".to_string(),
-                        n => format!("{n} tasks nobody owns"),
+                        0 => t!("bots.every_task_owned").into_owned(),
+                        n => crate::i18n::count(n, "bots.unowned"),
                     })),
             );
         for (ix, (path, task)) in tasks.into_iter().take(6).enumerate() {
@@ -1010,7 +1011,7 @@ impl Shell {
                 .width(px(220.0))
                 .trigger(probed(
                     format!("bots-task-assign-{ix}"),
-                    ghost_pill(("bots-task-assign-trigger", ix), "Assign", true, theme)
+                    ghost_pill(("bots-task-assign-trigger", ix), t!("bots.assign").to_string(), true, theme)
                         .child(icon(CHEVRON_DOWN).size(px(11.0)).text_color(theme.muted_foreground)),
                 ))
                 .on_open_change(cx.listener(move |this, open: &bool, _, cx| {
@@ -1025,7 +1026,7 @@ impl Shell {
                         .on_select(cx.listener(move |this, _, _, cx| this.hand_task(&path, &to, cx))),
                 );
             }
-            menu = menu.separator().item(MenuItem::new("Hire a bot for this").on_select(cx.listener(|this, _, window, cx| {
+            menu = menu.separator().item(MenuItem::new(t!("bots.hire_for_this").to_string()).on_select(cx.listener(|this, _, window, cx| {
                 this.bots.assign_open = None;
                 this.open_hire(None, window, cx);
             })));
@@ -1053,7 +1054,7 @@ impl Shell {
             );
         }
         if n == 0 {
-            card = card.child(div().text_size(px(13.0)).text_color(theme.muted_foreground).child("New tasks with no bot on them show here."));
+            card = card.child(div().text_size(px(13.0)).text_color(theme.muted_foreground).child(t!("bots.unowned_empty").to_string()));
         }
         card.into_any_element()
     }
@@ -1099,11 +1100,11 @@ impl Shell {
                     .flex()
                     .items_baseline()
                     .gap(px(6.0))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Last 24 hours"))
-                    .child(div().text_color(brand::idle()).child("across all bots")),
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(t!("bots.last_24h").to_string()))
+                    .child(div().text_color(brand::idle()).child(t!("bots.across_all").to_string())),
             );
         if events.is_empty() {
-            card = card.child(div().text_size(px(13.0)).text_color(theme.muted_foreground).child("Nothing yet today. What your bots do shows here."));
+            card = card.child(div().text_size(px(13.0)).text_color(theme.muted_foreground).child(t!("bots.nothing_today").to_string()));
         }
         for (ix, event) in events.into_iter().enumerate() {
             let (head, task, tail) = crate::shell::organisms::home_work::event_words(event, &name_of);
