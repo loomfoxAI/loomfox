@@ -3764,12 +3764,14 @@ name = "loomfox-core"
 version = "0.1.4"
 dependencies = [
  "chrono",
+ "getrandom 0.3.4",
  "libc",
  "rusqlite",
  "security-framework",
  "security-framework-sys",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "toml 0.8.23",
  "url",

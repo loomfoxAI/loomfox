@@ -274,7 +274,23 @@ fn note_conversation(session: &Path, id: &str) -> Result<(), String> {
     }
     session::append(session, SessionEvent::Conversation { id: id.to_string() }).map_err(|error| format!("{}: {error}", session.display()))?;
     // The first one, kept with its run, where its agent can't change it: what a click resumes.
-    loomfox_core::dispatch::set_reported_conversation(session, id)
+    // Only from that run's own agent: its own session, and the token it was given at launch.
+    let own = std::env::var_os("LOOMFOX_SESSION").is_some_and(|own| same_file(Path::new(&own), session));
+    let kept = if own {
+        loomfox_core::dispatch::set_reported_conversation(session, id, std::env::var("LOOMFOX_HOOK_TOKEN").ok().as_deref())
+    } else {
+        Err("not the caller's own session: its conversation isn't kept".into())
+    };
+    if let Err(why) = kept {
+        eprintln!("loomfox: {why}");
+    }
+    Ok(())
+}
+
+/// Whether `a` and `b` are the same file (by their real paths, else as written).
+fn same_file(a: &Path, b: &Path) -> bool {
+    let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    real(a) == real(b)
 }
 
 /// AskUserQuestion's first question with its options: "Which database? (Postgres / SQLite)",
@@ -558,6 +574,8 @@ mod tests {
             not_resumable: None,
             reported_conversation: None,
             ids_kept: false,
+            folder: None,
+            hook_token: None,
             file: sessions.join("runs/1.toml"),
         })
         .unwrap();

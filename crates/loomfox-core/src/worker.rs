@@ -786,7 +786,7 @@ pub fn codex_trust_for(dirs: &[PathBuf]) -> Vec<String> {
 
 /// Whether `folder` is a worktree of the repository at `repo`: git in `folder` names `repo`'s
 /// `.git` as its common folder, and `repo`'s own worktree list has `folder`. Both canonical.
-fn is_worktree_of(folder: &Path, repo: &Path) -> bool {
+pub fn is_worktree_of(folder: &Path, repo: &Path) -> bool {
     let Ok(dot_git) = repo.join(".git").real_path() else { return false };
     // Only a read: rev-parse runs no hooks, and fsmonitor is off for it.
     let common = crate::platform::command("git")

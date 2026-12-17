@@ -3016,6 +3016,7 @@ fn a_bots_code_tab_on_a_worktree_row_resumes_when_opened() {
             r#"trap '' HUP
 n=$(ls '{stubs}' | grep -c '^started-')
 printf '%s\n' "$@" > "{stubs}/started-$n"
+printf '%s' "$LOOMFOX_HOOK_TOKEN" > "{stubs}/token-$n"
 echo $$ > "{stubs}/pid-$n"
 while [ ! -f '{stubs}/finish' ]; do sleep 0.1; done"#
         ),
@@ -3024,8 +3025,12 @@ while [ ! -f '{stubs}/finish' ]; do sleep 0.1; done"#
     let company = env.company();
     let folder = company.join("projects/booking");
     let project = loomfox_core::Project::open(&folder);
-    let row = folder.join("worktrees/feature-week-view");
-    std::fs::create_dir_all(&row).unwrap();
+    // Two worktrees of its repository, as git lists them: the row the tab is opened on, and a
+    // sibling.
+    let repo = project.repo().expect("a Code project");
+    git(&repo, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "--allow-empty", "-m", "start"]);
+    let row = loomfox_core::git::add_worktree(&folder, None, "feature-week-view", "HEAD").unwrap();
+    let sibling = loomfox_core::git::add_worktree(&folder, None, "feature-month-view", "HEAD").unwrap();
     let id = "2026-12-17-100000-ef56";
     let file = folder.join(format!("sessions/{id}.jsonl"));
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -3073,6 +3078,82 @@ while [ ! -f '{stubs}/finish' ]; do sleep 0.1; done"#
     let runs = || loomfox_core::dispatch::list(&loomfox_core::Company::open(&company).unwrap());
     assert_eq!(runs()[0].not_resumable, None, "not taken for a changed file");
     host.close();
+    assert_eq!(runs()[0].folder.as_deref(), Some(row.canonicalize().unwrap().as_path()), "the row it was opened on is kept");
+
+    // Its file names the sibling worktree (its agent can write it): marked, and the click is
+    // refused; it never starts there.
+    let kill_host = || {
+        let pid = host_pid(&env);
+        Process::new("kill").args(["-9", &pid.to_string()]).status().unwrap();
+        wait_until("the host to go", || !loomfox_core::platform::process_alive(pid as u32));
+    };
+    kill_host();
+    let text = std::fs::read_to_string(&file).unwrap();
+    let run_text = std::fs::read_to_string(&runs()[0].file).unwrap();
+    let elsewhere: Vec<String> = text
+        .lines()
+        .map(|line| {
+            let mut record: serde_json::Value = serde_json::from_str(line).unwrap();
+            if record["event"] == "start" {
+                record["worktree"] = serde_json::json!(sibling.to_string_lossy());
+            }
+            record.to_string()
+        })
+        .collect();
+    std::fs::write(&file, elsewhere.join("\n") + "\n").unwrap();
+    let host = host_of(&env, spawn_host(&env, Some(loomfox_host::BUILD)));
+    let clicked = loomfox_host::recover::respawn(&host, &file, &loomfox_agents::catalog::builtins(), loomfox_term::GridSize::default()).map(|_| ());
+    assert!(clicked.as_ref().is_err_and(|why| why.contains("isn't started again")), "{clicked:?}");
+    assert!(runs()[0].not_resumable.is_some(), "marked");
+    assert!(read_stub("started-2").is_none(), "never started in the sibling");
+    std::fs::write(&file, &text).unwrap();
+    std::fs::write(&runs()[0].file, &run_text).unwrap();
+    host.close();
+    kill_host();
+    let host = host_of(&env, spawn_host(&env, Some(loomfox_host::BUILD)));
+    // Its run record names the sibling instead (a folder of its project, but not where its tab
+    // was opened): the click goes nowhere but the session file's folder, so it is refused too.
+    let mut moved = runs()[0].clone();
+    moved.folder = Some(sibling.canonicalize().unwrap());
+    loomfox_core::dispatch::save(&moved).unwrap();
+    let clicked = loomfox_host::recover::respawn(&host, &file, &loomfox_agents::catalog::builtins(), loomfox_term::GridSize::default()).map(|_| ());
+    assert!(clicked.is_err(), "{clicked:?}");
+    assert!(read_stub("started-2").is_none());
+    std::fs::write(&file, &text).unwrap();
+    std::fs::write(&runs()[0].file, &run_text).unwrap();
+    host.close();
+    // Both name a folder that isn't one of its project's: a plain folder under worktrees/ (not a
+    // worktree), or a worktree of its repository git lists but added outside the project (a bot
+    // can `git worktree add` anywhere). Refused as well.
+    let outside = env.home.join("elsewhere-week-view");
+    git(&repo, &["worktree", "add", "-b", "elsewhere", &outside.to_string_lossy(), "HEAD"]);
+    assert!(git(&repo, &["worktree", "list"]).contains("elsewhere-week-view"), "git lists it");
+    let plain_folder = folder.join("worktrees/not-a-worktree");
+    std::fs::create_dir_all(&plain_folder).unwrap();
+    for plain in [plain_folder, outside] {
+        let both: Vec<String> = text
+            .lines()
+            .map(|line| {
+                let mut record: serde_json::Value = serde_json::from_str(line).unwrap();
+                if record["event"] == "start" {
+                    record["worktree"] = serde_json::json!(plain.to_string_lossy());
+                }
+                record.to_string()
+            })
+            .collect();
+        std::fs::write(&file, both.join("\n") + "\n").unwrap();
+        let mut moved = runs()[0].clone();
+        moved.folder = Some(plain.canonicalize().unwrap());
+        loomfox_core::dispatch::save(&moved).unwrap();
+        kill_host();
+        let host = host_of(&env, spawn_host(&env, Some(loomfox_host::BUILD)));
+        let clicked = loomfox_host::recover::respawn(&host, &file, &loomfox_agents::catalog::builtins(), loomfox_term::GridSize::default()).map(|_| ());
+        assert!(clicked.as_ref().is_err_and(|why| why.contains("isn't its project's")), "{}: {clicked:?}", plain.display());
+        assert!(read_stub("started-2").is_none());
+        std::fs::write(&file, &text).unwrap();
+        std::fs::write(&runs()[0].file, &run_text).unwrap();
+        host.close();
+    }
 
     // A run from before Loomfox kept its ids (none kept), or one whose agent reported its id
     // itself (Codex's thread id): never resumed by mail, which waits; opening its tab resumes
@@ -3117,6 +3198,33 @@ while [ ! -f '{stubs}/finish' ]; do sleep 0.1; done"#
         }
         host.close();
     }
+
+    // Its agent's hook reports a conversation: kept only from its own session with the token
+    // its launch gave it; never for another session, never without the token.
+    let mut open = runs()[0].clone();
+    open.conversation = None;
+    open.reported_conversation = None;
+    loomfox_core::dispatch::save(&open).unwrap();
+    let token = read_stub("token-3").expect("the last launch's token");
+    assert!(!token.is_empty());
+    let hook = |id: &str, own: &Path, token: Option<&str>| {
+        let payload = serde_json::json!({"type": "agent-turn-complete", "thread-id": id, "last-assistant-message": "Done"}).to_string();
+        let mut command = env.cmd(&["hook", "--session", &file.to_string_lossy(), "--codex", &payload]);
+        command.env("LOOMFOX_SESSION", own).env_remove("LOOMFOX_HOOK_TOKEN");
+        if let Some(token) = token {
+            command.env("LOOMFOX_HOOK_TOKEN", token);
+        }
+        command.output().unwrap();
+    };
+    let other = folder.join("sessions/someone-else.jsonl");
+    hook("0f9e8d7c-0000-4000-8000-0000000000a1", &other, Some(&token));
+    assert_eq!(runs()[0].reported_conversation, None, "another session's hook");
+    hook("0f9e8d7c-0000-4000-8000-0000000000a2", &file, None);
+    assert_eq!(runs()[0].reported_conversation, None, "no token");
+    hook("0f9e8d7c-0000-4000-8000-0000000000a3", &file, Some("not-its-token"));
+    assert_eq!(runs()[0].reported_conversation, None, "another token");
+    hook("0f9e8d7c-0000-4000-8000-0000000000a4", &file, Some(&token));
+    assert_eq!(runs()[0].reported_conversation.as_deref(), Some("0f9e8d7c-0000-4000-8000-0000000000a4"), "its own agent");
     std::fs::write(env.stubs.join("finish"), "").unwrap();
 }
 

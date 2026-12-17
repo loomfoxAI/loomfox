@@ -610,6 +610,8 @@ mod tests {
             not_resumable: None,
             reported_conversation: None,
             ids_kept: false,
+            folder: None,
+            hook_token: None,
             file: std::path::PathBuf::new(),
         };
         orchestrate::reply(&company, &Sender::Run(Box::new(reed)), &mail[0].id, "Remote, checked on GitHub.".into(), &[]).unwrap();
