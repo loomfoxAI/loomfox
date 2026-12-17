@@ -701,15 +701,16 @@ impl Shell {
             })),
         );
         section("Identity", None, theme)
-            .child(self.portrait_picker(&self.new_fox.portrait, |this| &mut this.new_fox.portrait, theme, cx))
-            // Name, Role and Reports to on one row of three: the grid the Agent and Budget rows
-            // below keep.
+            // Name, Role and Reports to come first, on one row of three (the grid the Agent and
+            // Budget rows below keep): they're what a hire needs, and the face picker under them
+            // would otherwise push them below the Hire bar at the default window size.
             .child(
                 field_row(3)
                     .child(field("Name", Some(suggest.into_any_element()), probed("hire-name", self.new_fox.name.clone()), theme))
                     .child(field("Role", None, probed("hire-role", self.new_fox.role.clone()), theme))
                     .child(field("Reports to", None, reports, theme)),
             )
+            .child(self.portrait_picker(&self.new_fox.portrait, |this| &mut this.new_fox.portrait, theme, cx))
             .child(
                 field_row(2)
                     .child(field(
