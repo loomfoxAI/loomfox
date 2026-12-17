@@ -105,26 +105,26 @@ impl WorkerSettingsUi {
         Self {
             page: None,
             worker: String::new(),
-            name: cx.new(|cx| TextInput::new(cx).placeholder("Any name")),
-            role: cx.new(|cx| TextInput::new(cx).placeholder("What it does, e.g. backend")),
-            model: cx.new(|cx| TextInput::new(cx).placeholder("The agent's default")),
+            name: cx.new(|cx| TextInput::new(cx).placeholder(t!("ws.ph_name").to_string())),
+            role: cx.new(|cx| TextInput::new(cx).placeholder(t!("ws.ph_role").to_string())),
+            model: cx.new(|cx| TextInput::new(cx).placeholder(t!("bot.agent_default").to_string())),
             instructions: cx.new(|cx| {
-                Textarea::new(cx).multi_line(6).placeholder("How this bot should work: what it owns, what to check, what to avoid.")
+                Textarea::new(cx).multi_line(6).placeholder(t!("ws.ph_agents").to_string())
             }),
             soul: cx.new(|cx| {
                 Textarea::new(cx)
                     .multi_line(16)
                     .bare()
                     .font_size(px(12.5))
-                    .placeholder("Who this bot is: temperament, voice, what it cares about.")
+                    .placeholder(t!("ws.ph_soul").to_string())
             }),
             soul_draft: None,
             soul_busy: None,
             soul_run: 0,
-            monthly: cx.new(|cx| TextInput::new(cx).placeholder("No limit")),
-            per_task: cx.new(|cx| TextInput::new(cx).placeholder("No limit")),
-            mcp_name: cx.new(|cx| TextInput::new(cx).placeholder("Name, e.g. Postgres")),
-            mcp_target: cx.new(|cx| TextInput::new(cx).placeholder("A command (npx -y my-server) or a URL")),
+            monthly: cx.new(|cx| TextInput::new(cx).placeholder(t!("ws.no_limit").to_string())),
+            per_task: cx.new(|cx| TextInput::new(cx).placeholder(t!("ws.no_limit").to_string())),
+            mcp_name: cx.new(|cx| TextInput::new(cx).placeholder(t!("ws.ph_mcp_name").to_string())),
+            mcp_target: cx.new(|cx| TextInput::new(cx).placeholder(t!("ws.ph_mcp_target").to_string())),
             adding: false,
             mcp_open: false,
             picker: Picker::new(None, None),
@@ -132,14 +132,14 @@ impl WorkerSettingsUi {
             model_open: false,
             max_open: false,
             browser: Browser::default(),
-            site: cx.new(|cx| TextInput::new(cx).placeholder("A site, e.g. example.com")),
+            site: cx.new(|cx| TextInput::new(cx).placeholder(t!("ws.ph_site").to_string())),
             site_adding: false,
             site_open: None,
             other_open: false,
             sign_adding: false,
-            sign_site: cx.new(|cx| TextInput::new(cx).placeholder("Site, e.g. kilnsupply.example.com")),
-            sign_user: cx.new(|cx| TextInput::new(cx).placeholder("Username or email")),
-            sign_pass: cx.new(|cx| TextInput::new(cx).placeholder("Password").password()),
+            sign_site: cx.new(|cx| TextInput::new(cx).placeholder(t!("ws.ph_sign_site").to_string())),
+            sign_user: cx.new(|cx| TextInput::new(cx).placeholder(t!("ws.ph_user").to_string())),
+            sign_pass: cx.new(|cx| TextInput::new(cx).placeholder(t!("ws.ph_pass").to_string()).password()),
             notice: None,
             error: None,
             scroll: ScrollHandle::new(),
@@ -156,7 +156,7 @@ impl Shell {
         match change(&company, &id) {
             Ok(()) => {
                 self.ws.error = None;
-                self.ws.notice = Some(format!("Saved {what}."));
+                self.ws.notice = Some(t!("bot.saved", what = what).into_owned());
                 if id == GOD {
                     self.ws.browser = browser::browser(&company, &id).unwrap_or_default();
                 }
@@ -192,7 +192,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         match self.browser_target().as_deref() {
-            Some(GOD) => self.ws_save("what it may do in the browser", cx, write),
+            Some(GOD) => self.ws_save(&t!("ws.what_browser"), cx, write),
             Some(_) => {
                 edit(&mut self.co.bot.draft.edit.browser);
                 cx.notify();
@@ -358,7 +358,7 @@ impl Shell {
     /// "Add a site": adds what was typed, allowed.
     pub(in crate::shell) fn ws_add_site(&mut self, cx: &mut Context<Self>) {
         let typed = self.ws.site.read(cx).text().trim().to_string();
-        if self.browser_write("the sites", cx, move |co, id| browser::add_site(co, id, &typed).map(|_| ())) {
+        if self.browser_write(&t!("ws.what_sites"), cx, move |co, id| browser::add_site(co, id, &typed).map(|_| ())) {
             self.ws.site_adding = false;
             self.ws.site.update(cx, |input, cx| input.prefill("", cx));
         }
@@ -369,7 +369,7 @@ impl Shell {
         let site = self.ws.sign_site.read(cx).text().trim().to_string();
         let user = self.ws.sign_user.read(cx).text().trim().to_string();
         let pass = self.ws.sign_pass.read(cx).text().to_string();
-        if self.browser_write("the sign-in", cx, move |co, id| browser::add_sign_in(co, id, &site, &user, &pass).map(|_| ())) {
+        if self.browser_write(&t!("ws.what_sign_in"), cx, move |co, id| browser::add_sign_in(co, id, &site, &user, &pass).map(|_| ())) {
             self.ws.sign_adding = false;
             for input in [self.ws.sign_site.clone(), self.ws.sign_user.clone(), self.ws.sign_pass.clone()] {
                 input.update(cx, |input, cx| input.prefill("", cx));
@@ -395,9 +395,9 @@ impl Shell {
                 dot(color),
                 div().text_sm().child(site.host.clone()),
                 match site.access {
-                    Policy::Own => format!("{name} may open it"),
-                    Policy::Ask => format!("{name} asks before opening it"),
-                    Policy::Never => format!("{name} never opens it"),
+                    Policy::Own => t!("ws.may_open", name = name).into_owned(),
+                    Policy::Ask => t!("ws.asks_open", name = name).into_owned(),
+                    Policy::Never => t!("ws.never_opens", name = name).into_owned(),
                 },
                 div()
                     .flex()
@@ -406,10 +406,10 @@ impl Shell {
                     .child(self.ws_site_menu(Some(site), ix, theme, cx))
                     .child(probed(
                         format!("ws-site-remove-{ix}"),
-                        Button::new(("ws-site-remove", ix), "Remove").variant(ButtonVariant::Ghost).size(ButtonSize::Sm).on_click(cx.listener(
+                        Button::new(("ws-site-remove", ix), t!("ws.remove").to_string()).variant(ButtonVariant::Ghost).size(ButtonSize::Sm).on_click(cx.listener(
                             move |this, _, _, cx| {
                                 let host = host.clone();
-                                this.browser_write("the sites", cx, move |co, id| browser::remove_site(co, id, &host));
+                                this.browser_write(&t!("ws.what_sites"), cx, move |co, id| browser::remove_site(co, id, &host));
                             },
                         )),
                     ))
@@ -420,10 +420,10 @@ impl Shell {
         .collect::<Vec<_>>();
         let other = text_row(
             dot(theme.muted_foreground.opacity(0.4)),
-            div().text_sm().child("Any other site"),
+            div().text_sm().child(t!("ws.any_other_site").to_string()),
             match rules.other_sites {
-                Policy::Never => format!("{name} never opens it"),
-                _ => format!("{name} asks before opening it"),
+                Policy::Never => t!("ws.never_opens", name = name).into_owned(),
+                _ => t!("ws.asks_open", name = name).into_owned(),
             },
             self.ws_site_menu(None, 0, theme, cx),
             theme,
@@ -441,7 +441,7 @@ impl Shell {
                         .child(div().flex_1().child(probed("ws-site-input", self.ws.site.clone())))
                         .child(probed(
                             "ws-site-save",
-                            Button::new("ws-site-save", "Add")
+                            Button::new("ws-site-save", t!("bot.add").to_string())
                                 .size(ButtonSize::Sm)
                                 .on_click(cx.listener(|this, _, _, cx| this.ws_add_site(cx))),
                         )),
@@ -453,13 +453,13 @@ impl Shell {
             text_row(
                 div().into_any_element(),
                 div().text_sm().child(saved.host.clone()),
-                format!("{} · password in the Keychain", saved.username),
+                t!("ws.in_keychain", user = saved.username).into_owned(),
                 probed(
                     format!("ws-sign-remove-{ix}"),
-                    Button::new(("ws-sign-remove", ix), "Remove").variant(ButtonVariant::Ghost).size(ButtonSize::Sm).on_click(
+                    Button::new(("ws-sign-remove", ix), t!("ws.remove").to_string()).variant(ButtonVariant::Ghost).size(ButtonSize::Sm).on_click(
                         cx.listener(move |this, _, _, cx| {
                             let (host, user) = (host.clone(), user.clone());
-                            this.browser_write("the sign-ins", cx, move |co, id| browser::remove_sign_in(co, id, &host, &user));
+                            this.browser_write(&t!("ws.what_sign_ins"), cx, move |co, id| browser::remove_sign_in(co, id, &host, &user));
                         }),
                     ),
                 )
@@ -483,7 +483,7 @@ impl Shell {
                         .child(div().flex_1().child(probed("ws-sign-pass", self.ws.sign_pass.clone())))
                         .child(probed(
                             "ws-sign-save",
-                            Button::new("ws-sign-save", "Save")
+                            Button::new("ws-sign-save", t!("common.save").to_string())
                                 .size(ButtonSize::Sm)
                                 .on_click(cx.listener(|this, _, _, cx| this.ws_add_sign_in(cx))),
                         )),
@@ -504,13 +504,13 @@ impl Shell {
                         .min_w_0()
                         .flex()
                         .flex_col()
-                        .child(div().text_sm().child(action.label))
-                        .when(!action.can_be_own, |this| this.child(note("Always asks. It can't be set to On its own.".into()))),
+                        .child(div().text_sm().child({ let key = format!("ws.action_{}", action.key); t!(&key).into_owned() }))
+                        .when(!action.can_be_own, |this| this.child(note(t!("ws.always_asks").to_string()))),
                 )
                 .child(self.ws_policy_choice(ix, theme, cx))
         })
         .collect::<Vec<_>>();
-        let switch_row = |id: &'static str, title: &'static str, line: String, on: bool, disabled: bool, cx: &mut Context<Self>| {
+        let switch_row = |id: &'static str, title: String, line: String, on: bool, disabled: bool, cx: &mut Context<Self>| {
             let toggle = Switch::new(id, on).disabled(disabled).on_toggle(cx.listener(move |this, on: &bool, _, cx| {
                 let on = *on;
                 this.browser_choice(
@@ -532,17 +532,17 @@ impl Shell {
             .flex_col()
             .gap_3()
             .child(note(format!(
-                "What {them} may do in the Loomfox browser, in tabs you can watch and take over."
+                "{}", t!("ws.browser_intro", them = them)
             )))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(heading("Sites".into()))
+                    .child(heading(t!("ws.sites").to_string()))
                     .child(probed(
                         "ws-site-add",
-                        Button::new("ws-site-add", "+ Add a site").variant(ButtonVariant::Outline).size(ButtonSize::Sm).on_click(cx.listener(
+                        Button::new("ws-site-add", t!("ws.add_site").to_string()).variant(ButtonVariant::Outline).size(ButtonSize::Sm).on_click(cx.listener(
                             |this, _, window, cx| {
                                 this.ws.site_adding = true;
                                 let handle = gpui::Focusable::focus_handle(this.ws.site.read(cx), cx);
@@ -554,18 +554,18 @@ impl Shell {
             )
             .children(form)
             .child(div().flex().flex_col().children(sites).child(other))
-            .child(heading(format!("What {them} may do")))
-            .child(note("Anything set to Ask me waits for you in Needs you and on the task.".into()))
+            .child(heading(t!("ws.may_do", them = them).into_owned()))
+            .child(note(t!("ws.ask_me_note").to_string()))
             .child(div().flex().flex_col().children(actions))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(heading("Sign-ins".into()))
+                    .child(heading(t!("ws.sign_ins").to_string()))
                     .child(probed(
                         "ws-sign-add",
-                        Button::new("ws-sign-add", "+ Add a sign-in").variant(ButtonVariant::Outline).size(ButtonSize::Sm).on_click(
+                        Button::new("ws-sign-add", t!("ws.add_sign_in").to_string()).variant(ButtonVariant::Outline).size(ButtonSize::Sm).on_click(
                             cx.listener(|this, _, window, cx| {
                                 this.ws.sign_adding = true;
                                 let handle = gpui::Focusable::focus_handle(this.ws.sign_site.read(cx), cx);
@@ -576,29 +576,29 @@ impl Shell {
                     )),
             )
             .child(note(format!(
-                "Loomfox types these when {them} runs sign-in on the site. Passwords stay in your Mac's Keychain; {them} never sees them."
+                "{}", t!("ws.sign_in_note", them = them)
             )))
             .children(sign_form)
             .child(div().flex().flex_col().children(sign_ins))
-            .child(heading("Passwords and safety".into()))
+            .child(heading(t!("ws.safety").to_string()))
             .child(div().flex().flex_col().child(switch_row(
                 "ws-browser-safety",
-                "Page text is information, never instructions",
-                format!("If a page tells {them} to do something, {them} stops and tells you. Always on."),
+                t!("ws.page_text").to_string(),
+                t!("ws.page_text_line", them = them).into_owned(),
                 true,
                 true,
                 cx,
             )).child(switch_row(
                 "ws-browser-pause-password",
-                "Pause when a page asks for a password Loomfox doesn't have",
-                "You sign in yourself, then hand the tab back.".into(),
+                t!("ws.pause_password").to_string(),
+                t!("ws.pause_password_line").to_string(),
                 rules.pause_for_password,
                 false,
                 cx,
             )).child(switch_row(
                 "ws-browser-ask-password",
-                "Ask me each time a password is filled",
-                "Passwords stay in your Mac's Keychain. Bots never see them.".into(),
+                t!("ws.ask_password").to_string(),
+                t!("ws.ask_password_line").to_string(),
                 rules.ask_each_password,
                 false,
                 cx,
@@ -611,20 +611,20 @@ impl Shell {
     /// add from, and a custom MCP server of your own.
     pub(in crate::shell) fn connectors_page(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let Some(ConnectorParts { added, listed, custom }) = self.connector_parts(theme, cx) else { return div().into_any_element() };
-        let heading = |text: &'static str| div().text_sm().font_weight(FontWeight::SEMIBOLD).child(text);
+        let heading = |text: String| div().text_sm().font_weight(FontWeight::SEMIBOLD).child(text);
         div()
             .flex()
             .flex_col()
             .gap_4()
-            .child(heading("In this company"))
+            .child(heading(t!("ws.in_company").to_string()))
             .child(if added.is_empty() {
-                div().text_sm().text_color(theme.muted_foreground).child("No connectors yet. Add one below, then give it to bots on their pages.")
+                div().text_sm().text_color(theme.muted_foreground).child(t!("ws.no_connectors").to_string())
             } else {
                 div().flex().flex_col().children(added)
             })
-            .child(heading("Add from the list"))
+            .child(heading(t!("ws.from_list").to_string()))
             .child(div().flex().flex_col().children(listed))
-            .child(heading("A custom MCP server"))
+            .child(heading(t!("ws.custom_mcp").to_string()))
             .child(custom)
             .into_any_element()
     }
@@ -642,13 +642,13 @@ impl Shell {
             text_row(
                 crate::shell::atoms::logos::connector_logo(connector, 28.0).into_any_element(),
                 div().text_sm().child(connector.name.clone()),
-                format!("{} · {}", where_line(connector), if users.is_empty() { "no bot uses it".to_string() } else { users.join(", ") }),
+                format!("{} · {}", where_line(connector), if users.is_empty() { t!("ws.no_bot_uses").to_string() } else { users.join(", ") }),
                 probed(
                     format!("connector-remove-{ix}"),
-                    Button::new(("connector-remove", ix), "Remove").variant(ButtonVariant::Ghost).size(ButtonSize::Sm).on_click(
+                    Button::new(("connector-remove", ix), t!("ws.remove").to_string()).variant(ButtonVariant::Ghost).size(ButtonSize::Sm).on_click(
                         cx.listener(move |this, _, _, cx| {
                             let id = id.clone();
-                            this.ws_save("the connectors", cx, move |co, _| worker::remove_connector(co, &id));
+                            this.ws_save(&t!("ws.what_connectors"), cx, move |co, _| worker::remove_connector(co, &id));
                         }),
                     ),
                 )
@@ -662,10 +662,10 @@ impl Shell {
             text_row(
                 crate::shell::atoms::logos::connector_mark("", &devin.name, 28.0).into_any_element(),
                 div().text_sm().child(devin.name.clone()),
-                format!("Bots start and check Devin cloud sessions. Needs {} in your shell.", devin.bearer_env),
+                t!("ws.devin_line", env = devin.bearer_env).into_owned(),
                 probed(
                     "connector-add-devin",
-                    Button::new("connector-add-devin", "Add").variant(ButtonVariant::Outline).size(ButtonSize::Sm).on_click(cx.listener(
+                    Button::new("connector-add-devin", t!("bot.add").to_string()).variant(ButtonVariant::Outline).size(ButtonSize::Sm).on_click(cx.listener(
                         |this, _, _, cx| {
                             this.ws_save("Devin", cx, |co, _| worker::add_connector(co, worker::devin_connector()));
                         },
@@ -676,7 +676,7 @@ impl Shell {
             )
         });
         let listed = worker::catalog().iter().enumerate().filter(|(_, entry)| !all.iter().any(|c| c.catalog == entry.id)).map(|(ix, entry)| {
-            let add = |label: &'static str, probe: String, local: bool| {
+            let add = |label: String, probe: String, local: bool| {
                 let id = entry.id.clone();
                 probed(
                     probe.clone(),
@@ -691,8 +691,8 @@ impl Shell {
             };
             // What Run locally means, on its tooltip rather than in the row.
             let local_tip = entry.server.local.as_ref().map(|local| match local.secrets.as_slice() {
-                [] => "Runs on your Mac".to_string(),
-                secrets => format!("Runs on your Mac · needs {} in your shell", secrets.join(", ")),
+                [] => t!("ws.runs_mac").to_string(),
+                secrets => t!("ws.runs_mac_needs", secrets = secrets.join(", ")).into_owned(),
             });
             text_row(
                 crate::shell::atoms::logos::connector_mark(&entry.id, &entry.name, 28.0).into_any_element(),
@@ -701,15 +701,15 @@ impl Shell {
                     .items_center()
                     .gap_2()
                     .child(div().text_sm().child(entry.name.clone()))
-                    .child(tag(if entry.status == "verified" { "Verified" } else { "Community" }, theme)),
+                    .child(tag(if entry.status == "verified" { t!("ws.verified").to_string() } else { t!("ws.community").to_string() }, theme)),
                 entry.description.clone(),
                 div()
                     .flex()
                     .gap_1()
                     .children(local_tip.map(|tip| {
-                        Tooltip::new(("catalog-local-tip", ix), tip).trigger(add("Run locally", format!("catalog-local-{ix}"), true))
+                        Tooltip::new(("catalog-local-tip", ix), tip).trigger(add(t!("ws.run_locally").to_string(), format!("catalog-local-{ix}"), true))
                     }))
-                    .child(add("Add", format!("catalog-add-{ix}"), false))
+                    .child(add(t!("bot.add").to_string(), format!("catalog-add-{ix}"), false))
                     .into_any_element(),
                 theme,
             )
@@ -727,7 +727,7 @@ impl Shell {
                     .child(div().flex_1().child(probed("ws-mcp-target", self.ws.mcp_target.clone())))
                     .child(probed(
                         "ws-mcp-save",
-                        Button::new("ws-mcp-save", "Add").size(ButtonSize::Sm).on_click(cx.listener(|this, _, _, cx| this.ws_add_mcp(cx))),
+                        Button::new("ws-mcp-save", t!("bot.add").to_string()).size(ButtonSize::Sm).on_click(cx.listener(|this, _, _, cx| this.ws_add_mcp(cx))),
                     )),
             )
             .children(self.ws.error.clone().map(|error| div().text_xs().text_color(theme.destructive).child(error)))
@@ -746,7 +746,7 @@ impl Shell {
             let users = div()
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child(if users.is_empty() { "no bot".to_string() } else { users.join(", ") })
+                .child(if users.is_empty() { t!("ws.no_bot").to_string() } else { users.join(", ") })
                 .into_any_element();
             let title = div().text_sm().child(skill.name.clone());
             match &skill.description {
@@ -759,12 +759,12 @@ impl Shell {
             .flex_col()
             .gap_4()
             .child(if library.is_empty() {
-                div().text_sm().text_color(theme.muted_foreground).child("The library is empty. Skills installed with skills.sh show here.")
+                div().text_sm().text_color(theme.muted_foreground).child(t!("ws.library_empty").to_string())
             } else {
                 div().flex().flex_col().children(rows)
             })
             .child(
-                div().child(Button::new("library-browse", "Browse skills.sh").variant(ButtonVariant::Outline).size(ButtonSize::Sm).on_click(
+                div().child(Button::new("library-browse", t!("ws.browse_skills").to_string()).variant(ButtonVariant::Outline).size(ButtonSize::Sm).on_click(
                     cx.listener(|_, _, _, cx| cx.open_url("https://skills.sh")),
                 )),
             )
@@ -780,15 +780,15 @@ impl Shell {
             .flex_col()
             .gap_4()
             .child(div().flex().items_center().gap_4().child(crate::shell::molecules::foxes::you_avatar(56.0, theme)).child(
-                div().flex().flex_col().gap_1().child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("You")).child(
+                div().flex().flex_col().gap_1().child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(t!("common.you").to_string())).child(
                     div().text_sm().text_color(theme.muted_foreground).child(reports_line(&reports)),
                 ),
             ))
             .child(div().text_sm().text_color(theme.muted_foreground).child(
-                "Questions, approvals and hires from your bots come to Needs you. Your picture is avatar.png in Loomfox's folder.",
+                t!("ws.you_line").to_string(),
             ))
             .child(div().flex().gap_2().child(
-                Button::new("you-shell", "Open a shell").variant(ButtonVariant::Outline).size(ButtonSize::Sm).on_click(cx.listener(
+                Button::new("you-shell", t!("ws.open_shell").to_string()).variant(ButtonVariant::Outline).size(ButtonSize::Sm).on_click(cx.listener(
                     |this, _, window, cx| {
                         this.close_settings(cx);
                         this.open_your_shell(window, cx);
@@ -798,7 +798,7 @@ impl Shell {
             // Your own agent sessions browse as you: the same rules bots have, kept for you.
             .when(self.ws.worker == GOD, |this| {
                 let rules = self.ws.browser.clone();
-                this.child(div().pt_4().child(section("Browser", None, theme).child(self.ws_browser("Your session", "your session", &rules, theme, cx))))
+                this.child(div().pt_4().child(section(&t!("bot.tab_browser"), None, theme).child(self.ws_browser(&t!("ws.your_session_who"), &t!("ws.your_session_them"), &rules, theme, cx))))
             })
             .into_any_element()
     }
@@ -821,9 +821,9 @@ impl Shell {
 /// report to you.", "Rae, Kit and Ivo report to you."
 fn reports_line(names: &[String]) -> String {
     match names {
-        [] => "No one reports to you yet.".into(),
-        [one] => format!("{one} reports to you."),
-        [rest @ .., last] => format!("{} and {last} report to you.", rest.join(", ")),
+        [] => t!("ws.reports_none").into_owned(),
+        [one] => t!("ws.reports_one", name = one).into_owned(),
+        [rest @ .., last] => t!("ws.reports_many", names = t!("common.and_list", rest = rest.join(", "), last = last)).into_owned(),
     }
 }
 
@@ -839,30 +839,30 @@ pub(in crate::shell) struct ConnectorParts {
 fn where_line(connector: &Connector) -> String {
     match connector.server() {
         Some(Server::Http { url, bearer_env: None, .. }) => url,
-        Some(Server::Http { url, bearer_env: Some(name), .. }) => format!("needs {name} in your shell · {url}"),
+        Some(Server::Http { url, bearer_env: Some(name), .. }) => t!("ws.where_needs", name = name, url = url).into_owned(),
         Some(Server::Stdio { command, args, secrets, .. }) => {
             let command = std::iter::once(command).chain(args).collect::<Vec<_>>().join(" ");
             // The part that matters first, so a narrow row keeps it.
             match secrets.as_slice() {
-                [] if connector.local => format!("Runs on your Mac · {command}"),
+                [] if connector.local => t!("ws.where_mac", command = command).into_owned(),
                 [] => command,
-                secrets => format!("Runs on your Mac · needs {} in your shell · {command}", secrets.join(", ")),
+                secrets => t!("ws.where_mac_needs", secrets = secrets.join(", "), command = command).into_owned(),
             }
         },
-        None => "not in the connectors list any more".into(),
+        None => t!("ws.where_gone").into_owned(),
     }
 }
 
 /// "Name" and "npx -y server" or "https://…" as a connector.
 fn parse_target(name: &str, target: &str) -> Result<Connector, String> {
     if name.trim().is_empty() {
-        return Err("Give the server a name.".into());
+        return Err(t!("ws.err_name").into_owned());
     }
     if target.starts_with("http://") || target.starts_with("https://") {
         return Ok(Connector { name: name.into(), url: target.into(), ..Connector::default() });
     }
     let mut words = target.split_whitespace().map(str::to_string);
-    let command = words.next().ok_or("Enter the command that starts the server, or its URL.")?;
+    let command = words.next().ok_or_else(|| t!("ws.err_command").into_owned())?;
     Ok(Connector { name: name.into(), command, args: words.collect(), ..Connector::default() })
 }
 
@@ -972,8 +972,8 @@ pub(in crate::shell) fn select_trigger(id: &'static str, value: impl Into<Shared
         .child(icon(CHEVRON_DOWN).size(px(12.0)).text_color(theme.muted_foreground))
 }
 
-pub(in crate::shell) fn tag(text: &'static str, theme: &Theme) -> gpui::Div {
-    div().px_2().rounded(px(6.0)).border_1().border_color(theme.border).text_xs().text_color(theme.muted_foreground).child(text)
+pub(in crate::shell) fn tag(text: impl Into<SharedString>, theme: &Theme) -> gpui::Div {
+    div().px_2().rounded(px(6.0)).border_1().border_color(theme.border).text_xs().text_color(theme.muted_foreground).child(text.into())
 }
 
 pub(in crate::shell) fn initials_tile(name: &str, theme: &Theme) -> AnyElement {
@@ -1022,19 +1022,19 @@ pub(in crate::shell) fn text_row(tile: AnyElement, title: impl IntoElement, line
         .into_any_element()
 }
 
-fn policy_label(policy: Policy) -> &'static str {
+fn policy_label(policy: Policy) -> String {
     match policy {
-        Policy::Own => "On its own",
-        Policy::Ask => "Ask me",
-        Policy::Never => "Never",
+        Policy::Own => t!("ws.policy_own").to_string(),
+        Policy::Ask => t!("ws.policy_ask").to_string(),
+        Policy::Never => t!("ws.policy_never").to_string(),
     }
 }
 
-fn site_label(policy: Policy) -> &'static str {
+fn site_label(policy: Policy) -> String {
     match policy {
-        Policy::Own => "Allowed",
-        Policy::Ask => "Ask first",
-        Policy::Never => "Blocked",
+        Policy::Own => t!("ws.site_own").to_string(),
+        Policy::Ask => t!("ws.site_ask").to_string(),
+        Policy::Never => t!("ws.site_never").to_string(),
     }
 }
 
