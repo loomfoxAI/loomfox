@@ -273,7 +273,7 @@ mod tests {
     }
 
     /// Code mode's files, every word of their UI in the locale files.
-    const CONVERTED: [(&str, &str); 37] = [
+    const CONVERTED: [(&str, &str); 39] = [
         ("code_sidebar.rs", include_str!("shell/organisms/code_sidebar.rs")),
         ("code_mode.rs", include_str!("shell/templates/code_mode.rs")),
         ("right_panel.rs", include_str!("shell/organisms/right_panel.rs")),
@@ -311,12 +311,14 @@ mod tests {
         ("task_chat.rs", include_str!("shell/organisms/ai/task_chat.rs")),
         ("bot_edit.rs", include_str!("shell/pages/bot_edit.rs")),
         ("worker_settings.rs", include_str!("shell/organisms/worker_settings.rs")),
+        ("channels.rs", include_str!("shell/pages/channels.rs")),
+        ("ai/channel.rs", include_str!("shell/organisms/ai/channel.rs")),
     ];
 
     /// Literals those files may show as they are: the brand, example input and a font sample.
     // File names stay as written in every language.
-    const ALLOWED: [&str; 9] =
-        ["loomfox", "npm run dev", "github.com/owner/repo", "https://github.com/owner/repo", "booking-widget", "Aa", "soul.md", "MEMORY.md", "Devin"];
+    const ALLOWED: [&str; 11] =
+        ["loomfox", "npm run dev", "github.com/owner/repo", "https://github.com/owner/repo", "booking-widget", "Aa", "soul.md", "MEMORY.md", "Devin", "gift-cards", "AI"];
 
     /// The string literal `line` passes as text at `at`, if it starts with one.
     fn literal_at(line: &str, at: usize) -> Option<&str> {
