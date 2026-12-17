@@ -3405,16 +3405,18 @@ fn a_session_resumed_after_the_host_went_is_handed_the_mail_that_waited_for_it_o
     env.booking();
     let stubs = env.stubs.to_string_lossy().into_owned();
     let bin = assert_cmd::cargo::cargo_bin("loomfox").to_string_lossy().into_owned();
-    // A stand-in for Claude Code at its prompt: every line typed into it is noted in seen-<n>
-    // (`<&0`: a background job of a script otherwise reads /dev/null). It says it is up, as
-    // Claude Code's SessionStart hook does.
+    // A stand-in for Claude Code at its prompt: every line typed into it is noted in seen-<n>.
+    // A background job of a script reads /dev/null, and dash (Ubuntu's /bin/sh) does that even
+    // with `<&0`, so the terminal goes to fd 3 first. It says it is up, as Claude Code's
+    // SessionStart hook does.
     env.stub(
         "claude",
         &format!(
             r#"trap '' HUP
 n=$(ls '{stubs}' | grep -c '^started-')
 printf '%s\n' "$@" > "{stubs}/started-$n"
-cat <&0 >> "{stubs}/seen-$n" &
+exec 3<&0
+cat <&3 >> "{stubs}/seen-$n" &
 echo $$ > "{stubs}/pid-$n"
 '{bin}' hook --session "$LOOMFOX_SESSION" --claude SessionStart < /dev/null
 while [ ! -f '{stubs}/finish' ]; do sleep 0.1; done
