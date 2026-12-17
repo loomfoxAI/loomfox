@@ -59,8 +59,9 @@ impl BotTab {
     pub(in crate::shell) const ALL: [Self; 8] =
         [Self::Profile, Self::Memory, Self::Connectors, Self::Tasks, Self::Runs, Self::Costs, Self::Budget, Self::Browser];
 
-    /// Its name on the page; `LOOMFOX_SCREENSHOT_PAGE=worker:<id>:<tab>` takes its first word.
-    pub(in crate::shell) fn label(self) -> &'static str {
+    /// Its English name: `LOOMFOX_SCREENSHOT_PAGE=worker:<id>:<tab>` takes its first word.
+    #[cfg_attr(not(feature = "screenshot"), allow(dead_code))]
+    pub(in crate::shell) fn name(self) -> &'static str {
         match self {
             Self::Profile => "Profile",
             Self::Memory => "Skills & memories",
@@ -71,6 +72,21 @@ impl BotTab {
             Self::Budget => "Budget",
             Self::Browser => "Browser",
         }
+    }
+
+    /// Its name on the page, in the app's language.
+    pub(in crate::shell) fn label(self) -> String {
+        let key = match self {
+            Self::Profile => "bot.tab_profile",
+            Self::Memory => "bot.tab_memory",
+            Self::Connectors => "bot.tab_connectors",
+            Self::Tasks => "bot.tab_tasks",
+            Self::Runs => "bot.tab_runs",
+            Self::Costs => "bot.tab_costs",
+            Self::Budget => "bot.tab_budget",
+            Self::Browser => "bot.tab_browser",
+        };
+        t!(key).into_owned()
     }
 }
 
@@ -155,7 +171,7 @@ pub(in crate::shell) struct BotData {
     /// MEMORY.md of the bot, the company and the globe: (level, file, its notes).
     memories: Vec<(Level, PathBuf, Vec<String>)>,
     /// The skills it sees: (name, level, where it came from, how it has it: Linked or Own copy).
-    skills: Vec<(String, Level, String, &'static str)>,
+    skills: Vec<(String, Level, String, String)>,
     /// Its connectors' use, read from its runs' transcripts the first time Connectors asks.
     connector_use: RefCell<Option<Rc<ConnectorUse>>>,
 }
@@ -271,13 +287,13 @@ impl BotData {
                         let own = fox.path.join("skills").join(name);
                         let linked = std::fs::symlink_metadata(&own).is_ok_and(|meta| meta.file_type().is_symlink());
                         match lock.skills.get(name) {
-                            Some(_) if linked => ("skills.sh".into(), "Linked"),
-                            _ if linked => ("Local".into(), "Linked"),
-                            _ => ("Local".into(), "Own copy"),
+                            Some(_) if linked => ("skills.sh".into(), t!("bot.how_linked").into_owned()),
+                            _ if linked => (t!("bot.src_local").into_owned(), t!("bot.how_linked").into_owned()),
+                            _ => (t!("bot.src_local").into_owned(), t!("bot.how_own_copy").into_owned()),
                         }
                     },
-                    Level::Company => ("Company".into(), "Linked"),
-                    Level::Globe => ("Globe".into(), "Linked"),
+                    Level::Company => (t!("bot.src_company").into_owned(), t!("bot.how_linked").into_owned()),
+                    Level::Globe => (t!("bot.src_globe").into_owned(), t!("bot.how_linked").into_owned()),
                 };
                 (name.clone(), *level, source, how)
             })
@@ -334,14 +350,20 @@ impl BotData {
 
 /// A connector's access levels on the Connectors tab: Ask first tells the bot to ask you in
 /// Needs you before it changes anything through it.
-pub(in crate::shell) const ACCESS_LEVELS: [(&str, &str); 3] = [("write", "Read and write"), ("ask", "Ask first"), ("read", "Read only")];
+pub(in crate::shell) const ACCESS_LEVELS: [&str; 3] = ["write", "ask", "read"];
+
+/// An access level's words: "Read and write", "Ask first", "Read only".
+pub(in crate::shell) fn access_label(level: &str) -> String {
+    let key = format!("bot.access_{level}");
+    t!(&key).into_owned()
+}
 
 /// One of the bot's rules on Profile's "What {name} may do": its words, whether it holds, and
 /// the `[permissions]` switch it is.
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::shell) struct MayDo {
     pub label: String,
-    pub note: Option<&'static str>,
+    pub note: Option<String>,
     pub on: bool,
     pub key: &'static str,
 }
@@ -350,8 +372,8 @@ pub(in crate::shell) struct MayDo {
 /// on Connectors: each setting is on one tab.
 pub(in crate::shell) fn may_do(may_propose_foxes: bool, may_publish_without_asking: bool) -> Vec<MayDo> {
     vec![
-        MayDo { label: "Propose new bots".into(), note: Some("Always needs your approval"), on: may_propose_foxes, key: "may_propose_foxes" },
-        MayDo { label: "Publish without asking".into(), note: None, on: may_publish_without_asking, key: "may_publish_without_asking" },
+        MayDo { label: t!("bot.may_propose").into_owned(), note: Some(t!("bot.may_propose_note").into_owned()), on: may_propose_foxes, key: "may_propose_foxes" },
+        MayDo { label: t!("bot.may_publish").into_owned(), note: None, on: may_publish_without_asking, key: "may_publish_without_asking" },
     ]
 }
 
@@ -395,22 +417,31 @@ fn soul_line_kind(line: &str) -> SoulLine {
     }
 }
 
-const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+/// A month's short name: "Dec" for 12 (1 to 12; anything else is clamped).
+fn month_word(month: usize) -> String {
+    let key = format!("time.month_{}", month.clamp(1, 12));
+    t!(&key).into_owned()
+}
+
+/// The month after `month` ("2026-12" → "Jan").
+fn next_month_word(month: &str) -> String {
+    month_word(month.get(5..7).and_then(|m| m.parse::<usize>().ok()).unwrap_or(1) % 12 + 1)
+}
 
 /// "Dec 9" for a `2026-12-09` date.
 fn short_date(date: &str) -> String {
     let month = date.get(5..7).and_then(|m| m.parse::<usize>().ok()).unwrap_or(1);
     let day = date.get(8..10).and_then(|d| d.parse::<u32>().ok()).unwrap_or(1);
-    format!("{} {day}", MONTHS[month.clamp(1, 12) - 1])
+    t!("time.month_day", month = month_word(month), day = day).into_owned()
 }
 
 /// "Today 10:01", "Yesterday", else "Dec 8", on the local clock.
 fn when(secs: u64, now: u64) -> String {
     let local = loomfox_core::time::local(secs);
     if local.date == loomfox_core::time::local(now).date {
-        format!("Today {}", local.hm)
+        t!("bot.today_at", hm = local.hm).into_owned()
     } else if local.date == loomfox_core::time::local(now.saturating_sub(86_400)).date {
-        "Yesterday".into()
+        t!("time.yesterday").into_owned()
     } else {
         short_date(&local.date)
     }
@@ -419,9 +450,9 @@ fn when(secs: u64, now: u64) -> String {
 /// "12m 04s", "1h 06m", "40s".
 fn took(secs: u64) -> String {
     match secs {
-        0..60 => format!("{secs}s"),
-        60..3600 => format!("{}m {:02}s", secs / 60, secs % 60),
-        _ => format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60),
+        0..60 => t!("bot.took_s", s = secs).into_owned(),
+        60..3600 => t!("bot.took_ms", m = secs / 60, s = format!("{:02}", secs % 60)).into_owned(),
+        _ => t!("bot.took_hm", h = secs / 3600, m = format!("{:02}", (secs % 3600) / 60)).into_owned(),
     }
 }
 
@@ -505,18 +536,18 @@ fn state_rank(state: &TaskState) -> u8 {
 /// task's last change, for a done task the log missed.
 fn task_line(state: &TaskState, started: Option<u64>, done: Option<(u64, bool)>, updated: &str, reviewer: &str, now: u64) -> Option<String> {
     match state {
-        TaskState::Working { .. } => started.map(|at| format!("Working · {}", loomfox_core::time::age(at, now))),
-        TaskState::Interrupted { since } => Some(format!("Interrupted {}", loomfox_core::time::ago(*since, now))),
-        TaskState::Review => Some(format!("Waiting for {reviewer} review")),
+        TaskState::Working { .. } => started.map(|at| t!("bot.line_working", age = crate::i18n::age(now.saturating_sub(at))).into_owned()),
+        TaskState::Interrupted { since } => Some(t!("bot.line_interrupted", ago = crate::i18n::ago(*since, now)).into_owned()),
+        TaskState::Review => Some(t!("bot.line_review", reviewer = reviewer).into_owned()),
         TaskState::Done => {
             let date = match done {
                 Some((at, _)) if at > 0 => Some(short_date(&loomfox_core::time::local(at).date)),
                 _ => loomfox_core::time::parse_rfc3339(updated).map(|at| short_date(&loomfox_core::time::local(at).date)),
             };
-            let first = if done.is_some_and(|(_, once)| once) { " · approved first time" } else { "" };
+            let first = if done.is_some_and(|(_, once)| once) { t!("bot.approved_first").into_owned() } else { String::new() };
             Some(match date {
-                Some(date) => format!("Done {date}{first}"),
-                None => format!("Done{first}"),
+                Some(date) => t!("bot.done_on", date = date, first = first).into_owned(),
+                None => t!("bot.done_plain", first = first).into_owned(),
             })
         },
         _ => None,
@@ -546,7 +577,7 @@ fn rows(items: Vec<AnyElement>, theme: &Theme) -> Div {
 /// A table's column names. A column with no width takes what is left, at least [`MIN_TITLE`]
 /// (shared evenly, from nothing, when it is named in `shrink`); the fixed ones named in `shrink`
 /// give up width first when the window is narrow.
-fn header_row(columns: &[(&'static str, Option<f32>)], shrink: &[&str], theme: &Theme) -> AnyElement {
+fn header_row(columns: &[(&str, Option<f32>)], shrink: &[&str], theme: &Theme) -> AnyElement {
     div()
         .flex()
         .items_center()
@@ -558,10 +589,10 @@ fn header_row(columns: &[(&'static str, Option<f32>)], shrink: &[&str], theme: &
         .text_xs()
         .text_color(theme.muted_foreground)
         .children(columns.iter().map(|(name, width)| match width {
-            Some(width) if shrink.contains(name) => cell(*width).flex_shrink(1.0).truncate().child(*name),
-            Some(width) => cell(*width).child(*name),
-            None if shrink.contains(name) => div().flex_1().min_w_0().truncate().child(*name),
-            None => div().flex_1().min_w(px(MIN_TITLE)).child(*name),
+            Some(width) if shrink.contains(name) => cell(*width).flex_shrink(1.0).truncate().child(name.to_string()),
+            Some(width) => cell(*width).child(name.to_string()),
+            None if shrink.contains(name) => div().flex_1().min_w_0().truncate().child(name.to_string()),
+            None => div().flex_1().min_w(px(MIN_TITLE)).child(name.to_string()),
         }))
         .into_any_element()
 }
@@ -627,8 +658,8 @@ impl Shell {
         let Some(note) = self.co.bot.note.take() else { return };
         let new = note.input.read(cx).text().to_string();
         let (file, ix, was) = (note.file.clone(), note.ix, note.was.clone());
-        let what = if to == note.level { "the memory" } else { "where the memory lives" };
-        let saved = self.bot_save(what, cx, move |co, id| {
+        let what = if to == note.level { t!("bot.what_memory") } else { t!("bot.what_memory_place") };
+        let saved = self.bot_save(&what, cx, move |co, id| {
             let level = match to {
                 Level::Company => co.to_path_buf(),
                 _ => loomfox_core::fox::fox_dir(co, id)?,
@@ -668,7 +699,7 @@ impl Shell {
         let saved = match change(&company, &id) {
             Ok(()) => {
                 self.co.error = None;
-                self.co.bot.notice = Some(format!("Saved {what}."));
+                self.co.bot.notice = Some(t!("bot.saved", what = what).into_owned());
                 true
             },
             Err(error) => {
@@ -701,7 +732,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(fox) = company.profile(id) else {
-            return page_scroll("worker-scroll", div().child(quiet("This bot is gone.", theme)));
+            return page_scroll("worker-scroll", div().child(quiet(&t!("bot.gone"), theme)));
         };
         let data = self.bot_data(company, fox);
         let now = loomfox_core::time::now_secs();
@@ -798,7 +829,7 @@ impl Shell {
                     .text_color(theme.foreground)
                     .invisible()
                     .group_hover(group, |this| this.visible())
-                    .child("Change"),
+                    .child(t!("bot.change").to_string()),
             )
             .on_click(cx.listener(|this, _, _, cx| {
                 this.co.worker_tab = BotTab::Profile;
@@ -831,15 +862,15 @@ impl Shell {
                 Some((id, run.project.clone(), key.to_string()))
             });
         let word = match &on {
-            Some((task, _, _)) if state == WorkerState::Working => format!("{} on {task}", state.label()),
+            Some((task, _, _)) if state == WorkerState::Working => t!("bot.state_on", state = state.label(), task = task).into_owned(),
             _ => state.label().to_string(),
         };
         // "Working on OPN-1" opens that task.
         let on = on.filter(|_| state == WorkerState::Working).map(|(_, project, key)| (project, key));
         let glyph = state.glyph();
-        let agent = if fox.agent.is_empty() { "Default agent".to_string() } else { self.agent_label(&fox.agent) };
+        let agent = if fox.agent.is_empty() { t!("bots.default_agent").into_owned() } else { self.agent_label(&fox.agent) };
         let tools = std::iter::once(agent).chain(connectors.iter().map(|c| c.name.clone())).collect::<Vec<_>>().join(" + ");
-        let role = fox.role.as_deref().map(crate::shell::organisms::workflow_chat::role_label).unwrap_or_else(|| "No role".into());
+        let role = fox.role.as_deref().map(crate::shell::organisms::workflow_chat::role_label).unwrap_or_else(|| t!("bot.no_role").into_owned());
         let sep = || div().text_color(theme.muted_foreground).child("·");
         let message_id = fox.id.clone();
         let assign_id = fox.id.clone();
@@ -855,11 +886,14 @@ impl Shell {
                 .into_any_element(),
             None => status,
         };
-        let manager = div().flex().gap_1().child("Reports to").child(self.bot_link(
+        let manager = div().flex().gap_1().child(t!("bot.reports_to").to_string()).child(self.bot_link(
             "worker-reports-to",
             &fox.reports_to,
             LinkLook::Name,
-            manager_name(company, fox),
+            match manager_name(company, fox).as_str() {
+                "You" => t!("common.you").into_owned(),
+                name => name.to_string(),
+            },
             cx,
         ));
         div()
@@ -899,7 +933,7 @@ impl Shell {
             )
             .child(probed(
                 "worker-message",
-                Button::new("worker-message", "Message").variant(ButtonVariant::Outline).size(ButtonSize::Sm).on_click(
+                Button::new("worker-message", t!("bots.message").to_string()).variant(ButtonVariant::Outline).size(ButtonSize::Sm).on_click(
                     cx.listener(move |this, _, _, cx| this.go(Page::Direct(message_id.clone()), cx)),
                 ),
             ))
@@ -908,7 +942,7 @@ impl Shell {
                 // The board's primary white pill, as Home's Send, at the Message button's height.
                 chalk_button(
                     "worker-assign",
-                    "Assign task",
+                    t!("bot.assign_task").to_string(),
                     cx.listener(move |this, _, window, cx| {
                         if !pending {
                             this.new_task_for(Some(assign_id.clone()), window, cx);
@@ -927,7 +961,7 @@ impl Shell {
     fn bot_profile(&self, company: &CompanyView, fox: &FoxView, data: &BotData, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let folder = fox.path.strip_prefix(&company.path).map(|p| format!("{}/", p.display())).unwrap_or_else(|_| crate::shell::display_path(&fox.path));
         let soul_path = format!("{folder}SOUL.md");
-        let edited_on = data.soul_edited.map(|secs| format!(" · edited {}", short_date(&loomfox_core::time::local(secs).date)));
+        let edited_on = data.soul_edited.map(|secs| t!("bot.edited", date = short_date(&loomfox_core::time::local(secs).date)).into_owned());
         let soul = boxed(
             div()
                 .flex()
@@ -943,10 +977,10 @@ impl Shell {
         let text = |text: String| div().child(text).into_any_element();
         let mut facts = Vec::new();
         if let Some(joined) = data.joined {
-            facts.push(("Joined", text(short_date(&loomfox_core::time::local(joined).date))));
+            facts.push((t!("bot.joined").into(), text(short_date(&loomfox_core::time::local(joined).date))));
         }
-        facts.push(("This month", text(month_line(data.done_this_month, data.first_time_this_month))));
-        facts.push(("Folder", muted_text(folder.clone(), theme).into_any_element()));
+        facts.push((t!("bot.this_month").into(), text(month_line(data.done_this_month, data.first_time_this_month))));
+        facts.push((t!("bot.folder").into(), muted_text(folder.clone(), theme).into_any_element()));
         let identity = self.bot_identity(company, fox, facts, theme, cx);
         let edit = &self.co.bot.draft.edit;
         let rules = may_do(edit.may_propose_foxes, edit.may_publish_without_asking);
@@ -982,7 +1016,7 @@ impl Shell {
                     .into_any_element()
             })
             .collect();
-        let may = boxed(titled(format!("What {} may do", fox.name), None, theme), None, rows(rule_rows, theme), theme);
+        let may = boxed(titled(t!("bot.may_title", name = fox.name).to_string(), None, theme), None, rows(rule_rows, theme), theme);
         columns(
             div().flex().flex_col().gap_4().child(soul).child(self.bot_instructions(&folder, theme)),
             div()
@@ -1050,9 +1084,9 @@ impl Shell {
         let own: Option<PathBuf> = data.memories.first().map(|(_, file, _)| file.clone());
         let folder = fox.path.strip_prefix(&company.path).map(|p| p.display().to_string()).unwrap_or_default();
         let source = |level: Level| match level {
-            Level::Fox => format!("{} · bot memory", fox.name),
-            Level::Company => format!("{} · company memory", company.name),
-            Level::Globe => "Your globe · globe memory".to_string(),
+            Level::Fox => t!("bot.mem_bot", name = fox.name).into_owned(),
+            Level::Company => t!("bot.mem_company", name = company.name).into_owned(),
+            Level::Globe => t!("bot.mem_globe").into_owned(),
         };
         let editing = self.co.bot.note.as_ref();
         let notes: Vec<AnyElement> = data
@@ -1102,12 +1136,12 @@ impl Shell {
         let open_file = own.clone().filter(|file| file.is_file()).map(|file| {
             probed(
                 "worker-memory-open",
-                outline("worker-memory-open", "Open file").on_click(move |_, _, cx| cx.open_with_system(&file)),
+                outline("worker-memory-open", t!("bot.open_file").to_string()).on_click(move |_, _, cx| cx.open_with_system(&file)),
             )
         });
         let dir = fox.path.join("memories");
         let open_folder = dir.is_dir().then(|| {
-            probed("worker-memory-folder", outline("worker-memory-folder", "Open folder").on_click(move |_, _, cx| cx.reveal_path(&dir)))
+            probed("worker-memory-folder", outline("worker-memory-folder", t!("bot.open_folder").to_string()).on_click(move |_, _, cx| cx.reveal_path(&dir)))
         });
         let open: Option<AnyElement> = (open_file.is_some() || open_folder.is_some())
             .then(|| div().flex().gap_2().children(open_folder).children(open_file).into_any_element());
@@ -1122,7 +1156,7 @@ impl Shell {
                 .child(div().min_w_0().truncate().text_xs().text_color(theme.muted_foreground).child(format!("{folder}/memories/MEMORY.md"))),
             open,
             if notes.is_empty() {
-                div().p_4().child(quiet("No memories yet. Its runs add them.", theme))
+                div().p_4().child(quiet(&t!("bot.no_memories"), theme))
             } else {
                 rows(notes, theme)
             },
@@ -1137,7 +1171,7 @@ impl Shell {
             .enumerate()
             .map(|(ix, run)| {
                 let n = run.n;
-                let pick = |id: &'static str, label: &'static str, take_run: bool, cx: &mut Context<Self>| {
+                let pick = |id: &'static str, label: String, take_run: bool, cx: &mut Context<Self>| {
                     probed(format!("{id}-{ix}"), outline((id, ix), label).on_click(cx.listener(move |this, _, _, cx| this.settle_memory(n, take_run, cx))))
                 };
                 div()
@@ -1152,11 +1186,11 @@ impl Shell {
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .child(div().text_sm().child(format!("Run #{n} changed the same lines as another run")))
-                            .child(div().text_xs().text_color(theme.muted_foreground).child("Use this run's version of the memory, or keep the one there now.")),
+                            .child(div().text_sm().child(t!("bot.clash", n = n).to_string()))
+                            .child(div().text_xs().text_color(theme.muted_foreground).child(t!("bot.clash_line").to_string())),
                     )
-                    .child(pick("worker-merge-run", "Use this run's", true, cx))
-                    .child(pick("worker-merge-keep", "Keep current", false, cx))
+                    .child(pick("worker-merge-run", t!("bot.use_run").into_owned(), true, cx))
+                    .child(pick("worker-merge-keep", t!("bot.keep_current").into_owned(), false, cx))
                     .into_any_element()
             })
             .collect();
@@ -1169,7 +1203,7 @@ impl Shell {
                 let from = match level {
                     Level::Fox => fox.name.clone(),
                     Level::Company => company.name.clone(),
-                    Level::Globe => "Your globe".to_string(),
+                    Level::Globe => t!("bot.your_globe").into_owned(),
                 };
                 // Its own skills can be taken off it (on Save); the company's and the globe's
                 // reach every bot there.
@@ -1179,7 +1213,7 @@ impl Shell {
                     let name = name.clone();
                     probed(
                         format!("worker-skill-remove-{ix}"),
-                        link_at(("worker-skill-remove", ix), if removing { "Keep" } else { "Remove" }).on_click(cx.listener(move |this, _, _, cx| {
+                        link_at(("worker-skill-remove", ix), if removing { t!("bot.keep") } else { t!("bot.remove") }.to_string()).on_click(cx.listener(move |this, _, _, cx| {
                             let skills = &mut this.co.bot.draft.edit.skills;
                             if !skills.remove(&name) {
                                 skills.insert(name.clone());
@@ -1197,33 +1231,33 @@ impl Shell {
                     .when(removing, |this| this.opacity(0.5))
                     .child(div().flex_1().min_w_0().text_xs().font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).truncate().child(name.clone()))
                     .child(cell(130.0).flex().items_center().gap_2().text_sm().child(dot(level_color(*level, theme))).child(div().truncate().child(from)))
-                    .child(cell(90.0).text_xs().text_color(theme.muted_foreground).truncate().child(if removing { "Removed on save".to_string() } else { source.clone() }))
-                    .child(cell(64.0).text_xs().text_color(theme.muted_foreground).truncate().child(*how))
+                    .child(cell(90.0).text_xs().text_color(theme.muted_foreground).truncate().child(if removing { t!("bot.removed_on_save").into_owned() } else { source.clone() }))
+                    .child(cell(64.0).text_xs().text_color(theme.muted_foreground).truncate().child(how.clone()))
                     .child(cell(56.0).flex().justify_end().children(toggle))
                     .into_any_element()
             })
             .collect();
         let count = skill_rows.len();
         let skills = boxed(
-            titled("Skills", Some(format!("{count} in use")), theme),
+            titled(t!("bot.skills").to_string(), Some(t!("bot.in_use", count = count).into_owned()), theme),
             Some(probed(
                 "worker-add-skill",
-                outline("worker-add-skill", "Add skill").on_click(cx.listener(move |this, _, window, cx| {
+                outline("worker-add-skill", t!("bot.add_skill").to_string()).on_click(cx.listener(move |this, _, window, cx| {
                     this.open_skills_sheet_adding(sheet_id.clone(), window, cx)
                 })),
             )),
             div()
                 .flex()
                 .flex_col()
-                .child(header_row(&[("Skill", None), ("From", Some(130.0)), ("Source", Some(90.0)), ("", Some(64.0)), (" ", Some(56.0))], &[], theme))
-                .child(if skill_rows.is_empty() { div().p_4().child(quiet("No skills yet.", theme)) } else { rows(skill_rows, theme) }),
+                .child(header_row(&[(&t!("bot.col_skill"), None), (&t!("bot.col_from"), Some(130.0)), (&t!("bot.col_source"), Some(90.0)), ("", Some(64.0)), (" ", Some(56.0))], &[], theme))
+                .child(if skill_rows.is_empty() { div().p_4().child(quiet(&t!("bot.no_skills"), theme)) } else { rows(skill_rows, theme) }),
             theme,
         );
         let left = div()
             .flex()
             .flex_col()
             .gap_4()
-            .when(!clashes.is_empty(), |this| this.child(boxed(titled("Edits to merge", None, theme), None, rows(clashes, theme), theme)))
+            .when(!clashes.is_empty(), |this| this.child(boxed(titled(t!("bot.edits_to_merge").to_string(), None, theme), None, rows(clashes, theme), theme)))
             .child(memory);
         // Even halves, so skill names keep their width.
         div()
@@ -1245,14 +1279,14 @@ impl Shell {
         };
         let cancel = probed(
             "worker-note-cancel",
-            link("worker-note-cancel", "Cancel").on_click(cx.listener(|this, _, _, cx| {
+            link("worker-note-cancel", t!("common.cancel").to_string()).on_click(cx.listener(|this, _, _, cx| {
                 this.co.bot.note = None;
                 cx.notify();
             })),
         );
         let here = match edit.level {
-            Level::Company => format!("{} · company memory · empty removes it", company.name),
-            _ => format!("{} · bot memory · empty removes it", fox.name),
+            Level::Company => t!("bot.here_company", name = company.name).into_owned(),
+            _ => t!("bot.here_bot", name = fox.name).into_owned(),
         };
         div()
             .m_3()
@@ -1273,8 +1307,8 @@ impl Shell {
                     .flex_wrap()
                     .items_center()
                     .gap_2()
-                    .child(place("worker-note-share", format!("Share with {}", company.name), Level::Company, true, cx))
-                    .child(place("worker-note-keep", format!("Keep it {}’s", fox.name), Level::Fox, false, cx))
+                    .child(place("worker-note-share", t!("bot.share_with", name = company.name).into_owned(), Level::Company, true, cx))
+                    .child(place("worker-note-keep", t!("bot.keep_its", name = fox.name).into_owned(), Level::Fox, false, cx))
                     .child(cancel),
             )
             .into_any_element()
@@ -1287,8 +1321,8 @@ impl Shell {
         let what_for = |connector: &Connector| {
             let about = worker::entry(&connector.catalog).map(|entry| entry.description.clone()).unwrap_or_default();
             match (about.is_empty(), connector.asks_before_writes) {
-                (false, true) => format!("{about} · asks before writes"),
-                (true, true) => "Asks before writes".into(),
+                (false, true) => format!("{about}{}", t!("bot.asks_writes")),
+                (true, true) => t!("bot.asks_writes_plain").into_owned(),
                 (false, false) => about,
                 (true, false) => String::new(),
             }
@@ -1312,7 +1346,7 @@ impl Shell {
                     .border_color(theme.border)
                     .text_xs()
                     .cursor_pointer()
-                    .child(div().flex_1().child(ACCESS_LEVELS.iter().find(|(key, _)| *key == level).map_or("Read and write", |(_, label)| *label)))
+                    .child(div().flex_1().child(access_label(ACCESS_LEVELS.iter().find(|key| **key == level).copied().unwrap_or("write"))))
                     .child(icon(CHEVRON_DOWN).size(px(10.0)).text_color(theme.muted_foreground));
                 let id = connector.id.clone();
                 let mut menu = DropdownMenu::new(("worker-access-menu", ix), open)
@@ -1326,9 +1360,9 @@ impl Shell {
                             cx.notify();
                         }
                     }));
-                for (key, label) in ACCESS_LEVELS {
+                for key in ACCESS_LEVELS {
                     let id = id.clone();
-                    menu = menu.item(MenuItem::new(label).checked(level == key).on_select(cx.listener(move |this, _, _, cx| {
+                    menu = menu.item(MenuItem::new(access_label(key)).checked(level == key).on_select(cx.listener(move |this, _, _, cx| {
                         this.co.bot.access_open = None;
                         let access = &mut this.co.bot.draft.edit.access;
                         if key == "write" {
@@ -1339,7 +1373,7 @@ impl Shell {
                         cx.notify();
                     })));
                 }
-                menu = menu.item(MenuItem::new("Remove access").on_select(cx.listener(move |this, _, _, cx| {
+                menu = menu.item(MenuItem::new(t!("bot.remove_access").to_string()).on_select(cx.listener(move |this, _, _, cx| {
                     this.co.bot.access_open = None;
                     this.co.bot.draft.edit.connectors.remove(&id);
                     cx.notify();
@@ -1366,9 +1400,9 @@ impl Shell {
                         cell(LAST_USED_W).flex().flex_col().text_xs().text_color(theme.muted_foreground).map(|this| {
                             match used.by_connector.get(&connector.id) {
                                 Some((count, last)) => this.child(div().text_color(theme.foreground).child(when(*last, now))).when(*count > 0, |this| {
-                                    this.child(if *count == 1 { "1 use this month".to_string() } else { format!("{count} uses this month") })
+                                    this.child(crate::i18n::count(*count, "bot.uses"))
                                 }),
-                                None => this.child("Not used yet"),
+                                None => this.child(t!("bot.not_used").to_string()),
                             }
                         }),
                     )
@@ -1398,7 +1432,7 @@ impl Shell {
                     )
                     .child(probed(
                         format!("worker-give-{ix}"),
-                        outline(("worker-give", ix), "Give access").on_click(cx.listener(move |this, _, _, cx| {
+                        outline(("worker-give", ix), t!("bot.give_access").to_string()).on_click(cx.listener(move |this, _, _, cx| {
                             this.co.bot.draft.edit.connectors.insert(id.clone());
                             cx.notify();
                         })),
@@ -1408,14 +1442,14 @@ impl Shell {
             .collect();
         let company_link: AnyElement = probed(
             "worker-company-connectors",
-            link("worker-company-connectors", "Company connectors").on_click(cx.listener(|this, _, _, cx| this.go(Page::Connectors, cx))),
+            link("worker-company-connectors", t!("bot.company_connectors").to_string()).on_click(cx.listener(|this, _, _, cx| this.go(Page::Connectors, cx))),
         );
         let can_use = boxed(
-            titled(format!("{} can use", fox.name), Some(format!("{} of {} company connectors", have.len(), data.connectors.len())), theme),
+            titled(t!("bot.can_use", name = fox.name).to_string(), Some(t!("bot.of_connectors", have = have.len(), all = data.connectors.len()).into_owned()), theme),
             Some(company_link),
             if rows_have.is_empty() {
                 div().p_4().child(quiet(
-                    if data.connectors.is_empty() { "The company has no connectors yet." } else { "No connectors yet." },
+                    &if data.connectors.is_empty() { t!("bot.no_company_connectors") } else { t!("bot.no_connectors") },
                     theme,
                 ))
             } else {
@@ -1423,8 +1457,14 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .child(header_row(
-                        &[("", Some(28.0)), ("Connector", None), ("What for", None), ("Access", Some(150.0)), ("Last used", Some(LAST_USED_W))],
-                        &["Connector", "What for"],
+                        &[
+                            ("", Some(28.0)),
+                            (&t!("bot.col_connector"), None),
+                            (&t!("bot.col_what_for"), None),
+                            (&t!("bot.col_access"), Some(150.0)),
+                            (&t!("bot.col_last_used"), Some(LAST_USED_W)),
+                        ],
+                        &[&t!("bot.col_connector"), &t!("bot.col_what_for")],
                         theme,
                     ))
                     .child(rows(rows_have, theme))
@@ -1442,7 +1482,7 @@ impl Shell {
                 .child(div().flex_1().min_w_0().child(probed("worker-mcp-target", self.ws.mcp_target.clone())))
                 .child(probed(
                     "worker-mcp-save",
-                    Button::new("worker-mcp-save", "Add").size(ButtonSize::Sm).on_click(cx.listener(|this, _, _, cx| this.ws_add_mcp(cx))),
+                    Button::new("worker-mcp-save", t!("bot.add").to_string()).size(ButtonSize::Sm).on_click(cx.listener(|this, _, _, cx| this.ws_add_mcp(cx))),
                 ))
                 .into_any_element()
         } else {
@@ -1450,7 +1490,7 @@ impl Shell {
                 .p_4()
                 .child(probed(
                     "worker-mcp-custom",
-                    outline("worker-mcp-custom", "Add a custom MCP server…").on_click(cx.listener(|this, _, window, cx| {
+                    outline("worker-mcp-custom", t!("bot.add_mcp").to_string()).on_click(cx.listener(|this, _, window, cx| {
                         this.ws.adding = true;
                         window.focus(&this.ws.mcp_name.focus_handle(cx), cx);
                         cx.notify();
@@ -1463,8 +1503,8 @@ impl Shell {
             .flex_col()
             .gap_4()
             .child(can_use)
-            .when(!rows_missing.is_empty(), |this| this.child(boxed(titled("No access", None, theme), None, rows(rows_missing, theme), theme)))
-            .child(boxed(titled("Your own server", Some("Started with each of its sessions".into()), theme), None, custom, theme));
+            .when(!rows_missing.is_empty(), |this| this.child(boxed(titled(t!("bot.no_access").to_string(), None, theme), None, rows(rows_missing, theme), theme)))
+            .child(boxed(titled(t!("bot.own_server").to_string(), Some(t!("bot.own_server_note").into_owned()), theme), None, custom, theme));
         // The latest calls it made through them, from its runs' transcripts.
         let recent: Vec<AnyElement> = used
             .recent
@@ -1478,14 +1518,14 @@ impl Shell {
                     .px_4()
                     .py_2p5()
                     .child(div().text_sm().truncate().child(tool_words(tool, target.as_deref())))
-                    .child(div().text_xs().text_color(theme.muted_foreground).truncate().child(format!("{name} · {}", loomfox_core::time::ago(*at, now))))
+                    .child(div().text_xs().text_color(theme.muted_foreground).truncate().child(format!("{name} · {}", crate::i18n::ago(*at, now))))
                     .into_any_element()
             })
             .collect();
         let recent = boxed(
-            titled("Recent use", None, theme),
+            titled(t!("bot.recent_use").to_string(), None, theme),
             None,
-            if recent.is_empty() { div().p_4().child(quiet("Nothing yet. Its runs' calls to these show here.", theme)) } else { rows(recent, theme) },
+            if recent.is_empty() { div().p_4().child(quiet(&t!("bot.no_recent"), theme)) } else { rows(recent, theme) },
             theme,
         );
         columns_at(left, recent, 300.0)
@@ -1505,9 +1545,9 @@ impl Shell {
         let done = |task: &TaskRow| matches!(task.status, TaskStatus::Done | TaskStatus::Discarded);
         let open_count = tasks.iter().filter(|(_, task)| !done(task)).count();
         let filter = self.co.bot.tasks;
-        let chip = |filter_to: TaskFilter, label: &'static str, n: usize, cx: &mut Context<Self>| {
+        let chip = |filter_to: TaskFilter, slug: &'static str, label: String, n: usize, cx: &mut Context<Self>| {
             probed(
-                format!("worker-tasks-{}", label.to_lowercase()),
+                format!("worker-tasks-{slug}"),
                 choice(("worker-tasks", filter_to as usize), format!("{label}  {n}"), filter == filter_to, theme).on_click(cx.listener(
                     move |this, _, _, cx| {
                         this.co.bot.tasks = filter_to;
@@ -1521,16 +1561,16 @@ impl Shell {
             .flex()
             .items_center()
             .gap_2()
-            .child(chip(TaskFilter::Open, "Open", open_count, cx))
-            .child(chip(TaskFilter::Done, "Done", tasks.len() - open_count, cx))
-            .child(chip(TaskFilter::All, "All", tasks.len(), cx))
+            .child(chip(TaskFilter::Open, "open", t!("bot.f_open").into_owned(), open_count, cx))
+            .child(chip(TaskFilter::Done, "done", t!("bot.f_done").into_owned(), tasks.len() - open_count, cx))
+            .child(chip(TaskFilter::All, "all", t!("bot.f_all").into_owned(), tasks.len(), cx))
             .child(div().flex_1())
             .child(probed(
                 "worker-tasks-assign",
                 // The board's white primary pill, as the header's.
                 chalk_button(
                     "worker-tasks-assign",
-                    "Assign task",
+                    t!("bot.assign_task").to_string(),
                     cx.listener(move |this, _, window, cx| {
                         if !pending {
                             this.new_task_for(Some(assign_id.clone()), window, cx);
@@ -1540,7 +1580,10 @@ impl Shell {
                 .h(px(28.0))
                 .when(pending, |this| this.opacity(0.5).cursor_default()),
             ));
-        let reviewer = if manager_name(company, fox) == "You" { "your".to_string() } else { format!("{}’s", manager_name(company, fox)) };
+        let reviewer = match manager_name(company, fox).as_str() {
+            "You" => t!("bot.your").into_owned(),
+            name => t!("common.possessive", name = name).into_owned(),
+        };
         let mut shown: Vec<(&WorktreeRow, &TaskRow, Option<&RunView>, TaskState)> = tasks
             .iter()
             .filter(|(_, task)| match filter {
@@ -1579,7 +1622,7 @@ impl Shell {
                         let (project, key) = (project_id.clone(), task.key.clone());
                         Some(probed(
                             format!("worker-task-act-{ix}"),
-                            outline(("worker-task-act", ix), "Review").on_click(cx.listener(move |this, _, window, cx| {
+                            outline(("worker-task-act", ix), t!("needs.review").to_string()).on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
                                 this.open_task_page(&project, &key, window, cx)
                             })),
@@ -1619,10 +1662,10 @@ impl Shell {
         let list = table_card(
             if table.is_empty() {
                 div().p_4().child(quiet(
-                    match filter {
-                        TaskFilter::Open => "No open tasks.",
-                        TaskFilter::Done => "Nothing done yet.",
-                        TaskFilter::All => "No tasks yet.",
+                    &match filter {
+                        TaskFilter::Open => t!("bot.no_open"),
+                        TaskFilter::Done => t!("bot.nothing_done"),
+                        TaskFilter::All => t!("bot.no_tasks"),
                     },
                     theme,
                 ))
@@ -1631,8 +1674,15 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .child(header_row(
-                        &[("Task", Some(64.0)), ("", None), ("State", Some(STATE_W)), ("Project", Some(120.0)), ("Branch", Some(200.0)), ("", Some(112.0))],
-                        &["Project", "Branch"],
+                        &[
+                            (&t!("bot.col_task"), Some(64.0)),
+                            ("", None),
+                            (&t!("bot.col_state"), Some(STATE_W)),
+                            (&t!("bot.col_project"), Some(120.0)),
+                            (&t!("bot.col_branch"), Some(200.0)),
+                            ("", Some(112.0)),
+                        ],
+                        &[&t!("bot.col_project"), &t!("bot.col_branch")],
                         theme,
                     ))
                     .child(rows(table, theme))
@@ -1673,16 +1723,16 @@ impl Shell {
             let session = &run.session;
             let live = company.home.runs.iter().find(|live| live.file == session.file);
             let (glyph, word): (Glyph, String) = match live {
-                Some(live) => (Glyph::of(&live.state), live.state.face(now).label),
+                Some(live) => (Glyph::of(&live.state), crate::i18n::state_line(&live.state, now)),
                 None => crate::shell::molecules::task_state::run_outcome(session),
             };
             let found = session.task.as_ref().and_then(|key| titles.get(&(session.project.clone(), key.clone())));
             // Its title, and what follows it muted: the task's id, or the project of a chat.
             let task: (String, Option<String>) = match (&session.task, found) {
                 (Some(_), Some((id, title))) => (title.clone(), id.clone()),
-                (Some(key), None) => (format!("Task {key}"), None),
+                (Some(key), None) => (t!("bot.task_key", key = key).into_owned(), None),
                 // A run in a channel's own folder has no project to name.
-                (None, _) => ("Chat".to_string(), Some(session.project.clone()).filter(|project| !project.is_empty())),
+                (None, _) => (t!("bot.chat").into_owned(), Some(session.project.clone()).filter(|project| !project.is_empty())),
             };
             let end = if live.is_some_and(|live| live.reachable) { now } else { session.last };
             (glyph, word, task, end.saturating_sub(session.started), live.is_some_and(|live| live.running(now)))
@@ -1753,23 +1803,31 @@ impl Shell {
             })
             .collect();
         let total = data.runs.len();
-        let mut columns: Vec<(&'static str, Option<f32>)> = Vec::new();
+        let col = |key: &str| t!(key).into_owned();
+        let mut columns: Vec<(String, Option<f32>)> = Vec::new();
         if numbered {
-            columns.push(("Run", Some(48.0)));
+            columns.push((col("bot.col_run"), Some(48.0)));
         }
-        columns.push(("Task", None));
+        columns.push((col("bot.col_task"), None));
         if any_flow {
-            columns.push(("Workflow", Some(160.0)));
+            columns.push((col("bot.col_workflow"), Some(160.0)));
         }
-        columns.extend([("Status", Some(200.0)), ("Took", Some(72.0)), ("Cost", Some(64.0)), ("Started", Some(96.0))]);
+        columns.extend([
+            (col("bot.col_status"), Some(200.0)),
+            (col("bot.col_took"), Some(72.0)),
+            (col("bot.col_cost"), Some(64.0)),
+            (col("bot.col_started"), Some(96.0)),
+        ]);
+        let columns: Vec<(&str, Option<f32>)> = columns.iter().map(|(name, width)| (name.as_str(), *width)).collect();
+        let (workflow_col, status_col) = (col("bot.col_workflow"), col("bot.col_status"));
         let list = table_card(
             if table.is_empty() {
-                div().p_4().child(quiet("No runs yet.", theme))
+                div().p_4().child(quiet(&t!("bot.no_runs"), theme))
             } else {
                 div()
                     .flex()
                     .flex_col()
-                    .child(header_row(&columns, &["Workflow", "Status"], theme))
+                    .child(header_row(&columns, &[&workflow_col, &status_col], theme))
                     .child(rows(table, theme))
                     .when(total > SHOWN, |this| {
                         this.child(
@@ -1780,7 +1838,7 @@ impl Shell {
                                 .border_color(theme.border)
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
-                                .child(format!("The latest {SHOWN} of {total} runs")),
+                                .child(t!("bot.latest_runs", shown = SHOWN, total = total).to_string()),
                         )
                     })
             },
@@ -1791,15 +1849,15 @@ impl Shell {
         let (glyph, word, task, took_secs, running) = face(run);
         let flow = flows[picked].as_ref();
         let live = company.home.runs.iter().find(|live| live.file == session.file).filter(|_| running).cloned();
-        let number = data.run_numbers.get(&session.file).map(|n| format!("Run #{n} · ")).unwrap_or_default();
+        let number = data.run_numbers.get(&session.file).map(|n| t!("bot.run_n", n = n).into_owned()).unwrap_or_default();
         let by = match flow {
-            Some(flow) if flow.run.slot.is_some() => format!(" · by schedule, {}", flow.label()),
+            Some(flow) if flow.run.slot.is_some() => t!("bot.by_schedule", flow = flow.label()).into_owned(),
             Some(flow) => format!(" · {}", flow.label()),
             None => String::new(),
         };
-        let mut facts = vec![format!("took {}", took(took_secs)), run.usd.map(cents).unwrap_or_else(|| "no cost recorded".into())];
+        let mut facts = vec![t!("bot.took", took = took(took_secs)).into_owned(), run.usd.map(cents).unwrap_or_else(|| t!("bot.no_cost").into_owned())];
         if let (Some(input), Some(output)) = (run.input, run.output) {
-            facts.push(format!("{} tokens in · {} out", tokens(input + run.cached.unwrap_or(0)), tokens(output)));
+            facts.push(t!("bot.tokens_in_out", input = tokens(input + run.cached.unwrap_or(0)), out = tokens(output)).into_owned());
         }
         // What it did: the last thing its agent said, and what its workflow step handed on.
         // A bare hook event name ("SessionStart") says nothing, so only sentences show.
@@ -1832,8 +1890,8 @@ impl Shell {
                     .max();
                 let allowed = company.profile(&fox_id).is_some_and(|fox| fox.trust_folders) || since.is_some();
                 allowed.then(|| match since {
-                    Some(at) => format!("Allowed since {}; {name} can work here now.", crate::shell::pages::approval_detail::clock(at, now)),
-                    None => format!("Allowed; {name} can work here now."),
+                    Some(at) => t!("bot.allowed_since", at = crate::shell::pages::approval_detail::clock(at, now), name = name).into_owned(),
+                    None => t!("bot.allowed", name = name).into_owned(),
                 })
             })
             .flatten();
@@ -1854,7 +1912,7 @@ impl Shell {
                 let company_path = company_path.clone();
                 this.child(probed(
                     "worker-run-allow",
-                    Button::new("worker-run-allow", "Allow folder").on_click(cx.listener(move |this, _, _, cx| {
+                    Button::new("worker-run-allow", t!("bot.allow_folder").to_string()).on_click(cx.listener(move |this, _, _, cx| {
                         this.decide_in(company_path.clone(), n, loomfox_core::approval::Status::Approved, None, cx)
                     })),
                 ))
@@ -1862,13 +1920,13 @@ impl Shell {
             .when(unexplained, |this| {
                 this.child(probed(
                     "worker-run-log",
-                    outline("worker-run-log", "Open session log").on_click(move |_, _, cx| cx.reveal_path(&log)),
+                    outline("worker-run-log", t!("bot.open_log").to_string()).on_click(move |_, _, cx| cx.reveal_path(&log)),
                 ))
             })
             .when_some(workflow, |this, workflow| {
                 this.child(probed(
                     "worker-run-workflow",
-                    outline("worker-run-workflow", "Open workflow").on_click(cx.listener(move |this, _, window, cx| {
+                    outline("worker-run-workflow", t!("bot.open_workflow").to_string()).on_click(cx.listener(move |this, _, window, cx| {
                         this.wf_open(workflow.clone(), window, cx)
                     })),
                 ))
@@ -1876,7 +1934,7 @@ impl Shell {
             .map(|this| match task_link {
                 Some((project, key)) => this.child(probed(
                     "worker-run-task",
-                    outline("worker-run-task", "Open task").on_click(cx.listener(move |this, _, window, cx| {
+                    outline("worker-run-task", t!("bot.open_task").to_string()).on_click(cx.listener(move |this, _, window, cx| {
                         this.open_task_page(&project, &key, window, cx)
                     })),
                 )),
@@ -1885,7 +1943,7 @@ impl Shell {
                     let project = session.project.clone();
                     this.child(probed(
                         "worker-run-project",
-                        outline("worker-run-project", "Open project")
+                        outline("worker-run-project", t!("bot.open_project").to_string())
                             .on_click(cx.listener(move |this, _, _, cx| this.open_project_page(&project, cx))),
                     ))
                 },
@@ -1895,7 +1953,7 @@ impl Shell {
                 // The same Stop as Home's: it asks first, then ends the session.
                 this.child(probed(
                     "worker-run-stop",
-                    outline("worker-run-stop", "Stop run").on_click(cx.listener(move |this, _, _, cx| {
+                    outline("worker-run-stop", t!("bot.stop_run").to_string()).on_click(cx.listener(move |this, _, _, cx| {
                         this.co.stop = Some(live.clone());
                         cx.notify();
                     })),
@@ -1911,11 +1969,9 @@ impl Shell {
                     (title, Some(more)) => format!("{title} · {more}"),
                     (title, None) => title,
                 }))
-                .child(div().text_xs().text_color(theme.muted_foreground).truncate().child(format!(
-                    "{number}started {} · {}{by}",
-                    when(session.started, now),
-                    self.agent_label(&session.agent)
-                ))),
+                .child(div().text_xs().text_color(theme.muted_foreground).truncate().child(
+                    t!("bot.run_meta", number = number, when = when(session.started, now), agent = self.agent_label(&session.agent), by = by).to_string(),
+                )),
             Some(crate::shell::molecules::task_state::glyph_badge(glyph, word, "worker-run-card", theme, cx)),
             div()
                 .p_4()
@@ -1927,7 +1983,7 @@ impl Shell {
                 .when_some(said, |this, said| this.child(crate::shell::templates::companies::probed_wide("worker-run-said", div().text_sm().child(said))))
                 .when_some(allowed_line, |this, line| this.child(div().text_sm().text_color(theme.muted_foreground).child(line)))
                 .when_some(handed, |this, handed| {
-                    this.child(div().text_sm().text_color(theme.muted_foreground).child(format!("Handed on: {handed}")))
+                    this.child(div().text_sm().text_color(theme.muted_foreground).child(t!("bot.handed_on", handed = handed).to_string()))
                 })
                 .child(actions),
             theme,
@@ -1940,33 +1996,35 @@ impl Shell {
     /// The step this run is stays lit.
     fn run_steps(&self, company: &CompanyView, flow: &FromWorkflow, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let who = |step: &loomfox_core::workflow::Step| match &step.who {
-            loomfox_core::workflow::Who::You => "You".to_string(),
-            who => who
-                .workers()
-                .iter()
-                .map(|id| company.profile(id).map(|fox| fox.name.clone()).unwrap_or_else(|| (*id).to_string()))
-                .collect::<Vec<_>>()
-                .join(" or "),
+            loomfox_core::workflow::Who::You => t!("common.you").into_owned(),
+            who => {
+                let names: Vec<String> =
+                    who.workers().iter().map(|id| company.profile(id).map(|fox| fox.name.clone()).unwrap_or_else(|| (*id).to_string())).collect();
+                match names.split_last() {
+                    Some((last, rest)) if !rest.is_empty() => t!("bot.or_list", rest = rest.join(", "), last = last).into_owned(),
+                    _ => names.concat(),
+                }
+            },
         };
         let last = flow.workflow.steps.len().saturating_sub(1);
         let cards = flow.workflow.steps.iter().enumerate().map(|(ix, step)| {
             let taken = flow.run.steps.iter().rev().find(|taken| taken.step == ix);
             let (glyph, word) = match taken {
                 Some(taken) => match taken.ended.as_deref().and_then(loomfox_core::time::parse_rfc3339) {
-                    Some(at) => (Glyph::Done, format!("Done {}", loomfox_core::time::local(at).hm)),
+                    Some(at) => (Glyph::Done, t!("bot.step_done", hm = loomfox_core::time::local(at).hm).into_owned()),
                     None => match flow.run.status {
-                        workflow_run::Status::Running => (Glyph::Working, "Working".to_string()),
-                        workflow_run::Status::WaitingYou => (Glyph::NeedsYou, "Needs you".to_string()),
-                        workflow_run::Status::Paused => (Glyph::Paused, "Paused".to_string()),
-                        workflow_run::Status::Stopped => (Glyph::Stopped, "Stopped".to_string()),
-                        workflow_run::Status::Failed => (Glyph::Failed, "Failed".to_string()),
-                        workflow_run::Status::Done => (Glyph::Done, "Done".to_string()),
+                        workflow_run::Status::Running => (Glyph::Working, Glyph::Working.label().to_string()),
+                        workflow_run::Status::WaitingYou => (Glyph::NeedsYou, Glyph::NeedsYou.label().to_string()),
+                        workflow_run::Status::Paused => (Glyph::Paused, Glyph::Paused.label().to_string()),
+                        workflow_run::Status::Stopped => (Glyph::Stopped, Glyph::Stopped.label().to_string()),
+                        workflow_run::Status::Failed => (Glyph::Failed, Glyph::Failed.label().to_string()),
+                        workflow_run::Status::Done => (Glyph::Done, Glyph::Done.label().to_string()),
                     },
                 },
-                None if flow.run.status.finished() => (Glyph::Queued, "Not taken".to_string()),
+                None if flow.run.status.finished() => (Glyph::Queued, t!("bot.not_taken").into_owned()),
                 None => (Glyph::Queued, match ix.checked_sub(1).and_then(|before| flow.workflow.steps.get(before)) {
-                    Some(before) => format!("Waits for {}", who(before)),
-                    None => "Waiting".to_string(),
+                    Some(before) => t!("bot.waits_for", who = who(before)).into_owned(),
+                    None => t!("bot.waiting").into_owned(),
                 }),
             };
             let this_one = ix == flow.step.step;
@@ -2006,7 +2064,7 @@ impl Shell {
             .by_task
             .iter()
             .map(|spend| match &spend.task {
-                None => (String::new(), "Chat and memory upkeep".to_string(), spend.usd, None),
+                None => (String::new(), t!("bot.chat_upkeep").into_owned(), spend.usd, None),
                 Some(key) => {
                     let found = company
                         .task_rows()
@@ -2022,7 +2080,7 @@ impl Shell {
                             let state = crate::shell::organisms::home_work::task_state(company, task, row.fox.as_deref(), run, now);
                             (task.id.clone().unwrap_or_else(|| key.clone()), task.title.clone(), spend.usd, Some(state))
                         },
-                        None => (key.clone(), format!("{} task {key}", spend.project), spend.usd, None),
+                        None => (key.clone(), t!("bot.project_task", project = spend.project, key = key).into_owned(), spend.usd, None),
                     }
                 },
             })
@@ -2041,7 +2099,7 @@ impl Shell {
         let today_usd = costs.by_day.get(day - 1).copied().unwrap_or(0.0);
         let shown = &costs.by_day[..day.min(costs.by_day.len())];
         let most = shown.iter().copied().fold(0.0_f64, f64::max);
-        let month_word = MONTHS[shown_month.get(5..7).and_then(|m| m.parse::<usize>().ok()).unwrap_or(1).clamp(1, 12) - 1];
+        let month_word = month_word(shown_month.get(5..7).and_then(|m| m.parse::<usize>().ok()).unwrap_or(1));
         let bars = div().h(px(120.0)).flex().items_end().gap_1().children(shown.iter().enumerate().map(|(ix, usd)| {
             let height = if most > 0.0 { (usd / most * 116.0).max(if *usd > 0.0 { 3.0 } else { 1.0 }) } else { 1.0 };
             div()
@@ -2055,14 +2113,14 @@ impl Shell {
             .justify_between()
             .text_xs()
             .text_color(theme.muted_foreground)
-            .children([1, 8, 15, 22].into_iter().filter(|d| *d < day).map(|d| div().child(format!("{month_word} {d}"))))
-            .child(div().child(if current { "Today".to_string() } else { format!("{month_word} {day}") }));
+            .children([1, 8, 15, 22].into_iter().filter(|d| *d < day).map(|d| div().child(t!("time.month_day", month = month_word, day = d).to_string())))
+            .child(div().child(if current { t!("bot.today").into_owned() } else { t!("time.month_day", month = month_word, day = day).into_owned() }));
         let summary = if current {
-            format!("spent so far · {} a day on average · {} today", cents(costs.usd / day as f64), cents(today_usd))
+            t!("bot.spent_so_far", avg = cents(costs.usd / day as f64), today = cents(today_usd)).into_owned()
         } else {
-            format!("spent · {} a day on average", cents(costs.usd / day as f64))
+            t!("bot.spent_avg", avg = cents(costs.usd / day as f64)).into_owned()
         };
-        let nothing = if current { "Nothing spent this month." } else { "Nothing spent that month." };
+        let nothing = if current { t!("bot.nothing_this_month") } else { t!("bot.nothing_that_month") };
         let month = boxed(
             titled(month_name(shown_month), None, theme),
             Some(self.bot_month_picker(company, &data.month, shown_month, theme, cx)),
@@ -2083,7 +2141,7 @@ impl Shell {
                 .child(crate::shell::templates::companies::probed_wide("worker-costs-chart", bars))
                 .child(axis)
                 .when(costs.unpriced, |this| {
-                    this.child(div().text_xs().text_color(theme.muted_foreground).child("Some usage is of a model with no price, so it isn't counted."))
+                    this.child(div().text_xs().text_color(theme.muted_foreground).child(t!("bot.unpriced").to_string()))
                 }),
             theme,
         );
@@ -2093,7 +2151,7 @@ impl Shell {
             .iter()
             .enumerate()
             .map(|(ix, spend)| {
-                let name = if spend.agent.is_empty() { "Unknown agent".to_string() } else { self.agent_label(&spend.agent) };
+                let name = if spend.agent.is_empty() { t!("bot.unknown_agent").into_owned() } else { self.agent_label(&spend.agent) };
                 let models = spend
                     .models
                     .iter()
@@ -2101,7 +2159,11 @@ impl Shell {
                     .map(|model| model_name(model))
                     .collect::<Vec<_>>()
                     .join(", ");
-                let line = if models.is_empty() { format!("{} tokens", tokens(spend.tokens)) } else { format!("{} tokens · {models}", tokens(spend.tokens)) };
+                let line = if models.is_empty() {
+                    t!("bot.tokens", n = tokens(spend.tokens)).into_owned()
+                } else {
+                    t!("bot.tokens_models", n = tokens(spend.tokens), models = models).into_owned()
+                };
                 div()
                     .flex()
                     .items_center()
@@ -2123,9 +2185,9 @@ impl Shell {
             })
             .collect();
         let by_tool = boxed(
-            titled("By tool", None, theme),
+            titled(t!("bot.by_tool").to_string(), None, theme),
             None,
-            if tools.is_empty() { div().p_4().child(quiet(nothing, theme)) } else { rows(tools, theme) },
+            if tools.is_empty() { div().p_4().child(quiet(&nothing, theme)) } else { rows(tools, theme) },
             theme,
         );
         let lines = Self::cost_rows(company, costs, now);
@@ -2166,7 +2228,7 @@ impl Shell {
             let start = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| company.path.clone());
             probed(
                 "worker-costs-export",
-                link("worker-costs-export", "Export CSV").on_click(cx.listener(move |this, _, _, cx| {
+                link("worker-costs-export", t!("bot.export_csv").to_string()).on_click(cx.listener(move |this, _, _, cx| {
                     let chosen = cx.prompt_for_new_path(&start, Some(&name));
                     let text = text.clone();
                     cx.spawn(async move |this, cx| {
@@ -2174,7 +2236,7 @@ impl Shell {
                         let result = std::fs::write(&path, text).map_err(|error| format!("{}: {error}", path.display()));
                         this.update(cx, |this, cx| {
                             match result {
-                                Ok(()) => this.co.bot.notice = Some(format!("Saved {}.", crate::shell::display_path(&path))),
+                                Ok(()) => this.co.bot.notice = Some(t!("bot.saved_file", path = crate::shell::display_path(&path)).into_owned()),
                                 Err(error) => this.co.error = Some(error),
                             }
                             cx.notify();
@@ -2187,12 +2249,12 @@ impl Shell {
             )
         });
         let by_task = boxed(
-            titled("By task", None, theme),
+            titled(t!("bot.by_task").to_string(), None, theme),
             export,
             div()
                 .flex()
                 .flex_col()
-                .child(if task_rows.is_empty() { div().p_4().child(quiet(nothing, theme)) } else { rows(task_rows, theme) })
+                .child(if task_rows.is_empty() { div().p_4().child(quiet(&nothing, theme)) } else { rows(task_rows, theme) })
                 .child(
                     div()
                         .flex()
@@ -2202,7 +2264,7 @@ impl Shell {
                         .border_t_1()
                         .border_color(theme.border)
                         .text_sm()
-                        .child(div().flex_1().text_color(theme.muted_foreground).child("Total"))
+                        .child(div().flex_1().text_color(theme.muted_foreground).child(t!("bot.total").to_string()))
                         .child(div().font_weight(FontWeight::SEMIBOLD).child(cents(costs.usd))),
                 ),
             theme,
@@ -2217,7 +2279,11 @@ impl Shell {
             months.insert(0, this_month.to_string());
         }
         let label = |month: &str| {
-            if month == this_month { "This month".to_string() } else { format!("{} {}", month_name(month), month.get(..4).unwrap_or_default()) }
+            if month == this_month {
+                t!("bot.this_month").into_owned()
+            } else {
+                t!("bot.month_year", month = month_name(month), year = month.get(..4).unwrap_or_default()).into_owned()
+            }
         };
         let chip = div()
             .flex()
@@ -2259,33 +2325,37 @@ impl Shell {
         let today = loomfox_core::time::civil(now).0;
         let day = today.get(8..10).and_then(|d| d.parse::<u32>().ok()).unwrap_or(1);
         let days = usage::days_in_month(&data.month) as u32;
-        let next_month = {
-            let n = data.month.get(5..7).and_then(|m| m.parse::<usize>().ok()).unwrap_or(1);
-            MONTHS[n % 12]
-        };
+        let next_month = next_month_word(&data.month);
         let summary: Div = match fox.budget {
             Some(budget) => {
                 let limit = budget.limit as f64 / 100.0;
                 let (status, color) = if budget.over() {
-                    ("Out of budget".to_string(), brand::failed())
+                    (t!("bot.out_of_budget").into_owned(), brand::failed())
                 } else if budget.warns() {
-                    (format!("Past the {}% alert", budget.soft_pct), brand::fox_orange())
+                    (t!("bot.past_alert", pct = budget.soft_pct).into_owned(), brand::fox_orange())
                 } else {
-                    (format!("Under the {}% alert", budget.soft_pct), theme.muted_foreground)
+                    (t!("bot.under_alert", pct = budget.soft_pct).into_owned(), theme.muted_foreground)
                 };
                 let alert_line = data
                     .alert
-                    .map(|secs| format!("Alert sent {} at {}%", short_date(&loomfox_core::time::local(secs).date), budget.soft_pct))
-                    .unwrap_or_else(|| format!("Alerts at {} ({}%)", cents(limit * budget.soft_pct as f64 / 100.0), budget.soft_pct));
+                    .map(|secs| t!("bot.alert_sent", date = short_date(&loomfox_core::time::local(secs).date), pct = budget.soft_pct).into_owned())
+                    .unwrap_or_else(|| t!("bot.alerts_at", amount = cents(limit * budget.soft_pct as f64 / 100.0), pct = budget.soft_pct).into_owned());
                 let pace = match pace_day(spent, limit, day, days) {
-                    Some(_) if spent >= limit => format!("{} reached {} this month", fox.name, dollars(limit)),
-                    Some(at) => format!("At this pace {} reaches {} on {} {at}", fox.name, dollars(limit), MONTHS[data.month.get(5..7).and_then(|m| m.parse::<usize>().ok()).unwrap_or(1).clamp(1, 12) - 1]),
-                    None if spent > 0.0 => format!("At this pace {} stays under {}", fox.name, dollars(limit)),
+                    Some(_) if spent >= limit => t!("bot.reached", name = fox.name, limit = dollars(limit)).into_owned(),
+                    Some(at) => t!(
+                        "bot.pace_reaches",
+                        name = fox.name,
+                        limit = dollars(limit),
+                        month = month_word(data.month.get(5..7).and_then(|m| m.parse::<usize>().ok()).unwrap_or(1)),
+                        day = at
+                    )
+                    .into_owned(),
+                    None if spent > 0.0 => t!("bot.pace_under", name = fox.name, limit = dollars(limit)).into_owned(),
                     None => String::new(),
                 };
                 let tick = budget.soft_pct.min(100) as f32 / 100.0;
                 boxed(
-                    titled(format!("{month} budget"), None, theme),
+                    titled(t!("bot.month_budget", month = month).to_string(), None, theme),
                     Some(div().text_xs().text_color(color).child(status).into_any_element()),
                     div()
                         .p_4()
@@ -2299,11 +2369,9 @@ impl Shell {
                                 .items_baseline()
                                 .gap_2()
                                 .child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).child(cents(spent)))
-                                .child(div().text_sm().text_color(theme.muted_foreground).child(format!(
-                                    "of {} · {} left · resets {next_month} 1",
-                                    cents(limit),
-                                    cents((limit - spent).max(0.0))
-                                ))),
+                                .child(div().text_sm().text_color(theme.muted_foreground).child(
+                                    t!("bot.of_left_resets", limit = cents(limit), left = cents((limit - spent).max(0.0)), month = next_month).to_string(),
+                                )),
                         )
                         .child(
                             div()
@@ -2326,7 +2394,7 @@ impl Shell {
                 )
             },
             None => boxed(
-                titled(format!("{month} budget"), None, theme),
+                titled(t!("bot.month_budget", month = month).to_string(), None, theme),
                 None,
                 div()
                     .p_4()
@@ -2339,25 +2407,25 @@ impl Shell {
                             .items_baseline()
                             .gap_2()
                             .child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).child(cents(spent)))
-                            .child(div().text_sm().text_color(theme.muted_foreground).child(format!("spent in {month}"))),
+                            .child(div().text_sm().text_color(theme.muted_foreground).child(t!("bot.spent_in", month = month).to_string())),
                     )
-                    .child(div().text_sm().text_color(theme.muted_foreground).child("No monthly budget. Set one below.")),
+                    .child(div().text_sm().text_color(theme.muted_foreground).child(t!("bot.no_budget").to_string())),
                 theme,
             ),
         };
-        let label = |text: &'static str| div().w(px(140.0)).flex_none().text_sm().text_color(theme.muted_foreground).child(text);
+        let label = |text: String| div().w(px(140.0)).flex_none().text_sm().text_color(theme.muted_foreground).child(text);
         let line = || div().flex().items_center().gap_3().px_4().py_2p5();
         let raise = fox.budget.map(|budget| usage::raise_past(budget.limit as f64 / 100.0, budget.used as f64 / 100.0));
         let raise_id = fox.id.clone();
         let monthly = line()
-            .child(label("Monthly limit"))
+            .child(label(t!("bot.monthly_limit").into_owned()))
             .child(div().w(px(120.0)).flex_none().child(probed("worker-monthly", self.ws.monthly.clone())))
-            .child(div().text_xs().text_color(theme.muted_foreground).child("USD"))
+            .child(div().text_xs().text_color(theme.muted_foreground).child(SharedString::from("USD")))
             .children(raise.map(|raise| {
                 // Raises and resumes at once, as on Needs you.
                 probed(
                     "worker-raise",
-                    link("worker-raise", format!("Raise to {}", dollars(raise))).on_click(cx.listener(move |this, _, _, cx| {
+                    link("worker-raise", t!("bot.raise_to", amount = dollars(raise)).to_string()).on_click(cx.listener(move |this, _, _, cx| {
                         this.raise_and_resume(&raise_id, raise, cx);
                         this.co.bot.data.replace(None);
                         this.rebase_bot_draft(cx);
@@ -2365,13 +2433,13 @@ impl Shell {
                 )
             }));
         let per_task = line()
-            .child(label("Per task limit"))
+            .child(label(t!("bot.per_task_limit").into_owned()))
             .child(div().w(px(120.0)).flex_none().child(probed("worker-per-task", self.ws.per_task.clone())))
-            .child(div().text_xs().text_color(theme.muted_foreground).child("USD"));
+            .child(div().text_xs().text_color(theme.muted_foreground).child(SharedString::from("USD")));
         let edit = &self.co.bot.draft.edit;
         let mut limits = vec![monthly.into_any_element(), per_task.into_any_element()];
         if let (Some(soft_pct), Some(on_limit_now)) = (edit.alert, edit.on_limit) {
-            let alert = line().child(label("Alert me at")).child(div().flex().flex_wrap().gap_2().children([50u64, 60, 70, 80, 90, 100].into_iter().map(|pct| {
+            let alert = line().child(label(t!("bot.alert_me_at").into_owned())).child(div().flex().flex_wrap().gap_2().children([50u64, 60, 70, 80, 90, 100].into_iter().map(|pct| {
                 probed(
                     format!("worker-alert-{pct}"),
                     choice(("worker-alert", pct as usize), format!("{pct}%"), soft_pct == pct, theme).on_click(cx.listener(move |this, _, _, cx| {
@@ -2380,11 +2448,11 @@ impl Shell {
                     })),
                 )
             })));
-            let stop = line().child(label("When it runs out")).child(div().flex().flex_wrap().gap_2().children(
+            let stop = line().child(label(t!("bot.when_runs_out").into_owned())).child(div().flex().flex_wrap().gap_2().children(
                 [
-                    (OnLimit::Pause, format!("Pause {} and tell me", fox.name)),
-                    (OnLimit::Ask, "Ask me first".to_string()),
-                    (OnLimit::KeepGoing, "Keep going".to_string()),
+                    (OnLimit::Pause, t!("bot.pause_tell", name = fox.name).into_owned()),
+                    (OnLimit::Ask, t!("bot.ask_first").into_owned()),
+                    (OnLimit::KeepGoing, t!("bot.keep_going").into_owned()),
                 ]
                 .into_iter()
                 .map(|(on_limit, words)| {
@@ -2401,7 +2469,7 @@ impl Shell {
             limits.push(alert.into_any_element());
             limits.push(stop.into_any_element());
         }
-        let limits = boxed(titled("Limits", None, theme), None, div().py_1().child(rows(limits, theme)), theme);
+        let limits = boxed(titled(t!("bot.limits").to_string(), None, theme), None, div().py_1().child(rows(limits, theme)), theme);
         // What it asks you before doing, in Needs you.
         let asks = div()
             .p_4()
@@ -2409,9 +2477,10 @@ impl Shell {
             .flex_wrap()
             .gap_2()
             .on_children_prepainted(|bounds, _, _| crate::probe::record_all("worker-ask-", &bounds))
-            .children(ASK_BEFORE.iter().enumerate().map(|(ix, (key, words))| {
+            .children(ASK_BEFORE.iter().enumerate().map(|(ix, (key, _))| {
                 let on = edit.ask_before.contains(*key);
-                pill_chip(("worker-ask", ix), *words, on, theme).on_click(cx.listener(move |this, _, _, cx| {
+                let words = format!("bot.ask_{key}");
+                pill_chip(("worker-ask", ix), t!(&words).into_owned(), on, theme).on_click(cx.listener(move |this, _, _, cx| {
                     let asks = &mut this.co.bot.draft.edit.ask_before;
                     if !asks.remove(*key) {
                         asks.insert(key.to_string());
@@ -2419,7 +2488,7 @@ impl Shell {
                     cx.notify();
                 }))
             }));
-        let approvals = boxed(titled("Asks you before", Some("in Needs you".into()), theme), None, asks, theme);
+        let approvals = boxed(titled(t!("bot.asks_before").to_string(), Some(t!("bot.in_needs_you").into_owned()), theme), None, asks, theme);
         let mut right = div().flex().flex_col().gap_4();
         if let Some(company_budget) = &company.home.budget {
             let total = company.home.spend;
@@ -2438,7 +2507,7 @@ impl Shell {
                             .items_baseline()
                             .gap_2()
                             .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child(dollars(total)))
-                            .child(div().text_sm().text_color(theme.muted_foreground).child(format!("of {} this month", dollars(company_budget.monthly_usd)))),
+                            .child(div().text_sm().text_color(theme.muted_foreground).child(t!("bot.of_this_month", amount = dollars(company_budget.monthly_usd)).to_string())),
                     )
                     // The company's spend, and this bot's share of it lit from the left.
                     .child({
@@ -2452,12 +2521,9 @@ impl Shell {
                             .child(div().absolute().top_0().left_0().h_full().w(gpui::relative(pct as f32 / 100.0)).bg(brand::fox_orange().opacity(0.45)))
                             .child(div().absolute().top_0().left_0().h_full().w(gpui::relative(share as f32)).bg(brand::fox_orange()))
                     })
-                    .child(div().text_xs().text_color(theme.muted_foreground).child(format!(
-                        "{} is {} of it · {} left for every bot",
-                        fox.name,
-                        cents(spent),
-                        dollars((company_budget.monthly_usd - total).max(0.0))
-                    ))),
+                    .child(div().text_xs().text_color(theme.muted_foreground).child(
+                        t!("bot.share_of_company", name = fox.name, spent = cents(spent), left = dollars((company_budget.monthly_usd - total).max(0.0))).to_string(),
+                    )),
                 theme,
             ));
         }
@@ -2482,7 +2548,7 @@ impl Shell {
             })
             .collect();
         if !past.is_empty() {
-            right = right.child(boxed(titled("Past months", None, theme), None, rows(past, theme), theme));
+            right = right.child(boxed(titled(t!("bot.past_months").to_string(), None, theme), None, rows(past, theme), theme));
         }
         columns(div().flex().flex_col().gap_4().child(summary).child(limits).child(approvals), right)
     }
@@ -2527,11 +2593,11 @@ fn model_name(model: &str) -> String {
 
 /// Identity's "This month": "14 tasks done · 92% approved first time".
 fn month_line(done: usize, first_time: usize) -> String {
-    let tasks = if done == 1 { "1 task done".to_string() } else { format!("{done} tasks done") };
+    let tasks = crate::i18n::count(done, "bot.month_tasks");
     if done == 0 {
         return tasks;
     }
-    format!("{tasks} · {}% approved first time", (first_time * 100 + done / 2) / done)
+    t!("bot.month_first", tasks = tasks, pct = (first_time * 100 + done / 2) / done).into_owned()
 }
 
 /// How many of a month's `days` Costs draws and averages over: up to today in this month
@@ -2591,7 +2657,7 @@ fn where_line(connector: &Connector) -> String {
     if !connector.url.is_empty() {
         connector.url.clone()
     } else if connector.local {
-        "Runs on this computer".into()
+        t!("bot.runs_here").into_owned()
     } else {
         connector.command.clone()
     }

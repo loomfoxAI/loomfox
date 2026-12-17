@@ -89,7 +89,8 @@ pub fn bind_keys(cx: &mut App) {
     ]);
 }
 
-const MODES: [&str; 3] = ["Companies", "Code", "Market"];
+/// The top nav's modes, by their words' keys (`nav.*` in locales/).
+const MODES: [&str; 3] = ["nav.companies", "nav.code", "nav.market"];
 const COMPANIES_MODE: usize = 0;
 const CODE_MODE: usize = 1;
 
@@ -217,7 +218,7 @@ pub struct Shell {
     /// The host connection whose sessions were last picked up ([`crate::host::generation`]).
     host_generation: u64,
     /// The host answering now is of another build (its pid): swapped at a quiet moment, or by
-    /// "Finish update: restart sessions".
+    /// "Finish update: sessions resume when opened".
     stale_host: Option<u32>,
     /// This app has swapped a host once: the one it started is its own build, and another
     /// build's app sharing the folder isn't fought over.
@@ -278,7 +279,7 @@ impl Shell {
                 }
             },
         });
-        let search = cx.new(|cx| TextInput::new(cx).placeholder("Search open tabs, files, agents…"));
+        let search = cx.new(|cx| TextInput::new(cx).placeholder(t!("search.placeholder")));
         let search_events = cx.subscribe(&search, |this: &mut Self, _, event: &InputEvent, cx| {
             if let InputEvent::Change(_) = event {
                 this.menu.highlight = 0;
@@ -798,6 +799,20 @@ impl Shell {
         prompt: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.open_tab_in(path, None, launch, fox, prompt, cx);
+    }
+
+    /// [`Self::open_tab_with`] on row `path`, running in folder `cwd` when given (a session
+    /// brought from another app resumes where it ran, which may be a folder with no row).
+    pub(in crate::shell) fn open_tab_in(
+        &mut self,
+        path: &Path,
+        cwd: Option<PathBuf>,
+        launch: Launch,
+        fox: Option<String>,
+        prompt: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(row) = self.rows().iter().find(|row| row.path == path).cloned() else {
             return;
         };
@@ -820,7 +835,7 @@ impl Shell {
         let Some(project) = self.project_of(&row) else {
             return;
         };
-        let (cwd, _) = self.cwd(&row);
+        let cwd = cwd.unwrap_or_else(|| self.cwd(&row).0);
         let mut env = HashMap::new();
         env.insert("LOOMFOX_COMPANY".to_string(), company.name.clone());
         env.insert("LOOMFOX_PROJECT".to_string(), project.id.clone());
@@ -956,6 +971,7 @@ impl Shell {
         // Titles and statuses change the tab bar and the sidebar.
         cx.observe(&view, |_, _, cx| cx.notify()).detach();
         cx.subscribe(&view, |this, _, _: &Exited, cx| this.refresh(cx)).detach();
+        cx.subscribe(&view, |this, view, _: &crate::shell::organisms::terminal_view::Resume, cx| this.resume_waiting(&view, cx)).detach();
         // A turn that ends often sends mail first (a done report): count every tab's mail now,
         // so the lead's mail pops as the worker's check draws, not up to two seconds later.
         cx.subscribe(&view, |this, changed, _: &crate::shell::organisms::terminal_view::StatusChanged, cx| {
@@ -1043,6 +1059,9 @@ impl Shell {
             standing.into_iter().filter(|info| self.seen_sessions.insert((host.host_pid, info.id))).collect();
         let mut restored = Vec::new();
         for info in unseen {
+            if self.adopt_waiting(&host, &info, cx) {
+                continue;
+            }
             let Some(path) = info.meta["worktree"].as_str().map(PathBuf::from) else { continue };
             // A session whose folder is gone (its project was removed or trashed): not a tab.
             if !path.is_dir() {
@@ -1197,6 +1216,7 @@ impl Shell {
             || self.profile.open
             || self.tasks.new_task.open
             || self.tasks.new_project.open
+            || self.projects.add.import.open
             || self.tasks.merge.open
             || self.tasks.discard.open
             || self.tasks.status_open
@@ -1635,7 +1655,7 @@ impl Shell {
                         let (id, tab) = arg.split_once(':').unwrap_or((arg, ""));
                         self.co.worker_tab = crate::shell::pages::bot_page::BotTab::ALL
                             .into_iter()
-                            .find(|each| each.label().split(' ').next().is_some_and(|word| word.eq_ignore_ascii_case(tab)))
+                            .find(|each| each.name().split(' ').next().is_some_and(|word| word.eq_ignore_ascii_case(tab)))
                             .unwrap_or_default();
                         Page::Worker(id.to_string())
                     },
@@ -1753,6 +1773,12 @@ impl Shell {
 
     pub fn show_agent_settings(&mut self, cx: &mut Context<Self>) {
         self.open_agent_settings(cx);
+    }
+
+    /// Settings › General (Language).
+    pub fn show_general_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_agent_settings(cx);
+        self.open_settings_section(crate::shell::pages::settings_page::SettingsSection::General, window, cx);
     }
 
     /// Settings › Setup.
@@ -2023,8 +2049,8 @@ impl Render for Shell {
                 Some(globe) => self.empty_globe(&globe.name.clone(), globe.hue, &theme, cx),
                 None => {
                     let root = self.root.as_deref().map(display_path).unwrap_or_else(|| "~/loomfox".into());
-                    let line = format!("Loomfox reads companies from {root}/globes/{{account}}/companies/.");
-                    empty_state("No companies yet", &line, &theme).into_any_element()
+                    let line = t!("main.reads_companies_from", root = root);
+                    empty_state(&t!("main.no_companies"), &line, &theme).into_any_element()
                 },
             };
             div().flex_1().min_h_0().flex().child(self.rail(&theme, cx)).child(body).into_any_element()
@@ -2105,6 +2131,7 @@ impl Render for Shell {
             .child(self.install_sheet(&theme, cx))
             .children(toasts)
             .children(self.flash_toast(&theme, cx))
+            .children(self.add_toast(&theme, cx))
             .children(notices)
     }
 }
@@ -2113,7 +2140,12 @@ impl Render for Shell {
 /// what there is none of (None for an empty company).
 fn code_sidebar_subtitle(company: &CompanyView) -> Option<String> {
     let projects = company.code_projects().filter(|(_, project)| !project.hidden).count();
-    templates::companies::counts(&[(projects, "code project", "code projects"), (company.foxes.len(), "agent", "agents")])
+    let parts: Vec<String> = [(projects, "sidebar.code_projects"), (company.foxes.len(), "sidebar.agents")]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, key)| crate::i18n::count(n, key))
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 /// A part of a sidebar row (the avatar or the name) that opens Edit profile for the row's fox

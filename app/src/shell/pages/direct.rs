@@ -67,7 +67,7 @@ impl Shell {
             })
             .collect();
         if total > Self::DIRECT_SHOWN {
-            let label = if self.direct.more { "Fewer".to_string() } else { format!("More ({})", total - Self::DIRECT_SHOWN) };
+            let label = if self.direct.more { t!("dm.fewer").to_string() } else { t!("dm.more", n = total - Self::DIRECT_SHOWN).into_owned() };
             rows.push(("more".to_string(), probed(
                 "co-direct-more",
                 div()
@@ -97,12 +97,12 @@ impl Shell {
         if lead_of(company).is_none_or(|lead| lead.id != fox) {
             return self.worker_dm_page(company, fox, theme, cx);
         }
-        let Some(lead) = lead_of(company) else { return quiet("This conversation is gone.", theme) };
+        let Some(lead) = lead_of(company) else { return quiet(&t!("dm.gone"), theme) };
         let role = lead.role.as_deref().map(role_label).unwrap_or_else(|| "lead".into());
         let header = dm_header(
             self.bot_link("dm-face", &lead.id, LinkLook::Face, crate::shell::molecules::foxes::fox_avatar(&lead.name, lead.portrait.as_ref(), 28.0), cx),
             self.bot_link("dm-name", &lead.id, LinkLook::Name, lead.name.clone(), cx),
-            format!("{role} · direct message · also works in any channel with @{}", lead.id),
+            t!("dm.lead_line", role = role, id = lead.id).into_owned(),
             theme,
         );
         div()
@@ -136,10 +136,10 @@ impl Shell {
     /// Direct › a worker other than the lead: who it is, and the conversation.
     fn worker_dm_page(&self, company: &CompanyView, fox: &str, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let Some(worker) = company.profile(fox).filter(|worker| !worker.pending) else {
-            return quiet("This conversation is gone: the company has no bot by that name.", theme);
+            return quiet(&t!("dm.gone_bot"), theme);
         };
         let mut line = worker.role.as_deref().map(|role| format!("{} · ", role_label(role))).unwrap_or_default();
-        line.push_str("direct message · each message gets one answer, with no tools; work goes in a task");
+        line.push_str(&t!("dm.worker_line"));
         let header = dm_header(
             self.bot_link("dm-face", &worker.id, LinkLook::Face, crate::shell::molecules::foxes::fox_avatar(&worker.name, worker.portrait.as_ref(), 28.0), cx),
             self.bot_link("dm-name", &worker.id, LinkLook::Name, worker.name.clone(), cx),
@@ -187,12 +187,12 @@ impl Shell {
                                 .flex()
                                 .items_baseline()
                                 .gap_2()
-                                .child(div().font_weight(FontWeight::SEMIBOLD).child("Draft a workflow"))
-                                .child(div().text_xs().text_color(theme.muted_foreground).child(format!("with {}", lead.name))),
+                                .child(div().font_weight(FontWeight::SEMIBOLD).child(t!("dm.draft_workflow").to_string()))
+                                .child(div().text_xs().text_color(theme.muted_foreground).child(t!("dm.with", name = lead.name).into_owned())),
                         )
                         .child(probed(
                             "dm-side-close",
-                            Button::new("dm-side-close", "Close").variant(ButtonVariant::Ghost).size(ButtonSize::Xs).on_click(cx.listener(
+                            Button::new("dm-side-close", t!("dm.close").to_string()).variant(ButtonVariant::Ghost).size(ButtonSize::Xs).on_click(cx.listener(
                                 |this, _, _, cx| {
                                     this.direct.side = None;
                                     cx.notify();

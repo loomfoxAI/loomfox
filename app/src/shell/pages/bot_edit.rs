@@ -336,14 +336,14 @@ impl Shell {
         if !self.bot_dirty(cx) {
             let saved = crate::shell::atoms::changes::confirmation(
                 "bot-saved",
-                div().text_sm().text_color(theme.muted_foreground).child("Saved"),
+                div().text_sm().text_color(theme.muted_foreground).child(t!("bot.saved_word").to_string()),
                 cx,
             )?;
             return Some(bar(probed("bot-saved", saved)));
         }
         let note = match &self.ws.soul_draft {
-            Some(who) => format!("Unsaved changes · soul drafted by {who}"),
-            None => "Unsaved changes".to_string(),
+            Some(who) => t!("bot.unsaved_soul", who = who).to_string(),
+            None => t!("bot.unsaved").to_string(),
         };
         Some(bar(
             div()
@@ -354,14 +354,14 @@ impl Shell {
                 .child(div().flex_1().text_sm().child(note))
                 .child(probed(
                     "bot-discard",
-                    Button::new("bot-discard", "Discard")
+                    Button::new("bot-discard", t!("bot.discard").to_string())
                         .variant(ButtonVariant::Ghost)
                         .size(ButtonSize::Sm)
                         .on_click(cx.listener(|this, _, _, cx| this.discard_bot(cx))),
                 ))
                 .child(probed(
                     "bot-save",
-                    chalk_button("bot-save", "Save  ⌘S", cx.listener(|this, _, _, cx| {
+                    chalk_button("bot-save", t!("bot.save_key").to_string(), cx.listener(|this, _, _, cx| {
                         this.save_bot(cx);
                     }))
                     .h(px(28.0)),
@@ -379,14 +379,14 @@ impl Shell {
             .gap_2()
             .child(probed(
                 "bot-leave-cancel",
-                Button::new("bot-leave-cancel", "Cancel").variant(ButtonVariant::Ghost).on_click(cx.listener(|this, _, _, cx| {
+                Button::new("bot-leave-cancel", t!("common.cancel").to_string()).variant(ButtonVariant::Ghost).on_click(cx.listener(|this, _, _, cx| {
                     this.co.bot.leave = None;
                     cx.notify();
                 })),
             ))
             .child(probed(
                 "bot-leave-discard",
-                Button::new("bot-leave-discard", "Discard").variant(ButtonVariant::Outline).on_click(cx.listener(|this, _, window, cx| {
+                Button::new("bot-leave-discard", t!("bot.discard").to_string()).variant(ButtonVariant::Outline).on_click(cx.listener(|this, _, window, cx| {
                     let Some(leave) = this.co.bot.leave.take() else { return };
                     this.discard_bot(cx);
                     this.continue_leave(leave, window, cx);
@@ -394,7 +394,7 @@ impl Shell {
             ))
             .child(probed(
                 "bot-leave-save",
-                Button::new("bot-leave-save", "Save").on_click(cx.listener(|this, _, window, cx| {
+                Button::new("bot-leave-save", t!("common.save").to_string()).on_click(cx.listener(|this, _, window, cx| {
                     let Some(leave) = this.co.bot.leave.take() else { return };
                     if this.save_bot(cx) {
                         this.continue_leave(leave, window, cx);
@@ -403,14 +403,14 @@ impl Shell {
             ));
         Dialog::new("bot-leave", open)
             .width(px(420.0))
-            .title(format!("Save your changes to {name}?"))
+            .title(t!("bot.leave_title", name = name).to_string())
             .on_open_change(cx.listener(|this, open: &bool, _, cx| {
                 if !*open {
                     this.co.bot.leave = None;
                     cx.notify();
                 }
             }))
-            .child(div().text_sm().text_color(theme.muted_foreground).child("They are lost if you leave without saving."))
+            .child(div().text_sm().text_color(theme.muted_foreground).child(t!("bot.leave_body").to_string()))
             .footer(footer)
             .into_any_element()
     }
@@ -469,7 +469,7 @@ impl Shell {
                 gpui::ImageSource::from(path).remove_asset(cx);
                 if self.co.bot.fox == fox {
                     self.co.error = None;
-                    self.co.bot.notice = Some("Saved the portrait.".into());
+                    self.co.bot.notice = Some(t!("bot.portrait_saved").into());
                 }
             },
             Err(error) => {
@@ -525,21 +525,21 @@ impl Shell {
         let typed = self.ws.soul.read(cx).text().trim().to_string();
         let saved = self.co.bot.draft.saved.soul.trim().to_string();
         if let Some(who) = &self.ws.soul_busy {
-            return div().text_xs().text_color(theme.muted_foreground).child(format!("{who} is writing…")).into_any_element();
+            return div().text_xs().text_color(theme.muted_foreground).child(t!("bot.writing", who = who).to_string()).into_any_element();
         }
         if typed.is_empty() && saved.is_empty() {
             return probed(
                 "worker-soul-generate",
-                Button::new("worker-soul-generate", "Generate")
+                Button::new("worker-soul-generate", t!("bot.generate").to_string())
                     .variant(ButtonVariant::Ghost)
                     .size(ButtonSize::Xs)
                     .on_click(cx.listener(|this, _, window, cx| this.generate_bot_soul(window, cx))),
             );
         }
         let word = match &self.ws.soul_draft {
-            Some(who) => format!("Drafted by {who}"),
-            None if typed != saved => "Edited".to_string(),
-            None => "Saved".to_string(),
+            Some(who) => t!("bot.drafted_by", who = who).to_string(),
+            None if typed != saved => t!("bot.edited_word").to_string(),
+            None => t!("bot.saved_word").to_string(),
         };
         div().text_xs().text_color(theme.muted_foreground).child(word).into_any_element()
     }
@@ -564,7 +564,7 @@ impl Shell {
                     .py_2()
                     .border_b_1()
                     .border_color(theme.border)
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Instructions"))
+                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(t!("bot.instructions").to_string()))
                     .child(div().min_w_0().truncate().text_xs().text_color(theme.muted_foreground).child(format!("{folder}AGENTS.md"))),
             )
             .child(div().px_3().py_3().child(probed("worker-instructions", self.ws.instructions.clone())))
@@ -578,12 +578,12 @@ impl Shell {
         &self,
         company: &CompanyView,
         fox: &FoxView,
-        facts: Vec<(&'static str, AnyElement)>,
+        facts: Vec<(gpui::SharedString, AnyElement)>,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let edit = &self.co.bot.draft.edit;
-        let row = |label: &'static str, value: AnyElement| {
+        let row = |label: gpui::SharedString, value: AnyElement| {
             div()
                 .flex()
                 .items_center()
@@ -613,7 +613,7 @@ impl Shell {
                 Some(manager) => fox_badge(&manager.name, manager.portrait.as_ref(), 18.0),
                 None => you_avatar(18.0, theme),
             })
-            .child(div().flex_1().min_w_0().truncate().text_sm().child(manager.map(|m| m.name.clone()).unwrap_or_else(|| "You".into())))
+            .child(div().flex_1().min_w_0().truncate().text_sm().child(manager.map(|m| m.name.clone()).unwrap_or_else(|| t!("common.you").to_string())))
             .child(icon(CHEVRON_DOWN).size(px(12.0)).text_color(theme.muted_foreground));
         let mut reports = DropdownMenu::new("worker-reports-menu", self.ws.reports_open)
             .full_width(true)
@@ -624,7 +624,7 @@ impl Shell {
                 this.ws.reports_open = *open;
                 cx.notify();
             }));
-        let choices = std::iter::once((GOD.to_string(), "You".to_string()))
+        let choices = std::iter::once((GOD.to_string(), t!("common.you").to_string()))
             .chain(company.profiles.iter().filter(|p| p.id != fox.id && !p.pending).map(|p| (p.id.clone(), p.name.clone())));
         for (to, label) in choices {
             let on = edit.reports_to == to;
@@ -642,15 +642,15 @@ impl Shell {
             })));
         }
         let mut rows = vec![
-            row("Name", probed("worker-name", self.ws.name.clone()).into_any_element()),
-            row("Role", probed("worker-role", self.ws.role.clone()).into_any_element()),
-            row("Reports to", reports.into_any_element()),
+            row(t!("bot.name").into(), probed("worker-name", self.ws.name.clone()).into_any_element()),
+            row(t!("bot.role").into(), probed("worker-role", self.ws.role.clone()).into_any_element()),
+            row(t!("bot.reports_to").into(), reports.into_any_element()),
         ];
         rows.extend(facts.into_iter().map(|(label, value)| row(label, value)));
         let portrait_open = self.co.bot.portrait_open;
         let change = probed(
             "worker-portrait",
-            Button::new("worker-portrait", if portrait_open { "Done" } else { "Change portrait" })
+            Button::new("worker-portrait", if portrait_open { t!("bot.f_done").to_string() } else { t!("bot.portrait_change").to_string() })
                 .variant(ButtonVariant::Link)
                 .size(ButtonSize::Xs)
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -681,7 +681,7 @@ impl Shell {
             let upload = matches!(self.ws.picker.choice, Choice::Upload { .. }).then(|| {
                 probed(
                     "worker-portrait-use",
-                    Button::new("worker-portrait-use", "Use this portrait").size(ButtonSize::Xs).on_click(cx.listener(|this, _, _, cx| {
+                    Button::new("worker-portrait-use", t!("bot.portrait_use").to_string()).size(ButtonSize::Xs).on_click(cx.listener(|this, _, _, cx| {
                         let choice = this.ws.picker.choice.clone();
                         this.bot_portrait(choice, cx);
                     })),
@@ -712,13 +712,13 @@ impl Shell {
                         .gap_2()
                         .child(probed(
                             "worker-portrait-upload",
-                            Button::new("worker-portrait-upload", "Upload…").variant(ButtonVariant::Outline).size(ButtonSize::Xs).on_click(
+                            Button::new("worker-portrait-upload", t!("bot.upload").to_string()).variant(ButtonVariant::Outline).size(ButtonSize::Xs).on_click(
                                 cx.listener(|this, _, window, cx| this.upload_portrait(|this| &mut this.ws.picker, window, cx)),
                             ),
                         ))
                         .child(probed(
                             "worker-portrait-generate",
-                            Button::new("worker-portrait-generate", "Generate").variant(ButtonVariant::Ghost).size(ButtonSize::Xs).on_click(
+                            Button::new("worker-portrait-generate", t!("bot.generate").to_string()).variant(ButtonVariant::Ghost).size(ButtonSize::Xs).on_click(
                                 cx.listener(|this, _, _, cx| {
                                     this.ws.picker.shuffle();
                                     let choice = this.ws.picker.choice.clone();
@@ -736,7 +736,7 @@ impl Shell {
                 .items_center()
                 .gap_2()
                 .child(fox_badge(&fox.name, fox.portrait.as_ref(), 24.0))
-                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Identity")),
+                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(t!("bot.identity").to_string())),
             Some(change),
             div().py_2().flex().flex_col().children(picker).children(rows),
             theme,
@@ -755,8 +755,8 @@ impl Shell {
             let badge = recommended.as_deref() == Some(choice.id.as_str());
             let id = choice.id.clone();
             agent_choice(("worker-agent", ix), &choice.id, &choice.name, agent == choice.id, theme)
-                .when(badge, |this| this.child(div().text_xs().text_color(brand::apricot()).child("Recommended")))
-                .when(missing, |this| this.child(div().text_xs().text_color(theme.muted_foreground).child("Not installed")))
+                .when(badge, |this| this.child(div().text_xs().text_color(brand::apricot()).child(t!("bot.recommended").to_string())))
+                .when(missing, |this| this.child(div().text_xs().text_color(theme.muted_foreground).child(t!("bot.not_installed").to_string())))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let draft = &mut this.co.bot.draft.edit;
                     if draft.agent != id {
@@ -771,7 +771,7 @@ impl Shell {
         let model = edit.model.clone();
         let listed = models(spec.as_ref());
         let shown = listed.iter().find(|(id, _)| *id == model).map(|(_, label)| label.to_string()).unwrap_or_else(|| {
-            if model.is_empty() { "The agent's default".to_string() } else { model.clone() }
+            if model.is_empty() { t!("bot.agent_default").to_string() } else { model.clone() }
         });
         let mut menu = DropdownMenu::new("worker-model-menu", self.ws.model_open)
             .full_width(true)
@@ -796,7 +796,7 @@ impl Shell {
         } else {
             probed(
                 "worker-model",
-                div().h(px(30.0)).flex().items_center().text_sm().text_color(theme.muted_foreground).child("Set in the agent itself"),
+                div().h(px(30.0)).flex().items_center().text_sm().text_color(theme.muted_foreground).child(t!("bot.model_in_agent").to_string()),
             )
             .into_any_element()
         };
@@ -816,7 +816,7 @@ impl Shell {
                 cx.notify();
             })));
         }
-        let label = |text: &'static str| div().w(px(96.0)).flex_none().text_sm().text_color(theme.muted_foreground).child(text);
+        let label = |text: String| div().w(px(96.0)).flex_none().text_sm().text_color(theme.muted_foreground).child(text);
         let line = || div().flex().items_center().gap_3().px_4().py_1p5();
         // An agent whose interactive CLI reads your own config (Codex): with no model from
         // Loomfox, whatever model is set there runs.
@@ -825,7 +825,7 @@ impl Shell {
             && self.current_company().is_none_or(|c| loomfox_core::worker::globe_model(&c.path, &agent).is_none());
         let codex_note = globe_default.then(|| {
             let name = spec.as_ref().map(|spec| spec.name.clone()).unwrap_or_default();
-            probed("worker-codex-default", div().px_4().text_xs().text_color(theme.muted_foreground).child(format!("Uses your {name} default model")))
+            probed("worker-codex-default", div().px_4().text_xs().text_color(theme.muted_foreground).child(t!("bot.uses_default_model", name = name).to_string()))
         });
         // Only agents that start clean (Claude Code's settings sources) have the switch.
         let setup = spec.as_ref().is_some_and(|spec| spec.caps.clean_settings).then(|| {
@@ -853,12 +853,12 @@ impl Shell {
                         div()
                             .text_xs()
                             .text_color(brand::fox_orange())
-                            .child("Your Claude Code settings couldn't be read, so its sessions start in default mode, asking before each change."),
+                            .child(t!("bot.settings_unreadable").to_string()),
                     ))
                 })
         });
         boxed(
-            div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Agent"),
+            div().text_sm().font_weight(FontWeight::SEMIBOLD).child(t!("bot.agent").to_string()),
             None,
             div()
                 .py_2()
@@ -875,13 +875,13 @@ impl Shell {
                         .on_children_prepainted(|bounds, _, _| crate::probe::record_all("worker-agent-", &bounds))
                         .children(chips),
                 )
-                .child(line().child(label("Model")).child(div().flex_1().min_w_0().child(model_field)))
+                .child(line().child(label(t!("bot.model").to_string())).child(div().flex_1().min_w_0().child(model_field)))
                 .children(codex_note)
                 .child(
                     line()
-                        .child(label("Runs at most"))
+                        .child(label(t!("bot.runs_at_most").to_string()))
                         .child(max_menu)
-                        .child(div().text_sm().text_color(theme.muted_foreground).child(if max == 1 { "task at once" } else { "tasks at once" })),
+                        .child(div().text_sm().text_color(theme.muted_foreground).child(if max == 1 { t!("bot.at_once_one").to_string() } else { t!("bot.at_once_other").to_string() })),
                 )
                 .children(setup),
             theme,
@@ -895,7 +895,7 @@ impl Shell {
         let id = fox.id.clone();
         let remove_id = fox.id.clone();
         boxed(
-            div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Pause or remove"),
+            div().text_sm().font_weight(FontWeight::SEMIBOLD).child(t!("bot.pause_or_remove").to_string()),
             None,
             div()
                 .p_4()
@@ -904,7 +904,7 @@ impl Shell {
                 .gap_2()
                 .child(probed(
                     "worker-pause",
-                    Button::new("worker-pause", if paused { format!("Resume {name}") } else { format!("Pause {name}") })
+                    Button::new("worker-pause", if paused { t!("bot.resume_name", name = name).to_string() } else { t!("bot.pause_name", name = name).to_string() })
                         .variant(ButtonVariant::Outline)
                         .size(ButtonSize::Sm)
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -917,7 +917,7 @@ impl Shell {
                 ))
                 .child(probed(
                     "worker-remove",
-                    Button::new("worker-remove", format!("Remove {name}…"))
+                    Button::new("worker-remove", t!("bot.remove_name", name = name).to_string())
                         .variant(ButtonVariant::Destructive)
                         .size(ButtonSize::Sm)
                         .on_click(cx.listener(move |this, _, _, cx| {

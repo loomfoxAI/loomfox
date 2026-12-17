@@ -17,7 +17,17 @@ pub(in crate::shell) fn state_color(state: &TaskState, theme: &Theme) -> Hsla {
 
 /// The badge: the state's shape and name in a pill of its colour (`badge-{id}-{shape}`).
 pub(in crate::shell) fn state_badge(state: &TaskState, id: impl Into<SharedString>, theme: &Theme, cx: &App) -> AnyElement {
-    glyph_badge(Glyph::of(state), state.badge_word(), id, theme, cx)
+    glyph_badge(Glyph::of(state), badge_word(state), id, theme, cx)
+}
+
+/// A state's badge word in the app's language: "Waiting on KTS-4", else its shape's word.
+pub(in crate::shell) fn badge_word(state: &TaskState) -> SharedString {
+    let glyph = Glyph::of(state);
+    match state {
+        TaskState::WaitingOn { on } => t!("home.badge_waiting_on", on = on).into_owned().into(),
+        _ if glyph.word() == state.name() => glyph.label(),
+        _ => state.badge_word().into(),
+    }
 }
 
 /// [`state_badge`] from a shape and its words, where there is no task state to hand (a bot's
@@ -101,7 +111,7 @@ pub(in crate::shell) fn state_line(
                 .text_size(px(12.5))
                 .truncate()
                 .text_color(if colored { state_color(state, theme) } else { theme.muted_foreground })
-                .child(text.unwrap_or(face.label)),
+                .child(text.unwrap_or_else(|| crate::i18n::state_line(state, now))),
         )
         .into_any_element()
 }
@@ -112,10 +122,10 @@ pub(in crate::shell) fn state_line(
 pub(in crate::shell) fn run_outcome(session: &loomfox_core::usage::Session) -> (Glyph, String) {
     let outcome = session.outcome();
     match outcome.as_str() {
-        "completed" => (Glyph::Done, Glyph::Done.word().into()),
-        "closed by you" => (Glyph::Idle, "Ended".into()),
-        "stopped" | "interrupted" => (Glyph::Interrupted, Glyph::Interrupted.word().into()),
-        "ended" => (Glyph::Stopped, Glyph::Stopped.word().into()),
+        "completed" => (Glyph::Done, Glyph::Done.label().to_string()),
+        "closed by you" => (Glyph::Idle, t!("session.ended").into_owned()),
+        "stopped" | "interrupted" => (Glyph::Interrupted, Glyph::Interrupted.label().to_string()),
+        "ended" => (Glyph::Stopped, Glyph::Stopped.label().to_string()),
         failed => (Glyph::Failed, failed.replacen("failed", Glyph::Failed.word(), 1)),
     }
 }
@@ -136,17 +146,18 @@ pub(in crate::shell) fn run_said(session: &loomfox_core::usage::Session) -> Opti
 }
 
 /// A state's action as its button says it.
-pub(in crate::shell) fn action_label(action: Action) -> &'static str {
+pub(in crate::shell) fn action_label(action: Action) -> SharedString {
     match action {
-        Action::Answer => "Answer",
-        Action::Reply => "Reply",
-        Action::Review => "Review",
-        Action::MarkDone => "Mark done",
-        Action::OpenTerminal => "Open terminal",
-        Action::Stop => "Stop",
-        Action::CheckIn => "Check in",
-        Action::Resume => "Resume",
+        Action::Answer => t!("needs.answer"),
+        Action::Reply => t!("needs.reply"),
+        Action::Review => t!("needs.review"),
+        Action::MarkDone => t!("needs.mark_done"),
+        Action::OpenTerminal => t!("activity.open_terminal"),
+        Action::Stop => t!("co.stop"),
+        Action::CheckIn => t!("home.check_in"),
+        Action::Resume => t!("co.resume"),
     }
+    .into()
 }
 
 #[cfg(test)]
@@ -189,9 +200,9 @@ mod tests {
             (TaskState::Idle, None),
         ];
         for (state, word) in states {
-            assert_eq!(state.row_action(now).map(action_label), word, "{state:?}");
+            assert_eq!(state.row_action(now).map(action_label).as_deref(), word, "{state:?}");
         }
-        assert_eq!(action_label(Action::MarkDone), "Mark done");
+        assert_eq!(&*action_label(Action::MarkDone), "Mark done");
     }
 
     /// A run's outcome says the token's word: never completed, blocked or ended.

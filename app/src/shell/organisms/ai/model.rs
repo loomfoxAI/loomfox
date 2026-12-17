@@ -9,11 +9,11 @@ use loomfox_core::run_trace::{Ask, FilesVerb, Item, PlanState, State, Trace};
 /// How long something took, as the boards write it: "6s", "1m 12s", "2m", "1h 5m".
 pub(in crate::shell) fn elapsed(secs: u64) -> String {
     match secs {
-        0..60 => format!("{secs}s"),
-        60..3600 if secs.is_multiple_of(60) => format!("{}m", secs / 60),
-        60..3600 => format!("{}m {}s", secs / 60, secs % 60),
-        _ if secs % 3600 / 60 == 0 => format!("{}h", secs / 3600),
-        _ => format!("{}h {}m", secs / 3600, secs % 3600 / 60),
+        0..60 => t!("turn.secs", s = secs).into_owned(),
+        60..3600 if secs.is_multiple_of(60) => t!("time.minutes", n = secs / 60).into_owned(),
+        60..3600 => t!("bot.took_ms", m = secs / 60, s = secs % 60).into_owned(),
+        _ if secs % 3600 / 60 == 0 => t!("time.hours", n = secs / 3600).into_owned(),
+        _ => t!("bot.took_hm", h = secs / 3600, m = secs % 3600 / 60).into_owned(),
     }
 }
 
@@ -155,10 +155,10 @@ pub(in crate::shell) fn failed_steps<'a>(items: impl IntoIterator<Item = &'a Ite
 pub(in crate::shell) fn line_dim(failed: usize, state: State, took: Option<String>) -> Option<String> {
     let mut parts = Vec::new();
     if failed > 0 {
-        parts.push(format!("{failed} failed"));
+        parts.push(t!("turn.failed_n", n = failed).into_owned());
     }
     if state == State::Stopped {
-        parts.push("interrupted".to_string());
+        parts.push(t!("turn.interrupted").to_string());
     }
     parts.extend(took);
     (!parts.is_empty()).then(|| parts.join(" · "))
@@ -177,9 +177,9 @@ impl Copied {
     /// The toast after a copy: "Copied 31 steps".
     pub(in crate::shell) fn said(&self, what: &str) -> String {
         match what {
-            "answer" => "Copied the answer".to_string(),
-            "steps" => format!("Copied {}", crate::shell::templates::companies::plural(self.count, "step", "steps")),
-            _ => format!("Copied {} and the answer", crate::shell::templates::companies::plural(self.count, "step", "steps")),
+            "answer" => t!("turn.copied_answer").to_string(),
+            "steps" => t!("turn.copied_steps", steps = crate::i18n::count(self.count, "turn.steps")).into_owned(),
+            _ => t!("turn.copied_both", steps = crate::i18n::count(self.count, "turn.steps")).into_owned(),
         }
     }
 }
@@ -316,16 +316,16 @@ pub(in crate::shell) fn turn_took(trace: &Trace, turn: usize, answered: Option<u
 /// "Thought for 6s" when it thought, "Answered" when it answered, else "Worked". Running:
 /// "Running 2 steps", or "Working" before its first step.
 pub(in crate::shell) fn summary(steps: usize, took: Option<u64>, state: State, answered: bool, thought: Option<u64>) -> (String, Option<String>) {
-    let plural = crate::shell::templates::companies::plural;
+    let plural = |n: usize, _: &str, _: &str| crate::i18n::count(n, "turn.steps");
     let label = match (state, steps) {
-        (State::Running, 0) => "Working".to_string(),
-        (State::Running, n) => format!("Running {}", plural(n, "step", "steps")),
+        (State::Running, 0) => t!("turn.working").to_string(),
+        (State::Running, n) => t!("turn.running", steps = plural(n, "step", "steps")).into_owned(),
         (_, 0) => match thought.filter(|secs| *secs > 0) {
-            Some(secs) => format!("Thought for {}", elapsed(secs)),
-            None if answered => "Answered".to_string(),
-            None => "Worked".to_string(),
+            Some(secs) => t!("turn.thought_for", time = elapsed(secs)).into_owned(),
+            None if answered => t!("turn.answered").to_string(),
+            None => t!("turn.worked").to_string(),
         },
-        (_, n) => format!("Ran {}", plural(n, "step", "steps")),
+        (_, n) => t!("turn.ran", steps = plural(n, "step", "steps")).into_owned(),
     };
     (label, took.map(elapsed))
 }
@@ -348,10 +348,10 @@ pub(in crate::shell) fn opens(item: &Item) -> bool {
 /// An edits row's words: "Edited <file>" for one file ("Edited 3 files" for more), "+6 −2" when
 /// the calls said what they changed.
 pub(in crate::shell) fn edit_words(targets: &[String], lines: Option<(usize, usize)>, running: bool) -> (String, Option<String>, Option<String>) {
-    let verb = if running { "Editing" } else { "Edited" };
+    let verb = if running { t!("turn.editing").to_string() } else { t!("turn.edited").to_string() };
     let (bold, mono) = match targets {
-        [one] => (verb.to_string(), Some(one.clone())),
-        many => (format!("{verb} {}", crate::shell::templates::companies::plural(many.len(), "file", "files")), None),
+        [one] => (verb, Some(one.clone())),
+        many => (t!(if running { "turn.editing_n" } else { "turn.edited_n" }, files = crate::i18n::count(many.len(), "turn.files")).into_owned(), None),
     };
     let dim = lines.filter(|(added, removed)| added + removed > 0).map(|(added, removed)| format!("+{added} −{removed}"));
     (bold, mono, dim)
@@ -359,10 +359,10 @@ pub(in crate::shell) fn edit_words(targets: &[String], lines: Option<(usize, usi
 
 /// A read row's words: "Read <file>" for one, "Read 3 files" for more.
 pub(in crate::shell) fn read_words(targets: &[String], running: bool) -> (String, Option<String>) {
-    let verb = if running { "Reading" } else { "Read" };
+    let verb = if running { t!("turn.reading").to_string() } else { t!("turn.read").to_string() };
     match targets {
-        [one] => (verb.to_string(), Some(one.clone())),
-        many => (format!("{verb} {}", crate::shell::templates::companies::plural(many.len(), "file", "files")), None),
+        [one] => (verb, Some(one.clone())),
+        many => (t!(if running { "turn.reading_n" } else { "turn.read_n" }, files = crate::i18n::count(many.len(), "turn.files")).into_owned(), None),
     }
 }
 
@@ -380,7 +380,7 @@ pub(in crate::shell) fn files_words(verb: FilesVerb, targets: &[String], lines: 
 /// The line under a message you sent once the bot answered: "Answered in 3m 2s" (from your
 /// message to its answer in the chat). None when its answer came no later than your message.
 pub(in crate::shell) fn answered_words(sent: u64, answer: u64) -> Option<String> {
-    (answer > sent).then(|| format!("Answered in {}", elapsed(answer - sent)))
+    (answer > sent).then(|| t!("turn.answered_in", time = elapsed(answer - sent)).into_owned())
 }
 
 /// A folder ask on the page: a card with Not now and Allow while it waits, a row once you
@@ -394,14 +394,14 @@ pub(in crate::shell) enum AccessShown {
 /// How a folder ask for bot `name` in `place` shows: waiting (`decided` None) or decided at
 /// `decided` (`allowed` or not), its time as `clock` writes it.
 pub(in crate::shell) fn access_shown(name: &str, agent: &str, place: &str, decided: Option<(bool, String)>) -> AccessShown {
-    let folder = if place.is_empty() { "its folder".to_string() } else { format!("{place}’s folder") };
+    let folder = if place.is_empty() { t!("turn.its_folder").to_string() } else { t!("turn.folder_of", place = place).into_owned() };
     match decided {
         None => AccessShown::Card {
-            title: format!("Let {name} work in {folder}?"),
-            line: format!("{agent} asked to read and edit files there. This folder only, nothing above it."),
+            title: t!("turn.let_work", name = name, folder = folder).into_owned(),
+            line: t!("turn.asked_files", agent = agent).into_owned(),
         },
-        Some((true, at)) => AccessShown::Row { words: format!("Allowed to work in {folder}"), dim: format!("by you · {at}"), allowed: true },
-        Some((false, at)) => AccessShown::Row { words: format!("Not allowed in {folder} for now"), dim: format!("by you · {at}"), allowed: false },
+        Some((true, at)) => AccessShown::Row { words: t!("turn.allowed_in", folder = folder).into_owned(), dim: t!("turn.by_you", at = at).into_owned(), allowed: true },
+        Some((false, at)) => AccessShown::Row { words: t!("turn.not_allowed_in", folder = folder).into_owned(), dim: t!("turn.by_you", at = at).into_owned(), allowed: false },
     }
 }
 
@@ -421,14 +421,14 @@ pub(in crate::shell) fn edit_diff(before: &str, after: &str) -> (Vec<(char, Stri
     let (added, removed) = (added - changed, removed - changed);
     let mut parts = Vec::new();
     if changed > 0 {
-        parts.push(format!("{} changed", crate::shell::templates::companies::plural(changed, "line", "lines")));
+        parts.push(t!("turn.lines_changed", lines = crate::i18n::count(changed, "turn.lines")).into_owned());
     }
     for (n, word) in [(added, "added"), (removed, "removed")] {
         if n > 0 {
-            parts.push(if parts.is_empty() { format!("{} {word}", crate::shell::templates::companies::plural(n, "line", "lines")) } else { format!("{n} {word}") });
+            parts.push({ let (full, short) = (format!("turn.lines_{word}"), format!("turn.n_{word}")); if parts.is_empty() { t!(&full, lines = crate::i18n::count(n, "turn.lines")).into_owned() } else { t!(&short, n = n).into_owned() } });
         }
     }
-    let words = if parts.is_empty() { "No change".to_string() } else { parts.join(", ") };
+    let words = if parts.is_empty() { t!("turn.no_change").to_string() } else { parts.join(", ") };
     (lines, words)
 }
 
@@ -474,6 +474,16 @@ impl Action {
             Action::Good => "Good response",
             Action::Bad => "Bad response",
             Action::Retry => "Retry",
+        }
+    }
+
+    /// Its tooltip as shown, in the app's language ([`Action::tip`] stays English for probe ids).
+    pub fn label(self) -> String {
+        match self {
+            Action::Copy => t!("turn.copy").into_owned(),
+            Action::Good => t!("turn.good").into_owned(),
+            Action::Bad => t!("turn.bad").into_owned(),
+            Action::Retry => t!("turn.retry").into_owned(),
         }
     }
 }

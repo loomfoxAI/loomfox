@@ -42,7 +42,7 @@ impl Shell {
             let ok: gpui::Hsla = gpui::rgb(0xAAA9AD).into();
             let mut said: Vec<AnyElement> = Vec::new();
             if dm.events.iter().any(|event| event.verb == verb::RETRIED && event.detail.as_deref() == Some(turn.ts.as_str())) {
-                said.push(ai::delivery_line(icon(REFRESH_CCW).size(px(12.0)).text_color(ok).into_any_element(), "Retried".into(), ok));
+                said.push(ai::delivery_line(icon(REFRESH_CCW).size(px(12.0)).text_color(ok).into_any_element(), t!("tchat.retried").into(), ok));
             }
             let answered = dm.turns.get(ix + 1).filter(|next| !next.yours()).and_then(at).zip(at(turn)).and_then(|(answer, sent)| model::answered_words(sent, answer));
             if let Some(words) = answered {
@@ -102,7 +102,7 @@ impl Shell {
                         this.direct.events = dm_events(&company, &fox);
                         cx.notify();
                     }));
-                    probed(name.clone(), ai::tip(format!("{name}-tip"), action.tip(), button))
+                    probed(name.clone(), ai::tip(format!("{name}-tip"), action.label(), button))
                 },
                 Action::Retry => {
                     let Some(before) = before else { continue };
@@ -120,7 +120,7 @@ impl Shell {
                         this.direct.events = dm_events(&company, &fox);
                         cx.notify();
                     }));
-                    probed(name.clone(), ai::tip(format!("{name}-tip"), action.tip(), button))
+                    probed(name.clone(), ai::tip(format!("{name}-tip"), action.label(), button))
                 },
             };
             row.push(element);

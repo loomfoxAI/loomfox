@@ -48,13 +48,13 @@ pub(in crate::shell) enum WorkerState {
 
 impl WorkerState {
     /// Its word, the task-state token's where it has one, capitalised as on every badge.
-    pub(in crate::shell) fn label(self) -> &'static str {
+    pub(in crate::shell) fn label(self) -> SharedString {
         match self {
-            Self::Browsing => "Browsing",
-            Self::OverBudget => "Over budget",
-            Self::Pending => "Waiting for approval",
-            Self::NoManager => "No manager",
-            other => other.glyph().map_or("", |glyph| glyph.word()),
+            Self::Browsing => t!("co.state_browsing").into(),
+            Self::OverBudget => t!("co.state_over_budget").into(),
+            Self::Pending => t!("co.state_pending").into(),
+            Self::NoManager => t!("co.state_no_manager").into(),
+            other => other.glyph().map_or_else(SharedString::default, |glyph| glyph.label()),
         }
     }
 
@@ -132,7 +132,7 @@ pub(in crate::shell) fn over_budget(fox: &FoxView) -> bool {
 /// (the spinner, the question, the pause, the idle dash; a dot for the rest), the word the
 /// token's, muted for the quiet ones. `id` names the spinner.
 pub(in crate::shell) fn status_label(state: WorkerState, id: impl Into<SharedString>, theme: &Theme, cx: &App) -> AnyElement {
-    mark_label(state.glyph(), state.text_color(theme), state.label(), id, theme, cx)
+    mark_label(state.glyph(), state.text_color(theme), &state.label(), id, theme, cx)
 }
 
 /// A mark (a task state's [`Glyph`](crate::shell::atoms::glyphs::Glyph), else a dot in `color`)
@@ -175,33 +175,24 @@ pub(in crate::shell) fn budget_raise(budget: Option<loomfox_core::Budget>) -> f6
 }
 
 /// "2026-12" → "December".
-pub(in crate::shell) fn month_name(month: &str) -> &'static str {
-    const NAMES: [&str; 12] = [
-        "January",
-        "February",
-        "March",
-        "April",
-        "May",
-        "June",
-        "July",
-        "August",
-        "September",
-        "October",
-        "November",
-        "December",
-    ];
-    month
-        .get(5..7)
-        .and_then(|m| m.parse::<usize>().ok())
-        .and_then(|m| NAMES.get(m.wrapping_sub(1)))
-        .copied()
-        .unwrap_or("This month's")
+pub(in crate::shell) fn month_name(month: &str) -> std::borrow::Cow<'static, str> {
+    match month.get(5..7).and_then(|m| m.parse::<usize>().ok()).filter(|m| (1..=12).contains(m)) {
+        Some(m) => {
+            let key = format!("time.month_long_{m}");
+            t!(&key).into_owned().into()
+        },
+        None => t!("time.this_months"),
+    }
 }
 
 /// "4 min", "2 h 5 min".
 pub(in crate::shell) fn elapsed(since: u64, now: u64) -> String {
     let minutes = now.saturating_sub(since) / 60;
-    if minutes < 60 { format!("{} min", minutes.max(1)) } else { format!("{} h {} min", minutes / 60, minutes % 60) }
+    if minutes < 60 {
+        t!("time.min", m = minutes.max(1)).into_owned()
+    } else {
+        t!("time.h_min", h = minutes / 60, m = minutes % 60).into_owned()
+    }
 }
 
 pub(in crate::shell) fn plural(n: usize, one: &str, many: &str) -> String {
@@ -215,7 +206,14 @@ pub(in crate::shell) fn companies_subtitle(company: &CompanyView) -> Option<Stri
     let working = company.profiles.iter().filter(|fox| bot_working(fox, company, now)).count();
     // A hire waiting for your approval isn't a bot yet.
     let bots = company.profiles.iter().filter(|fox| !fox.pending).count();
-    counts(&[(bots, "bot", "bots"), (working, "working", "working")])
+    let mut parts = Vec::new();
+    if bots > 0 {
+        parts.push(crate::i18n::count(bots, "co.bots"));
+    }
+    if working > 0 {
+        parts.push(t!("co.working", count = working).into_owned());
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 /// Whether the bot counts in "N working", as the sidebar and Bots count it.
@@ -236,20 +234,12 @@ fn counts_as_working(state: WorkerState, runs: &[&loomfox_core::task_state::Task
     }
 }
 
-/// Counts joined with " · ", leaving out the zero ones: "2 bots · 1 working", never
-/// "0 bots". None when every count is zero, so the label is left out whole.
-pub(in crate::shell) fn counts(parts: &[(usize, &str, &str)]) -> Option<String> {
-    let shown: Vec<String> =
-        parts.iter().filter(|(n, ..)| *n > 0).map(|(n, one, many)| plural(*n, one, many)).collect();
-    (!shown.is_empty()).then(|| shown.join(" · "))
-}
-
 /// "Ren, Kit and Mika".
 pub(in crate::shell) fn and_list(names: &[String]) -> String {
     match names {
         [] => String::new(),
         [one] => one.clone(),
-        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+        [rest @ .., last] => t!("common.and_list", rest = rest.join(", "), last = last).into_owned(),
     }
 }
 
@@ -509,7 +499,7 @@ pub(in crate::shell) fn write_budget_stops(
                 activity::append(&stop.company, &event);
             },
             Err(error) => {
-                failed.insert(key, format!("Couldn't pause {}: {error}", stop.name));
+                failed.insert(key, t!("co.couldnt_pause", name = stop.name, error = error).into_owned());
             },
         }
     }
@@ -654,6 +644,9 @@ impl Shell {
             .child(self.new_worktree_dialog(theme, cx))
             .child(self.new_channel_dialog(theme, cx))
             .child(self.new_project_dialog(theme, cx))
+            .child(self.clone_sheet(theme, cx))
+            .child(self.empty_sheet(theme, cx))
+            .child(self.import_sheet(theme, cx))
             .child(self.skill_add_dialog(theme, cx))
             .child(self.skill_remove_dialog(theme, cx))
             .when(self.co.page == Page::Task, |this| this.child(self.discard_dialog(theme, cx)))
@@ -785,7 +778,7 @@ impl Shell {
             )
         };
         let section =
-            |label: &'static str| div().px_2().pt_4().pb_1().text_xs().text_color(theme.muted_foreground).child(label);
+            |label: SharedString| div().px_2().pt_4().pb_1().text_xs().text_color(theme.muted_foreground).child(label);
         // By company, so switching companies never plays a change.
         let needs_key = format!("co-needs-{}", company.path.display());
         let badge = (need_count > 0).then(|| ticking_badge(&needs_key, need_count, cx));
@@ -813,6 +806,7 @@ impl Shell {
             company.projects.iter().enumerate().filter(|(_, project)| !project.hidden).map(|(ix, project)| {
                 let id = project.id.clone();
                 let selected = page == Page::Project(project.id.clone());
+                let new = self.project_is_new(&project.id);
                 probed(
                     format!("co-project-{ix}"),
                     div()
@@ -830,6 +824,9 @@ impl Shell {
                         .hover(|this| this.bg(theme.accent).text_color(theme.foreground))
                         .child(icon(FOLDER).size(px(14.0)).flex_none().text_color(if selected { theme.accent_foreground } else { theme.muted_foreground }))
                         .child(div().flex_1().min_w_0().truncate().child(project.name.clone()))
+                        .when(new, |this| {
+                            this.child(div().flex_none().text_xs().font_weight(FontWeight::MEDIUM).text_color(brand::success()).child(t!("sidebar.new_chip")))
+                        })
                         // A project's page is in Companies; its folder and terminals are in Code.
                         .on_click(cx.listener(move |this, _, _, cx| this.open_project_page(&id, cx))),
                 )
@@ -855,7 +852,7 @@ impl Shell {
                         .when(selected, |this| this.bg(theme.accent).text_color(theme.accent_foreground))
                         .hover(|this| this.bg(theme.accent).text_color(theme.foreground))
                         .child(icon(FOLDER).size(px(14.0)).flex_none().text_color(if selected { theme.accent_foreground } else { theme.muted_foreground }))
-                        .child(div().flex_1().min_w_0().truncate().child("Discovery"))
+                        .child(div().flex_1().min_w_0().truncate().child(t!("co.discovery")))
                         .on_click(cx.listener(|this, _, _, cx| this.go(Page::Discovery, cx))),
                 ),
             );
@@ -866,7 +863,7 @@ impl Shell {
             .items_center()
             .justify_between()
             .pr_1()
-            .child(section("Channels"))
+            .child(section(t!("co.channels").into()))
             .child(div().pt_3().child(self.new_channel_button(theme, cx)));
         let new_channel = self.new_channel_row(theme, cx);
         let projects_heading = div()
@@ -874,7 +871,7 @@ impl Shell {
             .items_center()
             .justify_between()
             .pr_1()
-            .child(section("Projects"))
+            .child(section(t!("sidebar.projects").into()))
             .child(div().pt_3().child(self.add_project_menu(self.add_project_button(theme), cx)));
         div()
             .flex_none()
@@ -904,7 +901,7 @@ impl Shell {
                         .px_2()
                         .pb_3()
                         .child({
-                            let row = nav("needs", INBOX, "Needs you".into(), Page::Inbox, badge, cx);
+                            let row = nav("needs", INBOX, t!("co.needs_you").into(), Page::Inbox, badge, cx);
                             div().relative().child(row).when(rose, |this| {
                                 this.child(
                                     div()
@@ -922,24 +919,24 @@ impl Shell {
                                 )
                             })
                         })
-                        .child(nav("home", HOUSE, "Home".into(), Page::Home, None, cx))
-                        .child(nav("tasks", SQUARE_CHECK, "Tasks".into(), Page::Tasks, open_tasks, cx))
+                        .child(nav("home", HOUSE, t!("co.home").into(), Page::Home, None, cx))
+                        .child(nav("tasks", SQUARE_CHECK, t!("co.tasks").into(), Page::Tasks, open_tasks, cx))
                         .child(channels_heading)
                         .children(channels)
                         .child(new_channel)
-                        .child(section("Direct"))
+                        .child(section(t!("co.direct").into()))
                         .child(self.notes_row(company, theme, cx))
                         .children(self.direct_rows(company, theme, cx))
                         .child(projects_heading)
                         .children(projects)
-                        .child(section("Company"))
-                        .child(nav("workers", BOT, "Bots".into(), Page::Workers, None, cx))
-                        .child(nav("org", NETWORK, "Org chart".into(), Page::Org, None, cx))
-                        .child(nav("workflows", ROUTE, "Workflows".into(), Page::Workflows, None, cx))
-                        .child(nav("skills", ZAP, "Skills".into(), Page::Skills, None, cx))
-                        .child(nav("connectors", PLUG, "Connectors".into(), Page::Connectors, None, cx))
-                        .child(nav("spend", CIRCLE_DOLLAR_SIGN, "Spend".into(), Page::Spend, spend, cx))
-                        .child(nav("storefront", STORE, "Storefront".into(), Page::Storefront, None, cx)),
+                        .child(section(t!("co.company").into()))
+                        .child(nav("workers", BOT, t!("co.bots_nav").into(), Page::Workers, None, cx))
+                        .child(nav("org", NETWORK, t!("co.org_chart").into(), Page::Org, None, cx))
+                        .child(nav("workflows", ROUTE, t!("co.workflows").into(), Page::Workflows, None, cx))
+                        .child(nav("skills", ZAP, t!("co.skills").into(), Page::Skills, None, cx))
+                        .child(nav("connectors", PLUG, t!("co.connectors").into(), Page::Connectors, None, cx))
+                        .child(nav("spend", CIRCLE_DOLLAR_SIGN, t!("notify.spend").into(), Page::Spend, spend, cx))
+                        .child(nav("storefront", STORE, t!("co.storefront").into(), Page::Storefront, None, cx)),
                 ),
             )
     }
@@ -950,26 +947,26 @@ impl Shell {
         let limit = limit_usd(fox).unwrap_or_default();
         let raise = budget_raise(fox.budget);
         let line = if budget_stop {
-            format!("It reached its {} monthly budget, so its sessions are paused.", dollars(limit))
+            t!("co.paused_budget_line", limit = dollars(limit)).into_owned()
         } else {
             match fox.paused_reason.as_deref() {
-                Some(reason) if !reason.is_empty() => format!("Paused: {reason}."),
-                _ => "Its sessions are paused.".to_string(),
+                Some(reason) if !reason.is_empty() => t!("co.paused_reason", reason = reason).into_owned(),
+                _ => t!("co.paused_line").into_owned(),
             }
         };
         let id = fox.id.clone();
         let keep =
-            Button::new(("banner-keep", ix), "Keep paused").variant(ButtonVariant::Outline).size(ButtonSize::Sm).on_click(cx.listener({
+            Button::new(("banner-keep", ix), t!("co.keep_paused")).variant(ButtonVariant::Outline).size(ButtonSize::Sm).on_click(cx.listener({
                 let id = id.clone();
                 move |this, _, _, cx| this.keep_paused(&id, cx)
             }));
         let act = if budget_stop {
             // The same size as the budget alert's Raise.
-            crate::shell::pages::onboarding::chalk_button(("banner-raise", ix), format!("Raise to {} and resume", dollars(raise)), cx.listener(
+            crate::shell::pages::onboarding::chalk_button(("banner-raise", ix), t!("co.raise_resume", usd = dollars(raise)).into_owned(), cx.listener(
                 move |this, _, _, cx| this.raise_and_resume(&id, raise, cx),
             ))
         } else {
-            crate::shell::pages::onboarding::chalk_button(("banner-raise", ix), "Resume", cx.listener(move |this, _, _, cx| this.resume(&id, cx)))
+            crate::shell::pages::onboarding::chalk_button(("banner-raise", ix), t!("co.resume").into_owned(), cx.listener(move |this, _, _, cx| this.resume(&id, cx)))
         }
         .h(px(32.0))
         .px_4()
@@ -992,7 +989,7 @@ impl Shell {
                     .flex()
                     .flex_wrap()
                     .gap_x_1()
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("{} is paused.", fox.name)))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(t!("co.is_paused", name = fox.name)))
                     .child(div().text_color(theme.muted_foreground).child(line)),
             )
             .child(
@@ -1015,7 +1012,7 @@ impl Shell {
     pub(in crate::shell) fn need_parts(&self, company: &CompanyView, need: &Need, now: u64) -> NeedParts {
         let name_of = |id: &str| loomfox_core::approval::requester_words(id).or_else(|| company.profile(id).map(|fox| fox.name.clone())).unwrap_or_else(|| id.to_string());
         let portrait_of = |id: &str| company.profile(id).and_then(|fox| fox.portrait.clone());
-        let (who, portrait, title, line, action): (String, _, String, String, &'static str) = match need {
+        let (who, portrait, title, line, action): (String, _, String, String, SharedString) = match need {
             Need::Approval(item) => {
                 let mut line = vec![name_of(&item.requested_by)];
                 if let Some(channel) = &item.channel {
@@ -1023,7 +1020,7 @@ impl Shell {
                 }
                 // An access request: "Access · folder trust · Your message to Mira is waiting · 3m".
                 if let Some(ask) = item.access.as_ref().filter(|_| item.kind == Kind::Access) {
-                    line = vec![format!("Access · {}", ask.kind.words())];
+                    line = vec![t!("co.access_kind", kind = ask.kind.words()).into_owned()];
                     if !ask.why.is_empty() {
                         line.push(ask.why.clone());
                     }
@@ -1033,33 +1030,34 @@ impl Shell {
                 }
                 if let Some(hire) = &item.hire {
                     if let Some(budget) = hire.budget_usd {
-                        line.push(format!("asks for {} / month", dollars(budget)));
+                        line.push(t!("co.asks_month", usd = dollars(budget)).into_owned());
                     }
                     if !hire.skills.is_empty() {
-                        line.push(plural(hire.skills.len(), "skill", "skills"));
+                        line.push(crate::i18n::count(hire.skills.len(), "co.skills_count"));
                     }
                 }
                 if let Some(step) = &item.browser {
                     line.push(step.url.clone());
                 }
                 if let Some(by) = item.decide_by.as_deref().and_then(loomfox_core::time::parse_rfc3339) {
-                    line.push(format!("decide by {}", crate::shell::organisms::home_work::day_word(by, now)));
+                    line.push(t!("co.decide_by", day = crate::shell::organisms::home_work::day_word(by, now)).into_owned());
                 }
                 // What you asked before deciding: answered (with the answer), or being answered.
                 match item.questions.last() {
-                    Some(asked) if asked.answer.is_some() => line.push(format!("answered: {}", first_line(asked.answer.as_deref().unwrap_or_default()))),
-                    Some(_) => line.push(format!("you asked {}", name_of(&item.requested_by))),
+                    Some(asked) if asked.answer.is_some() => line.push(t!("co.answered", answer = first_line(asked.answer.as_deref().unwrap_or_default())).into_owned()),
+                    Some(_) => line.push(t!("co.you_asked", who = name_of(&item.requested_by)).into_owned()),
                     None => {},
                 }
                 let action = match item.kind {
-                    Kind::Hire => "Approve hire",
-                    Kind::Browser if item.browser.as_ref().is_some_and(|step| step.action == "signin") => "I signed in",
-                    Kind::Browser => "Allow once",
-                    Kind::Connector => "Connect",
-                    Kind::Access => "Allow",
-                    Kind::Simulator => "Allow for this task",
-                    _ => "Approve",
-                };
+                    Kind::Hire => t!("needs.approve_hire"),
+                    Kind::Browser if item.browser.as_ref().is_some_and(|step| step.action == "signin") => t!("needs.signed_in"),
+                    Kind::Browser => t!("needs.allow_once"),
+                    Kind::Connector => t!("needs.connect"),
+                    Kind::Access => t!("needs.allow"),
+                    Kind::Simulator => t!("needs.allow_task"),
+                    _ => t!("needs.approve"),
+                }
+                .into();
                 // A folder several bots wait on: all of them, as the item says.
                 let who = match item.access.as_ref().filter(|ask| item.kind == Kind::Access && !ask.also.is_empty()) {
                     Some(ask) => loomfox_core::approval::join_names(&ask.waiters().iter().map(|waiter| name_of(&waiter.fox)).collect::<Vec<_>>()),
@@ -1070,7 +1068,7 @@ impl Shell {
             Need::Question(run) => {
                 let who = run.fox.as_deref().map(name_of).unwrap_or_else(|| run.agent.clone());
                 let portrait = run.fox.as_deref().and_then(portrait_of);
-                let action = run_need_actions(run, now).first().map_or("Open", |(label, _)| *label);
+                let action = run_need_actions(run, now).first().map_or_else(|| t!("notify.open").into(), |(label, _)| label.clone());
                 (who.clone(), portrait, run_need_title(run, &who, now), run_line(run, now), action)
             },
             Need::Mail(mail) => {
@@ -1078,9 +1076,9 @@ impl Shell {
                 let about = mail_about(mail);
                 // About an approval: its whole title, never the mail's "Re: Approval #5: …".
                 let title = crate::shell::pages::reply_page::row_title(company, mail, &who).unwrap_or_else(|| match mail.kind {
-                    MailKind::Question => format!("{who} asks: {about}"),
-                    MailKind::Done => format!("{who} finished: {about}"),
-                    MailKind::Reply => format!("{who} replied: {about}"),
+                    MailKind::Question => t!("co.mail_asks", who = who, about = about).into_owned(),
+                    MailKind::Done => t!("co.mail_finished", who = who, about = about).into_owned(),
+                    MailKind::Reply => t!("co.mail_replied", who = who, about = about).into_owned(),
                     MailKind::Message => format!("{who}: {about}"),
                 });
                 let mut line = vec![mail_excerpt(&mail.body)];
@@ -1089,10 +1087,11 @@ impl Shell {
                 }
                 // As Needs you words it: a question is answered, anything else replied to.
                 let action = match mail.kind {
-                    MailKind::Done => "Mark read",
-                    MailKind::Question => "Answer",
-                    MailKind::Message | MailKind::Reply => "Reply",
-                };
+                    MailKind::Done => t!("needs.mark_read"),
+                    MailKind::Question => t!("needs.answer"),
+                    MailKind::Message | MailKind::Reply => t!("needs.reply"),
+                }
+                .into();
                 (who, crate::shell::Shell::mail_bot(company, mail).and_then(|fox| fox.portrait.clone()), title, line.join(" · "), action)
             },
             Need::Memory(run) => {
@@ -1101,17 +1100,17 @@ impl Shell {
                 (
                     who.clone(),
                     portrait_of(worker),
-                    format!("Settle {who}'s memory"),
-                    format!("Run #{} changed the same lines as another run", run.n),
-                    "Settle",
+                    t!("co.settle_title", who = who).into_owned(),
+                    t!("co.settle_line", n = run.n).into_owned(),
+                    t!("needs.settle").into(),
                 )
             },
             Need::Setup(failed) => {
                 let line = match failed.code {
-                    Some(code) => format!("Exited with code {code}; its tab says why"),
-                    None => "Stopped; its tab says why".to_string(),
+                    Some(code) => t!("co.setup_exited", code = code).into_owned(),
+                    None => t!("co.setup_stopped").into_owned(),
                 };
-                ("Setup".to_string(), None, format!("Setup failed in {}", failed.task), line, "Open tab")
+                (t!("co.setup").into_owned(), None, t!("notify.setup_failed", task = failed.task).into_owned(), line, t!("needs.open_tab").into())
             },
             Need::Budget(fox) => {
                 let limit = limit_usd(fox).unwrap_or_default();
@@ -1122,19 +1121,17 @@ impl Shell {
                     (
                         fox.name.clone(),
                         fox.portrait.clone(),
-                        format!("Allow {} more spend?", fox.name),
-                        failed.unwrap_or_else(|| {
-                            format!("at its {} budget · once adds {} this month", dollars(limit), dollars(more))
-                        }),
-                        "Allow once",
+                        t!("co.allow_spend_title", name = fox.name).into_owned(),
+                        failed.unwrap_or_else(|| t!("co.allow_spend_line", limit = dollars(limit), more = dollars(more)).into_owned()),
+                        t!("needs.allow_once").into(),
                     )
                 } else {
                     (
                         fox.name.clone(),
                         fox.portrait.clone(),
-                        format!("Raise {}'s budget", fox.name),
-                        failed.unwrap_or_else(|| format!("paused at its {} monthly budget", dollars(limit))),
-                        "Raise budget",
+                        t!("co.raise_title", name = fox.name).into_owned(),
+                        failed.unwrap_or_else(|| t!("co.raise_line", limit = dollars(limit)).into_owned()),
+                        t!("notify.raise_budget").into(),
                     )
                 }
             },
@@ -1261,7 +1258,7 @@ impl Shell {
             None => name.clone(),
         };
         let stop_run = run.clone();
-        let stop = Button::new(("run-stop", ix), "Stop").variant(ButtonVariant::Outline).size(ButtonSize::Xs).on_click(
+        let stop = Button::new(("run-stop", ix), t!("co.stop")).variant(ButtonVariant::Outline).size(ButtonSize::Xs).on_click(
             cx.listener(move |this, _, _, cx| {
                 this.co.stop = Some(stop_run.clone());
                 cx.notify();
@@ -1301,7 +1298,7 @@ impl Shell {
             NeedAction::Raise(id, usd) => self.raise_and_resume(&id, usd, cx),
             NeedAction::Allow(id) => {
                 let name = self.current_company().and_then(|c| c.profile(&id)).map(|fox| fox.name.clone()).unwrap_or_else(|| id.clone());
-                let refused = format!("{name} is still over budget; raise the budget on its Budget tab.");
+                let refused = t!("co.still_over", name = name).into_owned();
                 self.change_budget_and_resume(&id, refused, cx, loomfox_core::usage::allow_once)
             },
             // Companies mode answers on the message's page, with what it is about.
@@ -1309,7 +1306,7 @@ impl Shell {
             // Code mode can't open a Companies page (only the top nav switches modes): its
             // Messages list answers in a dialog.
             NeedAction::Reply(mail) => {
-                let input = cx.new(|cx| TextInput::new(cx).placeholder("Your answer"));
+                let input = cx.new(|cx| TextInput::new(cx).placeholder(t!("co.your_answer")));
                 window.focus(&input.focus_handle(cx), cx);
                 self.co.answer = Some((mail, input));
                 cx.notify();
@@ -1324,8 +1321,8 @@ impl Shell {
                 if self.mode == CODE_MODE {
                     let name = self.current_company().and_then(|c| c.profile(&worker)).map(|fox| fox.name.clone()).unwrap_or(worker);
                     self.bar.notice = Some((
-                        format!("Settle {name}'s memory"),
-                        format!("Two runs changed the same lines of {name}'s memory. Change it on {name}'s page in Companies."),
+                        t!("co.settle_title", who = name).into_owned(),
+                        t!("co.settle_code_line", name = name).into_owned(),
                     ));
                     self.bar.notice_link = None;
                     cx.notify();
@@ -1365,12 +1362,12 @@ impl Shell {
         let Some((mail, input)) = self.co.answer.clone() else { return };
         let text = input.read(cx).text().trim().to_string();
         if text.is_empty() {
-            self.co.error = Some("Write your answer first.".into());
+            self.co.error = Some(t!("co.write_answer").into());
             cx.notify();
             return;
         }
         let Some(company) = self.current_company().map(|company| company.path.clone()) else { return };
-        let result = loomfox_core::Company::open(&company).ok_or_else(|| "The company is gone.".to_string()).and_then(|view| {
+        let result = loomfox_core::Company::open(&company).ok_or_else(|| t!("co.company_gone").into_owned()).and_then(|view| {
             loomfox_core::orchestrate::reply(
                 &view,
                 &loomfox_core::orchestrate::Sender::You,
@@ -1399,11 +1396,11 @@ impl Shell {
     pub(in crate::shell) fn mark_run_done(&mut self, run: &RunView, cx: &mut Context<Self>) {
         let result = (|| {
             let (company, mut dispatch) = loomfox_core::dispatch::by_session_file(&run.file)
-                .ok_or("This session wasn't started on a task, so there's no run to finish.")?;
+                .ok_or_else(|| t!("co.no_task_run").into_owned())?;
             if dispatch.ended.is_some() {
-                return Err("This run is already done.".to_string());
+                return Err(t!("co.run_done_already").into_owned());
             }
-            let view = loomfox_core::Company::open(&company).ok_or("The company is gone.")?;
+            let view = loomfox_core::Company::open(&company).ok_or_else(|| t!("co.company_gone").into_owned())?;
             let said = match &run.state {
                 loomfox_core::task_state::TaskState::StoppedNoReport { last_message: Some(text), .. } => text.clone(),
                 _ => String::new(),
@@ -1452,14 +1449,14 @@ impl Shell {
             .flex()
             .gap_2()
             .on_children_prepainted(|bounds, _, _| crate::probe::record_all("answer-footer-", &bounds))
-            .child(Button::new("answer-cancel", "Cancel").variant(ButtonVariant::Outline).on_click(cx.listener(
+            .child(Button::new("answer-cancel", t!("common.cancel")).variant(ButtonVariant::Outline).on_click(cx.listener(
                 |this, _, _, cx| {
                     this.co.answer = None;
                     cx.notify();
                 },
             )))
-            .child(Button::new("answer-send", "Send").on_click(cx.listener(|this, _, _, cx| this.send_answer(cx))));
-        let title = asked.as_ref().map(|mail| format!("Answer {}", mail_sender(mail))).unwrap_or_default();
+            .child(Button::new("answer-send", t!("co.send")).on_click(cx.listener(|this, _, _, cx| this.send_answer(cx))));
+        let title = asked.as_ref().map(|mail| t!("co.answer_who", who = mail_sender(mail)).into_owned()).unwrap_or_default();
         Dialog::new("answer-mail", open)
             .width(px(520.0))
             .title(title)
@@ -1532,7 +1529,7 @@ impl Shell {
         let result = loomfox_core::approval::get(&company, &n.to_string()).and_then(|item| {
             let trash = crate::data::trash_for_discovery();
             if status == Status::Declined && item.kind == Kind::Hire && trash.is_none() {
-                return Err("Loomfox can't find the Trash to put the declined bot's folder in.".to_string());
+                return Err(t!("co.no_trash").into_owned());
             }
             let decided = loomfox_core::approval::decide(&company, &item, status, note, trash.as_deref())?;
             // A held message to everyone goes out once you approve it.
@@ -1573,10 +1570,10 @@ impl Shell {
     /// because the page already shows it.
     pub(in crate::shell) fn allow_folder(&mut self, company: std::path::PathBuf, item: loomfox_core::approval::Approval, scope: crate::host::summon::Scope, say: bool, cx: &mut Context<Self>) {
         let job = cx.background_executor().spawn(async move {
-            let view = loomfox_core::Company::open(&company).ok_or("The company's folder is gone.")?;
+            let view = loomfox_core::Company::open(&company).ok_or_else(|| t!("co.company_folder_gone").into_owned())?;
             let globe = loomfox_core::worker::globe_of(&company).unwrap_or_default();
-            let claude_json = loomfox_core::folder_trust::user_claude_json().ok_or("No home folder.")?;
-            let host = || crate::host::shared().ok_or_else(|| "The session host isn't running".to_string());
+            let claude_json = loomfox_core::folder_trust::user_claude_json().ok_or_else(|| t!("co.no_home").into_owned())?;
+            let host = || crate::host::shared().ok_or_else(|| t!("co.no_host").into_owned());
             let answered = crate::host::summon::allow_folder(host, &globe, &view, &item, &claude_json, &scope)?;
             let waiting: Vec<String> = item
                 .access
@@ -1621,7 +1618,7 @@ impl Shell {
             return;
         }
         let job = cx.background_executor().spawn(async move {
-            let host = || crate::host::shared().ok_or_else(|| "The session host isn't running".to_string());
+            let host = || crate::host::shared().ok_or_else(|| t!("co.no_host").into_owned());
             let globe = loomfox_core::worker::globe_of(&company.path).unwrap_or_default();
             let claude_json = loomfox_core::folder_trust::user_claude_json().unwrap_or_default();
             crate::host::decided::start(host, crate::host::dir().as_deref(), &claude_json, &company, follow, |worker| {
@@ -1641,7 +1638,7 @@ impl Shell {
     /// Sets the worker's monthly budget to `usd`, clears its pause and resumes its agents.
     pub(in crate::shell) fn raise_and_resume(&mut self, id: &str, usd: f64, cx: &mut Context<Self>) {
         let name = self.current_company().and_then(|c| c.profile(id)).map(|fox| fox.name.clone()).unwrap_or_else(|| id.to_string());
-        let refused = format!("{name} has spent {} or more; raise the budget above that.", dollars(usd));
+        let refused = t!("co.spent_more", name = name, usd = dollars(usd)).into_owned();
         self.change_budget_and_resume(id, refused, cx, move |company, id| fox::set_monthly_budget(company, id, usd));
     }
 
@@ -1755,18 +1752,18 @@ impl Shell {
             })
             .or_else(|| run.as_ref().map(|run| run.agent.clone()))
             .unwrap_or_default();
-        let what = run.as_ref().and_then(|run| run.task.clone()).unwrap_or_else(|| "its work".into());
+        let what = run.as_ref().and_then(|run| run.task.clone()).unwrap_or_else(|| t!("co.its_work").into());
         let footer = div()
             .flex()
             .gap_2()
             .on_children_prepainted(|bounds, _, _| crate::probe::record_all("stop-footer-", &bounds))
-            .child(Button::new("stop-cancel", "Keep running").variant(ButtonVariant::Outline).on_click(cx.listener(
+            .child(Button::new("stop-cancel", t!("co.keep_running")).variant(ButtonVariant::Outline).on_click(cx.listener(
                 |this, _, _, cx| {
                     this.co.stop = None;
                     cx.notify();
                 },
             )))
-            .child(Button::new("stop-confirm", "Stop").variant(ButtonVariant::Destructive).on_click(cx.listener(
+            .child(Button::new("stop-confirm", t!("co.stop")).variant(ButtonVariant::Destructive).on_click(cx.listener(
                 |this, _, _, cx| {
                     if let Some(run) = this.co.stop.take() {
                         this.stop_run(run, cx);
@@ -1776,16 +1773,14 @@ impl Shell {
             )));
         Dialog::new("stop-run", run.is_some())
             .width(px(440.0))
-            .title(format!("Stop {name}?"))
+            .title(t!("co.stop_title", name = name))
             .on_open_change(cx.listener(|this, open: &bool, _, cx| {
                 if !*open {
                     this.co.stop = None;
                     cx.notify();
                 }
             }))
-            .child(div().text_sm().text_color(theme.muted_foreground).child(format!(
-                "{name}'s session on “{what}” ends now. What it changed so far stays in its folder."
-            )))
+            .child(div().text_sm().text_color(theme.muted_foreground).child(t!("co.stop_line", name = name, what = what)))
             .footer(footer)
             .into_any_element()
     }
@@ -1793,7 +1788,7 @@ impl Shell {
     /// Ends a run's session in the session host, off the UI thread.
     fn stop_run(&mut self, run: RunView, cx: &mut Context<Self>) {
         let Some(host) = crate::host::shared() else {
-            self.co.error = Some("There's no session host running, so there is no session to stop.".into());
+            self.co.error = Some(t!("co.no_host_stop").into());
             return;
         };
         let file = run.file.to_string_lossy().into_owned();
@@ -1807,7 +1802,7 @@ impl Shell {
                 .map(|info| info.id)
                 .collect();
             if found.is_empty() {
-                return Err("That session has already ended.".to_string());
+                return Err(t!("co.session_ended").into_owned());
             }
             for id in found {
                 host.kill_session(id).map_err(|error| error.to_string())?;
@@ -1836,17 +1831,17 @@ impl Shell {
             .flex()
             .gap_2()
             .on_children_prepainted(|bounds, _, _| crate::probe::record_all("changes-footer-", &bounds))
-            .child(Button::new("changes-cancel", "Cancel").variant(ButtonVariant::Outline).on_click(cx.listener(
+            .child(Button::new("changes-cancel", t!("common.cancel")).variant(ButtonVariant::Outline).on_click(cx.listener(
                 |this, _, _, cx| {
                     this.co.changes = None;
                     cx.notify();
                 },
             )))
-            .child(Button::new("changes-send", if send_back { "Send back" } else { "Request changes" }).on_click(cx.listener(|this, _, _, cx| {
+            .child(Button::new("changes-send", if send_back { t!("co.send_back") } else { t!("co.request_changes") }).on_click(cx.listener(|this, _, _, cx| {
                 let Some((n, input)) = this.co.changes.clone() else { return };
                 let note = input.read(cx).text().trim().to_string();
                 if note.is_empty() {
-                    this.co.error = Some("Say what should change.".into());
+                    this.co.error = Some(t!("co.say_change").into());
                     cx.notify();
                     return;
                 }
@@ -1855,7 +1850,7 @@ impl Shell {
             })));
         Dialog::new("request-changes", open)
             .width(px(480.0))
-            .title(if send_back { "Send back" } else { "Request changes" })
+            .title(if send_back { t!("co.send_back") } else { t!("co.request_changes") })
             .on_open_change(cx.listener(|this, open: &bool, _, cx| {
                 if !*open {
                     this.co.changes = None;
@@ -1871,7 +1866,7 @@ impl Shell {
                         div()
                             .text_sm()
                             .text_color(theme.muted_foreground)
-                            .child("The bot who asked reads your note and asks again when it's done."),
+                            .child(t!("co.changes_line")),
                     )
                     .children(input.map(|input| probed("changes-note", input))),
             )
@@ -1880,7 +1875,7 @@ impl Shell {
     }
 
     pub(in crate::shell) fn open_changes(&mut self, n: u32, window: &mut Window, cx: &mut Context<Self>) {
-        let input = cx.new(|cx| TextInput::new(cx).placeholder("What should change"));
+        let input = cx.new(|cx| TextInput::new(cx).placeholder(t!("co.what_change")));
         window.focus(&input.focus_handle(cx), cx);
         self.co.changes = Some((n, input));
         cx.notify();
@@ -1893,7 +1888,7 @@ pub(in crate::shell) struct NeedParts {
     pub portrait: Option<PathBuf>,
     pub title: String,
     pub line: String,
-    pub action: &'static str,
+    pub action: SharedString,
     pub open: Page,
     pub act: NeedAction,
 }
@@ -1926,19 +1921,19 @@ pub(in crate::shell) fn run_need_title(run: &RunView, who: &str, now: u64) -> St
     use loomfox_core::task_state::TaskState;
     let what = run.task.clone().unwrap_or_else(|| who.to_string());
     match &run.state {
-        TaskState::NeedsYou { question, .. } if !question.is_empty() => format!("{who} asks: {}", markdown::plain_line(question)),
-        TaskState::NeedsYou { .. } => format!("{who} is waiting for your answer"),
-        TaskState::StoppedNoReport { .. } => format!("{what} stopped without reporting"),
-        TaskState::Interrupted { since } => format!("{what} was interrupted {}", loomfox_core::time::ago(*since, now)),
-        TaskState::Failed { why, .. } => format!("{what} failed: {why}"),
-        other => format!("{what}: {}", other.face(now).label),
+        TaskState::NeedsYou { question, .. } if !question.is_empty() => t!("co.run_asks", who = who, question = markdown::plain_line(question)).into_owned(),
+        TaskState::NeedsYou { .. } => t!("co.run_waiting", who = who).into_owned(),
+        TaskState::StoppedNoReport { .. } => t!("co.run_stopped", what = what).into_owned(),
+        TaskState::Interrupted { since } => t!("co.run_interrupted", what = what, ago = crate::i18n::ago(*since, now)).into_owned(),
+        TaskState::Failed { why, .. } => t!("co.run_failed", what = what, why = why).into_owned(),
+        other => format!("{what}: {}", crate::i18n::state_line(other, now)),
     }
 }
 
 /// The buttons a session in Needs you offers, from its state's actions: Reply only while its
 /// program runs to read it. A session whose program is gone isn't here at all: it ended by
 /// itself and left its task.
-pub(in crate::shell) fn run_need_actions(run: &RunView, now: u64) -> Vec<(&'static str, NeedAction)> {
+pub(in crate::shell) fn run_need_actions(run: &RunView, now: u64) -> Vec<(SharedString, NeedAction)> {
     use loomfox_core::task_state::{Action, TaskState};
     let alive = run.reachable && !matches!(run.state, TaskState::Interrupted { .. });
     let face = run.state.face(now);
@@ -1948,14 +1943,14 @@ pub(in crate::shell) fn run_need_actions(run: &RunView, now: u64) -> Vec<(&'stat
         .filter_map(|action| {
             let run = run.clone();
             Some(match action {
-                Action::Answer => ("Answer", NeedAction::Answer(run)),
-                Action::Reply if alive => ("Reply", NeedAction::Answer(run)),
+                Action::Answer => (t!("needs.answer").into(), NeedAction::Answer(run)),
+                Action::Reply if alive => (t!("needs.reply").into(), NeedAction::Answer(run)),
                 Action::Reply => return None,
-                Action::Review if run.task_key.is_some() => ("Review", NeedAction::Review(run)),
+                Action::Review if run.task_key.is_some() => (t!("needs.review").into(), NeedAction::Review(run)),
                 Action::Review => return None,
-                Action::MarkDone if run.task_key.is_some() => ("Mark done", NeedAction::MarkDone(run)),
+                Action::MarkDone if run.task_key.is_some() => (t!("needs.mark_done").into(), NeedAction::MarkDone(run)),
                 Action::MarkDone => return None,
-                Action::OpenTerminal => ("Open terminal", NeedAction::Answer(run)),
+                Action::OpenTerminal => (t!("activity.open_terminal").into(), NeedAction::Answer(run)),
                 // Row buttons only: no state that needs you offers them.
                 Action::Stop | Action::CheckIn | Action::Resume => return None,
             })
@@ -2003,7 +1998,7 @@ pub(in crate::shell) fn first_line(text: &str) -> String {
 /// "Fix the signup form's time zones · 4 min · $0.38 so far".
 pub(in crate::shell) fn run_line(run: &RunView, now: u64) -> String {
     let what = run.task.clone().or_else(|| run.detail.as_deref().map(crate::shell::organisms::markdown::plain_line)).unwrap_or_else(|| run.project.clone());
-    format!("{what} · {} · {} so far", elapsed(run.started, now), dollars(run.usd))
+    t!("co.run_line", what = what, time = elapsed(run.started, now), usd = dollars(run.usd)).into_owned()
 }
 
 pub(in crate::shell) fn list_row(badge: AnyElement, title: &str, line: &str, theme: &Theme) -> Div {
@@ -2057,13 +2052,13 @@ fn count_pill(n: impl IntoElement) -> AnyElement {
         .into_any_element()
 }
 
-pub(in crate::shell) fn heading(text: &'static str, count: Option<usize>, right: Option<AnyElement>) -> Div {
+pub(in crate::shell) fn heading(text: impl Into<SharedString>, count: Option<usize>, right: Option<AnyElement>) -> Div {
     div()
         .flex()
         .items_center()
         .gap_2()
         .font_weight(FontWeight::SEMIBOLD)
-        .child(text)
+        .child(text.into())
         .children(count.filter(|n| *n > 0).map(count_badge))
         .child(div().flex_1())
         .children(right)
@@ -2159,8 +2154,8 @@ pub(in crate::shell) fn unread_badge(n: usize, probe: String, cx: &App) -> Optio
 /// The folder an access ask is about, in words: "#contribution’s folder", else "that folder".
 pub(in crate::shell) fn folder_words(place: &str) -> String {
     match place.trim() {
-        "" => "that folder".to_string(),
-        place => format!("{place}\u{2019}s folder"),
+        "" => t!("co.that_folder").into_owned(),
+        place => t!("co.place_folder", place = place).into_owned(),
     }
 }
 
@@ -2182,13 +2177,13 @@ fn folder_scope(ask: &loomfox_core::approval::AccessRequest, on_detail_page: boo
 /// What an Allow on a folder came to: "Nadia, Reed and Theo can work in #contribution’s folder
 /// now and are answering.", naming up to three bots, else "Your bots".
 fn allowed_line(bots: &[String], folder: &str, answering: bool) -> String {
-    let who = if (1..=3).contains(&bots.len()) { loomfox_core::approval::join_names(bots) } else { "Your bots".to_string() };
-    let answers = match (answering, bots.len()) {
-        (false, _) => "",
-        (true, 1) => " and is answering",
-        (true, _) => " and are answering",
-    };
-    format!("{who} can work in {folder} now{answers}.")
+    let who = if (1..=3).contains(&bots.len()) { loomfox_core::approval::join_names(bots) } else { t!("co.your_bots").into_owned() };
+    match (answering, bots.len()) {
+        (false, _) => t!("co.allowed", who = who, folder = folder),
+        (true, 1) => t!("co.allowed_answering_one", who = who, folder = folder),
+        (true, _) => t!("co.allowed_answering_other", who = who, folder = folder),
+    }
+    .into_owned()
 }
 
 #[cfg(test)]
@@ -2270,7 +2265,7 @@ mod tests {
     use std::path::PathBuf;
 
     use loomfox_core::approval::{Approval, Kind};
-    use super::{and_list, budget_raise, budget_stop_targets, budget_stops, counts, counts_as_working, dollars, elapsed, mail_excerpt, month_name, write_budget_stops};
+    use super::{and_list, budget_raise, budget_stop_targets, budget_stops, counts_as_working, dollars, elapsed, mail_excerpt, month_name, write_budget_stops};
 
     /// The bug: four bots answered "hi everyone" in a thread and ended their turns (Stop), their
     /// interactive agents left running at the prompt. Every reply still said "Working for 38s",
@@ -2382,17 +2377,6 @@ mod tests {
         let moved = vec![(targets[0].0.clone(), targets[0].1.clone(), elsewhere)];
         assert!(super::is_budget_stop_target(&moved, Some("scout"), Some(&row)));
         assert!(!super::is_budget_stop_target(&moved, Some("fern"), Some(&row)), "only the stopped worker");
-    }
-
-    #[test]
-    fn counts_leave_out_zeros() {
-        let none = counts(&[(0, "bot", "bots"), (0, "working", "working")]);
-        assert_eq!(none, None);
-        assert_eq!(counts(&[(2, "bot", "bots"), (0, "working", "working")]).as_deref(), Some("2 bots"));
-        assert_eq!(
-            counts(&[(1, "project", "projects"), (3, "bot", "bots")]).as_deref(),
-            Some("1 project · 3 bots")
-        );
     }
 
     #[test]

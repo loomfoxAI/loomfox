@@ -259,7 +259,7 @@ pub(in crate::shell) fn who_line(faces: Vec<AnyElement>, words: String, theme: &
 
 /// A 32px pill. `name` is a muted caption before the value ("Effort Medium"); `filled` is the
 /// context pill's look, the others are outlined.
-pub(in crate::shell) fn pill(name: Option<&'static str>, value: String, filled: bool, theme: &Theme) -> gpui::Div {
+pub(in crate::shell) fn pill(name: Option<String>, value: String, filled: bool, theme: &Theme) -> gpui::Div {
     div()
         .flex()
         .flex_none()
@@ -425,7 +425,7 @@ impl RenderOnce for ContextHover {
 
 /// An agent, model or effort pill: a logo (`lead`: the agent's or the model maker's mark), a
 /// `name` caption (effort), the value and a chevron, 32px, outlined.
-pub(in crate::shell) fn picker_pill(id: String, lead: Option<AnyElement>, name: Option<&'static str>, value: String, theme: &Theme) -> gpui::Stateful<gpui::Div> {
+pub(in crate::shell) fn picker_pill(id: String, lead: Option<AnyElement>, name: Option<String>, value: String, theme: &Theme) -> gpui::Stateful<gpui::Div> {
     let hover = theme.accent;
     let pill = match lead {
         Some(lead) => div()

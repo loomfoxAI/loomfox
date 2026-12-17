@@ -1269,6 +1269,12 @@ Add MCP server button. Model tokens are on Spend.
 - ⌘K: in Companies mode, search inside the company; in Code, the + menu's search.
 - ⌥⌘N: New globe. ⌥⌘1–⌥⌘9: switch to that globe (in folder order). ⇧⌘N is already New project
   and ⌃⌘1–3 switch modes, so globes use ⌥⌘. The bindings are in `app_menu.rs`.
+- ⌘O: Open a folder, ⇧⌘G: Clone from a git repo. In Companies mode they add the project where you
+  are (the sidebar's Projects "+" menu); in Code mode they are Code's Open a folder and Clone from GitHub.
+  The same menu's Import existing projects… (and `loomfox import folders|orca|claude-code|cursor`)
+  links many at once (`loomfox_core::import`); the other app is only read (Orca's database from a
+  copy). Sessions it brings wait in the project's `imported.toml` as Idle rows under You in Code
+  mode, and resume with the agent's own flag only when clicked; they never go through recovery.
 
 These work with a terminal focused: the terminal passes ⌘-keys it doesn't use on to the app.
 
@@ -2175,11 +2181,11 @@ While Loomfox runs from `/Applications`, run `scripts/bundle-macos.sh --install`
 
 `app/src/status_item.rs` puts the fox in the macOS menu bar (an `NSStatusItem`, through the
 `tray-icon` crate; macOS only for now). Its menu: **Open Loomfox**, the Needs you count (also the
-title beside the icon when it isn't 0), **Settings…**, **Check for Updates…**, **Quit
-Completely…** and **Quit**. Every item but Open and Quit shows the window and dispatches the same
-action as the app menu, so the Shell's menu handlers do the work. **Quit** leaves the session host
-running (agents keep working); **Quit Completely…** (also in the Loomfox menu) asks, ends every tab
-in the host, stops the host and quits. The icon is `app/assets/icon/MenuBarTemplate@2x.png`, the
+title beside the icon when it isn't 0), **Settings…**, **Check for Updates…** and **Quit**. Every
+item but Open and Quit shows the window and dispatches the same action as the app menu, so the
+Shell's menu handlers do the work. **Quit** (⌘Q, here and in the Loomfox menu) is the only quit: it
+leaves the session host running, so agents keep working and every row is there when Loomfox opens
+again. There is no quit that ends the sessions. The icon is `app/assets/icon/MenuBarTemplate@2x.png`, the
 brandbook's fox glyph as a black template image that macOS tints for the bar. View › Show in Menu
 Bar hides it (`view.menu_bar_icon` in `ui.json`).
 
@@ -2195,11 +2201,59 @@ doesn't. The host ends each session (`run_end`: its exit line and its dispatch) 
 ends, ends the runs an earlier host left going when it starts, and leaves
 once nothing runs and no app has been connected for 10 minutes (`LOOMFOX_HOST_IDLE_SECS`).
 `LOOMFOX_HOST_DIR` moves its folder; `LOOMFOX_NO_HOST=1` runs tabs inside the app as before.
-To stop it: `kill $(cat ~/Library/Application\ Support/Loomfox/host.pid)` (this ends every tab).
+To stop it: `kill $(cat ~/Library/Application\ Support/Loomfox/host.pid)` (its programs end; their rows
+stay and resume when opened, see below).
 SIGTERM, SIGINT and SIGHUP stop it within a few seconds (`server::stop`, after the `session-host`
 command's `platform::catch_stop`): it hangs up on every program's process group, kills the groups
 still there after 2 s, ends each run "host lost", removes `host.sock` and `host.pid` and exits 0.
 The app's link then starts a fresh host as after any other loss. Quit and updates never signal it.
+
+A tab whose program went with the host (killed, a logout, a reboot, an update's swap) keeps its
+row: when Loomfox opens, or when a new host answers, it comes back idle with nothing running
+(`TerminalView::waiting`, `shell/organisms/recovery.rs`). Opening it (its row, its tab, a click or
+a key in it) starts it again on the host in its place (`loomfox_host::recover::respawn`): an agent
+with its resume flag on its own conversation (`claude --resume <id>`, no prompt sent), a shell in
+its folder. Nothing starts until then, except that a bot whose session waits and gets mail
+(`loomfox send`, a reply) or a wake that would start its run in that folder (a channel mention,
+a task sent back) has that session resumed in place and the message typed in
+(`loomfox_host::recover::resume_for_mail`, and `resume_run` + `mail_run` from `summon::start`):
+the same row, run and conversation go on, never a fresh run beside it. `resume_run` holds a lock
+per session (in the host folder's `resuming/`) and looks at the host again under it, so two
+callers never start it twice. A resume by itself waits at most `LOOMFOX_RESUME_WAIT_SECS` for that
+lock; opening a tab doesn't wait at all (`recover::BUSY`: the tab stays waiting). A lock, host or
+spawn failure (`NotResumed::Failed`) holds the mail or fails the wake, never a fresh run beside the
+waiting session; only a session that can't go back to its folder or agent leaves the wake to a
+fresh run. Locks untouched for a week are cleared. The folder is resolved once (symlinks
+followed), and the gates and the spawn use that path. A run younger than `SPAWN_GRACE` with no end or resume recorded
+may still be launching and isn't resumed. Its launch is made again from Loomfox's own records,
+never from the session file (its agent can write it): the bot's agent now, the folder its launch
+kept in its run (`Run::folder`; only its run's own folder, or, for a tab you opened for it in
+Code mode, its project's repository or one of the repository's own worktrees directly under the
+project's `worktrees/` or `work/`, never one git lists elsewhere), its task's key, the bot's settings, and the resume
+flag with the conversation id kept in the run's record (`dispatch::Run::conversation`: chosen at
+launch, `--session-id`, or at a fresh start in its place). Only those resume by themselves. An
+agent that takes no id at launch (Codex, Devin) has the first id Loomfox's own hook reports kept
+(`Run::reported_conversation`; only from a hook run for its own `LOOMFOX_SESSION` that shows the
+`LOOMFOX_HOOK_TOKEN` its launch gave its agent, whose SHA-256 the run keeps), and a run from before ids were kept (`Run::ids_kept` false) has
+its file's valid id, kept once resumed; both resume only when you open their tab, and mail for
+them waits until then (a resumed Codex session says nothing at startup either). After `/clear`
+Claude Code names another conversation, so that session doesn't resume and starts fresh. A file that names another agent, folder or conversation, or a flag
+Loomfox doesn't give, marks the run never to start again (`dispatch::Run::not_resumable`, kept in
+its record); a shell or a bot now on another agent leaves it to a fresh run. Opening a bot's
+waiting tab makes its launch the same way, without the gates (`recover::plan`); opening your own
+makes it from its start record with no bot identity or settings, so a file's arguments are never
+replayed and your own sessions lose flags they were first started with. `resume_run` asks a fresh run's
+gates about that exact folder and agent (`summon::may_resume`): a paused, over-budget or unhired bot
+keeps its mail, and one whose folder trust was taken back is held with an access request in
+Needs you, whatever folder the wake came from. Its mail is typed in only once its agent says it
+is back itself (`wake::agent_back`: a hook or its transcript, not the "Recovered" Loomfox
+writes; Claude Code's SessionStart, which may come before a dialog draws, counts only once nothing
+else came for `wake::START_QUIET`; `LOOMFOX_RESUME_WAIT_SECS`, 20 s by default), else it waits for the end of a turn. A
+wake taken as mail is from whoever wrote it (a post's author, Loomfox, you, a bot). The app
+shows the resumed session in the waiting tab (`Shell::adopt_waiting`). Until then the session,
+and its task in Companies, read Idle (`task_state`: a `host_lost` exit with its tab kept and its
+folder there). An update's swap leaves them waiting the same way; the status bar's chip says
+"Finish update: sessions resume when opened".
 
 For testing, `LOOMFOX_BUNDLE_OUT`, `LOOMFOX_INSTALL_DIR` and `LOOMFOX_UPDATE_STATUS` move the bundle,
 the install folder and the progress file; `LOOMFOX_UPDATE_POLL_SECS` sets how often the app looks

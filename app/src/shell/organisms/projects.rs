@@ -54,6 +54,8 @@ pub(in crate::shell) struct ProjectsUi {
     /// Add a project… from a group's menu: the group the next new project joins.
     pub add_to_group: Option<usize>,
     pub clone: crate::shell::organisms::clone_github::CloneUi,
+    /// Companies mode's Add a project: its sheets, its toast and the New marks.
+    pub add: crate::shell::organisms::add_project::AddUi,
     /// New empty project and New group.
     pub forms: crate::shell::organisms::project_forms::ProjectForms,
     pub remove: RemoveForm,
@@ -93,10 +95,11 @@ impl ProjectsUi {
             group_menu: None,
             add_to_group: None,
             clone: crate::shell::organisms::clone_github::CloneUi::new(cx),
+            add: crate::shell::organisms::add_project::AddUi::new(cx),
             forms: crate::shell::organisms::project_forms::ProjectForms::new(cx),
             remove: RemoveForm { open: false, project: 0, trash: false, busy: false, error: None },
             group_edit: None,
-            group_name: cx.new(|cx| TextInput::new(cx).bare().placeholder("Group name")),
+            group_name: cx.new(|cx| TextInput::new(cx).bare().placeholder(t!("sidebar.group_name"))),
             settings_project: None,
             settings_search: cx.new(|cx| TextInput::new(cx).bare().placeholder("Search settings")),
             settings_name: cx.new(|cx| TextInput::new(cx).placeholder("Project name")),
@@ -393,23 +396,17 @@ impl Shell {
                 div()
                     .text_sm()
                     .text_color(theme.muted_foreground)
-                    .child("Remove this project from Loomfox. Files stay on disk, so you can add it again later."),
+                    .child(t!("remove.line")),
             )
             .child(match &own {
                 Some(own) => div()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(format!(
-                        "{} is your own folder: Loomfox never moves or deletes it.",
-                        crate::shell::display_path(own)
-                    ))
+                    .child(t!("remove.own_folder", folder = crate::shell::display_path(own)))
                     .into_any_element(),
                 None => Checkbox::new("remove-trash", form.trash)
-                    .label("Also move files to Trash")
-                    .description(format!(
-                        "Moves {} with its code and task folders to the Trash.",
-                        crate::shell::display_path(&folder)
-                    ))
+                    .label(t!("remove.also_trash"))
+                    .description(t!("remove.trash_line", folder = crate::shell::display_path(&folder)))
                     .on_toggle({
                         let this = cx.entity().downgrade();
                         move |on, _, cx| {
@@ -427,21 +424,21 @@ impl Shell {
             .flex()
             .gap_2()
             .on_children_prepainted(|bounds, _, _| crate::probe::record_all("remove-footer-", &bounds))
-            .child(Button::new("remove-cancel", "Cancel").variant(ButtonVariant::Outline).on_click(cx.listener(
+            .child(Button::new("remove-cancel", t!("common.cancel")).variant(ButtonVariant::Outline).on_click(cx.listener(
                 |this, _, _, cx| {
                     this.projects.remove.open = false;
                     cx.notify();
                 },
             )))
             .child(
-                Button::new("remove-confirm", if form.trash { "Remove and move to Trash" } else { "Remove" })
+                Button::new("remove-confirm", if form.trash { t!("remove.confirm_trash") } else { t!("remove.confirm") })
                     .variant(ButtonVariant::Destructive)
                     .disabled(form.busy)
                     .on_click(cx.listener(|this, _, _, cx| this.confirm_remove(cx))),
             );
         Dialog::new("remove-project", form.open)
             .width(px(480.0))
-            .title(format!("Remove {name}?"))
+            .title(t!("remove.title", name = name))
             .on_open_change(cx.listener(|this, open: &bool, _, cx| {
                 if !*open {
                     this.projects.remove.open = false;

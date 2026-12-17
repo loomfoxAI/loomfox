@@ -288,6 +288,79 @@ pub struct Start<'a> {
     pub claude_json: &'a Path,
 }
 
+/// Whether `run`, a bot's session that waits to resume after a host loss, may resume now with
+/// `spec` in `folder` (what it is started again with, from Loomfox's own records): the gates its
+/// fresh run passes, on that exact agent and folder. A paused, over-budget or unhired bot: no
+/// ([`refusal`]). A folder its agent may not work in now (its trust taken back): no, and an
+/// access request asks you, as [`start`] holds a run; `held` carries what waits on it (its post,
+/// thread or prompt) and `channel` where it was asked. Returns the arguments that let its agent
+/// work there. Every resume for mail or a wake is asked here ([`crate::recover::resume_run`]).
+pub fn may_resume(
+    claude_json: &Path,
+    company: &Company,
+    run: &dispatch::Run,
+    spec: &AgentSpec,
+    folder: &Path,
+    held: approval::AccessRequest,
+    channel: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let worker = run.worker.as_deref().unwrap_or_default();
+    if let Some(why) = refusal(company, worker) {
+        return Err(why);
+    }
+    let name = name_of(company, worker);
+    let place = if run.project.is_empty() {
+        run.channel.as_deref().and_then(|channel| channel::get(&company.path, channel)).map(|channel| channel.folder())
+    } else {
+        company.projects().into_iter().find(|project| project.id == run.project && !project.removed)
+    };
+    let Some(place) = place else { return Err(format!("{name}'s session has no folder to go back to.")) };
+    let trusted = if place.id.is_empty() { trust_for(claude_json, company, &place, worker, spec) } else { project_trust(claude_json, company, &place, folder, worker, spec) };
+    let target = folder.to_string_lossy().into_owned();
+    match trusted {
+        Ok(args) => {
+            if !place.id.is_empty() {
+                approval::project_folder_allowed(&company.path, worker, &place.id, &target);
+            }
+            Ok(args)
+        },
+        Err(Why::NeedsOk) => {
+            let ask = approval::AccessRequest {
+                fox: worker.to_string(),
+                agent: spec.name.clone(),
+                target,
+                place: place.name.clone(),
+                project: (!place.id.is_empty()).then(|| place.id.clone()),
+                task: run.task.clone(),
+                ..held
+            };
+            let new = approval::NewAccessRequest { ask, name: name.clone(), channel: channel.or(run.channel.as_deref()).map(str::to_string) };
+            approval::ask_folder(&company.path, &new)?;
+            Err(format!("{name} {HELD}."))
+        },
+        Err(why) => Err(Refusal { name, why }.line()),
+    }
+}
+
+/// Who a wake's text is from, as mail to a session that takes it in place of a fresh run (a
+/// handle and the name people see): a channel post's author; Loomfox for a wake it put together
+/// from a channel; you only for your own hand-off; a bot for its.
+fn wake_sender(company: &Company, by: Option<&str>, channel: Option<&str>, post: Option<&str>) -> (String, String) {
+    let posted = channel.zip(post).and_then(|(name, id)| {
+        let channel = channel::get(&company.path, name)?;
+        channel::posts(&channel).into_iter().find(|posted| posted.id == id)
+    });
+    match (posted, channel, by) {
+        (Some(post), _, _) => {
+            let name = if post.by_name.is_empty() { post.by.clone() } else { post.by_name.clone() };
+            (post.by, name)
+        },
+        (None, Some(_), _) | (None, None, None) => ("loomfox".to_string(), "Loomfox".to_string()),
+        (None, None, Some(by)) if by == loomfox_core::fox::GOD => (by.to_string(), "You".to_string()),
+        (None, None, Some(by)) => (by.to_string(), name_of(company, by)),
+    }
+}
+
 /// Starts a worker's run, as every launch does: the worker's model, instructions and skills
 /// before the prompt, a dispatch record, Loomfox's hooks and env. Returns the run's number, or
 /// why it couldn't start (nothing is left running or recorded as live).
@@ -329,6 +402,35 @@ pub fn start(host: &Arc<Host>, company: &Company, spec: AgentSpec, start: Start)
             Err(why) => return Err(Refusal { name: name_of(company, worker), why }.line()),
         }
     };
+    // Its session went with the host and waits: resumed in place, with this as its mail, never a
+    // fresh run beside it (as a live run gets a mention as mail). A task's run resumes only its
+    // session in the task's folder; anything else, its latest. Only after the same gates as a
+    // fresh run: a paused, over-budget or unhired bot isn't resumed, and one whose folder trust
+    // was taken back is held above.
+    let same_folder = task.map(|_| folder.as_path());
+    if let Ok(listed) = host.list()
+        && let Some(run) = crate::recover::waiting_run(company, worker, same_folder, &listed)
+    {
+        let subject = match (channel, task) {
+            (Some(channel), _) => format!("#{channel}"),
+            (None, Some(task)) => task.key.clone(),
+            (None, None) => "Loomfox".to_string(),
+        };
+        let from = wake_sender(company, by.as_deref(), channel, post.as_deref());
+        // The session resumed may be in another folder than the one checked above (a channel
+        // wake takes the bot's latest): its own folder is checked again, as it starts.
+        let held = approval::AccessRequest { post: post.clone(), thread: thread.clone(), prompt: post.is_none().then(|| prompt.clone()), ..approval::AccessRequest::default() };
+        let gate = |spec: &AgentSpec, folder: &Path| may_resume(claude_json, company, &run, spec, folder, held, channel);
+        match crate::recover::resume_run(host, company, &run, gate) {
+            // Resumed, or running again by now (another resumed it meanwhile): it gets this as mail.
+            Ok(()) | Err(crate::recover::NotResumed::Live) => return crate::recover::mail_run(host, company, &run, from, subject, prompt),
+            // Held by a gate, or the resume went wrong on the way (it may still wait): never a
+            // second run beside it.
+            Err(crate::recover::NotResumed::Held(why) | crate::recover::NotResumed::Failed(why)) => return Err(why),
+            // It can't come back as Loomfox would start it (its agent or folder): a fresh run below.
+            Err(crate::recover::NotResumed::Cannot(_)) => {},
+        }
+    }
     let mut spec = spec;
     let file = SessionFile::new(&project.sessions_dir()).map_err(|error| format!("Could not make a session file: {error}"))?;
     let skills = crate::dir().map(|dir| loomfox_core::session_skills::scratch(&dir));
@@ -1042,6 +1144,28 @@ mod tests {
         }
         std::fs::write(company.join("company.toml"), "name = \"Co\"\n").unwrap();
         (tmp, Host::connect(&host_dir).unwrap(), Company::open(&company).unwrap())
+    }
+
+    /// Mail that takes a wake's place in a resumed session says who the text is from: a post's
+    /// author, Loomfox for a wake it put together, you only for your own hand-off, a bot for its.
+    #[test]
+    fn a_wake_taken_as_mail_is_from_whoever_wrote_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("companies/co");
+        let fox = path.join("foxes/fern");
+        std::fs::create_dir_all(&fox).unwrap();
+        std::fs::write(fox.join("fox.toml"), "name = \"Fern\"\nreports_to = \"GOD\"\n").unwrap();
+        std::fs::write(path.join("company.toml"), "name = \"Co\"\n").unwrap();
+        let company = Company::open(&path).unwrap();
+        let general = channel::create(&company.path, &NewChannel { name: "general".into(), ..Default::default() }).unwrap();
+        let posted = channel::post(&company, &general, &Sender::You, "How is it going?", None, &[]).unwrap().post;
+        let you = (loomfox_core::fox::GOD.to_string(), "You".to_string());
+        assert_eq!(wake_sender(&company, None, Some("general"), Some(&posted.id)), (posted.by.clone(), posted.by_name.clone()));
+        let loomfox = ("loomfox".to_string(), "Loomfox".to_string());
+        assert_eq!(wake_sender(&company, Some(loomfox_core::fox::GOD), Some("general"), None), loomfox);
+        assert_eq!(wake_sender(&company, None, None, None), loomfox);
+        assert_eq!(wake_sender(&company, Some(loomfox_core::fox::GOD), None, None), you);
+        assert_eq!(wake_sender(&company, Some("fern"), None, None), ("fern".to_string(), "Fern".to_string()));
     }
 
     fn mention(host: &Arc<Host>, company: &Company, channel: &Channel, text: &str) -> (Post, Vec<Outcome>) {

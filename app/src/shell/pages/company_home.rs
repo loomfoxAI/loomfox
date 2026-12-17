@@ -42,7 +42,7 @@ impl HomeComposer {
     pub fn new(cx: &mut gpui::App) -> Self {
         Self {
             // Bare: Home draws its one-line frame (it still grows as the text wraps).
-            text: cx.new(|cx| Textarea::new(cx).placeholder("What should get done? A sentence is enough.").bare()),
+            text: cx.new(|cx| Textarea::new(cx).placeholder(t!("home.task_placeholder")).bare()),
             worker: None,
             worker_open: false,
             goal: None,
@@ -53,21 +53,21 @@ impl HomeComposer {
 }
 
 /// Three things to ask a worker for, from its role.
-pub(in crate::shell) fn ideas(role: &str) -> [&'static str; 3] {
+pub(in crate::shell) fn ideas(role: &str) -> [std::borrow::Cow<'static, str>; 3] {
     let role = role.to_lowercase();
     let has = |words: &[&str]| words.iter().any(|word| role.contains(word));
     if has(&["ceo", "chief", "founder", "manager", "lead"]) {
-        ["Plan the first month", "Who should we hire?", "Write a one-page plan"]
+        [t!("home.idea_ceo_1"), t!("home.idea_ceo_2"), t!("home.idea_ceo_3")]
     } else if has(&["design"]) {
-        ["Sketch the home page", "Pick a color palette", "Review the signup flow"]
+        [t!("home.idea_design_1"), t!("home.idea_design_2"), t!("home.idea_design_3")]
     } else if has(&["engineer", "developer", "backend", "frontend", "code", "coder", "programmer"]) {
-        ["Fix the top bug", "Write tests for the main flow", "Speed up the build"]
+        [t!("home.idea_eng_1"), t!("home.idea_eng_2"), t!("home.idea_eng_3")]
     } else if has(&["market", "social", "content", "writer", "copy", "growth"]) {
-        ["Draft this week’s posts", "Write the launch email", "Plan a content calendar"]
+        [t!("home.idea_market_1"), t!("home.idea_market_2"), t!("home.idea_market_3")]
     } else if has(&["research", "analyst"]) {
-        ["Size the market", "Compare three competitors", "Summarize what users ask for"]
+        [t!("home.idea_research_1"), t!("home.idea_research_2"), t!("home.idea_research_3")]
     } else {
-        ["Write a plan for this week", "Tidy up the docs", "List what’s blocking us"]
+        [t!("home.idea_other_1"), t!("home.idea_other_2"), t!("home.idea_other_3")]
     }
 }
 
@@ -172,7 +172,7 @@ impl Shell {
         let see_all = (need_count > 0).then(|| {
             probed(
                 "home-see-all",
-                Button::new("home-see-all", "See all")
+                Button::new("home-see-all", t!("home.see_all"))
                     .variant(ButtonVariant::Ghost)
                     .size(ButtonSize::Xs)
                     .on_click(cx.listener(|this, _, _, cx| this.go(Page::Inbox, cx))),
@@ -185,15 +185,15 @@ impl Shell {
             .flex_col()
             .gap_5()
             .child(section(
-                heading("Needs you", None, see_all),
+                heading(t!("co.needs_you"), None, see_all),
                 need_rows,
-                "Approvals and questions from your team land here: publishing, hiring, spending past a budget.",
+                &t!("home.needs_empty"),
                 theme,
             ))
             .child(section(
-                heading("Working now", None, None),
+                heading(t!("home.working_now"), None, None),
                 working_rows,
-                "When a bot starts a task it shows here, with Stop.",
+                &t!("home.working_empty"),
                 theme,
             ))
             .child(self.this_month(company, theme, cx));
@@ -242,21 +242,21 @@ impl Shell {
             let line = div().flex().items_center().gap_2().min_w_0().text_sm().text_color(theme.muted_foreground);
             match brief {
                 Some(brief) => line
-                    .child(div().min_w_0().truncate().child(format!("Building: {brief}")))
+                    .child(div().min_w_0().truncate().child(t!("home.building", brief = brief)))
                     .child(probed(
                         "home-edit-brief",
-                        link("Edit brief".into()).on_click(cx.listener(|this, _, _, cx| this.edit_ceo_brief(cx))),
+                        link(t!("home.edit_brief").into()).on_click(cx.listener(|this, _, _, cx| this.edit_ceo_brief(cx))),
                     )),
                 None => line.child(probed(
                     "home-edit-brief",
-                    link(format!("Tell {ceo} what you’re building")).on_click(cx.listener(|this, _, _, cx| {
+                    link(t!("home.tell_ceo", ceo = ceo).into()).on_click(cx.listener(|this, _, _, cx| {
                         this.co.ceo_reply = true;
                         cx.notify();
                     })),
                 )),
             }
         }));
-        let pill = |id: &'static str, label: &'static str, glyph: &'static [u8]| {
+        let pill = |id: &'static str, label: std::borrow::Cow<'static, str>, glyph: &'static [u8]| {
             div()
                 .id(id)
                 .flex()
@@ -304,11 +304,11 @@ impl Shell {
                     .gap_2()
                     .child(probed(
                         "home-org",
-                        pill("home-org", "Org chart", NETWORK).on_click(cx.listener(|this, _, _, cx| this.go(Page::Org, cx))),
+                        pill("home-org", t!("co.org_chart"), NETWORK).on_click(cx.listener(|this, _, _, cx| this.go(Page::Org, cx))),
                     ))
                     .child(probed(
                         "home-hire",
-                        pill("home-hire", "Hire", PLUS)
+                        pill("home-hire", t!("home.hire"), PLUS)
                             .on_click(cx.listener(|this, _, window, cx| this.open_new_fox(window, cx))),
                     )),
             )
@@ -330,7 +330,7 @@ impl Shell {
                 .border_1()
                 .border_color(theme.border)
                 .bg(brand::panel_raised())
-                .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(format!("What are you building? {} gets it as your brief.", ceo.name)))
+                .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(t!("home.brief_question", ceo = ceo.name)))
                 .child(probed("home-ceo-reply", self.onboarding.brief.clone()))
                 .child(
                     div()
@@ -339,7 +339,7 @@ impl Shell {
                         .gap_2()
                         .child(probed(
                             "home-brief-cancel",
-                            Button::new("home-brief-cancel", "Cancel").variant(ButtonVariant::Ghost).on_click(cx.listener(
+                            Button::new("home-brief-cancel", t!("common.cancel")).variant(ButtonVariant::Ghost).on_click(cx.listener(
                                 |this, _, _, cx| {
                                     this.co.ceo_reply = false;
                                     cx.notify();
@@ -350,7 +350,7 @@ impl Shell {
                             "home-ceo-send",
                             crate::shell::pages::onboarding::pill_button(
                                 "home-ceo-send",
-                                format!("Send to {}", ceo.name),
+                                t!("home.send_to", name = ceo.name).into_owned(),
                                 false,
                                 cx.listener(|this, _, window, cx| this.reply_to_ceo(window, cx)),
                             ),
@@ -369,8 +369,8 @@ impl Shell {
             return None;
         }
         let (lead, next) = match progress.worker {
-            Some(worker) => (format!("{} is ready.", worker.name), format!("Next: give {} a first task.", worker.name)),
-            None => (format!("Welcome to {}.", company.name), "Next: hire your first bot.".to_string()),
+            Some(worker) => (t!("home.is_ready", name = worker.name).into_owned(), t!("home.next_task", name = worker.name).into_owned()),
+            None => (t!("home.welcome", company = company.name).into_owned(), t!("home.next_hire").into_owned()),
         };
         Some(probed(
             "home-setup",
@@ -389,7 +389,7 @@ impl Shell {
                 .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(lead))
                 .child(div().min_w_0().truncate().text_color(theme.muted_foreground).child(next))
                 .child(div().flex_1())
-                .child(div().flex_none().text_color(theme.muted_foreground).child(format!("{done} of {}", Progress::STEPS)))
+                .child(div().flex_none().text_color(theme.muted_foreground).child(t!("home.steps", done = done, total = Progress::STEPS)))
                 .child(probed(
                     "setup-hide",
                     div()
@@ -398,7 +398,7 @@ impl Shell {
                         .text_color(theme.muted_foreground)
                         .cursor_pointer()
                         .hover(|this| this.text_color(theme.foreground))
-                        .child("Hide")
+                        .child(t!("home.hide"))
                         .on_click(cx.listener(|this, _, _, cx| this.update_company_ui(|ui| ui.setup_hidden = true, cx))),
                 )),
         ))
@@ -417,7 +417,7 @@ impl Shell {
     fn home_composer(&self, company: &CompanyView, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let worker = self.composer_worker(company);
         let row = match worker {
-            None => div().text_sm().text_color(theme.muted_foreground).child("Hire someone first, then give them a task here."),
+            None => div().text_sm().text_color(theme.muted_foreground).child(t!("home.hire_first")),
             Some(worker) => {
                 let chip = div()
                     .id("home-worker")
@@ -466,7 +466,7 @@ impl Shell {
                         .text_xs()
                         .font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric())
                         .text_color(gpui::rgb(0x6f6e72))
-                        .child(format!("becomes {}", company.home.next_id))
+                        .child(t!("home.becomes", id = company.home.next_id))
                 });
                 let ideas = ideas(worker.role.as_deref().unwrap_or_default()).map(|idea| {
                     div()
@@ -481,15 +481,15 @@ impl Shell {
                         .cursor_pointer()
                         .hover(|this| this.border_color(theme.ring))
                         .active(|this| this.opacity(0.85))
-                        .child(idea)
+                        .child(idea.clone())
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.home.text.update(cx, |input, cx| input.prefill(idea, cx));
+                            this.home.text.update(cx, |input, cx| input.prefill(idea.clone(), cx));
                             cx.notify();
                         }))
                 });
                 let send = crate::shell::pages::onboarding::pill_button(
                     "home-send",
-                    if self.home.busy { "Sending…".into() } else { "Send".into() },
+                    if self.home.busy { t!("home.sending").into() } else { t!("co.send").into() },
                     false,
                     cx.listener(|this, _, window, cx| this.send_home_task(window, cx)),
                 );
@@ -511,7 +511,7 @@ impl Shell {
                             .children(goal_chip)
                             .children(becomes)
                             .when(!has_tasks, |this| {
-                                this.child(div().text_sm().text_color(theme.muted_foreground).child("Ideas:")).child(
+                                this.child(div().text_sm().text_color(theme.muted_foreground).child(t!("home.ideas"))).child(
                                     div()
                                         .flex()
                                         .flex_wrap()
@@ -556,7 +556,7 @@ impl Shell {
             .border_1()
             .border_color(theme.border)
             .bg(brand::panel_raised())
-            .child(div().font_weight(FontWeight::SEMIBOLD).child("Give someone a task"))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(t!("home.give_task")))
             .child(probed("home-task", field))
             .child(row)
             .into_any_element()
@@ -569,9 +569,9 @@ impl Shell {
         let rows = company.profiles.iter().enumerate().map(|(ix, fox)| {
             let state = worker_state(fox, &company.home);
             let manager = match manager_name(company, fox).as_str() {
-                _ if state == WorkerState::NoManager => "no manager yet".to_string(),
-                "You" => "reports to you".to_string(),
-                name => format!("reports to {name}"),
+                _ if state == WorkerState::NoManager => t!("home.no_manager_yet").into_owned(),
+                "You" => t!("home.reports_to_you").into_owned(),
+                name => t!("home.reports_to", name = name).into_owned(),
             };
             let role = fox.role.clone().filter(|role| !role.is_empty());
             let about = match role {
@@ -580,9 +580,9 @@ impl Shell {
             };
             let drafting = self.drafting_ceo(&company.path) == Some(fox.id.as_str());
             let status = match state {
-                _ if drafting => "drafting first tasks".to_string(),
+                _ if drafting => t!("home.drafting").into_owned(),
                 WorkerState::Idle if !company.task_rows().any(|row| row.fox.as_deref() == Some(fox.id.as_str()) && row.task.is_some()) => {
-                    "waiting for your direction".to_string()
+                    t!("home.waiting_direction").into_owned()
                 },
                 state => state.label().to_string(),
             };
@@ -590,7 +590,7 @@ impl Shell {
             let message = (!fox.pending && fox.blocked.is_none()).then(|| {
                 probed(
                     format!("home-message-{ix}"),
-                    Button::new(("home-message", ix), "Message").variant(ButtonVariant::Outline).size(ButtonSize::Sm).on_click(
+                    Button::new(("home-message", ix), t!("home.message")).variant(ButtonVariant::Outline).size(ButtonSize::Sm).on_click(
                         cx.listener(move |this, _, window, cx| {
                             // Message stays here: the row around it opens the bot's page.
                             cx.stop_propagation();
@@ -678,7 +678,7 @@ impl Shell {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .child("Hire someone")
+                    .child(t!("home.hire_someone"))
                     .child(match ceo {
                         Some(ceo) => probed(
                             "home-ask-ceo",
@@ -687,14 +687,14 @@ impl Shell {
                                 .text_size(px(12.5))
                                 .text_color(theme.muted_foreground)
                                 .hover(|this| this.text_color(theme.foreground))
-                                .child(format!("Or ask {ceo} to propose a team from your brief"))
+                                .child(t!("home.ask_ceo_team", ceo = ceo))
                                 .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(|this, _, window, cx| this.ask_ceo_to_plan(window, cx))),
                         ),
                         None => div()
                             .text_size(px(12.5))
                             .text_color(theme.muted_foreground)
-                            .child("A name, a role and the agent it runs on")
+                            .child(t!("home.hire_line"))
                             .into_any_element(),
                     }),
             )
@@ -711,7 +711,7 @@ impl Shell {
                     .justify_between()
                     .px_4()
                     .py_3()
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Team"))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(t!("home.team")))
                     .child(probed(
                         "home-team-org",
                         div()
@@ -720,7 +720,7 @@ impl Shell {
                             .text_color(theme.muted_foreground)
                             .cursor_pointer()
                             .hover(|this| this.text_color(theme.foreground))
-                            .child("Open org chart →")
+                            .child(t!("home.open_org"))
                             .on_click(cx.listener(|this, _, _, cx| this.go(Page::Org, cx))),
                     )),
             )
@@ -732,19 +732,19 @@ impl Shell {
     /// This month: the budget, a bar, and what was spent.
     fn this_month(&self, company: &CompanyView, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let home = &company.home;
-        let spent = if home.spend > 0.0 { format!("{} spent so far.", dollars(home.spend)) } else { "No spend yet.".to_string() };
+        let spent = if home.spend > 0.0 { t!("home.spent_so_far", usd = dollars(home.spend)).into_owned() } else { t!("home.no_spend").into_owned() };
         let limits: Vec<(&FoxView, f64)> =
             company.profiles.iter().filter_map(|fox| limit_usd(fox).map(|limit| (fox, limit))).collect();
         let (line, budget) = match (home.budget, limits.as_slice()) {
             (Some(budget), _) => (
-                format!("{} of {} this month.", dollars(home.spend), dollars(budget.monthly_usd)),
+                t!("home.of_this_month", spent = dollars(home.spend), budget = dollars(budget.monthly_usd)).into_owned(),
                 Some(budget.monthly_usd),
             ),
-            (None, []) => (format!("No budgets set. {spent}"), None),
-            (None, [(fox, limit)]) => (format!("{}’s budget: {} a month. {spent}", fox.name, dollars(*limit)), Some(*limit)),
+            (None, []) => (t!("home.no_budgets", spent = spent).into_owned(), None),
+            (None, [(fox, limit)]) => (t!("home.one_budget", name = fox.name, usd = dollars(*limit), spent = spent).into_owned(), Some(*limit)),
             (None, many) => {
                 let total: f64 = many.iter().map(|(_, limit)| limit).sum();
-                (format!("Budgets: {} a month across {} bots. {spent}", dollars(total), many.len()), Some(total))
+                (t!("home.many_budgets", usd = dollars(total), count = many.len(), spent = spent).into_owned(), Some(total))
             },
         };
         let share = budget.filter(|budget| *budget > 0.0).map(|budget| (home.spend / budget).clamp(0.0, 1.0)).unwrap_or(0.0);
@@ -756,7 +756,7 @@ impl Shell {
                 .text_color(theme.muted_foreground)
                 .cursor_pointer()
                 .hover(|this| this.text_color(theme.foreground))
-                .child("Budgets →")
+                .child(t!("home.budgets_link"))
                 .on_click(cx.listener(|this, _, _, cx| this.go(Page::Spend, cx))),
         );
         div()
@@ -771,7 +771,7 @@ impl Shell {
                     .justify_between()
                     .px_4()
                     .py_3()
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("This month · {}", month_name(&home.month))))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(t!("home.this_month", month = month_name(&home.month))))
                     .child(budgets),
             )
             .child(
@@ -813,7 +813,7 @@ impl Shell {
         let label = chosen
             .and_then(|n| open.iter().find(|goal| goal.n == n))
             .map(|goal| goal.title.clone())
-            .unwrap_or_else(|| "No goal".into());
+            .unwrap_or_else(|| t!("home.no_goal").into());
         let chip = div()
             .id("home-goal")
             .flex()
@@ -851,7 +851,7 @@ impl Shell {
                 },
             )));
         }
-        menu = menu.item(MenuItem::new("No goal").checked(chosen.is_none()).on_select(cx.listener(|this, _, _, cx| {
+        menu = menu.item(MenuItem::new(t!("home.no_goal")).checked(chosen.is_none()).on_select(cx.listener(|this, _, _, cx| {
             this.home.goal = Some(None);
             this.home.goal_open = false;
             cx.notify();
@@ -914,7 +914,7 @@ impl Shell {
             .map(|(ix, _)| ix)
             .or_else(|| company.projects.iter().position(|project| !project.hidden));
         let Some(project) = project.and_then(|ix| company.projects.get(ix)) else {
-            return refuse(self, "Add a project first: a task runs in a project. Open Code to add one.".into(), cx);
+            return refuse(self, t!("home.add_project_first").into(), cx);
         };
         if let Some(refusal) = loomfox_core::usage::launch_refusal(&company.path, fox) {
             return refuse(self, refusal, cx);

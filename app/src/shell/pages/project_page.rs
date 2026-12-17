@@ -169,6 +169,7 @@ pub(in crate::shell) fn waits_line(state: &loomfox_core::task_state::TaskState, 
 impl Shell {
     /// Opens `project`'s page (from the sidebar, a hook or a link).
     pub(in crate::shell) fn open_project_page(&mut self, project: &str, cx: &mut Context<Self>) {
+        self.seen_new_project(project);
         self.co.project_tab = ProjectTab::Overview;
         self.co.project_archived = false;
         self.go(Page::Project(project.to_string()), cx);
@@ -878,7 +879,7 @@ impl Shell {
                 // A question on a task is answered here, as on the org chart: its quick replies,
                 // or Reply… to write one.
                 let question = match (need, &act) {
-                    (Need::Question(run), NeedAction::Answer(_)) if run.task_key.is_some() && matches!(action, "Answer" | "Reply") => Some(run),
+                    (Need::Question(run), NeedAction::Answer(_)) if run.task_key.is_some() && (action.as_ref() == t!("needs.answer") || action.as_ref() == t!("needs.reply")) => Some(run),
                     _ => None,
                 };
                 let buttons = match question {

@@ -46,6 +46,17 @@ pub enum Filter {
 impl Filter {
     pub const ALL: [Filter; 5] = [Filter::All, Filter::NeedsYou, Filter::Working, Filter::Failed, Filter::Done];
 
+    /// The filter in the app's language, for what the user reads (`label` names its id).
+    pub fn text(self) -> std::borrow::Cow<'static, str> {
+        match self {
+            Filter::All => t!("activity.filter_all"),
+            Filter::NeedsYou => t!("session.state.needs_you"),
+            Filter::Working => t!("session.state.working"),
+            Filter::Done => t!("session.state.done"),
+            Filter::Failed => t!("session.state.failed"),
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Filter::All => "All",
@@ -247,9 +258,9 @@ impl Badge {
     /// The tooltip's second line: "Needs You: N", else "Working: N", else nothing.
     pub fn summary(self) -> Option<String> {
         if self.needs > 0 {
-            Some(format!("Needs You: {}", self.needs))
+            Some(t!("activity.summary_needs", count = self.needs).into())
         } else if self.working > 0 {
-            Some(format!("Working: {}", self.working))
+            Some(t!("activity.summary_working", count = self.working).into())
         } else {
             None
         }
@@ -279,12 +290,12 @@ pub fn visible(threads: &[Thread], filter: Filter, options: &ActivityOptions, qu
 }
 
 /// Status headings in the order they matter.
-fn status_heading(status: SessionStatus) -> (u8, &'static str) {
+fn status_heading(status: SessionStatus) -> (u8, std::borrow::Cow<'static, str>) {
     match status {
-        SessionStatus::NeedsYou => (0, "Needs you"),
-        SessionStatus::Working => (1, "Working"),
-        SessionStatus::Failed => (2, "Failed"),
-        SessionStatus::Ready | SessionStatus::Idle => (3, "Done"),
+        SessionStatus::NeedsYou => (0, t!("session.state.needs_you")),
+        SessionStatus::Working => (1, t!("session.state.working")),
+        SessionStatus::Failed => (2, t!("session.state.failed")),
+        SessionStatus::Ready | SessionStatus::Idle => (3, t!("session.state.done")),
     }
 }
 

@@ -25,8 +25,8 @@ use crate::ui::button::{Button, ButtonSize, ButtonVariant};
 use crate::ui::input::{InputEvent, TextInput};
 use crate::ui::textarea::Textarea;
 
-/// Why a schedule can be late: said under Runs when and on the list's schedule.
-pub(in crate::shell) const WHILE_OPEN: &str = "Runs while Loomfox is open";
+
+
 
 /// The New workflow page's state: the draft and the inputs that edit it.
 pub(in crate::shell) struct WorkflowUi {
@@ -84,15 +84,15 @@ impl WorkflowUi {
     pub fn new(cx: &mut Context<Shell>) -> Self {
         Self {
             draft: Workflow::default(),
-            name: cx.new(|cx| TextInput::new(cx).placeholder("Name this workflow").bare().font_size(px(20.0))),
-            title: cx.new(|cx| TextInput::new(cx).placeholder("What this step is, in a few words")),
-            rule: cx.new(|cx| Textarea::new(cx).multi_line(3).placeholder("What to do, and when to stop or hand it back")),
-            pick_rule: cx.new(|cx| TextInput::new(cx).placeholder("How to choose, e.g. where the fix is")),
+            name: cx.new(|cx| TextInput::new(cx).placeholder(t!("wf.name_ph").to_string()).bare().font_size(px(20.0))),
+            title: cx.new(|cx| TextInput::new(cx).placeholder(t!("wf.title_ph").to_string())),
+            rule: cx.new(|cx| Textarea::new(cx).multi_line(3).placeholder(t!("wf.rule_ph").to_string())),
+            pick_rule: cx.new(|cx| TextInput::new(cx).placeholder(t!("wf.pick_rule_ph").to_string())),
             budget: cx.new(|cx| TextInput::new(cx).placeholder("10")),
             time: cx.new(|cx| TextInput::new(cx).placeholder("09:00")),
             date: cx.new(|cx| TextInput::new(cx).placeholder("1")),
             describe: PromptInput::new(
-                "e.g. Every Monday, look at last week's orders and emails, pick the top complaint, fix it if it's small, and tell me before anything goes live.",
+                t!("wf.describe_ph").into_owned(),
                 cx,
             ),
             selected: None,
@@ -161,12 +161,12 @@ pub(in crate::shell) fn who_label(who: &Who, company: &CompanyView) -> String {
         Who::ByWhere { options, .. } => {
             let names: Vec<String> = options.iter().map(|id| name(id)).collect();
             match names.len() {
-                0 => "one of several bots".into(),
+                0 => t!("wf.one_of_several_bots").into_owned(),
                 1 => names[0].clone(),
-                _ => format!("{} or {}", names[..names.len() - 1].join(", "), names[names.len() - 1]),
+                _ => t!("wf.or_list", rest = names[..names.len() - 1].join(", "), last = names[names.len() - 1]).into_owned(),
             }
         },
-        Who::You => "you".into(),
+        Who::You => t!("wf.you").into_owned(),
     }
 }
 
@@ -300,8 +300,8 @@ impl Shell {
 
     /// A new last step for `who`, selected, its title ready to type.
     pub(in crate::shell) fn wf_add_step(&mut self, who: Who, window: &mut Window, cx: &mut Context<Self>) {
-        let title = if who == Who::You { "Approve" } else { "New step" };
-        self.wf.draft.steps.push(Step { title: title.into(), rule: String::new(), who });
+        let title = if who == Who::You { t!("wf.approve_step").to_string() } else { t!("wf.new_step").to_string() };
+        self.wf.draft.steps.push(Step { title, rule: String::new(), who });
         self.wf.menu = None;
         self.wf_select(self.wf.draft.steps.len() - 1, window, cx);
         let handle = gpui::Focusable::focus_handle(self.wf.title.read(cx), cx);
@@ -458,7 +458,7 @@ impl Shell {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some("Attach".into()),
+            prompt: Some(t!("wf.attach").into_owned().into()),
         });
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = paths.await else { return };
@@ -517,7 +517,7 @@ impl Shell {
         };
         self.wf.run += 1;
         let run = self.wf.run;
-        self.wf.busy = Some(format!("{who} is drafting the workflow…"));
+        self.wf.busy = Some(t!("wf.drafting", who = who).into_owned());
         self.wf.gen_error = None;
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
@@ -527,7 +527,7 @@ impl Shell {
                     return;
                 }
                 this.wf.busy = None;
-                match reply.and_then(|reply| workflow::parse_draft(&reply, &offer).map_err(|reason| format!("Couldn't draft that: {reason}."))) {
+                match reply.and_then(|reply| workflow::parse_draft(&reply, &offer).map_err(|reason| t!("wf.couldnt_draft", reason = reason).into_owned())) {
                     Ok(draft) => {
                         let draft = Workflow { id: this.wf.draft.id.clone(), created: this.wf.draft.created.clone(), paused: this.wf.draft.paused, ..draft };
                         this.wf.draft = draft;
@@ -623,15 +623,15 @@ impl Shell {
         let reading = saved && !self.wf.editing;
         let summary = if reading {
             {
-                let when = draft.when.runs_when();
+                let when = crate::shell::organisms::workflow_status::runs_when(&draft.when);
                 let when = match draft.when {
                     When::Weekly { .. } | When::Monthly { .. } => when,
                     _ => when.to_lowercase(),
                 };
-                format!("Runs {when} · {}", draft.summary())
+                t!("wf.runs_summary", when = when, summary = crate::shell::organisms::workflow_status::summary_words(draft)).into_owned()
             }
         } else {
-            format!("{} · {} · {}", if saved { "Workflow · editing" } else { "New workflow · draft" }, draft.when.label(), draft.summary())
+            t!(if saved { "wf.editing_summary" } else { "wf.draft_summary" }, when = crate::shell::organisms::workflow_status::when_label(&draft.when), summary = crate::shell::organisms::workflow_status::summary_words(draft)).into_owned()
         };
         let back = probed(
             "wf-back",
@@ -645,7 +645,7 @@ impl Shell {
                 .cursor_pointer()
                 .hover(|this| this.text_color(theme.foreground))
                 .child(icon(ARROW_LEFT).size(px(14.0)).text_color(theme.muted_foreground))
-                .child("Workflows")
+                .child(t!("wf.workflows").to_string())
                 .on_click(cx.listener(|this, _, _, cx| this.wf_cancel(cx))),
         );
         let name = probed(
@@ -663,7 +663,7 @@ impl Shell {
                 .hover(|this| this.border_color(theme.border))
                 .child(self.wf.name.clone()),
         );
-        let dry = Button::new("wf-dryrun", "Dry run")
+        let dry = Button::new("wf-dryrun", t!("wf.dry_run").to_string())
             .variant(ButtonVariant::Outline)
             .size(ButtonSize::Sm)
             .rounded_full()
@@ -673,15 +673,15 @@ impl Shell {
             .flex()
             .items_center()
             .gap_3()
-            .child(div().text_xs().text_color(theme.muted_foreground).child(if saved { "Saved" } else { "Not saved yet" }))
+            .child(div().text_xs().text_color(theme.muted_foreground).child(if saved { t!("wf.saved").to_string() } else { t!("wf.not_saved").to_string() }))
             .child(probed(
                 "wf-cancel",
-                Button::new("wf-cancel", "Cancel").variant(ButtonVariant::Ghost).size(ButtonSize::Sm).on_click(cx.listener(|this, _, _, cx| this.wf_cancel(cx))),
+                Button::new("wf-cancel", t!("common.cancel").to_string()).variant(ButtonVariant::Ghost).size(ButtonSize::Sm).on_click(cx.listener(|this, _, _, cx| this.wf_cancel(cx))),
             ))
             .when(saved, |this| {
                 this.child(probed(
                     "wf-run-now",
-                    Button::new("wf-run-now", "Run now")
+                    Button::new("wf-run-now", t!("wf.run_now").to_string())
                         .variant(ButtonVariant::Outline)
                         .size(ButtonSize::Sm)
                         .rounded_full()
@@ -691,7 +691,7 @@ impl Shell {
             .child(probed("wf-dryrun", dry))
             .child(probed(
                 "wf-create",
-                Button::new("wf-create", if saved { "Save changes" } else { "Create workflow" })
+                Button::new("wf-create", if saved { t!("wf.save_changes").to_string() } else { t!("wf.create_workflow").to_string() })
                     .size(ButtonSize::Sm)
                     .rounded_full()
                     .on_click(cx.listener(|this, _, _, cx| this.wf_save(cx))),
@@ -793,7 +793,7 @@ impl Shell {
                     .child(div().flex_1().text_sm().text_color(theme.destructive).child(error.clone()))
                     .child(probed(
                         "wf-retry",
-                        Button::new("wf-retry", "Try again")
+                        Button::new("wf-retry", t!("wf.try_again").to_string())
                             .variant(ButtonVariant::Outline)
                             .size(ButtonSize::Sm)
                             .on_click(cx.listener(|this, _, window, cx| this.wf_generate(window, cx))),
@@ -807,9 +807,9 @@ impl Shell {
                 div()
                     .flex()
                     .items_center()
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Describe it"))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(t!("wf.describe_it").to_string()))
                     .child(div().flex_1())
-                    .child(div().text_xs().text_color(theme.muted_foreground).child("↵ to generate · ⇧↵ new line")),
+                    .child(div().text_xs().text_color(theme.muted_foreground).child(t!("wf.enter_hint").to_string())),
             )
             .child(prompt_input("wf-describe", &self.wf.describe, who, self.wf.busy.is_some(), actions, theme, cx))
             .children(status)

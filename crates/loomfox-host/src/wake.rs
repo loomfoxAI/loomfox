@@ -166,6 +166,39 @@ pub fn deliver(host_dir: &Path, session_file: &Path, interrupt: bool) -> Deliver
     deliver_after(host_dir, session_file, interrupt, QUIET_FOR)
 }
 
+/// Whether the agent of a session started again in place (resumed or restarted) has said
+/// anything itself since: a hook's status, its transcript. Until then what its screen shows is
+/// unknown (a dialog may still come up, where Enter would pick an option), so nothing is typed
+/// in. What Loomfox writes at the resume ([`crate::recover::RECOVERED`]) isn't the agent's
+/// word, and what it says while starting (Claude Code's SessionStart, its conversation's id
+/// and transcript) may come before such a dialog draws: that counts only once nothing more came for
+/// [`START_QUIET`] (by `now`, seconds since the epoch). A session never started again: yes.
+pub fn agent_back(records: &[session::Record], now: u64) -> bool {
+    let restarted = |record: &session::Record| matches!(record.event, session::SessionEvent::Resumed { .. } | session::SessionEvent::Restarted { .. });
+    let Some(at) = records.iter().rposition(restarted) else { return true };
+    let since = &records[at + 1..];
+    let ours = |record: &session::Record| matches!(&record.event, session::SessionEvent::Status { detail, .. } if detail.as_deref() == Some(crate::recover::RECOVERED));
+    let starting = |record: &session::Record| match &record.event {
+        session::SessionEvent::Conversation { .. } | session::SessionEvent::Transcript { .. } => true,
+        session::SessionEvent::Status { detail, .. } => detail.as_deref() == Some("SessionStart"),
+        _ => false,
+    };
+    if since.iter().any(|record| !ours(record) && !starting(record)) {
+        return true;
+    }
+    // Whole seconds, so one more: at least START_QUIET has passed.
+    since.iter().any(starting)
+        && since.last().and_then(|record| loomfox_core::time::parse_rfc3339(&record.ts)).is_some_and(|last| last + START_QUIET.as_secs() < now)
+}
+
+/// How long an agent that has only said it is starting stays quiet before it counts as back.
+pub const START_QUIET: Duration = Duration::from_secs(2);
+
+/// Now, in seconds since the epoch, for [`agent_back`].
+pub fn epoch_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
 /// [`deliver`], typing in only after nobody has typed for `quiet` ([`RETRY_QUIET`] for a tab's
 /// retry).
 pub fn deliver_after(host_dir: &Path, session_file: &Path, interrupt: bool, quiet: Duration) -> Delivery {
@@ -183,6 +216,10 @@ pub fn deliver_after(host_dir: &Path, session_file: &Path, interrupt: bool, quie
         return Delivery::Waiting(waiting, "the session isn't open".into());
     };
     let records = session::read(session_file).unwrap_or_default();
+    if !agent_back(&records, epoch_now()) {
+        host.close();
+        return Delivery::Waiting(waiting, "its agent is still starting".into());
+    }
     let mut turn = Turn::of(&records);
     // Held for a choice on screen (see below): back at the prompt, it's Ready again.
     let held = turn.status == Some(SessionStatus::NeedsYou) && latest_detail(&records).as_deref().is_some_and(is_asking);
@@ -322,11 +359,42 @@ pub fn deliver_all_except(host_dir: &Path, company: &Path, interrupt: bool, skip
             reached.push(run.session_file.clone());
         }
     }
+    // Mail held for a bot whose session waits after a host loss resumes that session.
+    reached.extend(crate::recover::resume_held(host_dir, &company));
     reached
 }
 
 #[cfg(test)]
 mod tests {
+    /// A session started again in place is typed into only once its agent has said something
+    /// itself since; Loomfox's own "Recovered" isn't its word, and its SessionStart counts only
+    /// once it has been quiet a while.
+    #[test]
+    fn a_resumed_agent_is_typed_into_only_once_it_speaks() {
+        use loomfox_agents::session::{Record, SessionEvent};
+        let at = |secs: u64| loomfox_core::time::rfc3339(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs));
+        let record = |secs: u64, event: SessionEvent| Record { ts: at(secs), event };
+        let status = |secs, status, detail: Option<&str>| record(secs, SessionEvent::Status { status, detail: detail.map(str::to_string) });
+        let now = 1_000_000;
+        let ready = status(now, super::SessionStatus::Ready, Some("Done"));
+        assert!(super::agent_back(std::slice::from_ref(&ready), now), "never started again");
+        let resumed = record(now - 10, SessionEvent::Resumed { cmd: "claude --resume x".into(), restored: true, conversation: None });
+        let recovered = status(now - 10, super::SessionStatus::Idle, Some(crate::recover::RECOVERED));
+        assert!(!super::agent_back(&[ready.clone(), resumed.clone(), recovered.clone()], now));
+        assert!(super::agent_back(&[resumed.clone(), recovered.clone(), ready.clone()], now), "its turn ended");
+        assert!(!super::agent_back(&[resumed.clone(), recovered.clone(), ready.clone(), resumed.clone(), recovered.clone()], now), "started again once more");
+        // Its SessionStart, maybe before a dialog draws: only once quiet a while.
+        let started = |secs| status(secs, super::SessionStatus::Idle, Some("SessionStart"));
+        let conversation = |secs| record(secs, SessionEvent::Conversation { id: "x".into() });
+        assert!(!super::agent_back(&[resumed.clone(), recovered.clone(), started(now)], now), "it has only just started");
+        assert!(!super::agent_back(&[resumed.clone(), recovered.clone(), started(now - 1), conversation(now - 1)], now));
+        assert!(super::agent_back(&[resumed.clone(), recovered.clone(), started(now - 3), conversation(now - 3)], now), "quiet since");
+        let transcript = |secs| record(secs, SessionEvent::Transcript { path: "/t/x.jsonl".into() });
+        assert!(!super::agent_back(&[resumed.clone(), recovered.clone(), started(now - 1), transcript(now - 1)], now), "its transcript, at start");
+        assert!(super::agent_back(&[resumed.clone(), recovered.clone(), started(now - 3), transcript(now - 3)], now));
+        assert!(!super::agent_back(&[resumed, recovered], now + 60), "Loomfox's own word never counts");
+    }
+
     #[test]
     fn asking_names_the_agent() {
         let root = tempfile::tempdir().unwrap();
@@ -566,6 +634,12 @@ mod tests {
             memory_base: None,
             memory: None,
             memory_conflict: None,
+            conversation: None,
+            not_resumable: None,
+            reported_conversation: None,
+            ids_kept: false,
+            folder: None,
+            hook_token: None,
             file: sessions.join("runs/1.toml"),
         })
         .unwrap();
@@ -657,6 +731,12 @@ mod tests {
             memory_base: None,
             memory: None,
             memory_conflict: None,
+            conversation: None,
+            not_resumable: None,
+            reported_conversation: None,
+            ids_kept: false,
+            folder: None,
+            hook_token: None,
             file: sessions.join("runs/1.toml"),
         })
         .unwrap();

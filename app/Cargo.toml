@@ -41,6 +41,10 @@ url = "2"
 sha2 = "0.10"
 # The menu bar's clicks (macOS) and the Browser tab's script results (every platform).
 async-channel = "2"
+# The app's words in English and Korean (locales/*.yml, compiled in); `t!` looks them up.
+rust-i18n = "4.2.4"
+# Which language macOS (or Windows, Linux) prefers, for Settings › General › Language › Automatic.
+sys-locale = "0.3"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

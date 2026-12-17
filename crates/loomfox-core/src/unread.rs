@@ -135,6 +135,12 @@ mod tests {
             memory_base: None,
             memory: None,
             memory_conflict: None,
+            conversation: None,
+            not_resumable: None,
+            reported_conversation: None,
+            ids_kept: false,
+            folder: None,
+            hook_token: None,
             file: sessions.join("runs/1.toml"),
         };
         crate::dispatch::save(&run).unwrap();

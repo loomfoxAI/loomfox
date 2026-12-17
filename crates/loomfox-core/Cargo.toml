@@ -17,6 +17,11 @@ serde_json = "1"
 toml = "0.8"
 tempfile = "3"
 url = "2"
+# Orca keeps its state in SQLite (WAL); its importer reads a copy, read-only.
+rusqlite = { version = "0.32", features = ["bundled"] }
+# A launch's hook token: random, and only its hash kept with the run.
+getrandom = "0.3"
+sha2 = "0.10"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

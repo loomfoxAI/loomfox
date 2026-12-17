@@ -46,6 +46,7 @@ pub mod folder_trust;
 pub mod fs;
 pub mod globe_new;
 pub mod hire;
+pub mod import;
 pub mod git;
 pub mod github;
 pub mod goal;

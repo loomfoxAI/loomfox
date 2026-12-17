@@ -45,10 +45,10 @@ fn secs(stamp: &str) -> Option<u64> {
 /// Dollars as the pages show them: "$0.40".
 /// `2026-12-08` as "Dec 8".
 fn month_day(date: &str) -> String {
-    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    
     let mut parts = date.split('-').skip(1).filter_map(|part| part.parse::<usize>().ok());
     match (parts.next(), parts.next()) {
-        (Some(month @ 1..=12), Some(day)) => format!("{} {day}", MONTHS[month - 1]),
+        (Some(month @ 1..=12), Some(day)) => { let key = format!("time.month_{month}"); t!("time.month_day", month = t!(&key), day = day).into_owned() },
         _ => date.to_string(),
     }
 }
@@ -59,8 +59,8 @@ fn usd(amount: f64) -> String {
 
 /// A run's word for how it stands, the task-state token's: "Working", "Needs you", "Paused",
 /// "Done", "Stopped", "Failed".
-pub(in crate::shell) fn status_word(status: Status) -> &'static str {
-    Glyph::of_run(status).word()
+pub(in crate::shell) fn status_word(status: Status) -> String {
+    Glyph::of_run(status).label().to_string()
 }
 
 /// A run's colour: its task-state shape's (a quiet one's words stay muted).
@@ -94,20 +94,20 @@ fn step_color(state: StepState, theme: &Theme) -> Hsla {
 /// failed) before it, so nothing promises Needs you.
 pub(in crate::shell) fn step_text(state: StepState, took: Option<&StepRun>, who: &Who, over: bool, now: u64) -> String {
     let started = took.and_then(|step| secs(&step.started));
-    let since = || started.map(|then| loomfox_core::time::age(then, now));
+    let since = || started.map(|then| crate::i18n::age(now.saturating_sub(then)));
     match state {
         StepState::Done => match (started, took.and_then(|step| step.ended.as_deref()).and_then(secs)) {
-            (Some(from), Some(to)) => format!("Done in {}", loomfox_core::time::short_age(to.saturating_sub(from).max(60))),
-            _ => "Done".into(),
+            (Some(from), Some(to)) => t!("wf.done_in", time = crate::i18n::age(to.saturating_sub(from).max(60))).into_owned(),
+            _ => Glyph::Done.label().to_string(),
         },
-        StepState::Working => since().map(|age| format!("Working · {age}")).unwrap_or_else(|| "Working".into()),
-        StepState::WaitingYou => since().map(|age| format!("Needs you · waiting {age}")).unwrap_or_else(|| "Needs you".into()),
-        StepState::Paused => "Paused · asking you".into(),
-        StepState::Failed => "Failed".into(),
-        StepState::Stopped => "Stopped".into(),
-        StepState::Queued if over => "Not reached".into(),
-        StepState::Queued if *who == Who::You => "Queued · will land in Needs you".into(),
-        StepState::Queued => "Queued".into(),
+        StepState::Working => since().map(|age| t!("wf.working_age", age = age).into_owned()).unwrap_or_else(|| Glyph::Working.label().to_string()),
+        StepState::WaitingYou => since().map(|age| t!("wf.needs_you_waiting", age = age).into_owned()).unwrap_or_else(|| Glyph::NeedsYou.label().to_string()),
+        StepState::Paused => t!("wf.paused_asking").to_string(),
+        StepState::Failed => Glyph::Failed.label().to_string(),
+        StepState::Stopped => Glyph::Stopped.label().to_string(),
+        StepState::Queued if over => t!("wf.not_reached").to_string(),
+        StepState::Queued if *who == Who::You => t!("wf.queued_you").to_string(),
+        StepState::Queued => Glyph::Queued.label().to_string(),
     }
 }
 
@@ -121,7 +121,7 @@ pub(in crate::shell) fn is_next(states: &[StepState], ix: usize) -> bool {
 fn run_step_text(states: &[StepState], ix: usize, run: &Run, workflow: &Workflow, company: &CompanyView, now: u64) -> String {
     let step = &workflow.steps[ix];
     match ix.checked_sub(1).and_then(|prev| workflow.steps.get(prev)).filter(|_| step.who != Who::You && is_next(states, ix)) {
-        Some(prev) => format!("Queued · waits for {}", who_name(prev, took(run, ix - 1), company)),
+        Some(prev) => t!("wf.queued_waits", who = who_name(prev, took(run, ix - 1), company)).into_owned(),
         None => step_text(states[ix], took(run, ix), &step.who, run.status.finished(), now),
     }
 }
@@ -129,7 +129,7 @@ fn run_step_text(states: &[StepState], ix: usize, run: &Run, workflow: &Workflow
 /// Who does a step, by name: "you", the bot who took it, else its bot or choice.
 fn who_name(step: &Step, taken: Option<&StepRun>, company: &CompanyView) -> String {
     match (&step.who, taken.and_then(|step| step.worker.as_deref())) {
-        (Who::You, _) => "you".to_string(),
+        (Who::You, _) => t!("wf.you").to_string(),
         (_, Some(worker)) => company.profile(worker).map(|fox| fox.name.clone()).unwrap_or_else(|| worker.to_string()),
         (who, None) => who_label(who, company),
     }
@@ -140,21 +140,67 @@ fn took(run: &Run, ix: usize) -> Option<&StepRun> {
     run.steps.iter().rev().find(|step| step.step == ix)
 }
 
+/// A weekday as stored ("monday") in the app's language: "Monday", "월요일".
+pub(in crate::shell) fn day_word(day: &str) -> String {
+    match loomfox_core::workflow::DAYS.iter().position(|name| *name == day) {
+        Some(ix) => {
+            let key = format!("import.when.weekday_{ix}");
+            t!(&key).into_owned()
+        },
+        None => day.to_string(),
+    }
+}
+
+/// A day of the month as `wf.monthly` takes it: "1st" in English, the plain number elsewhere
+/// (Korean writes "1일").
+fn nth(day: u8) -> String {
+    if &*rust_i18n::locale() == "en" { loomfox_core::workflow::ordinal(day) } else { day.to_string() }
+}
+
 /// When a workflow runs, as its row says: "Every Monday 09:00", "Every day 02:00", "1st of
 /// the month 08:00", "On demand".
 pub(in crate::shell) fn when_line(when: &When) -> String {
     match when {
-        When::Weekly { day, time } => {
-            let mut day = day.clone();
-            if let Some(first) = day.get_mut(..1) {
-                first.make_ascii_uppercase();
-            }
-            format!("Every {day} {time}")
-        },
-        When::Daily { time } => format!("Every day {time}"),
-        When::Monthly { day, time } => format!("{} of the month {time}", loomfox_core::workflow::ordinal(*day)),
-        When::Manual => "On demand".into(),
+        When::Weekly { day, time } => t!("wf.every_weekly", day = day_word(day), time = time).into_owned(),
+        When::Daily { time } => t!("wf.every_day", time = time).into_owned(),
+        When::Monthly { day, time } => t!("wf.monthly", nth = nth(*day), time = time).into_owned(),
+        When::Manual => t!("wf.on_demand").into_owned(),
     }
+}
+
+/// [`When::label`] in the app's language: "Mondays 09:00", "Daily 09:00", "1st of the month
+/// 08:00", "Only when you run it".
+pub(in crate::shell) fn when_label(when: &When) -> String {
+    match when {
+        When::Weekly { day, time } => t!("wf.weekly", day = day_word(day), time = time).into_owned(),
+        When::Daily { time } => t!("wf.daily", time = time).into_owned(),
+        When::Monthly { day, time } => t!("wf.monthly", nth = nth(*day), time = time).into_owned(),
+        When::Manual => t!("wf.manual").into_owned(),
+    }
+}
+
+/// [`When::runs_when`] in the app's language: "Mondays, 09:00", "Every day, 02:00", "1st of
+/// the month, 08:00", "When you run it".
+pub(in crate::shell) fn runs_when(when: &When) -> String {
+    match when {
+        When::Weekly { day, time } => t!("wf.runs_weekly", day = day_word(day), time = time).into_owned(),
+        When::Daily { time } => t!("wf.runs_daily", time = time).into_owned(),
+        When::Monthly { day, time } => t!("wf.runs_monthly", nth = nth(*day), time = time).into_owned(),
+        When::Manual => t!("wf.runs_manual").into_owned(),
+    }
+}
+
+/// [`Workflow::summary`] in the app's language: "4 steps · 3 bots and you".
+pub(in crate::shell) fn summary_words(workflow: &Workflow) -> String {
+    let steps = crate::i18n::count(workflow.steps.len(), "wf.steps");
+    let bots = workflow.workers().len();
+    let who = match (bots, workflow.asks_you()) {
+        (0, true) => t!("wf.you").into_owned(),
+        (0, false) => t!("wf.no_one").into_owned(),
+        (n, true) => t!("wf.bots_and_you", bots = crate::i18n::count(n, "wf.bots")).into_owned(),
+        (n, false) => crate::i18n::count(n, "wf.bots"),
+    };
+    format!("{steps} · {who}")
 }
 
 /// How far a run got, as the Progress column says: "Your review", "Step 2 of 5", "Exit 1 at
@@ -162,14 +208,14 @@ pub(in crate::shell) fn when_line(when: &When) -> String {
 pub(in crate::shell) fn progress_text(run: &Run, steps: usize) -> String {
     let hm = |stamp: Option<&str>| stamp.and_then(secs).map(|at| loomfox_core::time::local(at).hm);
     match run.status {
-        Status::WaitingYou => "Your review".into(),
+        Status::WaitingYou => t!("wf.your_review").to_string(),
         Status::Done => {
             let started = secs(&run.started);
             match (started, run.ended.as_deref().and_then(secs)) {
                 (Some(from), Some(end)) => {
-                    format!("{} · {}", month_day(&loomfox_core::time::local(from).date), loomfox_core::time::short_age(end.saturating_sub(from).max(60)))
+                    format!("{} · {}", month_day(&loomfox_core::time::local(from).date), crate::i18n::age(end.saturating_sub(from).max(60)))
                 },
-                _ => "Done".into(),
+                _ => Glyph::Done.label().to_string(),
             }
         },
         Status::Failed | Status::Stopped => {
@@ -177,13 +223,13 @@ pub(in crate::shell) fn progress_text(run: &Run, steps: usize) -> String {
             if let Some(first) = why.get_mut(..1) {
                 first.make_ascii_uppercase();
             }
-            let why = if why.is_empty() { status_word(run.status).to_string() } else { why };
+            let why = if why.is_empty() { status_word(run.status) } else { why };
             match hm(run.ended.as_deref()) {
-                Some(at) => format!("{why} at {at}"),
+                Some(at) => t!("wf.at", why = why, at = at).into_owned(),
                 None => why,
             }
         },
-        _ => format!("Step {} of {steps}", (run.step + 1).min(steps.max(1))),
+        _ => t!("wf.step_of", n = (run.step + 1).min(steps.max(1)), total = steps).into_owned(),
     }
 }
 
@@ -200,9 +246,9 @@ fn under_way(runs: &[Run]) -> bool {
 /// is under way.
 pub(in crate::shell) fn delete_workflow(company: &std::path::Path, id: &str, runs: &[Run], trash: Option<&std::path::Path>) -> Result<(), String> {
     if under_way(runs) {
-        return Err("A run is under way. Stop it before deleting the workflow.".into());
+        return Err(t!("wf.under_way").into_owned());
     }
-    let trash = trash.ok_or("There is no Trash folder to move it to.")?;
+    let trash = trash.ok_or_else(|| t!("wf.no_trash").into_owned())?;
     loomfox_core::workflow::delete(company, id, trash)
 }
 
@@ -281,19 +327,19 @@ struct Template {
 /// `{lead}` is the company's lead's name.
 const TEMPLATES: [Template; 3] = [
     Template {
-        name: "Code review loop",
-        line: "One bot builds, another reviews, and it goes back until it passes.",
-        describe: "When I start it, one bot builds the change and another reviews it. If the review finds problems, it goes back to the builder until the review passes. Then I approve it.",
+        name: "wf.tpl_review_name",
+        line: "wf.tpl_review_line",
+        describe: "wf.tpl_review_describe",
     },
     Template {
-        name: "Incident response",
-        line: "{lead} opens an incident, assigns a fix and writes the summary.",
-        describe: "When I start it, {lead} opens an incident and works out what broke, assigns the fix to the bot who knows that part, and writes a short summary for me to approve.",
+        name: "wf.tpl_incident_name",
+        line: "wf.tpl_incident_line",
+        describe: "wf.tpl_incident_describe",
     },
     Template {
-        name: "Onboard a new bot",
-        line: "Hand a new hire skills, memory and a first small task.",
-        describe: "When I start it, {lead} gives a new bot the skills and memory they need, then hands them a first small task, and I approve how it went.",
+        name: "wf.tpl_onboard_name",
+        line: "wf.tpl_onboard_line",
+        describe: "wf.tpl_onboard_describe",
     },
 ];
 
@@ -308,7 +354,7 @@ impl Shell {
             let ask = lead.map(|(id, name, portrait)| {
                 probed(
                     "wf-ask-lead",
-                    Button::new("wf-ask-lead", format!("Ask {name} to set one up"))
+                    Button::new("wf-ask-lead", t!("wf.ask_set_up", name = name).into_owned())
                         .variant(ButtonVariant::Outline)
                         .size(ButtonSize::Sm)
                         .rounded_full()
@@ -318,10 +364,7 @@ impl Shell {
             });
             let empty = probed(
                 "wf-empty",
-                div().text_color(theme.muted_foreground).child(
-                    "No workflows yet. A workflow runs bots step by step, on a schedule or when you start it: \
-                     a weekly report, or a fix that waits for your approval. Describe one and Loomfox drafts the steps.",
-                ),
+                div().w_full().text_color(theme.muted_foreground).child(t!("wf.empty").to_string()),
             );
             let body = div().flex().flex_col().gap_6().max_w(px(1100.0)).child(empty).children(ask.map(|ask| div().flex().child(ask))).child(self.wf_templates(company, theme, cx));
             return div()
@@ -329,19 +372,19 @@ impl Shell {
                 .min_w_0()
                 .flex()
                 .flex_col()
-                .child(self.wf_header("Repeatable work your team runs on its own, on a schedule or when you start it.".into(), theme, cx))
+                .child(self.wf_header(t!("wf.header_line").to_string(), theme, cx))
                 .child(page_scroll("workflows-scroll", body))
                 .into_any_element();
         }
 
         let count = |is: &dyn Fn(Status) -> bool| company.workflows.iter().filter(|workflow| latest(workflow).is_some_and(|run| is(run.status))).count();
-        let summary = crate::shell::templates::companies::counts(&[
-            (company.workflows.len(), "workflow", "workflows"),
-            (count(&|status| status == Status::Running), "working", "working"),
-            (count(&|status| matches!(status, Status::WaitingYou | Status::Paused)), "needs you", "need you"),
-            (count(&|status| status == Status::Failed), "failed", "failed"),
-        ])
-        .unwrap_or_default();
+        let summary = [(
+            company.workflows.len(), "wf.n_workflows"),
+            (count(&|status| status == Status::Running), "wf.n_working"),
+            (count(&|status| matches!(status, Status::WaitingYou | Status::Paused)), "wf.n_need_you"),
+            (count(&|status| status == Status::Failed), "wf.n_failed"),
+        ]
+        .iter().filter(|(n, _)| *n > 0).map(|(n, key)| crate::i18n::count(*n, key)).collect::<Vec<_>>().join(" · ");
         let open = self
             .wf
             .status
@@ -381,11 +424,11 @@ impl Shell {
             .gap(px(12.0))
             .border_b_1()
             .border_color(gpui::rgb(0x303032))
-            .child(div().flex_none().text_size(px(16.0)).font_weight(FontWeight::SEMIBOLD).text_color(brand::cream()).child("Workflows"))
+            .child(div().flex_none().text_size(px(16.0)).font_weight(FontWeight::SEMIBOLD).text_color(brand::cream()).child(t!("wf.workflows").to_string()))
             .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).text_color(theme.muted_foreground).child(summary))
             .child(probed(
                 "wf-new",
-                action_pill("wf-new", "New workflow", true)
+                action_pill("wf-new", t!("wf.new_workflow").into_owned(), true)
                     .h(px(34.0))
                     .px(px(14.0))
                     .text_size(px(13.5))
@@ -406,10 +449,10 @@ impl Shell {
             .text_size(px(12.5))
             .font_weight(FontWeight::MEDIUM)
             .text_color(gpui::rgb(0x8e8d91))
-            .child(div().w(px(NAME_W)).flex_none().child("Workflow"))
-            .child(div().flex_1().min_w_0().child("Steps"))
-            .child(div().w(px(STATUS_W)).flex_none().child("Status"))
-            .child(div().w(px(PROGRESS_W)).flex_none().child("Progress"));
+            .child(div().w(px(NAME_W)).flex_none().child(t!("wf.col_workflow").to_string()))
+            .child(div().flex_1().min_w_0().child(t!("wf.col_steps").to_string()))
+            .child(div().w(px(STATUS_W)).flex_none().child(t!("wf.col_status").to_string()))
+            .child(div().w(px(PROGRESS_W)).flex_none().child(t!("wf.col_progress").to_string()));
         let mut rows: Vec<AnyElement> = vec![head.into_any_element()];
         let last = company.workflows.len().saturating_sub(1);
         for (ix, item) in company.workflows.iter().enumerate() {
@@ -417,15 +460,15 @@ impl Shell {
             let cells = step_cells(item, run, company, now);
             let started = run.and_then(|run| secs(&run.started)).map(loomfox_core::time::local);
             let line = match (&item.when, &started) {
-                (When::Manual, Some(at)) => format!("{} · last run {}", when_line(&item.when), at.hm),
+                (When::Manual, Some(at)) => t!("wf.last_run", when = when_line(&item.when), at = at.hm).into_owned(),
                 _ => when_line(&item.when),
             };
             let status = match run {
                 Some(run) => {
                     let glyph = strip_glyph(run, &cells);
-                    glyph_badge(glyph, glyph.word(), format!("wf-list-{ix}"), theme, cx)
+                    glyph_badge(glyph, glyph.label(), format!("wf-list-{ix}"), theme, cx)
                 },
-                None => div().text_size(px(12.5)).text_color(theme.muted_foreground).child("Never run").into_any_element(),
+                None => div().text_size(px(12.5)).text_color(theme.muted_foreground).child(t!("wf.never_run").to_string()).into_any_element(),
             };
             let progress = match run {
                 None => "—".to_string(),
@@ -458,7 +501,7 @@ impl Shell {
                             .flex_col()
                             .gap(px(2.0))
                             .child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).text_color(gpui::rgb(0xf6f5f4)).truncate().child(item.name.clone()))
-                            .child(div().text_size(px(12.5)).text_color(theme.muted_foreground).truncate().child(if item.paused { "Paused by you".to_string() } else { line }))
+                            .child(div().text_size(px(12.5)).text_color(theme.muted_foreground).truncate().child(if item.paused { t!("wf.paused_by_you").to_string() } else { line }))
                             .children(missed),
                     )
                     .child(div().flex_1().min_w_0().overflow_hidden().child(self.wf_pips(company, item, run, &cells, ix, theme, cx)))
@@ -554,16 +597,16 @@ impl Shell {
             return frame(
                 div()
                     .child(title)
-                    .child(div().text_size(px(13.0)).text_color(theme.muted_foreground).child("No runs yet. Run it from its page, or wait for its schedule."))
+                    .child(div().text_size(px(13.0)).text_color(theme.muted_foreground).child(t!("wf.no_runs_hint").to_string()))
                     .child(file),
             );
         };
         let number = workflow_run::number(runs, &run.id).unwrap_or(1);
-        let mut line = format!("Run {number}");
+        let mut line = t!("wf.run_n", n = number).into_owned();
         if let Some(from) = secs(&run.started) {
-            line.push_str(&format!(" · started {}", loomfox_core::time::local(from).hm));
+            line.push_str(&t!("wf.started_at", at = loomfox_core::time::local(from).hm));
             if !run.status.finished() {
-                line.push_str(&format!(" · {} so far", loomfox_core::time::age(from, now)));
+                line.push_str(&t!("wf.so_far", age = crate::i18n::age(now.saturating_sub(from))));
             }
         }
         let cells = step_cells(open, Some(run), company, now);
@@ -586,7 +629,7 @@ impl Shell {
             let color = if attention || states[ix] == StepState::WaitingYou { cell.glyph.color(theme) } else { theme.muted_foreground };
             let stop = (states[ix] == StepState::Working && !attention).then(|| {
                 let (workflow, run) = (open.id.clone(), run.id.clone());
-                probed(format!("wf-stop-{ix}"), action_pill(("wf-stop", ix), "Stop", false).on_click(cx.listener(move |this, _, _, cx| this.wf_stop_run(workflow.clone(), run.clone(), cx))))
+                probed(format!("wf-stop-{ix}"), action_pill(("wf-stop", ix), t!("wf.stop").into_owned(), false).on_click(cx.listener(move |this, _, _, cx| this.wf_stop_run(workflow.clone(), run.clone(), cx))))
             });
             probed_wide(
                 format!("wf-rstep-{ix}"),
@@ -641,12 +684,12 @@ impl Shell {
                         .flex()
                         .flex_wrap()
                         .gap(px(6.0))
-                        .child(probed("wf-approve", action_pill("wf-approve", "Approve", true).on_click(cx.listener(move |this, _, _, cx| this.decide(n, Decision::Approved, None, cx)))))
-                        .child(probed("wf-send-back", action_pill("wf-send-back", "Send back", false).on_click(cx.listener(move |this, _, window, cx| this.open_changes(n, window, cx)))))
+                        .child(probed("wf-approve", action_pill("wf-approve", t!("wf.approve").into_owned(), true).on_click(cx.listener(move |this, _, _, cx| this.decide(n, Decision::Approved, None, cx)))))
+                        .child(probed("wf-send-back", action_pill("wf-send-back", t!("wf.send_back").into_owned(), false).on_click(cx.listener(move |this, _, window, cx| this.open_changes(n, window, cx)))))
                         // The run's task page, in Companies (its Files tab shows the diff); else the approval.
                         .child(probed(
                             "wf-open-approval",
-                            action_pill("wf-open-approval", if task.is_some() { "Open task" } else { "Open" }, false).on_click(cx.listener(move |this, _, window, cx| {
+                            action_pill("wf-open-approval", if task.is_some() { t!("wf.open_task") } else { t!("common.open") }.into_owned(), false).on_click(cx.listener(move |this, _, window, cx| {
                                 match (&project, &task) {
                                     (Some(project), Some(task)) => this.open_task_by_ref(project, task, window, cx),
                                     _ => this.go(Page::Approval(n), cx),
@@ -664,8 +707,8 @@ impl Shell {
                         .flex()
                         .items_center()
                         .gap(px(8.0))
-                        .child(glyph_badge(glyph, glyph.word(), "wf-run-status", theme, cx))
-                        .child(div().text_size(px(13.0)).text_color(theme.muted_foreground).child(format!("{done} of {} steps done", open.steps.len()))),
+                        .child(glyph_badge(glyph, glyph.label(), "wf-run-status", theme, cx))
+                        .child(div().text_size(px(13.0)).text_color(theme.muted_foreground).child(t!("wf.steps_done", done = done, total = open.steps.len()).into_owned())),
                 )
                 .when(!run.reason.is_empty() && run.status != Status::WaitingYou, |this| this.child(div().text_size(px(13.0)).text_color(theme.muted_foreground).child(run.reason.clone())))
                 .child(div().h(px(1.0)).my(px(2.0)).bg(gpui::rgb(0x303032)))
@@ -726,13 +769,13 @@ impl Shell {
                             .gap_2()
                             .child(probed(
                                 "wf-approve",
-                                Button::new("wf-approve", "Approve").size(ButtonSize::Sm).rounded_full().on_click(cx.listener(move |this, _, _, cx| {
+                                Button::new("wf-approve", t!("wf.approve").to_string()).size(ButtonSize::Sm).rounded_full().on_click(cx.listener(move |this, _, _, cx| {
                                     this.decide(n, Decision::Approved, None, cx);
                                 })),
                             ))
                             .child(probed(
                                 "wf-send-back",
-                                Button::new("wf-send-back", "Send back")
+                                Button::new("wf-send-back", t!("wf.send_back").to_string())
                                     .variant(ButtonVariant::Outline)
                                     .size(ButtonSize::Sm)
                                     .rounded_full()
@@ -740,7 +783,7 @@ impl Shell {
                             ))
                             .child(probed(
                                 "wf-open-approval",
-                                Button::new("wf-open-approval", "Open")
+                                Button::new("wf-open-approval", t!("common.open").to_string())
                                     .variant(ButtonVariant::Ghost)
                                     .size(ButtonSize::Sm)
                                     .rounded_full()
@@ -757,7 +800,7 @@ impl Shell {
                 let (workflow, run) = (workflow.id.clone(), run.id.clone());
                 probed(
                     format!("wf-stop-{ix}"),
-                    Button::new(("wf-stop", ix), "Stop")
+                    Button::new(("wf-stop", ix), t!("wf.stop").to_string())
                         .variant(ButtonVariant::Outline)
                         .size(ButtonSize::Xs)
                         .on_click(cx.listener(move |this, _, _, cx| this.wf_stop_run(workflow.clone(), run.clone(), cx))),
@@ -803,9 +846,9 @@ impl Shell {
 
     /// Start from a template: a card each, opening New workflow with Describe it filled in.
     fn wf_templates(&self, company: &CompanyView, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let lead = lead_of(company).map(|fox| fox.name.clone()).unwrap_or_else(|| "The lead".into());
+        let lead = lead_of(company).map(|fox| fox.name.clone()).unwrap_or_else(|| t!("wf.the_lead").to_string());
         let cards = TEMPLATES.iter().enumerate().map(|(ix, template)| {
-            let describe = template.describe.replace("{lead}", &lead);
+            let describe = t!(template.describe, lead = lead).into_owned();
             div().flex_1().min_w_0().child(probed_wide(
                 format!("wf-template-{ix}"),
                 div()
@@ -821,8 +864,8 @@ impl Shell {
                     .border_color(theme.border)
                     .cursor_pointer()
                     .hover(|this| this.border_color(brand::fox_orange()))
-                    .child(div().font_weight(FontWeight::MEDIUM).child(template.name))
-                    .child(div().text_sm().text_color(theme.muted_foreground).child(template.line.replace("{lead}", &lead)))
+                    .child(div().font_weight(FontWeight::MEDIUM).child(t!(template.name).to_string()))
+                    .child(div().text_sm().text_color(theme.muted_foreground).child(t!(template.line, lead = lead).to_string()))
                     .on_click(cx.listener(move |this, _, window, cx| this.wf_from_template(describe.clone(), window, cx))),
             ))
         });
@@ -830,7 +873,7 @@ impl Shell {
             .flex()
             .flex_col()
             .gap_3()
-            .child(div().font_weight(FontWeight::SEMIBOLD).child("Start from a template"))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(t!("wf.from_template").to_string()))
             .child(div().flex().gap_3().children(cards))
             .into_any_element()
     }
@@ -888,18 +931,18 @@ impl Shell {
                     .gap_2()
                     .text_sm()
                     .child(probed("wf-on", Switch::new("wf-on-detail", !self.wf.draft.paused).on_toggle(cx.listener(move |this, on: &bool, _, cx| this.wf_set_on(id.clone(), *on, cx)))))
-                    .child(if self.wf.draft.paused { "Off" } else { "On" }),
+                    .child(if self.wf.draft.paused { t!("wf.off").to_string() } else { t!("wf.on").to_string() }),
             )
             .child(probed(
                 "wf-edit-steps",
-                Button::new("wf-edit-steps", "Edit steps").variant(ButtonVariant::Outline).size(ButtonSize::Sm).rounded_full().on_click(cx.listener(|this, _, _, cx| {
+                Button::new("wf-edit-steps", t!("wf.edit_steps").to_string()).variant(ButtonVariant::Outline).size(ButtonSize::Sm).rounded_full().on_click(cx.listener(|this, _, _, cx| {
                     this.wf.editing = true;
                     cx.notify();
                 })),
             ))
             .child(probed(
                 "wf-run-now",
-                Button::new("wf-run-now", "Run now").size(ButtonSize::Sm).rounded_full().on_click(cx.listener(|this, _, window, cx| this.wf_run_now(window, cx))),
+                Button::new("wf-run-now", t!("wf.run_now").to_string()).size(ButtonSize::Sm).rounded_full().on_click(cx.listener(|this, _, window, cx| this.wf_run_now(window, cx))),
             ))
             .child(self.wf_more_menu(cx))
             .into_any_element()
@@ -917,7 +960,7 @@ impl Shell {
                 this.wf.menu = open.then_some("wf-more");
                 cx.notify();
             }))
-            .item(MenuItem::new("Delete workflow…").destructive(true).on_select(cx.listener(|this, _, _, cx| {
+            .item(MenuItem::new(t!("wf.delete_menu").to_string()).destructive(true).on_select(cx.listener(|this, _, _, cx| {
                 this.wf.menu = None;
                 this.wf.delete = true;
                 this.wf.error = None;
@@ -932,16 +975,16 @@ impl Shell {
         let id = self.wf.draft.id.clone();
         let live = live_run(company, &id);
         let line = if live {
-            "A run is under way. Stop it, or let it finish, before deleting the workflow.".to_string()
+            t!("wf.delete_under_way").to_string()
         } else {
-            "It and its past runs move to the Trash. Its schedule starts no more runs.".to_string()
+            t!("wf.delete_line").to_string()
         };
         let footer = div()
             .flex()
             .gap_2()
             .child(probed(
                 "wf-delete-cancel",
-                Button::new("wf-delete-cancel", "Cancel").variant(ButtonVariant::Ghost).on_click(cx.listener(|this, _, _, cx| {
+                Button::new("wf-delete-cancel", t!("common.cancel").to_string()).variant(ButtonVariant::Ghost).on_click(cx.listener(|this, _, _, cx| {
                     this.wf.delete = false;
                     cx.notify();
                 })),
@@ -949,12 +992,12 @@ impl Shell {
             .when(!live, |this| {
                 this.child(probed(
                     "wf-delete-confirm",
-                    Button::new("wf-delete-confirm", "Delete").variant(ButtonVariant::Destructive).on_click(cx.listener(move |this, _, _, cx| this.wf_delete(&id, cx))),
+                    Button::new("wf-delete-confirm", t!("wf.delete").to_string()).variant(ButtonVariant::Destructive).on_click(cx.listener(move |this, _, _, cx| this.wf_delete(&id, cx))),
                 ))
             });
         Dialog::new("wf-delete", self.wf.delete)
             .width(px(420.0))
-            .title(format!("Delete {}?", self.wf.draft.name))
+            .title(t!("wf.delete_title", name = self.wf.draft.name).into_owned())
             .on_open_change(cx.listener(|this, open: &bool, _, cx| {
                 if !*open {
                     this.wf.delete = false;
@@ -992,13 +1035,13 @@ impl Shell {
         let runs = company.workflow_runs.get(&self.wf.draft.id).map(Vec::as_slice).unwrap_or_default();
         let steps = self.wf.draft.steps.len();
         match runs.first() {
-            None => "No runs yet".into(),
+            None => t!("wf.no_runs_yet").to_string(),
             Some(run) => {
                 let number = workflow_run::number(runs, &run.id).unwrap_or(1);
                 if run.status.finished() {
-                    format!("Run #{number} · {}", status_word(run.status).to_lowercase())
+                    t!("wf.run_status", n = number, status = status_word(run.status).to_lowercase()).into_owned()
                 } else {
-                    format!("Run #{number} · step {} of {steps}", (run.step + 1).min(steps.max(1)))
+                    t!("wf.run_step_of", n = number, step = (run.step + 1).min(steps.max(1)), total = steps).into_owned()
                 }
             },
         }
@@ -1011,13 +1054,13 @@ impl Shell {
         let now = loomfox_core::time::now_secs();
         let mut out = Vec::new();
         let this_run = match runs.first() {
-            None => panel(theme).child(div().font_weight(FontWeight::SEMIBOLD).child("This run")).child(div().text_sm().text_color(theme.muted_foreground).child("No runs yet.")),
+            None => panel(theme).child(div().font_weight(FontWeight::SEMIBOLD).child(t!("wf.this_run").to_string())).child(div().text_sm().text_color(theme.muted_foreground).child(t!("wf.no_runs_dot").to_string())),
             Some(run) => {
                 let number = workflow_run::number(runs, &run.id).unwrap_or(1);
-                let started = secs(&run.started).map(|from| format!("started {}", loomfox_core::time::ago(from, now))).unwrap_or_default();
+                let started = secs(&run.started).map(|from| t!("wf.started_ago", ago = crate::i18n::ago(from, now)).into_owned()).unwrap_or_default();
                 let origin = match &run.slot {
-                    Some(slot) => format!("From its schedule, {slot}"),
-                    None => "Started by you".to_string(),
+                    Some(slot) => t!("wf.from_schedule", slot = slot).into_owned(),
+                    None => t!("wf.started_by_you").to_string(),
                 };
                 let approval = run.approval.and_then(|n| company.home.approvals.iter().find(|item| item.n == n));
                 panel(theme)
@@ -1026,7 +1069,7 @@ impl Shell {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child(format!("This run · #{number}")))
+                            .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child(t!("wf.this_run_n", n = number).into_owned()))
                             .child(div().text_xs().font_features(crate::tokens::fonts::numeric()).text_color(theme.muted_foreground).child(started)),
                     )
                     .child(div().text_sm().text_color(theme.muted_foreground).child(origin))
@@ -1041,9 +1084,9 @@ impl Shell {
         if runs.len() > 1 {
             let rows = runs.iter().skip(1).take(if self.wf.all_runs { usize::MAX } else { PAST_RUNS }).map(|run| {
                 let number = workflow_run::number(runs, &run.id).unwrap_or(0);
-                let mut line = status_word(run.status).to_string();
+                let mut line = status_word(run.status);
                 if let (Some(from), Some(to)) = (secs(&run.started), run.ended.as_deref().and_then(secs)) {
-                    line.push_str(&format!(" · {}", loomfox_core::time::short_age(to.saturating_sub(from).max(60))));
+                    line.push_str(&format!(" · {}", crate::i18n::age(to.saturating_sub(from).max(60))));
                 }
                 if run.status == Status::Done {
                     if let Some(cost) = run_cost(run, company).filter(|cost| *cost > 0.0) {
@@ -1072,14 +1115,14 @@ impl Shell {
                         .text_color(theme.muted_foreground)
                         .cursor_pointer()
                         .hover(|this| this.text_color(theme.foreground))
-                        .child(if self.wf.all_runs { "Fewer".to_string() } else { format!("All {} →", runs.len() - 1) })
+                        .child(if self.wf.all_runs { t!("wf.fewer").to_string() } else { t!("wf.all_n", n = runs.len() - 1).into_owned() })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.wf.all_runs = !this.wf.all_runs;
                             cx.notify();
                         })),
                 )
             });
-            let head = div().flex().items_center().child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child("Past runs")).children(all);
+            let head = div().flex().items_center().child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child(t!("wf.past_runs").to_string())).children(all);
             out.push(probed("wf-past-runs", div().w_full().child(panel(theme).child(head).children(rows))));
         }
         let setting = |label: &str, value: String| {
@@ -1100,11 +1143,11 @@ impl Shell {
         .flatten()
         .collect::<Vec<_>>();
         let settings = panel(theme)
-            .child(div().font_weight(FontWeight::SEMIBOLD).child("Settings"))
-            .child(setting("Runs when", draft.when.runs_when()))
-            .child(setting("Budget per run", format!("${}", crate::shell::pages::workflows::budget_text(draft.budget_per_run).if_empty("0"))))
-            .child(setting("Your approval", if approves.is_empty() { "none".to_string() } else { approves.join(", ") }))
-            .when(!works_in.is_empty(), |this| this.child(setting("Works in", works_in.join(" · "))));
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(t!("wf.settings").to_string()))
+            .child(setting(&t!("wf.runs_when_label"), runs_when(&draft.when)))
+            .child(setting(&t!("wf.budget_per_run"), format!("${}", crate::shell::pages::workflows::budget_text(draft.budget_per_run).if_empty("0"))))
+            .child(setting(&t!("wf.your_approval"), if approves.is_empty() { t!("wf.none").to_string() } else { approves.join(", ") }))
+            .when(!works_in.is_empty(), |this| this.child(setting(&t!("wf.works_in"), works_in.join(" · "))));
         out.push(probed("wf-view-settings", div().w_full().child(settings)));
         out
     }
@@ -1127,7 +1170,7 @@ impl Shell {
                 None => step_text(state, taken, &step.who, false, now),
             };
             let who = match &step.who {
-                Who::You => format!("{} · you", self.user_label()),
+                Who::You => t!("wf.you_line", name = self.user_label()).into_owned(),
                 Who::Worker { id } => match company.profile(id) {
                     Some(fox) => match fox.role.as_deref().filter(|role| !role.is_empty()) {
                         Some(role) => format!("{} · {}", fox.name, role_label(role)),
@@ -1139,10 +1182,10 @@ impl Shell {
             };
             let next = match draft.steps.get(ix + 1) {
                 Some(next) => format!("→ {}", match &next.who {
-                    Who::You => "you".to_string(),
+                    Who::You => t!("wf.you").to_string(),
                     other => who_label(other, company),
                 }),
-                None => "ends the run".to_string(),
+                None => t!("wf.ends_run").to_string(),
             };
             let cost = step_cost(taken, company).filter(|cost| *cost > 0.0).map(usd).unwrap_or_else(|| "—".into());
             let color = step_color(state, theme);
@@ -1151,7 +1194,7 @@ impl Shell {
                 let (workflow, run) = (draft.id.clone(), run.id.clone());
                 probed(
                     format!("wf-vstop-{ix}"),
-                    Button::new(("wf-vstop", ix), "Stop")
+                    Button::new(("wf-vstop", ix), t!("wf.stop").to_string())
                         .variant(ButtonVariant::Outline)
                         .size(ButtonSize::Xs)
                         .on_click(cx.listener(move |this, _, _, cx| this.wf_stop_run(workflow.clone(), run.clone(), cx))),
@@ -1220,7 +1263,7 @@ impl Shell {
             .flex()
             .flex_col()
             .gap_2()
-            .child(div().text_sm().text_color(theme.muted_foreground).child("Steps run top to bottom. Each one hands off to the next when it reports back."))
+            .child(div().text_sm().text_color(theme.muted_foreground).child(t!("wf.steps_run_order").to_string()))
             .children(rows)
             .into_any_element()
     }

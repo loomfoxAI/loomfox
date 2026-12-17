@@ -56,37 +56,6 @@ const FLASH_FOR: std::time::Duration = std::time::Duration::from_secs(6);
 /// not on every frame.
 const FOX_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// What Quit Completely's question says, for this many running tabs.
-fn quit_completely_detail(running: usize) -> String {
-    let what = match running {
-        0 => return "Nothing is running. The session host stops too.".to_string(),
-        1 => "the 1 terminal or agent".to_string(),
-        n => format!("all {n} terminals and agents"),
-    };
-    format!("This ends {what} still running, and stops the session host. Quit keeps them running instead.")
-}
-
-/// Ends every running tab, waits for them to go (the host hangs up, then kills what stays), and
-/// stops the host, so nothing of Loomfox is left running.
-fn stop_host(host: &crate::host::client::Host) {
-    let running = |host: &crate::host::client::Host| {
-        host.list().map(|sessions| sessions.into_iter().filter(|session| session.exited.is_none()).collect::<Vec<_>>())
-    };
-    if let Ok(sessions) = running(host) {
-        for session in &sessions {
-            let _ = host.kill_session(session.id);
-        }
-    }
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
-    while std::time::Instant::now() < deadline && running(host).is_ok_and(|left| !left.is_empty()) {
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    if host.host_pid > 1 {
-        // The host this connection said it is.
-        crate::platform::terminate(host.host_pid);
-    }
-}
-
 /// A worker a Pause all can pause: hired, and not paused for another reason.
 fn pausable(fox: &crate::data::FoxView) -> bool {
     !fox.pending && fox.paused_reason.is_none()
@@ -171,35 +140,6 @@ impl Shell {
         let menu = self.fox_menu(cx);
         crate::status_item::sync(Some(&menu), true);
         self.bar.fox_at = Some(std::time::Instant::now());
-    }
-
-    /// Quit Completely: asks, then ends every tab in the session host, stops the host and quits.
-    /// (Quit leaves the host running, so agents keep working until Loomfox opens again.)
-    fn quit_completely(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let host = crate::host::shared();
-        let running = host
-            .as_ref()
-            .and_then(|host| host.list().ok())
-            .map(|sessions| sessions.iter().filter(|session| session.exited.is_none()).count())
-            .unwrap_or(0);
-        let detail = quit_completely_detail(running);
-        let answer = window.prompt(
-            gpui::PromptLevel::Warning,
-            "Quit Loomfox completely?",
-            Some(&detail),
-            &["Quit Completely", "Cancel"],
-            cx,
-        );
-        cx.spawn(async move |_, cx| {
-            if answer.await != Ok(0) {
-                return;
-            }
-            if let Some(host) = host {
-                cx.background_spawn(async move { stop_host(&host) }).await;
-            }
-            cx.update(|cx| cx.quit());
-        })
-        .detach();
     }
 
     pub(in crate::shell) fn save_view(&mut self, change: impl FnOnce(&mut crate::ui_state::AppView), cx: &mut Context<Self>) {
@@ -483,7 +423,6 @@ impl Shell {
                 cx.quit();
             }
         }))
-        .on_action(cx.listener(|this, _: &QuitCompletely, window, cx| this.quit_completely(window, cx)))
         .on_action(cx.listener(|this, _: &ToggleMenuBarIcon, _, cx| {
             this.save_view(|view| view.menu_bar_icon = !view.menu_bar_icon, cx)
         }))
@@ -507,6 +446,22 @@ impl Shell {
             .on_action(cx.listener(|this, _: &AddFolder, window, cx| {
                 this.go_code(cx);
                 this.browse_for_project(window, cx);
+            }))
+            // The + menu's shortcuts: in Companies mode the project is added where you are; in
+            // Code mode a shell opens in it.
+            .on_action(cx.listener(|this, _: &OpenFolder, window, cx| {
+                if this.mode != COMPANIES_MODE {
+                    this.go_code(cx);
+                }
+                this.open_folder_here(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CloneRepo, window, cx| {
+                if this.mode == COMPANIES_MODE {
+                    this.open_clone_sheet(window, cx);
+                } else {
+                    this.go_code(cx);
+                    this.open_clone_github(None, window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &NewWorker, window, cx| {
                 this.go_code(cx);

@@ -191,9 +191,17 @@ fn status_order(list: bool) -> [TaskStatus; 5] {
 }
 
 /// A status as its column says it: "Cancelled" for a discarded task.
-pub(in crate::shell) fn status_title(status: TaskStatus) -> &'static str {
-    if status == TaskStatus::Discarded { "Cancelled" } else { status.label() }
+pub(in crate::shell) fn status_title(status: TaskStatus) -> String {
+    let key = match status {
+        TaskStatus::Todo => "tasks.status_todo",
+        TaskStatus::Doing => "tasks.status_doing",
+        TaskStatus::Review => "needs.review",
+        TaskStatus::Done => "session.state.done",
+        TaskStatus::Discarded => "tasks.status_cancelled",
+    };
+    t!(key).into_owned()
 }
+
 
 /// `shown` grouped `by`, newest first in each group. By status every open status has its
 /// group even when empty (and Done too, folded); Cancelled only shows with something in it. By
@@ -206,7 +214,7 @@ pub(in crate::shell) fn groups<'a, 'b>(company: &CompanyView, shown: &[&'b Item<
     match by {
         TasksGroup::Status => status_order(list)
             .into_iter()
-            .map(|status| Group { key: format!("status-{}", status.as_str()), title: status_title(status).into(), status: Some(status), items: pick(&|item| item.task.status == status) })
+            .map(|status| Group { key: format!("status-{}", status.as_str()), title: status_title(status), status: Some(status), items: pick(&|item| item.task.status == status) })
             .filter(|group| group.status != Some(TaskStatus::Discarded) || !group.items.is_empty())
             .collect(),
         TasksGroup::Bot => {
@@ -216,11 +224,11 @@ pub(in crate::shell) fn groups<'a, 'b>(company: &CompanyView, shown: &[&'b Item<
                 .filter(|fox| !fox.pending)
                 .map(|fox| Group { key: format!("bot-{}", fox.id), title: fox.name.clone(), status: None, items: pick(&|item| item.fox() == Some(fox.id.as_str())) })
                 .collect();
-            out.push(Group { key: "bot-you".into(), title: "You".into(), status: None, items: pick(&|item| item.yours()) });
+            out.push(Group { key: "bot-you".into(), title: t!("common.you").into_owned(), status: None, items: pick(&|item| item.yours()) });
             // Given to a bot the company no longer has, or one not hired yet.
             let others = pick(&|item| !item.yours() && item.fox().and_then(|fox| company.profile(fox)).is_none_or(|bot| bot.pending));
             if !others.is_empty() {
-                out.push(Group { key: "bot-other".into(), title: "Other bots".into(), status: None, items: others });
+                out.push(Group { key: "bot-other".into(), title: t!("tasks.other_bots").into_owned(), status: None, items: others });
             }
             out
         },
@@ -238,7 +246,7 @@ pub(in crate::shell) fn groups<'a, 'b>(company: &CompanyView, shown: &[&'b Item<
                 .map(|goal| Group { key: format!("goal-{}", goal.n), title: goal.title.clone(), status: None, items: pick(&|item| item.task.goal == Some(goal.n)) })
                 .collect();
             let known = |n: u32| company.home.goals.iter().any(|goal| goal.n == n);
-            out.push(Group { key: "goal-none".into(), title: "No goal".into(), status: None, items: pick(&|item| !item.task.goal.is_some_and(known)) });
+            out.push(Group { key: "goal-none".into(), title: t!("tasks.no_goal").into_owned(), status: None, items: pick(&|item| !item.task.goal.is_some_and(known)) });
             out.retain(|group| !group.items.is_empty());
             out
         },
@@ -313,18 +321,18 @@ pub(in crate::shell) fn lanes<'a, 'b>(company: &'a CompanyView, shown: &[&'b Ite
                     .filter(|item| item.needs_you)
                     .find_map(|item| item.task.id.as_deref().map(|id| (id, dependents(all, id))).filter(|(_, n)| *n > 0));
                 return Some(match unblocks {
-                    Some((id, n)) => format!("Most open work on the team. Answer {id} to unblock {n} more."),
-                    None => "Most open work on the team.".into(),
+                    Some((id, n)) => t!("tasks.busiest_unblock", id = id, n = n).into_owned(),
+                    None => t!("tasks.busiest").into_owned(),
                 });
             }
             let fox = lane.fox?;
             if lane.idle() && fox.paused_reason.is_none() {
                 let plans = lead.as_deref() == Some(fox.id.as_str());
                 return Some(match (&spare, plans) {
-                    (Some(id), true) => format!("Free. {} can take {id} or plan next week.", fox.name),
-                    (Some(id), false) => format!("Free. {} can take {id}.", fox.name),
-                    (None, true) => format!("Free. {} can plan next week.", fox.name),
-                    (None, false) => "Free.".into(),
+                    (Some(id), true) => t!("tasks.free_take_plan", name = fox.name, id = id).into_owned(),
+                    (Some(id), false) => t!("tasks.free_take", name = fox.name, id = id).into_owned(),
+                    (None, true) => t!("tasks.free_plan", name = fox.name).into_owned(),
+                    (None, false) => t!("tasks.free").into_owned(),
                 });
             }
             // Another bot's task waits on one of this bot's.
@@ -333,11 +341,10 @@ pub(in crate::shell) fn lanes<'a, 'b>(company: &'a CompanyView, shown: &[&'b Ite
                 let other = all.iter().find(|other| {
                     other.open() && other.fox() != Some(fox.id.as_str()) && other.task.deps.iter().any(|dep| dep == id)
                 })?;
-                let who = match other.fox() {
-                    Some(bot) if bot != GOD => format!("{}\u{2019}s", company.fox_name(bot)),
-                    _ => "Your".to_string(),
-                };
-                Some(format!("{who} {} waits on {id}.", other.label()))
+                Some(match other.fox() {
+                    Some(bot) if bot != GOD => t!("tasks.waits_on", who = company.fox_name(bot), task = other.label(), id = id).into_owned(),
+                    _ => t!("tasks.your_waits_on", task = other.label(), id = id).into_owned(),
+                })
             })
         })
         .collect();
@@ -433,7 +440,7 @@ pub(in crate::shell) fn apply_bulk(targets: &[(PathBuf, String)], foxes: &[Strin
                 Bulk::Assign(fox) => task::assign(&project, &item, fox.as_deref()).map(|_| ()),
                 Bulk::Status(status) => task::set_status(&project, &item, *status).map(|_| ()),
                 Bulk::Archive => task::archive(&project, &item, false).map(|_| ()).map_err(|error| match error {
-                    task::TaskError::Dirty(_) => format!("{name} has uncommitted changes"),
+                    task::TaskError::Dirty(_) => t!("tasks.uncommitted", name = name).into_owned(),
                     other => other.to_string(),
                 }),
             }
@@ -462,7 +469,7 @@ pub(in crate::shell) fn plan_channel(company: &CompanyView) -> Option<&loomfox_c
 
 /// "4m", "2h": how long ago, short.
 fn short_ago(then: u64, now: u64) -> String {
-    loomfox_core::time::short_age(now.saturating_sub(then))
+    crate::i18n::age(now.saturating_sub(then))
 }
 
 // The page's own state, besides what is kept per company (`TasksOptions`).
@@ -505,7 +512,7 @@ pub(in crate::shell) struct TasksUi {
 
 impl TasksUi {
     pub fn new(cx: &mut Context<Shell>) -> Self {
-        let search = cx.new(|cx| TextInput::new(cx).bare().placeholder("Search tasks"));
+        let search = cx.new(|cx| TextInput::new(cx).bare().placeholder(t!("tasks.search")));
         cx.observe(&search, |_, _, cx| cx.notify()).detach();
         let plan = cx.new(|cx| TextInput::new(cx).bare().multi_line(2));
         cx.observe(&plan, |_, _, cx| cx.notify()).detach();
@@ -518,7 +525,7 @@ impl TasksUi {
             done_open: false,
             busy: false,
             error: None,
-            new_title: cx.new(|cx| TextInput::new(cx).bare().placeholder("Task title")),
+            new_title: cx.new(|cx| TextInput::new(cx).bare().placeholder(t!("tasks.task_title"))),
             new_project: None,
             new_bot: None,
             plan,
@@ -600,8 +607,8 @@ impl Shell {
         if self.tk.plan_for.as_ref() != Some(&company.path) {
             let path = company.path.clone();
             let text = match company.lead(None) {
-                Some(lead) => format!("@{} plan our first week: ", lead.name),
-                None => "Plan our first week: ".to_string(),
+                Some(lead) => t!("tasks.plan_prefill_lead", name = lead.name).into_owned(),
+                None => t!("tasks.plan_prefill").into_owned(),
             };
             self.tk.plan.update(cx, |input, cx| input.prefill(text, cx));
             self.tk.plan_for = Some(path);
@@ -750,7 +757,7 @@ impl Shell {
         if bulk == Bulk::Archive
             && let Some(live) = picked.iter().find(|item| task_run(company, item.project, &item.task.key).is_some_and(|run| run.running(now)))
         {
-            self.tk.error = Some(format!("A session is still running in {}. Stop it before archiving.", live.label()));
+            self.tk.error = Some(t!("tasks.still_running", task = live.label()).into_owned());
             cx.notify();
             return;
         }
@@ -783,7 +790,7 @@ impl Shell {
     fn tasks_create_first(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let title = self.tk.new_title.read(cx).text().trim().to_string();
         if title.is_empty() || self.tk.busy {
-            self.tk.error = (title.is_empty()).then(|| "Give the task a title first.".to_string());
+            self.tk.error = (title.is_empty()).then(|| t!("tasks.title_first").into_owned());
             cx.notify();
             return;
         }
@@ -795,7 +802,7 @@ impl Shell {
             .and_then(|id| company.projects.iter().find(|project| &project.id == id))
             .or_else(|| company.projects.iter().find(|project| !project.hidden));
         let Some(project) = project.map(|project| loomfox_core::Project::open(project.path.clone())) else {
-            self.tk.error = Some("Add a project first: a task runs in a project.".into());
+            self.tk.error = Some(t!("tasks.project_first").into());
             cx.notify();
             return;
         };
@@ -880,14 +887,14 @@ impl Shell {
     fn tasks_top(&self, _company: &CompanyView, totals: &Counts, options: &TasksOptions, empty: bool, theme: &Theme, cx: &mut Context<Self>) -> Div {
         let dot = || div().text_color(theme.muted_foreground).child("·");
         let counts = if empty {
-            div().text_size(px(13.5)).text_color(theme.muted_foreground).child("No tasks yet")
+            div().text_size(px(13.5)).text_color(theme.muted_foreground).child(t!("tasks.no_tasks"))
         } else {
             div()
                 .flex()
                 .items_center()
                 .gap(px(6.0))
                 .text_size(px(13.5))
-                .child(div().font_weight(FontWeight::MEDIUM).child(format!("{} open", totals.open)))
+                .child(div().font_weight(FontWeight::MEDIUM).child(t!("tasks.n_open", n = totals.open)))
                 .when(totals.working > 0, |this| {
                     this.child(dot()).child(
                         div()
@@ -896,18 +903,14 @@ impl Shell {
                             .gap(px(5.0))
                             .text_color(brand::working())
                             .child(crate::shell::glyph_mark(Glyph::Working, 11.0, "tasks-top-working", theme, cx))
-                            .child(format!("{} working", totals.working)),
+                            .child(t!("tasks.n_working", n = totals.working)),
                     )
                 })
                 .when(totals.needs_you > 0, |this| {
-                    this.child(dot()).child(div().text_color(brand::fox_orange()).child(format!(
-                        "{} {}",
-                        totals.needs_you,
-                        if totals.needs_you == 1 { "needs you" } else { "need you" }
-                    )))
+                    this.child(dot()).child(div().text_color(brand::fox_orange()).child(crate::i18n::count(totals.needs_you, "tasks.needs_you")))
                 })
                 .child(dot())
-                .child(div().text_color(theme.muted_foreground).child(format!("{} done this week", totals.done_week)))
+                .child(div().text_color(theme.muted_foreground).child(t!("tasks.n_done_week", n = totals.done_week)))
         };
         let search = probed(
             "tasks-search",
@@ -926,7 +929,7 @@ impl Shell {
                 .child(div().flex_1().min_w_0().text_size(px(13.0)).child(self.tk.search.clone()))
                 .child(kbd("/", theme)),
         );
-        let switch = |id: &'static str, glyph: &'static [u8], label: &'static str, layout: TasksLayout, cx: &mut Context<Self>| {
+        let switch = |id: &'static str, glyph: &'static [u8], label: SharedString, layout: TasksLayout, cx: &mut Context<Self>| {
             let on = options.layout == layout;
             probed(
                 id,
@@ -957,8 +960,8 @@ impl Shell {
             .border_1()
             .border_color(hex(0x303032))
             .bg(hex(0x141416))
-            .child(switch("tasks-board", SQUARE_KANBAN, "Board", TasksLayout::Board, cx))
-            .child(switch("tasks-list", LIST, "List", TasksLayout::List, cx));
+            .child(switch("tasks-board", SQUARE_KANBAN, t!("tasks.board").into(), TasksLayout::Board, cx))
+            .child(switch("tasks-list", LIST, t!("tasks.list").into(), TasksLayout::List, cx));
         let add = probed(
             "tasks-add",
             div()
@@ -975,7 +978,7 @@ impl Shell {
                 .font_weight(FontWeight::SEMIBOLD)
                 .cursor_pointer()
                 .hover(|this| this.opacity(0.9))
-                .child("+ Task")
+                .child(t!("tasks.add_task"))
                 .child(
                     div()
                         .px(px(5.0))
@@ -996,7 +999,7 @@ impl Shell {
             .px_6()
             .pt(px(14.0))
             .pb(px(10.0))
-            .child(div().text_size(px(17.0)).font_weight(FontWeight::SEMIBOLD).child("Tasks"))
+            .child(div().text_size(px(17.0)).font_weight(FontWeight::SEMIBOLD).child(t!("co.tasks")))
             .child(counts)
             .child(div().flex_1())
             .child(search)
@@ -1011,7 +1014,7 @@ impl Shell {
         id: &'static str,
         menu: Menu,
         glyph: Option<&'static [u8]>,
-        label: &'static str,
+        label: String,
         choices: Vec<(String, String, bool)>,
         toggle: fn(&mut TasksOptions, &str),
         theme: &Theme,
@@ -1021,7 +1024,7 @@ impl Shell {
         let picked = choices.iter().filter(|(_, _, checked)| *checked).count();
         let trigger = pill(SharedString::from(format!("{id}-trigger")), on, theme)
             .children(glyph.map(|glyph| icon(glyph).size(px(13.0)).text_color(if on { brand::fox_orange() } else { theme.foreground })))
-            .child(if picked > 0 { format!("{label} · {picked}") } else { label.to_string() })
+            .child(if picked > 0 { format!("{label} · {picked}") } else { label.clone() })
             .child(icon(CHEVRON_DOWN).size(px(12.0)).text_color(theme.muted_foreground));
         let mut dropdown = DropdownMenu::new(id, self.tk.menu == Some(menu))
             .side(Side::Bottom)
@@ -1033,7 +1036,7 @@ impl Shell {
                 cx.notify();
             }));
         if choices.is_empty() {
-            dropdown = dropdown.label(format!("No {}s yet", label.to_lowercase()));
+            dropdown = dropdown.label(t!("tasks.none_yet", what = label.to_lowercase()).into_owned());
         }
         for (key, words, checked) in choices {
             dropdown = dropdown.item(MenuItem::new(words).checked(checked).close_on_select(false).on_select(cx.listener(move |this, _, _, cx| {
@@ -1066,7 +1069,7 @@ impl Shell {
             .filter(|fox| !fox.pending)
             .map(|fox| (fox.id.clone(), fox.name.clone(), options.bots.contains(&fox.id)))
             .collect();
-        bots.push((GOD.to_string(), "You".into(), options.bots.iter().any(|id| id == GOD)));
+        bots.push((GOD.to_string(), t!("common.you").into_owned(), options.bots.iter().any(|id| id == GOD)));
         let goals: Vec<(String, String, bool)> =
             company.home.goals.iter().map(|goal| (goal.n.to_string(), goal.title.clone(), options.goals.contains(&goal.n))).collect();
         let mut labels: Vec<String> = all.iter().flat_map(|item| item.task.labels.iter().cloned()).collect();
@@ -1077,7 +1080,7 @@ impl Shell {
             "tasks-mine",
             pill("tasks-mine", options.mine, theme)
                 .child(you_avatar(14.0, theme))
-                .child("Mine")
+                .child(t!("tasks.mine"))
                 .on_click(cx.listener(|this, _, _, cx| this.set_tasks_options(|options| options.mine = !options.mine, cx))),
         );
         let needs = probed(
@@ -1086,7 +1089,7 @@ impl Shell {
                 .text_color(brand::fox_orange())
                 .border_color(brand::fox_orange().opacity(if options.needs_you { 0.8 } else { 0.45 }))
                 .child(crate::shell::glyph_mark(Glyph::NeedsYou, 12.0, "tasks-needs", theme, cx))
-                .child("Needs you")
+                .child(t!("co.needs_you"))
                 .when(totals.needs_you > 0, |this| {
                     this.child(
                         div()
@@ -1124,7 +1127,7 @@ impl Shell {
                 })))
             },
         );
-        let hidden_words = if options.show_hidden { "Archived and cancelled shown" } else { "Archived and cancelled hidden" };
+        let hidden_words = if options.show_hidden { t!("tasks.hidden_shown") } else { t!("tasks.hidden_hidden") };
         let hidden = DropdownMenu::new("tasks-hidden", self.tk.menu == Some(Menu::Hidden))
             .side(Side::Bottom)
             .align(Align::End)
@@ -1139,11 +1142,11 @@ impl Shell {
                 this.tk.menu = open.then_some(Menu::Hidden);
                 cx.notify();
             }))
-            .item(MenuItem::new("Hide archived and cancelled").radio(!options.show_hidden).on_select(cx.listener(|this, _, _, cx| {
+            .item(MenuItem::new(t!("tasks.hide_hidden")).radio(!options.show_hidden).on_select(cx.listener(|this, _, _, cx| {
                 this.tk.menu = None;
                 this.set_tasks_options(|options| options.show_hidden = false, cx);
             })))
-            .item(MenuItem::new("Show archived and cancelled").radio(options.show_hidden).on_select(cx.listener(|this, _, _, cx| {
+            .item(MenuItem::new(t!("tasks.show_hidden")).radio(options.show_hidden).on_select(cx.listener(|this, _, _, cx| {
                 this.tk.menu = None;
                 this.set_tasks_options(|options| options.show_hidden = true, cx);
             })));
@@ -1155,13 +1158,13 @@ impl Shell {
             .px_6()
             .pb(px(12.0))
             .when(empty, |this| this.opacity(0.45))
-            .child(self.tasks_filter_menu("tasks-project", Menu::Project, Some(FOLDER), "Project", projects, |options, id| flip(&mut options.projects, id.to_string()), theme, cx))
-            .child(self.tasks_filter_menu("tasks-bot", Menu::Bot, None, "Bot", bots, |options, id| flip(&mut options.bots, id.to_string()), theme, cx))
+            .child(self.tasks_filter_menu("tasks-project", Menu::Project, Some(FOLDER), t!("appr.project").into_owned(), projects, |options, id| flip(&mut options.projects, id.to_string()), theme, cx))
+            .child(self.tasks_filter_menu("tasks-bot", Menu::Bot, None, t!("tasks.bot").into_owned(), bots, |options, id| flip(&mut options.bots, id.to_string()), theme, cx))
             .child(self.tasks_filter_menu(
                 "tasks-goal",
                 Menu::Goal,
                 None,
-                "Goal",
+                t!("tasks.goal").into_owned(),
                 goals,
                 |options, n| {
                     if let Ok(n) = n.parse() {
@@ -1171,12 +1174,12 @@ impl Shell {
                 theme,
                 cx,
             ))
-            .child(self.tasks_filter_menu("tasks-label", Menu::Label, None, "Label", labels, |options, label| flip(&mut options.labels, label.to_string()), theme, cx))
+            .child(self.tasks_filter_menu("tasks-label", Menu::Label, None, t!("tasks.label").into_owned(), labels, |options, label| flip(&mut options.labels, label.to_string()), theme, cx))
             .child(div().w(px(1.0)).h(px(20.0)).mx_1().bg(theme.border))
             .child(mine)
             .child(needs)
             .child(div().flex_1())
-            .child(div().text_size(px(13.0)).text_color(theme.muted_foreground).child("Group by"))
+            .child(div().text_size(px(13.0)).text_color(theme.muted_foreground).child(t!("tasks.group_by")))
             .child(group)
             .child(hidden)
     }
@@ -1197,14 +1200,14 @@ impl Shell {
     /// turn, and who reviews it.
     fn tasks_line_words(company: &CompanyView, item: &Item, now: u64) -> Option<String> {
         match &item.state {
-            TaskState::Working { .. } => task_run(company, item.project, &item.task.key).map(|run| format!("Working {}", short_ago(run.turn_started(), now))),
+            TaskState::Working { .. } => task_run(company, item.project, &item.task.key).map(|run| t!("tasks.working_for", age = short_ago(run.turn_started(), now)).into_owned()),
             TaskState::Review => {
                 let reviewer = company.reviewers.get(&(item.project.to_string(), item.task.key.clone()));
                 let who = match reviewer.map(String::as_str) {
-                    None | Some(GOD) | Some("you") => "you".to_string(),
+                    None | Some(GOD) | Some("you") => t!("tasks.you_lower").into_owned(),
                     Some(id) => company.fox_name(id),
                 };
-                Some(format!("In review · {who}"))
+                Some(t!("tasks.in_review_by", who = who).into_owned())
             },
             _ => None,
         }
@@ -1218,12 +1221,12 @@ impl Shell {
         };
         let n = pr.number;
         Some(match pr.state {
-            State::Draft => (format!("#{n} draft"), theme.muted_foreground),
-            State::Merged => (format!("#{n} · merged"), brand::success()),
-            State::Closed => (format!("#{n} · closed"), theme.muted_foreground),
-            State::Open if pr.checks.failed > 0 => (format!("#{n} · checks failed"), brand::failed()),
-            State::Open if pr.checks.pending > 0 => (format!("#{n} · checks running"), brand::working()),
-            State::Open if pr.checks.passed > 0 => (format!("#{n} · checks passed"), brand::success()),
+            State::Draft => (t!("tasks.pr_draft", n = n).into_owned(), theme.muted_foreground),
+            State::Merged => (t!("tasks.pr_merged", n = n).into_owned(), brand::success()),
+            State::Closed => (t!("tasks.pr_closed", n = n).into_owned(), theme.muted_foreground),
+            State::Open if pr.checks.failed > 0 => (t!("tasks.pr_failed", n = n).into_owned(), brand::failed()),
+            State::Open if pr.checks.pending > 0 => (t!("tasks.pr_running", n = n).into_owned(), brand::working()),
+            State::Open if pr.checks.passed > 0 => (t!("tasks.pr_passed", n = n).into_owned(), brand::success()),
             State::Open => (format!("#{n}"), theme.muted_foreground),
         })
     }
@@ -1258,7 +1261,7 @@ impl Shell {
                 .bg(gpui::transparent_black())
                 .text_color(brand::fox_orange())
                 .child(icon(LINK).size(px(11.0)).text_color(brand::fox_orange()))
-                .child(format!("Waiting on {}", item.open_deps.join(", ")))
+                .child(t!("tasks.waiting_on", deps = item.open_deps.join(", ")))
         });
         let face = self.tasks_face(format!("tasks-face-{key}"), company, item.fox(), 18.0, theme, cx);
         // A bot's messages to you about the task, unread: they count here, not on its DM.
@@ -1369,7 +1372,7 @@ impl Shell {
             );
         }
         if columns.is_empty() {
-            columns.push(div().text_color(theme.muted_foreground).child("No tasks match.").into_any_element());
+            columns.push(div().text_color(theme.muted_foreground).child(t!("tasks.no_match")).into_any_element());
         }
         crate::ui::scroll_area::ScrollArea::new("tasks-board-scroll")
             .flex_1()
@@ -1410,10 +1413,10 @@ impl Shell {
                     .text_size(px(13.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(crate::shell::glyph_mark(Glyph::Done, 13.0, "tasks-done-week", theme, cx))
-                    .child(format!("{week} this week")),
+                    .child(t!("tasks.week_done", n = week)),
             )
             .when(!latest.is_empty(), |this| {
-                this.child(div().text_size(px(12.5)).text_color(theme.muted_foreground).child(format!("Latest: {}.", latest.join(", "))))
+                this.child(div().text_size(px(12.5)).text_color(theme.muted_foreground).child(t!("tasks.latest", list = latest.join(", "))))
             })
             .when(!faces.is_empty(), |this| this.child(div().flex().pl(px(4.0)).children(faces)))
             .when(!done.is_empty(), |this| {
@@ -1431,7 +1434,7 @@ impl Shell {
                         .font_weight(FontWeight::MEDIUM)
                         .cursor_pointer()
                         .hover(|this| this.bg(hex(0x1c1c1f)))
-                        .child("Show")
+                        .child(t!("tasks.show"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.tk.done_open = true;
                             cx.notify();
@@ -1478,14 +1481,14 @@ impl Shell {
             .font_weight(FontWeight::MEDIUM)
             .text_color(theme.muted_foreground)
             .child(div().w(px(16.0)).flex_none())
-            .child(cell(ID_W).child("ID"))
-            .child(div().flex_1().min_w_0().child("Title"))
-            .child(cell(WHO_W).child("Assignee"))
-            .child(cell(PROJECT_W).child("Project"))
-            .child(cell(GOAL_W).child("Goal"))
-            .child(cell(LABELS_W).child("Labels"))
-            .child(cell(UPDATED_W).child("Updated"))
-            .child(cell(COST_W).flex().justify_end().child("Cost"));
+            .child(cell(ID_W).child(t!("tasks.col_id")))
+            .child(div().flex_1().min_w_0().child(t!("tasks.col_title")))
+            .child(cell(WHO_W).child(t!("tasks.col_assignee")))
+            .child(cell(PROJECT_W).child(t!("appr.project")))
+            .child(cell(GOAL_W).child(t!("tasks.goal")))
+            .child(cell(LABELS_W).child(t!("tasks.col_labels")))
+            .child(cell(UPDATED_W).child(t!("tasks.col_updated")))
+            .child(cell(COST_W).flex().justify_end().child(t!("tasks.col_cost")));
         let mut body = div().w_full().flex().flex_col().child(head);
         for group in groups(company, shown, options.group, true) {
             let done = group.status == Some(TaskStatus::Done);
@@ -1511,7 +1514,7 @@ impl Shell {
                         .font_weight(FontWeight::MEDIUM)
                         .cursor_pointer()
                         .hover(|this| this.bg(hex(0x1c1c1f)))
-                        .child(if folded { "Show" } else { "Hide" })
+                        .child(if folded { t!("tasks.show") } else { t!("tasks.hide") })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.tk.done_open = !this.tk.done_open;
                             cx.notify();
@@ -1571,13 +1574,13 @@ impl Shell {
             .border_color(theme.border)
             .text_size(px(12.5))
             .text_color(theme.muted_foreground)
-            .child(hint(&["J", "K"], "move"))
-            .child(hint(&["↵"], "open"))
-            .child(hint(&["X"], "select"))
-            .child(hint(&["⇧"], "+ click a range"))
-            .child(hint(&["/"], "search"))
+            .child(hint(&["J", "K"], &t!("tasks.hint_move")))
+            .child(hint(&["↵"], &t!("tasks.hint_open")))
+            .child(hint(&["X"], &t!("tasks.hint_select")))
+            .child(hint(&["⇧"], &t!("tasks.hint_range")))
+            .child(hint(&["/"], &t!("tasks.hint_search")))
             .child(div().flex_1())
-            .child(format!("{} open · {} spent on open tasks", open.len(), crate::shell::pages::bots::money(spent)));
+            .child(t!("tasks.open_spent", n = open.len(), spent = crate::shell::pages::bots::money(spent)));
         div()
             .flex_1()
             .min_h_0()
@@ -1643,9 +1646,9 @@ impl Shell {
         };
         let who_name = match item.fox() {
             Some(id) if id != GOD => company.fox_name(id),
-            _ => "You".to_string(),
+            _ => t!("common.you").into_owned(),
         };
-        let words = Self::tasks_line_words(company, item, now).unwrap_or_else(|| item.state.badge_word());
+        let words = Self::tasks_line_words(company, item, now).unwrap_or_else(|| crate::shell::molecules::task_state::badge_word(&item.state).to_string());
         let who = div()
             .w(px(WHO_W))
             .flex_none()
@@ -1723,7 +1726,7 @@ impl Shell {
         let now = loomfox_core::time::now_secs();
         let all = items(company, now);
         let ids: Vec<String> = picked.iter().filter_map(|uid| all.iter().find(|item| &item.uid() == *uid)).map(|item| item.label()).collect();
-        let button = |id: &'static str, label: &'static str, key: &'static str| {
+        let button = |id: &'static str, label: SharedString, key: &'static str| {
             div()
                 .id(id)
                 .flex()
@@ -1746,7 +1749,7 @@ impl Shell {
             .side(Side::Top)
             .align(Align::Start)
             .width(px(200.0))
-            .trigger(probed("tasks-reassign", button("tasks-reassign-trigger", "Reassign", "A")))
+            .trigger(probed("tasks-reassign", button("tasks-reassign-trigger", t!("tasks.reassign").into(), "A")))
             .on_open_change(cx.listener(|this, open: &bool, _, cx| {
                 this.tk.menu = open.then_some(Menu::Reassign);
                 cx.notify();
@@ -1757,22 +1760,22 @@ impl Shell {
         }
         reassign = reassign
             .separator()
-            .item(MenuItem::new("You").on_select(cx.listener(|this, _, _, cx| this.tasks_bulk(Bulk::Assign(None), cx))));
+            .item(MenuItem::new(t!("common.you")).on_select(cx.listener(|this, _, _, cx| this.tasks_bulk(Bulk::Assign(None), cx))));
         let status = [TaskStatus::Todo, TaskStatus::Doing, TaskStatus::Review, TaskStatus::Done].into_iter().fold(
             DropdownMenu::new("tasks-status", self.tk.menu == Some(Menu::Status))
                 .side(Side::Top)
                 .align(Align::Start)
                 .width(px(160.0))
-                .trigger(probed("tasks-status", button("tasks-status-trigger", "Status", "S")))
+                .trigger(probed("tasks-status", button("tasks-status-trigger", t!("tasks.status").into(), "S")))
                 .on_open_change(cx.listener(|this, open: &bool, _, cx| {
                     this.tk.menu = open.then_some(Menu::Status);
                     cx.notify();
                 })),
-            |menu, status| menu.item(MenuItem::new(status.label()).on_select(cx.listener(move |this, _, _, cx| this.tasks_bulk(Bulk::Status(status), cx)))),
+            |menu, status| menu.item(MenuItem::new(status_title(status)).on_select(cx.listener(move |this, _, _, cx| this.tasks_bulk(Bulk::Status(status), cx)))),
         );
         let archive = probed(
             "tasks-archive",
-            button("tasks-archive", "Archive", "E").on_click(cx.listener(|this, _, _, cx| this.tasks_bulk(Bulk::Archive, cx))),
+            button("tasks-archive", t!("tasks.archive").into(), "E").on_click(cx.listener(|this, _, _, cx| this.tasks_bulk(Bulk::Archive, cx))),
         );
         let clear = probed(
             "tasks-clear",
@@ -1787,7 +1790,7 @@ impl Shell {
                 .text_color(theme.muted_foreground)
                 .cursor_pointer()
                 .hover(|this| this.text_color(theme.foreground))
-                .child("Clear")
+                .child(t!("tasks.clear"))
                 .child(kbd("Esc", theme))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.tk.sel.clear();
@@ -1815,7 +1818,7 @@ impl Shell {
                         .border_color(hex(0x303032))
                         .bg(hex(0x141416))
                         .shadow_lg()
-                        .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child(format!("{} selected", picked.len())))
+                        .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child(t!("tasks.n_selected", n = picked.len())))
                         .child(div().max_w(px(220.0)).truncate().text_size(px(13.0)).text_color(theme.muted_foreground).child(ids.join(", ")))
                         .child(reassign)
                         .child(status)
@@ -1841,10 +1844,10 @@ impl Shell {
             .text_size(px(12.5))
             .font_weight(FontWeight::MEDIUM)
             .text_color(theme.muted_foreground)
-            .child(div().w(px(200.0)).flex_none().child("Bot"))
-            .child(div().flex_basis(px(0.0)).flex_grow(1.0).min_w_0().child("Now"))
-            .child(div().flex_basis(px(0.0)).flex_grow(1.0).min_w_0().child("Up next"))
-            .child(div().flex_basis(px(0.0)).flex_grow(1.0).min_w_0().child("Waiting on others"));
+            .child(div().w(px(200.0)).flex_none().child(t!("tasks.bot")))
+            .child(div().flex_basis(px(0.0)).flex_grow(1.0).min_w_0().child(t!("appr.now")))
+            .child(div().flex_basis(px(0.0)).flex_grow(1.0).min_w_0().child(t!("tasks.up_next")))
+            .child(div().flex_basis(px(0.0)).flex_grow(1.0).min_w_0().child(t!("tasks.waiting_others")));
         let mut body = div().w_full().flex().flex_col().child(head);
         for lane in lanes(company, shown, all) {
             body = body.child(self.tasks_lane(company, &place, &lane, now, theme, cx));
@@ -1863,7 +1866,7 @@ impl Shell {
                 let role = fox.role.as_deref().filter(|role| !role.trim().is_empty()).map(crate::shell::organisms::workflow_chat::role_label);
                 (fox.name.clone(), [role, Some(agent).filter(|agent| !agent.is_empty())].into_iter().flatten().collect::<Vec<_>>().join(" · "))
             },
-            None => ("You".to_string(), "Owner".to_string()),
+            None => (t!("common.you").into_owned(), t!("tasks.owner").into_owned()),
         };
         let face = match lane.fox {
             Some(fox) => self.bot_link(format!("tasks-lane-face-{}", fox.id), &fox.id, LinkLook::Face, fox_badge(&fox.name, fox.portrait.as_ref(), 32.0), cx),
@@ -1884,7 +1887,7 @@ impl Shell {
                     brand::apricot()
                 })
             }))
-            .child(div().ml(px(4.0)).text_size(px(12.0)).text_color(theme.muted_foreground).child(format!("{} open", lane.open)));
+            .child(div().ml(px(4.0)).text_size(px(12.0)).text_color(theme.muted_foreground).child(t!("tasks.n_open", n = lane.open)));
         let who = div()
             .w(px(200.0))
             .flex_none()
@@ -1934,18 +1937,18 @@ impl Shell {
                     .border_dashed()
                     .border_color(hex(0x3a3a3d))
                     .child(icon(MINUS).size(px(12.0)).text_color(theme.muted_foreground))
-                    .child(div().flex_1().min_w_0().truncate().text_size(px(13.0)).text_color(theme.muted_foreground).child("Idle · nothing assigned"))
+                    .child(div().flex_1().min_w_0().truncate().text_size(px(13.0)).text_color(theme.muted_foreground).child(t!("tasks.idle_nothing")))
                     .child(probed(
                         format!("tasks-assign-{}", lane.key),
                         crate::shell::pages::onboarding::chalk_button(
                             SharedString::from(format!("tasks-assign-{}", lane.key)),
-                            "Assign a task",
+                            t!("tasks.assign"),
                             cx.listener(move |this, _, window, cx| this.new_task_for(id.clone(), window, cx)),
                         ),
                     )),
             )
         } else {
-            column("now", &lane.now, "Nothing now", cx)
+            column("now", &lane.now, &t!("tasks.nothing_now"), cx)
         };
         let edge = if lane.busiest {
             Some(brand::fox_orange())
@@ -1969,8 +1972,8 @@ impl Shell {
                 .when_some(edge, |this, edge| this.child(div().absolute().left_0().top_0().bottom_0().w(px(3.0)).bg(edge)))
                 .child(who)
                 .child(now_cell)
-                .child(column("next", &lane.next, "Nothing queued", cx))
-                .child(column("waiting", &lane.waiting, "Nothing blocked", cx)),
+                .child(column("next", &lane.next, &t!("tasks.nothing_queued"), cx))
+                .child(column("waiting", &lane.waiting, &t!("tasks.nothing_blocked"), cx)),
         )
     }
 
@@ -1983,12 +1986,9 @@ impl Shell {
             names
         };
         let lede = match names.len() {
-            0 => "Every task in the company lands here, across projects, with who has it and what their session is doing right now.".to_string(),
-            1 => format!("Every task in the company lands here, across projects, with who has it and what their session is doing right now. {} is hired and idle.", names[0]),
-            _ => format!(
-                "Every task in the company lands here, across projects, with who has it and what their session is doing right now. {} are hired and idle.",
-                and_list(&names)
-            ),
+            0 => t!("tasks.lede").into_owned(),
+            1 => t!("tasks.lede_one", name = names[0]).into_owned(),
+            _ => t!("tasks.lede_many", names = and_list(&names)).into_owned(),
         };
         let box_frame = || div().p(px(14.0)).rounded(px(12.0)).border_1().border_color(hex(0x2a2a2d)).bg(hex(0x121214));
         let project = self.tk.new_project.as_ref().and_then(|id| company.projects.iter().find(|project| &project.id == id));
@@ -2003,7 +2003,7 @@ impl Shell {
                     .py(px(4.0))
                     .text_size(px(12.5))
                     .child(icon(FOLDER).size(px(12.0)).text_color(theme.muted_foreground))
-                    .child(project.map_or("No project".to_string(), |project| project.name.clone()))
+                    .child(project.map_or(t!("tasks.no_project").into_owned(), |project| project.name.clone()))
                     .child(icon(CHEVRON_DOWN).size(px(11.0)).text_color(theme.muted_foreground)),
             ))
             .on_open_change(cx.listener(|this, open: &bool, _, cx| {
@@ -2011,7 +2011,7 @@ impl Shell {
                 cx.notify();
             }));
         if company.projects.is_empty() {
-            project_menu = project_menu.label("No projects yet");
+            project_menu = project_menu.label(t!("tasks.no_projects"));
         }
         for each in company.projects.iter().filter(|project| !project.hidden) {
             let id = each.id.clone();
@@ -2031,7 +2031,7 @@ impl Shell {
                     .py(px(4.0))
                     .text_size(px(12.5))
                     .children(bot.map(|fox| fox_badge(&fox.name, fox.portrait.as_ref(), 14.0)))
-                    .child(bot.map_or("No bot".to_string(), |fox| fox.name.clone()))
+                    .child(bot.map_or(t!("tasks.no_bot").into_owned(), |fox| fox.name.clone()))
                     .child(icon(CHEVRON_DOWN).size(px(11.0)).text_color(theme.muted_foreground)),
             ))
             .on_open_change(cx.listener(|this, open: &bool, _, cx| {
@@ -2046,7 +2046,7 @@ impl Shell {
                 cx.notify();
             })));
         }
-        let orange_button = |id: &'static str, label: &'static str, keys: &'static str| {
+        let orange_button = |id: &'static str, label: SharedString, keys: &'static str| {
             div()
                 .id(id)
                 .flex()
@@ -2070,8 +2070,8 @@ impl Shell {
             .flex()
             .flex_col()
             .gap(px(6.0))
-            .child(div().text_size(px(14.5)).font_weight(FontWeight::SEMIBOLD).child("Write one yourself"))
-            .child(div().text_size(px(13.0)).text_color(theme.muted_foreground).child("Give it a title and a bot. It starts as soon as the bot is free."))
+            .child(div().text_size(px(14.5)).font_weight(FontWeight::SEMIBOLD).child(t!("tasks.write_one")))
+            .child(div().text_size(px(13.0)).text_color(theme.muted_foreground).child(t!("tasks.write_one_sub")))
             .child(
                 box_frame()
                     .mt(px(6.0))
@@ -2100,7 +2100,7 @@ impl Shell {
                             .child(div().flex_1())
                             .child(probed(
                                 "tasks-new-create",
-                                orange_button("tasks-new-create", "Create", "⌘↵").when(self.tk.busy, |this| this.opacity(0.6)).on_click(cx.listener(|this, _, window, cx| this.tasks_create_first(window, cx))),
+                                orange_button("tasks-new-create", t!("forms.create").into(), "⌘↵").when(self.tk.busy, |this| this.opacity(0.6)).on_click(cx.listener(|this, _, window, cx| this.tasks_create_first(window, cx))),
                             )),
                     ),
             );
@@ -2111,7 +2111,7 @@ impl Shell {
         let where_line = match (channel, answers) {
             (Some(channel), Some(answers)) => format!("# {} · {answers}", channel.name),
             (Some(channel), None) => format!("# {}", channel.name),
-            (None, _) => "No channel yet".to_string(),
+            (None, _) => t!("tasks.no_channel").into_owned(),
         };
         let ask = div()
             .flex_1()
@@ -2120,12 +2120,12 @@ impl Shell {
             .flex_col()
             .gap(px(6.0))
             .child(div().text_size(px(14.5)).font_weight(FontWeight::SEMIBOLD).child(match lead {
-                Some(lead) => format!("Ask {} to plan", lead.name),
-                None => "Ask your bots to plan".to_string(),
+                Some(lead) => t!("tasks.ask_plan", name = lead.name).into_owned(),
+                None => t!("tasks.ask_bots_plan").into_owned(),
             }))
             .child(div().text_size(px(13.0)).text_color(theme.muted_foreground).child(match lead {
-                Some(lead) => format!("{} splits the goal into steps. You approve each step in Needs you, and it becomes a task here.", lead.name),
-                None => "They split the goal into steps. You approve each step in Needs you, and it becomes a task here.".to_string(),
+                Some(lead) => t!("tasks.splits", name = lead.name).into_owned(),
+                None => t!("tasks.they_split").into_owned(),
             }))
             .child(
                 box_frame()
@@ -2155,7 +2155,7 @@ impl Shell {
                             .when(channel.is_some(), |this| {
                                 this.child(probed(
                                     "tasks-plan-send",
-                                    orange_button("tasks-plan-send", "Send", "↵").on_click(cx.listener(|this, _, _, cx| this.tasks_send_plan(cx))),
+                                    orange_button("tasks-plan-send", t!("co.send").into(), "↵").on_click(cx.listener(|this, _, _, cx| this.tasks_send_plan(cx))),
                                 ))
                             }),
                     ),
@@ -2168,7 +2168,7 @@ impl Shell {
                 .items_center()
                 .gap(px(12.0))
                 .child(div().flex().pl(px(5.0)).children(faces))
-                .child(div().flex_1().text_size(px(13.5)).text_color(theme.muted_foreground).child("A task that changes code needs a project with a repo."))
+                .child(div().flex_1().text_size(px(13.5)).text_color(theme.muted_foreground).child(t!("tasks.needs_repo")))
                 .child(probed(
                     "tasks-add-project",
                     div()
@@ -2182,7 +2182,7 @@ impl Shell {
                         .font_weight(FontWeight::SEMIBOLD)
                         .cursor_pointer()
                         .hover(|this| this.bg(hex(0x1c1c1f)))
-                        .child("+ Project")
+                        .child(t!("tasks.add_project"))
                         .on_click(cx.listener(|this, _, window, cx| this.open_new_project(window, cx))),
                 ))
         });
@@ -2209,7 +2209,7 @@ impl Shell {
                                 .border_color(hex(0x55545a))
                                 .child(icon(SQUARE_CHECK).size(px(18.0)).text_color(theme.foreground)),
                         )
-                        .child(div().text_size(px(24.0)).font_weight(FontWeight::SEMIBOLD).child("No tasks yet"))
+                        .child(div().text_size(px(24.0)).font_weight(FontWeight::SEMIBOLD).child(t!("tasks.no_tasks")))
                         .child(div().text_size(px(15.5)).line_height(px(24.0)).text_color(hex(0xe2e1e4)).child(lede))
                         .child(div().mt(px(16.0)).flex().items_start().gap(px(16.0)).child(write).child(ask))
                         .children(strip.map(|strip| strip.mt(px(12.0)))),

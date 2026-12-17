@@ -2,7 +2,8 @@
 //! a [`FoxMenu`]: the globe (a submenu switches it), what needs you, the bots at work company by
 //! company (or, on a quiet day, what each finished today and the notification switches), today's
 //! spend, and the commands. Quit leaves the session host running, so agents keep working and
-//! come back with the window; Quit Completely ends every tab first (the Shell asks).
+//! come back with the window; a session the host lost comes back as its row, resuming when
+//! opened.
 //!
 //! A click goes back to the Shell as a [`FoxCommand`], so the menu bar's handlers there do the
 //! work and the two menus can't drift apart. The icon is a template image, so macOS draws it

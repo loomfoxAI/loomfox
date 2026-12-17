@@ -37,7 +37,7 @@ fn chip(id: impl Into<SharedString>, label: String, on: bool, theme: &Theme) -> 
 }
 
 /// A settings line: its label on the left, its control on the right.
-fn setting(label: &'static str, control: impl IntoElement, theme: &Theme) -> gpui::Div {
+fn setting(label: impl Into<gpui::SharedString>, control: impl IntoElement, theme: &Theme) -> gpui::Div {
     div()
         .flex()
         .items_center()
@@ -45,7 +45,7 @@ fn setting(label: &'static str, control: impl IntoElement, theme: &Theme) -> gpu
         .py_2()
         .border_t_1()
         .border_color(line_color())
-        .child(div().flex_1().text_sm().text_color(theme.muted_foreground).child(label))
+        .child(div().flex_1().text_sm().text_color(theme.muted_foreground).child(label.into()))
         .child(control)
 }
 
@@ -66,30 +66,22 @@ fn trigger(text: String, theme: &Theme) -> gpui::Div {
         .child(icon(CHEVRON_DOWN).size(px(14.0)).text_color(theme.muted_foreground))
 }
 
-fn capitalized(text: &str) -> String {
-    let mut out = text.to_string();
-    if let Some(first) = out.get_mut(..1) {
-        first.make_ascii_uppercase();
-    }
-    out
-}
-
 impl Shell {
     /// The selected step: its title and rule, Who, and Then.
     pub(in crate::shell) fn wf_step_editor(&self, company: &CompanyView, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let draft = &self.wf.draft;
         let Some((ix, step)) = self.wf.selected.and_then(|ix| draft.steps.get(ix).map(|step| (ix, step))) else {
             return panel(theme)
-                .child(div().font_weight(FontWeight::SEMIBOLD).child("Steps"))
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(t!("wf.col_steps").to_string()))
                 .child(crate::shell::templates::companies::probed_wide(
                     "wf-no-step",
-                    div().text_sm().text_color(theme.muted_foreground).child("No step selected. Describe the workflow above, or click a bot on the chart to give them a step."),
+                    div().text_sm().text_color(theme.muted_foreground).child(t!("wf.no_step").to_string()),
                 ))
                 .into_any_element();
         };
         let several = matches!(step.who, Who::ByWhere { .. });
         let chosen = |id: &str| step.who.workers().contains(&id);
-        let mut who = div().flex().flex_wrap().items_center().gap_2().child(div().w(px(44.0)).text_sm().text_color(theme.muted_foreground).child("Who"));
+        let mut who = div().flex().flex_wrap().items_center().gap_2().child(div().w(px(44.0)).text_sm().text_color(theme.muted_foreground).child(t!("wf.who").to_string()));
         for fox in company.profiles.iter().filter(|fox| !fox.pending) {
             let id = fox.id.clone();
             who = who.child(probed(
@@ -101,18 +93,18 @@ impl Shell {
         who = who
             .child(probed(
                 "wf-who-you",
-                chip("wf-who-you", "You".into(), step.who == Who::You, theme)
+                chip("wf-who-you", t!("common.you").into_owned(), step.who == Who::You, theme)
                     .on_click(cx.listener(|this, _, window, cx| this.wf_set_who(Who::You, window, cx))),
             ))
             .child(probed(
                 "wf-who-several",
-                chip("wf-who-several", "One of several".into(), several, theme)
+                chip("wf-who-several", t!("wf.one_of_several").into_owned(), several, theme)
                     .on_click(cx.listener(|this, _, window, cx| this.wf_who_several(window, cx))),
             ));
         let then = match draft.steps.get(ix + 1) {
-            Some(next) => format!("hand off to step {} · {}", ix + 2, next.title),
-            None if step.who == Who::You => "the run ends once you approve".into(),
-            None => "the run ends here".into(),
+            Some(next) => t!("wf.hand_off_lower", n = ix + 2, title = next.title).into_owned(),
+            None if step.who == Who::You => t!("wf.ends_once_approve").into_owned(),
+            None => t!("wf.ends_here").into_owned(),
         };
         // Then: which step comes next. Runs go in order, so picking a later step moves it up to
         // come next, and ending here moves this step last.
@@ -127,13 +119,13 @@ impl Shell {
             }));
         for (next, step) in draft.steps.iter().enumerate().skip(ix + 1) {
             then_menu = then_menu.item(
-                MenuItem::new(format!("Hand off to step {} · {}", next + 1, step.title))
+                MenuItem::new(t!("wf.hand_off", n = next + 1, title = step.title).into_owned())
                     .radio(next == ix + 1)
                     .on_select(cx.listener(move |this, _, window, cx| this.wf_set_then(ix, Some(next), window, cx))),
             );
         }
         then_menu = then_menu.item(
-            MenuItem::new(if step.who == Who::You { "End the run once you approve" } else { "End the run here" })
+            MenuItem::new(if step.who == Who::You { t!("wf.end_once_approve").to_string() } else { t!("wf.end_here").to_string() })
                 .radio(last)
                 .on_select(cx.listener(move |this, _, window, cx| this.wf_set_then(ix, None, window, cx))),
         );
@@ -144,7 +136,7 @@ impl Shell {
                     .items_center()
                     .gap_2()
                     .child(step_number(ix + 1, true, 22.0))
-                    .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).truncate().child(format!("Step {} · {}", ix + 1, who_label(&step.who, company))))
+                    .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).truncate().child(t!("wf.step_who", n = ix + 1, who = who_label(&step.who, company)).into_owned()))
                     .child(probed(
                         "wf-remove-step",
                         Button::new("wf-remove-step", "")
@@ -166,7 +158,7 @@ impl Shell {
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .child(div().text_sm().text_color(theme.muted_foreground).child("By"))
+                        .child(div().text_sm().text_color(theme.muted_foreground).child(t!("wf.by").to_string()))
                         .child(probed_wide("wf-pick-rule", self.wf.pick_rule.clone())),
                 )
             })
@@ -175,7 +167,7 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().w(px(44.0)).text_sm().text_color(theme.muted_foreground).child("Then"))
+                    .child(div().w(px(44.0)).text_sm().text_color(theme.muted_foreground).child(t!("wf.then").to_string()))
                     .child(probed("wf-then", then_menu)),
             )
             .into_any_element()
@@ -239,9 +231,9 @@ impl Shell {
                     .items_center()
                     .px_4()
                     .py_3()
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Steps"))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(t!("wf.col_steps").to_string()))
                     .child(div().flex_1())
-                    .child(div().text_xs().text_color(theme.muted_foreground).child("drag to reorder")),
+                    .child(div().text_xs().text_color(theme.muted_foreground).child(t!("wf.drag_reorder").to_string())),
             )
             .child({
                 // While the lead drafts it, placeholder steps; the drafted ones fade in.
@@ -259,7 +251,7 @@ impl Shell {
                         .flex()
                         .flex_col()
                         .when(draft.steps.is_empty(), |this| {
-                            this.child(div().px_4().pb_3().text_sm().text_color(theme.muted_foreground).child("None yet."))
+                            this.child(div().px_4().pb_3().text_sm().text_color(theme.muted_foreground).child(t!("wf.none_yet").to_string()))
                         })
                         .children(rows)
                 };
@@ -279,28 +271,28 @@ impl Shell {
             }
         };
         let kind = match &draft.when {
-            When::Weekly { .. } => "Weekly",
-            When::Daily { .. } => "Daily",
-            When::Monthly { .. } => "Monthly",
-            When::Manual => "When you run it",
+            When::Weekly { .. } => "weekly",
+            When::Daily { .. } => "daily",
+            When::Monthly { .. } => "monthly",
+            When::Manual => "manual",
         };
         let mut runs = DropdownMenu::new("wf-when-menu", menu("when", self))
             .align(Align::End)
             .width(px(180.0))
-            .trigger(trigger(kind.into(), theme))
+            .trigger(trigger({ let key = format!("wf.kind_{kind}"); t!(&key).into_owned() }, theme))
             .on_open_change(cx.listener(open("when")));
-        for (key, label) in [("weekly", "Weekly"), ("daily", "Daily"), ("monthly", "Monthly"), ("manual", "When you run it")] {
-            runs = runs.item(MenuItem::new(label).radio(kind == label).on_select(cx.listener(move |this, _, _, cx| this.wf_set_when(key, cx))));
+        for key in ["weekly", "daily", "monthly", "manual"] {
+            runs = runs.item(MenuItem::new({ let label = format!("wf.kind_{key}"); t!(&label).into_owned() }).radio(kind == key).on_select(cx.listener(move |this, _, _, cx| this.wf_set_when(key, cx))));
         }
         let mut when = div().flex().items_center().gap_1().child(probed("wf-when", runs));
         if let When::Weekly { day, .. } = &draft.when {
             let mut days = DropdownMenu::new("wf-day-menu", menu("day", self))
                 .align(Align::End)
                 .width(px(150.0))
-                .trigger(trigger(format!("{}s", capitalized(day)), theme))
+                .trigger(trigger(t!("wf.days_of", day = crate::shell::organisms::workflow_status::day_word(day)).into_owned(), theme))
                 .on_open_change(cx.listener(open("day")));
             for name in DAYS {
-                days = days.item(MenuItem::new(capitalized(name)).radio(day == name).on_select(cx.listener(move |this, _, _, cx| {
+                days = days.item(MenuItem::new(crate::shell::organisms::workflow_status::day_word(name)).radio(day == name).on_select(cx.listener(move |this, _, _, cx| {
                     if let When::Weekly { day, .. } = &mut this.wf.draft.when {
                         *day = name.to_string();
                     }
@@ -312,7 +304,7 @@ impl Shell {
         }
         if matches!(draft.when, When::Monthly { .. }) {
             // The day of the month, typed like the time: a short month takes its last day.
-            when = when.child(probed("wf-date", div().flex().items_center().gap_1().text_sm().text_color(theme.muted_foreground).child("day").child(div().w(px(36.0)).child(self.wf.date.clone()))));
+            when = when.child(probed("wf-date", div().flex().items_center().gap_1().text_sm().text_color(theme.muted_foreground).child(t!("wf.day").to_string()).child(div().w(px(36.0)).child(self.wf.date.clone()))));
         }
         if !matches!(draft.when, When::Manual) {
             when = when.child(probed("wf-time", div().w(px(64.0)).child(self.wf.time.clone())));
@@ -322,9 +314,9 @@ impl Shell {
         let mut projects = DropdownMenu::new("wf-project-menu", menu("project", self))
             .align(Align::End)
             .width(px(200.0))
-            .trigger(trigger(project.clone().unwrap_or_else(|| "No project".into()), theme))
+            .trigger(trigger(project.clone().unwrap_or_else(|| t!("wf.no_project").into_owned()), theme))
             .on_open_change(cx.listener(open("project")))
-            .item(MenuItem::new("No project").radio(project.is_none()).on_select(cx.listener(|this, _, _, cx| {
+            .item(MenuItem::new(t!("wf.no_project").to_string()).radio(project.is_none()).on_select(cx.listener(|this, _, _, cx| {
                 this.wf.draft.works_in.project = None;
                 this.wf.menu = None;
                 cx.notify();
@@ -343,9 +335,9 @@ impl Shell {
         let mut channels = DropdownMenu::new("wf-channel-menu", menu("channel", self))
             .align(Align::End)
             .width(px(200.0))
-            .trigger(trigger(channel.as_ref().map(|name| format!("#{name}")).unwrap_or_else(|| "No channel".into()), theme))
+            .trigger(trigger(channel.as_ref().map(|name| format!("#{name}")).unwrap_or_else(|| t!("wf.no_channel").into_owned()), theme))
             .on_open_change(cx.listener(open("channel")))
-            .item(MenuItem::new("No channel").radio(channel.is_none()).on_select(cx.listener(|this, _, _, cx| {
+            .item(MenuItem::new(t!("wf.no_channel").to_string()).radio(channel.is_none()).on_select(cx.listener(|this, _, _, cx| {
                 this.wf.draft.works_in.channel = None;
                 this.wf.menu = None;
                 cx.notify();
@@ -363,20 +355,20 @@ impl Shell {
 
         panel(theme)
             .gap_0()
-            .child(div().pb_2().font_weight(FontWeight::SEMIBOLD).child("Settings"))
-            .child(setting("Runs when", when, theme))
+            .child(div().pb_2().font_weight(FontWeight::SEMIBOLD).child(t!("wf.settings").to_string()))
+            .child(setting(t!("wf.runs_when_label").into_owned(), when, theme))
             .when(draft.when != When::Manual, |this| {
                 this.child(probed(
                     "wf-while-open",
-                    div().pb_2().text_xs().text_color(theme.muted_foreground).child(crate::shell::pages::workflows::WHILE_OPEN),
+                    div().pb_2().text_xs().text_color(theme.muted_foreground).child(t!("wf.while_open").into_owned()),
                 ))
             })
             .child(setting(
-                "Budget per run",
+                t!("wf.budget_per_run").into_owned(),
                 probed("wf-budget", div().flex().items_center().gap_1().child("$").child(div().w(px(64.0)).child(self.wf.budget.clone()))),
                 theme,
             ))
-            .child(setting("Works in", div().flex().items_center().gap_1().child(probed("wf-project", projects)).child(probed("wf-channel", channels)), theme))
+            .child(setting(t!("wf.works_in").into_owned(), div().flex().items_center().gap_1().child(probed("wf-project", projects)).child(probed("wf-channel", channels)), theme))
             .into_any_element()
     }
 }

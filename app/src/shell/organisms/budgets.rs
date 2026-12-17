@@ -25,7 +25,7 @@ pub(in crate::shell) struct BudgetsUi {
 
 impl BudgetsUi {
     pub fn new(cx: &mut Context<Shell>) -> Self {
-        let query = cx.new(|cx| TextInput::new(cx).placeholder("Find a bot"));
+        let query = cx.new(|cx| TextInput::new(cx).placeholder(t!("budgets.find_bot")));
         cx.observe(&query, |_, _, cx| cx.notify()).detach();
         Self { open: false, by_name: false, query, picked: None }
     }
@@ -57,10 +57,9 @@ impl BotBudget {
     /// Under the name: paused, its live sessions, or idle.
     pub fn status(&self) -> String {
         match (self.paused, self.live) {
-            (true, _) => "paused".into(),
-            (false, 0) => "idle".into(),
-            (false, 1) => "1 session live".into(),
-            (false, n) => format!("{n} sessions live"),
+            (true, _) => t!("budgets.paused_word").into(),
+            (false, 0) => t!("budgets.idle_word").into(),
+            (false, n) => crate::i18n::count(n, "budgets.sessions_live"),
         }
     }
 }
@@ -153,8 +152,8 @@ impl Shell {
             .child(crate::shell::molecules::project_tile::company_tile(company, 18.0))
             .when_some(limit, |this, limit| this.child(meter(56.0, (spend / limit) as f32, brand::apricot())))
             .child(match limit {
-                Some(limit) => format!("{} / {} this month", dollars(spend), dollars(limit)),
-                None => format!("{} this month", dollars(spend)),
+                Some(limit) => t!("budgets.of_this_month", spent = dollars(spend), limit = dollars(limit)),
+                None => t!("budgets.this_month", spent = dollars(spend)),
             });
         let looks: Vec<AnyElement> = needing_look(&bots)
             .into_iter()
@@ -169,7 +168,7 @@ impl Shell {
                         .gap(px(5.0))
                         .text_color(brand::quiet())
                         .child(crate::shell::glyph_mark(crate::shell::atoms::glyphs::Glyph::Paused, 12.0, format!("foot-paused-{}", bot.id), theme, cx))
-                        .child(format!("{} paused", bot.name))
+                        .child(t!("budgets.bot_paused", name = bot.name))
                 } else {
                     div()
                         .text_color(brand::fox_orange())
@@ -197,7 +196,7 @@ impl Shell {
             .child(plans)
             .child(rule())
             .child(company_part)
-            .when(!looks.is_empty(), |this| this.child(rule()).child("Needs a look").children(looks))
+            .when(!looks.is_empty(), |this| this.child(rule()).child(t!("budgets.needs_a_look")).children(looks))
             .child(div().flex_1())
             .when(count > 0, |this| this.child(self.budgets_sheet(count, theme, cx)))
     }
@@ -219,7 +218,7 @@ impl Shell {
             .text_color(theme.foreground)
             .cursor_pointer()
             .hover(|style| style.bg(brand::panel_raised()))
-            .child(format!("All {count} bot{}", if count == 1 { "" } else { "s" }))
+            .child(crate::i18n::count(count, "budgets.all_bots"))
             .child(icon(CHEVRON_DOWN).size(px(12.0)).text_color(theme.muted_foreground));
         Popover::new("budgets", open)
             .side(Side::Top)
@@ -255,7 +254,7 @@ impl Shell {
             .items_center()
             .gap_3()
             .text_xs()
-            .child(div().w(px(70.0)).text_color(theme.muted_foreground).child("Company"))
+            .child(div().w(px(70.0)).text_color(theme.muted_foreground).child(t!("budgets.company")))
             .when_some(limit, |this, limit| this.child(meter(150.0, (spend / limit) as f32, brand::fox_orange())))
             .child(div().font_features(fonts::numeric()).text_color(theme.foreground).child(match limit {
                 Some(limit) => format!("{} / {}", dollars(spend), dollars(limit)),
@@ -263,11 +262,11 @@ impl Shell {
             }))
             .child(div().flex_1())
             .when_some(limit.filter(|limit| *limit > assigned), |this, limit| {
-                this.child(div().text_color(theme.muted_foreground).child(format!("{} unassigned", dollars(limit - assigned))))
+                this.child(div().text_color(theme.muted_foreground).child(t!("budgets.unassigned", amount = dollars(limit - assigned))))
             });
-        let segment = |label: &'static str, on: bool, by_name: bool, cx: &mut Context<Self>| {
+        let segment = |label: gpui::SharedString, on: bool, by_name: bool, cx: &mut Context<Self>| {
             div()
-                .id(label)
+                .id(label.clone())
                 .flex_1()
                 .flex()
                 .justify_center()
@@ -298,21 +297,21 @@ impl Shell {
                     .rounded(px(8.0))
                     .border_1()
                     .border_color(theme.border)
-                    .child(segment("Most used", !by_name, false, cx))
-                    .child(segment("Name", by_name, true, cx)),
+                    .child(segment(t!("budgets.most_used").into(), !by_name, false, cx))
+                    .child(segment(t!("budgets.by_name").into(), by_name, true, cx)),
             );
         let heading = |text: String| div().pt_2().text_sm().font_weight(FontWeight::MEDIUM).child(text);
         let mut list: Vec<AnyElement> = Vec::new();
         if !look.is_empty() {
-            list.push(heading(format!("Needs a look · {}", look.len())).into_any_element());
+            list.push(heading(t!("budgets.needs_a_look_count", count = look.len()).into()).into_any_element());
             list.extend(look.iter().map(|bot| self.budget_row(bot, true, theme, cx)));
         }
         if !rest.is_empty() {
-            list.push(heading(format!("Under the alert · {}", rest.len())).into_any_element());
+            list.push(heading(t!("budgets.under_alert_count", count = rest.len()).into()).into_any_element());
             list.extend(rest.iter().map(|bot| self.budget_row(bot, false, theme, cx)));
         }
         if list.is_empty() {
-            list.push(div().py_4().text_sm().text_color(theme.muted_foreground).child("No bot by that name.").into_any_element());
+            list.push(div().py_4().text_sm().text_color(theme.muted_foreground).child(t!("budgets.no_bot_by_name")).into_any_element());
         }
         // The footer is on one line; the sheet isn't.
         div()
@@ -327,10 +326,10 @@ impl Shell {
                     .flex()
                     .items_baseline()
                     .gap_3()
-                    .child(div().font_weight(FontWeight::BOLD).text_color(brand::done()).child("Bot budgets"))
-                    .child(div().text_xs().text_color(theme.muted_foreground).child(format!("{month}, this month")))
+                    .child(div().font_weight(FontWeight::BOLD).text_color(brand::done()).child(t!("budgets.title")))
+                    .child(div().text_xs().text_color(theme.muted_foreground).child(t!("budgets.month_this_month", month = month)))
                     .child(div().flex_1())
-                    .child(div().text_xs().font_features(fonts::numeric()).text_color(theme.muted_foreground).child(format!("{total} bots"))),
+                    .child(div().text_xs().font_features(fonts::numeric()).text_color(theme.muted_foreground).child(t!("budgets.bots_total", count = total))),
             )
             .child(company_row)
             .child(controls)
@@ -342,9 +341,9 @@ impl Shell {
             .child(div().h(px(1.0)).bg(theme.border))
             .child(div().text_xs().text_color(theme.muted_foreground).child(
                 if self.mode == crate::shell::CODE_MODE {
-                    "A bot shows in the footer at its budget's alert. At its limit it pauses, asks you or keeps going, as its budget says. A bot's budget is changed on its page in Companies."
+                    t!("budgets.help_code")
                 } else {
-                    "A bot shows in the footer at its budget's alert. At its limit it pauses, asks you or keeps going, as its budget says. Click a bot to change its budget."
+                    t!("budgets.help_companies")
                 },
             ))
             .into_any_element()
@@ -360,7 +359,7 @@ impl Shell {
         let to = profile.map(|fox| budget_raise(fox.budget)).unwrap_or(0.0);
         let raise_button = (raise && bot.limit.is_some() && to > 0.0).then(|| {
             let id = id.clone();
-            let tip = format!("Raise to {}", dollars(to));
+            let tip = String::from(t!("budgets.raise_to", amount = dollars(to)));
             let button = div()
                 .id(gpui::SharedString::from(format!("budget-raise-{id}")))
                 .flex_none()
@@ -374,7 +373,7 @@ impl Shell {
                 .text_color(theme.foreground)
                 .cursor_pointer()
                 .hover(|style| style.bg(brand::panel_raised()))
-                .child("Raise")
+                .child(t!("budgets.raise"))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     this.raise_and_resume(&id, to, cx)
@@ -420,7 +419,7 @@ impl Shell {
                     .font_features(fonts::numeric())
                     .text_xs()
                     .text_color(if raise { brand::fox_orange() } else { theme.muted_foreground })
-                    .child(if bot.limit.is_some() { amounts(bot) } else { format!("{} · no budget", dollars(bot.used)) }),
+                    .child(if bot.limit.is_some() { amounts(bot) } else { t!("budgets.no_budget", amount = dollars(bot.used)).into() }),
             )
             .children(raise_button);
         let row = crate::shell::pages::onboarding::probed(format!("budget-row-{}", bot.id), row);
@@ -434,7 +433,7 @@ impl Shell {
             .child(
                 crate::shell::pages::onboarding::probed(
                     format!("budget-where-{}", bot.id),
-                    div().px_2().pb_1().text_xs().text_color(theme.muted_foreground).child(format!("Change it on {}'s page in Companies", bot.name)),
+                    div().px_2().pb_1().text_xs().text_color(theme.muted_foreground).child(t!("budgets.change_on_page", name = bot.name)),
                 ),
             )
             .into_any_element()

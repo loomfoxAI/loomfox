@@ -25,12 +25,6 @@ pub fn pause_group(pid: u32, paused: bool) {
     sys::pause_group(pid, paused)
 }
 
-/// Asks process `pid` to end: SIGTERM on Unix; on Windows, which has no such request for a
-/// console program, it is ended (`taskkill /F`).
-pub fn terminate(pid: u32) {
-    sys::terminate(pid)
-}
-
 /// Which directory entry `path` is (not following a link): device and inode; on Windows the
 /// volume serial and file index.
 pub fn entry_id(path: &Path) -> Option<(u64, u64)> {

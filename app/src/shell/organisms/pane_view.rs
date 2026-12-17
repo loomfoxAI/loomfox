@@ -122,7 +122,7 @@ impl PanesUi {
                 open: false,
                 pane: 0,
                 ix: 0,
-                name: cx.new(|cx| TextInput::new(cx).placeholder("Dev server")),
+                name: cx.new(|cx| TextInput::new(cx).placeholder(t!("tabs.rename_placeholder"))),
             },
             scroll: RefCell::default(),
             restoring: HashSet::new(),
@@ -132,7 +132,7 @@ impl PanesUi {
 }
 
 /// The saved-layout key of a terminal tab: its session file. Every terminal tab you haven't
-/// closed is kept by it, so an app that starts again shows it, or starts it again in its place
+/// closed is kept by it, so an app that starts again shows it, or shows it waiting to resume
 /// when its program went with the host (`Shell::restore_saved`).
 pub(in crate::shell) const SESSION_KEY: &str = "session:";
 
@@ -296,6 +296,10 @@ impl Shell {
             tabs.active = ix;
             layout.focused = pane;
         }
+        // Opening a tab whose session went with the host starts it again.
+        if let Some(view) = self.active_tab().and_then(|tab| tab.terminal()).filter(|view| view.read(cx).is_waiting()).cloned() {
+            self.resume_waiting(&view, cx);
+        }
         self.focus_active(window, cx);
         cx.notify();
     }
@@ -426,7 +430,7 @@ impl Shell {
                 .justify_center()
                 .bg(theme.background)
                 .text_color(theme.muted_foreground)
-                .child("No tabs. Open one with +.")
+                .child(t!("tabs.no_tabs"))
                 .into_any_element(),
         };
         let overlay = match target {
@@ -537,7 +541,7 @@ impl Shell {
             let enabled = if left { offset < -1.0 } else { -offset < max - 2.0 };
             Tooltip::new(
                 ("strip-arrow", (id as usize) * 2 + usize::from(left)),
-                if left { "Scroll tabs left" } else { "Scroll tabs right" },
+                if left { t!("tabs.scroll_left") } else { t!("tabs.scroll_right") },
             )
             .trigger(
                 div()
@@ -760,9 +764,9 @@ impl Shell {
     ) -> AnyElement {
         let close_menu = |this: &mut Shell| this.panes.tab_menu = None;
         let alone = count < 2;
-        let mut to_split = Submenu::new("Move Tab to Split").width(px(160.0));
-        for (label, edge) in [("Right", Edge::Right), ("Left", Edge::Left), ("Down", Edge::Bottom), ("Up", Edge::Top)] {
-            to_split = to_split.item(MenuItem::new(label).disabled(alone).on_select(cx.listener(
+        let mut to_split = Submenu::new(t!("tabs.move_to_split")).width(px(160.0));
+        for (label, edge) in [("tabs.edge_right", Edge::Right), ("tabs.edge_left", Edge::Left), ("tabs.edge_down", Edge::Bottom), ("tabs.edge_up", Edge::Top)] {
+            to_split = to_split.item(MenuItem::new(t!(label)).disabled(alone).on_select(cx.listener(
                 move |this, _, window, cx| {
                     close_menu(this);
                     this.move_tab(id, ix, id, edge, None, cx);
@@ -791,16 +795,16 @@ impl Shell {
             .submenu(to_split);
         if tab.terminal().is_some() {
             menu = menu
-                .item(MenuItem::new("Split terminal right").on_select(cx.listener(move |this, _, window, cx| {
+                .item(MenuItem::new(t!("tabs.split_terminal_right")).on_select(cx.listener(move |this, _, window, cx| {
                     close_menu(this);
                     this.split_pane(id, Axis::Row, window, cx);
                 })))
-                .item(MenuItem::new("Split terminal down").on_select(cx.listener(move |this, _, window, cx| {
+                .item(MenuItem::new(t!("tabs.split_terminal_down")).on_select(cx.listener(move |this, _, window, cx| {
                     close_menu(this);
                     this.split_pane(id, Axis::Column, window, cx);
                 })));
         }
-        menu = menu.item(MenuItem::new("Move to Other Pane").disabled(other.is_none()).on_select(cx.listener(
+        menu = menu.item(MenuItem::new(t!("tabs.move_other_pane")).disabled(other.is_none()).on_select(cx.listener(
             move |this, _, window, cx| {
                 close_menu(this);
                 if let Some(other) = other {
@@ -812,15 +816,15 @@ impl Shell {
         )));
         menu = menu
             .separator()
-            .item(MenuItem::new("Close").on_select(cx.listener(move |this, _, window, cx| {
+            .item(MenuItem::new(t!("tabs.close")).on_select(cx.listener(move |this, _, window, cx| {
                 close_menu(this);
                 this.close_tab_in(id, ix, window, cx);
             })))
-            .item(MenuItem::new("Close Others").disabled(alone).on_select(cx.listener(move |this, _, window, cx| {
+            .item(MenuItem::new(t!("tabs.close_others")).disabled(alone).on_select(cx.listener(move |this, _, window, cx| {
                 close_menu(this);
                 this.close_tabs_where(id, |other| other != ix, window, cx);
             })))
-            .item(MenuItem::new("Close to the Right").disabled(ix + 1 >= count).on_select(cx.listener(
+            .item(MenuItem::new(t!("tabs.close_right")).disabled(ix + 1 >= count).on_select(cx.listener(
                 move |this, _, window, cx| {
                     close_menu(this);
                     this.close_tabs_where(id, |other| other > ix, window, cx);
@@ -828,7 +832,7 @@ impl Shell {
             )));
         menu = self.branch_menu_items(menu, cx);
         if split {
-            menu = menu.separator().item(MenuItem::new("Close split pane").destructive(true).icon_svg(X).on_select(
+            menu = menu.separator().item(MenuItem::new(t!("tabs.close_split")).destructive(true).icon_svg(X).on_select(
                 cx.listener(move |this, _, window, cx| {
                     close_menu(this);
                     this.close_pane(id, window, cx);
@@ -836,7 +840,7 @@ impl Shell {
             ));
         }
         menu =
-            menu.separator().item(MenuItem::new("Change Title").on_select(cx.listener(move |this, _, window, cx| {
+            menu.separator().item(MenuItem::new(t!("tabs.change_title")).on_select(cx.listener(move |this, _, window, cx| {
                 close_menu(this);
                 this.open_rename_tab(id, ix, window, cx);
             })));
@@ -844,12 +848,12 @@ impl Shell {
             let copy = file.clone();
             menu = menu
                 .separator()
-                .item(MenuItem::new("Copy Path").on_select(cx.listener(move |this, _, _, cx| {
+                .item(MenuItem::new(t!("files.copy_path")).on_select(cx.listener(move |this, _, _, cx| {
                     close_menu(this);
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy.to_string_lossy().to_string()));
                     cx.notify();
                 })))
-                .item(MenuItem::new("Reveal in Finder").on_select(cx.listener(move |this, _, _, cx| {
+                .item(MenuItem::new(t!("files.reveal_in_finder")).on_select(cx.listener(move |this, _, _, cx| {
                     close_menu(this);
                     crate::shell::organisms::projects::reveal(&file);
                     cx.notify();
@@ -869,7 +873,7 @@ impl Shell {
             })
             .px_1()
             .child(
-                Tooltip::new(("pane-menu-tip", id as usize), "Pane Actions").trigger(
+                Tooltip::new(("pane-menu-tip", id as usize), t!("tabs.pane_actions")).trigger(
                     div()
                         .id(("pane-menu-button", id as usize))
                         .size(px(24.0))
@@ -892,18 +896,18 @@ impl Shell {
                 this.panes.pane_menu = open.then_some(id);
                 cx.notify();
             }))
-            .item(MenuItem::new("Split Right").on_select(cx.listener(move |this, _, window, cx| {
+            .item(MenuItem::new(t!("tabs.split_right")).on_select(cx.listener(move |this, _, window, cx| {
                 close_menu(this);
                 this.split_pane(id, Axis::Row, window, cx);
             })))
-            .item(MenuItem::new("Split Down").on_select(cx.listener(move |this, _, window, cx| {
+            .item(MenuItem::new(t!("tabs.split_down")).on_select(cx.listener(move |this, _, window, cx| {
                 close_menu(this);
                 this.split_pane(id, Axis::Column, window, cx);
             })));
         // The project's quick commands, as Orca's pane menu lists them.
         let commands = self.quick_commands();
         if !commands.is_empty() {
-            menu = menu.separator().label("Quick commands");
+            menu = menu.separator().label(t!("tabs.quick_commands"));
             for command in commands {
                 let label = command.label.clone();
                 menu = menu.item(MenuItem::new(label).icon_svg(PLAY).on_select(cx.listener(
@@ -916,7 +920,7 @@ impl Shell {
         }
         menu = self.branch_menu_items(menu, cx);
         if split {
-            menu = menu.separator().item(MenuItem::new("Close split pane").destructive(true).icon_svg(X).on_select(
+            menu = menu.separator().item(MenuItem::new(t!("tabs.close_split")).destructive(true).icon_svg(X).on_select(
                 cx.listener(move |this, _, window, cx| {
                     close_menu(this);
                     this.close_pane(id, window, cx);
@@ -960,20 +964,20 @@ impl Shell {
             .flex()
             .gap_2()
             .on_children_prepainted(|bounds, _, _| crate::probe::record_all("rename-tab-footer-", &bounds))
-            .child(Button::new("rename-tab-cancel", "Cancel").variant(ButtonVariant::Outline).on_click(cx.listener(
+            .child(Button::new("rename-tab-cancel", t!("common.cancel")).variant(ButtonVariant::Outline).on_click(cx.listener(
                 |this, _, _, cx| {
                     this.panes.rename.open = false;
                     cx.notify();
                 },
             )))
             .child(
-                Button::new("rename-tab-save", "Save")
+                Button::new("rename-tab-save", t!("common.save"))
                     .on_click(cx.listener(|this, _, window, cx| this.confirm_rename_tab(window, cx))),
             );
         Dialog::new("rename-tab", form.open)
             .width(px(380.0))
-            .title("Change Title")
-            .description("Leave it empty to show the program's own title again.")
+            .title(t!("tabs.change_title"))
+            .description(t!("tabs.title_help"))
             .on_open_change(cx.listener(|this, open: &bool, _, cx| {
                 if !*open {
                     this.panes.rename.open = false;
@@ -1017,7 +1021,7 @@ impl Shell {
                 .hover(|style| style.bg(brand::panel_raised()))
                 .child(icon(glyph).size(px(13.0)).text_color(theme.muted_foreground))
         };
-        let tip = |name: &'static str, text: &'static str| Tooltip::new((name, id as usize), text);
+        let tip = |name: &'static str, text: std::borrow::Cow<'static, str>| Tooltip::new((name, id as usize), text);
         let chips = images.into_iter().enumerate().map(|(n, path)| {
             // Escaped, so a bidi or zero-width character in a name can't disguise it.
             let name = crate::commands::shown(&path.file_name().map(|name| name.to_string_lossy()).unwrap_or_default());
@@ -1044,7 +1048,7 @@ impl Shell {
                 .on_click(cx.listener(move |this, _, window, cx| this.open_file(path.clone(), window, cx)));
             Tooltip::new(("image-chip-tip", (id as usize) << 8 | n), full).trigger(chip)
         });
-        let close_tip = if split { "Close Pane" } else { "Close tab" };
+        let close_tip = if split { t!("tabs.close_pane") } else { t!("tabs.close_tab") };
         Some(
             div()
                 .flex_none()
@@ -1081,13 +1085,13 @@ impl Shell {
                         .on_children_prepainted(move |bounds, _, _| {
                             crate::probe::record_all(&format!("pane-header-{id}-"), &bounds)
                         })
-                        .child(tip("hdr-new-tip", "New Terminal Tab").trigger(button("hdr-new", PLUS).on_click(
+                        .child(tip("hdr-new-tip", t!("tabs.new_terminal_tab")).trigger(button("hdr-new", PLUS).on_click(
                             cx.listener(move |this, _, window, cx| {
                                 this.focus_pane(id, cx);
                                 this.new_tab(crate::shell::organisms::terminal_view::Launch::Shell, window, cx);
                             }),
                         )))
-                        .child(tip("hdr-split-tip", "Split Terminal Right").trigger(
+                        .child(tip("hdr-split-tip", t!("tabs.split_terminal_right_tip")).trigger(
                             button("hdr-split", COLUMNS_2).on_click(
                                 cx.listener(move |this, _, window, cx| this.split_pane(id, Axis::Row, window, cx)),
                             ),
@@ -1176,7 +1180,7 @@ fn drop_overlay(edge: Edge) -> AnyElement {
                 .bg(Hsla::from(rgba(DROP_BAR)))
                 .text_size(px(11.0))
                 .text_color(gpui::white())
-                .child("New split"),
+                .child(t!("tabs.new_split")),
         )
     })
     .into_any_element()
@@ -1205,7 +1209,7 @@ impl TabCard {
             Tab::Terminal(view) => {
                 let view = view.read(cx);
                 let program = match view.launch() {
-                    crate::shell::organisms::terminal_view::Launch::Shell => "Shell".to_string(),
+                    crate::shell::organisms::terminal_view::Launch::Shell => t!("tabs.kind_shell").to_string(),
                     crate::shell::organisms::terminal_view::Launch::Agent(agent) => agent.name.clone(),
                 };
                 let status = view.status().label();
@@ -1215,11 +1219,11 @@ impl TabCard {
                 }
                 (program, Some(detail))
             },
-            Tab::Viewer(view) => ("File".into(), Some(crate::shell::display_path(view.read(cx).path()))),
-            Tab::Markdown(view) => ("Markdown".into(), Some(crate::shell::display_path(view.read(cx).path()))),
-            Tab::Diff(_) => ("Changes".into(), None),
-            Tab::Browser(_) => ("Browser".into(), None),
-            Tab::Simulator(_) => ("Mobile".into(), None),
+            Tab::Viewer(view) => (t!("tabs.kind_file").into(), Some(crate::shell::display_path(view.read(cx).path()))),
+            Tab::Markdown(view) => (t!("tabs.kind_markdown").into(), Some(crate::shell::display_path(view.read(cx).path()))),
+            Tab::Diff(_) => (t!("tabs.kind_changes").into(), None),
+            Tab::Browser(_) => (t!("plus.browser").into(), None),
+            Tab::Simulator(_) => (t!("tabs.kind_mobile").into(), None),
         };
         let program = match who {
             Some(who) => format!("{program} · {who}"),
@@ -1259,7 +1263,6 @@ impl Render for TabCard {
 fn waiting_words(waiting: usize) -> Option<String> {
     match waiting {
         0 => None,
-        1 => Some("1 message waiting".into()),
-        n => Some(format!("{n} messages waiting")),
+        n => Some(crate::i18n::count(n, "tabs.waiting")),
     }
 }

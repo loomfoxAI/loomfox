@@ -62,7 +62,7 @@ impl Shell {
                     this.text_color(theme.muted_foreground).hover(|style| style.text_color(theme.foreground))
                 })
                 .on_click(cx.listener(move |this, _, window, cx| this.set_mode(ix, window, cx)))
-                .child(*mode))
+                .child(t!(*mode)))
         });
         let switcher = div()
             .flex()
@@ -104,7 +104,7 @@ impl Shell {
                             .cursor_pointer()
                             .text_color(theme.muted_foreground)
                             .hover(|this| this.text_color(theme.foreground))
-                            .child("Search")
+                            .child(t!("common.search"))
                             .child(Kbd::new("⌘K"))
                             .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::app_menu::Search), cx)),
                     )
@@ -161,7 +161,7 @@ impl Shell {
                     .child(div().w_full().flex().flex_col().items_center().gap_2().children(buttons)),
             )
             .child(
-                Tooltip::new("add-company-tip", "New company").trigger(
+                Tooltip::new("add-company-tip", t!("rail.new_company")).trigger(
                     Button::new("add-company", "")
                         .variant(ButtonVariant::Ghost)
                         .icon_only()
@@ -188,7 +188,7 @@ impl Shell {
             .pt_1()
             .child(crate::shell::pages::onboarding::probed(
                 probe.clone(),
-                Button::new(SharedString::from(probe), "Add project")
+                Button::new(SharedString::from(probe), t!("common.add_project"))
                     .variant(ButtonVariant::Outline)
                     .size(ButtonSize::Sm)
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -205,8 +205,8 @@ impl Shell {
         }
         let Some(row) = self.selected_row() else {
             return div().flex_1().min_w_0().h_full().flex().flex_col().child(empty_state(
-                "No code projects yet",
-                "Give a project a repo/ folder (a git repository) to work on it here.",
+                &t!("main.no_code_projects"),
+                &t!("main.no_code_projects_line"),
                 theme,
             ));
         };
@@ -274,7 +274,7 @@ impl Shell {
         if !project.is_empty() {
             rest.push(project);
         }
-        rest.push(format!("{tabs} tab{}", if tabs == 1 { "" } else { "s" }));
+        rest.push(if tabs == 1 { t!("main.tab_count_one").into() } else { t!("main.tab_count_other", count = tabs).into() });
         let rest = rest.join(" · ");
         let (_, missing) = self.cwd(row);
         let detail = missing.map(str::to_string);
@@ -296,7 +296,7 @@ impl Shell {
             header_pill("wt-review", theme)
                 .gap_2()
                 .when(on, |this| this.bg(theme.accent).border_color(brand::fox_orange()))
-                .child("Review changes")
+                .child(t!("main.review_changes"))
                 .when_some(totals, |this, (added, removed)| {
                     this.child(
                         div()
@@ -311,19 +311,17 @@ impl Shell {
                 .on_click(cx.listener(move |this, _, window, cx| this.toggle_review(path.clone(), window, cx)))
         });
         // The bot's own skills and memories, on the way to its profile.
-        let carries = profile.map(|p| {
-            use crate::shell::molecules::foxes::plural;
-            format!("{} · {}", plural(p.skills.len(), "skill", "skills"), plural(p.memories.len(), "memory", "memories"))
-        });
+        let carries = profile
+            .map(|p| format!("{} · {}", crate::i18n::count(p.skills.len(), "main.skills"), crate::i18n::count(p.memories.len(), "main.memories")));
         let profile_button = row.fox.clone().map(|fox| {
-            let tip = match &carries {
-                Some(carries) => format!("{name}'s bot profile: {carries}"),
-                None => format!("{name}'s bot profile"),
+            let tip: SharedString = match &carries {
+                Some(carries) => t!("main.bot_profile_of_carries", name = name, carries = carries).into(),
+                None => t!("main.bot_profile_of", name = name).into(),
             };
             let button = header_pill("wt-bot-profile", theme)
                 .gap(px(7.0))
                 .child(crate::shell::molecules::foxes::fox_badge(&name, portrait, 16.0))
-                .child("Bot profile")
+                .child(t!("main.bot_profile"))
                 .child(icon(CHEVRON_RIGHT).size(px(14.0)).text_color(theme.muted_foreground))
                 .on_click(cx.listener(move |this, _, window, cx| this.open_profile(fox.clone(), window, cx)));
             Tooltip::new("wt-bot-profile-tip", tip).trigger(button)

@@ -58,21 +58,21 @@ pub(in crate::shell) enum CreateFrom {
 impl CreateFrom {
     pub(in crate::shell) const ALL: [CreateFrom; 4] = [CreateFrom::Name, CreateFrom::GitHub, CreateFrom::Branch, CreateFrom::Custom];
 
-    pub(in crate::shell) fn placeholder(self) -> &'static str {
+    pub(in crate::shell) fn placeholder(self) -> std::borrow::Cow<'static, str> {
         match self {
-            CreateFrom::Name => "Type a name, #1234, branch or GitHub URL",
-            CreateFrom::GitHub => "#1234, or a pull request or issue URL",
-            CreateFrom::Branch => "An existing branch, like main or origin/fix-login",
-            CreateFrom::Custom => "The exact branch name, like release/2.1",
+            CreateFrom::Name => t!("wt.ph_name"),
+            CreateFrom::GitHub => t!("wt.ph_github"),
+            CreateFrom::Branch => t!("wt.ph_branch"),
+            CreateFrom::Custom => t!("wt.ph_custom"),
         }
     }
 
-    fn tip(self) -> &'static str {
+    fn tip(self) -> std::borrow::Cow<'static, str> {
         match self {
-            CreateFrom::Name => "New from a name",
-            CreateFrom::GitHub => "From a pull request or issue",
-            CreateFrom::Branch => "From an existing branch",
-            CreateFrom::Custom => "Exact branch name",
+            CreateFrom::Name => t!("wt.tip_name"),
+            CreateFrom::GitHub => t!("wt.tip_github"),
+            CreateFrom::Branch => t!("wt.tip_branch"),
+            CreateFrom::Custom => t!("wt.tip_custom"),
         }
     }
 
@@ -135,15 +135,15 @@ pub(in crate::shell) fn plan(from: CreateFrom, text: &str, fallback: &str, owner
         },
         CreateFrom::GitHub => match github::parse_ref(text) {
             Some(reference) => Ask::GitHub(reference),
-            None => Ask::Wrong("Type #1234, or paste a pull request or issue URL.".into()),
+            None => Ask::Wrong(t!("wt.wrong_github").into()),
         },
-        CreateFrom::Branch if text.is_empty() => Ask::Wrong("Type the branch to start from.".into()),
-        CreateFrom::Branch if !branches.iter().any(|branch| branch == text) => Ask::Wrong(format!("There's no branch {text} here.")),
+        CreateFrom::Branch if text.is_empty() => Ask::Wrong(t!("wt.type_branch_from").into()),
+        CreateFrom::Branch if !branches.iter().any(|branch| branch == text) => Ask::Wrong(t!("wt.no_branch", branch = text).into()),
         CreateFrom::Branch => {
             let title = text.strip_prefix("origin/").unwrap_or(text).rsplit('/').next().unwrap_or(text);
             Ask::Ready(named(title, Some(text.to_string())))
         },
-        CreateFrom::Custom if text.is_empty() => Ask::Wrong("Type the branch name.".into()),
+        CreateFrom::Custom if text.is_empty() => Ask::Wrong(t!("wt.type_branch_name").into()),
         CreateFrom::Custom => Ask::Ready(Plan { title: text.to_string(), branch: text.to_string(), base: base.map(str::to_string), body: String::new() }),
     }
 }
@@ -238,14 +238,14 @@ impl Shell {
         let form = &self.tasks.new_task;
         let Some(project) = company.projects.get(form.project) else { return div().into_any_element() };
         let code = project.repo.is_some();
-        let label = |text: &'static str| div().text_sm().font_weight(FontWeight::MEDIUM).text_color(theme.foreground).child(text);
-        let optional = |text: &'static str| {
+        let label = |text: std::borrow::Cow<'static, str>| div().text_sm().font_weight(FontWeight::MEDIUM).text_color(theme.foreground).child(text);
+        let optional = |text: std::borrow::Cow<'static, str>| {
             div()
                 .flex()
                 .items_center()
                 .gap(px(6.0))
                 .child(label(text))
-                .child(div().text_xs().text_color(theme.muted_foreground).child("Optional"))
+                .child(div().text_xs().text_color(theme.muted_foreground).child(t!("wt.optional")))
         };
         // A dropdown's face: full width, quiet outline.
         let field = |id: &'static str, open: bool, lead: AnyElement, text: String, tail: Option<AnyElement>| {
@@ -275,7 +275,7 @@ impl Shell {
             Some(fox) => fox_badge(&company.fox_name(fox), company.profile(fox).and_then(|p| p.portrait.as_ref()), 20.0),
             None => self.user_avatar(20.0, theme),
         };
-        let bot_name = form.fox.as_deref().map(|fox| company.fox_name(fox)).unwrap_or_else(|| "You".into());
+        let bot_name = form.fox.as_deref().map(|fox| company.fox_name(fox)).unwrap_or_else(|| t!("common.you").into());
         let mut bots = DropdownMenu::new("nt-bot", form.bot_open)
             .side(Side::Bottom)
             .align(Align::Start)
@@ -285,7 +285,7 @@ impl Shell {
                 this.tasks.new_task.bot_open = *open;
                 cx.notify();
             }))
-            .item(MenuItem::new("You").icon(self.user_avatar(18.0, theme)).checked(form.fox.is_none()).on_select(cx.listener(|this, _, _, cx| {
+            .item(MenuItem::new(t!("common.you")).icon(self.user_avatar(18.0, theme)).checked(form.fox.is_none()).on_select(cx.listener(|this, _, _, cx| {
                 this.tasks.new_task.bot_open = false;
                 this.pick_new_worktree_assignee(None, cx);
             })));
@@ -353,13 +353,13 @@ impl Shell {
             .full_width(true)
             .trigger(probed(
                 "nt-run-on",
-                field("nt-run-on-trigger", form.run_open, icon(MONITOR).size(px(15.0)).text_color(theme.muted_foreground).into_any_element(), "Local Mac".into(), None),
+                field("nt-run-on-trigger", form.run_open, icon(MONITOR).size(px(15.0)).text_color(theme.muted_foreground).into_any_element(), t!("wt.local_mac").into(), None),
             ))
             .on_open_change(cx.listener(|this, open: &bool, _, cx| {
                 this.tasks.new_task.run_open = *open;
                 cx.notify();
             }))
-            .item(MenuItem::new("Local Mac").icon_svg(MONITOR).checked(true).on_select(cx.listener(|this, _, _, cx| {
+            .item(MenuItem::new(t!("wt.local_mac")).icon_svg(MONITOR).checked(true).on_select(cx.listener(|this, _, _, cx| {
                 this.tasks.new_task.run_open = false;
                 cx.notify();
             })));
@@ -373,7 +373,7 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .gap(px(7.0))
-                    .child(div().h(px(22.0)).flex().items_center().justify_between().child(label("Project")).child(add_project))
+                    .child(div().h(px(22.0)).flex().items_center().justify_between().child(label(t!("wt.project"))).child(add_project))
                     .child(projects),
             )
             .child(
@@ -383,7 +383,7 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .gap(px(7.0))
-                    .child(div().h(px(22.0)).flex().items_center().child(label("Run on")))
+                    .child(div().h(px(22.0)).flex().items_center().child(label(t!("wt.run_on"))))
                     .child(run_on),
             );
 
@@ -457,7 +457,7 @@ impl Shell {
                     }))
                 })
                 .child(glyph);
-            let tip = if disabled { "Connect GitHub (Add project › Clone from GitHub) to start from a pull request or issue" } else { from.tip() };
+            let tip = if disabled { t!("wt.connect_github_tip") } else { from.tip() };
             probed(format!("nt-from-{}", from.id()), Tooltip::new(SharedString::from(format!("nt-from-tip-{}", from.id())), tip).trigger(tab))
         }));
         let search = div()
@@ -476,7 +476,7 @@ impl Shell {
             .flex()
             .flex_col()
             .gap(px(10.0))
-            .child(div().flex().items_center().justify_between().child(optional("Create From")).when(code, |this| this.child(bases)))
+            .child(div().flex().items_center().justify_between().child(optional(t!("wt.create_from"))).when(code, |this| this.child(bases)))
             .child(tabs)
             .child(search);
 
@@ -485,7 +485,7 @@ impl Shell {
         let picked = form.agent.as_deref().and_then(|id| installed.iter().find(|spec| spec.id == id));
         let (agent_lead, agent_name): (AnyElement, String) = match picked {
             Some(spec) => (agent_mark(&spec.id, &spec.name, 16.0).into_any_element(), spec.name.clone()),
-            None => (icon(SQUARE_TERMINAL).size(px(15.0)).text_color(theme.muted_foreground).into_any_element(), "Blank terminal".into()),
+            None => (icon(SQUARE_TERMINAL).size(px(15.0)).text_color(theme.muted_foreground).into_any_element(), t!("wt.blank_terminal").into()),
         };
         let mut agents = DropdownMenu::new("nt-agent", form.agent_open)
             .side(Side::Top)
@@ -519,7 +519,7 @@ impl Shell {
             );
         }
         if form.fox.is_none() {
-            agents = agents.separator().item(MenuItem::new("Blank terminal").icon_svg(SQUARE_TERMINAL).checked(form.agent.is_none()).on_select(
+            agents = agents.separator().item(MenuItem::new(t!("wt.blank_terminal")).icon_svg(SQUARE_TERMINAL).checked(form.agent.is_none()).on_select(
                 cx.listener(|this, _, _, cx| {
                     this.tasks.new_task.agent_open = false;
                     this.tasks.new_task.agent = None;
@@ -532,10 +532,10 @@ impl Shell {
             .flex()
             .flex_col()
             .gap(px(20.0))
-            .child(div().flex().flex_col().gap(px(7.0)).child(label("Bot")).child(bots))
+            .child(div().flex().flex_col().gap(px(7.0)).child(label(t!("wt.bot"))).child(bots))
             .child(columns)
             .child(create_from)
-            .child(div().flex().flex_col().gap(px(7.0)).child(optional("Agent")).child(agents))
+            .child(div().flex().flex_col().gap(px(7.0)).child(optional(t!("wt.agent"))).child(agents))
             .when_some(form.error.clone(), |this, error| this.child(crate::shell::organisms::tasks::error_box(error, theme)));
 
         let busy = form.busy;
@@ -563,7 +563,7 @@ impl Shell {
                     .when(!busy, |this| {
                         this.cursor_pointer().hover(|style| style.opacity(0.92)).on_click(cx.listener(|this, _, window, cx| this.create_task(window, cx)))
                     })
-                    .child(if busy { "Creating…" } else { "Create" })
+                    .child(if busy { t!("forms.creating") } else { t!("forms.create") })
                     .child(
                         div()
                             .px(px(6.0))
@@ -599,7 +599,7 @@ impl Shell {
                 spread_radius: px(-12.0),
                 inset: false,
             }])
-            .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).mb(px(24.0)).child("Create worktree"))
+            .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).mb(px(24.0)).child(t!("wt.create_worktree")))
             .child(
                 div()
                     .id("nt-body")
@@ -650,9 +650,9 @@ impl Shell {
     /// Bot: the agent stays unless it was a blank terminal, which only you can have.
     fn pick_new_worktree_assignee(&mut self, fox: Option<String>, cx: &mut Context<Self>) {
         let placeholder = if fox.is_some() {
-            "What needs doing, and how to tell it's done."
+            t!("wt.body_bot")
         } else {
-            "What this worktree is for. The agent gets it as its first message."
+            t!("wt.body_you")
         };
         self.tasks.new_task.body.update(cx, |input, cx| input.set_placeholder(placeholder, cx));
         let fallback = self

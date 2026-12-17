@@ -147,7 +147,7 @@ impl Shell {
             .cursor_pointer()
             .hover(|this| this.bg(brand::panel_raised()))
             // With no plan read yet, the word opens the popover.
-            .when(empty, |this| this.child(div().flex_none().child("Plans")))
+            .when(empty, |this| this.child(div().flex_none().child(t!("plans.plans"))))
             .children(segments);
         let open = self.plans.open;
         Popover::new("plans-popover", open)
@@ -179,13 +179,13 @@ impl Shell {
 
     fn plans_header(&self, theme: &Theme, cx: &mut Context<Self>) -> Div {
         let fetching = self.plans.usage.fetching;
-        let checked = self.plans.usage.last_refresh.map(|at| format!("Checked {}", ago(at, now())));
-        let refresh = Button::new("plans-refresh", if fetching { "Checking…" } else { "Refresh" })
+        let checked = self.plans.usage.last_refresh.map(|at| String::from(t!("plans.checked_ago", ago = crate::i18n::ago(at, now()))));
+        let refresh = Button::new("plans-refresh", if fetching { t!("plans.checking") } else { t!("plans.refresh") })
             .variant(ButtonVariant::Ghost)
             .size(ButtonSize::Xs)
             .leading(icon(REFRESH_CCW).size(px(12.0)).text_color(theme.muted_foreground))
             .on_click(cx.listener(|this, _, _, cx| this.refresh_plans(true, cx)));
-        let sort = Button::new("plans-sort", if self.plans.by_used { "Used" } else { "Name" })
+        let sort = Button::new("plans-sort", if self.plans.by_used { t!("plans.sort_used") } else { t!("plans.sort_name") })
             .variant(ButtonVariant::Ghost)
             .size(ButtonSize::Xs)
             .trailing(icon(ARROW_DOWN).size(px(12.0)).text_color(theme.muted_foreground))
@@ -193,7 +193,7 @@ impl Shell {
                 this.plans.by_used = !this.plans.by_used;
                 cx.notify();
             }));
-        let tabs = Tabs::new("plans-mode", usize::from(self.plans.compact)).tab("Detailed").tab("Compact").on_select(
+        let tabs = Tabs::new("plans-mode", usize::from(self.plans.compact)).tab(t!("plans.detailed")).tab(t!("plans.compact")).on_select(
             cx.listener(|this, ix: &usize, _, cx| {
                 this.plans.compact = *ix == 1;
                 cx.notify();
@@ -211,7 +211,7 @@ impl Shell {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Usage · all agents"))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(t!("plans.usage_all_agents")))
                     .child(probed("plans-refresh", refresh)),
             )
             .child(
@@ -223,7 +223,7 @@ impl Shell {
                         .text_xs()
                         .text_color(theme.muted_foreground)
                         .children(checked)
-                        .child("· Sort by")
+                        .child(t!("plans.sort_by"))
                         .child(probed("plans-sort", sort)),
                 ),
             )
@@ -239,7 +239,7 @@ impl Shell {
                 .px_3()
                 .py_2()
                 .text_color(theme.muted_foreground)
-                .child("No agent with a plan is installed. Claude Code and Codex show their usage here.")
+                .child(t!("plans.no_agent_plan"))
         });
         let footer = div()
             .flex()
@@ -248,7 +248,7 @@ impl Shell {
             .py_1p5()
             .child(probed(
                 "plans-history",
-                Button::new("plans-history", "Usage details & history")
+                Button::new("plans-history", t!("plans.details_history"))
                     .variant(ButtonVariant::Ghost)
                     .size(ButtonSize::Xs)
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -258,7 +258,7 @@ impl Shell {
             ))
             .child(probed(
                 "plans-accounts",
-                Button::new("plans-accounts", "Manage Accounts…")
+                Button::new("plans-accounts", t!("plans.manage_accounts"))
                     .variant(ButtonVariant::Ghost)
                     .size(ButtonSize::Xs)
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -291,7 +291,7 @@ impl Shell {
         let chevron = icon(CHEVRON_RIGHT).size(px(14.0)).text_color(theme.muted_foreground);
         let mark = crate::shell::atoms::logos::agent_mark(agent.id(), agent.name(), if compact { 16.0 } else { 22.0 });
         let status: Option<String> = match reading {
-            None => Some("Checking…".into()),
+            None => Some(t!("plans.checking").into()),
             Some(reading) => reading.message(agent),
         };
         let meters = reading.map(Reading::meters).unwrap_or_default();
@@ -379,14 +379,14 @@ impl Shell {
                 .child(title.to_string())
         };
         let mut body = div().flex().flex_col().gap_1p5().px_3().pb_3();
-        body = body.child(section("Plan usage (percent of the subscription)"));
+        body = body.child(section(&t!("plans.plan_usage_section")));
         match reading {
             Some(Reading::Ok { meters, .. }) => {
                 for (ix, meter) in meters.iter().enumerate() {
                     let when = meter
                         .resets_at
                         .filter(|at| *at > now)
-                        .map(|at| format!(" · resets in {}", plan_usage::until(at, now)))
+                        .map(|at| String::from(t!("plans.resets_in", when = plan_usage::until(at, now))))
                         .unwrap_or_default();
                     body = body.child(
                         div()
@@ -397,7 +397,7 @@ impl Shell {
                                 div().flex().justify_between().text_xs().child(meter.long_label()).child(
                                     div()
                                         .text_color(theme.muted_foreground)
-                                        .child(format!("{} used{when}", pct(meter.used))),
+                                        .child(t!("plans.used", percent = pct(meter.used), when = when)),
                                 ),
                             )
                             .child(Progress::new(meter.used).id(("plan-detail-meter", ix))),
@@ -407,13 +407,13 @@ impl Shell {
             Some(other) => {
                 body = body.child(div().text_xs().text_color(brand::apricot()).children(other.message(agent)));
             },
-            None => body = body.child(div().text_xs().text_color(theme.muted_foreground).child("Checking…")),
+            None => body = body.child(div().text_xs().text_color(theme.muted_foreground).child(t!("plans.checking"))),
         }
         if let Some(at) = checked {
             body = body
-                .child(div().text_xs().text_color(theme.muted_foreground).child(format!("Checked {}", ago(at, now))));
+                .child(div().text_xs().text_color(theme.muted_foreground).child(t!("plans.checked_ago", ago = crate::i18n::ago(at, now))));
         }
-        body = body.child(section("Recent readings")).child(self.history_lines(agent, 5, theme));
+        body = body.child(section(&t!("plans.recent_readings"))).child(self.history_lines(agent, 5, theme));
         // Dollars are a different measure: what this company's sessions would cost at API prices.
         let company = self.current_company();
         let spend = company.map(|company| {
@@ -422,10 +422,10 @@ impl Shell {
                 .filter(|line| line.agent == agent.id())
                 .filter_map(|line| line.usd)
                 .sum();
-            format!("{}: ${usd:.2} this month with {}", company.name, agent.name())
+            t!("plans.company_spend", company = company.name, amount = format!("${usd:.2}"), agent = agent.name()).to_string()
         });
         body = body
-            .child(section("Companies spend (dollars from transcripts, not plan usage)"))
+            .child(section(&t!("plans.companies_spend")))
             .child(div().text_xs().children(spend));
         div().flex().flex_col().child(self.back(self.plan_title(agent), theme, cx)).child(body).into_any_element()
     }
@@ -445,7 +445,7 @@ impl Shell {
                 .child(values.join(" · "))
         });
         div().flex().flex_col().gap_0p5().children(lines).when(samples.is_empty(), |this| {
-            this.child(div().text_xs().text_color(theme.muted_foreground).child("No readings yet."))
+            this.child(div().text_xs().text_color(theme.muted_foreground).child(t!("plans.no_readings")))
         })
     }
 
@@ -462,7 +462,7 @@ impl Shell {
         div()
             .flex()
             .flex_col()
-            .child(self.back("Usage details & history".into(), theme, cx))
+            .child(self.back(t!("plans.details_history").into(), theme, cx))
             .child(
                 div()
                     .flex()
@@ -471,9 +471,9 @@ impl Shell {
                     .px_3()
                     .pb_3()
                     .child(div().text_xs().text_color(theme.muted_foreground).child(
-                        format!(
-                            "Each refresh's reading, newest first. Loomfox checks at most every {}, and when you press Refresh.",
-                            crate::shell::molecules::foxes::plural((plan_usage::REFRESH_SECS / 60) as usize, "minute", "minutes")
+                        t!(
+                            "plans.history_help",
+                            minutes = crate::i18n::count((plan_usage::REFRESH_SECS / 60) as usize, "plans.minutes")
                         ),
                     ))
                     .children(blocks),

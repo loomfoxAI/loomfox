@@ -57,7 +57,7 @@ impl CloneUi {
     pub fn new(cx: &mut Context<Shell>) -> Self {
         Self {
             open: false,
-            query: cx.new(|cx| TextInput::new(cx).bare().placeholder("Search repositories")),
+            query: cx.new(|cx| TextInput::new(cx).bare().placeholder(t!("clone.search"))),
             login: None,
             owners: Vec::new(),
             owner: None,
@@ -173,7 +173,7 @@ impl Shell {
             form.picked.as_ref().and_then(|picked| form.repos.iter().find(|repo| &repo.full_name == picked)).map(|repo| repo.url.clone())
         };
         let Some(url) = url else {
-            self.projects.clone.error = Some("Pick a repository, or paste its URL.".into());
+            self.projects.clone.error = Some(t!("clone.pick_repo").into());
             cx.notify();
             return;
         };
@@ -183,7 +183,7 @@ impl Shell {
     /// Clones `url` with git into the picked group (a public URL needs no GitHub account).
     pub(in crate::shell) fn clone_url(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
         if !is_url(&url) {
-            self.projects.clone.error = Some("Paste the repository's URL, like https://github.com/owner/repo.".into());
+            self.projects.clone.error = Some(t!("clone.paste_url").into());
             cx.notify();
             return;
         }
@@ -239,7 +239,7 @@ impl Shell {
         let picked_repo = picked.as_ref().and_then(|picked| form.repos.iter().find(|repo| &repo.full_name == picked));
 
         // The account whose repositories are listed.
-        let owner_label = if everywhere { "All my orgs".to_string() } else { form.owner.clone().unwrap_or_else(|| "GitHub".into()) };
+        let owner_label = if everywhere { t!("clone.all_orgs").to_string() } else { form.owner.clone().unwrap_or_else(|| "GitHub".into()) };
         let mut owners = DropdownMenu::new("clone-owner", form.owner_open)
             .side(Side::Bottom)
             .align(Align::End)
@@ -292,7 +292,7 @@ impl Shell {
                     .items_center()
                     .gap(px(8.0))
                     .child(icon(GITHUB).size(px(18.0)).text_color(theme.foreground))
-                    .child(div().text_size(px(16.0)).font_weight(FontWeight::BOLD).child("Clone from GitHub")),
+                    .child(div().text_size(px(16.0)).font_weight(FontWeight::BOLD).child(t!("plus.clone_github"))),
             )
             // Clear of the dialog's close button.
             .child(
@@ -301,7 +301,7 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .child(div().text_sm().text_color(theme.muted_foreground).child("GitHub org"))
+                    .child(div().text_sm().text_color(theme.muted_foreground).child(t!("clone.github_org")))
                     .child(owners),
             );
 
@@ -318,25 +318,25 @@ impl Shell {
             .child(icon(SEARCH).size(px(14.0)).text_color(theme.muted_foreground))
             .child(crate::shell::templates::companies::probed_wide("clone-search", div().w_full().min_w_0().child(form.query.clone())))
             .child(div().flex_none().text_xs().text_color(theme.muted_foreground).child(if everywhere {
-                format!("Searching your orgs: {}", form.owners.join(", "))
+                t!("clone.searching_orgs", orgs = form.owners.join(", "))
             } else {
-                "type org/repo to search every org you can access".to_string()
+                t!("clone.type_org_repo")
             }));
 
         let now = crate::activity::now();
         let list: AnyElement = if form.loading && form.repos.is_empty() {
-            div().py_3().text_sm().text_color(theme.muted_foreground).child("Reading your repositories…").into_any_element()
+            div().py_3().text_sm().text_color(theme.muted_foreground).child(t!("clone.reading")).into_any_element()
         } else if url {
-            div().py_3().text_sm().text_color(theme.muted_foreground).child("Clone clones this URL.").into_any_element()
+            div().py_3().text_sm().text_color(theme.muted_foreground).child(t!("clone.clones_url")).into_any_element()
         } else if shown_count == 0 && form.error.is_none() {
-            div().py_3().text_sm().text_color(theme.muted_foreground).child("No repository by that name.").into_any_element()
+            div().py_3().text_sm().text_color(theme.muted_foreground).child(t!("clone.no_repo")).into_any_element()
         } else {
             let row = |(n, repo): (usize, &Repo)| {
                     let on = picked.as_deref() == Some(repo.full_name.as_str());
                     let have = form.have.contains(&repo.full_name);
                     let name = repo.full_name.clone();
                     let age = loomfox_core::time::parse_rfc3339(&repo.updated)
-                        .map(|at| format!("{} ago", crate::activity::ago(at as i64, now)))
+                        .map(|at| crate::i18n::ago(at, now as u64))
                         .unwrap_or_default();
                     crate::shell::pages::onboarding::probed(
                         format!("clone-repo-{n}"),
@@ -393,7 +393,7 @@ impl Shell {
                                         .border_color(brand::fox_orange().opacity(0.55))
                                         .text_xs()
                                         .text_color(brand::apricot())
-                                        .child("In Loomfox"),
+                                        .child(t!("clone.in_loomfox")),
                                 )
                             })
                             .children(repo.language.clone().map(|language| {
@@ -428,7 +428,7 @@ impl Shell {
                             .gap_x(px(4.0))
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child("Searches only orgs and accounts your GitHub sign-in can see. Missing an org?")
+                            .child(t!("clone.orgs_note"))
                             .child(crate::shell::pages::onboarding::probed(
                                 "clone-grant",
                                 div()
@@ -437,7 +437,7 @@ impl Shell {
                                     .text_color(brand::fox_orange())
                                     .hover(|style| style.underline())
                                     .on_click(cx.listener(|this, _, _, cx| this.open_in_browser(github::GRANT_URL, cx)))
-                                    .child("Grant Loomfox access on GitHub"),
+                                    .child(t!("clone.grant")),
                             )),
                     )
                 })
@@ -476,7 +476,7 @@ impl Shell {
             })
             .collect();
         chips.push(
-            group_chip("clone-group-none".into(), form.group.is_none(), "No group".into())
+            group_chip("clone-group-none".into(), form.group.is_none(), t!("sidebar.no_group").into())
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.projects.clone.group = None;
                     cx.notify();
@@ -490,7 +490,7 @@ impl Shell {
             .as_deref()
             .map(|name| crate::shell::display_path(&company.path.join("projects").join(loomfox_core::fox::slug(name))))
             .unwrap_or_default();
-        let branch = picked_repo.and_then(|repo| repo.default_branch.clone()).unwrap_or_else(|| "default branch".into());
+        let branch = picked_repo.and_then(|repo| repo.default_branch.clone()).unwrap_or_else(|| t!("clone.default_branch").into());
         let field = |text: String, mono: bool| {
             div()
                 .h(px(40.0))
@@ -505,7 +505,7 @@ impl Shell {
                 .when(mono, |this| this.font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).text_size(px(12.5)))
                 .child(div().min_w_0().truncate().child(text))
         };
-        let label = |text: &'static str| div().text_sm().text_color(theme.muted_foreground).child(text);
+        let label = |text: std::borrow::Cow<'static, str>| div().text_sm().text_color(theme.muted_foreground).child(text);
         let lower = div()
             .flex()
             .flex_col()
@@ -513,18 +513,18 @@ impl Shell {
             .pt(px(16.0))
             .border_t_1()
             .border_color(theme.border)
-            .child(div().flex().flex_col().gap(px(8.0)).child(label("Group")).child(div().flex().flex_wrap().gap(px(8.0)).children(chips)))
+            .child(div().flex().flex_col().gap(px(8.0)).child(label(t!("clone.group"))).child(div().flex().flex_wrap().gap(px(8.0)).children(chips)))
             .child(
                 div()
                     .flex()
                     .gap(px(14.0))
-                    .child(div().flex_1().min_w_0().flex().flex_col().gap(px(8.0)).child(label("Folder")).child(field(folder, false)))
-                    .child(div().w(px(150.0)).flex_none().flex().flex_col().gap(px(8.0)).child(label("Branch")).child(field(branch, true))),
+                    .child(div().flex_1().min_w_0().flex().flex_col().gap(px(8.0)).child(label(t!("clone.folder"))).child(field(folder, false)))
+                    .child(div().w(px(150.0)).flex_none().flex().flex_col().gap(px(8.0)).child(label(t!("clone.branch"))).child(field(branch, true))),
             )
             .when_some(form.error.clone(), |this, error| this.child(crate::shell::organisms::tasks::error_box(error, theme)));
 
         let signed = match &form.login {
-            Some(login) => format!("Signed in to GitHub as {login}"),
+            Some(login) => t!("clone.signed_in_as", login = login).into(),
             None => String::new(),
         };
         let footer = div()
@@ -533,14 +533,14 @@ impl Shell {
             .items_center()
             .gap_2()
             .child(div().mr_auto().text_sm().text_color(theme.muted_foreground).child(signed))
-            .child(Button::new("clone-cancel", "Cancel").variant(ButtonVariant::Outline).on_click(cx.listener(|this, _, _, cx| {
+            .child(Button::new("clone-cancel", t!("common.cancel")).variant(ButtonVariant::Outline).on_click(cx.listener(|this, _, _, cx| {
                 this.projects.clone.open = false;
                 this.cancel_login(cx);
             })))
             .on_children_prepainted(|bounds, _, _| crate::probe::record_all("clone-footer-", &bounds))
             .child({
                 let this = cx.entity().downgrade();
-                crate::shell::pages::onboarding::pill_button("clone-go", "Clone".to_string(), false, move |_, window, cx| {
+                crate::shell::pages::onboarding::pill_button("clone-go", t!("add.clone").to_string(), false, move |_, window, cx| {
                     let _ = this.update(cx, |this, cx| this.clone_picked(window, cx));
                 })
             });
@@ -572,7 +572,7 @@ impl Shell {
                     .items_center()
                     .gap(px(8.0))
                     .child(icon(GITHUB).size(px(18.0)).text_color(theme.foreground))
-                    .child(div().text_size(px(16.0)).font_weight(FontWeight::BOLD).child("Clone from GitHub")),
+                    .child(div().text_size(px(16.0)).font_weight(FontWeight::BOLD).child(t!("plus.clone_github"))),
             )
             .child(
                 div()
@@ -584,14 +584,14 @@ impl Shell {
                     .text_sm()
                     .text_color(theme.muted_foreground)
                     .child(div().size(px(7.0)).rounded_full().bg(theme.muted_foreground))
-                    .child("Not connected"),
+                    .child(t!("clone.not_connected")),
             );
         let footer = div()
             .w_full()
             .flex()
             .justify_end()
             .on_children_prepainted(|bounds, _, _| crate::probe::record_all("clone-footer-", &bounds))
-            .child(Button::new("clone-cancel", "Cancel").variant(ButtonVariant::Outline).on_click(cx.listener(|this, _, _, cx| {
+            .child(Button::new("clone-cancel", t!("common.cancel")).variant(ButtonVariant::Outline).on_click(cx.listener(|this, _, _, cx| {
                 this.projects.clone.open = false;
                 this.cancel_login(cx);
             })));

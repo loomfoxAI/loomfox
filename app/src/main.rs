@@ -2,6 +2,15 @@
 // A Windows release build is a GUI program, so opening it shows no console window behind it.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+// `t!` everywhere in the app: rust-i18n's lookup, then the Korean particle after a filled-in
+// name picked to fit it ("Fern이", "Reed가"; see `i18n::particles`). Defined before the modules
+// so it is the `t!` they see.
+macro_rules! t {
+    ($($all:tt)*) => {
+        $crate::i18n::particles(rust_i18n::t!($($all)*))
+    };
+}
+
 mod activity;
 mod app_menu;
 mod commands;
@@ -25,8 +34,12 @@ mod status_item;
 mod tabs;
 mod tokens;
 mod host;
+mod i18n;
 mod update;
 mod ui_state;
+// rust-i18n's `t!` is wrapped by the app's own (top of this file).
+extern crate rust_i18n;
+
 mod window_state;
 // hyuskui's atoms (ui/, kept as the registry has them) name crate::theme and crate::icons.
 use tokens::{icons, theme};
@@ -39,6 +52,10 @@ use tokens::{icons, theme};
     clippy::new_ret_no_self
 )]
 mod ui;
+
+// The app's words (locales/en.yml, locales/ko.yml), compiled in; `t!` looks them up in the
+// language `i18n::apply` set, and English fills any key a language lacks.
+rust_i18n::i18n!("locales", fallback = "en");
 
 use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, point, prelude::*, px, size};
 
@@ -107,6 +124,7 @@ fn main() {
         }
         theme::init(cx);
         tokens::fonts::load(cx);
+        i18n::apply(ui_state::UiState::load().view.language);
         shell::bind_keys(cx);
         app_menu::bind_keys(cx);
         // The fox in the menu bar, unless this is an offscreen screenshot run.
@@ -714,7 +732,7 @@ mod screenshot {
     /// - `LOOMFOX_SCREENSHOT_PENDING=text` shows your post `text` sending there (`!text`: not
     ///   sent, with Retry); nothing is posted.
     /// - `LOOMFOX_SCREENSHOT_SETUP=auto` turns first-run setup on (screenshot builds leave it off,
-    ///   so other checks never read the user's shell); `=settings` also opens Settings › Setup,
+    ///   so other checks never read the user's shell); `=settings` also opens Settings › Setup, `=general` Settings › General,
     ///   and `=0` to `=6` the setup flow at that step. Setup writes only into a home of the
     ///   check's own (`HOME` = `LOOMFOX_SKILLS_HOME`, with `LOOMFOX_BIN_DIR` inside).
     /// - `LOOMFOX_SCREENSHOT_NEW_GLOBE=name` opens New globe with `name` typed.
@@ -960,6 +978,9 @@ mod screenshot {
             match env("LOOMFOX_SCREENSHOT_SETUP").as_deref() {
                 Some("settings") => {
                     let _ = window.update(cx, |shell, _, cx| shell.show_setup_settings(cx));
+                },
+                Some("general") => {
+                    let _ = window.update(cx, |shell, window, cx| shell.show_general_settings(window, cx));
                 },
                 Some(step) if step.parse::<usize>().is_ok() => {
                     let step = step.parse().unwrap_or(0);

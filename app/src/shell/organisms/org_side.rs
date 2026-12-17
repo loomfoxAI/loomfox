@@ -59,12 +59,12 @@ impl Standing {
     ];
 
     /// Its word, the task-state token's where it has one ("Needs you", "Paused", "Idle").
-    pub(in crate::shell) fn label(self) -> &'static str {
+    pub(in crate::shell) fn label(self) -> SharedString {
         match self {
-            Standing::OverBudget => "Over budget",
-            Standing::Pending => "Waiting for approval",
-            Standing::NoManager => "No manager",
-            other => other.glyph().map_or("", Glyph::word),
+            Standing::OverBudget => t!("co.state_over_budget").into(),
+            Standing::Pending => t!("co.state_pending").into(),
+            Standing::NoManager => t!("co.state_no_manager").into(),
+            other => other.glyph().map_or_else(SharedString::default, Glyph::label),
         }
     }
 
@@ -193,10 +193,10 @@ pub(in crate::shell) struct NodeLine {
 pub(in crate::shell) fn node_line(fox: &FoxView, company: &CompanyView) -> NodeLine {
     let line = |glyph: Glyph, text: String| NodeLine { glyph: Some(glyph), text };
     match standing(fox, company) {
-        Standing::Pending => return NodeLine { glyph: None, text: "Waiting for you".into() },
-        Standing::NoManager => return NodeLine { glyph: None, text: "No manager · can't take tasks".into() },
-        Standing::OverBudget => return line(Glyph::Paused, "Stopped at budget".into()),
-        Standing::Paused => return line(Glyph::Paused, "Paused".into()),
+        Standing::Pending => return NodeLine { glyph: None, text: t!("org.waiting_for_you").into_owned() },
+        Standing::NoManager => return NodeLine { glyph: None, text: t!("org.no_manager_line").into_owned() },
+        Standing::OverBudget => return line(Glyph::Paused, t!("org.stopped_at_budget").into_owned()),
+        Standing::Paused => return line(Glyph::Paused, Glyph::Paused.label().to_string()),
         _ => {},
     }
     let top = worker_runs(fox, company).into_iter().next();
@@ -214,7 +214,7 @@ pub(in crate::shell) fn node_line(fox: &FoxView, company: &CompanyView) -> NodeL
     if let Some(title) = open(TaskStatus::Doing) {
         return line(Glyph::Queued, title);
     }
-    line(Glyph::Idle, Glyph::Idle.word().into())
+    line(Glyph::Idle, Glyph::Idle.label().to_string())
 }
 
 /// The branch a session works on: its task's, else its worktree folder's name.
@@ -234,7 +234,7 @@ fn run_branch(company: &CompanyView, run: &RunView) -> Option<String> {
 pub(in crate::shell) fn reviewer_name(company: &CompanyView, project: &str, task: &TaskRow) -> String {
     match company.reviewers.get(&(project.to_string(), task.key.clone())).filter(|id| id.as_str() != GOD) {
         Some(id) => company.fox_name(id),
-        None => "you".to_string(),
+        None => t!("tasks.you_lower").into_owned(),
     }
 }
 
@@ -245,7 +245,7 @@ fn mail_title(mail: &Mail) -> String {
         return subject;
     }
     let first = crate::shell::organisms::markdown::plain_first(&mail.body);
-    if first.is_empty() { "A question for you".to_string() } else { first }
+    if first.is_empty() { t!("org.question_for_you").into_owned() } else { first }
 }
 
 /// "2 working · 1 needs you · …": each standing with workers in it, in [`Standing::ORDER`].
@@ -329,7 +329,7 @@ pub(in crate::shell) fn today(fox: &FoxView, company: &CompanyView, now: u64) ->
 /// "48m", "1h 12m".
 pub(in crate::shell) fn duration(secs: u64) -> String {
     let minutes = secs / 60;
-    if minutes < 60 { format!("{minutes}m") } else { format!("{}h {}m", minutes / 60, minutes % 60) }
+    if minutes < 60 { t!("org.dur_m", m = minutes).into_owned() } else { t!("task.dur_hm", h = minutes / 60, m = minutes % 60).into_owned() }
 }
 
 /// The run the strip under the chart follows, with its number: the newest one still going, else
@@ -374,10 +374,14 @@ pub(in crate::shell) fn step_cells(workflow: &Workflow, run: Option<&Run>, compa
                 Who::You => None,
             };
             let who = match (&step.who, &fox) {
-                (Who::You, _) => "You".to_string(),
+                (Who::You, _) => t!("common.you").into_owned(),
                 (_, Some(id)) => company.fox_name(id),
                 (Who::ByWhere { options, .. }, None) => {
-                    crate::shell::templates::companies::and_list(&options.iter().map(|id| company.fox_name(id)).collect::<Vec<_>>()).replace(" and ", " or ")
+                    let names: Vec<String> = options.iter().map(|id| company.fox_name(id)).collect();
+                    match names.split_last() {
+                        Some((last, rest)) if !rest.is_empty() => t!("org.or_list", rest = rest.join(", "), last = last).into_owned(),
+                        _ => names.concat(),
+                    }
                 },
                 _ => String::new(),
             };
@@ -386,9 +390,9 @@ pub(in crate::shell) fn step_cells(workflow: &Workflow, run: Option<&Run>, compa
                 Some(run) => match taken.and_then(|taken| taken.ended.as_deref()) {
                     // Declined, or stopped on its budget: the step it stopped on didn't get done.
                     Some(_) if ix == run.step && matches!(run.status, Status::Stopped | Status::Failed) => {
-                        (if run.status == Status::Failed { Glyph::Failed } else { Glyph::Stopped }, run.status.label().to_string())
+                        (if run.status == Status::Failed { Glyph::Failed } else { Glyph::Stopped }, Glyph::of_run(run.status).label().to_string())
                     },
-                    Some(ended) => (Glyph::Done, hm(ended).map(|hm| format!("Done {hm}")).unwrap_or_else(|| "Done".into())),
+                    Some(ended) => (Glyph::Done, hm(ended).map(|hm| t!("org.done_at", hm = hm).into_owned()).unwrap_or_else(|| Glyph::Done.label().to_string())),
                     None if ix == run.step => match run.status {
                         Status::Running => {
                             // The worker's own session on the run's project, started for this step, says how it goes.
@@ -403,20 +407,20 @@ pub(in crate::shell) fn step_cells(workflow: &Workflow, run: Option<&Run>, compa
                             });
                             match live.map(|live| (Glyph::of(&live.state), live)) {
                                 Some((glyph @ (Glyph::NeedsYou | Glyph::Stopped | Glyph::Failed | Glyph::Interrupted), live)) => {
-                                    (glyph, format!("{} {}", glyph.word(), loomfox_core::time::ago(state_since(&live.state).unwrap_or(live.last), now)))
+                                    (glyph, format!("{} {}", glyph.label(), crate::i18n::ago(state_since(&live.state).unwrap_or(live.last), now)))
                                 },
-                                Some(_) => (Glyph::Working, since.map(|since| format!("Working · {}", duration(now.saturating_sub(since)))).unwrap_or_else(|| "Working".into())),
+                                Some(_) => (Glyph::Working, since.map(|since| t!("org.working_for", dur = duration(now.saturating_sub(since))).into_owned()).unwrap_or_else(|| Glyph::Working.label().to_string())),
                                 // No session of its worker runs: being launched for a moment,
                                 // else not working, whatever the run's record still says.
-                                None if since.is_some_and(|since| now.saturating_sub(since) < loomfox_core::run_end::SPAWN_GRACE) => (Glyph::Working, "Starting".into()),
-                                None => (Glyph::Interrupted, "Not running".into()),
+                                None if since.is_some_and(|since| now.saturating_sub(since) < loomfox_core::run_end::SPAWN_GRACE) => (Glyph::Working, t!("org.starting").into_owned()),
+                                None => (Glyph::Interrupted, t!("org.not_running").into_owned()),
                             }
                         },
-                        status => (Glyph::of_run(status), Glyph::of_run(status).word().into()),
+                        status => (Glyph::of_run(status), Glyph::of_run(status).label().to_string()),
                     },
-                    None if ix < run.step => (Glyph::Done, "Done".into()),
-                    None if matches!(run.status, Status::Running | Status::WaitingYou | Status::Paused) => (Glyph::Queued, "Queued".into()),
-                    None => (Glyph::Queued, "Not reached".into()),
+                    None if ix < run.step => (Glyph::Done, Glyph::Done.label().to_string()),
+                    None if matches!(run.status, Status::Running | Status::WaitingYou | Status::Paused) => (Glyph::Queued, Glyph::Queued.label().to_string()),
+                    None => (Glyph::Queued, t!("org.not_reached").into_owned()),
                 },
             };
             StepCell { title: step.title.clone(), fox, who, glyph, note }
@@ -426,9 +430,10 @@ pub(in crate::shell) fn step_cells(workflow: &Workflow, run: Option<&Run>, compa
 
 /// "Mon 09:00", local.
 fn weekday_hm(at: &str) -> Option<String> {
-    const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
     let at = loomfox_core::time::local(loomfox_core::time::parse_rfc3339(at)?);
-    Some(format!("{} {}", DAYS.get(at.weekday).copied().unwrap_or_default(), at.hm))
+    // time.weekday_N counts from Thursday (the epoch's weekday); `weekday` counts from Monday.
+    let key = format!("time.weekday_{}", (at.weekday + 4) % 7);
+    Some(format!("{} {}", t!(&key), at.hm))
 }
 
 /// A group's heading in the panel: "Live tasks 3", "Today".
@@ -471,8 +476,8 @@ impl Shell {
     pub(in crate::shell) fn org_status_strip(&self, company: &CompanyView, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let counts = standing_counts(company);
         let items = counts.into_iter().map(|(kind, n)| {
-            let slug = kind.label().to_lowercase().replace(' ', "-");
-            let words = format!("{n} {}", kind.label().to_lowercase());
+            let slug = format!("{kind:?}").to_lowercase();
+            let words = t!("org.strip_count", n = n, label = kind.label().to_lowercase()).into_owned();
             let item = match kind.glyph() {
                 Some(glyph) => glyph_word(glyph, words, format!("org-strip-{slug}"), theme, cx),
                 None => div()
@@ -505,10 +510,13 @@ impl Shell {
     pub(in crate::shell) fn org_panel(&self, company: &CompanyView, fox: &FoxView, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let now = loomfox_core::time::now_secs();
         let role = fox.role.as_deref().filter(|role| !role.is_empty()).map(crate::shell::organisms::workflow_chat::role_label);
-        let manager = if fox.reports_to == GOD || fox.reports_to.is_empty() { self.user_label() } else { company.fox_name(&fox.reports_to) };
+        let manager = if fox.reports_to == GOD || fox.reports_to.is_empty() {
+            let you = self.user_label();
+            if you == "You" { t!("common.you").into_owned() } else { you }
+        } else { company.fox_name(&fox.reports_to) };
         let who = match role {
-            Some(role) => format!("{role} · reports to {manager}"),
-            None => format!("Reports to {manager}"),
+            Some(role) => t!("org.role_reports", role = role, manager = manager).into_owned(),
+            None => t!("org.reports_to", manager = manager).into_owned(),
         };
         let runs = worker_runs(fox, company);
         let agent = if fox.agent.is_empty() { runs.first().map(|run| run.agent.clone()) } else { Some(fox.agent.clone()) };
@@ -516,7 +524,7 @@ impl Shell {
         let message = (!fox.pending && fox.blocked.is_none()).then(|| {
             probed(
                 "org-panel-message",
-                action_pill("org-panel-message", "Message", true).on_click(cx.listener(move |this, _, _, cx| this.go(Page::Direct(id.clone()), cx))),
+                action_pill("org-panel-message", t!("bots.message").to_string(), true).on_click(cx.listener(move |this, _, _, cx| this.go(Page::Direct(id.clone()), cx))),
             )
         });
         let muted = |text: String| div().text_size(px(13.0)).text_color(theme.muted_foreground).truncate().child(text);
@@ -533,7 +541,7 @@ impl Shell {
                     .flex_col()
                     .child(div().text_size(px(18.0)).font_weight(FontWeight::SEMIBOLD).text_color(brand::cream()).truncate().child(fox.name.clone()))
                     .child(muted(who))
-                    .children(agent.map(|agent| muted(format!("Runs on {}", self.agent_label(&agent))))),
+                    .children(agent.map(|agent| muted(t!("org.runs_on", agent = self.agent_label(&agent)).into_owned()))),
             );
         let actions = div()
             .flex()
@@ -542,7 +550,7 @@ impl Shell {
             .children(message)
             .child(probed(
                 "org-panel-profile",
-                action_pill("org-panel-profile", "Open profile", false).on_click(cx.listener(move |this, _, _, cx| {
+                action_pill("org-panel-profile", t!("org.open_profile").to_string(), false).on_click(cx.listener(move |this, _, _, cx| {
                     this.co.worker_tab = crate::shell::pages::bot_page::BotTab::Profile;
                     this.go(Page::Worker(profile.clone()), cx)
                 })),
@@ -559,7 +567,7 @@ impl Shell {
         let just_moved = undo.is_some();
         let moved = undo.map(|undo| self.org_moved_body(company, fox, undo, theme, cx));
         let month = match day.limit {
-            Some(limit) => format!("{} of {}", dollars(day.month), dollars(limit)),
+            Some(limit) => t!("org.month_of", spent = dollars(day.month), limit = dollars(limit)).into_owned(),
             None => dollars(day.month),
         };
 
@@ -588,7 +596,7 @@ impl Shell {
 
     /// The panel's live tasks and the bot's day.
     fn org_panel_day(&self, count: usize, cards: Vec<AnyElement>, day: Today, month: String, theme: &Theme) -> Div {
-        let row = |label: &'static str, value: String| {
+        let row = |label: String, value: String| {
             div()
                 .flex()
                 .text_size(px(13.0))
@@ -599,22 +607,22 @@ impl Shell {
             .flex()
             .flex_col()
             .gap(px(14.0))
-            .child(section("Live tasks", Some(count), theme))
-            .when(cards.is_empty(), |this| this.child(div().text_size(px(13.0)).text_color(theme.muted_foreground).child("No live tasks.")))
+            .child(section(t!("org.live_tasks").to_string(), Some(count), theme))
+            .when(cards.is_empty(), |this| this.child(div().text_size(px(13.0)).text_color(theme.muted_foreground).child(t!("org.no_live_tasks").to_string())))
             .children(cards)
-            .child(section("Today", None, theme).mt(px(4.0)))
+            .child(section(t!("org.today").to_string(), None, theme).mt(px(4.0)))
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(6.0))
-                    .child(probed("org-today-done", row("Done", crate::shell::templates::companies::plural(day.done, "task", "tasks"))))
+                    .child(probed("org-today-done", row(t!("org.done").into_owned(), crate::i18n::count(day.done, "org.tasks"))))
                     .child(probed(
                         "org-today-runs",
-                        row("Runs", if day.runs == 0 { "0".into() } else { format!("{} · {}", day.runs, duration(day.secs)) }),
+                        row(t!("org.runs").into_owned(), if day.runs == 0 { "0".into() } else { format!("{} · {}", day.runs, duration(day.secs)) }),
                     ))
-                    .child(probed("org-today-spend", row("Spend", dollars(day.spend))))
-                    .child(probed("org-today-month", row("This month", month))),
+                    .child(probed("org-today-spend", row(t!("org.spend").into_owned(), dollars(day.spend))))
+                    .child(probed("org-today-month", row(t!("org.this_month").into_owned(), month))),
             )
     }
 
@@ -663,11 +671,11 @@ impl Shell {
             .bg(node_bg());
         let card = match item {
             LiveTask::Mail(mail) => {
-                let asked = loomfox_core::time::parse_rfc3339(&mail.at).map(|at| format!("Needs you · asked {}", loomfox_core::time::ago(at, now)));
+                let asked = loomfox_core::time::parse_rfc3339(&mail.at).map(|at| t!("org.needs_you_asked", ago = crate::i18n::ago(at, now)).into_owned());
                 let reply = mail.clone();
                 let answer = probed(
                     format!("org-live-{ix}-answer"),
-                    action_pill(("org-live-answer", ix), "Answer", true).on_click(cx.listener(move |this, _, window, cx| {
+                    action_pill(("org-live-answer", ix), t!("needs.answer").to_string(), true).on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
                         this.need_action(NeedAction::Reply(reply.clone()), window, cx)
                     })),
@@ -675,7 +683,7 @@ impl Shell {
                 // A card's few lines: plain words, cut short; the reply page shows it whole.
                 let body = crate::shell::organisms::markdown::clip(&crate::shell::organisms::markdown::plain_line(&mail.body), 280);
                 card.child(title_row(mail_title(mail), None))
-                    .child(state_row(Glyph::NeedsYou, asked.unwrap_or_else(|| "Needs you".into())))
+                    .child(state_row(Glyph::NeedsYou, asked.unwrap_or_else(|| Glyph::NeedsYou.label().to_string())))
                     .when(!body.is_empty() && body != mail_title(mail), |this| {
                         this.child(div().text_size(px(13.5)).line_height(px(19.5)).text_color(brand::cream()).child(body))
                     })
@@ -683,7 +691,6 @@ impl Shell {
                     .into_any_element()
             },
             LiveTask::Run(run) => {
-                let face = run.state.face(now);
                 let glyph = Glyph::of(&run.state);
                 let what = run.task.clone().or_else(|| run.detail.as_deref().map(crate::shell::organisms::markdown::plain_line)).unwrap_or_else(|| run.project.clone());
                 let id = run.task_key.as_deref().and_then(|key| short_id(&run.project, key));
@@ -694,8 +701,8 @@ impl Shell {
                     _ => None,
                 };
                 let state = match &run.state {
-                    TaskState::NeedsYou { since, .. } => format!("Needs you · asked {}", loomfox_core::time::ago(*since, now)),
-                    _ => [Some(face.label.clone()), run_branch(company, run), Some(duration(now.saturating_sub(run.started)))]
+                    TaskState::NeedsYou { since, .. } => t!("org.needs_you_asked", ago = crate::i18n::ago(*since, now)).into_owned(),
+                    _ => [Some(crate::i18n::state_line(&run.state, now)), run_branch(company, run), Some(duration(now.saturating_sub(run.started)))]
                         .into_iter()
                         .flatten()
                         .collect::<Vec<_>>()
@@ -706,13 +713,13 @@ impl Shell {
                 if answering.is_none() {
                     for (n, (label, action)) in run_need_actions(run, now).into_iter().enumerate() {
                         // A question on a task is answered here; the answer goes to its chat and its session.
-                        let inline = matches!(label, "Answer" | "Reply") && run.task_key.is_some() && matches!(action, NeedAction::Answer(_));
+                        let inline = (label.as_ref() == t!("needs.answer") || label.as_ref() == t!("needs.reply")) && run.task_key.is_some() && matches!(action, NeedAction::Answer(_));
                         let file = run.file.clone();
-                        let button = action_pill(SharedString::from(format!("org-live-{ix}-{n}")), label, n == 0 && label != "Open terminal").on_click(cx.listener(
+                        let button = action_pill(SharedString::from(format!("org-live-{ix}-{n}")), label.clone(), n == 0 && label.as_ref() != t!("activity.open_terminal")).on_click(cx.listener(
                             move |this, _, window, cx| {
                                 cx.stop_propagation();
                                 if inline {
-                                    let input = cx.new(|cx| TextInput::new(cx).placeholder("Your answer"));
+                                    let input = cx.new(|cx| TextInput::new(cx).placeholder(t!("co.your_answer").to_string()));
                                     window.focus(&input.focus_handle(cx), cx);
                                     this.co.org_answer = Some((file.clone(), input));
                                     this.co.org_notice = None;
@@ -744,12 +751,12 @@ impl Shell {
                                     .gap_2()
                                     .child(probed(
                                         "org-answer-send",
-                                        Button::new("org-answer-send", "Send").size(ButtonSize::Sm).on_click(cx.listener(|this, _, _, cx| {
+                                        Button::new("org-answer-send", t!("co.send").to_string()).size(ButtonSize::Sm).on_click(cx.listener(|this, _, _, cx| {
                                             cx.stop_propagation();
                                             this.send_org_answer(cx)
                                         })),
                                     ))
-                                    .child(Button::new("org-answer-cancel", "Cancel").variant(ButtonVariant::Outline).size(ButtonSize::Sm).on_click(
+                                    .child(Button::new("org-answer-cancel", t!("common.cancel").to_string()).variant(ButtonVariant::Outline).size(ButtonSize::Sm).on_click(
                                         cx.listener(|this, _, _, cx| {
                                             cx.stop_propagation();
                                             this.co.org_answer = None;
@@ -774,11 +781,11 @@ impl Shell {
                 // Its live state, as its card, Home and the approval pages show it.
                 let live = crate::shell::organisms::home_work::row_state(company, task, now);
                 let (glyph, state) = match task.status {
-                    TaskStatus::Review => (Glyph::Review, format!("In review · waiting on {}", reviewer_name(company, project, task))),
+                    TaskStatus::Review => (Glyph::Review, t!("org.review_waiting", who = reviewer_name(company, project, task)).into_owned()),
                     _ if !task.deps.is_empty() && matches!(live, loomfox_core::task_state::TaskState::Queued) => {
-                        (Glyph::Queued, format!("Queued · starts after {}", task.deps.join(", ")))
+                        (Glyph::Queued, t!("org.queued_after", deps = task.deps.join(", ")).into_owned())
                     },
-                    _ => (Glyph::of(&live), live.badge_word()),
+                    _ => (Glyph::of(&live), crate::shell::molecules::task_state::badge_word(&live).to_string()),
                 };
                 let state = match &task.branch {
                     Some(branch) if task.status != TaskStatus::Review => format!("{state} · {branch}"),
@@ -789,7 +796,7 @@ impl Shell {
                     let (project, key) = (open_project.clone(), key.clone());
                     probed(
                         format!("org-live-{ix}-review"),
-                        action_pill(("org-live-review", ix), "Review", true).on_click(cx.listener(move |this, _, window, cx| {
+                        action_pill(("org-live-review", ix), t!("needs.review").to_string(), true).on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
                             this.open_task_page(&project, &key, window, cx)
                         })),
@@ -812,14 +819,14 @@ impl Shell {
         let Some((file, input)) = self.co.org_answer.clone() else { return };
         let text = input.read(cx).text().trim().to_string();
         if text.is_empty() {
-            self.co.error = Some("Write your answer first.".into());
+            self.co.error = Some(t!("co.write_answer").into_owned());
             cx.notify();
             return;
         }
         let Some(company) = self.current_company() else { return };
         let Some(run) = company.home.runs.iter().find(|run| run.file == file).cloned() else {
             self.co.org_answer = None;
-            self.co.error = Some("That session isn't waiting any more.".into());
+            self.co.error = Some(t!("org.session_gone").into_owned());
             cx.notify();
             return;
         };
@@ -836,7 +843,7 @@ impl Shell {
                     Ok(())
                 })
             },
-            _ => Err("This session has no task to keep the answer in.".into()),
+            _ => Err(t!("org.no_task_for_answer").into_owned()),
         };
         match saved {
             Ok(()) => {
@@ -859,16 +866,16 @@ impl Shell {
         let status = match run {
             Some((_, run)) => {
                 let glyph = strip_glyph(run, &cells);
-                glyph_badge(glyph, glyph.word(), "org-wf-status", theme, cx)
+                glyph_badge(glyph, glyph.label(), "org-wf-status", theme, cx)
             },
-            None => glyph_badge(Glyph::Queued, "Not run yet", "org-wf-status", theme, cx),
+            None => glyph_badge(Glyph::Queued, t!("org.not_run_yet").to_string(), "org-wf-status", theme, cx),
         };
         let meta = [
             run.map(|(n, run)| match weekday_hm(&run.started) {
-                Some(at) => format!("Run {n} · started {at}"),
-                None => format!("Run {n}"),
+                Some(at) => t!("org.run_started", n = n, at = at).into_owned(),
+                None => t!("org.run_n", n = n).into_owned(),
             }),
-            Some(workflow.when.label()),
+            Some(crate::shell::organisms::workflow_status::when_label(&workflow.when)),
         ]
         .into_iter()
         .flatten()
@@ -883,10 +890,10 @@ impl Shell {
                 },
                 None => self.user_avatar(18.0, theme),
             };
-            let who = if cell.fox.is_none() { "Review gate".to_string() } else { cell.who };
+            let who = if cell.fox.is_none() { t!("org.review_gate").into_owned() } else { cell.who };
             let (note, color) = match cell.glyph {
                 Glyph::Done => (cell.note, theme.foreground),
-                glyph if glyph.quiet() => (if cell.note.is_empty() { glyph.word().to_string() } else { cell.note }, theme.muted_foreground),
+                glyph if glyph.quiet() => (if cell.note.is_empty() { glyph.label().to_string() } else { cell.note }, theme.muted_foreground),
                 glyph => (cell.note, glyph.color(theme)),
             };
             div().flex_1().min_w_0().child(crate::shell::templates::companies::probed_wide(

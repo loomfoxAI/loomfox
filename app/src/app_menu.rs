@@ -24,10 +24,11 @@ gpui::actions!(
         HideApp,
         HideOthers,
         QuitApp,
-        QuitCompletely,
         NewTask,
         NewProject,
         AddFolder,
+        OpenFolder,
+        CloneRepo,
         NewWorker,
         NewCompany,
         NewGlobe,
@@ -163,6 +164,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-n", NewTask, None),
         KeyBinding::new("shift-cmd-n", NewProject, None),
         KeyBinding::new("shift-cmd-o", AddFolder, None),
+        KeyBinding::new("cmd-o", OpenFolder, None),
+        KeyBinding::new("shift-cmd-g", CloneRepo, None),
         KeyBinding::new("shift-cmd-w", CloseWindow, None),
         KeyBinding::new("cmd-z", Undo, None),
         KeyBinding::new("shift-cmd-z", Redo, None),
@@ -246,7 +249,6 @@ pub fn menus(state: &MenuState) -> Vec<Menu> {
             item("Hide Others", HideOthers),
             MenuItem::separator(),
             item("Quit Loomfox", QuitApp),
-            item("Quit Completely…", QuitCompletely),
         ]),
         Menu::new("File").items([
             item("New Task…", NewTask),
@@ -254,6 +256,8 @@ pub fn menus(state: &MenuState) -> Vec<Menu> {
             MenuItem::separator(),
             item("New Project…", NewProject),
             item("Add Folder…", AddFolder),
+            item("Open a Folder…", OpenFolder),
+            item("Clone from a Git Repo…", CloneRepo),
             item("Hire Bot…", NewWorker),
             item("New Company…", NewCompany),
             item("New Globe…", NewGlobe),
@@ -415,6 +419,9 @@ mod tests {
             assert!(paths.contains(&wanted), "{wanted} missing from {paths:?}");
         }
         assert!(!paths.contains(&"Window › Go to Tab › Tab 3"), "Tab 3 of 2 is greyed out");
+        // Quit keeps every session: there is no quit that ends them.
+        assert!(paths.contains(&"Loomfox › Quit Loomfox"), "{paths:?}");
+        assert!(!paths.iter().any(|path| path.contains("Quit Completely")), "{paths:?}");
         // Names are unique, so a path finds one item.
         let mut sorted = paths.clone();
         sorted.sort();

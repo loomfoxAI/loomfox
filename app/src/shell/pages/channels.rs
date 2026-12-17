@@ -70,15 +70,15 @@ impl ChannelData {
 pub(in crate::shell) fn busy_line(names: &[String]) -> Option<String> {
     match names {
         [] => None,
-        [one] => Some(format!("{one} will answer at the end of the current step")),
-        [rest @ .., last] => Some(format!("{} and {last} will answer at the end of their current steps", rest.join(", "))),
+        [one] => Some(t!("ch.busy_one", name = one).into_owned()),
+        [rest @ .., last] => Some(t!("ch.busy_many", names = t!("common.and_list", rest = rest.join(", "), last = last)).into_owned()),
     }
 }
 
 /// Under a note that @-mentioned bots (`names`): who got it, and where their answer comes. A
 /// bot answers your note by mail to you, which lands in Needs you (not in its DM).
 pub(in crate::shell) fn sent_line(names: &[String]) -> Option<String> {
-    (!names.is_empty()).then(|| format!("{} got this as a message · replies land in Needs you", names.join(", ")))
+    (!names.is_empty()).then(|| t!("ch.sent_note", names = names.join(", ")).into_owned())
 }
 
 /// "3 bots invited · 3 sessions" in a channel's header: its members, and the runs that worked
@@ -86,10 +86,10 @@ pub(in crate::shell) fn sent_line(names: &[String]) -> Option<String> {
 pub(in crate::shell) fn invited_line(members: usize, sessions: usize) -> Option<String> {
     let mut parts = Vec::new();
     if members > 0 {
-        parts.push(crate::shell::templates::companies::plural(members, "bot invited", "bots invited"));
+        parts.push(crate::i18n::count(members, "ch.invited"));
     }
     if sessions > 0 {
-        parts.push(crate::shell::templates::companies::plural(sessions, "session", "sessions"));
+        parts.push(crate::i18n::count(sessions, "ch.sessions"));
     }
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
@@ -98,8 +98,8 @@ pub(in crate::shell) fn invited_line(members: usize, sessions: usize) -> Option<
 /// `started` is when the task last moved to in progress.
 pub(in crate::shell) fn card_line(who: String, started: Option<String>, branch: Option<&str>) -> String {
     let mut line = vec![who];
-    line.extend(started.map(|ago| format!("started {ago}")));
-    line.extend(branch.map(|branch| format!("branch {branch}")));
+    line.extend(started.map(|ago| t!("ch.started", ago = ago).into_owned()));
+    line.extend(branch.map(|branch| t!("ch.branch", branch = branch).into_owned()));
     line.join(" · ")
 }
 
@@ -128,7 +128,7 @@ pub(in crate::shell) struct Finished {
 pub(in crate::shell) fn finished_words(work: &Finished) -> Option<String> {
     let mut words: Vec<String> = Vec::new();
     if let Some(files) = work.files {
-        words.push(crate::shell::templates::companies::plural(files, "file changed", "files changed"));
+        words.push(crate::i18n::count(files, "ch.files"));
     }
     if let Some(usd) = work.usd {
         words.push(crate::shell::templates::companies::dollars(usd));
@@ -287,8 +287,8 @@ pub(in crate::shell) struct ChannelUi {
 impl ChannelUi {
     pub fn new(cx: &mut Context<Shell>) -> Self {
         // Bare: the composer's card around them is the frame, as on the board.
-        let composer = cx.new(|cx| Textarea::new(cx).bare().placeholder("Message the channel"));
-        let reply = cx.new(|cx| Textarea::new(cx).bare().placeholder("Reply in the thread"));
+        let composer = cx.new(|cx| Textarea::new(cx).bare().placeholder(t!("ch.ph_message").to_string()));
+        let reply = cx.new(|cx| Textarea::new(cx).bare().placeholder(t!("ch.ph_reply").to_string()));
         // The @ picker follows what is typed.
         for input in [&composer, &reply] {
             cx.subscribe(input, |this: &mut Shell, _, event: &InputEvent, cx| {
@@ -506,7 +506,7 @@ pub(in crate::shell) fn mention_ranges(text: &str, known: &[String]) -> Vec<Rang
 /// "2.4 MB", "830 KB", "512 bytes".
 fn size_words(bytes: u64) -> String {
     match bytes {
-        0..1_000 => format!("{bytes} bytes"),
+        0..1_000 => t!("ch.bytes", n = bytes).into_owned(),
         1_000..1_000_000 => format!("{} KB", bytes / 1_000),
         _ => format!("{:.1} MB", bytes as f64 / 1_000_000.0),
     }
@@ -936,7 +936,7 @@ impl Shell {
             }
             return;
         }
-        let paths = cx.prompt_for_paths(gpui::PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Replace".into()) });
+        let paths = cx.prompt_for_paths(gpui::PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some(t!("ch.replace").into_owned().into()) });
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = paths.await else { return };
             let Some(path) = paths.into_iter().next() else { return };
@@ -968,8 +968,8 @@ impl Shell {
         let at = shown.iter().position(|ix| *ix == open)? + 1;
         let name = file.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
         let facts = image_facts(&file);
-        let line = if facts.is_empty() { format!("{at} of {}", shown.len()) } else { format!("{at} of {} · {facts}", shown.len()) };
-        let button = |id: &'static str, label: &'static str| Button::new(id, label).variant(ButtonVariant::Outline).size(ButtonSize::Sm).rounded_full();
+        let line = if facts.is_empty() { t!("ch.of", at = at, total = shown.len()).into_owned() } else { t!("ch.of_facts", at = at, total = shown.len(), facts = facts).into_owned() };
+        let button = |id: &'static str, label: String| Button::new(id, label).variant(ButtonVariant::Outline).size(ButtonSize::Sm).rounded_full();
         let nav = |id: &'static str, glyph: &'static str, forward: bool| {
             probed(
                 id,
@@ -1045,7 +1045,7 @@ impl Shell {
                         .child(div().font_weight(FontWeight::SEMIBOLD).child(name))
                         .child(div().text_color(theme.muted_foreground).child(line))
                         .child(div().flex_1())
-                        .child(probed("ch-preview-replace", button("ch-preview-replace", "Replace").on_click(cx.listener(move |this, _, _, cx| this.replace_attachment(in_thread, open, cx)))))
+                        .child(probed("ch-preview-replace", button("ch-preview-replace", t!("ch.replace").to_string()).on_click(cx.listener(move |this, _, _, cx| this.replace_attachment(in_thread, open, cx)))))
                         .child(probed(
                             "ch-preview-remove",
                             div()
@@ -1060,12 +1060,12 @@ impl Shell {
                                 .text_color(brand::failed())
                                 .cursor_pointer()
                                 .hover(|this| this.bg(brand::failed().opacity(0.12)))
-                                .child("Remove")
+                                .child(t!("ch.remove").to_string())
                                 .on_click(cx.listener(move |this, _, _, cx| this.remove_attachment(in_thread, open, cx))),
                         ))
                         .child(probed(
                             "ch-preview-close",
-                            button("ch-preview-close", "✕ Esc").on_click(cx.listener(|this, _, _, cx| {
+                            button("ch-preview-close", t!("ch.close_esc").to_string()).on_click(cx.listener(|this, _, _, cx| {
                                 this.ch.preview = None;
                                 cx.notify();
                             })),
@@ -1113,7 +1113,7 @@ impl Shell {
             cx.notify();
             return;
         }
-        let paths = cx.prompt_for_paths(gpui::PathPromptOptions { files: true, directories: false, multiple: true, prompt: Some("Attach".into()) });
+        let paths = cx.prompt_for_paths(gpui::PathPromptOptions { files: true, directories: false, multiple: true, prompt: Some(t!("ch.attach").into_owned().into()) });
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = paths.await else { return };
             let _ = this.update(cx, |this, cx| {
@@ -1142,9 +1142,9 @@ impl Shell {
         let Some(name) = self.shown_key() else { return };
         let Some(path) = self.current_company().map(|company| company.path.clone()) else { return };
         let result = loomfox_core::Company::open(&path)
-            .ok_or_else(|| "The company's folder is gone.".to_string())
+            .ok_or_else(|| t!("ch.folder_gone").to_string())
             .and_then(|company| {
-                let item = channel::get(&path, &name).ok_or_else(|| format!("#{name} is gone."))?;
+                let item = channel::get(&path, &name).ok_or_else(|| t!("ch.channel_gone", name = name).into_owned())?;
                 channel::invite(&company, &item, worker)
             });
         self.ch.invite_menu = false;
@@ -1199,7 +1199,7 @@ impl Shell {
         let key = if skill.is_some() { NOTES.to_string() } else { key };
         let thread = if skill.is_some() { None } else { thread };
         if known && self.ch.skill_runs.values().any(|run| *run == SkillRun::Running) {
-            self.ch.notice = Some("One skill runs at a time. Save this when the one running finishes.".into());
+            self.ch.notice = Some(t!("ch.one_skill").to_string());
             cx.notify();
             return;
         }
@@ -1238,7 +1238,7 @@ impl Shell {
             if in_thread { &self.ch.thread_scroll } else { &self.ch.scroll }.yours();
         }
         let job = cx.background_executor().spawn(async move {
-            let company = loomfox_core::Company::open(&company_path).ok_or("The company's folder is gone.")?;
+            let company = loomfox_core::Company::open(&company_path).ok_or_else(|| t!("ch.folder_gone").to_string())?;
             let live = crate::shell::live_session_files();
             if key == NOTES {
                 let posted = channel::note_to_self(&company, &text, &live)?;
@@ -1252,7 +1252,7 @@ impl Shell {
                     .collect();
                 return Ok::<_, String>((key, posted.post, Vec::new(), failed, Vec::new()));
             }
-            let item = channel::get(&company_path, &key).ok_or_else(|| format!("#{key} is gone."))?;
+            let item = channel::get(&company_path, &key).ok_or_else(|| t!("ch.channel_gone", name = key).into_owned())?;
             let posted = channel::post(&company, &item, &Sender::You, &text, thread.as_deref(), &live)?;
             let mut woke = Vec::new();
             let mut failed = Vec::new();
@@ -1280,7 +1280,7 @@ impl Shell {
                 }
             }
             if !wake.is_empty() {
-                let host = || crate::host::shared().ok_or_else(|| "The session host isn't running".to_string());
+                let host = || crate::host::shared().ok_or_else(|| t!("ch.no_host").to_string());
                 // Those that can't be woken get the post as mail, and one note in the thread
                 // says why for all of them; it is shown under the composer too.
                 let claude_json = loomfox_core::folder_trust::user_claude_json().unwrap_or_default();
@@ -1332,7 +1332,7 @@ impl Shell {
                                 this.run_note_skill(post.clone(), cx);
                                 notice = this.ch.notice.take().or(notice);
                             },
-                            (Some(name), false) => notice = Some(format!("No skill named /{name}")),
+                            (Some(name), false) => notice = Some(t!("ch.no_skill", name = name).into_owned()),
                             _ => {},
                         }
                         // Sent on from your notes, or a skill run from a channel: you see it where
@@ -1367,10 +1367,10 @@ impl Shell {
         let (Some(company), Some(key)) = (self.current_company(), self.shown_key()) else { return };
         let (company_path, globe) = (company.path.clone(), company.globe.clone());
         let job = cx.background_executor().spawn(async move {
-            let company = loomfox_core::Company::open(&company_path).ok_or("The company's folder is gone.")?;
-            let item = channel::get(&company_path, &key).ok_or_else(|| format!("#{key} is gone."))?;
-            let host = || crate::host::shared().ok_or_else(|| "The session host isn't running".to_string());
-            let claude_json = loomfox_core::folder_trust::user_claude_json().ok_or("No home folder.")?;
+            let company = loomfox_core::Company::open(&company_path).ok_or_else(|| t!("ch.folder_gone").to_string())?;
+            let item = channel::get(&company_path, &key).ok_or_else(|| t!("ch.channel_gone", name = key).into_owned())?;
+            let host = || crate::host::shared().ok_or_else(|| t!("ch.no_host").to_string());
+            let claude_json = loomfox_core::folder_trust::user_claude_json().ok_or_else(|| t!("ch.no_home").to_string())?;
             let answered = summon::allow(host, &globe, &company, &item, &note, &claude_json)?;
             let woke: Vec<(String, u32)> = answered
                 .each
@@ -1447,9 +1447,9 @@ impl Shell {
         let Page::Channel(name) = &self.co.page else { return };
         let Some(company) = self.current_company() else { return };
         let result = loomfox_core::Company::open(&company.path)
-            .ok_or_else(|| "The company's folder is gone.".to_string())
+            .ok_or_else(|| t!("ch.folder_gone").to_string())
             .and_then(|view| {
-                let item = channel::get(&company.path, name).ok_or_else(|| format!("#{name} is gone."))?;
+                let item = channel::get(&company.path, name).ok_or_else(|| t!("ch.channel_gone", name = name).into_owned())?;
                 channel::set_project(&view, &item, project.as_deref())
             });
         self.ch.link_menu = false;
@@ -1523,7 +1523,7 @@ impl Shell {
                 .text_sm()
                 .text_color(theme.muted_foreground)
                 .hover(|this| this.bg(theme.accent).text_color(theme.foreground))
-                .child("+ New channel")
+                .child(t!("co.new_channel_row"))
                 .on_click(cx.listener(|this, _, _, cx| this.open_new_channel(cx))),
         )
     }
@@ -1549,7 +1549,7 @@ impl Shell {
         let goal = company.home.goals.iter().map(|goal| goal.n).min();
         self.ch.new = Some(NewChannelForm {
             name: cx.new(|cx| TextInput::new(cx).placeholder("gift-cards")),
-            purpose: cx.new(|cx| TextInput::new(cx).placeholder("What the channel is for")),
+            purpose: cx.new(|cx| TextInput::new(cx).placeholder(t!("ch.ph_purpose").to_string())),
             goal,
             project: None,
             members,
@@ -1602,23 +1602,23 @@ impl Shell {
         let Some(form) = &self.ch.new else {
             return Dialog::new("new-channel", false).into_any_element();
         };
-        let label = |text: &'static str| div().text_sm().font_weight(FontWeight::SEMIBOLD).child(text);
-        let optional = |text: &'static str| {
-            div().flex().items_baseline().gap_1().child(label(text)).child(div().text_sm().text_color(theme.muted_foreground).child("optional"))
+        let label = |text: String| div().text_sm().font_weight(FontWeight::SEMIBOLD).child(text);
+        let optional = |text: String| {
+            div().flex().items_baseline().gap_1().child(label(text)).child(div().text_sm().text_color(theme.muted_foreground).child(t!("ch.optional").to_string()))
         };
         let hint = |text: String| div().text_xs().text_color(theme.muted_foreground).child(text);
         let typed = clean_preview(&form.name.read(cx).text());
         let goal_name = form
             .goal
             .and_then(|n| company.home.goals.iter().find(|goal| goal.n == n))
-            .map(|goal| format!("Goal: {}", goal.title))
-            .unwrap_or_else(|| "No goal".into());
+            .map(|goal| t!("ch.goal", title = goal.title).into_owned())
+            .unwrap_or_else(|| t!("ch.no_goal").to_string());
         let project_name = form
             .project
             .as_deref()
             .and_then(|id| company.projects.iter().find(|project| project.id == id))
-            .map(|project| format!("Project: {}", project.name))
-            .unwrap_or_else(|| "No project".into());
+            .map(|project| t!("ch.project", name = project.name).into_owned())
+            .unwrap_or_else(|| t!("ch.no_project").to_string());
         let chip = |id: &'static str, text: String| {
             div()
                 .id(id)
@@ -1645,7 +1645,7 @@ impl Shell {
                 }
                 cx.notify();
             }))
-            .item(MenuItem::new("No goal").checked(form.goal.is_none()).on_select(cx.listener(|this, _, _, cx| {
+            .item(MenuItem::new(t!("ch.no_goal").to_string()).checked(form.goal.is_none()).on_select(cx.listener(|this, _, _, cx| {
                 if let Some(form) = &mut this.ch.new {
                     form.goal = None;
                     form.goal_menu = false;
@@ -1673,7 +1673,7 @@ impl Shell {
                 }
                 cx.notify();
             }))
-            .item(MenuItem::new("No project").checked(form.project.is_none()).on_select(cx.listener(|this, _, _, cx| {
+            .item(MenuItem::new(t!("ch.no_project").to_string()).checked(form.project.is_none()).on_select(cx.listener(|this, _, _, cx| {
                 if let Some(form) = &mut this.ch.new {
                     form.project = None;
                     form.project_menu = false;
@@ -1712,7 +1712,7 @@ impl Shell {
                 .when(on, |this| this.child(div().text_xs().child("✓")))
         };
         let mut members: Vec<AnyElement> =
-            vec![probed("nch-member-you", member_chip(self.user_avatar(18.0, theme), "You".into(), None, true)).into_any_element()];
+            vec![probed("nch-member-you", member_chip(self.user_avatar(18.0, theme), t!("common.you").into_owned(), None, true)).into_any_element()];
         for (ix, fox) in company.profiles.iter().filter(|fox| !fox.pending).enumerate() {
             let id = fox.id.clone();
             let on = form.members.contains(&fox.id);
@@ -1749,7 +1749,7 @@ impl Shell {
                 .text_color(brand::fox_orange())
                 .cursor_pointer()
                 .hover(|this| this.bg(theme.accent))
-                .child("+ Hire for this channel")
+                .child(t!("ch.hire_for").to_string())
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.ch.new = None;
                     this.open_hire(None, window, cx);
@@ -1792,9 +1792,9 @@ impl Shell {
             .flex()
             .flex_col()
             .gap_1p5()
-            .child(label("When nobody is @-mentioned"))
-            .child(radio("nch-everyone", form.unmentioned == Unmentioned::Everyone, None, "Every bot in the channel gets it".into(), Unmentioned::Everyone, cx))
-            .child(radio("nch-nobody", form.unmentioned == Unmentioned::Nobody, None, "Nobody answers. Bots only act when called.".into(), Unmentioned::Nobody, cx));
+            .child(label(t!("ch.when_unmentioned").to_string()))
+            .child(radio("nch-everyone", form.unmentioned == Unmentioned::Everyone, None, t!("ch.u_everyone").to_string(), Unmentioned::Everyone, cx))
+            .child(radio("nch-nobody", form.unmentioned == Unmentioned::Nobody, None, t!("ch.u_nobody").to_string(), Unmentioned::Nobody, cx));
         // The lead is picked when you post (see `channel::pick_lead`), so this choice is there
         // before anyone is hired.
         unmentioned = unmentioned.child(radio(
@@ -1802,8 +1802,8 @@ impl Shell {
             form.unmentioned == Unmentioned::Lead,
             lead.map(|lead| crate::shell::molecules::foxes::fox_avatar(&lead.name, lead.portrait.as_ref(), 16.0)),
             match lead {
-                Some(lead) => format!("{} reads and hands work to the right person", lead.name),
-                None => "Your top bot reads and hands work out, once you hire one".into(),
+                Some(lead) => t!("ch.u_lead", name = lead.name).into_owned(),
+                None => t!("ch.u_lead_none").to_string(),
             },
             Unmentioned::Lead,
             cx,
@@ -1812,15 +1812,15 @@ impl Shell {
             .flex()
             .gap_2()
             .on_children_prepainted(|bounds, _, _| crate::probe::record_all("nch-footer-", &bounds))
-            .child(Button::new("nch-cancel", "Cancel").variant(ButtonVariant::Ghost).on_click(cx.listener(|this, _, _, cx| {
+            .child(Button::new("nch-cancel", t!("common.cancel").to_string()).variant(ButtonVariant::Ghost).on_click(cx.listener(|this, _, _, cx| {
                 this.ch.new = None;
                 cx.notify();
             })))
-            .child(Button::new("nch-create", "Create channel").rounded_full().on_click(cx.listener(|this, _, _, cx| this.create_channel(cx))))
+            .child(Button::new("nch-create", t!("ch.create").to_string()).rounded_full().on_click(cx.listener(|this, _, _, cx| this.create_channel(cx))))
             .child(div().flex().items_center().text_xs().text_color(theme.muted_foreground).child("⌘↵"));
         Dialog::new("new-channel", open)
             .width(px(520.0))
-            .title("New channel")
+            .title(t!("ch.new_channel").to_string())
             .on_open_change(cx.listener(|this, open: &bool, _, cx| {
                 if !*open {
                     this.ch.new = None;
@@ -1845,37 +1845,37 @@ impl Shell {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(label("Name"))
+                            .child(label(t!("ch.name").to_string()))
                             .child(probed("nch-name", form.name.clone()))
                             .child(hint(if typed.is_empty() {
-                                "Lowercase, no spaces.".into()
+                                t!("ch.lowercase").to_string()
                             } else {
-                                format!("Lowercase, no spaces. Bots see it as #{typed}.")
+                                t!("ch.lowercase_as", name = typed).into_owned()
                             })),
                     )
-                    .child(div().flex().flex_col().gap_1().child(optional("What it’s for")).child(probed("nch-purpose", form.purpose.clone())))
+                    .child(div().flex().flex_col().gap_1().child(optional(t!("ch.what_for").to_string())).child(probed("nch-purpose", form.purpose.clone())))
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(optional("Linked to"))
+                            .child(optional(t!("ch.linked_to").to_string()))
                             .child(div().flex().gap_2().child(goals).child(projects))
-                            .child(hint("Bots you call here work in this project, on this goal.".into())),
+                            .child(hint(t!("ch.linked_hint").to_string())),
                     )
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(label("Members"))
+                            .child(label(t!("ch.members").to_string()))
                             .child(div().flex().flex_wrap().gap_2().children(members).child(hire))
-                            .child(hint("Anyone can still be @-mentioned here; members see every message.".into())),
+                            .child(hint(t!("ch.members_hint").to_string())),
                     )
                     .child(unmentioned)
                     .child(probed(
                         "nch-updates",
-                        Checkbox::new("nch-updates", form.task_updates).label("Post task updates here: started, in review, done").on_toggle({
+                        Checkbox::new("nch-updates", form.task_updates).label(t!("ch.post_updates").to_string()).on_toggle({
                             let this = cx.entity().downgrade();
                             move |on, _, cx| {
                                 let on = *on;
@@ -1897,7 +1897,7 @@ impl Shell {
     /// A channel's page: its header, posts by day, the composer, and the open thread.
     pub(in crate::shell) fn channel_page(&self, company: &CompanyView, name: &str, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let Some(item) = company.channels.iter().find(|item| item.name == name) else {
-            return quiet("This channel is gone.", theme);
+            return quiet(&t!("ch.gone"), theme);
         };
         let now = loomfox_core::time::now_secs();
         let posts: &[Post] = self.ch.data.as_ref().filter(|data| data.name == name).map(|data| data.posts.as_slice()).unwrap_or(&[]);
@@ -1914,13 +1914,13 @@ impl Shell {
             line.push(item.purpose.clone());
         }
         if let Some(goal) = goal {
-            line.push(format!("goal: {}", goal.title));
+            line.push(t!("ch.goal_line", title = goal.title).into_owned());
         }
         let sessions = self.ch.data.as_ref().filter(|data| data.name == name).map(|data| data.sessions.as_slice()).unwrap_or(&[]);
         line.extend(invited_line(item.members.len(), sessions.len()));
         let link_label = match project {
-            Some(project) => format!("project {}", project.name),
-            None => "Link project…".to_string(),
+            Some(project) => t!("ch.project_line", name = project.name).into_owned(),
+            None => t!("ch.link_project").to_string(),
         };
         let mut link = DropdownMenu::new("ch-link-menu", self.ch.link_menu)
             .width(px(240.0))
@@ -1951,7 +1951,7 @@ impl Shell {
             );
         }
         if item.project.is_some() {
-            link = link.item(MenuItem::new("Unlink").on_select(cx.listener(|this, _, _, cx| this.link_channel(None, cx))));
+            link = link.item(MenuItem::new(t!("ch.unlink").to_string()).on_select(cx.listener(|this, _, _, cx| this.link_channel(None, cx))));
         }
         // Its bot members; with none, the bots an untagged post goes to (every hired bot).
         let answering = match (item.members.is_empty(), who_answers(company, item, &[], None, "")) {
@@ -2024,13 +2024,13 @@ impl Shell {
                 this.ch.more_menu = *open;
                 cx.notify();
             }))
-            .item(MenuItem::new(if self.ch.panel == Some(ChannelPanel::Details) { "Hide details" } else { "Show details" }).on_select(cx.listener(|this, _, _, cx| {
+            .item(MenuItem::new(if self.ch.panel == Some(ChannelPanel::Details) { t!("ch.hide_details").to_string() } else { t!("ch.show_details").to_string() }).on_select(cx.listener(|this, _, _, cx| {
                 this.ch.panel = (this.ch.panel != Some(ChannelPanel::Details)).then_some(ChannelPanel::Details);
                 this.ch.thread = None;
                 this.ch.more_menu = false;
                 cx.notify();
             })))
-            .item(MenuItem::new("Show the channel's folder").on_select(cx.listener(move |this, _, _, cx| {
+            .item(MenuItem::new(t!("ch.show_folder").to_string()).on_select(cx.listener(move |this, _, _, cx| {
                 this.ch.more_menu = false;
                 crate::shell::organisms::projects::reveal(&dir);
                 cx.notify();
@@ -2074,8 +2074,8 @@ impl Shell {
                     .items_center()
                     .gap_2()
                     .child(faces)
-                    .child(header_button("ch-tasks", format!("Tasks {}", tasks.len()), ChannelPanel::Tasks, cx))
-                    .child(header_button("ch-files", "Files".into(), ChannelPanel::Files, cx))
+                    .child(header_button("ch-tasks", t!("ch.tasks_n", n = tasks.len()).into_owned(), ChannelPanel::Tasks, cx))
+                    .child(header_button("ch-files", t!("ch.files").to_string(), ChannelPanel::Files, cx))
                     .child(more),
             );
 
@@ -2157,7 +2157,7 @@ impl Shell {
                 let (channel, text) = (item.name.clone(), post.text.clone());
                 probed(
                     format!("ch-draft-{ix}"),
-                    Button::new(("ch-draft", ix), "Draft a workflow").variant(ButtonVariant::Outline).size(ButtonSize::Xs).on_click(cx.listener(
+                    Button::new(("ch-draft", ix), t!("ch.draft_workflow").to_string()).variant(ButtonVariant::Outline).size(ButtonSize::Xs).on_click(cx.listener(
                         move |this, _, window, cx| {
                             cx.stop_propagation();
                             this.draft_from_post(channel.clone(), text.clone(), window, cx);
@@ -2184,7 +2184,7 @@ impl Shell {
                         .cursor_pointer()
                         .text_color(theme.muted_foreground)
                         .hover(|this| this.text_color(theme.foreground))
-                        .child("replied in a thread · View thread")
+                        .child(t!("ch.replied_thread").to_string())
                         .on_click(cx.listener(open_thread(root.clone()))),
                 ))
             } else {
@@ -2223,11 +2223,11 @@ impl Shell {
                                 .hover(|this| this.bg(theme.accent))
                                 .child(div().flex().children(faces))
                                 .child(div().text_color(brand::fox_orange()).font_weight(FontWeight::MEDIUM).child(match (inline.is_empty(), thread.len()) {
-                                    (true, 1) => "1 reply".to_string(),
-                                    (true, n) => format!("{n} replies"),
-                                    (false, n) => format!("{n} more in thread"),
+                                    (true, 1) => t!("ch.reply_one").to_string(),
+                                    (true, n) => t!("ch.replies", n = n).into_owned(),
+                                    (false, n) => t!("ch.more_thread", n = n).into_owned(),
                                 }))
-                                .child(div().text_color(theme.muted_foreground).child(format!("last {}", loomfox_core::time::ago(last, now))))
+                                .child(div().text_color(theme.muted_foreground).child(t!("ch.last", ago = crate::i18n::ago(last, now)).into_owned()))
                                 .on_click(cx.listener(open_thread(root.clone()))),
                         ),
                     )
@@ -2252,7 +2252,7 @@ impl Shell {
                                 .cursor_pointer()
                                 .text_color(brand::fox_orange())
                                 .hover(|this| this.bg(theme.accent))
-                                .child("Reply in thread")
+                                .child(t!("ch.reply_in_thread").to_string())
                                 .on_click(cx.listener(open_thread(root.clone()))),
                         ),
                     )
@@ -2283,7 +2283,7 @@ impl Shell {
             // Not read yet: rows shaped like posts, never "No messages yet" first.
             body = vec![div().w_full().child(probed("ch-loading", div().w_full().child(chat::loading_posts("ch-loading", cx)))).into_any_element()];
         } else if body.is_empty() {
-            body.push(quiet("No messages yet. @-mention a bot to hand them work.", theme));
+            body.push(quiet(&t!("ch.empty"), theme));
         }
         let main = div()
             .flex_1()
@@ -2321,7 +2321,7 @@ impl Shell {
                     .gap_2()
                     .children(self.heads_up(false, theme))
                     .children(self.ch.notice.clone().map(|notice| probed("ch-notice", div().text_xs().text_color(brand::fox_orange()).child(notice))))
-                    .child(self.channel_composer(company, false, &format!("Message #{} · @ to call a bot", item.name), theme, cx)),
+                    .child(self.channel_composer(company, false, &t!("ch.composer", name = item.name), theme, cx)),
             );
         let side = self.direct.side.as_deref().filter(|side| *side == name).and_then(|_| self.direct_side_panel(company, theme, cx));
         // A hire proposal's Details first: it is what you just opened.
@@ -2370,7 +2370,7 @@ impl Shell {
         let count = pictures.len();
         let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
         let facts = image_facts(&path);
-        let about = if facts.is_empty() { format!("{} of {count}", k + 1) } else { format!("{} of {count} · {facts}", k + 1) };
+        let about = if facts.is_empty() { t!("ch.of", at = k + 1, total = count).into_owned() } else { t!("ch.of_facts", at = k + 1, total = count, facts = facts).into_owned() };
         let step = move |by: isize| {
             move |this: &mut Self, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
                 cx.stop_propagation();
@@ -2415,7 +2415,7 @@ impl Shell {
             )
             .child(probed(
                 "ch-picture-reveal",
-                Button::new("ch-picture-reveal", "Show in folder").variant(ButtonVariant::Outline).size(ButtonSize::Xs).rounded_full().on_click(cx.listener(
+                Button::new("ch-picture-reveal", t!("ch.show_in_folder").to_string()).variant(ButtonVariant::Outline).size(ButtonSize::Xs).rounded_full().on_click(cx.listener(
                     move |_, _, _, cx| {
                         cx.stop_propagation();
                         crate::shell::organisms::projects::reveal(&shown);
@@ -2424,7 +2424,7 @@ impl Shell {
             ))
             .child(probed(
                 "ch-picture-close",
-                Button::new("ch-picture-close", "Close · Esc").variant(ButtonVariant::Ghost).size(ButtonSize::Xs).rounded_full().on_click(cx.listener(
+                Button::new("ch-picture-close", t!("ch.close_esc_word").to_string()).variant(ButtonVariant::Ghost).size(ButtonSize::Xs).rounded_full().on_click(cx.listener(
                     |this, _, _, cx| {
                         cx.stop_propagation();
                         this.ch.viewing = None;
@@ -2555,7 +2555,7 @@ impl Shell {
                     .font_weight(FontWeight::MEDIUM)
                     .cursor_pointer()
                     .hover(|this| this.bg(theme.accent))
-                    .child("Invite a bot"),
+                    .child(t!("ch.invite").to_string()),
             ))
             .on_open_change(cx.listener(|this, open: &bool, _, cx| {
                 this.ch.invite_menu = *open;
@@ -2572,7 +2572,7 @@ impl Shell {
         if !outside.is_empty() {
             invite = invite.separator();
         }
-        invite = invite.item(MenuItem::new("Hire someone for this…").on_select(cx.listener(|this, _, window, cx| {
+        invite = invite.item(MenuItem::new(t!("ch.hire_someone").to_string()).on_select(cx.listener(|this, _, window, cx| {
             this.ch.invite_menu = false;
             this.open_hire(None, window, cx);
         })));
@@ -2695,8 +2695,8 @@ impl Shell {
                 // No bot members: a post naming nobody goes to every hired bot, so say who.
                 .when(item.members.is_empty(), |this| {
                     let words = match who_answers(company, item, &[], None, "") {
-                        Answers::Bots(ids) => format!("No bot members, so a post that names nobody goes to every bot: {}.", answers_line(company, &Answers::Bots(ids))),
-                        _ => "No bot is a member yet; anyone can still be @-mentioned.".to_string(),
+                        Answers::Bots(ids) => t!("ch.answers_all_bots", line = answers_line(company, &Answers::Bots(ids))).into_owned(),
+                        _ => t!("ch.no_members").to_string(),
                     };
                     this.child(div().text_xs().text_color(theme.muted_foreground).child(words))
                 })
@@ -2709,7 +2709,7 @@ impl Shell {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .when(task_rows.is_empty(), |this| this.child(div().text_xs().text_color(theme.muted_foreground).child("No task is named here yet.")))
+                .when(task_rows.is_empty(), |this| this.child(div().text_xs().text_color(theme.muted_foreground).child(t!("ch.no_task").to_string())))
                 .children(task_rows)
         });
         let files = (details || view == ChannelPanel::Files).then(|| {
@@ -2775,9 +2775,9 @@ impl Shell {
         let id = note.id.clone();
         let Some(agent) = agent else {
             let names: Vec<String> = self.agents.specs.iter().filter(able).map(|spec| spec.name.clone()).take(1).collect();
-            let needs = names.first().cloned().unwrap_or_else(|| "an agent that can".into());
+            let needs = names.first().cloned().unwrap_or_else(|| t!("ch.agent_that_can").to_string());
             if installed.is_empty() {
-                self.ch.skill_runs.insert(id, SkillRun::Failed(format!("it needs {needs}; install it in Settings › Agents")));
+                self.ch.skill_runs.insert(id, SkillRun::Failed(t!("ch.needs_agent", needs = needs).into_owned()));
             } else {
                 self.ch.notice = Some(format!("{}.", loomfox_core::notes_skill::CANT_READ_ONLY));
             }
@@ -2830,8 +2830,8 @@ impl Shell {
                 .when(selected, |this| this.bg(theme.accent).text_color(theme.accent_foreground))
                 .hover(|this| this.bg(theme.accent))
                 .child(self.user_avatar(18.0, theme))
-                .child(div().truncate().child("You"))
-                .child(div().flex_1().text_xs().text_color(theme.muted_foreground).child("notes"))
+                .child(div().truncate().child(t!("common.you")))
+                .child(div().flex_1().text_xs().text_color(theme.muted_foreground).child(t!("co.notes")))
                 .children(crate::shell::templates::companies::unread_badge(unread, "co-unread-notes".to_string(), cx))
                 .on_click(cx.listener(|this, _, _, cx| this.open_notes(cx))),
         )
@@ -2845,13 +2845,13 @@ impl Shell {
         let pinned_n = self.company_ui().pinned.len();
         let header = crate::shell::pages::direct::dm_header(
             self.user_avatar(28.0, theme),
-            "You · notes",
-            "Only you see this. Your own skills run here; no bot is called unless you @ one.".into(),
+            t!("ch.notes_title").to_string(),
+            t!("ch.notes_line").to_string(),
             theme,
         )
         .child(probed(
             "nt-pinned-toggle",
-            Button::new("nt-pinned-toggle", format!("Pinned {pinned_n}"))
+            Button::new("nt-pinned-toggle", t!("ch.pinned", n = pinned_n).into_owned())
                 .variant(if self.ch.pinned_only { ButtonVariant::Secondary } else { ButtonVariant::Outline })
                 .size(ButtonSize::Sm)
                 .rounded_full()
@@ -2862,7 +2862,7 @@ impl Shell {
         ))
         .child(probed(
             "nt-skills",
-            Button::new("nt-skills", format!("Your skills {}", self.ch.skills.len()))
+            Button::new("nt-skills", t!("ch.your_skills", n = self.ch.skills.len()).into_owned())
                 .variant(ButtonVariant::Outline)
                 .size(ButtonSize::Sm)
                 .rounded_full()
@@ -2924,7 +2924,7 @@ impl Shell {
                 .trigger(probed(
                     format!("nt-send-{ix}"),
                     action_chip(SharedString::from(format!("nt-send-{ix}")), theme)
-                        .child("Send to a channel")
+                        .child(t!("ch.send_to_channel").to_string())
                         .child(icon(CHEVRON_DOWN).size(px(11.0))),
                 ))
                 .on_open_change(cx.listener(move |this, open: &bool, _, cx| {
@@ -2944,7 +2944,7 @@ impl Shell {
                 .filter(|answer| answer.thread.as_deref() == Some(post.id.as_str()) && answer.by.starts_with(loomfox_core::notes_skill::BY))
                 .enumerate()
                 .map(|(k, answer)| {
-                    let mut line = format!("{} · your skill · ran on this machine", answer.by_name);
+                    let mut line = t!("ch.skill_ran", name = answer.by_name).into_owned();
                     if let Some(micros) = answer.usd_micros {
                         line.push_str(&format!(" · {}", crate::shell::templates::companies::dollars(micros as f64 / 1_000_000.0)));
                     }
@@ -2970,7 +2970,7 @@ impl Shell {
             let state = self.ch.skill_runs.get(&post.id).cloned().zip(skill_name.clone()).map(|(run, name)| match run {
                 SkillRun::Running => probed(
                     format!("nt-running-{ix}"),
-                    div().mt_1().text_xs().text_color(theme.muted_foreground).child(format!("running /{name}…")),
+                    div().mt_1().text_xs().text_color(theme.muted_foreground).child(t!("ch.running_skill", name = name).into_owned()),
                 ),
                 SkillRun::Failed(why) => {
                     let note = post.clone();
@@ -2981,11 +2981,11 @@ impl Shell {
                         .gap_2()
                         .child(probed(
                             format!("nt-failed-{ix}"),
-                            div().text_xs().text_color(brand::fox_orange()).child(format!("/{name} didn't finish: {why}")),
+                            div().text_xs().text_color(brand::fox_orange()).child(t!("ch.skill_failed", name = name, why = why).into_owned()),
                         ))
                         .child(probed(
                             format!("nt-retry-{ix}"),
-                            Button::new(("nt-retry", ix), "Try again").variant(ButtonVariant::Outline).size(ButtonSize::Xs).on_click(
+                            Button::new(("nt-retry", ix), t!("ch.try_again").to_string()).variant(ButtonVariant::Outline).size(ButtonSize::Xs).on_click(
                                 cx.listener(move |this, _, _, cx| {
                                     if !this.ch.skill_runs.values().any(|run| *run == SkillRun::Running) {
                                         this.run_note_skill(note.clone(), cx);
@@ -3006,7 +3006,7 @@ impl Shell {
                 .map(|(k, (id, row))| self.post_task_card(company, row, &id, &format!("nt-{ix}-{k}"), theme, cx))
                 .collect();
             let made_line = (!made.is_empty()).then(|| {
-                probed(format!("nt-made-{ix}"), div().mt_1().text_xs().text_color(theme.muted_foreground).child("Made a task from this note · assigned to you, not a bot"))
+                probed(format!("nt-made-{ix}"), div().mt_1().text_xs().text_color(theme.muted_foreground).child(t!("ch.made_task_note").to_string()))
             });
             // A skill's note with its answer: the answer card carries Pin and Make a task.
             let answered = !answers.is_empty();
@@ -3036,7 +3036,7 @@ impl Shell {
         if self.ch.data.as_ref().is_none_or(|data| data.name != NOTES) {
             body = vec![("loading".into(), None, div().w_full().child(probed("nt-loading", div().w_full().child(chat::loading_posts("nt-loading", cx)))).into_any_element())];
         } else if body.is_empty() {
-            body.push(("empty".into(), None, quiet("Nothing here yet. Write a note for later, or @ a bot to send it on.", theme)));
+            body.push(("empty".into(), None, quiet(&t!("ch.notes_empty"), theme)));
         }
         let list = format!("notes-{}", company.path.display());
         let ready = self.ch.data.as_ref().is_some_and(|data| data.name == NOTES);
@@ -3072,7 +3072,7 @@ impl Shell {
                     .flex_col()
                     .gap_2()
                     .children(self.ch.notice.clone().map(|notice| probed("ch-notice", div().text_xs().text_color(brand::fox_orange()).child(notice))))
-                    .child(self.channel_composer(company, false, "Write a note · / for your skills · @ to send to a bot", theme, cx)),
+                    .child(self.channel_composer(company, false, &t!("ch.notes_composer"), theme, cx)),
             )
             .children(self.attach_preview(theme, cx))
             .children(self.picture_view(theme, cx))
@@ -3085,10 +3085,10 @@ impl Shell {
         let is_pinned = pinned.contains(&answer.id);
         let id = answer.id.clone();
         let made = answer.clone();
-        let link = |probe: String, label: &'static str| action_chip(SharedString::from(probe), theme).child(label);
+        let link = |probe: String, label: String| action_chip(SharedString::from(probe), theme).child(label);
         let task = probed(
             format!("nt-task-{key}"),
-            link(format!("nt-task-{key}"), "Make a task").on_click(cx.listener(move |this, _, _, cx| this.task_from_note(&made, cx))),
+            link(format!("nt-task-{key}"), t!("ch.make_task").to_string()).on_click(cx.listener(move |this, _, _, cx| this.task_from_note(&made, cx))),
         );
         div()
             .flex()
@@ -3097,7 +3097,7 @@ impl Shell {
             .child(task)
             .child(probed(
                 format!("nt-pin-{key}"),
-                link(format!("nt-pin-{key}"), if is_pinned { "Unpin" } else { "Pin" }).on_click(cx.listener(move |this, _, _, cx| {
+                link(format!("nt-pin-{key}"), if is_pinned { t!("ch.unpin").to_string() } else { t!("ch.pin").to_string() }).on_click(cx.listener(move |this, _, _, cx| {
                     let id = id.clone();
                     this.update_company_ui(
                         |ui| {
@@ -3120,7 +3120,7 @@ impl Shell {
     fn task_from_note(&mut self, note: &Post, cx: &mut Context<Self>) {
         let Some(company) = self.current_company() else { return };
         let Some(project) = self.listed_projects().first().and_then(|ix| company.projects.get(*ix)) else {
-            self.ch.notice = Some("Add a project first: a task is made in one.".to_string());
+            self.ch.notice = Some(t!("ch.add_project_first").to_string());
             cx.notify();
             return;
         };
@@ -3132,7 +3132,7 @@ impl Shell {
         let job = cx.background_executor().spawn(async move {
             let made = loomfox_core::task::create(&loomfox_core::Project::open(project_path), &new)?;
             let id = made.id.clone().unwrap_or_else(|| made.key.clone());
-            channel::note(&channel::notes(&company_path), &root, &format!("Made {id} from this note"))?;
+            channel::note(&channel::notes(&company_path), &root, &t!("ch.made_from_note", id = id))?;
             Ok::<_, String>(())
         });
         cx.spawn(async move |this, cx| {
@@ -3155,7 +3155,7 @@ impl Shell {
         let Some(item) = company.channels.iter().find(|item| item.name == channel).cloned() else { return };
         let own = item.project.as_deref().and_then(|id| company.projects.iter().find(|project| project.id == id));
         let Some(project) = own.or_else(|| self.listed_projects().first().and_then(|ix| company.projects.get(*ix))) else {
-            self.ch.notice = Some("Add a project first: a task is made in one.".to_string());
+            self.ch.notice = Some(t!("ch.add_project_first").to_string());
             cx.notify();
             return;
         };
@@ -3166,7 +3166,7 @@ impl Shell {
         let job = cx.background_executor().spawn(async move {
             let made = loomfox_core::task::create(&loomfox_core::Project::open(project_path), &new)?;
             let id = made.id.clone().unwrap_or_else(|| made.key.clone());
-            channel::note(&item, &root, &format!("Made {id} from this answer"))?;
+            channel::note(&item, &root, &t!("ch.made_from_answer", id = id))?;
             Ok::<_, String>(())
         });
         cx.spawn(async move |this, cx| {
@@ -3196,7 +3196,7 @@ impl Shell {
     /// run ends. In a thread, only those reading it.
     fn waking_rows(&self, company: &CompanyView, channel: &str, thread: Option<&str>, theme: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let now = loomfox_core::time::now_secs();
-        let place = if thread.is_some() { "the thread".to_string() } else { format!("#{channel}") };
+        let place = if thread.is_some() { t!("ch.the_thread").to_string() } else { format!("#{channel}") };
         let mut seen = BTreeSet::new();
         self.ch
             .reading
@@ -3247,7 +3247,7 @@ impl Shell {
                             .children(stop.map(|stop| {
                                 probed(
                                     format!("{key}-stop"),
-                                    Button::new(SharedString::from(format!("{key}-stop")), "Stop")
+                                    Button::new(SharedString::from(format!("{key}-stop")), t!("ch.stop").to_string())
                                         .variant(ButtonVariant::Outline)
                                         .size(ButtonSize::Xs)
                                         .rounded_full()
@@ -3343,7 +3343,7 @@ impl Shell {
                     .items_center()
                     .gap_2()
                     .child(div().flex_1().h(px(1.0)).bg(brand::apricot()))
-                    .child(div().flex_none().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(brand::apricot()).child("New")),
+                    .child(div().flex_none().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(brand::apricot()).child(t!("ch.new").to_string())),
             ),
         )
     }
@@ -3400,7 +3400,7 @@ impl Shell {
                     .cursor_pointer()
                     .font_weight(FontWeight::SEMIBOLD)
                     .hover(move |this| this.bg(hover))
-                    .child("Mark as read")
+                    .child(t!("ch.mark_read").to_string())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         reader.mark_read(loomfox_core::time::now_secs());
@@ -3475,7 +3475,7 @@ impl Shell {
                 .gap_1()
                 .text_xs()
                 .text_color(Glyph::Failed.color(theme))
-                .child("Not sent ·")
+                .child(t!("ch.not_sent").to_string())
                 .child(probed(
                     format!("{place}-retry"),
                     div()
@@ -3483,12 +3483,12 @@ impl Shell {
                         .cursor_pointer()
                         .text_color(brand::apricot())
                         .hover(|this| this.underline())
-                        .child("Retry")
+                        .child(t!("ch.retry").to_string())
                         .on_click(cx.listener(move |this, _, _, cx| this.retry_pending(id, cx))),
                 ))
                 .into_any_element()
         } else {
-            div().text_xs().text_color(theme.muted_foreground).child("Sending…").into_any_element()
+            div().text_xs().text_color(theme.muted_foreground).child(t!("ch.sending").to_string()).into_any_element()
         };
         probed(
             place,
@@ -3508,8 +3508,8 @@ impl Shell {
                                 .flex()
                                 .items_baseline()
                                 .gap_2()
-                                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(self.user_label()))
-                                .child(div().text_xs().font_features(crate::tokens::fonts::numeric()).text_color(theme.muted_foreground).child("now")),
+                                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child({ let you = self.user_label(); if you == "You" { t!("common.you").into_owned() } else { you } }))
+                                .child(div().text_xs().font_features(crate::tokens::fonts::numeric()).text_color(theme.muted_foreground).child(t!("time.now").to_string())),
                         )
                         .child(div().text_sm().line_height(px(21.0)).opacity(0.55).child(self.chat_text(&format!("pending-{}", pending.id), &pending.text, Some(company), theme, cx)))
                         .child(div().mt_0p5().child(status)),
@@ -3609,11 +3609,11 @@ impl Shell {
                 // The same words as the one-click Allow elsewhere ("Let Nadia work in
                 // #contribution's folder"), and what Allow grants: these bots, in this folder.
                 let names: Vec<String> = ask.bots.iter().map(|bot| company.profile(bot).map(|fox| fox.name.clone()).unwrap_or_else(|| bot.clone())).collect();
-                let place = self.ch.data.as_ref().map(|data| format!("#{}", data.name)).unwrap_or_else(|| "this channel".to_string());
+                let place = self.ch.data.as_ref().map(|data| format!("#{}", data.name)).unwrap_or_else(|| t!("ch.this_channel").to_string());
                 let title = loomfox_core::approval::folder_card_title(&names, &place);
                 let scope_words = format!(
-                    "Allow lets only {} work in {place}'s folder from now on. Other bots and other folders still ask.",
-                    loomfox_core::approval::join_names(&names)
+                    "{}",
+                    t!("ch.allow_scope", names = loomfox_core::approval::join_names(&names), place = place)
                 );
                 return probed(
                     format!("ch-allow-card-{ix}"),
@@ -3638,7 +3638,7 @@ impl Shell {
                                     )
                                     .child(probed(
                                         format!("ch-allow-{ix}"),
-                                        Button::new(SharedString::from(format!("ch-allow-{ix}")), "Allow")
+                                        Button::new(SharedString::from(format!("ch-allow-{ix}")), t!("ch.allow").to_string())
                                             .variant(ButtonVariant::Default)
                                             .size(ButtonSize::Sm)
                                             .rounded_full()
@@ -3652,7 +3652,7 @@ impl Shell {
                 )
                 .into_any_element();
             }
-            let allow = granted.then(|| div().flex_none().child("Allowed"));
+            let allow = granted.then(|| div().flex_none().child(t!("ch.allowed").to_string()));
             return div()
                 .flex()
                 .items_center()
@@ -3672,7 +3672,7 @@ impl Shell {
         let you = post.by == GOD;
         let fox = company.profile(&post.by);
         let name = if you {
-            self.user_label()
+            { let you = self.user_label(); if you == "You" { t!("common.you").into_owned() } else { you } }
         } else {
             fox.map(|fox| fox.name.clone()).unwrap_or_else(|| if post.by_name.is_empty() { post.by.clone() } else { post.by_name.clone() })
         };
@@ -3777,7 +3777,7 @@ impl Shell {
         let ended = trace_run.and_then(|run| company.home.channel_runs.iter().find(|ended| ended.n == run.n)).filter(|_| trace_run.is_some_and(|run| !run.live));
         let pill = trace_run.and_then(|_| self.context_pill(&trace, &trace_key, theme));
         let failed = ended.filter(|run| run.failed()).map(|_| {
-            crate::shell::molecules::task_state::glyph_badge(crate::shell::atoms::glyphs::Glyph::Failed, "Failed", format!("{trace_key}-failed"), theme, cx)
+            crate::shell::molecules::task_state::glyph_badge(crate::shell::atoms::glyphs::Glyph::Failed, crate::shell::atoms::glyphs::Glyph::Failed.label(), format!("{trace_key}-failed"), theme, cx)
         });
         // Its run folded to one line over the answer (Stop on it while it works, unless a task
         // card in the channel already has it); its commits as checkpoint rows under it.
@@ -3820,7 +3820,7 @@ impl Shell {
         let row = if you {
             let sent = post.lead.as_ref().map(|lead| {
                 let lead = company.profile(lead).map(|fox| fox.name.clone()).unwrap_or_else(|| lead.clone());
-                format!("{lead} will hand this out")
+                t!("ch.hands_out", name = lead).into_owned()
             });
             let sent = sent.or_else(|| {
                 post.to_all.then(|| {
@@ -3831,8 +3831,8 @@ impl Shell {
                         .unwrap_or_default();
                     answering.extend(self.ch.reading.iter().filter(|item| item.thread == post.id).map(|item| item.worker.as_str()));
                     match answering.len() {
-                        0 => format!("Sent to {}", and_list(&names)),
-                        n => format!("Sent to {} · {n} answering", and_list(&names)),
+                        0 => t!("ch.sent_to", names = and_list(&names)).into_owned(),
+                        n => t!("ch.sent_to_n", names = and_list(&names), n = n).into_owned(),
                     }
                 })
             });
@@ -3887,7 +3887,7 @@ impl Shell {
                                 .when(!you, |this| {
                                     this.child(div().text_xs().px_1().rounded_sm().border_1().border_color(theme.border).text_color(theme.muted_foreground).child("AI"))
                                 })
-                                .children(session.map(|n| div().text_xs().font_features(crate::tokens::fonts::numeric()).text_color(theme.muted_foreground).child(format!("session {n}"))))
+                                .children(session.map(|n| div().text_xs().font_features(crate::tokens::fonts::numeric()).text_color(theme.muted_foreground).child(t!("ch.session_n", n = n).into_owned())))
                                 .child(div().text_xs().font_features(crate::tokens::fonts::numeric()).text_color(theme.muted_foreground).child(clock(when)))
                                 .children(pill)
                                 .children(failed),
@@ -3903,12 +3903,12 @@ impl Shell {
                         // Named nobody: it went to the lead (see `channel::lead`).
                         .when_some(post.lead.as_ref(), |this, lead| {
                             let lead = company.profile(lead).map(|fox| fox.name.clone()).unwrap_or_else(|| lead.clone());
-                            this.child(probed(format!("ch-lead-{ix}"), relay_line(&self.ch.select, &format!("lead-{}", post.id), format!("{lead} will hand this out"), arrived, theme, cx)))
+                            this.child(probed(format!("ch-lead-{ix}"), relay_line(&self.ch.select, &format!("lead-{}", post.id), t!("ch.hands_out", name = lead).into_owned(), arrived, theme, cx)))
                         })
                         // Named nobody: it went to every bot in the channel.
                         .when(post.to_all, |this| {
                             let names: Vec<String> = post.mentions.iter().map(|id| company.profile(id).map(|fox| fox.name.clone()).unwrap_or_else(|| id.clone())).collect();
-                            this.child(probed(format!("ch-all-{ix}"), relay_line(&self.ch.select, &format!("sent-{}", post.id), format!("Sent to {}", and_list(&names)), arrived, theme, cx)))
+                            this.child(probed(format!("ch-all-{ix}"), relay_line(&self.ch.select, &format!("sent-{}", post.id), t!("ch.sent_to", names = and_list(&names)).into_owned(), arrived, theme, cx)))
                         })
                         .children(copy)
                         .children(footer),
@@ -3942,7 +3942,7 @@ impl Shell {
         let now = loomfox_core::time::now_secs();
         let who = match row.fox.as_deref() {
             Some(fox) => company.profile(fox).map(|profile| profile.name.clone()).unwrap_or_else(|| fox.to_string()),
-            None => "no bot yet".into(),
+            None => t!("ch.no_bot_yet").to_string(),
         };
         let started = self.ch.data.as_ref().and_then(|data| data.started.get(id)).map(|at| loomfox_core::time::ago(*at, now));
         // Started only while it is on: not once it is in review or done.
@@ -3962,7 +3962,7 @@ impl Shell {
             });
         let small = |text: String| div().flex_1().min_w_0().truncate().text_xs().font_features(crate::tokens::fonts::numeric()).text_color(theme.muted_foreground).child(text);
         let live = run.map(|run| {
-            let mut words = format!("Working for {}", crate::shell::templates::companies::elapsed(run.turn_started(), now));
+            let mut words = t!("ch.working_for", time = crate::shell::templates::companies::elapsed(run.turn_started(), now)).into_owned();
             if let Some(detail) = run.detail.as_deref().map(str::trim).filter(|detail| !detail.is_empty()) {
                 words.push_str(&format!(" · {detail}"));
             }
@@ -3975,7 +3975,7 @@ impl Shell {
                 .child(small(words))
                 .child(probed(
                     format!("ch-task-stop-{key}"),
-                    Button::new(SharedString::from(format!("ch-task-stop-{key}")), "Stop")
+                    Button::new(SharedString::from(format!("ch-task-stop-{key}")), t!("ch.stop").to_string())
                         .variant(ButtonVariant::Outline)
                         .size(ButtonSize::Xs)
                         .rounded_full()
@@ -3992,7 +3992,7 @@ impl Shell {
             let open = id.to_string();
             probed(
                 format!("ch-task-diff-{key}"),
-                Button::new(SharedString::from(format!("ch-task-diff-{key}")), "Diff")
+                Button::new(SharedString::from(format!("ch-task-diff-{key}")), t!("ch.diff").to_string())
                     .variant(ButtonVariant::Outline)
                     .size(ButtonSize::Xs)
                     .rounded_full()
@@ -4029,7 +4029,7 @@ impl Shell {
             .child(task_badge(company, task, format!("ch-task-{key}"), theme, cx))
             .child(probed(
                 format!("ch-task-open-{key}"),
-                Button::new(SharedString::from(format!("ch-task-open-{key}")), if review { "Review" } else { "Open task" })
+                Button::new(SharedString::from(format!("ch-task-open-{key}")), if review { t!("ch.review").to_string() } else { t!("ch.open_task").to_string() })
                     .variant(ButtonVariant::Outline)
                     .size(ButtonSize::Xs)
                     .rounded_full()
@@ -4045,7 +4045,7 @@ impl Shell {
                 .items_center()
                 .gap_2()
                 .child(chat::round_mark("×", brand::failed()))
-                .child(small(if why.is_empty() { "Failed".to_string() } else { why.clone() }))
+                .child(small(if why.is_empty() { crate::shell::atoms::glyphs::Glyph::Failed.label().to_string() } else { why.clone() }))
         });
         let under = live.or(failed);
         let tone = if broke.is_some() { CardTone::Failed } else { CardTone::Plain };
@@ -4113,7 +4113,7 @@ impl Shell {
         buttons.push(
             probed(
                 format!("ch-ask-reply-{ix}"),
-                Button::new(SharedString::from(format!("ch-ask-reply-{ix}")), "Reply…")
+                Button::new(SharedString::from(format!("ch-ask-reply-{ix}")), t!("ch.reply_dots").to_string())
                     .variant(ButtonVariant::Ghost)
                     .size(ButtonSize::Xs)
                     .rounded_full()
@@ -4128,7 +4128,7 @@ impl Shell {
             )
             .into_any_element(),
         );
-        let waits = task.map(|task| format!("{task} is waiting on this"));
+        let waits = task.map(|task| t!("ch.waiting_on", task = task).into_owned());
         // One card: the choices to answer in place, Reply… for anything else, and the Needs you
         // pill (it waits there too).
         Some(probed(
@@ -4188,7 +4188,7 @@ impl Shell {
         new_line(first, &mut rows);
         rows.push(self.post_row(company, first, 10_000, false, &owners, None, theme, cx));
         if !replies.is_empty() {
-            rows.push(day_divider(&if replies.len() == 1 { "1 reply".to_string() } else { format!("{} replies", replies.len()) }, theme));
+            rows.push(day_divider(&if replies.len() == 1 { t!("ch.reply_one").to_string() } else { t!("ch.replies", n = replies.len()).into_owned() }, theme));
         }
         for (n, reply) in replies.iter().enumerate() {
             new_line(reply, &mut rows);
@@ -4223,7 +4223,7 @@ impl Shell {
                             .flex()
                             .items_baseline()
                             .gap_2()
-                            .child(div().font_weight(FontWeight::SEMIBOLD).child("Thread"))
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child(t!("ch.thread").to_string()))
                             .child(div().text_xs().text_color(theme.muted_foreground).child(format!("# {}", item.name))),
                     )
                     .child(probed(
@@ -4266,7 +4266,7 @@ impl Shell {
                     .flex_col()
                     .gap_2()
                     .children(self.heads_up(true, theme))
-                    .child(self.channel_composer(company, true, "Reply in the thread", theme, cx)),
+                    .child(self.channel_composer(company, true, &t!("ch.ph_reply"), theme, cx)),
             )
             // Last, so the header and stream don't cover the left-edge handle: drag to widen, double click for the default.
             .child(
@@ -4346,10 +4346,10 @@ impl Shell {
                     .w(px(420.0))
                     .max_w_full()
                     .when(rows.is_empty(), |this| {
-                        this.child(div().px_2().py_1().text_sm().text_color(theme.muted_foreground).child("No skill by that name"))
+                        this.child(div().px_2().py_1().text_sm().text_color(theme.muted_foreground).child(t!("ch.no_skill_name").to_string()))
                     })
                     .children(rows)
-                    .child(div().px_2().pt_1().text_xs().text_color(theme.muted_foreground).child(format!("Skills in {shown} · runs with your agent"))),
+                    .child(div().px_2().pt_1().text_xs().text_color(theme.muted_foreground).child(t!("ch.skills_in", place = shown).into_owned())),
             )
             .into_any_element()
         })
@@ -4434,12 +4434,12 @@ impl Shell {
                     Pick::Channel => (
                         div().size(px(24.0)).flex().items_center().justify_center().rounded(px(6.0)).bg(theme.accent).text_xs().text_color(theme.muted_foreground).child("@").into_any_element(),
                         "@channel".into(),
-                        format!("everyone in #{channel_name}"),
+                        t!("ch.everyone_in", name = channel_name).into_owned(),
                         None,
                     ),
                     Pick::Hire => (
                         div().size(px(24.0)).flex().items_center().justify_center().rounded(px(6.0)).bg(brand::fox_orange().opacity(0.1)).text_color(brand::apricot()).child("+").into_any_element(),
-                        "Hire someone for this…".into(),
+                        t!("ch.hire_someone").to_string(),
                         String::new(),
                         None,
                     ),
@@ -4468,11 +4468,11 @@ impl Shell {
                 ));
             }
             let what = match choices.get(current) {
-                Some(Pick::Bot { name, .. }) if notes => format!("{name} gets your note as a message"),
-                Some(Pick::Bot { name, .. }) => format!("{name} starts on it"),
-                Some(Pick::Channel) => "every member gets it as a message".into(),
-                Some(Pick::Hire) => "opens Hire a bot".into(),
-                None => "no bot by that name".into(),
+                Some(Pick::Bot { name, .. }) if notes => t!("ch.pick_note", name = name).into_owned(),
+                Some(Pick::Bot { name, .. }) => t!("ch.pick_starts", name = name).into_owned(),
+                Some(Pick::Channel) => t!("ch.pick_channel").to_string(),
+                Some(Pick::Hire) => t!("ch.pick_hire").to_string(),
+                None => t!("ch.pick_none").to_string(),
             };
             div()
                 .w(px(420.0))
@@ -4494,7 +4494,7 @@ impl Shell {
                         .border_color(theme.border)
                         .text_xs()
                         .text_color(theme.muted_foreground)
-                        .child(format!("↑↓ to pick · ↵ to mention · {what}")),
+                        .child(t!("ch.pick_keys", what = what).into_owned()),
                 )
         });
         let slash = picker
@@ -4705,14 +4705,14 @@ pub(in crate::shell) fn answers_line(company: &CompanyView, answers: &Answers) -
         Answers::Bots(ids) => {
             let names: Vec<String> = ids.iter().map(|id| company.profile(id).map(|fox| fox.name.clone()).unwrap_or_else(|| id.clone())).collect();
             let who = match names.as_slice() {
-                [one] => return format!("{one} answers"),
-                [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+                [one] => return t!("ch.answers_one", name = one).into_owned(),
+                [rest @ .., last] => t!("common.and_list", rest = rest.join(", "), last = last).into_owned(),
                 [] => String::new(),
             };
-            format!("{who} answer")
+            t!("ch.answers_many", names = who).into_owned()
         },
-        Answers::Members => "The channel's bots get it".into(),
-        Answers::Nobody => "Nobody answers this: @-mention a bot".into(),
+        Answers::Members => t!("ch.answers_members").to_string(),
+        Answers::Nobody => t!("ch.answers_nobody").to_string(),
     }
 }
 
@@ -4737,9 +4737,9 @@ pub(in crate::shell) fn answers_line_in(company: &CompanyView, channel: &str, an
     match waiting.as_slice() {
         [] => line,
         // Everyone who answers waits: the names are in the line already.
-        all if all.len() > 1 && all.len() == ids.len() => format!("{line} · all are waiting for folder access"),
-        [one] => format!("{line} · {one} is waiting for folder access"),
-        [rest @ .., last] => format!("{line} · {} and {last} are waiting for folder access", rest.join(", ")),
+        all if all.len() > 1 && all.len() == ids.len() => t!("ch.wait_all", line = line).into_owned(),
+        [one] => t!("ch.wait_one", line = line, name = one).into_owned(),
+        [rest @ .., last] => t!("ch.wait_many", line = line, names = t!("common.and_list", rest = rest.join(", "), last = last)).into_owned(),
     }
 }
 
@@ -4748,7 +4748,7 @@ pub(in crate::shell) fn answers_line_in(company: &CompanyView, channel: &str, an
 /// is refused.
 pub(in crate::shell) fn slash_command<'a>(text: &'a str, skills: &[(String, String)]) -> Option<Result<&'a str, String>> {
     let (name, _) = loomfox_core::notes_skill::parse(text)?;
-    Some(if skills.iter().any(|(skill, _)| skill == name) { Ok(name) } else { Err(format!("No skill named /{name}")) })
+    Some(if skills.iter().any(|(skill, _)| skill == name) { Ok(name) } else { Err(t!("ch.no_skill", name = name).into_owned()) })
 }
 
 /// What New channel will name the channel, as typed so far.
@@ -4768,7 +4768,7 @@ fn and_list(names: &[String]) -> String {
     match names {
         [] => String::new(),
         [one] => one.clone(),
-        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+        [rest @ .., last] => t!("common.and_list", rest = rest.join(", "), last = last).into_owned(),
     }
 }
 

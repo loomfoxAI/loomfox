@@ -9,8 +9,9 @@
 //! does it need you, and is something running.
 //!
 //! A turn that ended without `loomfox done` is [`TaskState::StoppedNoReport`], not still in
-//! progress; a program that is gone without saying so (a crash, a kill, the app or host
-//! restarting) is [`TaskState::Interrupted`]; working evidence older than [`STALE_AFTER`] says
+//! progress; a program that is gone without saying so (a crash, a kill, the app restarting) is
+//! [`TaskState::Interrupted`]; one that went with the session host waits in its place to resume
+//! when opened, so it is [`TaskState::Idle`]; working evidence older than [`STALE_AFTER`] says
 //! only when it last heard ("No update in 1h"), never that it still works.
 //!
 //! A session you ended on purpose (closed its tab, or dismissed it) is no longer linked to its
@@ -520,6 +521,12 @@ pub fn of_session(facts: &SessionFacts, app_started: u64, now: u64) -> TaskState
     session_state(facts, app_started, now)
 }
 
+/// A session that went with the host comes back in its place unless you closed it or its
+/// folder is gone.
+fn waits_to_resume(session: &Session) -> bool {
+    !session.closed && session.worktree.as_deref().is_none_or(std::path::Path::is_dir)
+}
+
 fn session_state(facts: &SessionFacts, app_started: u64, now: u64) -> TaskState {
     let session = facts.session;
     let liveness = facts.liveness_at(now);
@@ -535,6 +542,11 @@ fn session_state(facts: &SessionFacts, app_started: u64, now: u64) -> TaskState 
     // A program that ended with its turn over: a worker run that never ran `loomfox done`
     // stopped without reporting; any other session (yours, a bot's with no task) is done.
     let ended_quietly = || if worker_run(session) { TaskState::StoppedNoReport { since, last_message: detail.clone() } } else { TaskState::Done };
+    // Gone with the session host, its tab kept and its folder there: it waits in its place,
+    // idle, and resumes its conversation when opened (or when its bot gets mail).
+    if session.exited && session.exit_how.as_deref() == Some("host_lost") && waits_to_resume(session) {
+        return TaskState::Idle;
+    }
     if session.exited {
         return match session.exit_code {
             Some(0) => ended_quietly(),
@@ -727,7 +739,7 @@ mod tests {
             check("program exits non-zero", worker, crashed, &[], false, Liveness::Gone, failed);
             let mut lost = working.clone();
             lost.push(exit(None, "host_lost", 50));
-            check("host lost", worker, lost, &[], false, Liveness::Gone, TaskState::Interrupted { since: NOW - 50 });
+            check("host lost: waits to resume", worker, lost, &[], false, Liveness::Gone, TaskState::Idle);
             let trust = vec![status("needs_you", "Claude Code asks you to trust this folder once", 590)];
             let asked = TaskState::NeedsYou { question: "Claude Code asks you to trust this folder once".into(), since: NOW - 590 };
             check("trust prompt before any hook", worker, trust.clone(), &[], false, alive, asked);
@@ -1148,19 +1160,28 @@ mod tests {
         assert_eq!(of_session(&facts(&early, Liveness::Gone), 0, past).kind(), Kind::Interrupted);
     }
 
-    /// A real host loss (the app reinstalled mid-turn): the exit line says host_lost, and the run
-    /// is interrupted, however young.
+    /// A real host loss (the app reinstalled mid-turn): the exit line says host_lost, and the
+    /// session waits in its place to resume, however young: idle. Its folder gone, it can't come
+    /// back: interrupted.
     #[test]
-    fn a_real_host_loss_is_interrupted() {
+    fn a_real_host_loss_waits_to_resume() {
         let lost = OPN2_LOG.lines().take(4).map(|line| format!("{line}\n")).collect::<String>()
             + "{\"ts\":\"2026-12-12T23:40:52Z\",\"event\":\"exit\",\"code\":null,\"how\":\"host_lost\"}\n";
         let (_dir, session) = read_log(&lost);
         assert!(session.exited);
         assert_eq!(session.exit_how.as_deref(), Some("host_lost"));
+        let mut gone = session.clone();
+        gone.worktree = Some(_dir.path().join("removed"));
+        let mut waiting = session.clone();
+        waiting.worktree = Some(_dir.path().to_path_buf());
         for at in [session.started + 6, session.last + HOUR] {
             for liveness in [Liveness::Gone, Liveness::Unknown] {
-                assert_eq!(of_session(&facts(&session, liveness), 0, at), TaskState::Interrupted { since: session.last }, "{liveness:?} at {at}");
+                assert_eq!(of_session(&facts(&waiting, liveness), 0, at), TaskState::Idle, "{liveness:?} at {at}");
+                assert_eq!(of_session(&facts(&gone, liveness), 0, at), TaskState::Interrupted { since: session.last }, "{liveness:?} at {at}");
             }
         }
+        let mut closed = waiting.clone();
+        closed.closed = true;
+        assert_ne!(of_session(&facts(&closed, Liveness::Gone), 0, session.last), TaskState::Idle, "closed: it doesn't come back");
     }
 }
