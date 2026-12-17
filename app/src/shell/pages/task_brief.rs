@@ -58,7 +58,7 @@ fn day_only(secs: u64, now: u64) -> String {
     let words = clock(secs, now);
     match words.rsplit_once(' ') {
         Some((day, _)) if day.contains(' ') => day.to_string(),
-        _ => "today".into(),
+        _ => t!("time.today").into_owned(),
     }
 }
 
@@ -241,7 +241,7 @@ impl Shell {
         match status {
             TaskStatus::Review => Some(probed(
                 "tp-approve",
-                Button::new("tp-approve", "Approve & mark done")
+                Button::new("tp-approve", t!("brief.approve_done"))
                     .size(ButtonSize::Sm)
                     .rounded_full()
                     .height(px(30.0))
@@ -251,7 +251,7 @@ impl Shell {
             )),
             TaskStatus::Done => Some(probed(
                 "tp-reopen",
-                Button::new("tp-reopen", "Reopen")
+                Button::new("tp-reopen", t!("brief.reopen"))
                     .variant(ButtonVariant::Ghost)
                     .size(ButtonSize::Sm)
                     .rounded_full()
@@ -339,14 +339,14 @@ impl Shell {
         let asked_at = created.and_then(|event| loomfox_core::time::parse_rfc3339(&event.ts)).or_else(|| loomfox_core::time::parse_rfc3339(&task.created));
         let asked = match (created.map(|event| event.by.as_str()), asked_at) {
             (Some(by), Some(at)) => {
-                let who = if by == GOD { "you".to_string() } else { company.profile(by).map(|fox| fox.name.clone()).unwrap_or_else(|| by.to_string()) };
-                Some(format!("Asked by {who} · {}", day_only(at, now)))
+                let who = if by == GOD { t!("tasks.you_lower").into_owned() } else { company.profile(by).map(|fox| fox.name.clone()).unwrap_or_else(|| by.to_string()) };
+                Some(t!("brief.asked_by", who = who, day = day_only(at, now)).into_owned())
             },
-            (None, Some(at)) => Some(format!("Asked {}", day_only(at, now))),
+            (None, Some(at)) => Some(t!("brief.asked", day = day_only(at, now)).into_owned()),
             _ => None,
         };
         let project = company.projects.iter().find(|project| project.id == data.project_id).map(|project| project.name.clone());
-        let goal = task.goal.and_then(|n| company.home.goals.iter().find(|goal| goal.n == n)).map(|goal| format!("Goal: {}", goal.title));
+        let goal = task.goal.and_then(|n| company.home.goals.iter().find(|goal| goal.n == n)).map(|goal| t!("brief.goal", goal = goal.title).into_owned());
         let mut parts: Vec<AnyElement> = Vec::new();
         parts.push(div().flex_none().child(state_badge(state, "tp-meta-state", theme, cx)).into_any_element());
         let mut first = true;
@@ -374,7 +374,7 @@ impl Shell {
     /// and Jump to chat, which goes down to its live turn.
     fn live_line(&self, company: &CompanyView, data: &TaskPageData, run: Option<&RunView>, now: u64, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let run = run.filter(|run| run.reachable && matches!(run.state, TaskState::Working { .. }))?;
-        let name = run.fox.as_deref().map(|fox| company.profile(fox).map(|fox| fox.name.clone()).unwrap_or_else(|| fox.to_string())).unwrap_or_else(|| "Its bot".into());
+        let name = run.fox.as_deref().map(|fox| company.profile(fox).map(|fox| fox.name.clone()).unwrap_or_else(|| fox.to_string())).unwrap_or_else(|| t!("brief.its_bot").into_owned());
         let since = run.session.turn_started.unwrap_or(run.started);
         let elapsed = crate::shell::organisms::ai::task_sessions::short_elapsed(now.saturating_sub(since));
         let (step, of) = self.live_step(company, data, &run.file);
@@ -399,12 +399,12 @@ impl Shell {
                 .border_color(gpui::rgba(0xF5B83D47))
                 .bg(gpui::rgb(0x120F08))
                 .child(crate::shell::molecules::chat::spin("tp-live-spin", theme, cx))
-                .child(div().flex_none().whitespace_nowrap().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(brand::working()).child(format!("{name} is working · {elapsed}")))
+                .child(div().flex_none().whitespace_nowrap().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(brand::working()).child(t!("brief.is_working", name = name, elapsed = elapsed)))
                 .children(doing.map(|doing| div().min_w_0().truncate().text_size(px(13.0)).text_color(gpui::rgb(0xAAA9AD)).child(doing)))
                 .child(div().flex_1())
                 .child(probed(
                     "tp-jump-chat",
-                    Button::new("tp-jump-chat", "Jump to chat").variant(ButtonVariant::Outline).size(ButtonSize::Xs).rounded_full().on_click(cx.listener(|this, _, _, cx| this.jump_to_chat(cx))),
+                    Button::new("tp-jump-chat", t!("brief.jump_chat")).variant(ButtonVariant::Outline).size(ButtonSize::Xs).rounded_full().on_click(cx.listener(|this, _, _, cx| this.jump_to_chat(cx))),
                 )),
         ))
     }
@@ -462,8 +462,8 @@ impl Shell {
             ));
         }
         if let Some(branch) = task.branch.as_ref().filter(|_| task.started()) {
-            let base = task.base.clone().unwrap_or_else(|| "its base".into());
-            let ahead = data.ahead.map(|n| format!("{} · ahead of {base}", crate::shell::templates::companies::plural(n, "commit", "commits")));
+            let base = task.base.clone().unwrap_or_else(|| t!("brief.its_base").into_owned());
+            let ahead = data.ahead.map(|n| t!("brief.ahead", commits = crate::i18n::count(n, "brief.commits"), base = base).into_owned());
             rows.push(probed(
                 "tp-dv-branch",
                 row("tp-dv-branch", GIT_BRANCH)
@@ -489,7 +489,7 @@ impl Shell {
         }
         if files.len() > FILES_SHOWN {
             let more = files.len() - FILES_SHOWN;
-            rows.push(row("tp-dv-more", FILE).text_color(gpui::rgb(0x8E8D91)).font_weight(FontWeight::NORMAL).child(crate::shell::templates::companies::plural(more, "more file", "more files")).into_any_element());
+            rows.push(row("tp-dv-more", FILE).text_color(gpui::rgb(0x8E8D91)).font_weight(FontWeight::NORMAL).child(crate::i18n::count(more, "brief.more_files")).into_any_element());
         }
         let rows = (!rows.is_empty()).then(|| {
             let count = rows.len();
@@ -522,20 +522,23 @@ impl Shell {
                 .text_color(gpui::rgb(0x8E8D91))
                 .children(face)
                 .children(name.clone().map(|name| div().flex_none().font_weight(FontWeight::SEMIBOLD).text_color(gpui::rgb(0xF6F5F4)).child(name)))
-                .child(div().min_w_0().truncate().child(if name.is_some() { "sent this for your review" } else { "Sent for your review" }))
+                .child(div().min_w_0().truncate().child(if name.is_some() { t!("brief.sent_review_lower") } else { t!("brief.sent_review") }))
                 .child(div().flex_1())
                 .children(when.map(|when| div().flex_none().font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).text_size(px(11.5)).child(when)))
         };
         let title = report.title.clone().unwrap_or_else(|| format!("{id}: {}", task.title));
         let footer = (task.status == TaskStatus::Done).then(|| {
             let (who, at) = match done {
-                Some(event) if event.by == GOD => ("Approved by you".to_string(), loomfox_core::time::parse_rfc3339(&event.ts)),
-                Some(event) => (format!("Marked done by {}", company.profile(&event.by).map(|fox| fox.name.clone()).unwrap_or_else(|| event.by.clone())), loomfox_core::time::parse_rfc3339(&event.ts)),
-                None => ("Marked done".to_string(), None),
+                Some(event) if event.by == GOD => (t!("brief.approved_by_you").into_owned(), loomfox_core::time::parse_rfc3339(&event.ts)),
+                Some(event) => (
+                    t!("brief.done_by", who = company.profile(&event.by).map(|fox| fox.name.clone()).unwrap_or_else(|| event.by.clone())).into_owned(),
+                    loomfox_core::time::parse_rfc3339(&event.ts),
+                ),
+                None => (t!("brief.marked_done").into_owned(), None),
             };
             let tail = match at {
-                Some(at) => format!("· {} · {id} marked done", clock(at, now)),
-                None => format!("· {id} marked done"),
+                Some(at) => t!("brief.tail_at", at = clock(at, now), id = id).into_owned(),
+                None => t!("brief.tail", id = id).into_owned(),
             };
             probed(
                 "tp-dv-approved",
@@ -608,13 +611,13 @@ impl Shell {
                         parts.extend(self.session_end_row(shown, session, theme, cx));
                     },
                     None => {
-                        parts.push(quiet("Loading the session…", theme));
+                        parts.push(quiet(&t!("brief.loading_session"), theme));
                         parts.extend(mail_alone(self, cx));
                     },
                 }
             },
             (Some(_), None) => {
-                parts.push(quiet("This session isn’t on the task any more.", theme));
+                parts.push(quiet(&t!("brief.session_gone"), theme));
                 parts.extend(mail_alone(self, cx));
             },
             (None, _) => {
@@ -656,7 +659,7 @@ impl Shell {
                 .text_color(gpui::rgb(0x8E8D91))
                 .child(fox_avatar(&name, profile.and_then(|fox| fox.portrait.as_ref()), 16.0))
                 .child(div().flex_none().font_weight(FontWeight::MEDIUM).text_color(gpui::rgb(0xCFCFD2)).child(name))
-                .child(div().min_w_0().truncate().child(format!("picked up {id} · {}", day_time(started, now)))),
+                .child(div().min_w_0().truncate().child(t!("brief.picked_up", id = id, at = day_time(started, now)))),
         ))
     }
 
@@ -671,7 +674,7 @@ impl Shell {
         let id = task.id.clone().unwrap_or_else(|| format!("#{}", task.key));
         Some(probed(
             "tp-approved-row",
-            div().text_size(px(12.5)).text_color(gpui::rgb(0x8E8D91)).child(format!("You approved {id} · {}", clock(at, now))),
+            div().text_size(px(12.5)).text_color(gpui::rgb(0x8E8D91)).child(t!("brief.you_approved", id = id, at = clock(at, now))),
         ))
     }
 }

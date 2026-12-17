@@ -601,13 +601,14 @@ pub enum TasksGroup {
 impl TasksGroup {
     pub const ALL: [TasksGroup; 4] = [Self::Status, Self::Bot, Self::Project, Self::Goal];
 
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Status => "Status",
-            Self::Bot => "Bot",
-            Self::Project => "Project",
-            Self::Goal => "Goal",
-        }
+    pub fn label(self) -> String {
+        let key = match self {
+            Self::Status => "tasks.status",
+            Self::Bot => "tasks.bot",
+            Self::Project => "appr.project",
+            Self::Goal => "tasks.goal",
+        };
+        t!(key).into_owned()
     }
 }
 

@@ -111,7 +111,7 @@ pub(in crate::shell) fn state_line(
                 .text_size(px(12.5))
                 .truncate()
                 .text_color(if colored { state_color(state, theme) } else { theme.muted_foreground })
-                .child(text.unwrap_or(face.label)),
+                .child(text.unwrap_or_else(|| crate::i18n::state_line(state, now))),
         )
         .into_any_element()
 }
