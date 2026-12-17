@@ -93,7 +93,7 @@ impl Shell {
             .map(|stop| {
                 probed(
                     format!("{key}-stop"),
-                    ai::pill(format!("{key}-stop"), "Stop", false, true).on_click(cx.listener(move |this, _, _, cx| {
+                    ai::pill(format!("{key}-stop"), t!("ch.stop").to_string(), false, true).on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         this.co.stop = Some(stop.clone());
                         cx.notify();
@@ -114,7 +114,7 @@ impl Shell {
         let working = run.live && matches!(run.turn(), Turn::Working { .. });
         let Some(worktree) = run.session.as_ref().and_then(|session| session.worktree.clone()).filter(|_| !working) else { return Vec::new() };
         let Some(fox) = run.worker.clone() else { return Vec::new() };
-        let at = RestoreAt { events: self.ch.restores.clone(), task: None, title: format!("#{channel}"), folder: format!("{place}'s folder") };
+        let at = RestoreAt { events: self.ch.restores.clone(), task: None, title: format!("#{channel}"), folder: t!("ch.folder_of", place = place).into_owned() };
         model::checkpoints(trace.items.iter())
             .into_iter()
             .flat_map(|(sha, subject)| self.checkpoint_rows(company, &at, &fox, &worktree, &sha, &subject, &format!("{key}-c{sha}"), cx))
@@ -144,7 +144,7 @@ impl Shell {
                 Suggestion::Start { id, fox } => {
                     let who = company.profile(&fox).map(|profile| profile.name.clone()).unwrap_or_else(|| fox.clone());
                     let (channel, root, text) = (channel.to_string(), root.to_string(), format!("@{who} start {id}"));
-                    ai::pill(name.clone(), format!("Start {id} with {who}"), false, false).on_click(cx.listener(move |this, _, _, cx| {
+                    ai::pill(name.clone(), t!("ch.start_with", id = id, who = who).into_owned(), false, false).on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         this.post_text(channel.clone(), text.clone(), Some(root.clone()), None, cx);
                     }))
@@ -152,7 +152,7 @@ impl Shell {
                 Suggestion::MakeTask { post } => {
                     let found = replies.iter().find(|reply| reply.id == post).map(|reply| (*reply).clone());
                     let channel = channel.to_string();
-                    ai::pill(name.clone(), "Make this a task", false, false).on_click(cx.listener(move |this, _, _, cx| {
+                    ai::pill(name.clone(), t!("ch.make_task_pill").to_string(), false, false).on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         if let Some(post) = &found {
                             this.task_from_answer(&channel, post, cx);
