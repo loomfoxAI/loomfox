@@ -90,12 +90,9 @@ impl Flow {
         }
     }
 
-    /// Its word: the task-state token's ("Queued", "Working", "Needs you").
-    pub(in crate::shell) fn label(self) -> &'static str {
-        match self {
-            Flow::Held(badge) => badge.word(),
-            other => other.glyph().word(),
-        }
+    /// Its word in the app's language: its shape's ("Queued", "Working", "Needs you").
+    pub(in crate::shell) fn label(self) -> SharedString {
+        self.glyph().label()
     }
 
     /// Its colour in the bar: its shape's. The quiet groups share the grey, each a shade
@@ -111,9 +108,9 @@ impl Flow {
     /// "3 queued", "2 need you", "1 waiting": lower case, as it runs on in a line.
     pub(in crate::shell) fn counted(self, n: usize) -> String {
         match self {
-            Flow::Held(badge) => badge.counted(n),
-            Flow::Waiting => format!("{n} waiting"),
-            other => format!("{n} {}", other.label().to_lowercase()),
+            Flow::Held(loomfox_core::task_state::Badge::NeedsYou) if n != 1 => t!("home.need_you_n", count = n).into_owned(),
+            Flow::Waiting => t!("home.waiting_n", count = n).into_owned(),
+            other => t!("home.flow_n", count = n, word = other.label().to_lowercase()).into_owned(),
         }
     }
 
@@ -269,8 +266,8 @@ pub(in crate::shell) fn waits_on(company: &CompanyView, task: &TaskRow, run: Opt
         let now = loomfox_core::time::now_secs();
         return Some(match &run.state {
             loomfox_core::task_state::TaskState::NeedsYou { question, .. } if !question.is_empty() => question.clone(),
-            loomfox_core::task_state::TaskState::NeedsYou { .. } => "asking you something".into(),
-            state => state.face(now).label,
+            loomfox_core::task_state::TaskState::NeedsYou { .. } => t!("home.asking_you").into_owned(),
+            state => crate::i18n::state_line(state, now),
         });
     }
     let holds = holds(company, task, None);
@@ -278,10 +275,12 @@ pub(in crate::shell) fn waits_on(company: &CompanyView, task: &TaskRow, run: Opt
         if !blocked.reason.is_empty() {
             return Some(blocked.reason.clone());
         }
-        let who = if loomfox_core::task_state::by_you(&blocked.by) { "you" } else { blocked.by.as_str() };
-        return Some(format!("waiting on {who}"));
+        if loomfox_core::task_state::by_you(&blocked.by) {
+            return Some(t!("home.waiting_on_you").into_owned());
+        }
+        return Some(t!("home.waiting_on", who = blocked.by).into_owned());
     }
-    (!holds.open_deps.is_empty()).then(|| format!("waiting on {}", holds.open_deps.join(", ")))
+    (!holds.open_deps.is_empty()).then(|| t!("home.waiting_on", who = holds.open_deps.join(", ")).into_owned())
 }
 
 /// The local clock's offset from UTC, in seconds.
@@ -299,18 +298,25 @@ pub(in crate::shell) fn day_word_at(secs: u64, now: u64, offset: i64) -> String 
     let day = |at: u64| (at as i64 + offset).div_euclid(86_400);
     let (then, today) = (day(secs), day(now));
     match then - today {
-        0 => "today".into(),
-        1 => "tomorrow".into(),
-        -1 => "yesterday".into(),
-        2..=6 => ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][then.rem_euclid(7) as usize].into(),
+        0 => t!("time.today").into_owned(),
+        1 => t!("time.tomorrow").into_owned(),
+        -1 => t!("time.yesterday_lower").into_owned(),
+        2..=6 => {
+            // Day 0 of the Unix epoch was a Thursday.
+            let key = format!("time.weekday_{}", then.rem_euclid(7));
+            t!(&key).into_owned()
+        },
         _ => {
             let (date, _) = loomfox_core::time::civil((then * 86_400).max(0) as u64);
-            let month: usize = date[5..7].parse().unwrap_or(1);
-            let names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-            format!("{} {}", names[month.clamp(1, 12) - 1], date[8..10].trim_start_matches('0'))
+            let month: usize = date[5..7].parse::<usize>().unwrap_or(1).clamp(1, 12);
+            let key = format!("time.month_{month}");
+            t!("time.month_day", month = t!(&key), day = date[8..10].trim_start_matches('0')).into_owned()
         },
     }
 }
+
+/// Where an activity line's task id goes, while the line is cut around it.
+const TASK_MARK: &str = "\u{1}";
 
 /// "Sam started ALX-4", as parts: plain text, then the task's id in the mono face, then the rest.
 pub(in crate::shell) fn event_words(event: &Event, name_of: &dyn Fn(&str) -> String) -> (String, Option<String>, String) {
@@ -319,53 +325,58 @@ pub(in crate::shell) fn event_words(event: &Event, name_of: &dyn Fn(&str) -> Str
     let worker = fox.clone().unwrap_or_else(|| by.clone());
     let task = event.task.clone().or_else(|| event.title.clone());
     let detail = event.detail.clone().unwrap_or_default();
+    // A verb's line has the task's id in it as %{task}, cut there into the words before and
+    // after it: Korean puts the verb after the id ("Sam · ALX-4 시작").
+    let around = |verb: &str, task: Option<String>, extra: &str| {
+        let key = format!("act.{verb}");
+        let line = t!(&key, by = by, worker = worker, detail = detail, extra = extra, task = TASK_MARK).into_owned();
+        let (pre, post) = line.split_once(TASK_MARK).unwrap_or((line.as_str(), ""));
+        (pre.to_string(), task, post.to_string())
+    };
+    let whole = |verb: &str, extra: &str| {
+        let key = format!("act.{verb}");
+        (t!(&key, by = by, worker = worker, detail = detail, extra = extra).into_owned(), None, String::new())
+    };
     match event.verb.as_str() {
-        verb::CREATED => (format!("{by} added "), task, String::new()),
-        verb::STARTED => (format!("{worker} started "), task, String::new()),
-        verb::REVIEW => (format!("{worker} sent "), task, " for your review".into()),
-        verb::DONE => (String::new(), task, " is done".into()),
-        verb::DISCARDED => (format!("{by} discarded "), task, String::new()),
-        verb::TODO => (String::new(), task, " went back to To do".into()),
-        verb::ASSIGNED => match fox {
-            Some(fox) => (String::new(), task, format!(" went to {fox}")),
-            None => (String::new(), task, " has no one on it now".into()),
+        verb::CREATED => around("created", task, ""),
+        verb::STARTED => around("started", task, ""),
+        verb::REVIEW => around("review", task, ""),
+        verb::DONE => around("done", task, ""),
+        verb::DISCARDED => around("discarded", task, ""),
+        verb::TODO => around("todo", task, ""),
+        verb::ASSIGNED => match &fox {
+            Some(fox) => around("assigned", task, fox),
+            None => around("unassigned", task, ""),
         },
-        verb::EDITED if detail == "title" => (format!("{by} renamed "), task, String::new()),
-        verb::EDITED => (format!("{by} updated the {detail} of "), task, String::new()),
-        verb::ASKED => (format!("{worker} asked on "), task, String::new()),
-        verb::STOPPED => (format!("{worker} stopped "), task, " without reporting".into()),
-        verb::INTERRUPTED => (format!("{worker}'s "), task, " was interrupted".into()),
-        verb::FAILED if detail.is_empty() => (format!("{worker} failed on "), task, String::new()),
-        verb::FAILED => (format!("{worker} failed ({detail}) on "), task, String::new()),
-        verb::HIRE_PROPOSED => (format!("{by} proposed hiring {detail}"), None, String::new()),
-        verb::HIRED => (format!("{by} hired {detail}"), None, String::new()),
-        verb::REMOVED => (format!("{by} removed {worker} from the company"), None, String::new()),
-        verb::BUDGET_ALERT => (format!("{worker} passed {detail} of budget"), None, String::new()),
-        verb::BUDGET_PAUSED if detail.is_empty() => (format!("{worker} paused at its budget"), None, String::new()),
-        verb::BUDGET_PAUSED => (format!("{worker} paused at its {detail} budget"), None, String::new()),
-        verb::WORKFLOW_MISSED => (
-            format!("{} missed its {detail} run while Loomfox was closed", event.title.clone().unwrap_or_default()),
-            None,
-            String::new(),
-        ),
+        verb::EDITED if detail == "title" => around("renamed", task, ""),
+        verb::EDITED => around("edited", task, ""),
+        verb::ASKED => around("asked", task, ""),
+        verb::STOPPED => around("stopped", task, ""),
+        verb::INTERRUPTED => around("interrupted", task, ""),
+        verb::FAILED if detail.is_empty() => around("failed", task, ""),
+        verb::FAILED => around("failed_why", task, ""),
+        verb::HIRE_PROPOSED => whole("hire_proposed", ""),
+        verb::HIRED => whole("hired", ""),
+        verb::REMOVED => whole("removed", ""),
+        verb::BUDGET_ALERT => whole("budget_alert", ""),
+        verb::BUDGET_PAUSED if detail.is_empty() => whole("budget_paused", ""),
+        verb::BUDGET_PAUSED => whole("budget_paused_at", ""),
+        verb::WORKFLOW_MISSED => whole("workflow_missed", &event.title.clone().unwrap_or_default()),
         verb::RATED => {
-            let word = match detail.split_once(' ').map(|(word, _)| word) {
-                Some("good") => " as good",
-                Some("bad") => " as bad",
-                _ => " as unrated",
+            let rating = match detail.split_once(' ').map(|(word, _)| word) {
+                Some("good") => "good",
+                Some("bad") => "bad",
+                _ => "unrated",
             };
             match task {
-                Some(task) => (format!("{by} marked {worker}'s answer on "), Some(task), word.into()),
-                None => (format!("{by} marked {worker}'s direct answer{word}"), None, String::new()),
+                Some(task) => around(&format!("rated_{rating}"), Some(task), ""),
+                None => whole(&format!("rated_direct_{rating}"), ""),
             }
         },
-        verb::RESTORED => {
-            let sha = detail.split_whitespace().next().unwrap_or_default();
-            (format!("{by} restored the folder of "), task, format!(" to {sha}"))
-        },
-        verb::RETRIED if task.is_none() => (format!("{by} sent {worker} a direct message again"), None, String::new()),
-        verb::RETRIED => (format!("{by} sent a message again on "), task, String::new()),
-        verb::UNRESTORED => (format!("{by} took back the restore of "), task, "'s folder".into()),
+        verb::RESTORED => around("restored", task, detail.split_whitespace().next().unwrap_or_default()),
+        verb::RETRIED if task.is_none() => whole("retried_direct", ""),
+        verb::RETRIED => around("retried", task, ""),
+        verb::UNRESTORED => around("unrestored", task, ""),
         other => (format!("{by} {other} "), task, String::new()),
     }
 }
@@ -386,7 +397,7 @@ impl Shell {
     /// "Goal: Launch the ceramics shop · 1 of 8 tasks done", with Edit brief.
     pub(in crate::shell) fn goal_line(&self, company: &CompanyView, theme: &Theme, cx: &mut Context<Self>) -> Option<Div> {
         let (goal, done, total) = self.open_goal(company)?;
-        let progress = if total > 0 { format!(" · {done} of {total} tasks done") } else { String::new() };
+        let progress = if total > 0 { t!("home.goal_progress", done = done, total = total).into_owned() } else { String::new() };
         Some(
             div()
                 .flex()
@@ -396,7 +407,7 @@ impl Shell {
                 .text_size(px(13.5))
                 .text_color(theme.muted_foreground)
                 .child(target_icon(13.0))
-                .child(div().flex_none().child("Goal:"))
+                .child(div().flex_none().child(t!("home.goal")))
                 .child(div().min_w_0().truncate().text_color(theme.foreground).child(goal.title.clone()))
                 .when(!progress.is_empty(), |this| this.child(div().flex_none().child(progress.trim_start().to_string())))
                 .when(self.ceo().is_some(), |this| {
@@ -408,7 +419,7 @@ impl Shell {
                             .text_color(brand::apricot())
                             .cursor_pointer()
                             .hover(|this| this.text_color(brand::fox_orange()))
-                            .child("Edit brief")
+                            .child(t!("home.edit_brief"))
                             .on_click(cx.listener(|this, _, _, cx| this.edit_ceo_brief(cx))),
                     ))
                 }),
@@ -435,18 +446,18 @@ impl Shell {
                 let limit = budget.limit as f64 / 100.0;
                 let raise = loomfox_core::usage::suggested_raise(limit);
                 let then = match budget.on_limit {
-                    loomfox_core::usage::OnLimit::Pause => format!("{} pauses at 100% until you raise it.", fox.name),
-                    loomfox_core::usage::OnLimit::Ask => format!("{} waits at 100% and asks you for more.", fox.name),
-                    loomfox_core::usage::OnLimit::KeepGoing => format!("{} keeps working past it; you’ll see the spend.", fox.name),
+                    loomfox_core::usage::OnLimit::Pause => t!("home.limit_pause", name = fox.name).into_owned(),
+                    loomfox_core::usage::OnLimit::Ask => t!("home.limit_ask", name = fox.name).into_owned(),
+                    loomfox_core::usage::OnLimit::KeepGoing => t!("home.limit_keep", name = fox.name).into_owned(),
                 };
                 let id = fox.id.clone();
-                let see = Button::new(("alert-spend", ix), "See spend")
+                let see = Button::new(("alert-spend", ix), t!("home.see_spend"))
                     .variant(ButtonVariant::Outline)
                     .size(ButtonSize::Sm)
                     .on_click(cx.listener(|this, _, _, cx| this.go(Page::Spend, cx)));
                 let raise_button = crate::shell::pages::onboarding::chalk_button(
                     ("alert-raise", ix),
-                    format!("Raise to {}", dollars(raise)),
+                    t!("home.raise_to", usd = dollars(raise)).into_owned(),
                     cx.listener(move |this, _, _, cx| this.raise_budget(&id, raise, cx)),
                 )
                 .h(px(32.0))
@@ -471,7 +482,7 @@ impl Shell {
                             .child(
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child(format!("{} is at {pct}% of a {} budget. ", fox.name, dollars(limit))),
+                                    .child(t!("home.at_pct", name = fox.name, pct = pct, usd = dollars(limit))),
                             )
                             .child(div().text_color(theme.muted_foreground).child(then)),
                     )
@@ -527,10 +538,7 @@ impl Shell {
             .into_iter()
             .enumerate()
             .map(|(ix, (fox, paths))| {
-                let words = match paths.len() {
-                    1 => "1 session from before tasks".to_string(),
-                    n => format!("{n} sessions from before tasks"),
-                };
+                let words = crate::i18n::count(paths.len(), "home.legacy_sessions");
                 let who = fox.as_deref().map(name_of);
                 probed_wide(
                     format!("home-legacy-{ix}"),
@@ -547,7 +555,7 @@ impl Shell {
                         .text_color(theme.muted_foreground)
                         .child(div().w(px(56.0)).flex_none().text_xs().font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).child("—"))
                         // They have no task page: their folder is in Code.
-                        .child(div().flex_1().min_w_0().truncate().child(join(&[Some(words), who, Some("in Code".into())]))),
+                        .child(div().flex_1().min_w_0().truncate().child(join(&[Some(words), who, Some(t!("home.in_code").into_owned())]))),
                 )
             })
             .collect();
@@ -580,25 +588,25 @@ impl Shell {
                     }),
                     // Waiting on you, on other work, or paused: who, then what it waits for.
                     (TaskState::WaitingOnYou { .. } | TaskState::WaitingOn { .. } | TaskState::Paused { .. }, _) => {
-                        Some(join(&[worker.clone(), Some(item.state.face(now).label)]))
+                        Some(join(&[worker.clone(), Some(crate::i18n::state_line(&item.state, now))]))
                     },
-                    (TaskState::Review, _) => Some(join(&[worker.clone(), Some("waiting for your review".into())])),
-                    (TaskState::Queued, Flow::Todo) => Some(join(&[worker.clone(), Some("not started".into())])),
-                    (TaskState::Queued, _) => Some("No one on it yet".to_string()),
-                    (TaskState::NoSession, _) => Some(join(&[worker.clone(), Some("no agent session on it".into())])),
+                    (TaskState::Review, _) => Some(join(&[worker.clone(), Some(t!("home.waiting_review").into_owned())])),
+                    (TaskState::Queued, Flow::Todo) => Some(join(&[worker.clone(), Some(t!("home.not_started").into_owned())])),
+                    (TaskState::Queued, _) => Some(t!("home.no_one_on_it").into_owned()),
+                    (TaskState::NoSession, _) => Some(join(&[worker.clone(), Some(t!("home.no_session").into_owned())])),
                     _ => None,
                 };
                 // Its one button, from the state: only what Loomfox can do for that state.
                 let run = item.run.cloned();
                 let bot = item.row.fox.clone();
-                let action: Option<(&'static str, TaskAction)> = item.state.row_action(now).and_then(|act| {
+                let action: Option<(SharedString, TaskAction)> = item.state.row_action(now).and_then(|act| {
                     let word = crate::shell::molecules::task_state::action_label(act);
                     Some(match (act, run) {
                         (Action::Resume, _) => (word, TaskAction::Resume(bot?)),
                         (Action::Stop, Some(run)) if run.reachable => (word, TaskAction::Stop(run)),
                         (Action::Stop, _) => return None,
                         // Reply while its program can read it, else its terminal.
-                        (Action::Reply, Some(run)) if !run.reachable => ("Open terminal", TaskAction::Answer(run)),
+                        (Action::Reply, Some(run)) if !run.reachable => (t!("activity.open_terminal").into(), TaskAction::Answer(run)),
                         (Action::Answer | Action::Reply | Action::OpenTerminal | Action::CheckIn, Some(run)) => (word, TaskAction::Answer(run)),
                         (_, _) => (word, TaskAction::Open),
                     })
@@ -659,7 +667,7 @@ impl Shell {
                     .text_color(theme.muted_foreground)
                     .cursor_pointer()
                     .hover(|this| this.text_color(theme.foreground))
-                    .child("All tasks →")
+                    .child(t!("home.all_tasks"))
                     .on_click(cx.listener(move |this, _, _, cx| this.go(page.clone(), cx))),
             )
         });
@@ -675,7 +683,7 @@ impl Shell {
                     .justify_between()
                     .px(px(14.0))
                     .py(px(10.0))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Tasks"))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(t!("co.tasks")))
                     .children(all),
             )
             .child(
@@ -750,19 +758,18 @@ impl Shell {
         let approvals = needs.iter().filter(|need| matches!(need, Need::Approval(item) if item.kind != Kind::Budget)).count();
         let budgets = by_kind(Kind::Budget) + needs.iter().filter(|need| matches!(need, Need::Budget(_))).count();
         let others = needs.len() - approvals - budgets - questions;
-        let waiting_line = crate::shell::templates::companies::counts(&[
-            (approvals, "approval", "approvals"),
-            (questions, "question", "questions"),
-            (budgets, "budget", "budgets"),
-            (others, "other", "others"),
-        ])
-        .unwrap_or_default();
+        let waiting_line = [(approvals, "home.approvals"), (questions, "home.questions"), (budgets, "home.budgets"), (others, "home.others")]
+            .into_iter()
+            .filter(|(n, _)| *n > 0)
+            .map(|(n, key)| crate::i18n::count(n, key))
+            .collect::<Vec<_>>()
+            .join(" · ");
         let line = |parts: &[(usize, &str)], always: usize| {
             parts
                 .iter()
                 .enumerate()
                 .filter(|(ix, (n, _))| *n > 0 || *ix < always)
-                .map(|(_, (n, word))| format!("{n} {word}"))
+                .map(|(_, (n, key))| t!(*key, count = n).into_owned())
                 .collect::<Vec<_>>()
                 .join(" · ")
         };
@@ -805,7 +812,7 @@ impl Shell {
             .gap(px(6.0))
             .child(big(dollars(home.spend)))
             .when_some(budget, |this, budget| {
-                this.child(div().text_size(px(14.0)).font_weight(FontWeight::MEDIUM).text_color(theme.muted_foreground).child(format!("of {}", dollars(budget))))
+                this.child(div().text_size(px(14.0)).font_weight(FontWeight::MEDIUM).text_color(theme.muted_foreground).child(t!("home.of_budget", usd = dollars(budget))))
             });
         let share = budget.filter(|budget| *budget > 0.0).map(|budget| (home.spend / budget).clamp(0.0, 1.0)).unwrap_or(0.0);
         let spend_bar = div()
@@ -817,15 +824,15 @@ impl Shell {
         let tiles = [
             tile(
                 0,
-                "Bots".into(),
-                big(format!("{working} of {active} working")).into_any_element(),
-                small(line(&[(paused, "paused"), (failed, "failed")], 1)).into_any_element(),
+                t!("co.bots_nav").into_owned(),
+                big(t!("home.working_of", working = working, active = active).into_owned()).into_any_element(),
+                small(line(&[(paused, "home.paused_n"), (failed, "home.failed_n")], 1)).into_any_element(),
                 Some(Page::Org),
             ),
             tile(
                 1,
-                "Tasks".into(),
-                big(format!("{open} open")).into_any_element(),
+                t!("co.tasks").into_owned(),
+                big(t!("home.open_n", count = open).into_owned()).into_any_element(),
                 small(tasks_line).into_any_element(),
                 sole_project_page(company),
             ),
@@ -838,9 +845,9 @@ impl Shell {
             ),
             tile(
                 3,
-                "Waiting on you".into(),
+                t!("needs.group_waiting").into_owned(),
                 big(waiting.to_string()).when(waiting > 0, |this| this.text_color(brand::fox_orange())).into_any_element(),
-                small(if waiting > 0 { waiting_line } else { "nothing waiting".into() }).into_any_element(),
+                small(if waiting > 0 { waiting_line } else { t!("home.nothing_waiting").into_owned() }).into_any_element(),
                 Some(Page::Inbox),
             ),
         ];
@@ -881,22 +888,22 @@ impl Shell {
                 // when, and Review to its page. The first row's Review stands out.
                 Need::Approval(item) if item.kind != Kind::Browser => {
                     let n = item.n;
-                    let who = if item.requested_by == GOD { "You".to_string() } else { name_of(&item.requested_by) };
+                    let who = if item.requested_by == GOD { t!("common.you").into_owned() } else { name_of(&item.requested_by) };
                     let mut about = vec![who];
                     let title = match &item.hire {
                         Some(hire) => {
                             if let Some(budget) = hire.budget_usd {
-                                about.push(format!("{} a month", dollars(budget)));
+                                about.push(t!("home.a_month", usd = dollars(budget)).into_owned());
                             }
                             if !hire.skills.is_empty() {
-                                about.push(crate::shell::templates::companies::plural(hire.skills.len(), "skill", "skills"));
+                                about.push(crate::i18n::count(hire.skills.len(), "co.skills_count"));
                             }
                             hire_title(&item.title, &hire.name)
                         },
                         None => item.title.clone(),
                     };
                     if let Some(by) = item.decide_by.as_deref().and_then(loomfox_core::time::parse_rfc3339) {
-                        about.push(format!("decide by {}", day_word(by, now)));
+                        about.push(t!("co.decide_by", day = day_word(by, now)).into_owned());
                     }
                     let chip = approval_chip(item.kind).map(|word| {
                         crate::shell::molecules::task_state::glyph_badge(Glyph::NeedsYou, word, format!("home-approval-{ix}"), theme, cx)
@@ -904,7 +911,7 @@ impl Shell {
                     let review = if ix == 0 {
                         crate::shell::pages::onboarding::chalk_button(
                             ("home-approval-review", ix),
-                            "Review",
+                            t!("needs.review").into_owned(),
                             cx.listener(move |this, _, _, cx| this.go(Page::Approval(n), cx)),
                         )
                         .h(px(30.0))
@@ -912,7 +919,7 @@ impl Shell {
                         .text_sm()
                         .into_any_element()
                     } else {
-                        Button::new(("home-approval-review", ix), "Review")
+                        Button::new(("home-approval-review", ix), t!("needs.review"))
                             .variant(ButtonVariant::Outline)
                             .size(ButtonSize::Xs)
                             .on_click(cx.listener(move |this, _, _, cx| this.go(Page::Approval(n), cx)))
@@ -965,20 +972,20 @@ impl Shell {
                         .border_color(theme.border)
                         .text_xs()
                         .text_color(theme.muted_foreground)
-                        .child("Browser");
+                        .child(t!("home.browser"));
                     let about: Vec<String> =
                         [step.detail.clone(), step.url.clone()].into_iter().filter(|part| !part.is_empty()).collect();
-                    let deny = Button::new(("home-browser-deny", ix), "Deny")
+                    let deny = Button::new(("home-browser-deny", ix), t!("home.deny"))
                         .variant(ButtonVariant::Outline)
                         .size(ButtonSize::Xs)
                         .on_click(cx.listener(move |this, _, _, cx| this.decide(n, Status::Declined, None, cx)));
-                    let take = Button::new(("home-browser-take", ix), "Take over")
+                    let take = Button::new(("home-browser-take", ix), t!("home.take_over"))
                         .variant(ButtonVariant::Outline)
                         .size(ButtonSize::Xs)
                         .on_click(cx.listener(move |this, _, window, cx| this.take_over_browser(n, window, cx)));
                     let allow = crate::shell::pages::onboarding::chalk_button(
                         ("home-browser-allow", ix),
-                        if step.action == "signin" { "I signed in" } else { "Allow once" },
+                        if step.action == "signin" { t!("needs.signed_in").into_owned() } else { t!("needs.allow_once").into_owned() },
                         cx.listener(move |this, _, _, cx| this.decide(n, Status::Approved, None, cx)),
                     );
                     div()
@@ -1010,7 +1017,7 @@ impl Shell {
                                                 .items_center()
                                                 .gap_2()
                                                 .child(tag)
-                                                .child(div().font_weight(FontWeight::SEMIBOLD).truncate().child(format!("{who} asks: {}", item.title))),
+                                                .child(div().font_weight(FontWeight::SEMIBOLD).truncate().child(t!("co.run_asks", who = who, question = item.title))),
                                         )
                                         .child(div().text_size(px(13.0)).text_color(theme.muted_foreground).truncate().child(about.join(" · "))),
                                 ),
@@ -1033,7 +1040,7 @@ impl Shell {
                     // and its first button at the right.
                     let (head, since) = match &run.state {
                         loomfox_core::task_state::TaskState::NeedsYou { question, since } if !question.is_empty() => (question.clone(), *since),
-                        loomfox_core::task_state::TaskState::NeedsYou { since, .. } => (format!("{who} is waiting for your answer"), *since),
+                        loomfox_core::task_state::TaskState::NeedsYou { since, .. } => (t!("co.run_waiting", who = who).into_owned(), *since),
                         loomfox_core::task_state::TaskState::StoppedNoReport { since, .. }
                         | loomfox_core::task_state::TaskState::Interrupted { since }
                         | loomfox_core::task_state::TaskState::Failed { since, .. } => (title, *since),
@@ -1116,7 +1123,7 @@ impl Shell {
                     .justify_between()
                     .px(px(14.0))
                     .py(px(10.0))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Needs you"))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(t!("co.needs_you")))
                     .when(count > 0, |this| {
                         this.child(probed(
                             "home-see-all",
@@ -1139,7 +1146,7 @@ impl Shell {
                         .py_3()
                         .border_t_1()
                         .border_color(theme.border)
-                        .child(quiet("Nothing waits on you right now.", theme)),
+                        .child(quiet(&t!("home.nothing_waits"), theme)),
                 )
             })
             .child(crate::shell::atoms::list_motion::motion_list(
@@ -1181,7 +1188,7 @@ impl Shell {
                 .text_color(theme.muted_foreground)
                 .cursor_pointer()
                 .hover(|this| this.text_color(theme.foreground))
-                .child("Full log →")
+                .child(t!("home.full_log"))
                 .on_click(cx.listener(|this, _, _, cx| this.go(Page::Activity, cx))),
         );
         div()
@@ -1196,12 +1203,12 @@ impl Shell {
                     .justify_between()
                     .px(px(14.0))
                     .py(px(10.0))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Recent activity"))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(t!("home.recent_activity")))
                     .child(full_log),
             )
             .when(rows.is_empty(), |this| {
                 this.child(
-                    div().px_4().py_3().border_t_1().border_color(theme.border).child(quiet("What your team does shows here.", theme)),
+                    div().px_4().py_3().border_t_1().border_color(theme.border).child(quiet(&t!("home.activity_empty"), theme)),
                 )
             })
             .children(rows)
@@ -1213,7 +1220,7 @@ impl Shell {
         let you = self.user_label();
         let name_of = |id: &str| {
             if id == GOD {
-                if you == "You" { "You".to_string() } else { you.clone() }
+                if you == "You" { t!("common.you").into_owned() } else { you.clone() }
             } else {
                 company.profile(id).map(|fox| fox.name.clone()).unwrap_or_else(|| id.to_string())
             }
@@ -1263,11 +1270,11 @@ impl Shell {
             .flex()
             .items_center()
             .gap_3()
-            .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Activity"))
+            .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(t!("home.activity")))
             .child(div().flex_1().min_w_0().truncate().text_xs().text_color(theme.muted_foreground).child(company.name.clone()));
         let body = match log {
-            None => div().px_4().py_3().child(quiet("Reading the log…", theme)).into_any_element(),
-            Some(events) if events.is_empty() => div().px_4().py_3().child(quiet("What your team does shows here.", theme)).into_any_element(),
+            None => div().px_4().py_3().child(quiet(&t!("home.reading_log"), theme)).into_any_element(),
+            Some(events) if events.is_empty() => div().px_4().py_3().child(quiet(&t!("home.activity_empty"), theme)).into_any_element(),
             Some(events) => {
                 let events: Vec<&Event> = events.iter().collect();
                 div().children(self.activity_rows(company, &events, "activity-event", now, theme)).into_any_element()
@@ -1327,16 +1334,17 @@ pub(in crate::shell) fn hire_title(title: &str, name: &str) -> String {
 }
 
 /// The word on an approval's chip on Home: what you are asked to do.
-pub(in crate::shell) fn approval_chip(kind: Kind) -> Option<&'static str> {
-    match kind {
-        Kind::Publish => Some("Approve"),
-        Kind::Hire => Some("Hire"),
-        Kind::Budget => Some("Budget"),
-        Kind::Connector => Some("Connect"),
-        Kind::Access => Some("Access"),
-        Kind::Simulator => Some("Simulator"),
-        Kind::Decision | Kind::Browser => None,
-    }
+pub(in crate::shell) fn approval_chip(kind: Kind) -> Option<String> {
+    let key = match kind {
+        Kind::Publish => "needs.approve",
+        Kind::Hire => "home.hire",
+        Kind::Budget => "needs.kind_budget",
+        Kind::Connector => "needs.connect",
+        Kind::Access => "needs.access",
+        Kind::Simulator => "home.simulator",
+        Kind::Decision | Kind::Browser => return None,
+    };
+    Some(t!(key).into_owned())
 }
 
 /// The parts that are there, joined with " · ".
@@ -1386,8 +1394,8 @@ mod tests {
 
     #[test]
     fn approvals_say_what_you_are_asked() {
-        assert_eq!(approval_chip(Kind::Publish), Some("Approve"));
-        assert_eq!(approval_chip(Kind::Hire), Some("Hire"));
+        assert_eq!(approval_chip(Kind::Publish).as_deref(), Some("Approve"));
+        assert_eq!(approval_chip(Kind::Hire).as_deref(), Some("Hire"));
         assert_eq!(approval_chip(Kind::Decision), None);
         assert_eq!(hire_title("Hire a Translator bot", "Tomo"), "A Translator bot");
         assert_eq!(hire_title("Tomo joins", "Tomo"), "Tomo");

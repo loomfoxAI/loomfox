@@ -104,12 +104,12 @@ pub enum Tab {
 impl Tab {
     pub const ALL: [Tab; 4] = [Tab::All, Tab::NeedsYou, Tab::Tasks, Tab::App];
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> std::borrow::Cow<'static, str> {
         match self {
-            Tab::All => "All",
-            Tab::NeedsYou => "Needs you",
-            Tab::Tasks => "Tasks",
-            Tab::App => "App",
+            Tab::All => t!("notify.tab_all"),
+            Tab::NeedsYou => t!("notify.tab_needs_you"),
+            Tab::Tasks => t!("notify.tab_tasks"),
+            Tab::App => t!("notify.tab_app"),
         }
     }
 
@@ -159,6 +159,8 @@ pub struct Item<A> {
     pub quote: Option<String>,
     /// A message to you (an @mention): it gets through a company's mute.
     pub mention: bool,
+    /// A bot asking for your OK to work in a folder or channel: its banner says so in the title.
+    pub access: bool,
     /// Rows with the same group (a task) collapse into one: "Fern · 3 updates on …".
     pub group: Option<String>,
     /// The task's title, for the group's line.
@@ -176,7 +178,8 @@ pub struct Item<A> {
 impl<A> Item<A> {
     /// The line as one string, for a banner's title and the tests.
     pub fn line(&self) -> String {
-        match (self.who.is_empty(), self.text.starts_with('’') || self.text.starts_with('\'')) {
+        let joined = self.text.starts_with('’') || self.text.starts_with('\'') || self.text.starts_with('님');
+        match (self.who.is_empty(), joined) {
             (true, _) => self.text.clone(),
             (false, true) => format!("{}{}", self.who, self.text),
             (false, false) => format!("{} {}", self.who, self.text),
@@ -388,11 +391,11 @@ pub enum CompanyMode {
 impl CompanyMode {
     pub const ALL: [CompanyMode; 3] = [CompanyMode::Default, CompanyMode::NeedsYouOnly, CompanyMode::Muted];
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> std::borrow::Cow<'static, str> {
         match self {
-            CompanyMode::Default => "Default",
-            CompanyMode::NeedsYouOnly => "Needs you only",
-            CompanyMode::Muted => "Muted",
+            CompanyMode::Default => t!("notify.company_default"),
+            CompanyMode::NeedsYouOnly => t!("notify.company_needs_you_only"),
+            CompanyMode::Muted => t!("notify.company_muted"),
         }
     }
 }
@@ -412,19 +415,19 @@ pub enum TaskMode {
 impl TaskMode {
     pub const ALL: [TaskMode; 3] = [TaskMode::All, TaskMode::NeedsAndFailures, TaskMode::Mute];
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> std::borrow::Cow<'static, str> {
         match self {
-            TaskMode::All => "All updates",
-            TaskMode::NeedsAndFailures => "Needs you & failures",
-            TaskMode::Mute => "Mute this task",
+            TaskMode::All => t!("notify.task_all"),
+            TaskMode::NeedsAndFailures => t!("notify.task_needs_failures"),
+            TaskMode::Mute => t!("notify.task_mute"),
         }
     }
 
-    pub fn line(self) -> &'static str {
+    pub fn line(self) -> std::borrow::Cow<'static, str> {
         match self {
-            TaskMode::All => "Every status change: review, done and failures",
-            TaskMode::NeedsAndFailures => "Approvals, questions, failures",
-            TaskMode::Mute => "Nothing, even when it needs you. Shows in the bell only.",
+            TaskMode::All => t!("notify.task_all_line"),
+            TaskMode::NeedsAndFailures => t!("notify.task_needs_failures_line"),
+            TaskMode::Mute => t!("notify.task_mute_line"),
         }
     }
 }
@@ -624,6 +627,7 @@ mod tests {
             task: None,
             quote: None,
             mention: false,
+            access: false,
             group: None,
             group_title: None,
             step: String::new(),

@@ -14,8 +14,6 @@ use crate::tabs::Tab;
 use crate::tokens::theme::Theme;
 use crate::update::{self, Available, Stage, Status};
 
-/// The session host keeps the tabs' programs running while the app restarts.
-const RESTART_NOTE: &str = "Sessions won't be interrupted.";
 /// The progress file is cheap to read; poll it often so the bar moves.
 const STATUS_POLL: Duration = Duration::from_millis(700);
 /// How long to wait for this process to quit after Update before saying it couldn't.
@@ -212,7 +210,7 @@ impl Shell {
         cx.spawn_in(window, async move |this, cx| {
             let text = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                let view = cx.new(|cx| MarkdownView::read_only("Release notes", text, mono, window, cx));
+                let view = cx.new(|cx| MarkdownView::read_only(&t!("update.release_notes"), text, mono, window, cx));
                 this.open_view_tab(Tab::Markdown(view), window, cx);
             });
         })
@@ -243,7 +241,7 @@ impl Shell {
                 Ok(()) => cx.quit(),
                 Err(error) => {
                     this.updates.restarting = false;
-                    this.updates.error = Some(format!("Couldn't relaunch: {error}"));
+                    this.updates.error = Some(t!("update.couldnt_relaunch", error = error).into_owned());
                     cx.notify();
                 },
             });
@@ -253,7 +251,7 @@ impl Shell {
                 if this.updates.restarting {
                     this.updates.restarting = false;
                     this.updates.error =
-                        Some("Loomfox couldn't quit to restart. Quit it (⌘Q) and open it again.".into());
+                        Some(t!("update.couldnt_quit").into_owned());
                     cx.notify();
                 }
             });
@@ -267,8 +265,8 @@ impl Shell {
         if state.restarting {
             return Some(
                 card(theme)
-                    .child(header(None, "Restarting", None, theme, cx))
-                    .child(line("Restarting Loomfox…", theme))
+                    .child(header(None, &t!("update.restarting"), None, theme, cx))
+                    .child(line(&t!("update.restarting_line"), theme))
                     .child(track(None, 6.0, theme))
                     .into_any_element(),
             );
@@ -278,11 +276,12 @@ impl Shell {
         if let Some(available) = state.ready.as_ref().filter(|_| state.error.is_some()) {
             return Some(
                 card(theme)
-                    .child(header(None, "Update Available", Some(available.id.clone()), theme, cx))
-                    .child(div().text_sm().child(format!("{} is ready.", build_name(&available.id))))
-                    .child(line(RESTART_NOTE, theme))
+                    .child(header(None, &t!("update.available"), Some(available.id.clone()), theme, cx))
+                    .child(div().text_sm().child(t!("update.is_ready", name = build_name(&available.id))))
+                    // The session host keeps the tabs' programs running while the app restarts.
+                    .child(line(&t!("update.restart_note"), theme))
                     .child(
-                        link("update-notes", "Release notes", theme)
+                        link("update-notes", t!("update.release_notes").into(), theme)
                             .on_click(cx.listener(|this, _, window, cx| this.open_release_notes(window, cx))),
                     )
                     .when_some(state.error.clone(), |this, error| this.child(line(&error, theme)))
@@ -299,7 +298,7 @@ impl Shell {
                             .text_sm()
                             .text_color(gpui::rgb(0x111111))
                             .font_weight(FontWeight::MEDIUM)
-                            .child("Update")
+                            .child(t!("update.update"))
                             .when(available.bundle.is_some(), |this| {
                                 this.cursor_pointer()
                                     .hover(|style| style.bg(gpui::rgb(0xFFFFFF)))
@@ -316,7 +315,7 @@ impl Shell {
                 let alert = icon(CIRCLE_ALERT).size(px(15.0)).text_color(theme.destructive).into_any_element();
                 return Some(
                     card(theme)
-                        .child(header(Some(alert), "Update failed", id, theme, cx))
+                        .child(header(Some(alert), &t!("update.failed"), id, theme, cx))
                         .when(!status.message.is_empty(), |this| {
                             this.child(
                                 div()
@@ -328,7 +327,7 @@ impl Shell {
                             )
                         })
                         .child(
-                            link("update-log", "Show log", theme)
+                            link("update-log", t!("update.show_log").into(), theme)
                                 .on_click(cx.listener(|this, _, window, cx| this.open_update_log(window, cx))),
                         )
                         .into_any_element(),
@@ -336,9 +335,9 @@ impl Shell {
             }
             let name = build_name(&status.build_id);
             let (title, sentence) = match status.stage {
-                Stage::Building => ("Building update", format!("Building {name}…")),
-                Stage::Bundling => ("Packaging", "Packaging the app…".to_string()),
-                _ => ("Installing", "Installing to Applications…".to_string()),
+                Stage::Building => (t!("update.building"), t!("update.building_line", name = name)),
+                Stage::Bundling => (t!("update.packaging"), t!("update.packaging_line")),
+                _ => (t!("update.installing"), t!("update.installing_line")),
             };
             // Only ever the crate being compiled.
             let compiling = match status.stage {
@@ -348,14 +347,14 @@ impl Shell {
                     .filter(|name| {
                         !name.is_empty() && name.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
                     })
-                    .map(|name| format!("Compiling {name}")),
+                    .map(|name| t!("update.compiling", name = name).into_owned()),
                 _ => None,
             }
             .unwrap_or_default();
             let known = UpdateState::overall(status).is_some();
             return Some(
                 card(theme)
-                    .child(header(None, title, id, theme, cx))
+                    .child(header(None, &title, id, theme, cx))
                     .child(line(&sentence, theme))
                     .child(progress(known.then_some(state.bar), known.then_some(state.bar.1), &compiling, theme))
                     .into_any_element(),
@@ -373,7 +372,7 @@ impl Shell {
         }
         let known = state.progress.as_ref().and_then(UpdateState::overall).is_some();
         let label =
-            if known { format!("Updating {}%", (state.bar.1 * 100.0).round() as u32) } else { "Updating".to_string() };
+            if known { t!("update.updating_pct", pct = (state.bar.1 * 100.0).round() as u32).into_owned() } else { t!("update.updating").into_owned() };
         Some(
             div()
                 .id("update-chip")
@@ -471,7 +470,7 @@ fn line(text: &str, theme: &Theme) -> Div {
     div().text_sm().text_color(theme.muted_foreground).child(text.to_string())
 }
 
-fn link(id: &'static str, label: &'static str, theme: &Theme) -> gpui::Stateful<Div> {
+fn link(id: &'static str, label: gpui::SharedString, theme: &Theme) -> gpui::Stateful<Div> {
     div().id(id).text_sm().underline().cursor_pointer().text_color(theme.foreground).child(label)
 }
 

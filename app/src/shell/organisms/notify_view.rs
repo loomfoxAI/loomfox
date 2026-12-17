@@ -105,9 +105,9 @@ fn badge_motion(count: usize, change: &changes::Change<usize>, recent_in: bool, 
 fn quiet_note(settings: &crate::ui_state::NotificationSettings) -> Option<String> {
     let clock = |minutes: u16| format!("{:02}:{:02}", minutes / 60, minutes % 60);
     if settings.do_not_disturb {
-        Some("Do Not Disturb is on".to_string())
+        Some(t!("notify.dnd_on").into_owned())
     } else if settings.quiet_hours {
-        Some(format!("Quiet hours {}–{}", clock(settings.quiet_from), clock(settings.quiet_to)))
+        Some(t!("notify.quiet_hours", from = clock(settings.quiet_from), to = clock(settings.quiet_to)).into_owned())
     } else {
         None
     }
@@ -195,7 +195,7 @@ fn face<A>(item: &Item<A>, done: Option<(Instant, bool)>) -> AnyElement {
 }
 
 /// What a button did ("Approved"), in place of the buttons: it fades in and holds.
-fn outcome_line(word: &'static str, at: Instant, reduced: bool) -> AnyElement {
+fn outcome_line(word: gpui::SharedString, at: Instant, reduced: bool) -> AnyElement {
     let length = paced(if reduced { motion::REDUCED } else { motion::ENTER });
     div()
         .mt(px(9.0))
@@ -269,11 +269,8 @@ fn place<A>(item: &Item<A>) -> AnyElement {
 /// A button as the boards draw them: the first one white, the rest outlined; "ghost" ones
 /// (Later, Open Spend) bare.
 fn button(id: SharedString, label: &str, primary: bool, cx: &mut Context<Shell>, on_click: impl Fn(&mut Shell, &mut Window, &mut Context<Shell>) + 'static) -> AnyElement {
-    let ghost = matches!(label, "Later" | "Open Spend");
-    let lead = match label {
-        "Approve" | "Approve hire" => Some(CHECK),
-        _ => None,
-    };
+    let ghost = label == t!("notify.later") || label == t!("notify.open_spend");
+    let lead = (label == t!("needs.approve") || label == t!("needs.approve_hire")).then_some(CHECK);
     div()
         .id(id.clone())
         .h(px(28.0))
@@ -349,9 +346,9 @@ impl Shell {
             icon(BELL).size(px(16.0)).text_color(color).into_any_element()
         };
         let label = match count {
-            0 => "Notifications".to_string(),
-            1 => "Notifications, 1 needs you".to_string(),
-            n => format!("Notifications, {n} need you"),
+            0 => t!("notify.title").into_owned(),
+            1 => t!("notify.title_needs_one").into_owned(),
+            n => t!("notify.title_needs_other", count = n).into_owned(),
         };
         let button = div()
             .id("top-bell")
@@ -575,7 +572,7 @@ impl Shell {
             .pb(px(8.0))
             .pl(px(18.0))
             .pr(px(14.0))
-            .child(div().text_size(px(15.0)).font_weight(FontWeight::SEMIBOLD).text_color(brand::cream()).child("Notifications"))
+            .child(div().text_size(px(15.0)).font_weight(FontWeight::SEMIBOLD).text_color(brand::cream()).child(t!("notify.title")))
             .child(div().flex_1())
             .child(probed(
                 "notify-read-all",
@@ -593,12 +590,12 @@ impl Shell {
                     .text_color(hex(MUTED))
                     .hover(|style| style.text_color(hex(0xF6F5F4)))
                     .child(icon(CHECK).size(px(14.0)).text_color(hex(MUTED)))
-                    .child("Mark all read")
+                    .child(t!("notify.mark_all_read"))
                     .on_click(cx.listener(|this, _, _, cx| this.mark_all_notices_read(cx))),
             ))
             .child(probed(
                 "notify-settings",
-                crate::ui::tooltip::Tooltip::new("notify-settings-tip", "Notification settings").trigger(
+                crate::ui::tooltip::Tooltip::new("notify-settings-tip", t!("notify.settings")).trigger(
                     div()
                         .id("notify-settings")
                         .size(px(28.0))
@@ -648,7 +645,7 @@ impl Shell {
             .as_ref()
             .and_then(|path| self.companies.iter().find(|company| &company.path == path))
             .map(|company| company.name.clone())
-            .unwrap_or_else(|| "All companies".into());
+            .unwrap_or_else(|| t!("notify.all_companies").into());
         let filter = probed(
             "notify-company",
             div()
@@ -740,7 +737,7 @@ impl Shell {
                     .cursor_pointer()
                     .text_color(hex(0xF6F5F4))
                     .hover(|style| style.text_color(brand::fox_orange()))
-                    .child("Notification settings")
+                    .child(t!("notify.settings"))
                     .on_click(cx.listener(|this, _, window, cx| this.open_notice_settings(window, cx))),
             ));
         let company_menu = self.notify.company_menu.then(|| self.notice_company_menu(cx));
@@ -795,7 +792,7 @@ impl Shell {
     }
 
     fn notice_company_menu(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut options: Vec<(String, Option<std::path::PathBuf>)> = vec![("All companies".into(), None)];
+        let mut options: Vec<(String, Option<std::path::PathBuf>)> = vec![(t!("notify.all_companies").into(), None)];
         options.extend(self.companies.iter().map(|company| (company.name.clone(), Some(company.path.clone()))));
         let rows: Vec<AnyElement> = options
             .into_iter()
@@ -865,13 +862,13 @@ impl Shell {
                     .map(|company| company.home.doing)
                     .sum();
                 match doing {
-                    0 => "Nothing needs you.".to_string(),
-                    1 => "Nothing needs you. Bots are working on 1 task.".to_string(),
-                    n => format!("Nothing needs you. Bots are working on {n} tasks."),
+                    0 => t!("notify.empty_needs").into_owned(),
+                    1 => t!("notify.empty_needs_working_one").into_owned(),
+                    n => t!("notify.empty_needs_working_other", count = n).into_owned(),
                 }
             },
-            Tab::App => "No news from Loomfox.".to_string(),
-            Tab::All | Tab::Tasks => "You're all caught up.".to_string(),
+            Tab::App => t!("notify.empty_app").into_owned(),
+            Tab::All | Tab::Tasks => t!("notify.empty_all").into_owned(),
         };
         probed(
             "notify-empty",
@@ -898,12 +895,12 @@ impl Shell {
             .map(|member| self.notify.leaving.iter().find(|leaving| leaving.item.key == member.key))
             .collect::<Option<Vec<&Leaving>>>()
             .and_then(|all| all.into_iter().max_by_key(|leaving| leaving.at));
-        let done = leaving.and_then(|leaving| leaving.outcome.map(|word| (word, leaving.at)));
+        let done = leaving.and_then(|leaving| leaving.outcome.clone().map(|word| (word, leaving.at)));
         let failed = self.notify.failed.get(&item.key).filter(|_| leaving.is_none());
         let lit = self.notify.highlight == Some(ix);
         let key = row.key();
         let time = if earlier && now - item.at < 2 * 86_400 && now - item.at >= 3600 {
-            "Yesterday".to_string()
+            t!("time.yesterday").into_owned()
         } else {
             crate::activity::ago(item.at, now)
         };
@@ -929,8 +926,8 @@ impl Shell {
                 }
                 // Only what you act on keeps its buttons in the bell. Once one has done what it
                 // asked, what it did takes their place.
-                match done {
-                    Some((word, at)) => body = body.child(outcome_line(word, at, reduced)),
+                match &done {
+                    Some((word, at)) => body = body.child(outcome_line(word.clone(), *at, reduced)),
                     None if item.level.alert() => {
                         body = body.children(actions(item, "notify", ix, cx)).children(failed.map(|error| failure_line(error)));
                     },
@@ -941,7 +938,7 @@ impl Shell {
                 let title = item.group_title.clone().unwrap_or_default();
                 let same = items.iter().all(|other| other.who == item.who);
                 let summary = Item {
-                    text: if same { format!("· {} updates on “{title}”", items.len()) } else { format!("{} updates on “{title}”", items.len()) },
+                    text: if same { t!("notify.group_same", count = items.len(), title = title).into_owned() } else { t!("notify.group", count = items.len(), title = title).into_owned() },
                     who: if same { item.who.clone() } else { String::new() },
                     ..(*item).clone()
                 };
@@ -985,7 +982,7 @@ impl Shell {
                     ),
                 )
             })
-            .child(face(item, done.map(|(_, at)| (at, reduced))))
+            .child(face(item, done.as_ref().map(|(_, at)| (*at, reduced))))
             .child(body)
             .child(div().flex_none().text_size(px(12.0)).text_color(hex(CAPTION)).child(time))
             .on_click(cx.listener(move |this, _, window, cx| this.notice_act(&key, None, window, cx)));
@@ -1067,7 +1064,7 @@ impl Shell {
                             .text_size(px(12.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .hover(|style| style.bg(hex(0x232326)))
-                            .child(format!("+{more} more"))
+                            .child(t!("notify.more", count = more))
                             .on_click(cx.listener(|this, _, window, cx| this.toggle_notices(window, cx))),
                     ))
                     .into_any_element(),
@@ -1094,7 +1091,7 @@ impl Shell {
             Level::Failed | Level::Paused => Some(hex(FAILED).opacity(0.55)),
             _ => None,
         };
-        let done = leaving.and_then(|leaving| leaving.outcome.map(|word| (word, leaving.at)));
+        let done = leaving.and_then(|leaving| leaving.outcome.clone().map(|word| (word, leaving.at)));
         let failed = self.notify.failed.get(&item.key).filter(|_| leaving.is_none());
         let spent = toast.map(|toast| toast.spent(now)).unwrap_or(0.0);
         let timed = toast.is_some_and(|toast| toast.total.is_some());
@@ -1113,7 +1110,7 @@ impl Shell {
             .shadow_lg()
             .overflow_hidden()
             .cursor_pointer()
-            .child(face(item, done.map(|(_, at)| (at, reduced))))
+            .child(face(item, done.as_ref().map(|(_, at)| (*at, reduced))))
             .child(
                 div()
                     .flex_1()
@@ -1225,8 +1222,8 @@ impl Shell {
         let open = self.notify.task_menu;
         let lit = self.notify.task_highlight;
         let label = match mode {
-            Some(mode) => format!("Notify me: {}", mode.label()),
-            None => "Notify me: Default".to_string(),
+            Some(mode) => t!("notify.notify_me", mode = mode.label()).into_owned(),
+            None => t!("notify.notify_me", mode = t!("notify.company_default")).into_owned(),
         };
         let muted = mode == Some(notify::TaskMode::Mute);
         let keys_task = task.clone();
@@ -1258,7 +1255,7 @@ impl Shell {
             .child(icon(if muted { BELL } else { BELL_FILLED }).size(px(13.0)).text_color(if muted { theme.muted_foreground } else { brand::fox_orange() }))
             .when(!compact || muted, |this| this.child(label))
             .child(icon(CHEVRON_DOWN).size(px(12.0)).text_color(theme.muted_foreground));
-        let option = |ix: usize, title: &'static str, line: &'static str, on: bool, choose: Option<notify::TaskMode>, cx: &mut Context<Self>| {
+        let option = |ix: usize, title: std::borrow::Cow<'static, str>, line: std::borrow::Cow<'static, str>, on: bool, choose: Option<notify::TaskMode>, cx: &mut Context<Self>| {
             let task = task.clone();
             probed(
                 format!("tp-notify-{ix}"),
@@ -1287,7 +1284,7 @@ impl Shell {
                     .on_click(cx.listener(move |this, _, _, cx| this.choose_task_notify(&task, choose, cx))),
             )
         };
-        let mut rows = vec![option(0, "Default", "As Settings › Notifications says", mode.is_none(), None, cx)];
+        let mut rows = vec![option(0, t!("notify.company_default"), t!("notify.default_line"), mode.is_none(), None, cx)];
         for (ix, choice) in notify::TaskMode::ALL.into_iter().enumerate() {
             rows.push(option(ix + 1, choice.label(), choice.line(), mode == Some(choice), Some(choice), cx));
         }
@@ -1314,8 +1311,8 @@ impl Shell {
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .child(div().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(theme.foreground).child("Tell me when it’s done"))
-                            .child(div().text_xs().text_color(theme.muted_foreground).child("Turns off after this task finishes.")),
+                            .child(div().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(theme.foreground).child(t!("notify.tell_done")))
+                            .child(div().text_xs().text_color(theme.muted_foreground).child(t!("notify.tell_done_line"))),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_tell_done(&task, cx))),
             )
@@ -1326,7 +1323,7 @@ impl Shell {
             .flex()
             .flex_col()
             .gap(px(2.0))
-            .child(div().px(px(10.0)).pt(px(4.0)).pb(px(6.0)).text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).text_color(brand::cream()).child(format!("Notify me about {id}")))
+            .child(div().px(px(10.0)).pt(px(4.0)).pb(px(6.0)).text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).text_color(brand::cream()).child(t!("notify.notify_me_about", id = id)))
             .children(rows)
             .child(div().my(px(4.0)).mx(px(4.0)).h(px(1.0)).bg(theme.border))
             .child(tell);

@@ -879,7 +879,7 @@ impl Shell {
                 // A question on a task is answered here, as on the org chart: its quick replies,
                 // or Reply… to write one.
                 let question = match (need, &act) {
-                    (Need::Question(run), NeedAction::Answer(_)) if run.task_key.is_some() && matches!(action, "Answer" | "Reply") => Some(run),
+                    (Need::Question(run), NeedAction::Answer(_)) if run.task_key.is_some() && (action.as_ref() == t!("needs.answer") || action.as_ref() == t!("needs.reply")) => Some(run),
                     _ => None,
                 };
                 let buttons = match question {
