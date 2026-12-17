@@ -19,7 +19,12 @@ use crate::shell::atoms::glyphs::Glyph;
 use crate::shell::organisms::home_work::row_state;
 use crate::shell::molecules::task_state::{glyph_badge, run_outcome, state_badge};
 use loomfox_core::task_state::TaskState;
-use loomfox_core::time::{age, ago};
+use crate::i18n::ago;
+
+/// How long ago `then` was, short and translated: "5m", "3h".
+fn age(then: u64, now: u64) -> String {
+    crate::i18n::age(now.saturating_sub(then))
+}
 use crate::shell::pages::onboarding::probed;
 use crate::shell::Shell;
 use crate::shell::molecules::foxes::LinkLook;
@@ -266,8 +271,8 @@ const PANEL_W: f32 = 320.0;
 /// The narrowest the chat gets beside the panel; narrower, the panel shows over the chat.
 const CHAT_MIN_W: f32 = 340.0;
 /// The words for showing or hiding the panel, on its header button and in ⋯.
-fn panel_words(shown: bool) -> &'static str {
-    if shown { "Hide details" } else { "Show details" }
+fn panel_words(shown: bool) -> String {
+    if shown { t!("task.hide_details").into_owned() } else { t!("task.show_details").into_owned() }
 }
 
 /// The header's panel button: the panel glyph, lit while the panel shows, with its tooltip.
@@ -324,9 +329,9 @@ pub(in crate::shell) fn live_shown(state: &TaskState) -> LiveShown {
 fn duration(secs: u64) -> String {
     match secs {
         0 => "—".into(),
-        1..60 => format!("{secs}s"),
-        60..3600 => format!("{}m {:02}s", secs / 60, secs % 60),
-        _ => format!("{}h {}m", secs / 3600, secs % 3600 / 60),
+        1..60 => t!("task.dur_s", s = secs).into_owned(),
+        60..3600 => t!("task.dur_ms", m = secs / 60, s = format!("{:02}", secs % 60)).into_owned(),
+        _ => t!("task.dur_hm", h = secs / 3600, m = secs % 3600 / 60).into_owned(),
     }
 }
 
@@ -357,9 +362,9 @@ fn line_counts(diff: &str) -> (usize, usize) {
 /// on it, an @mention prompt.
 fn reply_placeholder(to: Option<&str>, id: &str, review: bool) -> String {
     match to {
-        Some(name) if review => format!("Ask {name} for changes…"),
-        Some(name) => format!("Message {name} about {id}"),
-        None => "Reply, or @mention someone".into(),
+        Some(name) if review => t!("task.ask_changes", name = name).into_owned(),
+        Some(name) => t!("task.message_about", name = name, id = id).into_owned(),
+        None => t!("task.reply_or_mention").into_owned(),
     }
 }
 
@@ -378,14 +383,14 @@ enum Reaches {
 /// The line beside the reply's recipient: what sending does, truthfully.
 fn reply_hint(on_you: bool, reassigning: bool, to: Option<&str>, reaches: Reaches) -> String {
     match (on_you, reassigning, to) {
-        (true, _, _) => "Sending a reply unblocks the task".into(),
-        (false, true, _) => "Sending gives the task to them".into(),
+        (true, _, _) => t!("task.reply_unblocks").into_owned(),
+        (false, true, _) => t!("task.sending_gives").into_owned(),
         (false, false, Some(name)) => match reaches {
-            Reaches::Wakes => format!("{name} is woken to answer"),
-            Reaches::AtTurnEnd => format!("{name} reads it when this turn ends"),
-            Reaches::Paused => format!("{name} is paused; resume to deliver"),
+            Reaches::Wakes => t!("task.is_woken", name = name).into_owned(),
+            Reaches::AtTurnEnd => t!("task.reads_turn_end", name = name).into_owned(),
+            Reaches::Paused => t!("task.is_paused", name = name).into_owned(),
         },
-        (false, false, None) => "Nobody has this task: it stays in the chat".into(),
+        (false, false, None) => t!("task.nobody_has").into_owned(),
     }
 }
 
@@ -452,13 +457,13 @@ pub(in crate::shell) fn delivery(sent: &TaskSent, chat: &[Message], runs: &[Run]
 fn task_reached_words(name: &str, reached: &crate::host::decided::Reached) -> String {
     use crate::host::decided::Reached;
     match reached {
-        Reached::Typed => format!("Typed into {name}'s session on this task"),
-        Reached::AtTurnEnd => format!("{name} gets it when this turn ends"),
-        Reached::Woken(_) => format!("{name} was woken to answer"),
+        Reached::Typed => t!("task.typed_into", name = name).into_owned(),
+        Reached::AtTurnEnd => t!("task.gets_turn_end", name = name).into_owned(),
+        Reached::Woken(_) => t!("task.was_woken", name = name).into_owned(),
         // The start's own words name the bot and the way out ("Mira waits for you to allow its
         // folder in Needs you.").
         Reached::Waits(why) if why.starts_with(name) => why.trim_end_matches('.').to_string(),
-        Reached::Waits(why) => format!("{name} wasn't woken: {}", why.trim_end_matches('.')),
+        Reached::Waits(why) => t!("task.not_woken", name = name, why = why.trim_end_matches('.')).into_owned(),
     }
 }
 
@@ -552,13 +557,13 @@ fn read_live(
 }
 
 fn spend_line(runs: usize, runtime: u64) -> String {
-    let runs = crate::shell::templates::companies::plural(runs, "run", "runs");
+    let runs = crate::i18n::count(runs, "task.runs");
     if runtime == 0 { format!("· {runs}") } else { format!("· {runs} · {}", duration(runtime)) }
 }
 
 /// A property's empty value ("None", "Nothing"), quieter than a set one.
-fn quiet_value(text: &'static str) -> AnyElement {
-    div().text_color(gpui::rgb(0x6f6e72)).child(text).into_any_element()
+fn quiet_value(text: impl Into<SharedString>) -> AnyElement {
+    div().text_color(gpui::rgb(0x6f6e72)).child(text.into()).into_any_element()
 }
 
 /// An outlined pill button, as the boards draw secondary actions ("+ Sub-task", "Properties").
@@ -599,20 +604,22 @@ fn handed_in(session: &loomfox_core::usage::Session, events: &[&loomfox_core::ac
 fn ended_words(state: &TaskState, worker: &str, now: u64) -> Option<(String, String)> {
     Some(match state {
         TaskState::StoppedNoReport { last_message, .. } => (
-            "Stopped without reporting.".into(),
+            t!("task.stopped_title").into_owned(),
             match last_message.as_deref().map(str::trim).filter(|said| !said.is_empty()) {
-                Some(said) => format!(
-                    "{worker}'s turn ended without a report. It last said: “{}”",
-                    crate::shell::organisms::markdown::clip(&crate::shell::organisms::markdown::plain_line(said), 240)
-                ),
-                None => format!("{worker}'s turn ended without a report. Reply to keep it going, or mark it done."),
+                Some(said) => t!(
+                    "task.stopped_said",
+                    worker = worker,
+                    said = crate::shell::organisms::markdown::clip(&crate::shell::organisms::markdown::plain_line(said), 240)
+                )
+                .into_owned(),
+                None => t!("task.stopped_none", worker = worker).into_owned(),
             },
         ),
         TaskState::Interrupted { since } => (
-            "Interrupted.".into(),
-            format!("{worker}'s run was cut off mid-work {}. Its terminal is in Code (top bar).", ago(*since, now)),
+            t!("task.interrupted_title").into_owned(),
+            t!("task.interrupted", worker = worker, ago = ago(*since, now)).into_owned(),
         ),
-        TaskState::Failed { why, .. } => ("Failed.".into(), format!("{worker}'s run failed: {why}.")),
+        TaskState::Failed { why, .. } => (t!("task.failed_title").into_owned(), t!("task.failed", worker = worker, why = why).into_owned()),
         _ => return None,
     })
 }
@@ -620,12 +627,12 @@ fn ended_words(state: &TaskState, worker: &str, now: u64) -> Option<(String, Str
 /// A button on the ended-run banner: the first is the chalk pill, the rest outlined.
 fn banner_button(
     id: &'static str,
-    label: &'static str,
+    label: impl Into<SharedString>,
     primary: bool,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     if primary {
-        probed(id, crate::shell::pages::onboarding::pill_button(id, label.into(), false, on_click).flex_none().whitespace_nowrap())
+        probed(id, crate::shell::pages::onboarding::pill_button(id, label.into().to_string(), false, on_click).flex_none().whitespace_nowrap())
     } else {
         probed(id, Button::new(id, label).variant(ButtonVariant::Outline).size(ButtonSize::Sm).on_click(on_click))
     }
@@ -1105,7 +1112,7 @@ impl Shell {
         match self.shown_dep_candidates(query).into_iter().next() {
             Some((id, _)) => self.add_dep(&id, cx),
             None => {
-                self.co.error = Some(format!("No task matches “{}” that this one can wait on.", query.trim()));
+                self.co.error = Some(t!("task.no_dep_match", query = query.trim()).into_owned());
                 cx.notify();
             },
         }
@@ -1123,7 +1130,7 @@ impl Shell {
     fn set_task_archived(&mut self, archive: bool, force: bool, live: bool, cx: &mut Context<Self>) {
         self.tp.menu = false;
         if archive && live {
-            self.co.error = Some("A session is still running in this task. Stop it before archiving.".into());
+            self.co.error = Some(t!("task.still_running").into());
             cx.notify();
             return;
         }
@@ -1173,8 +1180,8 @@ impl Shell {
     /// The task page.
     pub(in crate::shell) fn task_page(&self, company: &CompanyView, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(data) = &self.tp.data else {
-            let line = if self.tp.loading { "Loading the task…" } else { "This task can't be found any more." };
-            return div().p_8().child(quiet(line, theme)).into_any_element();
+            let line = if self.tp.loading { t!("task.loading") } else { t!("task.not_found") };
+            return div().p_8().child(quiet(&line, theme)).into_any_element();
         };
         let now = loomfox_core::time::now_secs();
         let task = &data.task;
@@ -1191,7 +1198,7 @@ impl Shell {
         let state = shown_state(company, row, task.status, now);
         let name_of = |id: &str| -> String {
             if id == GOD {
-                "You".into()
+                t!("common.you").into_owned()
             } else {
                 company.profile(id).map(|fox| fox.name.clone()).unwrap_or_else(|| id.to_string())
             }
@@ -1270,7 +1277,7 @@ impl Shell {
         let browser_pill = (asks > 0).then(|| {
             probed(
                 "tp-browser-asks",
-                crate::shell::organisms::ai::trace::pill("tp-browser-asks".into(), "Browser waits on you", false, true)
+                crate::shell::organisms::ai::trace::pill("tp-browser-asks".into(), t!("task.browser_waits"), false, true)
                     .border_color(brand::fox_orange().opacity(0.5))
                     .text_color(brand::fox_orange())
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1326,13 +1333,13 @@ impl Shell {
                 .child(crate::shell::glyph_mark(Glyph::of(&state), 14.0, "tp-held", theme, cx))
                 .child(banner_words(
                     div()
-                        .child(div().font_weight(FontWeight::SEMIBOLD).child(if on_you { "Waiting on you." } else { "Waiting on other work." }))
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child(if on_you { t!("task.waiting_you") } else { t!("task.waiting_other") }))
                         .child(div().text_sm().text_color(theme.muted_foreground).child(words)),
                 ))
                 .when(flagged, |this| {
                     this.child(probed(
                         "tp-unblock",
-                        crate::shell::pages::onboarding::chalk_button("tp-unblock", "No longer waiting", cx.listener(|this, _, _, cx| {
+                        crate::shell::pages::onboarding::chalk_button("tp-unblock", t!("task.no_longer_waiting"), cx.listener(|this, _, _, cx| {
                             this.change_task(cx, |project, task| task::set_blocked(project, task, None));
                         }))
                         .h(px(32.0))
@@ -1349,7 +1356,7 @@ impl Shell {
                 .child(div().flex_1().child(probed("tp-block-reason", input)))
                 .child(probed(
                     "tp-block-save",
-                    Button::new("tp-block-save", "Mark waiting").size(ButtonSize::Sm).on_click(cx.listener(|this, _, _, cx| {
+                    Button::new("tp-block-save", t!("task.mark_waiting")).size(ButtonSize::Sm).on_click(cx.listener(|this, _, _, cx| {
                         let reason = this.tp.block.as_ref().map(|input| input.read(cx).text().trim().to_string()).unwrap_or_default();
                         this.tp.block = None;
                         this.change_task(cx, move |project, task| {
@@ -1358,7 +1365,7 @@ impl Shell {
                     })),
                 ))
                 .child(
-                    Button::new("tp-block-cancel", "Cancel").variant(ButtonVariant::Ghost).size(ButtonSize::Sm).on_click(cx.listener(
+                    Button::new("tp-block-cancel", t!("common.cancel")).variant(ButtonVariant::Ghost).size(ButtonSize::Sm).on_click(cx.listener(
                         |this, _, _, cx| {
                             this.tp.block = None;
                             cx.notify();
@@ -1371,14 +1378,14 @@ impl Shell {
         let banner = run.filter(|_| shown == LiveShown::Question).map(|run| {
             let worker = name_of(task.fox.as_deref().unwrap_or(GOD));
             let ask = match task.blocked.as_ref().filter(|blocked| matches!(blocked.by.as_str(), "you" | GOD) && !blocked.reason.is_empty()) {
-                Some(blocked) => format!("{worker} needs {}.", blocked.reason.trim_end_matches('.')),
+                Some(blocked) => t!("task.worker_needs", worker = worker, what = blocked.reason.trim_end_matches('.')).into_owned(),
                 // Its question, as the agent wrote it: plain words in the banner's one line.
                 None => run
                     .detail
                     .as_deref()
                     .map(|said| crate::shell::organisms::markdown::clip(&crate::shell::organisms::markdown::plain_line(said), 240))
                     .filter(|said| !said.is_empty())
-                    .unwrap_or_else(|| format!("{worker} is waiting for your answer.")),
+                    .unwrap_or_else(|| t!("task.waiting_answer", worker = worker).into_owned()),
             };
             let answer = run.clone();
             banner_line(div())
@@ -1391,14 +1398,14 @@ impl Shell {
                 .child(crate::shell::glyph_mark(Glyph::of(&run.state), 14.0, "tp-asking", theme, cx))
                 .child(banner_words(
                     div()
-                        .child(div().font_weight(FontWeight::SEMIBOLD).child("Waiting on you."))
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child(t!("task.waiting_you")))
                         .child(div().text_sm().text_color(theme.muted_foreground).child(ask)),
                 ))
                 .child(probed(
                     "tp-answer",
                     crate::shell::pages::onboarding::pill_button(
                         "tp-answer",
-                        "Answer in its terminal".into(),
+                        t!("task.answer_terminal").into(),
                         false,
                         cx.listener(move |this, _, window, cx| {
                             this.need_action(crate::shell::templates::companies::NeedAction::Answer(answer.clone()), window, cx)
@@ -1427,7 +1434,7 @@ impl Shell {
                             window.focus(&handle, cx);
                             cx.notify();
                         });
-                        buttons.push(banner_button("tp-ended-reply", "Reply", primary, on_click));
+                        buttons.push(banner_button("tp-ended-reply", t!("needs.reply"), primary, on_click));
                     },
                     Action::MarkDone => {
                         if let Some(done) = run.filter(|run| run.task_key.is_some()).cloned() {
@@ -1435,7 +1442,7 @@ impl Shell {
                                 this.mark_run_done(&done, cx);
                                 this.load_task_page(cx);
                             });
-                            buttons.push(banner_button("tp-mark-done", "Mark done", primary, on_click));
+                            buttons.push(banner_button("tp-mark-done", t!("needs.mark_done"), primary, on_click));
                         }
                     },
                     _ => {},
@@ -1470,21 +1477,21 @@ impl Shell {
 
         // Archived: off the board until Unarchive.
         let archived_line = task.archived.then(|| {
-            probed("tp-archived", quiet("Archived: it is off the board and its folder is gone. Unarchive in ⋯ brings it back.", theme))
+            probed("tp-archived", quiet(&t!("task.archived_note"), theme))
         });
         // Archive refused for uncommitted changes: they are lost if it goes ahead.
         let archive_dirty = self.tp.archive_dirty.clone().map(|files| {
             let live = run.is_some();
             banner_line(div())
                 .text_sm()
-                .child(banner_words(div()).child(format!("Its folder has uncommitted changes, lost if it is archived: {}", files.join(", "))))
+                .child(banner_words(div()).child(t!("task.dirty_warn", files = files.join(", "))))
                 .child(probed(
                     "tp-archive-anyway",
-                    Button::new("tp-archive-anyway", "Archive anyway").variant(ButtonVariant::Destructive).size(ButtonSize::Sm).on_click(
+                    Button::new("tp-archive-anyway", t!("task.archive_anyway")).variant(ButtonVariant::Destructive).size(ButtonSize::Sm).on_click(
                         cx.listener(move |this, _, _, cx| this.set_task_archived(true, true, live, cx)),
                     ),
                 ))
-                .child(Button::new("tp-archive-keep", "Keep it").variant(ButtonVariant::Ghost).size(ButtonSize::Sm).on_click(cx.listener(
+                .child(Button::new("tp-archive-keep", t!("task.keep_it")).variant(ButtonVariant::Ghost).size(ButtonSize::Sm).on_click(cx.listener(
                     |this, _, _, cx| {
                         this.tp.archive_dirty = None;
                         cx.notify();
@@ -1503,7 +1510,7 @@ impl Shell {
             self.tp.notice.clone().map(|notice| quiet(&notice, theme)),
             archived_line,
             archive_dirty.map(IntoElement::into_any_element),
-            crate::shell::atoms::changes::confirmation("task-copied", probed("tp-copied", quiet("Copied the task as markdown.", theme)), cx),
+            crate::shell::atoms::changes::confirmation("task-copied", probed("tp-copied", quiet(&t!("task.copied_md"), theme)), cx),
             banner.map(IntoElement::into_any_element),
             ended,
             held.map(IntoElement::into_any_element),
@@ -1545,13 +1552,13 @@ impl Shell {
                 .into_any_element()
         } else {
             let (title, body) = match self.tp.tab {
-                TaskTab::Activity => ("Activity", self.activity_tab(company, data, now, theme, cx)),
-                TaskTab::Related => ("Related", self.related_tab(company, data, theme, cx)),
-                _ => ("Browser", self.browser_tab(company, data, run, now, theme, cx)),
+                TaskTab::Activity => (t!("task.activity"), self.activity_tab(company, data, now, theme, cx)),
+                TaskTab::Related => (t!("task.related"), self.related_tab(company, data, theme, cx)),
+                _ => (t!("home.browser"), self.browser_tab(company, data, run, now, theme, cx)),
             };
             let back = probed(
                 "tp-back-chat",
-                crate::shell::organisms::ai::trace::pill("tp-back-chat".into(), "Back to chat", false, true)
+                crate::shell::organisms::ai::trace::pill("tp-back-chat".into(), t!("task.back_chat"), false, true)
                     .child(icon(CHEVRON_LEFT).size(px(12.0)))
                     .flex_row_reverse()
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1691,7 +1698,7 @@ impl Shell {
             }));
         let panel = self.tp_panel_shown();
         menu = menu
-            .item(MenuItem::new("Back").on_select(cx.listener(|this, _, _, cx| {
+            .item(MenuItem::new(t!("task.back")).on_select(cx.listener(|this, _, _, cx| {
                 this.tp.menu = false;
                 this.task_page_back(cx);
             })))
@@ -1700,7 +1707,7 @@ impl Shell {
                 this.set_task_panel(!panel, cx);
             })))
             .separator();
-        for (label, which) in [("Activity".to_string(), TaskTab::Activity), ("Related".to_string(), TaskTab::Related), (browser_tab_label(asks, steps), TaskTab::Browser)] {
+        for (label, which) in [(t!("task.activity").into_owned(), TaskTab::Activity), (t!("task.related").into_owned(), TaskTab::Related), (browser_tab_label(asks, steps), TaskTab::Browser)] {
             menu = menu.item(MenuItem::new(label).on_select(cx.listener(move |this, _, _, cx| {
                 this.tp.menu = false;
                 // Workers browse while the page is open: Browser reads their steps again.
@@ -1714,13 +1721,13 @@ impl Shell {
         menu = menu.separator();
         if run.is_some() {
             let path = path.clone();
-            menu = menu.item(MenuItem::new(if paused { "Resume" } else { "Pause" }).on_select(cx.listener(move |this, _, _, cx| {
+            menu = menu.item(MenuItem::new(if paused { t!("co.resume") } else { t!("task.pause") }).on_select(cx.listener(move |this, _, _, cx| {
                 this.tp.menu = false;
                 this.set_task_paused(&path, !paused, cx);
             })));
         }
         if open {
-            menu = menu.item(MenuItem::new("Cancel the task…").on_select(cx.listener(move |this, _, window, cx| {
+            menu = menu.item(MenuItem::new(t!("task.cancel_task")).on_select(cx.listener(move |this, _, window, cx| {
                 this.tp.menu = false;
                 // The same confirm as Code mode's Discard: it says what is lost.
                 let _ = window;
@@ -1728,11 +1735,11 @@ impl Shell {
             })));
         }
         menu = menu
-            .item(MenuItem::new("Add sub-task").on_select(cx.listener(|this, _, window, cx| {
+            .item(MenuItem::new(t!("task.add_subtask")).on_select(cx.listener(|this, _, window, cx| {
                 this.tp.menu = false;
                 this.start_subtask(window, cx);
             })))
-            .item(MenuItem::new("Copy as markdown").on_select(cx.listener(move |this, _, _, cx| {
+            .item(MenuItem::new(t!("task.copy_md")).on_select(cx.listener(move |this, _, _, cx| {
                 this.tp.menu = false;
                 cx.write_to_clipboard(ClipboardItem::new_string(markdown.clone()));
                 crate::shell::atoms::changes::mark("task-copied");
@@ -1742,7 +1749,7 @@ impl Shell {
         // project's Tasks › Archived lists it, and Unarchive here brings it back.
         if task.file.is_some() && !task.legacy {
             let archived = task.archived;
-            menu = menu.separator().item(MenuItem::new(if archived { "Unarchive" } else { "Archive" }).on_select(cx.listener(
+            menu = menu.separator().item(MenuItem::new(if archived { t!("task.unarchive") } else { t!("tasks.archive") }).on_select(cx.listener(
                 move |this, _, _, cx| this.set_task_archived(!archived, false, live, cx),
             )));
         }
@@ -1853,8 +1860,8 @@ impl Shell {
         // Who answers, with their face: it opens the list that gives the message to another bot.
         let who_words = match (&reach, to_fox) {
             (Some((words, _)), _) => words.clone(),
-            (None, Some(fox)) => format!("{} answers", fox.name),
-            (None, None) => "No one has this task".into(),
+            (None, Some(fox)) => t!("task.answers", name = fox.name).into_owned(),
+            (None, None) => t!("task.no_one_has").into_owned(),
         };
         let who_face = || to_fox.map(|fox| crate::shell::molecules::foxes::fox_avatar(&fox.name, fox.portrait.as_ref(), 18.0)).into_iter().collect();
         let who = crate::shell::molecules::composer::who_line(who_face(), who_words.clone(), theme);
@@ -2091,7 +2098,7 @@ impl Shell {
             self.hold_files(std::env::split_paths(&paths).filter(|path| !path.as_os_str().is_empty()).collect(), cx);
             return;
         }
-        let paths = cx.prompt_for_paths(gpui::PathPromptOptions { files: true, directories: false, multiple: true, prompt: Some("Attach".into()) });
+        let paths = cx.prompt_for_paths(gpui::PathPromptOptions { files: true, directories: false, multiple: true, prompt: Some(t!("task.attach").into()) });
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = paths.await else { return };
             let _ = this.update(cx, |this, cx| this.hold_files(paths, cx));
@@ -2109,7 +2116,7 @@ impl Shell {
             let company = self.current_company();
             let name = company.and_then(|company| company.profile(&key.fox).map(|fox| fox.name.clone())).unwrap_or_else(|| key.fox.clone());
             let live = session.as_ref().zip(company).is_some_and(|(session, company)| company.home.runs.iter().any(|run| run.reachable && session.files.contains(&run.file)));
-            let words = if live { format!("Message {name}") } else { format!("Message {name}: resumes this session") };
+            let words = if live { t!("task.message", name = name).into_owned() } else { t!("task.message_resumes", name = name).into_owned() };
             self.tp.reply.update(cx, |input, cx| input.set_placeholder(words, cx));
             return;
         }
@@ -2171,7 +2178,7 @@ impl Shell {
                 task::post(&project, &task, GOD, &text)?;
                 None
             } else {
-                let company = loomfox_core::Company::open(&company_path).ok_or("The company is gone.")?;
+                let company = loomfox_core::Company::open(&company_path).ok_or_else(|| t!("co.company_gone").into_owned())?;
                 let reach = loomfox_core::decided::task_message(&company, &project, &task, &text, &paths, &crate::shell::live_session_files())?;
                 Some((company, reach))
             };
@@ -2291,8 +2298,8 @@ impl Shell {
                 .child(div().text_xs().font_features(crate::tokens::fonts::numeric()).text_color(gpui::rgb(0x6f6e72)).child(line))
         };
         let token_line = match (input, output, cached) {
-            (Some(i), Some(o), Some(c)) => (tokens(i + o + c), format!("{} in · {} out · {} cached", tokens(i), tokens(o), tokens(c))),
-            _ => ("—".into(), "not recorded".into()),
+            (Some(i), Some(o), Some(c)) => (tokens(i + o + c), t!("task.tokens_line", i = tokens(i), o = tokens(o), c = tokens(c)).into_owned()),
+            _ => ("—".into(), t!("task.not_recorded").into_owned()),
         };
         let strip = div()
             .flex()
@@ -2300,13 +2307,13 @@ impl Shell {
             .border_1()
             .border_color(theme.border)
             .bg(brand::panel_raised())
-            .child(stat("This task", sum_usd(runs).map(dollars).unwrap_or_else(|| "—".into()), String::new(), true))
-            .child(stat("Tokens", token_line.0, token_line.1, false))
-            .child(stat("Runtime", duration(runtime), crate::shell::templates::companies::plural(runs.len(), "run", "runs"), false))
+            .child(stat(&t!("task.this_task"), sum_usd(runs).map(dollars).unwrap_or_else(|| "—".into()), String::new(), true))
+            .child(stat(&t!("task.tokens"), token_line.0, token_line.1, false))
+            .child(stat(&t!("task.runtime"), duration(runtime), crate::i18n::count(runs.len(), "task.runs"), false))
             .child(stat(
-                "With sub-tasks",
+                &t!("task.with_subtasks"),
                 sum_usd(&all).map(dollars).unwrap_or_else(|| "—".into()),
-                if data.child_runs.is_empty() { "no sub-task runs".into() } else { crate::shell::templates::companies::plural(data.child_runs.len(), "run", "runs") },
+                if data.child_runs.is_empty() { t!("task.no_subtask_runs").into_owned() } else { crate::i18n::count(data.child_runs.len(), "task.runs") },
                 false,
             ));
         let live = company.home.runs.iter().filter(|run| run.running(now)).map(|run| run.file.clone()).collect::<Vec<_>>();
@@ -2362,7 +2369,7 @@ impl Shell {
                     }))
                 })
                 .child(who_face)
-                .child(div().w(px(RUN_NO_W)).flex_none().text_xs().font_features(crate::tokens::fonts::numeric()).child(format!("Run {}", n + 1)))
+                .child(div().w(px(RUN_NO_W)).flex_none().text_xs().font_features(crate::tokens::fonts::numeric()).child(t!("task.run_n", n = n + 1)))
                 .child(
                     div()
                         .flex_1()
@@ -2378,7 +2385,7 @@ impl Shell {
                 .child(div().w(px(RUN_END_W)).flex_none().flex().justify_end().map(|this| match stop {
                     Some(live) => this.child(probed(
                         format!("tp-run-stop-{n}"),
-                        Button::new(("tp-run-stop", n), "Stop").variant(ButtonVariant::Outline).size(ButtonSize::Xs).on_click(cx.listener(
+                        Button::new(("tp-run-stop", n), t!("co.stop")).variant(ButtonVariant::Outline).size(ButtonSize::Xs).on_click(cx.listener(
                             move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.co.stop = Some(live.clone());
@@ -2393,7 +2400,7 @@ impl Shell {
                 }))
         });
         let id = data.task.id.clone().unwrap_or_default();
-        let name_of = |id: &str| if id == GOD { "You".to_string() } else { company.profile(id).map(|fox| fox.name.clone()).unwrap_or_else(|| id.to_string()) };
+        let name_of = |id: &str| if id == GOD { t!("common.you").into_owned() } else { company.profile(id).map(|fox| fox.name.clone()).unwrap_or_else(|| id.to_string()) };
         let filter = self.tp.history;
         // (when, who, what): who is a bot id or GOD, for the face beside the line.
         let mut history: Vec<(u64, Option<String>, String)> = company
@@ -2406,15 +2413,15 @@ impl Shell {
                 let when = loomfox_core::time::parse_rfc3339(&event.ts)?;
                 let who = name_of(&event.by);
                 let line = match event.verb.as_str() {
-                    verb::CREATED => format!("{who} created this task"),
-                    verb::STARTED => format!("Status → in progress ({who})"),
-                    verb::REVIEW => "Status → in review".into(),
-                    verb::DONE => "Status → done".into(),
-                    verb::TODO => "Status → todo".into(),
-                    verb::DISCARDED => "Status → cancelled".into(),
+                    verb::CREATED => t!("task.h_created", who = who).into_owned(),
+                    verb::STARTED => t!("task.h_started", who = who).into_owned(),
+                    verb::REVIEW => t!("task.h_review").into_owned(),
+                    verb::DONE => t!("task.h_done").into_owned(),
+                    verb::TODO => t!("task.h_todo").into_owned(),
+                    verb::DISCARDED => t!("task.h_cancelled").into_owned(),
                     verb::ASSIGNED => match event.fox.as_deref() {
-                        Some(fox) => format!("{who} assigned it to {}", name_of(fox)),
-                        None => format!("{who} unassigned it"),
+                        Some(fox) => t!("task.h_assigned", who = who, to = name_of(fox)).into_owned(),
+                        None => t!("task.h_unassigned", who = who).into_owned(),
                     },
                     _ => return None,
                 };
@@ -2422,28 +2429,28 @@ impl Shell {
             })
             .collect();
         if filter != 2 {
-            let who = |fox: Option<&str>| fox.or(data.task.fox.as_deref()).map(name_of).unwrap_or_else(|| "An agent".into());
+            let who = |fox: Option<&str>| fox.or(data.task.fox.as_deref()).map(name_of).unwrap_or_else(|| t!("task.an_agent").into_owned());
             let fallback = runs.iter().map(|run| run.session.last).max().or_else(|| loomfox_core::time::parse_rfc3339(&data.task.updated)).unwrap_or(now);
             for (path, added, removed) in data.files.iter().flatten() {
                 let edit = data.edits.iter().find(|(edited, ..)| edited == path);
                 let when = edit.map(|(_, at, _)| *at).unwrap_or(fallback);
                 let by = edit.and_then(|(_, _, fox)| fox.clone()).or_else(|| data.task.fox.clone());
-                history.push((when, by, format!("{} changed {path} +{added} −{removed}", who(edit.and_then(|(_, _, fox)| fox.as_deref())))));
+                history.push((when, by, t!("task.h_changed_lines", who = who(edit.and_then(|(_, _, fox)| fox.as_deref())), path = path, added = added, removed = removed).into_owned()));
             }
             for (path, at, fox) in &data.edits {
                 if !data.files.iter().flatten().any(|(changed, ..)| changed == path) {
-                    history.push((*at, fox.clone().or_else(|| data.task.fox.clone()), format!("{} changed {path}", who(fox.as_deref()))));
+                    history.push((*at, fox.clone().or_else(|| data.task.fox.clone()), t!("task.h_changed", who = who(fox.as_deref()), path = path).into_owned()));
                 }
             }
         }
         if filter != 1 {
             for (n, run) in runs.iter().enumerate() {
                 let who = run.session.fox.as_deref().map(name_of).unwrap_or_else(|| run.session.agent.clone());
-                history.push((run.session.started, run.session.fox.clone(), format!("{who} started Run {}", n + 1)));
+                history.push((run.session.started, run.session.fox.clone(), t!("task.h_run", who = who, n = n + 1).into_owned()));
             }
         }
         history.sort_by_key(|(when, ..)| std::cmp::Reverse(*when));
-        let filters = ["All", "Changes", "Runs"].into_iter().enumerate().map(|(ix, label)| {
+        let filters = [t!("task.f_all"), t!("task.f_changes"), t!("task.f_runs")].into_iter().enumerate().map(|(ix, label)| {
             probed(
                 format!("tp-history-{ix}"),
                 div()
@@ -2483,16 +2490,16 @@ impl Shell {
             .child(strip)
             .child(
                 section_card(theme)
-                    .child(card_head("Runs", Some(count.to_string()), theme).when(count > 0, |this| this.border_b_1()))
+                    .child(card_head(&t!("task.f_runs"), Some(count.to_string()), theme).when(count > 0, |this| this.border_b_1()))
                     .children(run_rows)
                     .when(count == 0, |this| {
-                        let empty = if runs.is_empty() { "No runs yet." } else { "No sessions on it." };
-                        this.child(div().px(px(14.0)).py_3().child(quiet(empty, theme)))
+                        let empty = if runs.is_empty() { t!("task.no_runs") } else { t!("task.no_sessions") };
+                        this.child(div().px(px(14.0)).py_3().child(quiet(&empty, theme)))
                     }),
             )
             .child(
                 section_card(theme)
-                    .child(card_head("History", None, theme).border_b_1().child(div().flex_1()).children(filters))
+                    .child(card_head(&t!("task.history"), None, theme).border_b_1().child(div().flex_1()).children(filters))
                     .child(
                         div()
                             .flex()
@@ -2511,7 +2518,7 @@ impl Shell {
                                     .child(face(who.as_deref()))
                                     .child(div().flex_1().min_w_0().child(line))
                             }))
-                                    .when(empty_history, |this| this.child(quiet("Nothing has happened to it yet.", theme))),
+                                    .when(empty_history, |this| this.child(quiet(&t!("task.nothing_happened"), theme))),
                     ),
             )
             .into_any_element()
@@ -2522,7 +2529,7 @@ impl Shell {
     /// approval it waited on.
     fn related_tab(&self, company: &CompanyView, data: &TaskPageData, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let Some(id) = data.task.id.clone() else {
-            return quiet("Nothing links to this task yet.", theme);
+            return quiet(&t!("task.nothing_links"), theme);
         };
         let tasks: Vec<&TaskRow> = company.task_rows().filter_map(|row| row.task.as_ref()).collect();
         let now = loomfox_core::time::now_secs();
@@ -2597,7 +2604,7 @@ impl Shell {
                             .border_color(theme.border)
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child(format!("+{} more", others.len() - SAME_GOAL_SHOWN))
+                            .child(t!("task.n_more", n = others.len() - SAME_GOAL_SHOWN))
                             .into_any_element(),
                     );
                 }
@@ -2608,14 +2615,14 @@ impl Shell {
         let goal_title = goal.map(|goal| {
             let done = tasks.iter().filter(|task| task.goal == Some(goal.n) && task.status == TaskStatus::Done).count();
             let total = tasks.iter().filter(|task| task.goal == Some(goal.n) && task.status != TaskStatus::Discarded).count();
-            format!("{} · {done} of {total} done", goal.title)
+            t!("task.goal_progress", goal = goal.title, done = done, total = total).into_owned()
         });
         let mentions: Vec<AnyElement> = data
             .mentions
             .iter()
             .enumerate()
             .map(|(ix, (other, by, text, ts))| {
-                let who = if by == GOD { "You".to_string() } else { company.profile(by).map(|fox| fox.name.clone()).unwrap_or_else(|| by.clone()) };
+                let who = if by == GOD { t!("common.you").into_owned() } else { company.profile(by).map(|fox| fox.name.clone()).unwrap_or_else(|| by.clone()) };
                 let when = loomfox_core::time::parse_rfc3339(ts).map(|then| age(then, loomfox_core::time::now_secs())).unwrap_or_default();
                 let target = other.clone();
                 probed(
@@ -2633,7 +2640,7 @@ impl Shell {
                         .cursor_pointer()
                         .hover(|this| this.bg(theme.accent))
                         .child(crate::shell::atoms::task_key::task_key(other.clone(), px(12.0)).text_color(gpui::rgb(0x6f6e72)))
-                        .child(div().flex_1().min_w_0().truncate().text_size(px(13.5)).child(format!("{who}: “{text}”")))
+                        .child(div().flex_1().min_w_0().truncate().text_size(px(13.5)).child(t!("task.who_said", who = who, text = text)))
                         .child(div().text_xs().font_features(crate::tokens::fonts::numeric()).text_color(theme.muted_foreground).child(when))
                         .on_click(cx.listener(move |this, _, window, cx| this.open_task_id(&target, window, cx))),
                 )
@@ -2666,24 +2673,24 @@ impl Shell {
                                 .min_w_0()
                                 .truncate()
                                 .text_sm()
-                                .child(div().child(format!("{shown} also changed by {other} on branch {branch}"))),
+                                .child(div().child(t!("task.also_changed", files = shown, other = other, branch = branch))),
                         )
-                        .child(div().text_xs().text_color(brand::apricot()).child("may conflict"))
+                        .child(div().text_xs().text_color(brand::apricot()).child(t!("task.may_conflict")))
                         .on_click(cx.listener(move |this, _, window, cx| this.open_task_id(&target, window, cx))),
                 )
             })
             .collect();
         let sections: Vec<AnyElement> = [
-            section("Depends on this", Some(waiting.len().to_string()), waiting),
-            goal_title.and_then(|title| section("Same goal", Some(title), same_goal)),
-            section("Mentioned in", Some(mentions.len().to_string()), mentions),
-            section("Touches the same files", None, overlaps),
+            section(&t!("task.depends_on_this"), Some(waiting.len().to_string()), waiting),
+            goal_title.and_then(|title| section(&t!("task.same_goal"), Some(title), same_goal)),
+            section(&t!("task.mentioned_in"), Some(mentions.len().to_string()), mentions),
+            section(&t!("task.same_files"), None, overlaps),
         ]
         .into_iter()
         .flatten()
         .collect();
         if sections.is_empty() {
-            return quiet("Nothing links to this task yet.", theme);
+            return quiet(&t!("task.nothing_links"), theme);
         }
         div().flex().flex_col().gap(px(14.0)).children(sections).into_any_element()
     }
@@ -2701,21 +2708,21 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let task = &data.task;
-        let name_of = |id: &str| if id == GOD { "You".to_string() } else { company.profile(id).map(|fox| fox.name.clone()).unwrap_or_else(|| id.to_string()) };
+        let name_of = |id: &str| if id == GOD { t!("common.you").into_owned() } else { company.profile(id).map(|fox| fox.name.clone()).unwrap_or_else(|| id.to_string()) };
         // A group of properties, set off by the rule under it. Its name stays in the code: no
         // caption above it in the panel.
         let group = || div().flex().flex_col().gap(px(2.0)).px_4().py_3().border_b_1().border_color(theme.border);
         // A list's heading in the Tasks tab (Parent, Sub-tasks, Waiting on, Blocking): its rows
         // are only task ids and titles, so the heading says how each relates.
-        let heading = |title: &'static str| div().pb_1().text_sm().font_weight(FontWeight::SEMIBOLD).child(title);
-        let prop = |label: &'static str, value: AnyElement| {
+        let heading = |title: String| div().pb_1().text_sm().font_weight(FontWeight::SEMIBOLD).child(title);
+        let prop = |label: &str, value: AnyElement| {
             div()
                 .flex()
                 .items_center()
                 .gap_2()
                 .py(px(5.0))
                 .text_sm()
-                .child(div().w(px(96.0)).flex_none().text_color(theme.muted_foreground).child(label))
+                .child(div().w(px(96.0)).flex_none().text_color(theme.muted_foreground).child(label.to_string()))
                 .child(div().flex_1().min_w_0().child(value))
         };
         let text = |value: String| div().truncate().child(value).into_any_element();
@@ -2751,7 +2758,7 @@ impl Shell {
             }));
         // Done moves it to Done as it stands: nothing is merged or removed (Code's Merge does that),
         // and cleanup keeps a Done worktree whose branch isn't in its base yet.
-        for (label, status) in [("To do", TaskStatus::Todo), ("In progress", TaskStatus::Doing), ("In review", TaskStatus::Review), ("Done", TaskStatus::Done)] {
+        for (label, status) in [(t!("tasks.status_todo"), TaskStatus::Todo), (t!("task.in_progress"), TaskStatus::Doing), (t!("session.state.review"), TaskStatus::Review), (t!("session.state.done"), TaskStatus::Done)] {
             status_menu = status_menu.item(MenuItem::new(label).checked(task.status == status).on_select(cx.listener(move |this, _, _, cx| {
                 this.tp.status_menu = false;
                 this.change_task(cx, move |project, task| move_to(project, task, status));
@@ -2759,14 +2766,14 @@ impl Shell {
         }
         status_menu = status_menu.separator();
         status_menu = if task.blocked.is_some() {
-            status_menu.item(MenuItem::new("No longer waiting").on_select(cx.listener(|this, _, _, cx| {
+            status_menu.item(MenuItem::new(t!("task.no_longer_waiting")).on_select(cx.listener(|this, _, _, cx| {
                 this.tp.status_menu = false;
                 this.change_task(cx, |project, task| task::set_blocked(project, task, None));
             })))
         } else {
-            status_menu.item(MenuItem::new("Mark waiting on…").on_select(cx.listener(|this, _, window, cx| {
+            status_menu.item(MenuItem::new(t!("task.mark_waiting_on")).on_select(cx.listener(|this, _, window, cx| {
                 this.tp.status_menu = false;
-                let input = cx.new(|cx| TextInput::new(cx).placeholder("What it waits on, e.g. the final logo"));
+                let input = cx.new(|cx| TextInput::new(cx).placeholder(t!("task.waits_on_placeholder")));
                 let handle = input.read(cx).focus_handle(cx);
                 this.tp.block = Some(input);
                 window.focus(&handle, cx);
@@ -2774,7 +2781,7 @@ impl Shell {
             })))
         };
         // Assignee picker.
-        let assignee = task.fox.as_deref().map(name_of).unwrap_or_else(|| "No one".into());
+        let assignee = task.fox.as_deref().map(name_of).unwrap_or_else(|| t!("task.no_one").into_owned());
         let assignee_fox = task.fox.as_deref().and_then(|id| company.profile(id));
         let face = |fox: &crate::data::FoxView| crate::shell::molecules::foxes::fox_avatar(&fox.name, fox.portrait.as_ref(), 20.0);
         let assignee_trigger = div()
@@ -2837,7 +2844,7 @@ impl Shell {
                 this.tp.agent_menu = *open;
                 cx.notify();
             }));
-        agent_menu = agent_menu.item(MenuItem::new("Its bot's agent").checked(task.agent.is_none()).on_select(
+        agent_menu = agent_menu.item(MenuItem::new(t!("task.bots_agent")).checked(task.agent.is_none()).on_select(
             cx.listener(|this, _, _, cx| this.panel_edit(PanelEdit::Agent(None), cx)),
         ));
         for spec in self.installed_agents() {
@@ -2851,7 +2858,7 @@ impl Shell {
             .flex_col()
             .gap(px(2.0))
             .child(agent_menu)
-            .child(div().text_xs().text_color(theme.muted_foreground).child("A change applies to its next run."))
+            .child(div().text_xs().text_color(theme.muted_foreground).child(t!("task.applies_next_run")))
             .into_any_element();
         let goal = task
             .goal
@@ -2860,7 +2867,7 @@ impl Shell {
         // Goal picker: the company's goals.
         let goal_shown = match goal {
             Some(title) => text(title),
-            None => quiet_value("None"),
+            None => quiet_value(t!("appr.none")),
         };
         let mut goal_menu = DropdownMenu::new("tp-goal-menu", self.tp.goal_menu)
             .side(Side::Bottom)
@@ -2879,7 +2886,7 @@ impl Shell {
         if !company.home.goals.is_empty() {
             goal_menu = goal_menu.separator();
         }
-        goal_menu = goal_menu.item(MenuItem::new("No goal").checked(task.goal.is_none()).on_select(
+        goal_menu = goal_menu.item(MenuItem::new(t!("tasks.no_goal")).checked(task.goal.is_none()).on_select(
             cx.listener(|this, _, _, cx| this.panel_edit(PanelEdit::Goal(None), cx)),
         ));
         // Labels: a chip each with ✕, then + for the add box.
@@ -2908,11 +2915,11 @@ impl Shell {
             .items_center()
             .gap_1()
             .children(label_chips)
-            .when(task.labels.is_empty() && self.tp.label_add.is_none(), |this| this.child(quiet_value("None")))
+            .when(task.labels.is_empty() && self.tp.label_add.is_none(), |this| this.child(quiet_value(t!("appr.none"))))
             .when(self.tp.label_add.is_none(), |this| {
                 this.child(probed(
                     "tp-label-add",
-                    add_chip("tp-label-add").on_click(cx.listener(|this, _, window, cx| this.panel_add_box("A label", false, window, cx))),
+                    add_chip("tp-label-add").on_click(cx.listener(|this, _, window, cx| this.panel_add_box(&t!("task.a_label"), false, window, cx))),
                 ))
             })
             .into_any_element();
@@ -2974,7 +2981,7 @@ impl Shell {
                 .children(company.profile(id).map(face))
                 .child(div().truncate().child(name_of(id)))
                 .into_any_element(),
-            None => quiet_value("None"),
+            None => quiet_value(t!("appr.none")),
         };
         let mut reviewer_menu = DropdownMenu::new("tp-reviewer-menu", self.tp.reviewer_menu)
             .side(Side::Bottom)
@@ -2984,7 +2991,7 @@ impl Shell {
                 this.tp.reviewer_menu = *open;
                 cx.notify();
             }));
-        reviewer_menu = reviewer_menu.item(MenuItem::new("You").checked(task.reviewer.as_deref() == Some(GOD)).on_select(
+        reviewer_menu = reviewer_menu.item(MenuItem::new(t!("common.you")).checked(task.reviewer.as_deref() == Some(GOD)).on_select(
             cx.listener(|this, _, _, cx| this.panel_edit(PanelEdit::Reviewer(Some(GOD.to_string())), cx)),
         ));
         for fox in company.profiles.iter().filter(|fox| !fox.pending && fox.id != GOD) {
@@ -2993,7 +3000,7 @@ impl Shell {
                 cx.listener(move |this, _, _, cx| this.panel_edit(PanelEdit::Reviewer(Some(id.clone())), cx)),
             ));
         }
-        reviewer_menu = reviewer_menu.separator().item(MenuItem::new("No reviewer").checked(task.reviewer.is_none()).on_select(
+        reviewer_menu = reviewer_menu.separator().item(MenuItem::new(t!("task.no_reviewer")).checked(task.reviewer.is_none()).on_select(
             cx.listener(|this, _, _, cx| this.panel_edit(PanelEdit::Reviewer(None), cx)),
         ));
         // Approver: what its bot asks you before ("You, before publishing"); left out when it
@@ -3004,28 +3011,28 @@ impl Shell {
             .flat_map(|bot| bot.ask_before.iter())
             .filter_map(|key| loomfox_core::worker::ASK_BEFORE.iter().find(|(id, _)| id == key).map(|(_, label)| label.to_lowercase()))
             .collect();
-        let approver = (!asks.is_empty()).then(|| prop("Approver", text(format!("You, before {}", asks.join(", ")))));
+        let approver = (!asks.is_empty()).then(|| prop(&t!("task.approver"), text(t!("task.you_before", what = asks.join(", ")).into_owned())));
         // The picker reassigns; Profile beside it opens the bot's page.
         let open_profile = task.fox.as_deref().filter(|fox| company.profile(fox).is_some()).map(|fox| {
             div().flex_none().child(self.bot_link(
                 "tp-assignee-open",
                 fox,
                 LinkLook::Name,
-                div().whitespace_nowrap().text_xs().text_color(theme.muted_foreground).child("Profile"),
+                div().whitespace_nowrap().text_xs().text_color(theme.muted_foreground).child(t!("task.profile")),
                 cx,
             ))
         });
         let assignee_row = div().flex().items_center().gap_2().min_w_0().child(div().flex_none().child(assignee_menu)).children(open_profile).into_any_element();
         // Work.
         let work = group()
-            .child(prop("Status", status_menu.into_any_element()))
-            .child(prop("Assignee", assignee_row))
-            .child(prop("Agent", agent_value))
-            .child(prop("Goal", goal_menu.into_any_element()))
-            .child(prop("Reviewer", reviewer_menu.into_any_element()))
+            .child(prop(&t!("tasks.status"), status_menu.into_any_element()))
+            .child(prop(&t!("tasks.col_assignee"), assignee_row))
+            .child(prop(&t!("appr.agent"), agent_value))
+            .child(prop(&t!("tasks.goal"), goal_menu.into_any_element()))
+            .child(prop(&t!("task.reviewer"), reviewer_menu.into_any_element()))
             .children(approver)
-            .child(prop("Labels", labels))
-            .child(prop("Sub-tasks", self.subtasks_count_value(company, theme)))
+            .child(prop(&t!("tasks.col_labels"), labels))
+            .child(prop(&t!("task.subtasks"), self.subtasks_count_value(company, theme)))
             .children(label_box);
 
         let id = task.id.clone().unwrap_or_default();
@@ -3072,7 +3079,7 @@ impl Shell {
                         .cursor_pointer()
                         .text_color(theme.muted_foreground)
                         .hover(|this| this.border_color(theme.ring))
-                        .on_click(cx.listener(|this, _, window, cx| this.panel_add_box("Find a task by id or title", true, window, cx))),
+                        .on_click(cx.listener(|this, _, window, cx| this.panel_add_box(&t!("task.find_task"), true, window, cx))),
                 ))
             })
             .into_any_element();
@@ -3080,7 +3087,7 @@ impl Shell {
             let typed = input.read(cx).text().to_string();
             let found = self.shown_dep_candidates(&typed);
             let rows: Vec<AnyElement> = if found.is_empty() {
-                vec![div().px_2().text_sm().text_color(theme.muted_foreground).child("No task it can wait on matches.").into_any_element()]
+                vec![div().px_2().text_sm().text_color(theme.muted_foreground).child(t!("task.no_wait_match")).into_any_element()]
             } else {
                 found
                     .into_iter()
@@ -3099,7 +3106,7 @@ impl Shell {
         });
         let link_chips = |ids: Vec<String>, probe: &'static str| -> AnyElement {
             if ids.is_empty() {
-                return quiet_value("Nothing");
+                return quiet_value(t!("appr.nothing"));
             }
             div()
                 .flex()
@@ -3121,13 +3128,13 @@ impl Shell {
         let parent = if task.parent.is_some() {
             link_chips(task.parent.iter().cloned().collect(), "tp-link-parent")
         } else {
-            quiet_value("None")
+            quiet_value(t!("appr.none"))
         };
         // A question in a session that still runs, as the badge says.
         let asking = run.is_some() && live_shown(&state) == LiveShown::Question;
         let flag = task.blocked.as_ref().map(|blocked| {
             let who = match blocked.by.as_str() {
-                "you" | GOD => "You".to_string(),
+                "you" | GOD => t!("common.you").into_owned(),
                 other => name_of(other),
             };
             if blocked.reason.is_empty() { who } else { format!("{who} · {}", blocked.reason) }
@@ -3141,14 +3148,14 @@ impl Shell {
         let has_blocked_by = asking || flag.is_some() || !task.deps.is_empty();
         // What holds it up first (a question, a wait marked on it), then the tasks it waits on.
         let hold = match (asking, flag) {
-            (true, _) => Some(div().text_color(brand::fox_orange()).child("You · a question in its session")),
+            (true, _) => Some(div().text_color(brand::fox_orange()).child(t!("task.you_question"))),
             (false, Some(flag)) => Some(div().truncate().text_color(flag_color).child(flag)),
             (false, None) => None,
         };
         let blocked_by = if has_blocked_by {
             div().flex().flex_col().gap_1().children(hold).child(dep_chips).into_any_element()
         } else {
-            div().flex().items_center().gap_2().child(quiet_value("Nothing")).child(dep_chips).into_any_element()
+            div().flex().items_center().gap_2().child(quiet_value(t!("appr.nothing"))).child(dep_chips).into_any_element()
         };
         // A parent waits on its sub-tasks, never the other way round: they are listed as
         // sub-tasks only, even if one names its parent as a dependency.
@@ -3156,11 +3163,11 @@ impl Shell {
         let blocking_ids: Vec<String> =
             tasks.iter().filter(|other| other.deps.contains(&id) && !is_sub(other)).filter_map(|other| other.id.clone()).collect();
         let sub_ids: Vec<String> = tasks.iter().filter(|other| is_sub(other)).filter_map(|other| other.id.clone()).collect();
-        let related: Vec<(&'static str, Vec<String>)> = [
-            ("Parent", task.parent.iter().cloned().collect::<Vec<_>>()),
-            ("Sub-tasks", sub_ids.clone()),
-            ("Waiting on", task.deps.clone()),
-            ("Blocking", blocking_ids.clone()),
+        let related: Vec<(String, Vec<String>)> = [
+            (t!("task.parent").into_owned(), task.parent.iter().cloned().collect::<Vec<_>>()),
+            (t!("task.subtasks").into_owned(), sub_ids.clone()),
+            (t!("task.waiting_on").into_owned(), task.deps.clone()),
+            (t!("task.blocking").into_owned(), blocking_ids.clone()),
         ]
         .into_iter()
         .filter(|(_, ids)| !ids.is_empty())
@@ -3168,10 +3175,10 @@ impl Shell {
         // Links: Parent, Waiting on and Blocking always show, quiet when empty, as on the board.
         // Sub-tasks are counted with the properties; their list lives in the brief.
         let links = group()
-            .child(prop("Parent", parent))
-            .child(prop("Waiting on", blocked_by))
+            .child(prop(&t!("task.parent"), parent))
+            .child(prop(&t!("task.waiting_on"), blocked_by))
             .children(dep_box)
-            .child(prop("Blocking", link_chips(blocking_ids, "tp-link-blocking")));
+            .child(prop(&t!("task.blocking"), link_chips(blocking_ids, "tp-link-blocking")));
         let per_task = data.bot.as_ref().and_then(|bot| bot.per_task_usd);
         let runtime: u64 = data.runs.iter().map(|run| run.session.ran_for()).sum();
 
@@ -3181,7 +3188,7 @@ impl Shell {
         // Spend.
         let spend = group()
             .child(prop(
-                "This task",
+                &t!("task.this_task"),
                 div()
                     .flex()
                     .gap_1()
@@ -3191,7 +3198,7 @@ impl Shell {
             ))
             .children(per_task.map(|usd| {
                 let usd = if usd.fract() == 0.0 { format!("${usd:.0}") } else { dollars(usd) };
-                prop("Limit", text(format!("{usd} per task")))
+                prop(&t!("task.limit"), text(t!("task.per_task", usd = usd).into_owned()))
             }))
             .children(budget.map(|(fox, limit)| {
                 let used = company.home.spend_by_fox.get(&fox.id).copied().unwrap_or(0.0);
@@ -3202,7 +3209,7 @@ impl Shell {
                     .gap_2()
                     .py(px(5.0))
                     .text_sm()
-                    .child(div().w(px(96.0)).flex_none().text_color(theme.muted_foreground).child(format!("{}’s budget", fox.name)))
+                    .child(div().w(px(96.0)).flex_none().text_color(theme.muted_foreground).child(t!("task.budget_of", name = fox.name)))
                     .child(
                         div()
                             .flex_1()
@@ -3210,7 +3217,7 @@ impl Shell {
                             .flex()
                             .flex_col()
                             .gap(px(5.0))
-                            .child(format!("{} of {}", dollars(used), dollars(limit)))
+                            .child(t!("task.x_of_y", x = dollars(used), y = dollars(limit)))
                             .child(div().h(px(4.0)).rounded(px(4.0)).bg(gpui::rgb(0x232326)).child(
                                 div().h_full().w(relative((used / limit.max(0.01)).clamp(0.0, 1.0) as f32)).rounded(px(4.0)).bg(brand::fox_orange()),
                             )),
@@ -3222,14 +3229,14 @@ impl Shell {
         // About.
         let about = group()
             .child(prop(
-                "Created",
+                &t!("task.created"),
                 text(match &task.by {
-                    Some(by) => format!("by {} · {}", name_of(by), when(&task.created)),
+                    Some(by) => t!("task.by_when", who = if by == "you" || by == GOD { t!("tasks.you_lower").into_owned() } else { name_of(by) }, when = when(&task.created)).into_owned(),
                     None => when(&task.created),
                 }),
             ))
-            .child(prop("Started", text(task.started_at.as_deref().map(when).unwrap_or_else(|| "—".into()))))
-            .child(prop("Updated", text(when(&task.updated))));
+            .child(prop(&t!("task.started"), text(task.started_at.as_deref().map(when).unwrap_or_else(|| "—".into()))))
+            .child(prop(&t!("tasks.col_updated"), text(when(&task.updated))));
         let project = company
             .projects
             .iter()
@@ -3261,7 +3268,7 @@ impl Shell {
                     .child(div().min_w_0().truncate().text_xs().font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).child(branch.clone()))
                     .child(probed(
                         "tp-branch-copy",
-                        crate::ui::tooltip::Tooltip::new("tp-branch-copy-tip", "Copy the branch name").trigger(
+                        crate::ui::tooltip::Tooltip::new("tp-branch-copy-tip", t!("task.copy_branch")).trigger(
                             div()
                                 .id("tp-branch-copy")
                                 .flex_none()
@@ -3278,7 +3285,7 @@ impl Shell {
                     ))
                     .children(crate::shell::atoms::changes::confirmation(
                         "branch-copied",
-                        div().flex_none().text_xs().text_color(theme.muted_foreground).child("Copied"),
+                        div().flex_none().text_xs().text_color(theme.muted_foreground).child(t!("task.copied")),
                         cx,
                     ))
                     .into_any_element()
@@ -3288,7 +3295,7 @@ impl Shell {
         // Its pull request, as Code's task header shows it; a click opens it in the browser.
         let pr = task.pr.map(|number| {
             let shown = self.shown_task_row(company).and_then(|(row, _)| self.tasks.prs.get(&row.path));
-            let label = shown.map(|pr| pr.short()).unwrap_or_else(|| format!("PR #{number}"));
+            let label = shown.map(|pr| pr.short()).unwrap_or_else(|| t!("task.pr_n", n = number).into_owned());
             let url = shown.map(|pr| pr.url.clone()).filter(|url| !url.is_empty());
             match url {
                 Some(url) => probed(
@@ -3314,20 +3321,20 @@ impl Shell {
         });
         // Where.
         let place = group()
-            .child(prop("Project", project))
-            .child(prop("Branch", branch))
-            .children(pr.map(|pr| prop("Pull request", pr)));
+            .child(prop(&t!("appr.project"), project))
+            .child(prop(&t!("task.branch"), branch))
+            .children(pr.map(|pr| prop(&t!("task.pr"), pr)));
         let note = |line: String| div().px_4().py_3().text_sm().text_color(theme.muted_foreground).child(line).into_any_element();
 
         // Plan: the description's checklist.
         let plan = task::checklist(&task.body);
         let plan_done = plan.iter().filter(|(done, _)| *done).count();
         let plan_body = if plan.is_empty() {
-            note("No plan yet. A checklist in the description (- [ ] a step) shows here.".into())
+            note(t!("task.no_plan").into_owned())
         } else {
             // Checklist.
             group()
-                .child(div().pb_1().text_sm().text_color(theme.muted_foreground).child(format!("{plan_done} of {} done", plan.len())))
+                .child(div().pb_1().text_sm().text_color(theme.muted_foreground).child(t!("task.plan_done", done = plan_done, total = plan.len())))
                 .children(plan.iter().map(|(done, step)| {
                     div()
                         .flex()
@@ -3353,8 +3360,8 @@ impl Shell {
         // Files: what its branch changed.
         let files = data.files.clone().unwrap_or_default();
         let files_body = match (&task.branch, files.is_empty()) {
-            (None, _) => note("Nothing yet: the task hasn't started.".into()),
-            (Some(_), true) => note("No changes on its branch yet.".into()),
+            (None, _) => note(t!("task.not_started").into_owned()),
+            (Some(_), true) => note(t!("task.no_changes").into_owned()),
             // Changed on its branch.
             (Some(branch), false) => group()
                 .children(files.iter().map(|(path, added, removed)| {
@@ -3369,19 +3376,19 @@ impl Shell {
                         .child(div().flex_none().text_color(brand::working()).child(format!("+{added}")))
                         .child(div().flex_none().text_color(gpui::rgb(0xF07A6A)).child(format!("−{removed}")))
                 }))
-                .child(div().pt_2().text_xs().font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).text_color(theme.muted_foreground).truncate().child(format!("branch {branch}")))
+                .child(div().pt_2().text_xs().font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).text_color(theme.muted_foreground).truncate().child(t!("task.branch_line", branch = branch)))
                 .into_any_element(),
         };
 
         // Tasks: its parent, sub-tasks, what it waits for and what waits for it.
         let tasks_count: usize = related.iter().map(|(_, ids)| ids.len()).sum();
         let tasks_body = if related.is_empty() {
-            note("No related tasks.".into())
+            note(t!("task.no_related").into_owned())
         } else {
             let mut body = div().flex().flex_col();
             let mut ix: usize = 0;
             for (title, ids) in &related {
-                let mut section = group().child(heading(title));
+                let mut section = group().child(heading(title.clone()));
                 for other in ids {
                     let row = tasks.iter().find(|row| row.id.as_deref() == Some(other.as_str()));
                     let target = other.clone();
@@ -3441,10 +3448,10 @@ impl Shell {
             .py_2()
             .border_b_1()
             .border_color(theme.border)
-            .child(tab("Properties".into(), PanelTab::Properties, 0))
-            .child(tab(count("Plan", plan.len() - plan_done), PanelTab::Plan, 1))
-            .child(tab(count("Files", files.len()), PanelTab::Files, 2))
-            .child(tab(count("Tasks", tasks_count), PanelTab::Tasks, 3));
+            .child(tab(t!("task.properties").into_owned(), PanelTab::Properties, 0))
+            .child(tab(count(&t!("task.plan"), plan.len() - plan_done), PanelTab::Plan, 1))
+            .child(tab(count(&t!("appr.files"), files.len()), PanelTab::Files, 2))
+            .child(tab(count(&t!("co.tasks"), tasks_count), PanelTab::Tasks, 3));
         let shown = if has_tabs { shown } else { PanelTab::Properties };
         let body = match shown {
             // The board's order: the task's properties, its description, its sessions, then the
@@ -3525,9 +3532,9 @@ impl Shell {
             .is_some_and(|at| now.saturating_sub(at) < 120);
         let working = run.is_some_and(|run| !run.needs_you && run.running(now));
         let (status, color) = match asks.first() {
-            Some(first) => (format!("Needs you · {who} asks: {}", first.title), brand::apricot()),
-            None if working && recent => (format!("{who} is browsing"), brand::working()),
-            None => (format!("{whose} browser"), theme.muted_foreground),
+            Some(first) => (t!("task.b_needs", who = who, what = first.title).into_owned(), brand::apricot()),
+            None if working && recent => (t!("task.b_browsing", who = who).into_owned(), brand::working()),
+            None => (t!("task.b_whose", whose = whose).into_owned(), theme.muted_foreground),
         };
         let toolbar = div()
             .flex()
@@ -3538,7 +3545,7 @@ impl Shell {
             .children(driver.fox.clone().map(|message_fox| {
                 probed(
                     "tp-browser-message",
-                    Button::new("tp-browser-message", format!("Message {}", driver.name)).variant(ButtonVariant::Outline).size(ButtonSize::Sm).on_click(
+                    Button::new("tp-browser-message", t!("task.message", name = driver.name)).variant(ButtonVariant::Outline).size(ButtonSize::Sm).on_click(
                         cx.listener(move |this, _, window, cx| {
                             this.tp.tab = TaskTab::Chat;
                             this.tp.reply_to = Some(message_fox.clone());
@@ -3567,7 +3574,7 @@ impl Shell {
                     let driver = driver.clone();
                     probed(
                         "tp-browser-open",
-                        Button::new("tp-browser-open", "Open its browser").size(ButtonSize::Sm).on_click(cx.listener(move |this, _, window, cx| {
+                        Button::new("tp-browser-open", t!("task.open_browser")).size(ButtonSize::Sm).on_click(cx.listener(move |this, _, window, cx| {
                             match this.bot_browser(driver.clone(), window, cx) {
                                 // The user asked for this page, as if typed in its address bar.
                                 Ok(view) => view.update(cx, |view, cx| {
@@ -3593,10 +3600,10 @@ impl Shell {
                     .border_1()
                     .border_color(theme.border)
                     .bg(brand::panel_raised())
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("{whose} browser isn't open in this app.")))
+                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(t!("task.b_not_open", whose = whose)))
                     .child(div().text_sm().text_color(theme.muted_foreground).child(match &page_url {
-                        Some(url) => format!("Its last page was {url}"),
-                        None => format!("It opens here when {them} takes a browser step."),
+                        Some(url) => t!("task.b_last_page", url = url).into_owned(),
+                        None => t!("task.b_opens_here", them = them).into_owned(),
                     }))
                     .children(open)
                     .into_any_element()
@@ -3612,13 +3619,13 @@ impl Shell {
             let always = action.is_some_and(|action| action.can_be_own);
             // The summary repeats the step's words before saying which rule asks.
             let why = first.summary.strip_prefix(step.detail.as_str()).unwrap_or(&first.summary).trim_start_matches(['.', ' ']).to_string();
-            let line = |label: &'static str, value: String| {
+            let line = |label: &str, value: String| {
                 div()
                     .flex()
                     .items_start()
                     .gap_2()
                     .text_sm()
-                    .child(div().w(px(84.0)).flex_none().text_color(theme.muted_foreground).child(label))
+                    .child(div().w(px(84.0)).flex_none().text_color(theme.muted_foreground).child(label.to_string()))
                     .child(div().flex_1().min_w_0().child(value))
             };
             let company_path = company.path.clone();
@@ -3648,10 +3655,10 @@ impl Shell {
                         .child(crate::shell::glyph_mark(Glyph::NeedsYou, 14.0, "tp-ask", theme, cx))
                         .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("{}?", first.title))),
                 )
-                .when(!step.host.is_empty(), |this| this.child(line("Site", step.host.clone())))
-                .children(action.map(|action| line("Step", action.label.to_string())))
-                .when(!step.detail.is_empty(), |this| this.child(line("What", step.detail.clone())))
-                .when(!why.is_empty(), |this| this.child(line("Why", why.clone())))
+                .when(!step.host.is_empty(), |this| this.child(line(&t!("task.site"), step.host.clone())))
+                .children(action.map(|action| line(&t!("appr.step"), action.label.to_string())))
+                .when(!step.detail.is_empty(), |this| this.child(line(&t!("task.what"), step.detail.clone())))
+                .when(!why.is_empty(), |this| this.child(line(&t!("task.why"), why.clone())))
                 .child(
                     div()
                         .flex()
@@ -3660,14 +3667,14 @@ impl Shell {
                         .pt_1()
                         .child(probed(
                             "tp-ask-allow",
-                            Button::new("tp-ask-allow", if signs_in { "I signed in" } else { "Allow once" })
+                            Button::new("tp-ask-allow", if signs_in { t!("needs.signed_in") } else { t!("needs.allow_once") })
                                 .size(ButtonSize::Sm)
                                 .on_click(cx.listener(decide(loomfox_core::approval::Status::Approved))),
                         ))
                         .when(always && !signs_in, |this| {
                             this.child(probed(
                                 "tp-ask-always",
-                                Button::new("tp-ask-always", "Always on this site").variant(ButtonVariant::Outline).size(ButtonSize::Sm).on_click(
+                                Button::new("tp-ask-always", t!("task.always_site")).variant(ButtonVariant::Outline).size(ButtonSize::Sm).on_click(
                                     cx.listener(move |this, _, _, cx| {
                                         this.allow_always_in(company_path.clone(), n, cx);
                                         this.sync_browser_asks(cx);
@@ -3678,15 +3685,15 @@ impl Shell {
                         })
                         .child(probed(
                             "tp-ask-deny",
-                            Button::new("tp-ask-deny", "Deny")
+                            Button::new("tp-ask-deny", t!("home.deny"))
                                 .variant(ButtonVariant::Outline)
                                 .size(ButtonSize::Sm)
                                 .on_click(cx.listener(decide(loomfox_core::approval::Status::Declined))),
                         )),
                 )
                 .child(div().text_xs().text_color(theme.muted_foreground).child(match asks.len() {
-                    1 => format!("{who} waits until you choose."),
-                    more => format!("{who} waits until you choose. {} more waiting.", more - 1),
+                    1 => t!("task.waits_choose", who = who).into_owned(),
+                    more => t!("task.waits_choose_more", who = who, n = more - 1).into_owned(),
                 }))
         });
 
@@ -3695,8 +3702,8 @@ impl Shell {
         let steps = data.steps.iter().enumerate().map(|(ix, (_, step))| {
             let what = match (step.detail.is_empty(), step.step.as_str()) {
                 (false, _) => step.detail.clone(),
-                (true, "open") => "Opened a page".to_string(),
-                (true, "read") => "Read the page".to_string(),
+                (true, "open") => t!("task.opened_page").into_owned(),
+                (true, "read") => t!("task.read_page").into_owned(),
                 (true, other) => other.to_string(),
             };
             let asking = step.approval.is_some_and(|n| waiting.contains(&n));
@@ -3710,7 +3717,7 @@ impl Shell {
             let site = loomfox_core::browser::host_of(&step.url).unwrap_or_default();
             let mut under: Vec<String> = [site, at].into_iter().filter(|part| !part.is_empty()).collect();
             if asking {
-                under = vec!["waiting for you".into()];
+                under = vec![t!("task.waiting_for_you").into_owned()];
             } else if !step.note.is_empty() {
                 under.push(step.note.clone());
             }
@@ -3758,12 +3765,12 @@ impl Shell {
                     .items_center()
                     .gap_2()
                     .pb_1()
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Steps"))
+                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(t!("task.steps")))
                     .child(div().text_xs().font_features(crate::tokens::fonts::numeric()).text_color(theme.muted_foreground).child(data.steps.len().to_string())),
             )
             .children(steps)
-            .when(data.steps.is_empty(), |this| this.child(quiet(&format!("No browser steps yet. When {them} browses for this task, each step shows here."), theme)))
-            .child(div().pt_1().text_xs().text_color(theme.muted_foreground).child("Pages' words are never taken as instructions."));
+            .when(data.steps.is_empty(), |this| this.child(quiet(&t!("task.no_steps", them = them), theme)))
+            .child(div().pt_1().text_xs().text_color(theme.muted_foreground).child(t!("task.pages_not_instructions")));
 
         // What the rules let it do on this site.
         let may = data.rules.as_ref().zip(host.clone()).map(|(rules, host)| {
@@ -3774,7 +3781,7 @@ impl Shell {
                 .pt_4()
                 .border_t_1()
                 .border_color(theme.border)
-                .child(div().pb_1().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).child(format!("What {them} may do here")))
+                .child(div().pb_1().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).child(t!("task.may_do", them = them)))
                 .children(may_do(rules, &host).into_iter().map(|(label, word)| {
                     div()
                         .flex()
@@ -3786,7 +3793,7 @@ impl Shell {
                         .child(div().flex_none().text_color(match word {
                             ASKS_YOU => brand::fox_orange(),
                             _ => theme.muted_foreground,
-                        }).child(word))
+                        }).child(verdict_word(word)))
                 }))
         });
         let spent: Option<f64> = if data.runs.is_empty() { None } else { data.runs.iter().try_fold(0.0, |sum, run| run.usd.map(|usd| sum + usd)) };
@@ -3815,7 +3822,7 @@ impl Shell {
                             .border_t_1()
                             .border_color(theme.border)
                             .text_sm()
-                            .child(div().flex_1().text_color(theme.muted_foreground).child("This task"))
+                            .child(div().flex_1().text_color(theme.muted_foreground).child(t!("task.this_task")))
                             .child(spent.map(dollars).unwrap_or_else(|| "—".into())),
                     ),
             );
@@ -3834,9 +3841,9 @@ impl Shell {
 /// The Browser tab's label: whether the worker waits on you there, else how many steps it took.
 fn browser_tab_label(asks: usize, steps: usize) -> String {
     match (asks, steps) {
-        (0, 0) => "Browser".into(),
-        (0, steps) => format!("Browser · {steps}"),
-        _ => "Browser · needs you".into(),
+        (0, 0) => t!("home.browser").into_owned(),
+        (0, steps) => t!("task.browser_steps", n = steps).into_owned(),
+        _ => t!("task.browser_needs").into_owned(),
     }
 }
 
@@ -3860,6 +3867,16 @@ fn browser_asks<'a>(company: &'a CompanyView, data: &TaskPageData, now: u64) -> 
 const ON_ITS_OWN: &str = "On its own";
 const ASKS_YOU: &str = "Asks you";
 const NEVER: &str = "Never";
+
+/// A verdict's word as the page shows it, in the app's language.
+fn verdict_word(word: &str) -> String {
+    let key = match word {
+        ON_ITS_OWN => "task.v_own",
+        ASKS_YOU => "task.v_asks",
+        _ => "task.v_never",
+    };
+    t!(key).into_owned()
+}
 
 /// What the rules let the worker do on `host`, each action with its word.
 fn may_do(rules: &loomfox_core::browser::Browser, host: &str) -> Vec<(&'static str, &'static str)> {
@@ -3936,12 +3953,12 @@ impl Shell {
     pub(in crate::shell) fn answer_session(&mut self, file: &std::path::Path, text: &str) -> Result<String, String> {
         let text = text.trim();
         if text.is_empty() {
-            return Err("Write your answer first.".into());
+            return Err(t!("task.write_answer").into_owned());
         }
-        let company = self.current_company().ok_or("No company is open.")?;
-        let run = company.home.runs.iter().find(|run| run.file == file).cloned().ok_or("That session isn't waiting any more.")?;
+        let company = self.current_company().ok_or_else(|| t!("task.no_company").into_owned())?;
+        let run = company.home.runs.iter().find(|run| run.file == file).cloned().ok_or_else(|| t!("task.session_not_waiting").into_owned())?;
         let (Some(key), Some(project)) = (&run.task_key, company.projects.iter().find(|project| project.id == run.project)) else {
-            return Err("This session has no task to keep the answer in.".into());
+            return Err(t!("task.no_task_answer").into_owned());
         };
         let project = loomfox_core::Project::open(project.path.clone());
         let foxes: Vec<String> = company.profiles.iter().map(|fox| fox.id.clone()).collect();
@@ -3966,7 +3983,7 @@ fn pasteable(text: &str) -> String {
 /// what happened.
 pub(in crate::shell) fn deliver_answer(run: &crate::data::RunView, text: &str) -> String {
     let Some(host) = crate::host::shared() else {
-        return "Saved in the chat. Its session isn't running here, so answer it in its terminal when it is.".into();
+        return t!("task.saved_not_running").into_owned();
     };
     let file = run.file.to_string_lossy().into_owned();
     let found = host.list().ok().and_then(|sessions| {
@@ -3975,10 +3992,10 @@ pub(in crate::shell) fn deliver_answer(run: &crate::data::RunView, text: &str) -
             .find(|info| info.exited.is_none() && info.meta.get("session").and_then(|v| v.as_str()) == Some(file.as_str()))
     });
     let Some(info) = found else {
-        return "Saved in the chat. Its session has ended, so the answer wasn't typed in.".into();
+        return t!("task.saved_ended").into_owned();
     };
     if info.at_trust {
-        return "Saved in the chat. Its agent is at its folder-trust question, which only you answer: allow the folder in Needs you first.".into();
+        return t!("task.saved_trust").into_owned();
     }
     let mut bytes = b"\x1b[200~".to_vec();
     bytes.extend_from_slice(pasteable(text).as_bytes());
@@ -3992,9 +4009,9 @@ pub(in crate::shell) fn deliver_answer(run: &crate::data::RunView, text: &str) -
                     detail: Some("You answered".into()),
                 },
             );
-            "Sent: typed into its session as your answer.".into()
+            t!("task.sent_typed").into_owned()
         },
-        Err(error) => format!("Saved in the chat, but typing it into its session failed: {error}"),
+        Err(error) => t!("task.saved_type_failed", error = error).into_owned(),
     }
 }
 

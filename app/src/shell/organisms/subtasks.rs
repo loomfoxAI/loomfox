@@ -146,12 +146,12 @@ pub(in crate::shell) fn moved_to(ids: &[String], id: &str, target: &str) -> Vec<
 /// long its session has worked, else the state's own word.
 pub(in crate::shell) fn status_word(state: &TaskState, status: TaskStatus, working_since: Option<u64>, now: u64) -> String {
     match state {
-        TaskState::Queued | TaskState::NoSession if status == TaskStatus::Todo => "To do".into(),
+        TaskState::Queued | TaskState::NoSession if status == TaskStatus::Todo => t!("tasks.status_todo").into_owned(),
         TaskState::Working { .. } => match working_since {
-            Some(since) => format!("Working {}", loomfox_core::time::age(since, now)),
-            None => "Working".into(),
+            Some(since) => t!("tasks.working_for", age = crate::i18n::age(now.saturating_sub(since))).into_owned(),
+            None => t!("session.state.working").into_owned(),
         },
-        state => state.badge_word(),
+        state => crate::shell::molecules::task_state::badge_word(state).to_string(),
     }
 }
 
@@ -322,7 +322,7 @@ impl Shell {
     fn make_subtasks(&mut self, titles: Vec<String>, fox: Option<String>, agent: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(data) = &self.tp.data else { return };
         let Some(parent) = data.task.id.clone() else {
-            self.co.error = Some("Only a task with an id can have sub-tasks.".into());
+            self.co.error = Some(t!("sub.needs_id").into());
             cx.notify();
             return;
         };
@@ -453,7 +453,7 @@ impl Shell {
     pub(in crate::shell) fn subtasks_count_value(&self, company: &CompanyView, theme: &Theme) -> AnyElement {
         let (done, total) = done_of(&self.shown_subtasks(company));
         if total == 0 {
-            return div().text_color(theme.foreground).child("None yet").into_any_element();
+            return div().text_color(theme.foreground).child(t!("sub.none_yet")).into_any_element();
         }
         probed(
             "tp-sub-count",
@@ -463,7 +463,7 @@ impl Shell {
                 .gap(px(6.0))
                 .child(count_ring(done, total, 12.0))
                 .child(div().font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).text_size(px(12.0)).child(format!("{done}/{total}")))
-                .child(div().text_color(theme.muted_foreground).child("done")),
+                .child(div().text_color(theme.muted_foreground).child(t!("sub.done"))),
         )
     }
 
@@ -473,7 +473,7 @@ impl Shell {
         let rows = self.shown_subtasks(company);
         let (done, total) = done_of(&rows);
         let adding = self.tp.subs.add.as_ref().map(|(add, _)| add.clone());
-        let heading = div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(theme.foreground).child("Sub-tasks");
+        let heading = div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(theme.foreground).child(t!("task.subtasks"));
         let count = |done: usize, total: usize| {
             div()
                 .min_w_0()
@@ -481,7 +481,7 @@ impl Shell {
                 .items_center()
                 .gap(px(10.0))
                 .child(progress_bar(done, total))
-                .child(div().flex_none().whitespace_nowrap().text_size(px(13.0)).text_color(rgb(0x8E8D91)).child(format!("{done} of {total} done")))
+                .child(div().flex_none().whitespace_nowrap().text_size(px(13.0)).text_color(rgb(0x8E8D91)).child(t!("task.plan_done", done = done, total = total)))
         };
 
         // All done: the summary row alone, which opens the list again.
@@ -542,7 +542,7 @@ impl Shell {
                         .text_color(rgb(0xAAA9AD))
                         .hover(|this| this.bg(rgb(0x141416)).text_color(rgb(0xF6F5F4)))
                         .child(icon(PLUS).size(px(13.0)).text_color(rgb(0xAAA9AD)))
-                        .child("Add")
+                        .child(t!("sub.add"))
                         .on_click(cx.listener(|this, _, window, cx| this.start_subtask(window, cx))),
                 ))
             });
@@ -569,7 +569,7 @@ impl Shell {
                 .cursor_pointer()
                 .hover(|this| this.bg(rgb(0x141416)))
                 .child(icon(PLUS).size(px(14.0)).text_color(rgb(0x8E8D91)))
-                .child("Add a sub-task")
+                .child(t!("sub.add_subtask"))
                 .child(div().flex_1())
                 .child(
                     div()
@@ -577,7 +577,7 @@ impl Shell {
                         .items_center()
                         .gap(px(6.0))
                         .text_size(px(12.0))
-                        .child("or press")
+                        .child(t!("sub.or_press"))
                         .child(
                             div()
                                 .px(px(5.0))
@@ -604,7 +604,7 @@ impl Shell {
                         .font_weight(FontWeight::MEDIUM)
                         .hover(|this| this.underline())
                         .child(icon(LIST).size(px(14.0)).text_color(theme.foreground))
-                        .child(format!("Make one from each of the {items} checklist item{} above", if items == 1 { "" } else { "s" }))
+                        .child(crate::i18n::count(items, "sub.from_list"))
                         .on_click(cx.listener(|this, _, window, cx| this.subtasks_from_list(window, cx))),
                 )
             });
@@ -624,7 +624,7 @@ impl Shell {
                         .pl(px(2.0))
                         .text_size(px(12.5))
                         .text_color(rgb(0x8E8D91))
-                        .child(div().min_w_0().child("Each sub-task is its own task with its own bot and session."))
+                        .child(div().min_w_0().child(t!("sub.each_own")))
                         .children(suggestion),
                 )
         });
@@ -725,8 +725,8 @@ impl Shell {
                         .items_center()
                         .gap(px(8.0))
                         .child(you_avatar(18.0, theme))
-                        .child(div().font_weight(FontWeight::MEDIUM).child("You"))
-                        .child(div().text_size(px(12.0)).text_color(rgb(0x8E8D91)).child("no agent, a to-do for you")),
+                        .child(div().font_weight(FontWeight::MEDIUM).child(t!("common.you")))
+                        .child(div().text_size(px(12.0)).text_color(rgb(0x8E8D91)).child(t!("sub.todo_for_you"))),
                 )
                 .checked(row.fox.is_none())
                 .close_on_select(true)
@@ -758,18 +758,18 @@ impl Shell {
                     cx.notify();
                 }
             }))
-            .item(MenuItem::new(format!("Open {id}")).icon_svg(EXTERNAL_LINK).on_select(cx.listener(move |this, _, window, cx| {
+            .item(MenuItem::new(t!("appr.open_id", id = id)).icon_svg(EXTERNAL_LINK).on_select(cx.listener(move |this, _, window, cx| {
                 this.tp.subs.menu = None;
                 this.open_task_id(&open_id, window, cx);
             })))
-            .item(MenuItem::new("Move up").icon_svg(ARROW_UP).shortcut("⌥↑").disabled(first).on_select(cx.listener(move |this, _, _, cx| this.move_subtask(&up_id, true, cx))))
-            .item(MenuItem::new("Move down").icon_svg(ARROW_DOWN).shortcut("⌥↓").disabled(last).on_select(cx.listener(move |this, _, _, cx| this.move_subtask(&down_id, false, cx))))
+            .item(MenuItem::new(t!("sub.move_up")).icon_svg(ARROW_UP).shortcut("⌥↑").disabled(first).on_select(cx.listener(move |this, _, _, cx| this.move_subtask(&up_id, true, cx))))
+            .item(MenuItem::new(t!("sub.move_down")).icon_svg(ARROW_DOWN).shortcut("⌥↓").disabled(last).on_select(cx.listener(move |this, _, _, cx| this.move_subtask(&down_id, false, cx))))
             .separator()
-            .item(MenuItem::new(format!("Remove from {parent_id}")).icon_svg(X).on_select(cx.listener(move |this, _, _, cx| {
+            .item(MenuItem::new(t!("sub.remove_from", parent = parent_id)).icon_svg(X).on_select(cx.listener(move |this, _, _, cx| {
                 this.tp.subs.menu = None;
                 this.change_subtask(&unlink_row, cx, |project, child| task::set_parent(project, child, None));
             })))
-            .item(MenuItem::new("Delete sub-task").icon_svg(TRASH).destructive(true).on_select(cx.listener(move |this, _, _, cx| {
+            .item(MenuItem::new(t!("sub.delete")).icon_svg(TRASH).destructive(true).on_select(cx.listener(move |this, _, _, cx| {
                 this.tp.subs.menu = None;
                 // The task store's own delete (discard), after its confirm.
                 this.open_discard(delete_path.clone(), cx);

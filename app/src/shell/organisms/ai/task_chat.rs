@@ -320,8 +320,8 @@ impl Shell {
         if shown.is_empty() {
             let who = task.fox.as_deref().and_then(|fox| company.profile(fox)).map(|fox| fox.name.clone());
             let line = match who {
-                Some(name) => format!("No messages yet. Write below and {name} answers here."),
-                None => "No messages yet. Write below to leave a note on the task.".to_string(),
+                Some(name) => t!("tchat.empty_bot", name = name).into_owned(),
+                None => t!("tchat.empty").into_owned(),
             };
             return div().text_sm().text_color(dim()).child(line).into_any_element();
         }
@@ -879,7 +879,7 @@ impl Shell {
         {
             let fox = data.task.fox.clone().unwrap_or_default();
             let name = company.profile(&fox).map(|fox| fox.name.clone()).unwrap_or(fox);
-            return Some(ai::delivery_line(still(CHECK, ok), format!("{name} got your message · {}", clock(got, now)), ok));
+            return Some(ai::delivery_line(still(CHECK, ok), t!("tchat.got", name = name, at = clock(got, now)).into_owned(), ok));
         }
         // Answered: the first bot message after it.
         if let Some(answer) = data.chat[ix + 1..].iter().find(|other| other.by != GOD).and_then(|other| loomfox_core::time::parse_rfc3339(&other.ts))
@@ -900,24 +900,24 @@ impl Shell {
                 && ask.access.as_ref().is_some_and(|access| access.fox == fox && access.task.as_deref() == Some(task.key.as_str()))
         });
         if held {
-            return Some(ai::delivery_line(still(CIRCLE_DOT, brand::fox_orange()), format!("Held: {name} needs your OK first"), brand::fox_orange()));
+            return Some(ai::delivery_line(still(CIRCLE_DOT, brand::fox_orange()), t!("tchat.held_ok", name = name).into_owned(), brand::fox_orange()));
         }
         let spin = |cx: &mut Context<Self>| crate::shell::molecules::chat::spin(format!("tp-you-{ix}-spin"), theme, cx);
         let working = |since: u64, cx: &mut Context<Self>| {
-            Some(ai::delivery_line(spin(cx), format!("{name} is working · {}", model::elapsed(now.saturating_sub(since))), brand::working()))
+            Some(ai::delivery_line(spin(cx), t!("brief.is_working", name = name, elapsed = model::elapsed(now.saturating_sub(since))).into_owned(), brand::working()))
         };
         if let Some(sent_now) = self.tp.sent.as_ref().filter(|sent_now| sent_now.task == task.key && sent_now.at + 2 >= sent) {
             return match delivery(sent_now, &data.chat, &data.runs) {
-                Delivery::Sending => Some(ai::delivery_line(still(CIRCLE_DASHED, dim()), "Sending…".into(), dim())),
-                Delivery::Queued => Some(ai::delivery_line(still(CLOCK, dim()), format!("{name} gets it when this turn ends"), dim())),
+                Delivery::Sending => Some(ai::delivery_line(still(CIRCLE_DASHED, dim()), t!("tchat.sending").into_owned(), dim())),
+                Delivery::Queued => Some(ai::delivery_line(still(CLOCK, dim()), t!("task.gets_turn_end", name = name).into_owned(), dim())),
                 Delivery::Received => {
                     let got = data.runs.iter().filter_map(|run| run.session.turn_started).filter(|at| *at + 2 >= sent).max().unwrap_or(sent);
-                    Some(ai::delivery_line(still(CHECK, ok), format!("{name} got your message · {}", clock(got, now)), ok))
+                    Some(ai::delivery_line(still(CHECK, ok), t!("tchat.got", name = name, at = clock(got, now)).into_owned(), ok))
                 },
                 Delivery::Working { since, .. } => working(since, cx),
                 Delivery::Held(why) => {
                     let why = why.trim_end_matches('.');
-                    let words = if why.starts_with(&name) { format!("Held: {why}") } else { format!("Held: {name} wasn't woken: {why}") };
+                    let words = if why.starts_with(&name) { t!("tchat.held", why = why).into_owned() } else { t!("tchat.held_not_woken", name = name, why = why).into_owned() };
                     Some(ai::delivery_line(still(CIRCLE_DOT, brand::fox_orange()), words, brand::fox_orange()))
                 },
                 Delivery::Answered => None,
@@ -929,7 +929,7 @@ impl Shell {
         if last_of_run && matches!(views[turn.run].turn(), Turn::Working { .. }) {
             return working(turn.start, cx);
         }
-        Some(ai::delivery_line(still(CHECK, ok), format!("{name} got your message · {}", clock(turn.start, now)), ok))
+        Some(ai::delivery_line(still(CHECK, ok), t!("tchat.got", name = name, at = clock(turn.start, now)).into_owned(), ok))
     }
 
     /// Copy, Good, Bad and Retry under an answer, as 28px ghost circles with tooltips. Good and
