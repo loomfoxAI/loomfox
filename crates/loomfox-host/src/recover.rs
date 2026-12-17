@@ -229,21 +229,19 @@ fn trusted_launch(company: &loomfox_core::Company, run: &loomfox_core::dispatch:
     }
     let started_in = real(Path::new(worktree))?;
     // The folder its launch kept (a tab you opened for it in Code mode may be on any row of its
-    // project): only a folder of that project, its task's, its repository or one of the
-    // repository's own worktrees as git lists them. From before it was kept: its run's folder.
+    // project): only its run's own folder, its project's repository, or one of the
+    // repository's own worktrees in the project. From before it was kept: its run's folder.
     let home = match &run.folder {
         Some(kept) => {
             let home = real(kept)?;
-            let a_row = project.as_ref().and_then(|project| project.repo()).is_some_and(|repo| {
+            // The repository itself, or one of its own worktrees directly under the project's
+            // `worktrees/` or `work/` (git there names the repository's `.git`, and the
+            // repository lists it): never one added elsewhere, whatever git lists.
+            let a_row = project.as_ref().is_some_and(|project| {
                 let real = |path: &Path| path.canonicalize().ok();
-                real(&repo).is_some_and(|repo| {
-                    repo == home
-                        || loomfox_core::git::list_worktrees(&repo)
-                            .unwrap_or_default()
-                            .iter()
-                            .filter(|worktree| !worktree.prunable)
-                            .any(|worktree| real(&worktree.path).as_ref() == Some(&home))
-                })
+                let Some(repo) = project.repo().and_then(|repo| real(&repo)) else { return false };
+                let under = |name: &str| real(&project.path.join(name)).is_some_and(|dir| home.parent() == Some(dir.as_path()));
+                repo == home || ((under("worktrees") || under("work")) && loomfox_core::worker::is_worktree_of(&home, &repo))
             });
             if home != folder && !a_row {
                 return Err(tampered(run, "its run names a folder that isn't its project's"));

@@ -2227,9 +2227,9 @@ fresh run. Locks untouched for a week are cleared. The folder is resolved once (
 followed), and the gates and the spawn use that path. A run younger than `SPAWN_GRACE` with no end or resume recorded
 may still be launching and isn't resumed. Its launch is made again from Loomfox's own records,
 never from the session file (its agent can write it): the bot's agent now, the folder its launch
-kept in its run (`Run::folder`; only its run's own folder, or its project's repository or one of
-the repository's worktrees as `git worktree list` has them, for a tab you opened for it in Code
-mode), its task's key, the bot's settings, and the resume
+kept in its run (`Run::folder`; only its run's own folder, or, for a tab you opened for it in
+Code mode, its project's repository or one of the repository's own worktrees directly under the
+project's `worktrees/` or `work/`, never one git lists elsewhere), its task's key, the bot's settings, and the resume
 flag with the conversation id kept in the run's record (`dispatch::Run::conversation`: chosen at
 launch, `--session-id`, or at a fresh start in its place). Only those resume by themselves. An
 agent that takes no id at launch (Codex, Devin) has the first id Loomfox's own hook reports kept

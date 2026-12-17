@@ -3122,32 +3122,38 @@ while [ ! -f '{stubs}/finish' ]; do sleep 0.1; done"#
     std::fs::write(&file, &text).unwrap();
     std::fs::write(&runs()[0].file, &run_text).unwrap();
     host.close();
-    // Both name a folder that isn't one of its project's (a plain folder under worktrees/, not a
-    // worktree git lists): refused as well.
-    let plain = folder.join("worktrees/not-a-worktree");
-    std::fs::create_dir_all(&plain).unwrap();
-    let both: Vec<String> = text
-        .lines()
-        .map(|line| {
-            let mut record: serde_json::Value = serde_json::from_str(line).unwrap();
-            if record["event"] == "start" {
-                record["worktree"] = serde_json::json!(plain.to_string_lossy());
-            }
-            record.to_string()
-        })
-        .collect();
-    std::fs::write(&file, both.join("\n") + "\n").unwrap();
-    let mut moved = runs()[0].clone();
-    moved.folder = Some(plain.canonicalize().unwrap());
-    loomfox_core::dispatch::save(&moved).unwrap();
-    kill_host();
-    let host = host_of(&env, spawn_host(&env, Some(loomfox_host::BUILD)));
-    let clicked = loomfox_host::recover::respawn(&host, &file, &loomfox_agents::catalog::builtins(), loomfox_term::GridSize::default()).map(|_| ());
-    assert!(clicked.as_ref().is_err_and(|why| why.contains("isn't its project's")), "{clicked:?}");
-    assert!(read_stub("started-2").is_none());
-    std::fs::write(&file, &text).unwrap();
-    std::fs::write(&runs()[0].file, &run_text).unwrap();
-    host.close();
+    // Both name a folder that isn't one of its project's: a plain folder under worktrees/ (not a
+    // worktree), or a worktree of its repository git lists but added outside the project (a bot
+    // can `git worktree add` anywhere). Refused as well.
+    let outside = env.home.join("elsewhere-week-view");
+    git(&repo, &["worktree", "add", "-b", "elsewhere", &outside.to_string_lossy(), "HEAD"]);
+    assert!(git(&repo, &["worktree", "list"]).contains("elsewhere-week-view"), "git lists it");
+    let plain_folder = folder.join("worktrees/not-a-worktree");
+    std::fs::create_dir_all(&plain_folder).unwrap();
+    for plain in [plain_folder, outside] {
+        let both: Vec<String> = text
+            .lines()
+            .map(|line| {
+                let mut record: serde_json::Value = serde_json::from_str(line).unwrap();
+                if record["event"] == "start" {
+                    record["worktree"] = serde_json::json!(plain.to_string_lossy());
+                }
+                record.to_string()
+            })
+            .collect();
+        std::fs::write(&file, both.join("\n") + "\n").unwrap();
+        let mut moved = runs()[0].clone();
+        moved.folder = Some(plain.canonicalize().unwrap());
+        loomfox_core::dispatch::save(&moved).unwrap();
+        kill_host();
+        let host = host_of(&env, spawn_host(&env, Some(loomfox_host::BUILD)));
+        let clicked = loomfox_host::recover::respawn(&host, &file, &loomfox_agents::catalog::builtins(), loomfox_term::GridSize::default()).map(|_| ());
+        assert!(clicked.as_ref().is_err_and(|why| why.contains("isn't its project's")), "{}: {clicked:?}", plain.display());
+        assert!(read_stub("started-2").is_none());
+        std::fs::write(&file, &text).unwrap();
+        std::fs::write(&runs()[0].file, &run_text).unwrap();
+        host.close();
+    }
 
     // A run from before Loomfox kept its ids (none kept), or one whose agent reported its id
     // itself (Codex's thread id): never resumed by mail, which waits; opening its tab resumes
