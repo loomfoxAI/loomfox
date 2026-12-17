@@ -71,7 +71,7 @@ pub(in crate::shell) struct DirectUi {
 
 impl DirectUi {
     pub fn new(cx: &mut Context<Shell>) -> Self {
-        let input = PromptInput::new("What should happen, and when?", cx);
+        let input = PromptInput::new(t!("dm.what_when").into_owned(), cx);
         cx.subscribe(&input.text, |_, _, _: &crate::ui::input::InputEvent, cx| cx.notify()).detach();
         let step_input = cx.new(TextInput::new);
         cx.subscribe(&step_input, |this: &mut Shell, _, event: &InputEvent, cx| {
@@ -80,7 +80,7 @@ impl DirectUi {
             }
         })
         .detach();
-        let add_input = cx.new(|cx| TextInput::new(cx).placeholder("Add a step"));
+        let add_input = cx.new(|cx| TextInput::new(cx).placeholder(t!("dm.add_step").to_string()));
         cx.subscribe(&add_input, |this: &mut Shell, input, event: &InputEvent, cx| {
             if let InputEvent::Submit(text) = event {
                 let text = text.to_string();
@@ -166,12 +166,12 @@ impl Shell {
         self.direct_load(&fox);
         let hint = if self.direct_is_lead() {
             match (&self.direct.draft, self.current_company().and_then(|company| company.profile(&fox))) {
-                (Some(_), Some(lead)) => format!("Tell {} what to change, or edit the steps on the right", lead.name),
-                _ => "What should happen, and when?".to_string(),
+                (Some(_), Some(lead)) => t!("dm.tell_change", name = lead.name).into_owned(),
+                _ => t!("dm.what_when").to_string(),
             }
         } else {
             let name = self.current_company().and_then(|company| company.profile(&fox)).map(|fox| fox.name.clone()).unwrap_or_default();
-            format!("Message {name}")
+            t!("dm.message", name = name).into_owned()
         };
         self.direct.input.text.update(cx, |input, cx| input.set_placeholder(hint, cx));
         self.direct.side = None;
@@ -249,7 +249,7 @@ impl Shell {
             self.direct_hold(std::env::split_paths(&paths).filter(|path| !path.as_os_str().is_empty()).collect(), cx);
             return;
         }
-        let paths = cx.prompt_for_paths(gpui::PathPromptOptions { files: true, directories: false, multiple: true, prompt: Some("Attach".into()) });
+        let paths = cx.prompt_for_paths(gpui::PathPromptOptions { files: true, directories: false, multiple: true, prompt: Some(t!("dm.attach").into_owned().into()) });
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = paths.await else { return };
             let _ = this.update(cx, |this, cx| this.direct_hold(paths, cx));
@@ -290,7 +290,7 @@ impl Shell {
         let mut written = None;
         let started = company
             .profile(&fox)
-            .ok_or_else(|| "they aren't in this company any more".to_string())
+            .ok_or_else(|| t!("dm.not_here").to_string())
             .and_then(|lead| self.dm_writer(&path, lead))
             .and_then(|(writer, by)| {
                 // Which agent and model this answer is from, as it starts: a switch meanwhile waits.
@@ -311,7 +311,7 @@ impl Shell {
         };
         self.direct.run += 1;
         let run = self.direct.run;
-        self.direct.busy = Some(format!("{who} is drafting…"));
+        self.direct.busy = Some(t!("dm.drafting_who", who = who).into_owned());
         crate::platform::play_sent_sound();
         self.direct.busy_since = Some(loomfox_core::time::now_secs());
         self.tick_while_live(cx);
@@ -363,7 +363,7 @@ impl Shell {
                 let line = prepared.skipped_line(who);
                 (prepared.turns, prepared.read, line)
             },
-            Err(_) => (turns.to_vec(), None, Some(format!("{who} can't open these files: their folder isn't safe to share (it's a link or has unusual characters)."))),
+            Err(_) => (turns.to_vec(), None, Some(t!("dm.cant_open", who = who).into_owned())),
         }
     }
 
@@ -378,7 +378,7 @@ impl Shell {
         let mut written = None;
         let started = company
             .profile(&fox)
-            .ok_or_else(|| "they aren't in this company any more".to_string())
+            .ok_or_else(|| t!("dm.not_here").to_string())
             .and_then(|worker| self.dm_writer(&path, worker))
             .and_then(|(writer, by)| {
                 written = Some(by);
@@ -397,7 +397,7 @@ impl Shell {
         };
         self.direct.run += 1;
         let run = self.direct.run;
-        self.direct.busy = Some(format!("{who} is writing…"));
+        self.direct.busy = Some(t!("dm.writing_who", who = who).into_owned());
         crate::platform::play_sent_sound();
         self.direct.busy_since = Some(loomfox_core::time::now_secs());
         self.tick_while_live(cx);
@@ -505,7 +505,7 @@ impl Shell {
             .map(|(ix, turn)| {
                 let mut extra: Vec<AnyElement> = Vec::new();
                 if turn.drafted {
-                    extra.push(div().text_xs().text_color(brand::apricot()).child("updated the draft").into_any_element());
+                    extra.push(div().text_xs().text_color(brand::apricot()).child(t!("dm.updated_draft").to_string()).into_any_element());
                 }
                 if !turn.yours() && ix == last && dm.busy.is_none() && !turn.questions.is_empty() {
                     extra.push(
@@ -538,12 +538,12 @@ impl Shell {
         }
         let body: Vec<AnyElement> = if rows.is_empty() {
             let hint = if self.direct_is_lead() {
-                format!(
-                    "Tell {} what should happen, and when. It asks what it needs and keeps a draft of the workflow beside the conversation.",
-                    lead.name
-                )
+                t!(
+                    "dm.lead_empty",
+                    name = lead.name
+                ).into_owned()
             } else {
-                format!("Ask {} anything about their work. Each message gets one answer, it can read files you attach and nothing else: nothing runs here.", lead.name)
+                t!("dm.worker_empty", name = lead.name).into_owned()
             };
             vec![div().text_sm().text_color(theme.muted_foreground).child(hint).into_any_element()]
         } else {
@@ -553,7 +553,7 @@ impl Shell {
             // The answer on its way: who, and how long it has thought (the lead drafts).
             (Some(_), _) => {
                 let secs = loomfox_core::time::now_secs().saturating_sub(dm.busy_since.unwrap_or_else(loomfox_core::time::now_secs));
-                let verb = if self.direct_is_lead() { "Drafting" } else { "Thinking" };
+                let verb = if self.direct_is_lead() { "dm.drafting" } else { "dm.thinking" };
                 let face = self.bot_link("dm-busy-face", &lead.id, LinkLook::Face, crate::shell::molecules::foxes::fox_avatar(&lead.name, lead.portrait.as_ref(), 24.0), cx);
                 let name = self.bot_link("dm-busy-name", &lead.id, LinkLook::Name, lead.name.clone(), cx);
                 let line = div()
@@ -563,7 +563,7 @@ impl Shell {
                     .text_sm()
                     .text_color(theme.muted_foreground)
                     .child(crate::shell::molecules::chat::dots("dm-busy", theme, cx))
-                    .child(format!("{verb} · {}", crate::shell::molecules::chat::short_elapsed(secs)));
+                    .child(t!(verb, time = crate::shell::molecules::chat::short_elapsed(secs)).into_owned());
                 Some(probed("dm-busy", crate::shell::molecules::chat::bot_row(face, name, line, theme).px_0()))
             },
             (None, Some(error)) => Some(probed(
@@ -575,7 +575,7 @@ impl Shell {
                     .child(div().flex_1().min_w_0().text_sm().text_color(theme.destructive).child(error.clone()))
                     .child(probed(
                         "dm-retry",
-                        Button::new("dm-retry", "Try again")
+                        Button::new("dm-retry", t!("dm.try_again").to_string())
                             .variant(ButtonVariant::Outline)
                             .size(ButtonSize::Sm)
                             .on_click(cx.listener(|this, _, window, cx| this.direct_ask(window, cx))),
@@ -587,7 +587,7 @@ impl Shell {
         };
         // A turn already on its way keeps the model it started with: a change waits.
         let waits = (dm.busy.is_some() && self.dm_pick() != Default::default())
-            .then(|| probed("dm-model-hint", div().text_xs().text_color(theme.muted_foreground).child(format!("Applies from {}’s next turn", lead.name))));
+            .then(|| probed("dm-model-hint", div().text_xs().text_color(theme.muted_foreground).child(t!("dm.applies_next", name = lead.name).into_owned())));
         let typed = dm.input.text.read(cx).text().to_string();
         let company = self.current_company();
         let skills = company.and_then(|company| self.skills_picker(company, &dm.input.text, &typed, if narrow { "dm-side" } else { "dm" }, theme, cx));
@@ -630,7 +630,7 @@ impl Shell {
         };
         let who = crate::shell::organisms::prompt_input::WhoLine {
             faces: vec![crate::shell::molecules::foxes::fox_avatar(&lead.name, lead.portrait.as_ref(), 18.0)],
-            words: format!("{} answers", lead.name),
+            words: t!("dm.answers", name = lead.name).into_owned(),
         };
         let pad = if narrow { 3.0 } else { 6.0 };
         let frame = {
@@ -700,16 +700,16 @@ impl Shell {
         let dm = &self.direct;
         // The draft's heading: its name, then whether it is saved, in a line under it.
         let note = match &dm.draft {
-            Some(draft) if !draft.id.is_empty() => "Saved · updates as you talk; save again to keep them",
-            _ => "Not saved yet · updates as you talk",
+            Some(draft) if !draft.id.is_empty() => t!("dm.saved_note").to_string(),
+            _ => t!("dm.unsaved_note").to_string(),
         };
         let note = probed("dm-draft-note", div().text_sm().text_color(theme.muted_foreground).child(note));
         let Some(draft) = &dm.draft else {
             return panel(theme)
                 .w_full()
-                .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Workflow draft"))
+                .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(t!("dm.workflow_draft").to_string()))
                 .child(note)
-                .child(div().text_sm().text_color(theme.muted_foreground).child("Nothing drafted yet. It appears here once there is enough to go on."))
+                .child(div().text_sm().text_color(theme.muted_foreground).child(t!("dm.nothing_drafted").to_string()))
                 .into_any_element();
         };
         let boxed = || div().w_full().min_w_0().flex().items_center().gap_3().px_3().py_2().rounded_lg().border_1().border_color(theme.border);
@@ -724,14 +724,14 @@ impl Shell {
                     .border_color(theme.border)
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child("changed"),
+                    .child(t!("dm.changed").to_string()),
             )
         };
         let when = boxed()
             .child(div().flex_1().min_w_0().text_sm().child(draft.when.label()))
             .child(probed(
                 "dm-when-change",
-                Button::new("dm-when-change", "Change")
+                Button::new("dm-when-change", t!("dm.change").to_string())
                     .variant(ButtonVariant::Outline)
                     .size(ButtonSize::Xs)
                     .on_click(cx.listener(|this, _, window, cx| this.direct_edit(window, cx))),
@@ -812,7 +812,7 @@ impl Shell {
                     )));
                 }
                 who = who.item(
-                    crate::ui::dropdown_menu::MenuItem::new("You").checked(step.who == workflow::Who::You).on_select(
+                    crate::ui::dropdown_menu::MenuItem::new(t!("common.you").to_string()).checked(step.who == workflow::Who::You).on_select(
                         cx.listener(move |this, _, _, cx| this.direct_step_edit(workflow_chat::StepEdit::Assign(ix, workflow::Who::You), cx)),
                     ),
                 );
@@ -878,10 +878,10 @@ impl Shell {
         );
         let budget = (draft.budget_per_run > 0.0).then(|| {
             boxed()
-                .child(div().flex_1().min_w_0().text_sm().child(format!(
-                    "{} a run · pauses and asks you if it goes over",
-                    crate::shell::templates::companies::dollars(draft.budget_per_run)
-                )))
+                .child(div().flex_1().min_w_0().text_sm().child(t!(
+                    "dm.a_run",
+                    amount = crate::shell::templates::companies::dollars(draft.budget_per_run)
+                ).into_owned()))
                 .when(dm.budget_changed, |this| this.child(changed_pill("dm-budget-changed".into())))
         });
         let created = dm.created.clone().map(|created| match created {
@@ -892,14 +892,14 @@ impl Shell {
                     .items_center()
                     .gap_2()
                     .text_sm()
-                    .child(crate::shell::atoms::changes::fade_in_after("dm-created", div().text_color(theme.muted_foreground).child("Saved to Workflows."), cx))
+                    .child(crate::shell::atoms::changes::fade_in_after("dm-created", div().text_color(theme.muted_foreground).child(t!("dm.saved_to").to_string()), cx))
                     .child(probed(
                         "dm-open",
                         div()
                             .id("dm-open")
                             .cursor_pointer()
                             .text_color(brand::fox_orange())
-                            .child("Open")
+                            .child(t!("dm.open").to_string())
                             .on_click(cx.listener(move |this, _, window, cx| this.direct_open_saved(&id, window, cx))),
                     )),
             ),
@@ -913,7 +913,7 @@ impl Shell {
             .gap_2()
             .child(probed(
                 "dm-dry",
-                Button::new("dm-dry", "Dry run")
+                Button::new("dm-dry", t!("dm.dry_run").to_string())
                     .variant(ButtonVariant::Outline)
                     .size(ButtonSize::Sm)
                     .rounded_full()
@@ -922,7 +922,7 @@ impl Shell {
             ))
             .child(probed(
                 "dm-edit",
-                Button::new("dm-edit", "Open in editor")
+                Button::new("dm-edit", t!("dm.open_editor").to_string())
                     .variant(ButtonVariant::Outline)
                     .size(ButtonSize::Sm)
                     .rounded_full()
@@ -931,7 +931,7 @@ impl Shell {
             .child(div().flex_1())
             .child(probed(
                 "dm-create",
-                Button::new("dm-create", if draft.id.is_empty() { "Create workflow" } else { "Save workflow" })
+                Button::new("dm-create", if draft.id.is_empty() { t!("dm.create_workflow").to_string() } else { t!("dm.save_workflow").to_string() })
                     .size(ButtonSize::Sm)
                     .rounded_full()
                     .disabled(busy)
@@ -947,7 +947,7 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .gap_0p5()
-                    .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(if draft.name.is_empty() { "Untitled workflow".to_string() } else { draft.name.clone() }))
+                    .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(if draft.name.is_empty() { t!("dm.untitled").to_string() } else { draft.name.clone() }))
                     .child(note),
             )
             .child(probed("dm-when", when))
@@ -956,7 +956,7 @@ impl Shell {
             .children(budget)
             .children(dm.step_error.clone().map(|error| probed("dm-step-error", div().text_xs().text_color(brand::fox_orange()).child(error))))
             .child(div().text_xs().text_color(theme.muted_foreground).child(
-                "Click a step to rename it or its bot to change who does it. Open in editor shows this draft on the New workflow page.",
+                t!("dm.step_help").into_owned(),
             ))
             .child(actions)
             .children(created);
@@ -1033,7 +1033,7 @@ fn dm_error(who: &str, why: &str) -> String {
     if loomfox_core::hire::is_signed_out(why) {
         return why.to_string();
     }
-    format!("{who} couldn't answer that: {}.", why.trim().trim_end_matches('.'))
+    t!("dm.couldnt_answer", who = who, why = why.trim().trim_end_matches('.')).into_owned()
 }
 
 #[cfg(test)]
