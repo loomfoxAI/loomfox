@@ -94,6 +94,14 @@ pub struct Run {
     /// only ever resumed when you open its tab.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ids_kept: bool,
+    /// The folder its tab was started in (a Code-mode row's, or its task's): the only one it
+    /// starts again in. None: from before this was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<PathBuf>,
+    /// The SHA-256 (hex) of the token its agent was given at its launch (`LOOMFOX_HOOK_TOKEN`):
+    /// only a hook that shows it reports for this run ([`hook_may_report`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook_token: Option<String>,
     #[serde(skip)]
     pub file: PathBuf,
 }
@@ -181,6 +189,8 @@ pub fn start(company: &Path, new: NewRun) -> Result<Run, String> {
         not_resumable: None,
         reported_conversation: None,
         ids_kept: true,
+        folder: None,
+        hook_token: None,
         file: dir.join(format!("{n}.toml")),
     };
     save(&run)?;
@@ -199,12 +209,50 @@ pub fn set_conversation(session_file: &Path, id: &str) -> Result<(), String> {
     save(&run)
 }
 
+/// Records what a launch of the run whose session file is `session_file` was given: its folder
+/// and its hook token (kept as its hash). No run: nothing.
+pub fn set_launch(session_file: &Path, folder: &Path, hook_token: &str) -> Result<(), String> {
+    let Some((_, mut run)) = by_session_file(session_file) else { return Ok(()) };
+    run.folder = Some(folder.canonicalize().unwrap_or_else(|_| folder.to_path_buf()));
+    run.hook_token = Some(token_hash(hook_token));
+    save(&run)
+}
+
+/// A new hook token: 32 random bytes, hex.
+pub fn new_hook_token() -> Result<String, String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|error| format!("no randomness: {error}"))?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn token_hash(token: &str) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(token.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Whether a hook may report for `run`: it shows the token its agent was given at the launch
+/// (`token`), so it was started by that agent, not by another run's or by hand.
+pub fn hook_may_report(run: &Run, token: Option<&str>) -> bool {
+    match (&run.hook_token, token) {
+        (Some(kept), Some(token)) => {
+            let given = token_hash(token);
+            // The same length always; compared in full.
+            kept.len() == given.len() && kept.bytes().zip(given.bytes()).fold(0u8, |diff, (a, b)| diff | (a ^ b)) == 0
+        },
+        _ => false,
+    }
+}
+
 /// Records `id` as the conversation the agent of the run whose session file is `session_file`
-/// reported, the first one only (an agent that takes none at launch). No run: nothing.
-pub fn set_reported_conversation(session_file: &Path, id: &str) -> Result<(), String> {
+/// reported, the first one only (an agent that takes none at launch), when the hook shows that
+/// run's token ([`hook_may_report`]). No run: nothing.
+pub fn set_reported_conversation(session_file: &Path, id: &str, token: Option<&str>) -> Result<(), String> {
     let Some((_, mut run)) = by_session_file(session_file) else { return Ok(()) };
     if run.reported_conversation.is_some() || run.conversation.is_some() {
         return Ok(());
+    }
+    if !hook_may_report(&run, token) {
+        return Err("not this run's agent: its conversation isn't kept".into());
     }
     run.reported_conversation = Some(id.to_string());
     save(&run)
@@ -478,6 +526,8 @@ mod tests {
             not_resumable: None,
             reported_conversation: None,
             ids_kept: false,
+            folder: None,
+            hook_token: None,
             file: runs.join(format!("{n}.toml")),
         };
         save(&run).unwrap();
@@ -530,16 +580,23 @@ mod tests {
         assert_eq!(MailWatch::default().waiting(&sessions.join("other.jsonl")), 0);
     }
 
-    /// The first id an agent reports for itself is kept with its run; later ones, or one when
-    /// Loomfox chose its id, aren't.
+    /// The first id an agent reports for itself is kept with its run, only from a hook showing
+    /// its launch's token; later ones aren't.
     #[test]
-    fn the_first_reported_conversation_is_kept() {
+    fn the_first_conversation_its_own_agent_reports_is_kept() {
         let dir = tempfile::tempdir().unwrap();
         let sessions = dir.path().join("company/projects/p/sessions");
         std::fs::create_dir_all(sessions.join("runs")).unwrap();
         let run = saved(&sessions, 1, None, false);
-        set_reported_conversation(&run.session_file, "first").unwrap();
-        set_reported_conversation(&run.session_file, "second").unwrap();
+        let token = new_hook_token().unwrap();
+        set_launch(&run.session_file, &sessions, &token).unwrap();
+        // Without its launch's token, or with another's: nothing is kept.
+        assert!(set_reported_conversation(&run.session_file, "forged", None).is_err());
+        assert!(set_reported_conversation(&run.session_file, "forged", Some(&new_hook_token().unwrap())).is_err());
+        assert_eq!(read(&run.file).unwrap().reported_conversation, None);
+        set_reported_conversation(&run.session_file, "first", Some(&token)).unwrap();
+        set_reported_conversation(&run.session_file, "second", Some(&token)).unwrap();
         assert_eq!(read(&run.file).unwrap().reported_conversation.as_deref(), Some("first"));
+        assert!(!read(&run.file).unwrap().hook_token.unwrap().contains(&token), "only its hash is kept");
     }
 }

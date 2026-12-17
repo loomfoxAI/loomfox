@@ -26,6 +26,9 @@ pub struct Plan {
     pub args: Vec<String>,
     /// The conversation id chosen at launch ([`Caps::session_id_flag`]).
     pub conversation: Option<String>,
+    /// The token its agent's hooks show to report for its run (`LOOMFOX_HOOK_TOKEN`): only an
+    /// agent with a session file gets one.
+    pub hook_token: Option<String>,
 }
 
 /// A new conversation id in UUID form (version 4): what an agent that takes one at launch
@@ -238,8 +241,15 @@ pub fn plan(agent: Option<&AgentSpec>, cwd: PathBuf, mut env: HashMap<String, St
     if let Some(agent) = agent {
         env.extend(agent.env.iter().cloned());
     }
+    let mut hook_token = None;
     if let Some(path) = session {
         env.insert("LOOMFOX_SESSION".into(), path.to_string_lossy().to_string());
+        if agent.is_some()
+            && let Ok(token) = loomfox_core::dispatch::new_hook_token()
+        {
+            env.insert("LOOMFOX_HOOK_TOKEN".into(), token.clone());
+            hook_token = Some(token);
+        }
         // Hooked here already: the tab's wrapper (met through the login shell) adds none again.
         if agent.is_some_and(|agent| agent.hooks != Hooks::None) {
             env.insert(crate::shims::HOOKED.into(), path.to_string_lossy().to_string());
@@ -247,7 +257,7 @@ pub fn plan(agent: Option<&AgentSpec>, cwd: PathBuf, mut env: HashMap<String, St
     }
     let launch = agent.map(|agent| agent.id.clone()).unwrap_or_else(|| "shell".into());
     let agent_args = agent.map(|agent| agent.args.clone()).unwrap_or_default();
-    Plan { spec: SpawnSpec { program, args, cwd, env, title: None }, name, cmd, launch, args: agent_args, conversation }
+    Plan { spec: SpawnSpec { program, args, cwd, env, title: None }, name, cmd, launch, args: agent_args, conversation, hook_token }
 }
 
 /// macOS and Linux: everything through the login shell.
@@ -446,6 +456,10 @@ pub fn record_start(plan: &Plan, context: &Context) -> std::io::Result<()> {
     // The id its run is ever resumed on, kept where its agent can't change it.
     if let Some(id) = &plan.conversation {
         loomfox_core::dispatch::set_conversation(path, id).map_err(std::io::Error::other)?;
+    }
+    // The folder it starts in, and its hooks' token.
+    if let Some(token) = &plan.hook_token {
+        loomfox_core::dispatch::set_launch(path, &plan.spec.cwd, token).map_err(std::io::Error::other)?;
     }
     Ok(())
 }

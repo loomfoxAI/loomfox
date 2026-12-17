@@ -638,6 +638,8 @@ mod tests {
             not_resumable: None,
             reported_conversation: None,
             ids_kept: false,
+            folder: None,
+            hook_token: None,
             file: sessions.join("runs/1.toml"),
         })
         .unwrap();
@@ -733,6 +735,8 @@ mod tests {
             not_resumable: None,
             reported_conversation: None,
             ids_kept: false,
+            folder: None,
+            hook_token: None,
             file: sessions.join("runs/1.toml"),
         })
         .unwrap();

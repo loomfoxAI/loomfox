@@ -1323,6 +1323,8 @@ mod tests {
             not_resumable: None,
             reported_conversation: None,
             ids_kept: false,
+            folder: None,
+            hook_token: None,
             file: runs.join("1.toml"),
         };
         crate::dispatch::save(&record).unwrap();

@@ -185,8 +185,8 @@ struct Trusted {
 
 /// The folder and task `run`, a bot's run, is started again in, from the run's record and the
 /// company, never from its session file: its task's worktree, else its project's repository or
-/// folder, else its channel's; or, for a tab you opened for it in Code mode, its project's
-/// repository or one of its worktrees. Its session file must agree with its record on its agent, its
+/// folder, else its channel's; or the folder its launch kept, when that is its project's
+/// repository or one of the repository's worktrees (a tab you opened for it in Code mode). Its session file must agree with its record on its agent, its
 /// folder and its conversation ([`loomfox_core::dispatch::Run::conversation`]); one that
 /// doesn't was changed by something other than Loomfox, and the run is marked never to start
 /// again ([`tampered`]). A shell, or a run whose place is gone, can't come back
@@ -228,14 +228,35 @@ fn trusted_launch(company: &loomfox_core::Company, run: &loomfox_core::dispatch:
         return Err(tampered(run, "its session file names another agent than its run"));
     }
     let started_in = real(Path::new(worktree))?;
-    // A tab you opened for the bot in Code mode on a row of its project: the repository or one
-    // of the project's worktrees.
-    let on_a_row = project.is_some_and(|project| {
-        let canonical = |path: PathBuf| path.canonicalize().ok();
-        project.repo().and_then(canonical).is_some_and(|repo| started_in == repo)
-            || canonical(project.path.join("worktrees")).is_some_and(|worktrees| started_in.parent() == Some(worktrees.as_path()))
-    });
-    if started_in != folder && !on_a_row {
+    // The folder its launch kept (a tab you opened for it in Code mode may be on any row of its
+    // project): only a folder of that project, its task's, its repository or one of the
+    // repository's own worktrees as git lists them. From before it was kept: its run's folder.
+    let home = match &run.folder {
+        Some(kept) => {
+            let home = real(kept)?;
+            let a_row = project.as_ref().and_then(|project| project.repo()).is_some_and(|repo| {
+                let real = |path: &Path| path.canonicalize().ok();
+                real(&repo).is_some_and(|repo| {
+                    repo == home
+                        || loomfox_core::git::list_worktrees(&repo)
+                            .unwrap_or_default()
+                            .iter()
+                            .filter(|worktree| !worktree.prunable)
+                            .any(|worktree| real(&worktree.path).as_ref() == Some(&home))
+                })
+            });
+            if home != folder && !a_row {
+                return Err(tampered(run, "its run names a folder that isn't its project's"));
+            }
+            home
+        },
+        None => folder.clone(),
+    };
+    if started_in != home {
+        if run.folder.is_none() {
+            // From before its folder was kept: not known well enough to start it there.
+            return Err(NotResumed::Cannot("its folder isn't known; start it again fresh".into()));
+        }
         return Err(tampered(run, "its session file names a folder that isn't its run's"));
     }
     let kept = run.conversation.clone().or_else(|| run.reported_conversation.clone());
@@ -245,7 +266,7 @@ fn trusted_launch(company: &loomfox_core::Company, run: &loomfox_core::dispatch:
         return Err(tampered(run, "its session file names another conversation than the one Loomfox keeps"));
     }
     let opened_on = kept.or_else(|| (!run.ids_kept).then(|| session::conversation(&records)).flatten());
-    Ok(Trusted { folder: started_in, recorded: args.clone(), task_key, opened_on })
+    Ok(Trusted { folder: home, recorded: args.clone(), task_key, opened_on })
 }
 
 /// Marks `run` never to start again, by itself or by a click, for `why` (its session file was
@@ -658,6 +679,13 @@ fn spawn(host: &Arc<Host>, file: &Path, recovery: Recovery, size: GridSize) -> R
     // names it, so the two never disagree.
     if !restored && let Some(id) = &plan.conversation {
         loomfox_core::dispatch::set_conversation(file, id)?;
+    }
+    // This launch's token for its hooks (its folder stays the one it was first started in).
+    if let Some(token) = &plan.hook_token
+        && let Some((_, mut run)) = loomfox_core::dispatch::by_session_file(file)
+    {
+        let folder = run.folder.take().unwrap_or_else(|| plan.spec.cwd.clone());
+        loomfox_core::dispatch::set_launch(file, &folder, token)?;
     }
     session::append(file, started).map_err(|error| format!("{}: {error}", file.display()))?;
     // At its prompt, waiting for you: also for agents with no hook to say so.
