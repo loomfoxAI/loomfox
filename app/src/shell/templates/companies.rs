@@ -234,14 +234,6 @@ fn counts_as_working(state: WorkerState, runs: &[&loomfox_core::task_state::Task
     }
 }
 
-/// Counts joined with " · ", leaving out the zero ones: "2 bots · 1 working", never
-/// "0 bots". None when every count is zero, so the label is left out whole.
-pub(in crate::shell) fn counts(parts: &[(usize, &str, &str)]) -> Option<String> {
-    let shown: Vec<String> =
-        parts.iter().filter(|(n, ..)| *n > 0).map(|(n, one, many)| plural(*n, one, many)).collect();
-    (!shown.is_empty()).then(|| shown.join(" · "))
-}
-
 /// "Ren, Kit and Mika".
 pub(in crate::shell) fn and_list(names: &[String]) -> String {
     match names {
@@ -2273,7 +2265,7 @@ mod tests {
     use std::path::PathBuf;
 
     use loomfox_core::approval::{Approval, Kind};
-    use super::{and_list, budget_raise, budget_stop_targets, budget_stops, counts, counts_as_working, dollars, elapsed, mail_excerpt, month_name, write_budget_stops};
+    use super::{and_list, budget_raise, budget_stop_targets, budget_stops, counts_as_working, dollars, elapsed, mail_excerpt, month_name, write_budget_stops};
 
     /// The bug: four bots answered "hi everyone" in a thread and ended their turns (Stop), their
     /// interactive agents left running at the prompt. Every reply still said "Working for 38s",
@@ -2385,17 +2377,6 @@ mod tests {
         let moved = vec![(targets[0].0.clone(), targets[0].1.clone(), elsewhere)];
         assert!(super::is_budget_stop_target(&moved, Some("scout"), Some(&row)));
         assert!(!super::is_budget_stop_target(&moved, Some("fern"), Some(&row)), "only the stopped worker");
-    }
-
-    #[test]
-    fn counts_leave_out_zeros() {
-        let none = counts(&[(0, "bot", "bots"), (0, "working", "working")]);
-        assert_eq!(none, None);
-        assert_eq!(counts(&[(2, "bot", "bots"), (0, "working", "working")]).as_deref(), Some("2 bots"));
-        assert_eq!(
-            counts(&[(1, "project", "projects"), (3, "bot", "bots")]).as_deref(),
-            Some("1 project · 3 bots")
-        );
     }
 
     #[test]
