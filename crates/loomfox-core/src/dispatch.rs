@@ -77,6 +77,23 @@ pub struct Run {
     /// before this was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<Owner>,
+    /// The conversation its agent was started on, chosen by Loomfox at the launch (Claude
+    /// Code's `--session-id`), or at a fresh start in its place: the only one it is ever
+    /// resumed on. None: its agent takes no id at launch, or from before this was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation: Option<String>,
+    /// Why its session is never started again by itself nor by a click (its session file was
+    /// changed by something other than Loomfox): kept here, where its agent can't undo it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_resumable: Option<String>,
+    /// The first conversation id Loomfox's own hook reported for an agent that takes none at
+    /// launch (Codex's thread id): resumed on only when you open its tab.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_conversation: Option<String>,
+    /// Recorded since Loomfox keeps its conversation ids: false for a run from before, which is
+    /// only ever resumed when you open its tab.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ids_kept: bool,
     #[serde(skip)]
     pub file: PathBuf,
 }
@@ -160,6 +177,10 @@ pub fn start(company: &Path, new: NewRun) -> Result<Run, String> {
         memory_base,
         memory,
         memory_conflict: None,
+        conversation: None,
+        not_resumable: None,
+        reported_conversation: None,
+        ids_kept: true,
         file: dir.join(format!("{n}.toml")),
     };
     save(&run)?;
@@ -168,6 +189,32 @@ pub fn start(company: &Path, new: NewRun) -> Result<Run, String> {
         crate::mail::hand_over(company, &crate::mail::Mailbox::Worker(worker.clone()), &crate::mail::Mailbox::Dispatch(n))?;
     }
     Ok(run)
+}
+
+/// Records `id` as the conversation the run whose session file is `session_file` was started
+/// on (a launch's, or a fresh start's in its place). No run: nothing.
+pub fn set_conversation(session_file: &Path, id: &str) -> Result<(), String> {
+    let Some((_, mut run)) = by_session_file(session_file) else { return Ok(()) };
+    run.conversation = Some(id.to_string());
+    save(&run)
+}
+
+/// Records `id` as the conversation the agent of the run whose session file is `session_file`
+/// reported, the first one only (an agent that takes none at launch). No run: nothing.
+pub fn set_reported_conversation(session_file: &Path, id: &str) -> Result<(), String> {
+    let Some((_, mut run)) = by_session_file(session_file) else { return Ok(()) };
+    if run.reported_conversation.is_some() || run.conversation.is_some() {
+        return Ok(());
+    }
+    run.reported_conversation = Some(id.to_string());
+    save(&run)
+}
+
+/// Marks `run` never to be started again, by itself or by a click: `why`.
+pub fn mark_not_resumable(run: &Run, why: &str) -> Result<(), String> {
+    let mut run = read(&run.file).ok_or_else(|| format!("{} is gone", run.file.display()))?;
+    run.not_resumable = Some(why.to_string());
+    save(&run)
 }
 
 pub fn save(run: &Run) -> Result<(), String> {
@@ -427,6 +474,10 @@ mod tests {
             memory_base: Some(base),
             memory: None,
             memory_conflict: conflict.then(|| runs.join(format!("{n}.conflict.md"))),
+            conversation: None,
+            not_resumable: None,
+            reported_conversation: None,
+            ids_kept: false,
             file: runs.join(format!("{n}.toml")),
         };
         save(&run).unwrap();
@@ -477,5 +528,18 @@ mod tests {
         assert!(!watch.is_dispatch());
         // A session that isn't a dispatch.
         assert_eq!(MailWatch::default().waiting(&sessions.join("other.jsonl")), 0);
+    }
+
+    /// The first id an agent reports for itself is kept with its run; later ones, or one when
+    /// Loomfox chose its id, aren't.
+    #[test]
+    fn the_first_reported_conversation_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = dir.path().join("company/projects/p/sessions");
+        std::fs::create_dir_all(sessions.join("runs")).unwrap();
+        let run = saved(&sessions, 1, None, false);
+        set_reported_conversation(&run.session_file, "first").unwrap();
+        set_reported_conversation(&run.session_file, "second").unwrap();
+        assert_eq!(read(&run.file).unwrap().reported_conversation.as_deref(), Some("first"));
     }
 }

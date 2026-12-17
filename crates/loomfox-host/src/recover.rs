@@ -93,6 +93,7 @@ fn lost_runs(company: &loomfox_core::Company, worker: &str) -> impl Iterator<Ite
         .into_iter()
         .filter(move |run| run.worker.as_deref() == Some(worker))
         .filter(|run| run.ended.is_none() || run.ended_how.as_deref() == Some(loomfox_core::run_end::How::HostLost.word()))
+        .filter(|run| run.not_resumable.is_none())
         .filter(|run| lost_with_host(&run.session_file))
 }
 
@@ -108,13 +109,16 @@ pub enum NotResumed {
     /// It runs: the host has it again (resumed meanwhile by someone else), or its launch is
     /// still under way. Mail for it reaches it there.
     Live,
-    /// It can't come back as recorded (its start record, agent or folder), or it doesn't wait
-    /// any more: why.
+    /// It can't come back: it doesn't wait any more, its bot runs another agent now, it is a
+    /// shell, its place is gone, or no conversation of its own is known: why. A fresh run may
+    /// take its place.
     Cannot(String),
     /// A fresh run's gate holds it (paused, over budget, not hired, its folder's trust): why.
     Held(String),
-    /// Something went wrong on the way (its lock, the host, the spawn): why. It may still
-    /// wait, so nothing else is started in its place.
+    /// Something went wrong on the way (its lock, the host, its files, the spawn), or its
+    /// session file was changed by something other than Loomfox (then it is marked never to
+    /// start again, [`loomfox_core::dispatch::Run::not_resumable`]): why. Nothing else is
+    /// started in its place now.
     Failed(String),
 }
 
@@ -137,61 +141,120 @@ pub fn resume_run(
     if hosted(file, &listed) || launching(run) {
         return Err(NotResumed::Live);
     }
+    session::read(file).map_err(|error| NotResumed::Failed(format!("{}: {error}", file.display())))?;
     if !lost_with_host(file) {
         return Err(NotResumed::Cannot("it doesn't wait to resume".into()));
     }
-    let (spec, folder, recorded) = trusted_launch(company, run).map_err(NotResumed::Cannot)?;
-    let caps = spec.caps;
-    let trust = gate(&spec, &folder).map_err(NotResumed::Held)?;
-    let recovery = trusted_plan(&host.dir, company, run, spec, folder, trust).map_err(NotResumed::Cannot)?;
-    // Only its own conversation, by an id that is one: a fresh start isn't a resume.
-    if !recovery.restored {
-        return Err(NotResumed::Cannot("its conversation can't be resumed".into()));
+    let worker = run.worker.as_deref().filter(|worker| !worker.is_empty()).ok_or_else(|| NotResumed::Cannot("it isn't a bot's run".into()))?;
+    let globe = loomfox_core::worker::globe_of(&company.path).unwrap_or_default();
+    let spec = crate::summon::agent_for(&globe, company, worker).map_err(NotResumed::Failed)?;
+    if spec.id != run.agent {
+        return Err(NotResumed::Cannot(format!("it ran {}, and its bot runs {} now", run.agent, spec.id)));
     }
-    if !only_loomfox_flags(&recorded, &recovery.plan.args, caps) {
-        return Err(NotResumed::Cannot("its session file names flags Loomfox doesn't give it".into()));
+    let trusted = trusted_launch(company, run)?;
+    // By itself only on the conversation Loomfox chose at its launch: one its agent reported,
+    // or a run from before Loomfox kept them, resumes only when you open its tab.
+    let Some(conversation) = run.conversation.as_deref().filter(|_| run.ids_kept) else {
+        return Err(NotResumed::Cannot("no conversation Loomfox chose is known; it resumes when you open it".into()));
+    };
+    let caps = spec.caps;
+    let trust = gate(&spec, &trusted.folder).map_err(NotResumed::Held)?;
+    let recovery = trusted_plan(&host.dir, company, run, spec, &trusted, trust, Some(conversation)).map_err(NotResumed::Failed)?;
+    // Only its own conversation, by an id Loomfox chose: a fresh start isn't a resume.
+    if !recovery.restored {
+        return Err(NotResumed::Cannot("no conversation of its own is known".into()));
+    }
+    if !only_loomfox_flags(&trusted.recorded, &recovery.plan.args, caps) {
+        return Err(tampered(run, "its session file names flags Loomfox doesn't give it"));
     }
     spawn(host, file, recovery, GridSize::default()).map(|_| ()).map_err(NotResumed::Failed)
 }
 
-/// The agent and folder `run`, a bot's run, is started again with by itself: the bot's agent now
-/// (its catalog entry, Settings › Agents included) and its run's own folder (its task's worktree,
-/// else its project's repository or folder, else its channel's), from the run's record and the
-/// company, never from its session file. A run of another agent than the bot's now, a shell,
-/// or a session file that names another folder or agent: not started again by itself.
-/// Also returns the arguments its session file says it was first started with.
-fn trusted_launch(company: &loomfox_core::Company, run: &loomfox_core::dispatch::Run) -> Result<(AgentSpec, PathBuf, Vec<String>), String> {
-    let worker = run.worker.as_deref().filter(|worker| !worker.is_empty()).ok_or("it isn't a bot's run")?;
+/// What a bot's run starts again with, from Loomfox's own records ([`trusted_launch`]).
+struct Trusted {
+    /// Its folder, as it really is.
+    folder: PathBuf,
+    /// The arguments its session file says it was first started with.
+    recorded: Vec<String>,
+    /// Its task's key, as a fresh run is given it (`LOOMFOX_TASK`).
+    task_key: Option<String>,
+    /// The conversation it resumes on when you open it: the one Loomfox chose, else the first
+    /// its hook reported, else (a run from before Loomfox kept them) its file's.
+    opened_on: Option<String>,
+}
+
+/// The folder and task `run`, a bot's run, is started again in, from the run's record and the
+/// company, never from its session file: its task's worktree, else its project's repository or
+/// folder, else its channel's; or, for a tab you opened for it in Code mode, its project's
+/// repository or one of its worktrees. Its session file must agree with its record on its agent, its
+/// folder and its conversation ([`loomfox_core::dispatch::Run::conversation`]); one that
+/// doesn't was changed by something other than Loomfox, and the run is marked never to start
+/// again ([`tampered`]). A shell, or a run whose place is gone, can't come back
+/// ([`NotResumed::Cannot`]).
+fn trusted_launch(company: &loomfox_core::Company, run: &loomfox_core::dispatch::Run) -> Result<Trusted, NotResumed> {
+    let failed = |error: String| NotResumed::Failed(error);
+    if let Some(why) = &run.not_resumable {
+        return Err(failed(format!("It isn't started again: {why}")));
+    }
+    if run.worker.as_deref().is_none_or(str::is_empty) {
+        return Err(NotResumed::Cannot("it isn't a bot's run".into()));
+    }
     if run.agent == "shell" {
-        return Err("a shell is only started again when you open it".into());
+        return Err(NotResumed::Cannot("a shell is only started again when you open it".into()));
     }
-    let globe = loomfox_core::worker::globe_of(&company.path).unwrap_or_default();
-    let spec = crate::summon::agent_for(&globe, company, worker)?;
-    if spec.id != run.agent {
-        return Err(format!("it ran {}, and its bot runs {} now", run.agent, spec.id));
-    }
-    let folder = if run.project.is_empty() {
-        let channel = run.channel.as_deref().and_then(|name| loomfox_core::channel::get(&company.path, name)).ok_or("its channel is gone")?;
-        channel.dir
+    let gone = |what: &str| NotResumed::Cannot(format!("its {what} is gone"));
+    let (folder, task_key, project) = if run.project.is_empty() {
+        let channel = run.channel.as_deref().and_then(|name| loomfox_core::channel::get(&company.path, name)).ok_or_else(|| gone("channel"))?;
+        (channel.dir, None, None)
     } else {
-        let project = company.projects().into_iter().find(|project| project.id == run.project && !project.removed).ok_or("its project is gone")?;
+        let project = company.projects().into_iter().find(|project| project.id == run.project && !project.removed).ok_or_else(|| gone("project"))?;
+        let own = Some(project.clone());
         match &run.task {
-            Some(key) => loomfox_core::orchestrate::find_task(&project, &[], key)?.dir,
-            None if project.kind == loomfox_core::project::ProjectKind::Code => project.repo().ok_or("its repository is gone")?,
-            None => project.work_dir(),
+            Some(key) => {
+                let task = loomfox_core::orchestrate::find_task(&project, &[], key).map_err(failed)?;
+                (task.dir, Some(task.key), own)
+            },
+            None if project.kind == loomfox_core::project::ProjectKind::Code => (project.repo().ok_or_else(|| gone("repository"))?, None, own),
+            None => (project.work_dir(), None, own),
         }
     };
-    // The folder as it really is, used from here on: the gates and the spawn see the same one.
-    let folder = folder.canonicalize().map_err(|error| format!("{}: {error}", folder.display()))?;
-    let records = session::read(&run.session_file).map_err(|error| format!("{}: {error}", run.session_file.display()))?;
+    let real = |path: &Path| path.canonicalize().map_err(|error| failed(format!("{}: {error}", path.display())));
+    let folder = real(&folder)?;
+    let records = session::read(&run.session_file).map_err(|error| failed(format!("{}: {error}", run.session_file.display())))?;
     let Some(SessionEvent::Start { agent, worktree, args, .. }) = records.iter().find(|record| matches!(record.event, SessionEvent::Start { .. })).map(|record| &record.event) else {
-        return Err("it has no start record".into());
+        return Err(tampered(run, "its session file has no start record"));
     };
-    let real = |path: &Path| path.canonicalize().ok();
-    if *agent != run.agent || real(Path::new(worktree)).is_none_or(|recorded| recorded != folder) {
-        return Err("its session file doesn't match its run".into());
+    if *agent != run.agent {
+        return Err(tampered(run, "its session file names another agent than its run"));
     }
-    Ok((spec, folder, args.clone()))
+    let started_in = real(Path::new(worktree))?;
+    // A tab you opened for the bot in Code mode on a row of its project: the repository or one
+    // of the project's worktrees.
+    let on_a_row = project.is_some_and(|project| {
+        let canonical = |path: PathBuf| path.canonicalize().ok();
+        project.repo().and_then(canonical).is_some_and(|repo| started_in == repo)
+            || canonical(project.path.join("worktrees")).is_some_and(|worktrees| started_in.parent() == Some(worktrees.as_path()))
+    });
+    if started_in != folder && !on_a_row {
+        return Err(tampered(run, "its session file names a folder that isn't its run's"));
+    }
+    let kept = run.conversation.clone().or_else(|| run.reported_conversation.clone());
+    if let (Some(kept), Some(said)) = (&kept, session::newest_conversation(&records))
+        && *kept != said
+    {
+        return Err(tampered(run, "its session file names another conversation than the one Loomfox keeps"));
+    }
+    let opened_on = kept.or_else(|| (!run.ids_kept).then(|| session::conversation(&records)).flatten());
+    Ok(Trusted { folder: started_in, recorded: args.clone(), task_key, opened_on })
+}
+
+/// Marks `run` never to start again, by itself or by a click, for `why` (its session file was
+/// changed by something other than Loomfox), and says so.
+fn tampered(run: &loomfox_core::dispatch::Run, why: &str) -> NotResumed {
+    if let Err(error) = loomfox_core::dispatch::mark_not_resumable(run, why) {
+        eprintln!("loomfox: {error}");
+    }
+    NotResumed::Failed(format!("It isn't started again: {why}."))
 }
 
 /// Whether every flag in `recorded` (a session file's arguments) is one Loomfox gives: one the
@@ -209,9 +272,10 @@ fn only_loomfox_flags(recorded: &[String], rebuilt: &[String], caps: &loomfox_co
         .all(|flag| rebuilt.contains(flag) || caps.session_id_flag == Some(flag.as_str()) || resume == Some(flag.as_str()))
 }
 
-/// How `run`'s session starts again in `folder` with `spec` ([`trusted_launch`]) and `trust`
-/// (what lets its agent work there): as [`build`] makes it, for the bot and run on record.
-fn trusted_plan(host_dir: &Path, company: &loomfox_core::Company, run: &loomfox_core::dispatch::Run, spec: AgentSpec, folder: PathBuf, trust: Vec<String>) -> Result<Recovery, String> {
+/// How `run`'s session starts again in its folder with `spec` ([`trusted_launch`]) and `trust`
+/// (what lets its agent work there): as [`build`] makes it, for the bot and task on record, on
+/// `conversation` (none: a fresh start).
+fn trusted_plan(host_dir: &Path, company: &loomfox_core::Company, run: &loomfox_core::dispatch::Run, spec: AgentSpec, trusted: &Trusted, trust: Vec<String>, conversation: Option<&str>) -> Result<Recovery, String> {
     let file = &run.session_file;
     let worker = run.worker.clone().unwrap_or_default();
     let mut env = HashMap::new();
@@ -227,8 +291,9 @@ fn trusted_plan(host_dir: &Path, company: &loomfox_core::Company, run: &loomfox_
     if let Some(channel) = &run.channel {
         env.insert("LOOMFOX_CHANNEL".to_string(), channel.clone());
     }
-    if let Some(task) = &run.task {
-        env.insert("LOOMFOX_TASK".to_string(), task.clone());
+    // Its task's key, as a fresh run has it.
+    if let Some(key) = &trusted.task_key {
+        env.insert("LOOMFOX_TASK".to_string(), key.clone());
     }
     let context = Context {
         session_id: session_id_of(file),
@@ -236,10 +301,10 @@ fn trusted_plan(host_dir: &Path, company: &loomfox_core::Company, run: &loomfox_
         fox: Some(worker.clone()),
         company: Some(company.name.clone()),
         project: Some(run.project.clone()).filter(|project| !project.is_empty()),
-        task: run.task.clone(),
+        task: trusted.task_key.clone(),
         prompt_arg: false,
     };
-    build(host_dir, file, spec, folder, env, context, Some((&company.path, &worker)), trust)
+    build(host_dir, file, spec, trusted.folder.clone(), env, context, Some((&company.path, &worker)), trust, conversation)
 }
 
 /// The session's id, from its file's own name.
@@ -251,11 +316,10 @@ fn session_id_of(file: &Path) -> String {
 /// and nothing from its file's arguments: `trust` (what lets its agent work there), then the
 /// bot's settings (`bot`: its company folder and id; [`loomfox_core::worker::session_args`],
 /// its skills kept with the host in `host_dir`), then the agent's own arguments; then its resume
-/// flag and a conversation id that passes [`loomfox_core::agents::valid_conversation_id`], as
+/// flag and `conversation` when it passes [`loomfox_core::agents::valid_conversation_id`], as
 /// an argument of its own ([`launch::resume_args`]), or a fresh start in its place, said so.
 #[allow(clippy::too_many_arguments)]
-fn build(host_dir: &Path, file: &Path, spec: AgentSpec, cwd: PathBuf, env: HashMap<String, String>, context: Context, bot: Option<(&Path, &str)>, trust: Vec<String>) -> Result<Recovery, String> {
-    let records = session::read(file).map_err(|error| format!("{}: {error}", file.display()))?;
+fn build(host_dir: &Path, file: &Path, spec: AgentSpec, cwd: PathBuf, env: HashMap<String, String>, context: Context, bot: Option<(&Path, &str)>, trust: Vec<String>, conversation: Option<&str>) -> Result<Recovery, String> {
     let mut args = trust;
     if let Some((company, worker)) = bot {
         let scratch = loomfox_core::session_skills::scratch(host_dir);
@@ -265,7 +329,7 @@ fn build(host_dir: &Path, file: &Path, spec: AgentSpec, cwd: PathBuf, env: HashM
         args.extend(setup.args);
     }
     args.extend(spec.args.iter().cloned());
-    let (resumed, restored) = launch::resume_args(spec.caps, &args, session::conversation(&records).as_deref());
+    let (resumed, restored) = launch::resume_args(spec.caps, &args, conversation);
     let mut started = spec.clone();
     started.args = resumed;
     let mut plan = launch::plan(Some(&started), cwd, env, Some(file));
@@ -454,59 +518,102 @@ fn launching(run: &loomfox_core::dispatch::Run) -> bool {
 /// [`crate::wake::QUIET_FOR`], which the host counts from the spawn.
 const RESUME_SETTLE: std::time::Duration = crate::wake::QUIET_FOR.saturating_add(std::time::Duration::from_millis(500));
 
-/// How the session in `file` starts again when you open it, from its start record: its agent
-/// (`agents` are the agents known, Settings › Agents, the built-ins when it isn't one of them),
-/// its folder and who it is for. Its launch is made again as Loomfox makes one ([`build`]);
-/// its file's arguments are never replayed. A bot's skills are kept with the host in
-/// [`crate::dir`].
+/// How the session in `file` starts again when you open it. A bot's run starts as Loomfox
+/// keeps it ([`bot_plan`]); your own session from its start record: its agent (`agents` are the
+/// agents known, Settings › Agents, the built-ins when it isn't one of them) and its folder,
+/// with no bot's identity or settings. Its launch is made again as Loomfox makes one
+/// ([`build`]); its file's arguments are never replayed. A bot's skills are kept with the host
+/// in [`crate::dir`].
 pub fn plan(file: &Path, agents: &[AgentSpec]) -> Result<Recovery, String> {
     plan_in(&crate::dir().unwrap_or_default(), file, agents)
 }
 
 /// [`plan`], a bot's skills kept with the host in `host_dir`.
 fn plan_in(host_dir: &Path, file: &Path, agents: &[AgentSpec]) -> Result<Recovery, String> {
+    let owner = loomfox_core::dispatch::by_session_file(file);
+    if let Some((company, run)) = &owner
+        && run.worker.as_deref().is_some_and(|worker| !worker.is_empty())
+    {
+        return bot_plan(host_dir, company, run, agents);
+    }
     let records = session::read(file).map_err(|error| format!("{}: {error}", file.display()))?;
-    let Some(SessionEvent::Start { agent, fox, company, project, worktree, task, .. }) =
+    let Some(SessionEvent::Start { agent, company, project, worktree, task, .. }) =
         records.iter().find(|record| matches!(record.event, SessionEvent::Start { .. })).map(|record| record.event.clone())
     else {
         return Err(format!("{} has no start record", file.display()));
     };
     // The folder as it really is, so what is checked is what it starts in.
     let cwd = PathBuf::from(&worktree).canonicalize().ok().filter(|cwd| cwd.is_dir()).ok_or_else(|| format!("{worktree} is gone"))?;
+    // Yours: never a bot's identity, whatever the file says.
     let mut env = HashMap::new();
-    for (key, value) in [("LOOMFOX_COMPANY", &company), ("LOOMFOX_PROJECT", &project), ("LOOMFOX_FOX", &fox), ("LOOMFOX_TASK", &task)] {
+    for (key, value) in [("LOOMFOX_COMPANY", &company), ("LOOMFOX_PROJECT", &project), ("LOOMFOX_TASK", &task)] {
         if let Some(value) = value.as_ref().filter(|value| !value.is_empty()) {
             env.insert(key.to_string(), value.clone());
         }
     }
     // The same run: other sessions mail it by its number, and its memory copy is its own.
-    let owner = loomfox_core::dispatch::by_session_file(file);
     if let Some((_, run)) = &owner {
         env.insert("LOOMFOX_DISPATCH".to_string(), run.n.to_string());
         if let Some(memory) = &run.memory {
             env.insert("LOOMFOX_MEMORY".to_string(), memory.to_string_lossy().into_owned());
         }
     }
-    let fox = fox.filter(|fox| !fox.is_empty());
-    let context = Context { session_id: session_id_of(file), session_path: Some(file.to_path_buf()), fox: fox.clone(), company, project, task, prompt_arg: false };
+    let context = Context { session_id: session_id_of(file), session_path: Some(file.to_path_buf()), fox: None, company, project, task, prompt_arg: false };
     if agent == "shell" {
         let plan = launch::plan(None, cwd, env, Some(file));
         let meta = launch::meta(&plan, &context);
         return Ok(Recovery { plan, meta, restored: true, agent: None });
     }
-    let spec = agents
+    let spec = known_agent(agents, &agent)?;
+    let trust = place_trust(file, &spec, &cwd);
+    build(host_dir, file, spec, cwd, env, context, None, trust, session::conversation(&records).as_deref())
+}
+
+/// The agent `id` among `agents` (Settings › Agents), else the built-in one.
+fn known_agent(agents: &[AgentSpec], id: &str) -> Result<AgentSpec, String> {
+    agents
         .iter()
-        .find(|spec| spec.id == agent)
+        .find(|spec| spec.id == id)
         .cloned()
-        .or_else(|| catalog::builtins().into_iter().find(|spec| spec.id == agent))
-        .ok_or_else(|| format!("{agent} isn't set up in Settings › Agents"))?;
-    // What a folder Loomfox made gets up front (Codex's trust of its own worktree), as a tab's
-    // launch has it, for the place whose `sessions/` the file is in.
+        .or_else(|| catalog::builtins().into_iter().find(|spec| spec.id == id))
+        .ok_or_else(|| format!("{id} isn't set up in Settings › Agents"))
+}
+
+/// What a folder Loomfox made gets up front (Codex's trust of its own worktree), as a tab's
+/// launch has it, for the place whose `sessions/` `file` is in.
+fn place_trust(file: &Path, spec: &AgentSpec, cwd: &Path) -> Vec<String> {
     let place = file.parent().and_then(Path::parent).map(loomfox_core::Project::open);
-    let trust = place.map(|place| loomfox_core::worker::trust_args(spec.caps, &place, &cwd)).unwrap_or_default();
-    let company_dir = owner.map(|(company, _)| company);
-    let bot = company_dir.as_deref().zip(fox.as_deref());
-    build(host_dir, file, spec, cwd, env, context, bot, trust)
+    place.map(|place| loomfox_core::worker::trust_args(spec.caps, &place, cwd)).unwrap_or_default()
+}
+
+/// How a bot's `run` (of the company in `company`) starts again when you open its tab: its
+/// agent, folder, task, settings and conversation as Loomfox keeps them ([`trusted_launch`],
+/// [`trusted_plan`]), never its session file's word, except a run from before Loomfox kept its
+/// ids, on its file's (a valid one, then kept); a fresh start when no conversation of its own
+/// is known. Not one marked never to start again, nor one whose file was changed.
+fn bot_plan(host_dir: &Path, company: &Path, run: &loomfox_core::dispatch::Run, agents: &[AgentSpec]) -> Result<Recovery, String> {
+    let said = |why: NotResumed| match why {
+        NotResumed::Live => RUNS_AGAIN.to_string(),
+        NotResumed::Cannot(why) | NotResumed::Held(why) | NotResumed::Failed(why) => why,
+    };
+    let company = loomfox_core::Company::open(company).ok_or_else(|| format!("{} is gone", company.display()))?;
+    let trusted = trusted_launch(&company, run).map_err(said)?;
+    let spec = known_agent(agents, &run.agent)?;
+    let caps = spec.caps;
+    let trust = place_trust(&run.session_file, &spec, &trusted.folder);
+    let recovery = trusted_plan(host_dir, &company, run, spec, &trusted, trust, trusted.opened_on.as_deref())?;
+    if !only_loomfox_flags(&trusted.recorded, &recovery.plan.args, caps) {
+        return Err(said(tampered(run, "its session file names flags Loomfox doesn't give it")));
+    }
+    // A run from before Loomfox kept its ids: the one it resumes on now is kept from here on.
+    if recovery.restored
+        && run.conversation.is_none()
+        && run.reported_conversation.is_none()
+        && let Some(id) = &trusted.opened_on
+    {
+        loomfox_core::dispatch::set_conversation(&run.session_file, id)?;
+    }
+    Ok(recovery)
 }
 
 /// The tab's first line, before its agent starts fresh: the earlier conversation is gone.
@@ -547,6 +654,11 @@ fn spawn(host: &Arc<Host>, file: &Path, recovery: Recovery, size: GridSize) -> R
     } else {
         SessionEvent::Restarted { cmd: plan.cmd.clone(), conversation: plan.conversation.clone() }
     };
+    // A fresh start's new conversation is the one it resumes from now on: kept before the file
+    // names it, so the two never disagree.
+    if !restored && let Some(id) = &plan.conversation {
+        loomfox_core::dispatch::set_conversation(file, id)?;
+    }
     session::append(file, started).map_err(|error| format!("{}: {error}", file.display()))?;
     // At its prompt, waiting for you: also for agents with no hook to say so.
     session::append(file, SessionEvent::Status { status: SessionStatus::Idle, detail: Some(RECOVERED.into()) })
@@ -634,6 +746,15 @@ mod tests {
         let recovery = plan(&session_file(dir.path(), &lines), &catalog::builtins()).unwrap();
         assert_eq!(recovery.plan.args[..2], ["--resume".to_string(), id.to_string()]);
         assert!(!recovery.plan.args.iter().any(|arg| arg.starts_with("--dangerously")), "{:?}", recovery.plan.args);
+        // Yours, though its file names a bot: no bot's identity or settings.
+        let mine = tempfile::tempdir().unwrap();
+        let mut foxed = start("'claude'");
+        foxed["fox"] = "ren".into();
+        let mut lines = vec![foxed];
+        lines.extend(lost());
+        let recovery = plan(&session_file(mine.path(), &lines), &catalog::builtins()).unwrap();
+        assert!(!recovery.plan.spec.env.contains_key("LOOMFOX_FOX"), "{:?}", recovery.plan.spec.env);
+        assert!(recovery.meta["fox"].is_null(), "{}", recovery.meta);
         let caps = catalog::builtins().into_iter().find(|spec| spec.id == "claude").unwrap().caps;
         let given: Vec<String> = ["--session-id", id, "--model", "opus"].map(str::to_string).to_vec();
         let rebuilt: Vec<String> = ["--resume", id, "--model", "haiku"].map(str::to_string).to_vec();

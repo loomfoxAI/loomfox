@@ -272,7 +272,9 @@ fn note_conversation(session: &Path, id: &str) -> Result<(), String> {
     if session::conversation(&session::read(session).unwrap_or_default()).as_deref() == Some(id) {
         return Ok(());
     }
-    session::append(session, SessionEvent::Conversation { id: id.to_string() }).map_err(|error| format!("{}: {error}", session.display()))
+    session::append(session, SessionEvent::Conversation { id: id.to_string() }).map_err(|error| format!("{}: {error}", session.display()))?;
+    // The first one, kept with its run, where its agent can't change it: what a click resumes.
+    loomfox_core::dispatch::set_reported_conversation(session, id)
 }
 
 /// AskUserQuestion's first question with its options: "Which database? (Postgres / SQLite)",
@@ -552,6 +554,10 @@ mod tests {
             memory_base: None,
             memory: None,
             memory_conflict: None,
+            conversation: None,
+            not_resumable: None,
+            reported_conversation: None,
+            ids_kept: false,
             file: sessions.join("runs/1.toml"),
         })
         .unwrap();

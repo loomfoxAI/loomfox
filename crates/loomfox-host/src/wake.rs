@@ -170,8 +170,8 @@ pub fn deliver(host_dir: &Path, session_file: &Path, interrupt: bool) -> Deliver
 /// anything itself since: a hook's status, its transcript. Until then what its screen shows is
 /// unknown (a dialog may still come up, where Enter would pick an option), so nothing is typed
 /// in. What Loomfox writes at the resume ([`crate::recover::RECOVERED`]) isn't the agent's
-/// word, and what it says while starting (Claude Code's SessionStart, its conversation's id)
-/// may come before such a dialog draws: that counts only once nothing more came for
+/// word, and what it says while starting (Claude Code's SessionStart, its conversation's id
+/// and transcript) may come before such a dialog draws: that counts only once nothing more came for
 /// [`START_QUIET`] (by `now`, seconds since the epoch). A session never started again: yes.
 pub fn agent_back(records: &[session::Record], now: u64) -> bool {
     let restarted = |record: &session::Record| matches!(record.event, session::SessionEvent::Resumed { .. } | session::SessionEvent::Restarted { .. });
@@ -179,7 +179,7 @@ pub fn agent_back(records: &[session::Record], now: u64) -> bool {
     let since = &records[at + 1..];
     let ours = |record: &session::Record| matches!(&record.event, session::SessionEvent::Status { detail, .. } if detail.as_deref() == Some(crate::recover::RECOVERED));
     let starting = |record: &session::Record| match &record.event {
-        session::SessionEvent::Conversation { .. } => true,
+        session::SessionEvent::Conversation { .. } | session::SessionEvent::Transcript { .. } => true,
         session::SessionEvent::Status { detail, .. } => detail.as_deref() == Some("SessionStart"),
         _ => false,
     };
@@ -389,6 +389,9 @@ mod tests {
         assert!(!super::agent_back(&[resumed.clone(), recovered.clone(), started(now)], now), "it has only just started");
         assert!(!super::agent_back(&[resumed.clone(), recovered.clone(), started(now - 1), conversation(now - 1)], now));
         assert!(super::agent_back(&[resumed.clone(), recovered.clone(), started(now - 3), conversation(now - 3)], now), "quiet since");
+        let transcript = |secs| record(secs, SessionEvent::Transcript { path: "/t/x.jsonl".into() });
+        assert!(!super::agent_back(&[resumed.clone(), recovered.clone(), started(now - 1), transcript(now - 1)], now), "its transcript, at start");
+        assert!(super::agent_back(&[resumed.clone(), recovered.clone(), started(now - 3), transcript(now - 3)], now));
         assert!(!super::agent_back(&[resumed, recovered], now + 60), "Loomfox's own word never counts");
     }
 
@@ -631,6 +634,10 @@ mod tests {
             memory_base: None,
             memory: None,
             memory_conflict: None,
+            conversation: None,
+            not_resumable: None,
+            reported_conversation: None,
+            ids_kept: false,
             file: sessions.join("runs/1.toml"),
         })
         .unwrap();
@@ -722,6 +729,10 @@ mod tests {
             memory_base: None,
             memory: None,
             memory_conflict: None,
+            conversation: None,
+            not_resumable: None,
+            reported_conversation: None,
+            ids_kept: false,
             file: sessions.join("runs/1.toml"),
         })
         .unwrap();

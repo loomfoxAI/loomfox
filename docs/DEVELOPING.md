@@ -2226,11 +2226,21 @@ waiting session; only a session that can't go back to its folder or agent leaves
 fresh run. Locks untouched for a week are cleared. The folder is resolved once (symlinks
 followed), and the gates and the spawn use that path. A run younger than `SPAWN_GRACE` with no end or resume recorded
 may still be launching and isn't resumed. Its launch is made again from Loomfox's own records,
-never from the session file (its agent can write it): the bot's agent now, the run's own folder,
-the bot's settings and the resume flag with a valid conversation id. A shell, another agent than
-the bot's, a file that names another folder or agent, a flag Loomfox doesn't give, or an id that
-can't be resumed: not started again by itself. Opening a waiting tab also makes its launch again
-(`recover::plan`), so a file's arguments are never replayed. `resume_run` asks a fresh run's
+never from the session file (its agent can write it): the bot's agent now, the run's own folder
+(or, for a tab you opened for it in Code mode, its project's repository or one of its
+`worktrees/`), its task's key, the bot's settings, and the resume
+flag with the conversation id kept in the run's record (`dispatch::Run::conversation`: chosen at
+launch, `--session-id`, or at a fresh start in its place). Only those resume by themselves. An
+agent that takes no id at launch (Codex, Devin) has the first id Loomfox's own hook reports kept
+(`Run::reported_conversation`), and a run from before ids were kept (`Run::ids_kept` false) has
+its file's valid id, kept once resumed; both resume only when you open their tab, and mail for
+them waits until then (a resumed Codex session says nothing at startup either). After `/clear`
+Claude Code names another conversation, so that session doesn't resume and starts fresh. A file that names another agent, folder or conversation, or a flag
+Loomfox doesn't give, marks the run never to start again (`dispatch::Run::not_resumable`, kept in
+its record); a shell or a bot now on another agent leaves it to a fresh run. Opening a bot's
+waiting tab makes its launch the same way, without the gates (`recover::plan`); opening your own
+makes it from its start record with no bot identity or settings, so a file's arguments are never
+replayed and your own sessions lose flags they were first started with. `resume_run` asks a fresh run's
 gates about that exact folder and agent (`summon::may_resume`): a paused, over-budget or unhired bot
 keeps its mail, and one whose folder trust was taken back is held with an access request in
 Needs you, whatever folder the wake came from. Its mail is typed in only once its agent says it
