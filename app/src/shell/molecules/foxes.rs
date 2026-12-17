@@ -42,7 +42,7 @@ impl NewFoxForm {
             name: cx.new(|cx| TextInput::new(cx).placeholder("Any name")),
             role: cx.new(|cx| TextInput::new(cx).placeholder("What it does, e.g. writer, QA, designer")),
             model: cx.new(|cx| TextInput::new(cx).placeholder("default")),
-            memory: cx.new(|cx| Textarea::new(cx).placeholder("Something this agent should always remember.")),
+            memory: cx.new(|cx| Textarea::new(cx).placeholder("Something this bot should always remember.")),
             reports_to: GOD.into(),
             reports_open: false,
             agent: None,

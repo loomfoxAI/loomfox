@@ -96,7 +96,7 @@ impl SkillsSheet {
             dest: Level::Fox,
             name: cx.new(|cx| TextInput::new(cx).placeholder("e.g. release-notes")),
             description: cx.new(|cx| TextInput::new(cx).placeholder("e.g. How we write release notes")),
-            body: cx.new(|cx| Textarea::new(cx).placeholder("The steps, rules and examples the agent should follow.")),
+            body: cx.new(|cx| Textarea::new(cx).placeholder("The steps, rules and examples the bot should follow.")),
             source: cx.new(|cx| TextInput::new(cx).placeholder("e.g. vercel-labs/agent-skills, a git URL or ~/my-skills")),
             memory: cx.new(|cx| Textarea::new(cx).placeholder("Something this bot should always remember.")),
             filter: cx.new(|cx| TextInput::new(cx).placeholder("Search skills")),
@@ -284,7 +284,7 @@ impl Shell {
                             "Nothing new: those skills are already up to date.".to_string()
                         } else {
                             format!(
-                                "Installed {} for your runtimes and Loomfox. They're ticked below: add them to the bot.",
+                                "Installed {} for your agents and Loomfox. They're ticked below: add them to the bot.",
                                 report.added.join(", ")
                             )
                         };
@@ -406,7 +406,7 @@ impl Shell {
             .description(if sheet.adding {
                 "Link a skill to follow its updates, or copy it to change it on its own."
             } else if sheet.fox.is_empty() {
-                "What the company and the globe hand down to every bot. Runtimes in your own shell get \
+                "What the company and the globe hand down to every bot. Agents in your own shell get \
                  your library through ~/.agents/skills."
             } else {
                 "What this bot knows: its own, plus what the company and the globe hand down."
