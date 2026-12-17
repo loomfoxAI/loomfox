@@ -623,7 +623,7 @@ term.exited_signal: "Process was stopped by a signal. Close the tab, or open a n
 term.session_finished: "This session finished. Close the tab, or open a new one with +."
 term.session_exited: "This session exited with code %{code}. Close the tab, or open a new one with +."
 term.session_ended: "This session ended. Close the tab, or open a new one with +."
-term.finish_update: "Finish update: restart sessions"
+term.finish_update: "Finish update: sessions resume when opened"
 
 time.month_1: "Jan"
 time.month_2: "Feb"

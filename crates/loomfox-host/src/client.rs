@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -73,6 +73,8 @@ pub struct Host {
     /// The host's build as its `Welcome` said it; None from a host older than builds in the
     /// handshake.
     pub build: Option<String>,
+    /// The host's folder, where this connected: another connection to the same host opens there.
+    pub dir: PathBuf,
     /// [`Host::close`] was called: the connection ending is this side's doing.
     closing: std::sync::atomic::AtomicBool,
 }
@@ -134,7 +136,7 @@ impl Host {
                 }
             }
         });
-        Ok(Arc::new(Self { out: Mutex::new(stream), queue, routes, host_pid, build, closing: Default::default() }))
+        Ok(Arc::new(Self { out: Mutex::new(stream), queue, routes, host_pid, build, dir: dir.to_path_buf(), closing: Default::default() }))
     }
 
     /// Disconnects: the host keeps the sessions for the next app.

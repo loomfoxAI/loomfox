@@ -552,6 +552,10 @@ mod tests {
             memory_base: None,
             memory: None,
             memory_conflict: None,
+            conversation: None,
+            not_resumable: None,
+            reported_conversation: None,
+            ids_kept: false,
             file: PathBuf::new(),
         }
     }

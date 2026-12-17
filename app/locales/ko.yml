@@ -628,7 +628,7 @@ term.exited_signal: "프로세스가 시그널로 멈췄어요. 탭을 닫거나
 term.session_finished: "이 세션은 끝났어요. 탭을 닫거나 +로 새로 열어요."
 term.session_exited: "이 세션은 코드 %{code}(으)로 끝났어요. 탭을 닫거나 +로 새로 열어요."
 term.session_ended: "이 세션은 끝났어요. 탭을 닫거나 +로 새로 열어요."
-term.finish_update: "업데이트 마치기: 세션 다시 시작"
+term.finish_update: "업데이트 마치기: 세션은 열 때 다시 이어져요"
 
 time.month_1: "1월"
 time.month_2: "2월"

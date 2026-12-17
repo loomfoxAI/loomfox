@@ -2213,7 +2213,45 @@ row: when Loomfox opens, or when a new host answers, it comes back idle with not
 (`TerminalView::waiting`, `shell/organisms/recovery.rs`). Opening it (its row, its tab, a click or
 a key in it) starts it again on the host in its place (`loomfox_host::recover::respawn`): an agent
 with its resume flag on its own conversation (`claude --resume <id>`, no prompt sent), a shell in
-its folder. Nothing starts until then.
+its folder. Nothing starts until then, except that a bot whose session waits and gets mail
+(`loomfox send`, a reply) or a wake that would start its run in that folder (a channel mention,
+a task sent back) has that session resumed in place and the message typed in
+(`loomfox_host::recover::resume_for_mail`, and `resume_run` + `mail_run` from `summon::start`):
+the same row, run and conversation go on, never a fresh run beside it. `resume_run` holds a lock
+per session (in the host folder's `resuming/`) and looks at the host again under it, so two
+callers never start it twice. A resume by itself waits at most `LOOMFOX_RESUME_WAIT_SECS` for that
+lock; opening a tab doesn't wait at all (`recover::BUSY`: the tab stays waiting). A lock, host or
+spawn failure (`NotResumed::Failed`) holds the mail or fails the wake, never a fresh run beside the
+waiting session; only a session that can't go back to its folder or agent leaves the wake to a
+fresh run. Locks untouched for a week are cleared. The folder is resolved once (symlinks
+followed), and the gates and the spawn use that path. A run younger than `SPAWN_GRACE` with no end or resume recorded
+may still be launching and isn't resumed. Its launch is made again from Loomfox's own records,
+never from the session file (its agent can write it): the bot's agent now, the run's own folder
+(or, for a tab you opened for it in Code mode, its project's repository or one of its
+`worktrees/`), its task's key, the bot's settings, and the resume
+flag with the conversation id kept in the run's record (`dispatch::Run::conversation`: chosen at
+launch, `--session-id`, or at a fresh start in its place). Only those resume by themselves. An
+agent that takes no id at launch (Codex, Devin) has the first id Loomfox's own hook reports kept
+(`Run::reported_conversation`), and a run from before ids were kept (`Run::ids_kept` false) has
+its file's valid id, kept once resumed; both resume only when you open their tab, and mail for
+them waits until then (a resumed Codex session says nothing at startup either). After `/clear`
+Claude Code names another conversation, so that session doesn't resume and starts fresh. A file that names another agent, folder or conversation, or a flag
+Loomfox doesn't give, marks the run never to start again (`dispatch::Run::not_resumable`, kept in
+its record); a shell or a bot now on another agent leaves it to a fresh run. Opening a bot's
+waiting tab makes its launch the same way, without the gates (`recover::plan`); opening your own
+makes it from its start record with no bot identity or settings, so a file's arguments are never
+replayed and your own sessions lose flags they were first started with. `resume_run` asks a fresh run's
+gates about that exact folder and agent (`summon::may_resume`): a paused, over-budget or unhired bot
+keeps its mail, and one whose folder trust was taken back is held with an access request in
+Needs you, whatever folder the wake came from. Its mail is typed in only once its agent says it
+is back itself (`wake::agent_back`: a hook or its transcript, not the "Recovered" Loomfox
+writes; Claude Code's SessionStart, which may come before a dialog draws, counts only once nothing
+else came for `wake::START_QUIET`; `LOOMFOX_RESUME_WAIT_SECS`, 20 s by default), else it waits for the end of a turn. A
+wake taken as mail is from whoever wrote it (a post's author, Loomfox, you, a bot). The app
+shows the resumed session in the waiting tab (`Shell::adopt_waiting`). Until then the session,
+and its task in Companies, read Idle (`task_state`: a `host_lost` exit with its tab kept and its
+folder there). An update's swap leaves them waiting the same way; the status bar's chip says
+"Finish update: sessions resume when opened".
 
 For testing, `LOOMFOX_BUNDLE_OUT`, `LOOMFOX_INSTALL_DIR` and `LOOMFOX_UPDATE_STATUS` move the bundle,
 the install folder and the progress file; `LOOMFOX_UPDATE_POLL_SECS` sets how often the app looks

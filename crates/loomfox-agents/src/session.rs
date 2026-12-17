@@ -140,7 +140,8 @@ pub fn conversation(records: &[Record]) -> Option<String> {
     newest_conversation(records).filter(|id| loomfox_core::agents::valid_conversation_id(id))
 }
 
-fn newest_conversation(records: &[Record]) -> Option<String> {
+/// [`conversation`], whatever it reads as: what the file says now, a valid id or not.
+pub fn newest_conversation(records: &[Record]) -> Option<String> {
     for record in records.iter().rev() {
         match &record.event {
             SessionEvent::Conversation { id } => return Some(id.clone()),

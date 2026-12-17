@@ -2606,6 +2606,368 @@ sleep 60"#
 /// A session host started by hand in `env`'s host folder, with the stub agents first on PATH,
 /// saying it is of `build` (None: of no build, as hosts before builds were in the handshake).
 /// Reaped when it exits; its pid.
+/// A bot whose session went with the host gets mail, or a wake that would start its run in the
+/// same folder: that session resumes in place on its own conversation (`--resume <id>`) and the
+/// message is typed into it. The same row and run go on; no fresh run starts beside it.
+#[cfg(unix)]
+#[test]
+fn mail_or_a_wake_for_a_bot_whose_session_waits_resumes_it_in_place() {
+    let env = Env::new();
+    let stubs = env.stubs.to_string_lossy().into_owned();
+    let bin = assert_cmd::cargo::cargo_bin("loomfox").to_string_lossy().into_owned();
+    // A stand-in for Claude Code: notes each start's arguments, says it is up as Claude Code's
+    // SessionStart hook does, with its transcript named after its conversation (unless told to
+    // keep quiet), and keeps every line typed in.
+    let (n, file) = start_one(
+        &env,
+        &format!(
+            r#"trap '' HUP
+n=$(ls '{stubs}' | grep -c '^started-')
+printf '%s\n' "$@" > "{stubs}/started-$n"
+printf '%s' "$LOOMFOX_TASK" > "{stubs}/task-$n"
+echo $$ > "{stubs}/pid-$n"
+id=''; prev=''
+for arg in "$@"; do case "$prev" in --session-id|--resume) id="$arg";; esac; prev="$arg"; done
+[ -e '{stubs}/silent' ] || printf '{{"transcript_path":"/transcripts/%s.jsonl"}}' "$id" | '{bin}' hook --session "$LOOMFOX_SESSION" --claude SessionStart
+while IFS= read -r line; do printf '%s\n' "$line" >> "{stubs}/got-$n"; done"#
+        ),
+    );
+    let read_stub = |name: &str| std::fs::read_to_string(env.stubs.join(name)).ok();
+    let args_of = |k: usize| -> Vec<String> { read_stub(&format!("started-{k}")).unwrap().lines().map(str::to_string).collect() };
+    wait_until("the first start", || read_stub("pid-0").is_some_and(|pid| pid.ends_with('\n')));
+    // Ren's agent, as hiring sets it: what a resume by itself starts again, and only that.
+    let ren_toml = env.company().join("foxes/ren/fox.toml");
+    let mut ren = std::fs::read_to_string(&ren_toml).unwrap();
+    ren.push_str("agent = \"claude\"\n");
+    std::fs::write(&ren_toml, ren).unwrap();
+    let first = args_of(0);
+    let at = first.iter().position(|arg| arg == "--session-id").expect("an id chosen at launch");
+    let chosen = first[at + 1].clone();
+    let company = env.company();
+    let runs = || loomfox_core::dispatch::list(&loomfox_core::Company::open(&company).unwrap());
+    let lose_host = || {
+        let pid = host_pid(&env);
+        Process::new("kill").args(["-9", &pid.to_string()]).status().unwrap();
+        wait_until("the host to go", || !loomfox_core::platform::process_alive(pid as u32));
+        assert!(loomfox_host::recover::lost_with_host(&file));
+    };
+    lose_host();
+
+    // Just launched, with nothing said of an end: its launch may be under way, and nothing
+    // starts it a second time. The mail waits for the bot.
+    let early = env.json(&["send", "--to", "worker:ren", "--body", "Before anything else"]);
+    assert_eq!(early["delivered_now"], serde_json::json!([]), "{early}");
+    assert!(read_stub("started-1").is_none(), "not started again while it may be launching");
+    backdate(&env, n);
+
+    // Mail to the bot: its waiting session resumes and gets it.
+    let sent = env.json(&["send", "--to", "worker:ren", "--subject", "Calendar", "--body", "Also add a week view"]);
+    assert_eq!(sent["delivered_now"], serde_json::json!(["worker:ren"]), "{sent}");
+    let resumed = args_of(1);
+    assert_eq!(resumed[..2], ["--resume".to_string(), chosen.clone()], "{resumed:?}");
+    wait_until("the mail typed in", || read_stub("got-1").is_some_and(|got| got.contains("Also add a week view")));
+    assert_eq!(runs().len(), 1, "no new run");
+    assert_eq!((runs()[0].n as u64, runs()[0].ended.as_deref()), (n, None), "the same run goes on");
+    // Its transcript, as Claude Code's SessionStart names it, is the conversation Loomfox keeps.
+    assert!(std::fs::read_to_string(&file).unwrap().contains(&format!("/transcripts/{chosen}.jsonl")));
+    assert_eq!(runs()[0].not_resumable, None);
+    assert!(hosted(&env, &file).is_some_and(|info| info.exited.is_none()), "the host runs it again");
+
+    // A wake that would start its run in that folder again: the same.
+    lose_host();
+    let open = loomfox_core::Company::open(&company).unwrap();
+    let project = loomfox_core::Project::open(company.join("projects/booking"));
+    let foxes: Vec<String> = open.foxes().into_iter().map(|fox| fox.id).collect();
+    let key = runs()[0].task.clone().unwrap();
+    let task = loomfox_core::task::get(&project, &foxes, &key).unwrap();
+    let host = host_of(&env, spawn_host(&env, Some(loomfox_host::BUILD)));
+    let spec = loomfox_agents::catalog::builtins().into_iter().find(|spec| spec.id == "claude").unwrap();
+    let claude_json = env.home.join(".claude.json");
+    // You let Ren work in the project, as Allow on a held run does.
+    loomfox_core::fox::trust_project(&company, "ren", "booking").unwrap();
+    let start = loomfox_host::summon::Start {
+        project: &project,
+        worker: "ren",
+        prompt: "Pick the calendar up again".into(),
+        task: Some(&task),
+        by: Some("GOD".into()),
+        goal: None,
+        channel: None,
+        thread: None,
+        post: None,
+        claude_json: &claude_json,
+    };
+    assert_eq!(loomfox_host::summon::start(&host, &open, spec.clone(), start).map(u64::from), Ok(n), "its own run, resumed");
+    assert_eq!(args_of(2)[..2], ["--resume".to_string(), chosen.clone()], "{:?}", args_of(2));
+    assert_eq!(read_stub("task-2"), read_stub("task-0"), "its task as a fresh run has it");
+    assert_eq!(read_stub("task-2").as_deref(), Some(task.key.as_str()));
+    wait_until("the wake typed in", || read_stub("got-2").is_some_and(|got| got.contains("Pick the calendar up again")));
+    assert_eq!(runs().len(), 1, "no fresh run beside it");
+    host.close();
+
+    // A channel mention wakes it in the project's folder, not the task's: its waiting session
+    // still takes it, as a live run takes a mention as mail.
+    lose_host();
+    let host = host_of(&env, spawn_host(&env, Some(loomfox_host::BUILD)));
+    let mention = loomfox_host::summon::Start {
+        project: &project,
+        worker: "ren",
+        prompt: "Kai in #general: is the calendar done?".into(),
+        task: None,
+        by: Some("GOD".into()),
+        goal: None,
+        channel: Some("general"),
+        thread: None,
+        post: None,
+        claude_json: &claude_json,
+    };
+    assert_eq!(loomfox_host::summon::start(&host, &open, spec, mention).map(u64::from), Ok(n));
+    assert_eq!(args_of(3)[..2], ["--resume".to_string(), chosen.clone()], "{:?}", args_of(3));
+    wait_until("the mention typed in", || read_stub("got-3").is_some_and(|got| got.contains("is the calendar done?")));
+    // Who each one is from: your hand-off from you, a wake Loomfox put together from a channel
+    // from Loomfox, never you.
+    let from_of = |text: &str| {
+        let mailbox = loomfox_core::mail::Mailbox::Dispatch(n as u32);
+        loomfox_core::mail::delivered(&company, &mailbox).into_iter().chain(loomfox_core::mail::waiting(&company, &mailbox)).find(|mail| mail.body.contains(text)).map(|mail| mail.from_name)
+    };
+    assert_eq!(from_of("Pick the calendar up again").as_deref(), Some("You"));
+    assert_eq!(from_of("is the calendar done?").as_deref(), Some("Loomfox"));
+    assert_eq!(runs().len(), 1, "no fresh run beside it");
+    host.close();
+
+    // The gates a fresh run has hold a resume too: nothing below starts it again.
+    lose_host();
+    let host = host_of(&env, spawn_host(&env, Some(loomfox_host::BUILD)));
+    let spec_of = || loomfox_agents::catalog::builtins().into_iter().find(|spec| spec.id == "claude").unwrap();
+    let wake = |prompt: &str| {
+        let open = loomfox_core::Company::open(&company).unwrap();
+        let task = loomfox_core::task::get(&project, &foxes, &key).unwrap();
+        loomfox_host::summon::start(&host, &open, spec_of(), loomfox_host::summon::Start {
+            project: &project,
+            worker: "ren",
+            prompt: prompt.into(),
+            task: Some(&task),
+            by: Some("GOD".into()),
+            goal: None,
+            channel: None,
+            thread: None,
+            post: None,
+            claude_json: &claude_json,
+        })
+    };
+    let fox_toml = company.join("foxes/ren/fox.toml");
+    let not_started = |what: &str| {
+        assert!(read_stub("started-4").is_none(), "{what}: not started");
+        assert!(loomfox_host::recover::to_recover(&file, &host.list().unwrap()), "{what}: still waiting");
+        assert_eq!(runs().len(), 1, "{what}: no run either");
+    };
+    // Its folder trust taken back (no grant, no record of the folder): held for you to allow.
+    let granted = std::fs::read_to_string(&fox_toml).unwrap();
+    std::fs::write(&fox_toml, granted.lines().filter(|line| !line.starts_with("trust_projects")).map(|line| format!("{line}\n")).collect::<String>()).unwrap();
+    loomfox_core::folder_trust::untrust_claude(&claude_json, &task.dir).unwrap();
+    // The project's own Agent folder trust, kept in the app's state in the test's home: off too.
+    let found = Process::new("find").arg(&env.home).args(["-name", "trusted-repos.toml"]).output().unwrap();
+    let repo_trust: Vec<(PathBuf, String)> = String::from_utf8_lossy(&found.stdout).lines().map(PathBuf::from).map(|file| {
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        (file, text)
+    }).collect();
+    let held = wake("Back to the calendar");
+    assert!(held.as_ref().is_err_and(|why| why.contains(loomfox_host::summon::HELD)), "{held:?}");
+    let asks_for_booking = || {
+        loomfox_core::approval::list(&company).iter().filter(|item| item.status == loomfox_core::approval::Status::Pending).filter_map(|item| item.access.clone()).any(|ask| ask.fox == "ren" && ask.project.as_deref() == Some("booking") && Path::new(&ask.target).canonicalize().ok() == task.dir.canonicalize().ok())
+    };
+    assert!(asks_for_booking(), "an access request asks you for the session's own folder");
+    not_started("trust revoked");
+    // A clean Needs you, so the next path is seen asking on its own.
+    std::fs::remove_dir_all(loomfox_core::approval::dir(&company)).unwrap();
+    assert!(!asks_for_booking());
+    // Mail with no task to the bot: not resumed in that folder either; you are asked.
+    let sent = env.json(&["send", "--to", "worker:ren", "--body", "And the month view"]);
+    assert_eq!(sent["delivered_now"], serde_json::json!([]), "trust revoked: {sent}");
+    assert!(asks_for_booking(), "mail: you are asked for the session's folder");
+    not_started("mail, trust revoked");
+    // A clean Needs you, so the next path is seen asking on its own.
+    std::fs::remove_dir_all(loomfox_core::approval::dir(&company)).unwrap();
+    assert!(!asks_for_booking());
+    // A wake in a folder it may work in (a channel's own), with no task: the session it would
+    // resume works in the project, whose trust is gone, so it is held there too.
+    let general = loomfox_core::channel::create(&company, &loomfox_core::channel::NewChannel { name: "general".into(), ..Default::default() }).unwrap();
+    let in_channel = loomfox_host::summon::start(&host, &loomfox_core::Company::open(&company).unwrap(), spec_of(), loomfox_host::summon::Start {
+        project: &general.folder(),
+        worker: "ren",
+        prompt: "Kai in #general: the calendar?".into(),
+        task: None,
+        by: Some("GOD".into()),
+        goal: None,
+        channel: Some("general"),
+        thread: None,
+        post: None,
+        claude_json: &claude_json,
+    });
+    assert!(in_channel.as_ref().is_err_and(|why| why.contains(loomfox_host::summon::HELD)), "{in_channel:?}");
+    assert!(asks_for_booking(), "a channel wake: you are asked for the session's folder");
+    not_started("channel wake, trust revoked");
+    std::fs::write(&fox_toml, &granted).unwrap();
+    for (file, text) in &repo_trust {
+        std::fs::write(file, text).unwrap();
+    }
+    // Paused, or at its budget's hard stop: neither a wake nor mail resumes it.
+    for reason in ["you", "budget"] {
+        loomfox_core::fox::set_paused_reason(&company, "ren", Some(reason)).unwrap();
+        assert!(wake("Back to the calendar").is_err(), "{reason}");
+        let sent = env.json(&["send", "--to", "worker:ren", "--body", "And the month view"]);
+        assert_eq!(sent["delivered_now"], serde_json::json!([]), "{reason}: {sent}");
+        not_started(reason);
+    }
+    loomfox_core::fox::set_paused_reason(&company, "ren", None).unwrap();
+    // A hire still waiting for your approval: not resumed either.
+    loomfox_core::fox::set_pending(&company, "ren", true).unwrap();
+    assert!(loomfox_core::Company::open(&company).unwrap().foxes().iter().any(|fox| fox.id == "ren" && fox.pending));
+    assert!(wake("Back to the calendar").is_err(), "not hired");
+    let sent = env.json(&["send", "--to", "worker:ren", "--body", "And the month view"]);
+    assert_eq!(sent["delivered_now"], serde_json::json!([]), "not hired: {sent}");
+    not_started("not hired");
+    loomfox_core::fox::set_pending(&company, "ren", false).unwrap();
+    let starts = || std::fs::read_dir(&env.stubs).unwrap().filter_map(Result::ok).filter(|entry| entry.file_name().to_string_lossy().starts_with("started-")).count();
+
+    // Two mails at once (two processes): it resumes once; the other finds it running.
+    assert_eq!(starts(), 4);
+    std::thread::scope(|scope| {
+        for body in ["One", "Two"] {
+            scope.spawn(|| env.json(&["send", "--to", "worker:ren", "--body", body]));
+        }
+    });
+    wait_until("both mails typed in", || read_stub("got-4").is_some_and(|got| got.contains("One") && got.contains("Two")));
+    assert_eq!(starts(), 5, "started again once");
+    assert_eq!(runs().len(), 1);
+    host.close();
+
+    // Its agent says nothing once resumed (no hook, no transcript): what it shows is unknown, a
+    // dialog may be up, and the mail isn't typed in; it waits for the end of its turn.
+    lose_host();
+    std::fs::write(env.stubs.join("silent"), "").unwrap();
+    let quiet = env.cmd(&["--json", "send", "--to", "worker:ren", "--body", "Not typed blind"]).env("LOOMFOX_RESUME_WAIT_SECS", "1").output().unwrap();
+    let quiet: serde_json::Value = serde_json::from_slice(&quiet.stdout).unwrap();
+    assert_eq!(quiet["delivered_now"], serde_json::json!([]), "{quiet}");
+    assert!(read_stub("started-5").is_some(), "resumed");
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    assert!(!read_stub("got-5").unwrap_or_default().contains("Not typed blind"), "nothing typed before its agent says it is up");
+    assert_eq!(loomfox_core::mail::waiting_count(&company, &loomfox_core::mail::Mailbox::Dispatch(n as u32)), 1, "the mail waits");
+    std::fs::remove_file(env.stubs.join("silent")).unwrap();
+
+    // Its session file changed by something other than Loomfox (its agent can write it): a
+    // folder outside its project, another program, a flag Loomfox never gives, a shell, another
+    // conversation than the one Loomfox started it on (an id that reads as a flag, one its file
+    // reports, a transcript's). None is started again by mail, and the run is marked never to
+    // start again, where its agent can't undo it; a click on its tab is refused too.
+    lose_host();
+    let outside = env.home.join("elsewhere");
+    std::fs::create_dir_all(&outside).unwrap();
+    if !claude_json.exists() {
+        std::fs::write(&claude_json, "{}").unwrap();
+    }
+    let text = std::fs::read_to_string(&file).unwrap();
+    let run_file = runs()[0].file.clone();
+    let run_text = std::fs::read_to_string(&run_file).unwrap();
+    assert_eq!(runs()[0].conversation.as_deref(), Some(chosen.as_str()), "the id chosen at launch is kept with its run");
+    let tampered = |change: &dyn Fn(&mut serde_json::Value), extra: Option<serde_json::Value>| {
+        let mut lines: Vec<String> = text
+            .lines()
+            .map(|line| {
+                let mut record: serde_json::Value = serde_json::from_str(line).unwrap();
+                if record["event"] == "start" {
+                    change(&mut record);
+                }
+                record.to_string()
+            })
+            .collect();
+        lines.extend(extra.map(|line| line.to_string()));
+        std::fs::write(&file, lines.join("\n") + "\n").unwrap();
+    };
+    let at = "2026-12-17T10:00:00Z";
+    let moved = |record: &mut serde_json::Value| record["worktree"] = serde_json::json!(outside.to_string_lossy());
+    let flag = |record: &mut serde_json::Value| record["args"].as_array_mut().unwrap().push("--dangerously-skip-permissions".into());
+    let same = |_: &mut serde_json::Value| {};
+    type Change<'a> = (&'a str, &'a dyn Fn(&mut serde_json::Value), Option<serde_json::Value>);
+    let changes: [Change; 7] = [
+        ("a folder outside its project", &moved, None),
+        ("another program", &|record| record["agent"] = "codex".into(), None),
+        ("a flag of its own", &flag, None),
+        ("a shell", &|record| record["agent"] = "shell".into(), None),
+        ("an id that reads as a flag", &same, Some(serde_json::json!({"ts": at, "event": "conversation", "id": "-rf"}))),
+        ("another conversation", &same, Some(serde_json::json!({"ts": at, "event": "conversation", "id": "0f9e8d7c-0000-4000-8000-000000000001"}))),
+        ("another transcript", &same, Some(serde_json::json!({"ts": at, "event": "transcript", "path": "/elsewhere/0f9e8d7c-0000-4000-8000-000000000002.jsonl"}))),
+    ];
+    for (what, change, extra) in changes {
+        tampered(change, extra);
+        let sent = env.json(&["send", "--to", "worker:ren", "--body", what]);
+        assert_eq!(sent["delivered_now"], serde_json::json!([]), "{what}: {sent}");
+        assert_eq!(starts(), 6, "{what}: nothing runs");
+        assert!(runs()[0].not_resumable.is_some(), "{what}: marked");
+        assert_eq!(runs().len(), 1, "{what}: no fresh run beside it");
+        // Put back as Loomfox left it: marked, it still doesn't start again by itself.
+        std::fs::write(&file, &text).unwrap();
+        let again = env.json(&["send", "--to", "worker:ren", "--body", what]);
+        assert_eq!(again["delivered_now"], serde_json::json!([]), "{what}: {again}");
+        assert_eq!(starts(), 6, "{what}: still nothing runs");
+        if what == "a folder outside its project" {
+            assert!(!loomfox_core::folder_trust::claude_trusted(&claude_json, &outside), "no trust written for it");
+            // A host that only ever finds the stand-ins, should anything start.
+            let pid = host_pid(&env);
+            Process::new("kill").args(["-9", &pid.to_string()]).status().unwrap();
+            wait_until("the host to go", || !loomfox_core::platform::process_alive(pid as u32));
+            let host = host_of(&env, spawn_host(&env, Some(loomfox_host::BUILD)));
+            let clicked = loomfox_host::recover::respawn(&host, &file, &[], loomfox_term::GridSize::default()).map(|_| ());
+            assert!(clicked.as_ref().is_err_and(|why| why.contains("isn't started again")), "{what}: {clicked:?}");
+            assert_eq!(starts(), 6, "{what}: not on a click either");
+        }
+        std::fs::write(&run_file, &run_text).unwrap();
+    }
+    // As Loomfox left it, it resumes, without anything the file was given meanwhile.
+    std::fs::write(&file, &text).unwrap();
+    let sent = env.json(&["send", "--to", "worker:ren", "--body", "As it was"]);
+    assert_eq!(sent["delivered_now"], serde_json::json!(["worker:ren"]), "{sent}");
+    let again = args_of(6);
+    assert_eq!(again[..2], ["--resume".to_string(), chosen.clone()], "{again:?}");
+    assert!(!again.iter().any(|arg| arg.starts_with("--dangerously")), "{again:?}");
+
+    // Another holds its resume (a stuck process): mail neither waits on it for ever nor starts a
+    // second run beside it, and the app's click doesn't wait at all; it still waits as it was.
+    lose_host();
+    let name = file.file_name().unwrap().to_string_lossy().into_owned();
+    let held = std::fs::OpenOptions::new().write(true).open(env.host.join("resuming").join(format!("{name}.lock"))).unwrap();
+    held.lock().unwrap();
+    let busy = env.cmd(&["--json", "send", "--to", "worker:ren", "--body", "While held"]).env("LOOMFOX_RESUME_WAIT_SECS", "1").output().unwrap();
+    let busy: serde_json::Value = serde_json::from_slice(&busy.stdout).unwrap();
+    assert_eq!(busy["delivered_now"], serde_json::json!([]), "{busy}");
+    // A host that only ever finds the stand-ins, should anything start.
+    lose_host();
+    let host = host_of(&env, spawn_host(&env, Some(loomfox_host::BUILD)));
+    // A task wake gives up after its wait (20 s here) and says so, never a fresh run.
+    let task = loomfox_core::task::get(&project, &foxes, &key).unwrap();
+    let woken = loomfox_host::summon::start(&host, &loomfox_core::Company::open(&company).unwrap(), spec_of(), loomfox_host::summon::Start {
+        project: &project,
+        worker: "ren",
+        prompt: "While held".into(),
+        task: Some(&task),
+        by: Some("GOD".into()),
+        goal: None,
+        channel: None,
+        thread: None,
+        post: None,
+        claude_json: &claude_json,
+    });
+    assert_eq!(woken.map(|_| ()), Err(loomfox_host::recover::BUSY.to_string()));
+    assert_eq!(starts(), 7, "nothing started beside it");
+    assert_eq!(runs().len(), 1);
+    let clicked = loomfox_host::recover::respawn(&host, &file, &[], loomfox_term::GridSize::default()).map(|_| ());
+    assert_eq!(clicked, Err(loomfox_host::recover::BUSY.to_string()));
+    assert!(loomfox_host::recover::lost_with_host(&file), "it still waits");
+    drop(held);
+    host.close();
+}
+
 #[cfg(unix)]
 fn spawn_host(env: &Env, build: Option<&str>) -> u32 {
     let mut host = Process::new(assert_cmd::cargo::cargo_bin("loomfox"))
@@ -2640,13 +3002,131 @@ fn host_of(env: &Env, pid: u32) -> std::sync::Arc<loomfox_host::client::Host> {
     found.into_inner().unwrap()
 }
 
+/// A tab you opened for a bot in Code mode, on one of its project's worktrees (not the bot's
+/// own folder): opened again after the host went, it resumes there, on its own conversation.
+#[cfg(unix)]
+#[test]
+fn a_bots_code_tab_on_a_worktree_row_resumes_when_opened() {
+    let env = Env::new();
+    env.booking();
+    let stubs = env.stubs.to_string_lossy().into_owned();
+    env.stub(
+        "claude",
+        &format!(
+            r#"trap '' HUP
+n=$(ls '{stubs}' | grep -c '^started-')
+printf '%s\n' "$@" > "{stubs}/started-$n"
+echo $$ > "{stubs}/pid-$n"
+while [ ! -f '{stubs}/finish' ]; do sleep 0.1; done"#
+        ),
+    );
+    let host = host_of(&env, spawn_host(&env, Some(loomfox_host::BUILD)));
+    let company = env.company();
+    let folder = company.join("projects/booking");
+    let project = loomfox_core::Project::open(&folder);
+    let row = folder.join("worktrees/feature-week-view");
+    std::fs::create_dir_all(&row).unwrap();
+    let id = "2026-12-17-100000-ef56";
+    let file = folder.join(format!("sessions/{id}.jsonl"));
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let run = loomfox_core::dispatch::start(&company, loomfox_core::dispatch::NewRun {
+        project: &project,
+        task: None,
+        worker: Some("ren".into()),
+        by: Some("GOD".into()),
+        goal: None,
+        channel: None,
+        agent: "claude".into(),
+        session_id: id.into(),
+        session_file: file.clone(),
+    })
+    .unwrap();
+    let spec = loomfox_agents::catalog::builtins().into_iter().find(|spec| spec.id == "claude").unwrap();
+    let mut env_vars = std::collections::HashMap::new();
+    env_vars.insert("LOOMFOX_DISPATCH".to_string(), run.n.to_string());
+    let plan = loomfox_host::launch::plan(Some(&spec), row.clone(), env_vars, Some(&file));
+    let chosen = plan.conversation.clone().expect("an id chosen at launch");
+    let context = loomfox_host::launch::Context {
+        session_id: id.into(),
+        session_path: Some(file.clone()),
+        fox: Some("ren".into()),
+        company: Some("Kitsune Studio".into()),
+        project: Some("booking".into()),
+        task: None,
+        prompt_arg: false,
+    };
+    loomfox_host::launch::record_start(&plan, &context).unwrap();
+    host.spawn(&plan.spec, loomfox_term::GridSize::default(), loomfox_host::launch::meta(&plan, &context)).unwrap();
+    let read_stub = |name: &str| std::fs::read_to_string(env.stubs.join(name)).ok();
+    wait_until("the first start", || read_stub("pid-0").is_some_and(|pid| pid.ends_with('\n')));
+    let pid = host_pid(&env);
+    Process::new("kill").args(["-9", &pid.to_string()]).status().unwrap();
+    wait_until("the host to go", || !loomfox_core::platform::process_alive(pid as u32));
+    assert!(loomfox_host::recover::lost_with_host(&file));
+
+    let host = host_of(&env, spawn_host(&env, Some(loomfox_host::BUILD)));
+    let (_terminal, _info, restored) = loomfox_host::recover::respawn(&host, &file, &loomfox_agents::catalog::builtins(), loomfox_term::GridSize::default()).unwrap();
+    assert!(restored);
+    wait_until("the second start", || read_stub("pid-1").is_some_and(|pid| pid.ends_with('\n')));
+    let args: Vec<String> = read_stub("started-1").unwrap().lines().map(str::to_string).collect();
+    assert_eq!(args[..2], ["--resume".to_string(), chosen.clone()], "{args:?}");
+    let runs = || loomfox_core::dispatch::list(&loomfox_core::Company::open(&company).unwrap());
+    assert_eq!(runs()[0].not_resumable, None, "not taken for a changed file");
+    host.close();
+
+    // A run from before Loomfox kept its ids (none kept), or one whose agent reported its id
+    // itself (Codex's thread id): never resumed by mail, which waits; opening its tab resumes
+    // it on its file's id (then kept) or on the one reported first.
+    let kill_host = || {
+        let pid = host_pid(&env);
+        Process::new("kill").args(["-9", &pid.to_string()]).status().unwrap();
+        wait_until("the host to go", || !loomfox_core::platform::process_alive(pid as u32));
+    };
+    let legacy = |run: &mut loomfox_core::dispatch::Run| {
+        run.conversation = None;
+        run.ids_kept = false;
+    };
+    let reported = |run: &mut loomfox_core::dispatch::Run| {
+        run.conversation = None;
+        run.reported_conversation = Some(chosen.clone());
+    };
+    type Case<'a> = (&'a str, &'a dyn Fn(&mut loomfox_core::dispatch::Run));
+    let cases: [Case; 2] = [("from before", &legacy), ("reported", &reported)];
+    for (k, (what, change)) in cases.into_iter().enumerate() {
+        kill_host();
+        let mut run = runs()[0].clone();
+        change(&mut run);
+        loomfox_core::dispatch::save(&run).unwrap();
+        let sent = env.json(&["send", "--to", "worker:ren", "--body", what]);
+        assert_eq!(sent["delivered_now"], serde_json::json!([]), "{what}: {sent}");
+        assert!(read_stub(&format!("started-{}", k + 2)).is_none(), "{what}: not resumed by mail");
+        // The host that mail brought up has the CLI's environment; the click goes to one that
+        // only ever finds the stand-ins.
+        if loomfox_host::client::Host::connect(&env.host).is_ok() {
+            kill_host();
+        }
+        let host = host_of(&env, spawn_host(&env, Some(loomfox_host::BUILD)));
+        let (_terminal, _info, restored) = loomfox_host::recover::respawn(&host, &file, &loomfox_agents::catalog::builtins(), loomfox_term::GridSize::default()).unwrap();
+        assert!(restored, "{what}");
+        wait_until("it starts again", || read_stub(&format!("pid-{}", k + 2)).is_some_and(|pid| pid.ends_with('\n')));
+        let args: Vec<String> = read_stub(&format!("started-{}", k + 2)).unwrap().lines().map(str::to_string).collect();
+        assert_eq!(args[..2], ["--resume".to_string(), chosen.clone()], "{what}: {args:?}");
+        if what == "from before" {
+            assert_eq!(runs()[0].conversation.as_deref(), Some(chosen.as_str()), "kept from now on");
+            assert!(!runs()[0].ids_kept, "still only resumed when opened");
+        }
+        host.close();
+    }
+    std::fs::write(env.stubs.join("finish"), "").unwrap();
+}
+
 /// An install leaves a host of an older build running, one that doesn't stop on SIGTERM (as
 /// hosts before 0.1.3+eb2bf9b), with a worker's Claude Code in it. It is stale: it gets
 /// SIGTERM, then SIGKILL after the grace; its run ends "host lost", its socket and pid file go
 /// and the program it left behind is killed. A host of this build then starts the session
-/// again in place: the same session file and run, the arguments it was first started with,
-/// minus its first prompt and its launch id, plus `--resume <id>` with the id Loomfox chose at
-/// launch. No prompt is sent; it lands on Idle. That host stops on SIGTERM by itself, its run
+/// again in place: the same session file and run, its launch made again as Loomfox makes one
+/// (its worker's settings, never the arguments its file keeps), no first prompt and no launch
+/// id, plus `--resume <id>` with the id Loomfox chose at launch. No prompt is sent; it lands on Idle. That host stops on SIGTERM by itself, its run
 /// ending "host lost" again, ready to resume. A session you closed, and one whose program
 /// exited by itself, are never started again.
 #[cfg(unix)]
@@ -2656,6 +3136,9 @@ fn a_stale_host_is_swapped_and_its_sessions_resume_in_place() {
     use loomfox_host::upgrade::{self, Stopped};
     let env = Env::new();
     env.booking();
+    // Ren's model, from its own settings.
+    let ren_toml = env.company().join("foxes/ren/fox.toml");
+    std::fs::write(&ren_toml, std::fs::read_to_string(&ren_toml).unwrap().replace("model = \"\"", "model = \"haiku\"")).unwrap();
     let stubs = env.stubs.to_string_lossy().into_owned();
     // A stand-in for Claude Code: notes each start's arguments and its pid, and waits at its
     // prompt (deaf to the hang-up a dying host's terminal sends, as a busy program can be).
@@ -2665,6 +3148,7 @@ fn a_stale_host_is_swapped_and_its_sessions_resume_in_place() {
             r#"trap '' HUP
 n=$(ls '{stubs}' | grep -c '^started-')
 printf '%s\n' "$@" > "{stubs}/started-$n"
+printf '%s' "$LOOMFOX_FOX" > "{stubs}/fox-$n"
 echo $$ > "{stubs}/pid-$n"
 while [ ! -f '{stubs}/finish' ]; do sleep 0.1; done"#
         ),
@@ -2694,7 +3178,9 @@ while [ ! -f '{stubs}/finish' ]; do sleep 0.1; done"#
     spec.args = vec!["--model".into(), "haiku".into(), "Fix the calendar".into()];
     let mut env_vars = std::collections::HashMap::new();
     env_vars.insert("LOOMFOX_DISPATCH".to_string(), run.n.to_string());
-    let plan = loomfox_host::launch::plan(Some(&spec), folder.clone(), env_vars, Some(&file));
+    // Where a run of hers with no task works: the project's repository, else its folder.
+    let workdir = project.repo().unwrap_or_else(|| project.work_dir());
+    let plan = loomfox_host::launch::plan(Some(&spec), workdir, env_vars, Some(&file));
     let chosen = plan.conversation.clone().expect("an id chosen at launch");
     let context = loomfox_host::launch::Context {
         session_id: id.into(),
@@ -2727,6 +3213,22 @@ while [ ! -f '{stubs}/finish' ]; do sleep 0.1; done"#
     assert_eq!(run_of()[0].ended_how.as_deref(), Some("host_lost"));
     assert!(loomfox_host::recover::lost_with_host(&file));
 
+    // Its file now names another bot and model (its agent can write it): the tab opens as
+    // Loomfox keeps the run, Ren with her own model.
+    let text = std::fs::read_to_string(&file).unwrap();
+    let lines: Vec<String> = text
+        .lines()
+        .map(|line| {
+            let mut record: serde_json::Value = serde_json::from_str(line).unwrap();
+            if record["event"] == "start" {
+                record["fox"] = "mira".into();
+                record["args"].as_array_mut().unwrap().splice(0..0, ["--model".into(), "opus".into()]);
+            }
+            record.to_string()
+        })
+        .collect();
+    std::fs::write(&file, lines.join("\n") + "\n").unwrap();
+
     // A host of this build: the session starts again in place.
     let new = spawn_host(&env, Some(loomfox_host::BUILD));
     let host = host_of(&env, new);
@@ -2735,7 +3237,10 @@ while [ ! -f '{stubs}/finish' ]; do sleep 0.1; done"#
     assert!(restored);
     wait_until("the second start", || read_stub("pid-1").is_some_and(|pid| pid.ends_with('\n')));
     let args: Vec<String> = read_stub("started-1").unwrap().lines().map(str::to_string).collect();
-    assert_eq!(args[..4], ["--resume".to_string(), chosen.clone(), "--model".into(), "haiku".into()], "{args:?}");
+    assert_eq!(args[..2], ["--resume".to_string(), chosen.clone()], "{args:?}");
+    assert!(args.windows(2).any(|pair| pair == ["--model", "haiku"]), "its worker's model: {args:?}");
+    assert!(!args.iter().any(|arg| arg == "opus"), "never its file's model: {args:?}");
+    assert_eq!(read_stub("fox-1").as_deref(), Some("ren"), "its own bot");
     assert!(!args.iter().any(|arg| arg == "--session-id" || arg == "Fix the calendar"), "no new id, no prompt: {args:?}");
     assert!(args.iter().any(|arg| arg == "--settings"), "its hooks again: {args:?}");
     // The same session file and run, idle at its prompt.
@@ -2791,8 +3296,10 @@ fn a_session_resumed_after_the_host_went_is_handed_the_mail_that_waited_for_it_o
     let env = Env::new();
     env.booking();
     let stubs = env.stubs.to_string_lossy().into_owned();
+    let bin = assert_cmd::cargo::cargo_bin("loomfox").to_string_lossy().into_owned();
     // A stand-in for Claude Code at its prompt: every line typed into it is noted in seen-<n>
-    // (`<&0`: a background job of a script otherwise reads /dev/null).
+    // (`<&0`: a background job of a script otherwise reads /dev/null). It says it is up, as
+    // Claude Code's SessionStart hook does.
     env.stub(
         "claude",
         &format!(
@@ -2801,6 +3308,7 @@ n=$(ls '{stubs}' | grep -c '^started-')
 printf '%s\n' "$@" > "{stubs}/started-$n"
 cat <&0 >> "{stubs}/seen-$n" &
 echo $$ > "{stubs}/pid-$n"
+'{bin}' hook --session "$LOOMFOX_SESSION" --claude SessionStart < /dev/null
 while [ ! -f '{stubs}/finish' ]; do sleep 0.1; done
 kill $! 2>/dev/null"#
         ),
@@ -2827,7 +3335,9 @@ kill $! 2>/dev/null"#
     spec.args = vec!["Reproduce the bug".into()];
     let mut env_vars = std::collections::HashMap::new();
     env_vars.insert("LOOMFOX_DISPATCH".to_string(), run.n.to_string());
-    let plan = loomfox_host::launch::plan(Some(&spec), folder.clone(), env_vars, Some(&file));
+    // Where a run of hers with no task works: the project's repository, else its folder.
+    let workdir = project.repo().unwrap_or_else(|| project.work_dir());
+    let plan = loomfox_host::launch::plan(Some(&spec), workdir, env_vars, Some(&file));
     let context = loomfox_host::launch::Context {
         session_id: id.into(),
         session_path: Some(file.clone()),

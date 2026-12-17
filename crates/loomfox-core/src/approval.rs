@@ -1215,6 +1215,12 @@ pub fn project_allowed(company: &Path, fox: &str, project: &str) -> Vec<Approval
     approve_where(company, |ask| ask.fox == fox && ask.project.as_deref() == Some(project))
 }
 
+/// [`project_allowed`] for the one folder `path` of `project` that `fox` may now work in: the
+/// requests about its other folders stay open.
+pub fn project_folder_allowed(company: &Path, fox: &str, project: &str, path: &str) -> Vec<Approval> {
+    approve_where(company, |ask| ask.fox == fox && ask.project.as_deref() == Some(project) && same_folder(&ask.target, path))
+}
+
 fn approve_where(company: &Path, matches: impl Fn(&AccessRequest) -> bool) -> Vec<Approval> {
     let open: Vec<Approval> = list(company)
         .into_iter()
@@ -1755,7 +1761,13 @@ mod tests {
         assert_eq!(second.access.as_ref().and_then(|ask| ask.task.as_deref()), Some("2-b"));
         // A channel item for the same bot stays its own.
         assert!(folder_ask(company, "mira", "/tmp/co/projects/forge/work/2-b").is_none());
-        assert_eq!(project_allowed(company, "mira", "forge").len(), 1);
+        // Trust found for another folder of the project (a session resumed there): this one stays.
+        assert!(project_folder_allowed(company, "mira", "forge", "/tmp/co/projects/forge/work/1-a").is_empty());
+        assert!(project_folder_allowed(company, "nadia", "forge", "/tmp/co/projects/forge/work/2-b").is_empty());
+        assert_eq!(get(company, &first.n.to_string()).unwrap().status, Status::Pending);
+        assert_eq!(project_folder_allowed(company, "mira", "forge", "/tmp/co/projects/forge/work/2-b").len(), 1);
+        assert_eq!(get(company, &first.n.to_string()).unwrap().status, Status::Approved);
+        assert!(project_allowed(company, "mira", "forge").is_empty());
         assert_eq!(get(company, &first.n.to_string()).unwrap().status, Status::Approved);
     }
 

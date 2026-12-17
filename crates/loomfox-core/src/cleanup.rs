@@ -1319,6 +1319,10 @@ mod tests {
             memory_base: None,
             memory: None,
             memory_conflict: Some(conflict.clone()),
+            conversation: None,
+            not_resumable: None,
+            reported_conversation: None,
+            ids_kept: false,
             file: runs.join("1.toml"),
         };
         crate::dispatch::save(&record).unwrap();

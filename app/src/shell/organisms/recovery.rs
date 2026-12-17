@@ -86,12 +86,48 @@ impl Shell {
                 self.seen_sessions.insert((host.host_pid, info.id));
                 view.update(cx, |view, cx| view.resume_with(&host, terminal, &info, cx));
             },
+            // Resumed meanwhile by its bot's mail or a wake (`pick_up` shows it in this tab), or
+            // being resumed elsewhere right now: the tab waits as it was.
+            Err(why) if why == loomfox_host::recover::RUNS_AGAIN || why == loomfox_host::recover::BUSY => {},
             Err(why) => {
                 eprintln!("loomfox: {} wasn't started again: {why}", file.display());
                 view.update(cx, |view, cx| view.resume_failed(why, cx));
             },
         }
         cx.notify();
+    }
+
+    /// A session the host runs again that a tab here waits for (its bot got mail or a wake, and
+    /// it was resumed in place): that tab shows it, never a second tab. Whether one did.
+    pub(in crate::shell) fn adopt_waiting(
+        &mut self,
+        host: &std::sync::Arc<crate::host::client::Host>,
+        info: &crate::host::Info,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(file) = info.meta["session"].as_str().map(|file| canonical(Path::new(file))) else { return false };
+        let waiting = self
+            .tab_sets
+            .values()
+            .flat_map(|layout| layout.tabs())
+            .filter_map(|tab| tab.terminal())
+            .find(|view| view.read(cx).is_waiting() && view.read(cx).session_path().is_some_and(|path| canonical(path) == file))
+            .cloned();
+        let Some(view) = waiting else { return false };
+        match host.attach(info) {
+            Ok(terminal) => {
+                // Not ended again by a settle before the host next lists it.
+                crate::data::host_session_started(&file);
+                view.update(cx, |view, cx| view.resume_with(host, terminal, info, cx))
+            },
+            Err(error) => {
+                let name = info.meta["name"].as_str().unwrap_or(&info.program);
+                let why = t!("term.could_not_show", name = name, error = error).into_owned();
+                view.update(cx, |view, cx| view.resume_failed(why, cx))
+            },
+        }
+        cx.notify();
+        true
     }
 
     /// At start, after the tabs the host still runs are shown: the other tabs you hadn't closed.
@@ -178,8 +214,8 @@ impl Shell {
             .detach();
     }
 
-    /// "Finish update: restart sessions": the host is of another build and something is working
-    /// or asking, so it waits; a click swaps it now.
+    /// "Finish update: sessions resume when opened": the host is of another build and something
+    /// is working or asking, so it waits; a click swaps it now, and what it ran waits in place.
     pub(in crate::shell) fn restart_chip(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         self.stale_host?;
         Some(
@@ -312,7 +348,7 @@ mod tests {
         let shell = session_file(&dir.path().join("shell"), "shell", &[host_lost()]);
         assert_eq!(saved(&shell, &[]), Saved::Waits);
         let plan = loomfox_host::recover::plan(&shell, &[]).unwrap();
-        assert_eq!(plan.plan.spec.cwd, dir.path().join("shell").join("repo"), "a shell comes back in its folder");
+        assert_eq!(plan.plan.spec.cwd, dir.path().join("shell").join("repo").canonicalize().unwrap(), "a shell comes back in its folder");
 
         let closed = session_file(&dir.path().join("closed"), "claude", &[json!({"ts": "2026-12-16T10:30:00Z", "event": "closed"})]);
         assert_eq!(saved(&closed, &[]), Saved::Skip);

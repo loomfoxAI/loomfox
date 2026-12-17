@@ -58,6 +58,24 @@ fn wake(here: &Here, posted: &[(Mailbox, mail::Mail)], interrupt: bool) -> Vec<S
     let Some(dir) = loomfox_host::dir() else { return Vec::new() };
     let mut reached = Vec::new();
     for (mailbox, _) in posted {
+        // A bot with no live run whose session waits after a host loss: that session resumes in
+        // place and gets the mail, rather than it waiting for a fresh run.
+        if let Mailbox::Worker(worker) = mailbox {
+            // A paused, over-budget or unhired bot keeps its mail for later: nothing resumes.
+            if loomfox_host::summon::refusal(&here.company, worker).is_some() || !loomfox_host::recover::may_wait(&here.company, worker) {
+                continue;
+            }
+            let resumed = loomfox_host::summon::host_in(&dir).and_then(|host| {
+                let claude_json = loomfox_core::folder_trust::user_claude_json().unwrap_or_default();
+                loomfox_host::recover::resume_for_mail(&host, &claude_json, &here.company, worker)
+            });
+            match resumed {
+                Ok(true) => reached.push(mailbox.handle()),
+                Ok(false) => {},
+                Err(why) => eprintln!("loomfox: {} couldn't be resumed: {why}", mailbox.handle()),
+            }
+            continue;
+        }
         let Mailbox::Dispatch(n) = mailbox else { continue };
         let Some(run) = dispatch::get(&here.company, *n) else { continue };
         if let loomfox_host::wake::Delivery::Typed(_) = loomfox_host::wake::deliver(&dir, &run.session_file, interrupt) {

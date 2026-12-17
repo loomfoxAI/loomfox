@@ -442,7 +442,12 @@ pub fn record_start(plan: &Plan, context: &Context) -> std::io::Result<()> {
             args,
             conversation: plan.conversation.clone(),
         },
-    )
+    )?;
+    // The id its run is ever resumed on, kept where its agent can't change it.
+    if let Some(id) = &plan.conversation {
+        loomfox_core::dispatch::set_conversation(path, id).map_err(std::io::Error::other)?;
+    }
+    Ok(())
 }
 
 /// What the host keeps about the tab, read back when an app shows the session: the folder (the
