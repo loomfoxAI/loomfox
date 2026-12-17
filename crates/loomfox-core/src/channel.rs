@@ -25,8 +25,8 @@
 //! The post records it ([`Post::to_all`]). A channel set to [`Unmentioned::Lead`]
 //! (`unmentioned = "lead"`) sends it to the channel's lead instead (see [`pick_lead`]: its
 //! project's lead, else your top bot), who answers or hands the work out ([`Post::lead`]; no
-//! lead, no rule). One set to [`Unmentioned::Nobody`] (`unmentioned = "called"`) skips both:
-//! there, nobody answers a post that names nobody.
+//! lead, no rule). An old `unmentioned = "called"` or `"nobody"` reads as every bot: a post
+//! that names nobody is never left unanswered while the company has a bot that can answer.
 //!
 //! Your reply in a thread that @-mentions nobody goes to the bots in that thread
 //! ([`thread_bots`]): the ones who posted in it, else the ones called in it.
@@ -78,17 +78,14 @@ pub struct Channel {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Unmentioned {
     /// Every bot in the channel gets it (see [`pick_everyone`]): the default, and what a channel.toml
-    /// without the field means. `"nobody"` reads as this: the app used to write it for every
-    /// channel made before the company had a CEO, so those channels never got an answer.
+    /// without the field means. `"nobody"` and `"called"` read as this: the app once wrote them
+    /// for channels where nobody answered, and an untagged post always goes to every bot now.
     #[default]
-    #[serde(rename = "everyone", alias = "nobody")]
+    #[serde(rename = "everyone", alias = "nobody", alias = "called")]
     Everyone,
     /// The channel's lead reads it and hands the work out (see [`pick_lead`]).
     #[serde(rename = "lead")]
     Lead,
-    /// Nobody: bots only act when called.
-    #[serde(rename = "called")]
-    Nobody,
 }
 
 impl Unmentioned {
@@ -1362,16 +1359,8 @@ mod tests {
     }
 
     #[test]
-    fn a_channel_set_to_nobody_leaves_an_unnamed_post_alone() {
+    fn an_old_called_or_nobody_channel_sends_an_unnamed_post_to_every_bot() {
         let (_dir, company) = company();
-        std::fs::write(company.path.join("foxes/reed/fox.toml"), "name = \"Reed\"\nrole = \"CEO\"\nreports_to = \"GOD\"\n").unwrap();
-        let quiet = create(&company.path, &NewChannel { unmentioned: Unmentioned::Nobody, ..new("quiet", &["fern"]) }).unwrap();
-        assert_eq!(get(&company.path, "quiet").unwrap().unmentioned, Unmentioned::Nobody);
-        let posted = post(&company, &quiet, &Sender::You, "We should sell gift cards.", None, &[]).unwrap();
-        assert!(posted.post.lead.is_none() && posted.calls.is_empty(), "{:?}", posted.calls);
-        // A mention still calls.
-        let named = post(&company, &quiet, &Sender::You, "@fern gift cards?", None, &[]).unwrap();
-        assert_eq!(named.calls.len(), 1);
         // The default is every bot, and an old channel.toml without the field reads as that;
         // the lead is written.
         let loud = create(&company.path, &new("loud", &[])).unwrap();
@@ -1380,13 +1369,18 @@ mod tests {
         let led = create(&company.path, &NewChannel { unmentioned: Unmentioned::Lead, ..new("led", &[]) }).unwrap();
         assert!(std::fs::read_to_string(led.dir.join("channel.toml")).unwrap().contains("unmentioned = \"lead\""));
         assert_eq!(get(&company.path, "led").unwrap().unmentioned, Unmentioned::Lead);
-        // Bots only act when called is written as "called"; an old "nobody" (what the app wrote
-        // for channels made before there was a CEO) reads as every bot.
-        assert!(std::fs::read_to_string(quiet.dir.join("channel.toml")).unwrap().contains("unmentioned = \"called\""));
-        let old = quiet.dir.join("channel.toml");
-        let text = std::fs::read_to_string(&old).unwrap().replace("\"called\"", "\"nobody\"");
-        std::fs::write(&old, text).unwrap();
-        assert_eq!(get(&company.path, "quiet").unwrap().unmentioned, Unmentioned::Everyone);
+        // "called" (bots only act when called) and "nobody" were written by older apps: both
+        // read as every bot, so an untagged post there still reaches the bots.
+        for old in ["called", "nobody"] {
+            let quiet = create(&company.path, &new(&format!("quiet-{old}"), &["fern"])).unwrap();
+            let path = quiet.dir.join("channel.toml");
+            let text = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(&path, format!("{text}unmentioned = \"{old}\"\n")).unwrap();
+            let quiet = get(&company.path, &format!("quiet-{old}")).unwrap();
+            assert_eq!(quiet.unmentioned, Unmentioned::Everyone, "{old}");
+            let posted = post(&company, &quiet, &Sender::You, "We should sell gift cards.", None, &[]).unwrap();
+            assert!(posted.post.to_all && posted.calls.len() == 1, "{old}: {:?}", posted.calls);
+        }
     }
 
     #[test]
@@ -1425,13 +1419,10 @@ mod tests {
         let shop = create(&company.path, &new("shop", &["reed", "wren"])).unwrap();
         let none = post(&company, &shop, &Sender::You, "hi", None, &[]).unwrap();
         assert!(!none.post.to_all && none.calls.is_empty(), "{:?}", none.calls);
-        // Lead and Nobody are unchanged.
+        // Lead is unchanged.
         let led = create(&company.path, &NewChannel { unmentioned: Unmentioned::Lead, ..new("led", &[]) }).unwrap();
         let to_lead = post(&company, &led, &Sender::You, "hi", None, &[]).unwrap();
         assert_eq!((to_lead.post.lead.as_deref(), to_lead.post.to_all), (Some("fern"), false));
-        let quiet = create(&company.path, &NewChannel { unmentioned: Unmentioned::Nobody, ..new("quiet", &[]) }).unwrap();
-        let unheard = post(&company, &quiet, &Sender::You, "hi", None, &[]).unwrap();
-        assert!(!unheard.post.to_all && unheard.post.lead.is_none() && unheard.calls.is_empty());
     }
 
     #[test]

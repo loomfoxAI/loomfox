@@ -186,9 +186,9 @@ Reads the `~/loomfox` folder described in `~/loomfox/README.md`:
     `unmentioned`: `"everyone"` (the default, left out of the file) sends your post that
     @-mentions no one, outside a thread, to every hired bot in `members` (`channel::everyone`;
     the post records `to_all`, and each bot is told to answer only if it's theirs); `"lead"`
-    sends it to the channel's lead instead; `"called"` leaves it alone, so bots act only when
-    called. An old `"nobody"` reads as `"everyone"`: the app used to write it for every channel
-    made before the company had a CEO, so those channels never answered.
+    sends it to the channel's lead instead. An old `"called"` or `"nobody"` reads as
+    `"everyone"`: older apps wrote them for channels where nobody answered an untagged post, and
+    an untagged post always reaches the bots now.
     The lead is `channel::pick_lead`, the one rule core, the composer and workflow chat share:
     the channel's project's `lead` when that is a hired bot, else your top bot (reporting to
     you, or to a bot that isn't there), a CEO first. Your reply in a thread that @-mentions
