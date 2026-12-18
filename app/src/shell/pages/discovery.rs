@@ -393,11 +393,14 @@ impl Shell {
 
     /// Approve team: approves each hire the lead proposed, then the statement.
     fn approve_team(&mut self, cx: &mut Context<Self>) {
+        if !self.co.nyd.decisions.ready(crate::shell::pages::approval_detail::now_ms()) {
+            return;
+        }
         let Some(company) = self.current_company() else { return };
         let path = company.path.clone();
         let hires: Vec<u32> = self.ceo_proposal(company).iter().map(|(item, _)| item.n).collect();
         for n in hires {
-            self.decide(n, loomfox_core::approval::Status::Approved, None, cx);
+            self.decide_step(n, loomfox_core::approval::Status::Approved, None, cx);
             if self.co.error.is_some() {
                 return;
             }

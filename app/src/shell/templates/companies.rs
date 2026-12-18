@@ -1490,6 +1490,8 @@ impl Shell {
 
     /// Decides approval `n` as you, from the app: a hire's worker is made able to work, or (on
     /// decline) its folder goes to the Trash.
+    /// A press: dropped within [`crate::shell::pages::approval_detail::DECIDE_GUARD_MS`] of the
+    /// last decision ([`Self::press_decide_in`]).
     pub(in crate::shell) fn decide(&mut self, n: u32, status: Status, note: Option<&str>, cx: &mut Context<Self>) {
         let Some(company) = self.current_company().map(|company| company.path.clone()) else { return };
         self.decide_in(company, n, status, note, cx);
@@ -1504,6 +1506,64 @@ impl Shell {
         note: Option<&str>,
         cx: &mut Context<Self>,
     ) {
+        self.press_decide_in(company, n, status, note, cx);
+    }
+
+    /// A button or key that decides comes through here: false, and nothing decided, when it
+    /// comes within the guard after the last decision (it was meant for the request just
+    /// decided, not what took its place) or while this approval is already being decided.
+    pub(in crate::shell) fn press_decide_in(
+        &mut self,
+        company: std::path::PathBuf,
+        n: u32,
+        status: Status,
+        note: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.co.nyd.decisions.ready(crate::shell::pages::approval_detail::now_ms()) {
+            return false;
+        }
+        self.decide_step_in(company, n, status, note, cx)
+    }
+
+    /// [`Self::decide_step_in`] in the selected company.
+    pub(in crate::shell) fn decide_step(&mut self, n: u32, status: Status, note: Option<&str>, cx: &mut Context<Self>) {
+        let Some(company) = self.current_company().map(|company| company.path.clone()) else { return };
+        self.decide_step_in(company, n, status, note, cx);
+    }
+
+    /// One decision of several the app makes in a row for one press (Approve all steps, Approve
+    /// team, a take-over), or one whose press was already checked: no press guard, but a second
+    /// decision on the same approval while the first is in flight is still dropped (false), and
+    /// so is one that repeats what it already is.
+    pub(in crate::shell) fn decide_step_in(
+        &mut self,
+        company: std::path::PathBuf,
+        n: u32,
+        status: Status,
+        note: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use crate::shell::pages::approval_detail::now_ms;
+        if !self.co.nyd.decisions.begin(&company, n, now_ms()) {
+            return false;
+        }
+        let pending = self.decide_once(company.clone(), n, status, note, cx);
+        if !pending {
+            self.co.nyd.decisions.finish(&company, n, now_ms());
+        }
+        true
+    }
+
+    /// The decision itself: true while it goes on off the UI thread (a folder Allow), which
+    /// then ends it in the guard itself.
+    fn decide_once(&mut self, company: std::path::PathBuf, n: u32, status: Status, note: Option<&str>, cx: &mut Context<Self>) -> bool {
+        // A repeat of what it already is (a double click on a row that was just decided): nothing
+        // to do, and no "already decided" error for it.
+        if loomfox_core::approval::get(&company, &n.to_string()).is_ok_and(|item| item.status == status) {
+            cx.notify();
+            return false;
+        }
         // Folder access: Allow grants it and wakes the bot again; Not now sets it aside.
         if let Ok(item) = loomfox_core::approval::get(&company, &n.to_string())
             && item.kind == Kind::Access
@@ -1516,7 +1576,10 @@ impl Shell {
                     // unless it is set to Only the bots waiting). One click anywhere else (the bell,
                     // a banner, a row) lets in just the bots waiting on the request.
                     let scope = item.access.as_ref().map_or(crate::host::summon::Scope::Everyone, |ask| folder_scope(ask, self.co.nyd.deciding_here, self.co.nyd.folder_level.filter(|(at, _)| *at == n).map(|(_, level)| level).unwrap_or_default()));
-                    self.allow_folder(company, item, scope, !here, cx)
+                    self.allow_folder(company, item, scope, !here, cx);
+                    // Its buttons say it is under way until it lands.
+                    cx.notify();
+                    return true;
                 },
                 _ => {
                     self.co.error = loomfox_core::approval::access_not_now(&item).err();
@@ -1524,7 +1587,7 @@ impl Shell {
                     cx.notify();
                 },
             }
-            return;
+            return false;
         }
         let result = loomfox_core::approval::get(&company, &n.to_string()).and_then(|item| {
             let trash = crate::data::trash_for_discovery();
@@ -1562,6 +1625,7 @@ impl Shell {
             self.advance_workflows(cx);
         }
         cx.notify();
+        false
     }
 
     /// Allow on a folder-access item ([`crate::host::summon::allow_folder`]), off the UI thread:
@@ -1569,6 +1633,7 @@ impl Shell {
     /// wakes again for what it was called for. What came of it is said in a toast, unless `say` is off
     /// because the page already shows it.
     pub(in crate::shell) fn allow_folder(&mut self, company: std::path::PathBuf, item: loomfox_core::approval::Approval, scope: crate::host::summon::Scope, say: bool, cx: &mut Context<Self>) {
+        let (decided_in, decided_n) = (company.clone(), item.n);
         let job = cx.background_executor().spawn(async move {
             let view = loomfox_core::Company::open(&company).ok_or_else(|| t!("co.company_folder_gone").into_owned())?;
             let globe = loomfox_core::worker::globe_of(&company).unwrap_or_default();
@@ -1605,6 +1670,7 @@ impl Shell {
                     Err(error) => this.co.error = Some(error),
                 }
                 this.reload(cx);
+                this.co.nyd.decisions.finish(&decided_in, decided_n, crate::shell::pages::approval_detail::now_ms());
                 cx.notify();
             });
         })

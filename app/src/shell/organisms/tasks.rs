@@ -497,6 +497,10 @@ impl Shell {
         let Some((project, row, _)) = self.task_parts(&path) else { return };
         let Some(info) = row.task.clone() else { return };
         let item = task_of(&row, &info);
+        // One at a time: the panel button says it is under way.
+        if self.tasks.pr_busy.is_some() {
+            return;
+        }
         self.tasks.pr_busy = Some(path.clone());
         self.tasks.error = None;
         cx.notify();
@@ -894,7 +898,7 @@ impl Shell {
         if active && started && task.pr.is_none() {
             let path = path.clone();
             let busy = self.tasks.pr_busy.as_ref() == Some(&path);
-            menu = menu.item(MenuItem::new(if busy { "Opening pull request…" } else { "Open pull request" }).on_select(
+            menu = menu.item(MenuItem::new(if busy { t!("panel.opening_pull_request") } else { t!("panel.open_pull_request") }).on_select(
                 cx.listener(move |this, _, _, cx| {
                     close(this);
                     this.open_pull_request(path.clone(), cx)

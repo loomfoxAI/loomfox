@@ -301,7 +301,10 @@ impl Shell {
             cx.notify();
             return;
         };
-        self.decide_in(company.clone(), n, Status::Approved, Some(ALWAYS), cx);
+        // A press too soon after the last decision is dropped: no rule is written for it.
+        if !self.press_decide_in(company.clone(), n, Status::Approved, Some(ALWAYS), cx) {
+            return;
+        }
         if self.co.error.is_none() {
             match browser::always_on_site(&company, &step.fox, &step.host, &step.action) {
                 // The rule lets the step go from now on: the one-time grant is spent, so it can't
@@ -338,7 +341,7 @@ impl Shell {
         };
         // A sign-in is the user's to do: it stays waiting for "I signed in".
         if step.action != "signin" {
-            self.decide_in(driver.company.clone(), n, Status::Declined, Some(TOOK_OVER), cx);
+            self.decide_step_in(driver.company.clone(), n, Status::Declined, Some(TOOK_OVER), cx);
         }
         let view = match self.bot_browser(driver, window, cx) {
             Ok(view) => view,

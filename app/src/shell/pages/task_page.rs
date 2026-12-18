@@ -1129,6 +1129,11 @@ impl Shell {
     /// removes the task's folder. Refused while a session runs in it.
     fn set_task_archived(&mut self, archive: bool, force: bool, live: bool, cx: &mut Context<Self>) {
         self.tp.menu = false;
+        // One at a time: the line under the header says it is under way.
+        if self.tp.archiving {
+            cx.notify();
+            return;
+        }
         if archive && live {
             self.co.error = Some(t!("task.still_running").into());
             cx.notify();
@@ -1475,6 +1480,22 @@ impl Shell {
             )
         });
 
+        // Archive or Unarchive under way (it moves the task's folder off the UI thread): said
+        // where you are looking, since the menu that started it has closed.
+        let archiving_line = self.tp.archiving.then(|| {
+            let words = if task.archived { t!("task.unarchiving") } else { t!("task.archiving") };
+            probed(
+                "tp-archiving",
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child(crate::shell::glyph_mark(Glyph::Working, 13.0, "tp-archiving-mark", theme, cx))
+                    .child(words.into_owned()),
+            )
+        });
         // Archived: off the board until Unarchive.
         let archived_line = task.archived.then(|| {
             probed("tp-archived", quiet(&t!("task.archived_note"), theme))
@@ -1508,6 +1529,7 @@ impl Shell {
         let banners: Vec<AnyElement> = [
             self.co.error.clone().map(|error| crate::shell::templates::companies::error_line(error, theme)),
             self.tp.notice.clone().map(|notice| quiet(&notice, theme)),
+            archiving_line,
             archived_line,
             archive_dirty.map(IntoElement::into_any_element),
             crate::shell::atoms::changes::confirmation("task-copied", probed("tp-copied", quiet(&t!("task.copied_md"), theme)), cx),

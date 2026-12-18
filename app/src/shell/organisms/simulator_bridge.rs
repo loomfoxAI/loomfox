@@ -549,6 +549,10 @@ impl Shell {
     /// Your answer on simulator approval `n`: Allow for this task or Allow once (`scope`), or
     /// Don't allow (None). Only the user's click calls this.
     pub(in crate::shell) fn answer_simulator(&mut self, company: PathBuf, n: u32, scope: Option<Scope>, cx: &mut gpui::Context<Self>) {
+        // A press too soon after the last decision is dropped before the scope is written.
+        if !self.co.nyd.decisions.ready(crate::shell::pages::approval_detail::now_ms()) {
+            return;
+        }
         match scope {
             Some(scope) => {
                 if let Err(why) = approval::get(&company, &n.to_string()).and_then(|item| approval::set_simulator_scope(&item, scope)) {

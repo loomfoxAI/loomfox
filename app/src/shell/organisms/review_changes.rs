@@ -84,6 +84,12 @@ impl RightUi {
     }
 }
 
+/// What a new diff view starts from: the worktree's last reading and true, or nothing read yet
+/// and false (it shows loading until the read lands, never "No changes").
+fn known_work(work: Option<&Work>) -> (Work, bool) {
+    (work.cloned().unwrap_or_default(), work.is_some())
+}
+
 /// A fingerprint of a worktree's whole diff, so checks run again only when it changed.
 fn diff_key(files: &[ReviewFile]) -> u64 {
     files.iter().fold(files.len() as u64, |key, file| key.rotate_left(7) ^ file.fingerprint)
@@ -169,12 +175,12 @@ impl Shell {
 
     fn take_work(&mut self, path: PathBuf, work: Work, cx: &mut Context<Self>) {
         if let Some(view) = self.right.full.get(&path) {
-            view.update(cx, |view, cx| view.set_files(work.files.clone(), cx));
+            view.update(cx, |view, cx| view.set_read(work.base.clone(), work.files.clone(), work.error.clone(), cx));
         }
         self.right.tabs.retain(|(_, view)| view.upgrade().is_some());
         for (_, view) in self.right.tabs.iter().filter(|(dir, _)| *dir == path) {
             if let Some(view) = view.upgrade() {
-                view.update(cx, |view, cx| view.set_files(work.files.clone(), cx));
+                view.update(cx, |view, cx| view.set_read(work.base.clone(), work.files.clone(), work.error.clone(), cx));
             }
         }
         self.right.work.insert(path.clone(), work);
@@ -205,10 +211,11 @@ impl Shell {
             cx.notify();
             return;
         }
-        let work = self.right.work.get(&path).cloned().unwrap_or_default();
+        // Read fresh below: a diff already read stays shown meanwhile, else it shows loading.
+        let (work, read) = known_work(self.right.work.get(&path));
         let mono = self.mono.clone();
         let dir = path.clone();
-        let view = cx.new(|cx| DiffView::for_worktree(Mode::Full, dir, work.base.clone(), work.files.clone(), mono, cx));
+        let view = cx.new(|cx| DiffView::for_worktree(Mode::Full, dir, work.base.clone(), work.files.clone(), read, work.error.clone(), mono, cx));
         self.watch_diff(&view, path.clone(), window, cx);
         let focus = view.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
@@ -227,10 +234,14 @@ impl Shell {
 
     /// A diff tab for the worktree at `path` (from a Changes row), opened at `file`.
     pub(in crate::shell) fn open_diff_tab(&mut self, path: PathBuf, file: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        let work = self.right.work.get(&path).cloned().unwrap_or_default();
+        let (work, read) = known_work(self.right.work.get(&path));
         let mono = self.mono.clone();
         let dir = path.clone();
-        let view = cx.new(|cx| DiffView::for_worktree(Mode::Tab, dir, work.base.clone(), work.files.clone(), mono, cx));
+        let view = cx.new(|cx| DiffView::for_worktree(Mode::Tab, dir, work.base.clone(), work.files.clone(), read, work.error.clone(), mono, cx));
+        // Not read yet: ask for it now, so the tab doesn't wait on the panel's next draw.
+        if !read {
+            self.want_work(&path, cx);
+        }
         if let Some(file) = file {
             view.update(cx, |view, cx| view.show_file(&file, cx));
         }
@@ -426,6 +437,24 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shell::organisms::diff_view::{DiffState, diff_state};
+
+    /// What a view opened on the worktree would show first.
+    fn opens_as(work: Option<&Work>) -> DiffState {
+        let (work, read) = known_work(work);
+        diff_state(read, work.error.as_deref(), work.files.len())
+    }
+
+    #[test]
+    fn review_changes_opens_loading_until_the_worktree_is_read() {
+        // Never read: loading, not "No changes".
+        assert_eq!(opens_as(None), DiffState::Loading);
+        // Read, and nothing changed: the empty state is true.
+        assert_eq!(opens_as(Some(&Work { base: "main".into(), ..Work::default() })), DiffState::Empty);
+        // Read, and the read failed: why.
+        let failed = Work { error: Some("unknown revision main".into()), ..Work::default() };
+        assert_eq!(opens_as(Some(&failed)), DiffState::Error("unknown revision main".into()));
+    }
 
     fn outcome(passed: bool, timed_out: bool, last: &str) -> CheckState {
         CheckState::Done(Outcome { passed, code: Some(i32::from(!passed)), last_line: last.into(), timed_out })

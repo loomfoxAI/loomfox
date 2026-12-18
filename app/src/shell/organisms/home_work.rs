@@ -975,16 +975,16 @@ impl Shell {
                         .child(t!("home.browser"));
                     let about: Vec<String> =
                         [step.detail.clone(), step.url.clone()].into_iter().filter(|part| !part.is_empty()).collect();
-                    let deny = Button::new(("home-browser-deny", ix), t!("home.deny"))
+                    let deny = Button::new(("home-browser-deny", n as usize), t!("home.deny"))
                         .variant(ButtonVariant::Outline)
                         .size(ButtonSize::Xs)
                         .on_click(cx.listener(move |this, _, _, cx| this.decide(n, Status::Declined, None, cx)));
-                    let take = Button::new(("home-browser-take", ix), t!("home.take_over"))
+                    let take = Button::new(("home-browser-take", n as usize), t!("home.take_over"))
                         .variant(ButtonVariant::Outline)
                         .size(ButtonSize::Xs)
                         .on_click(cx.listener(move |this, _, window, cx| this.take_over_browser(n, window, cx)));
                     let allow = crate::shell::pages::onboarding::chalk_button(
-                        ("home-browser-allow", ix),
+                        ("home-browser-allow", n as usize),
                         if step.action == "signin" { t!("needs.signed_in").into_owned() } else { t!("needs.allow_once").into_owned() },
                         cx.listener(move |this, _, _, cx| this.decide(n, Status::Approved, None, cx)),
                     );

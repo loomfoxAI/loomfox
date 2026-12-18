@@ -454,8 +454,12 @@ impl Shell {
             .map(|(item, _)| item.n)
             .filter(|n| !self.co.ceo_off.contains(n))
             .collect();
+        // One press, several decisions: checked once, then each step unpaced.
+        if !self.co.nyd.decisions.ready(crate::shell::pages::approval_detail::now_ms()) {
+            return;
+        }
         for n in chosen {
-            self.decide(n, loomfox_core::approval::Status::Approved, None, cx);
+            self.decide_step(n, loomfox_core::approval::Status::Approved, None, cx);
             if self.co.error.is_some() {
                 break;
             }
