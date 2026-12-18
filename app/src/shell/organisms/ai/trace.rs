@@ -272,7 +272,7 @@ pub(in crate::shell) fn icon_button(id: String, glyph: &'static [u8], on: bool) 
 }
 
 /// `trigger` with its tooltip.
-pub(in crate::shell) fn tip(id: String, words: &'static str, trigger: impl IntoElement) -> AnyElement {
+pub(in crate::shell) fn tip(id: String, words: impl Into<SharedString>, trigger: impl IntoElement) -> AnyElement {
     crate::ui::tooltip::Tooltip::new(SharedString::from(id), words).trigger(trigger).into_any_element()
 }
 

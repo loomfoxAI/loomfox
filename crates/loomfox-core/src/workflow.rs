@@ -830,14 +830,15 @@ mod tests {
 
     #[test]
     fn a_dry_run_is_notes_sandbox_exactly_and_refuses_codex() {
-        let company = Path::new("/home/me/companies/co");
+        // A plain absolute path on this platform: the read rule needs one.
+        let company = Path::new(if cfg!(windows) { r"C:\home\me\companies\co" } else { "/home/me/companies/co" });
         let claude = crate::agents::CLAUDE;
         assert_eq!(dry_run_args(&claude, company).unwrap(), crate::notes_skill::args(&claude, DRY_RUN_SYSTEM, company).unwrap());
         assert_eq!(dry_run_args(&crate::agents::CODEX, company).unwrap_err(), DRY_RUN_CANT);
         assert_eq!(dry_run_args(&crate::agents::GEMINI, company).unwrap_err(), DRY_RUN_CANT);
         assert_eq!(dry_run_args(&crate::agents::NONE, company).unwrap_err(), DRY_RUN_CANT);
         let prompt = dry_run_prompt(&weekly(), company, &offer());
-        assert!(prompt.contains("/home/me/companies/co (you may only read there)") && prompt.contains("3. Approve before live · the user"), "{prompt}");
+        assert!(prompt.contains(&format!("{} (you may only read there)", company.display())) && prompt.contains("3. Approve before live · the user"), "{prompt}");
         assert!(prompt.contains("one of Fern or Wren (picked By where the fix is)"), "{prompt}");
     }
 

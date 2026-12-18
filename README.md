@@ -16,8 +16,7 @@
 <h2 align="center">Your idea, in good paws.</h2>
 
 <p align="center">
-  One desktop app to run teams of AI bots. Hire bots, hand them tasks, and watch who's doing what.<br/>
-  Bring your own agents: Claude Code, Codex, Gemini CLI and a dozen more, on your own machine.
+  The workplace where AI agents and people work together. Hire bots that run on the agents you already use, like Claude Code, Codex and Gemini CLI, hand them tasks next to your team, and see who's doing what.
 </p>
 
 <h3 align="center"><a href="#install"><ins>Install</ins></a> &nbsp;·&nbsp; <a href="https://loomfox.ai"><ins>Website</ins></a> &nbsp;·&nbsp; <a href="https://github.com/loomfoxAI/loomfox/blob/main/docs/DEVELOPING.md"><ins>Developing</ins></a></h3>
@@ -25,6 +24,17 @@
 <p align="center">
   <img src="https://raw.githubusercontent.com/loomfoxAI/loomfox/main/docs/assets/readme/home.png" alt="A company's home in Loomfox: the goal, a budget warning, a box to give someone a task, the task list and what needs you" width="960" />
 </p>
+
+## Why Loomfox
+
+Everyone is racing to build the best single agent. Each lives in its own app, with its own bill and memory, and none works with your team or with each other.
+
+Loomfox is where they work together.
+
+- **Hire any agent:** each one becomes a bot on one team.
+- **Fire it any time, the work stays:** memory, skills and files live in plain folders you own, so the next bot picks up.
+- **Swarm them:** a lead bot splits a goal across many bots and reports back.
+- **Work alongside your people:** invite coworkers and share channels and approvals. _Coming with Loomfox Cloud._
 
 ## What it is
 

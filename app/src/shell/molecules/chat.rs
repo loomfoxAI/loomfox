@@ -76,11 +76,11 @@ pub(in crate::shell) fn round_mark(text: &'static str, color: Hsla) -> AnyElemen
 /// "12s", "2m", "1h 4m": how long something has gone on, for the live lines.
 pub(in crate::shell) fn short_elapsed(secs: u64) -> String {
     match secs {
-        0..60 => format!("{secs}s"),
-        60..3600 => format!("{}m", secs / 60),
+        0..60 => t!("turn.secs", s = secs).into_owned(),
+        60..3600 => t!("time.minutes", n = secs / 60).into_owned(),
         _ => match (secs / 3600, secs % 3600 / 60) {
-            (hours, 0) => format!("{hours}h"),
-            (hours, minutes) => format!("{hours}h {minutes}m"),
+            (hours, 0) => t!("time.hours", n = hours).into_owned(),
+            (hours, minutes) => t!("bot.took_hm", h = hours, m = minutes).into_owned(),
         },
     }
 }
@@ -111,9 +111,9 @@ pub(in crate::shell) fn waking(talking: bool, since: u64, detail: Option<&str>, 
 /// 12s", "Working for 2m".
 pub(in crate::shell) fn waking_words(state: &Waking, place: &str) -> String {
     match state {
-        Waking::Starting => format!("Starting up · reading {place}"),
-        Waking::Thinking(secs) => format!("Thinking · {}", short_elapsed(*secs)),
-        Waking::Working(secs, _) => format!("Working for {}", short_elapsed(*secs)),
+        Waking::Starting => t!("turn.starting", place = place).into_owned(),
+        Waking::Thinking(secs) => t!("turn.thinking", time = short_elapsed(*secs)).into_owned(),
+        Waking::Working(secs, _) => t!("turn.working_for", time = short_elapsed(*secs)).into_owned(),
     }
 }
 

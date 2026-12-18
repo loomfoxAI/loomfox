@@ -1085,7 +1085,7 @@ pub fn task(global: &Global, command: TaskCommand) -> Result<Out> {
 
 /// A repository's name from its URL: "https://github.com/acme/site.git" → "site".
 fn repo_name(url: &str) -> Option<String> {
-    let last = url.trim().trim_end_matches('/').rsplit(['/', ':']).next()?;
+    let last = url.trim().trim_end_matches(['/', '\\']).rsplit(['/', '\\', ':']).next()?;
     let name = last.strip_suffix(".git").unwrap_or(last);
     (!name.is_empty()).then(|| name.to_string())
 }

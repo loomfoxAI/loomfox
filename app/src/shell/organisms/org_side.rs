@@ -875,7 +875,7 @@ impl Shell {
                 Some(at) => t!("org.run_started", n = n, at = at).into_owned(),
                 None => t!("org.run_n", n = n).into_owned(),
             }),
-            Some(workflow.when.label()),
+            Some(crate::shell::organisms::workflow_status::when_label(&workflow.when)),
         ]
         .into_iter()
         .flatten()

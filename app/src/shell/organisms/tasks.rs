@@ -1285,7 +1285,7 @@ impl Shell {
 /// The repository's name in a clone URL: "https://github.com/acme/site.git" and
 /// "git@github.com:acme/site" → "site".
 pub(in crate::shell) fn repo_name(url: &str) -> Option<String> {
-    let last = url.trim().trim_end_matches('/').rsplit(['/', ':']).next()?;
+    let last = url.trim().trim_end_matches(['/', '\\']).rsplit(['/', '\\', ':']).next()?;
     let name = last.strip_suffix(".git").unwrap_or(last);
     (!name.is_empty() && !name.contains(' ')).then(|| name.to_string())
 }
@@ -1352,6 +1352,7 @@ mod tests {
         assert_eq!(repo_name("https://github.com/acme/site.git").as_deref(), Some("site"));
         assert_eq!(repo_name("https://gitlab.com/acme/tools/").as_deref(), Some("tools"));
         assert_eq!(repo_name("git@github.com:acme/site").as_deref(), Some("site"));
+        assert_eq!(repo_name(r"C:\Users\mina\shop.git").as_deref(), Some("shop"));
         assert_eq!(repo_name("").as_deref(), None);
     }
 }

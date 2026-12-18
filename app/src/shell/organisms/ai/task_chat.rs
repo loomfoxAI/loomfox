@@ -994,7 +994,7 @@ impl Shell {
                         this.refresh_task_chat(cx);
                         cx.notify();
                     }));
-                    probed(name.clone(), ai::tip(format!("{name}-tip"), action.tip(), button))
+                    probed(name.clone(), ai::tip(format!("{name}-tip"), action.label(), button))
                 },
                 Action::Retry => {
                     let again = retry.clone().unwrap_or_default();
@@ -1002,7 +1002,7 @@ impl Shell {
                         cx.stop_propagation();
                         this.retry_task_message(&again, window, cx);
                     }));
-                    probed(name.clone(), ai::tip(format!("{name}-tip"), action.tip(), button))
+                    probed(name.clone(), ai::tip(format!("{name}-tip"), action.label(), button))
                 },
             };
             row.push(element);

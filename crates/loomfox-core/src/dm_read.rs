@@ -300,7 +300,14 @@ mod tests {
         std::fs::create_dir_all(&fresh).unwrap();
         std::fs::write(old.join("a.txt"), "x").unwrap();
         let two_days = SystemTime::now() - Duration::from_secs(2 * 24 * 60 * 60);
-        File::open(&old).unwrap().set_modified(two_days).unwrap();
+        // Windows opens a folder only with FILE_FLAG_BACKUP_SEMANTICS, and setting its time
+        // needs FILE_WRITE_ATTRIBUTES; `File::open` there is refused (os error 5).
+        let mut open = OpenOptions::new();
+        #[cfg(unix)]
+        open.read(true);
+        #[cfg(windows)]
+        std::os::windows::fs::OpenOptionsExt::custom_flags(std::os::windows::fs::OpenOptionsExt::access_mode(&mut open, 0x100), 0x0200_0000);
+        open.open(&old).unwrap().set_modified(two_days).unwrap();
         sweep(&state, STALE_AFTER);
         assert!(!old.exists());
         assert!(fresh.exists());
@@ -317,7 +324,7 @@ mod tests {
         let args = crate::hire::one_shot_args_reading(&crate::agents::CLAUDE, "", Some(dir)).unwrap();
         let shared = crate::platform::real_path(workflow_chat::files_dir(&company, "mira")).unwrap();
         assert!(args.contains(&format!("--add-dir={}", dir.display())));
-        assert!(args.contains(&format!("--allowedTools=Read(/{}/**)", dir.display())));
+        assert!(args.contains(&format!("--allowedTools=Read({}/**)", crate::platform::claude_rule_root(dir).unwrap())));
         assert!(!args.iter().any(|arg| arg.contains(shared.to_str().unwrap())));
         let prompt = workflow_chat::chat_prompt("Acme", "Mira", &prepared.turns);
         assert!(prompt.contains(dir.to_str().unwrap()) && !prompt.contains(shared.to_str().unwrap()), "{prompt}");

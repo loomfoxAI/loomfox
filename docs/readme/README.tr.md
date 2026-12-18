@@ -16,8 +16,7 @@
 <h2 align="center">Fikrin emin patilerde.</h2>
 
 <p align="center">
-  AI bot ekiplerini yönetmek için tek bir masaüstü uygulaması. Bot işe al, görev ver, kimin ne yaptığını izle.<br/>
-  Kendi ajanlarını getir: Claude Code, Codex, Gemini CLI ve bir düzineden fazlası, kendi bilgisayarında.
+  Yapay zekâ ajanlarının ve insanların birlikte çalıştığı iş yeri. Zaten kullandığın ajanlar (Claude Code, Codex ve Gemini CLI gibi) üzerinde çalışan botlar işe al, ekibinin yanında onlara görev ver ve kimin ne yaptığını gör.
 </p>
 
 <h3 align="center"><a href="#install"><ins>Kurulum</ins></a> &nbsp;·&nbsp; <a href="https://loomfox.ai"><ins>Web sitesi</ins></a> &nbsp;·&nbsp; <a href="https://github.com/loomfoxAI/loomfox/blob/main/docs/DEVELOPING.md"><ins>Geliştirme</ins></a></h3>
@@ -25,6 +24,17 @@
 <p align="center">
   <img src="https://raw.githubusercontent.com/loomfoxAI/loomfox/main/docs/assets/readme/home.png" alt="Loomfox'ta bir şirketin ana sayfası: hedef, bütçe uyarısı, birine görev verme kutusu, görev listesi ve seni bekleyenler" width="960" />
 </p>
+
+## Why Loomfox
+
+Herkes en iyi tek ajanı yapmak için yarışıyor. Her biri kendi uygulamasında, kendi faturası ve belleğiyle yaşıyor; hiçbiri ne ekibinle ne de birbiriyle çalışıyor.
+
+Loomfox, onların birlikte çalıştığı yer.
+
+- **Her ajanı işe al:** her biri tek bir ekipte bot olur.
+- **İstediğin zaman kov, iş kalır:** bellek, beceriler ve dosyalar sana ait düz klasörlerde durur; sonraki bot kaldığı yerden devam eder.
+- **Sürü halinde çalıştır:** lider bot bir hedefi birçok bota böler ve sana rapor verir.
+- **İnsanlarla yan yana çalış:** iş arkadaşlarını davet et, kanalları ve onayları paylaş. _Loomfox Cloud ile yakında._
 
 ## Nedir?
 

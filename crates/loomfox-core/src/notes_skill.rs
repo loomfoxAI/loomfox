@@ -60,17 +60,20 @@ pub fn args(caps: &crate::agents::Caps, skill: &str, company: &Path) -> Result<V
     if !(caps.read_only_run && caps.one_shot == crate::agents::OneShot::Claude) {
         return Err(CANT_READ_ONLY.into());
     }
-    let company = company.to_str().filter(|path| path.starts_with('/')).ok_or("The company's folder has no usable path.")?;
+    const NO_PATH: &str = "The company's folder has no usable path.";
+    let rule = crate::platform::claude_rule_root(company).ok_or(NO_PATH)?;
+    let company = crate::platform::plain_absolute(company).ok_or(NO_PATH)?;
     let mut args: Vec<String> =
         // Not saved as a Claude Code session: these calls stay out of the user's history.
         ["-p", "--no-session-persistence", "--output-format", "json", "--permission-mode", "dontAsk", "--strict-mcp-config", "--setting-sources", ""]
             .map(String::from)
             .to_vec();
     // --tools takes every other tool away; each allowed one reads only under the company (a
-    // rule's `//` is the filesystem's root); dontAsk refuses whatever no rule allows.
+    // rule's `//` is the filesystem's root, on Windows `//c/…` for `C:\…`); dontAsk refuses
+    // whatever no rule allows.
     args.extend(["--tools".to_string(), READ_TOOLS.join(",")]);
     args.push("--allowedTools".into());
-    args.extend(READ_TOOLS.map(|tool| format!("{tool}(/{company}/**)")));
+    args.extend(READ_TOOLS.map(|tool| format!("{tool}({rule}/**)")));
     args.extend(["--add-dir".to_string(), company.to_string()]);
     args.extend(["--settings".to_string(), SETTINGS.to_string()]);
     args.extend(["--append-system-prompt".to_string(), skill.to_string()]);
@@ -206,7 +209,13 @@ mod tests {
     #[test]
     fn a_skill_can_only_read_in_the_company() {
         const WRITES: [&str; 8] = ["Bash", "Write", "Edit", "MultiEdit", "NotebookEdit", "WebFetch", "WebSearch", "mcp__"];
-        let company = Path::new("/home/me/loomfox/globes/me/companies/co");
+        // Claude Code matches a Windows path in POSIX form: `C:\home` as `/c/home`.
+        let (company, root) = if cfg!(windows) {
+            (r"C:\home\me\loomfox\globes\me\companies\co", "//c/home/me/loomfox/globes/me/companies/co")
+        } else {
+            ("/home/me/loomfox/globes/me/companies/co", "//home/me/loomfox/globes/me/companies/co")
+        };
+        let company = Path::new(company);
         {
             let args = args(&crate::agents::CLAUDE, "skill", company).unwrap();
             let after = |flag: &str| args.iter().position(|word| word == flag).map(|at| args[at + 1].as_str());
@@ -226,7 +235,7 @@ mod tests {
             // Every allowed tool reads only under the company: no bare Read, Grep or Glob.
             let at = args.iter().position(|word| word == "--allowedTools").unwrap();
             let allowed: Vec<&str> = args[at + 1..].iter().take_while(|word| !word.starts_with("--")).map(String::as_str).collect();
-            assert_eq!(allowed, READ_TOOLS.map(|tool| format!("{tool}(//home/me/loomfox/globes/me/companies/co/**)")));
+            assert_eq!(allowed, READ_TOOLS.map(|tool| format!("{tool}({root}/**)")));
             assert!(!args.iter().any(|word| READ_TOOLS.contains(&word.as_str())), "{args:?}");
             for word in &args[..args.len() - 1] {
                 assert!(!WRITES.iter().any(|tool| word.contains(tool)), "{word}");
@@ -262,7 +271,7 @@ mod tests {
         assert!(cwd.starts_with(&scratch) && cwd != scratch && !cwd.starts_with(&canonical), "{}", cwd.display());
         assert!(!cwd.exists() && std::fs::read_dir(&scratch).unwrap().next().is_none());
         let args = std::fs::read_to_string(bin.join("claude.args")).unwrap();
-        let scoped = format!("--allowedTools\nRead(/{0}/**)\nGrep(/{0}/**)\nGlob(/{0}/**)\n", canonical.display());
+        let scoped = format!("--allowedTools\nRead({0}/**)\nGrep({0}/**)\nGlob({0}/**)\n", crate::platform::claude_rule_root(&canonical).unwrap());
         assert!(args.contains(&scoped) && args.contains("--setting-sources\n\n") && args.contains("dontAsk") && args.contains("Sum up the week."), "{args}");
         let stdin = std::fs::read_to_string(bin.join("claude.stdin")).unwrap();
         assert!(stdin.ends_with("since Monday") && stdin.contains(&canonical.display().to_string()), "{stdin}");

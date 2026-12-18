@@ -16,8 +16,7 @@
 <h2 align="center">Tu idea, en buenas patas.</h2>
 
 <p align="center">
-  Una app de escritorio para dirigir equipos de bots de IA. Contrata bots, asígnales tareas y mira quién hace qué.<br/>
-  Usa tus propios agentes: Claude Code, Codex, Gemini CLI y una docena más, en tu propia máquina.
+  El lugar de trabajo donde agentes de IA y personas trabajan juntos. Contrata bots que funcionan con los agentes que ya usas, como Claude Code, Codex y Gemini CLI, asígnales tareas junto a tu equipo y mira quién hace qué.
 </p>
 
 <h3 align="center"><a href="#install"><ins>Instalación</ins></a> &nbsp;·&nbsp; <a href="https://loomfox.ai"><ins>Sitio web</ins></a> &nbsp;·&nbsp; <a href="https://github.com/loomfoxAI/loomfox/blob/main/docs/DEVELOPING.md"><ins>Desarrollo</ins></a></h3>
@@ -25,6 +24,17 @@
 <p align="center">
   <img src="https://raw.githubusercontent.com/loomfoxAI/loomfox/main/docs/assets/readme/home.png" alt="La página de inicio de una empresa en Loomfox: el objetivo, un aviso de presupuesto, un cuadro para asignar una tarea, la lista de tareas y lo que necesita tu atención" width="960" />
 </p>
+
+## Why Loomfox
+
+Todos compiten por construir el mejor agente individual. Cada uno vive en su propia app, con su propia factura y su propia memoria, y ninguno trabaja con tu equipo ni con los demás.
+
+Loomfox es donde trabajan juntos.
+
+- **Contrata cualquier agente:** cada uno se convierte en un bot de un mismo equipo.
+- **Despídelo cuando quieras, el trabajo se queda:** la memoria, las habilidades y los archivos viven en carpetas normales que son tuyas, así que el siguiente bot continúa donde lo dejó.
+- **Ponlos en enjambre:** un bot líder reparte un objetivo entre muchos bots y te informa.
+- **Trabaja junto a tu gente:** invita a compañeros y comparte canales y aprobaciones. _Próximamente con Loomfox Cloud._
 
 ## Qué es
 

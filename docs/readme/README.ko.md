@@ -16,8 +16,7 @@
 <h2 align="center">당신의 아이디어, 믿음직한 여우 발에 맡기세요.</h2>
 
 <p align="center">
-  AI 봇 팀을 운영하는 데스크톱 앱입니다. 봇을 고용하고, 작업을 맡기고, 누가 무엇을 하는지 한눈에 확인하세요.<br/>
-  Claude Code, Codex, Gemini CLI 등 십여 가지 에이전트를 그대로 가져와 내 컴퓨터에서 실행합니다.
+  AI 에이전트와 사람이 함께 일하는 일터입니다. Claude Code, Codex, Gemini CLI처럼 이미 쓰는 에이전트 위에서 돌아가는 봇을 고용하고, 팀원 옆에서 작업을 맡기고, 누가 무엇을 하는지 확인하세요.
 </p>
 
 <h3 align="center"><a href="#install"><ins>설치</ins></a> &nbsp;·&nbsp; <a href="https://loomfox.ai"><ins>웹사이트</ins></a> &nbsp;·&nbsp; <a href="https://github.com/loomfoxAI/loomfox/blob/main/docs/DEVELOPING.md"><ins>개발 가이드</ins></a></h3>
@@ -25,6 +24,17 @@
 <p align="center">
   <img src="https://raw.githubusercontent.com/loomfoxAI/loomfox/main/docs/assets/readme/home.png" alt="Loomfox의 회사 홈 화면: 목표, 예산 경고, 작업을 맡기는 입력창, 작업 목록, 내 확인이 필요한 항목" width="960" />
 </p>
+
+## Why Loomfox
+
+모두가 최고의 단일 에이전트를 만들려고 경쟁합니다. 각 에이전트는 저마다의 앱, 청구서, 메모리를 가지고 있고, 팀과도, 서로와도 함께 일하지 못합니다.
+
+Loomfox는 이들이 함께 일하는 곳입니다.
+
+- **어떤 에이전트든 고용:** 각 에이전트가 한 팀의 봇이 됩니다.
+- **언제든 해고해도 작업은 남습니다:** 메모리, 스킬, 파일은 내가 소유한 일반 폴더에 있으므로 다음 봇이 이어받습니다.
+- **떼로 투입:** 리드 봇이 목표를 여러 봇에게 나누고 결과를 보고합니다.
+- **동료와 함께 일하기:** 동료를 초대해 채널과 승인을 공유합니다. _Loomfox Cloud와 함께 출시 예정._
 
 ## 소개
 
