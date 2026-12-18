@@ -21,9 +21,8 @@ use serde::{Deserialize, Serialize};
 /// empty: nothing is sent.
 pub const URL_VAR: &str = "LOOMFOX_WAITLIST_URL";
 
-/// The deployed waitlist service (loomfoxAI/waitlist on Railway), the one the landing site's
-/// waitlist form posts to.
-pub const DEFAULT_URL: &str = "https://waitlist-production-d88871e2.up.railway.app";
+/// The deployed waitlist service, the one the landing site's waitlist form posts to.
+pub const DEFAULT_URL: &str = "https://api.loomfox.ai";
 
 /// What the service records as where the signup came from.
 pub const SOURCE: &str = "app-storefront";
