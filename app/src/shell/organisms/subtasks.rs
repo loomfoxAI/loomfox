@@ -332,7 +332,8 @@ impl Shell {
         let agent = agent.filter(|agent| Some(agent) != own.as_ref());
         let project = loomfox_core::Project::open(project.path.clone());
         let goal = data.task.goal;
-        self.tp.subs.making += titles.len();
+        let made = titles.len();
+        self.tp.subs.making += made;
         self.co.error = None;
         cx.notify();
         let job = cx.background_executor().spawn(async move {
@@ -350,7 +351,8 @@ impl Shell {
             }
             Ok::<_, String>(())
         });
-        let count = self.tp.subs.making;
+        // Only this batch's: another may finish first.
+        let count = made;
         cx.spawn_in(window, async move |this, cx| {
             let result = job.await;
             let _ = this.update(cx, |this, cx| {
@@ -369,6 +371,10 @@ impl Shell {
     /// "Make one from each of the N checklist items above": each item of the description's
     /// list becomes a sub-task, given to the parent's assignee (editable after).
     fn subtasks_from_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A second click while they are being made would make every item twice.
+        if self.tp.subs.making > 0 {
+            return;
+        }
         let Some(data) = &self.tp.data else { return };
         let items = task::list_items(&data.task.body);
         let fox = data.task.fox.clone();
@@ -551,7 +557,8 @@ impl Shell {
 
         // Empty and not adding: the dashed add row, what a sub-task is, and the list
         // suggestion when the description has one.
-        let empty = (rows.is_empty() && adding.is_none()).then(|| {
+        let making = self.tp.subs.making;
+        let empty = (rows.is_empty() && adding.is_none() && making == 0).then(|| {
             let items = task::list_items(&data.task.body).len();
             let add_row = div()
                 .id("tp-sub-add-row")
@@ -647,6 +654,22 @@ impl Shell {
             .id("tp-subtasks")
             .child(head)
             .child(div().w_full().min_w_0().flex().flex_col().children(row_els))
+            // Sub-tasks being made off the UI thread: a pending line until their rows land.
+            .when(making > 0, |this| {
+                this.child(probed(
+                    "tp-sub-making",
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .h(px(32.0))
+                        .px(px(10.0))
+                        .text_size(px(13.0))
+                        .text_color(rgb(0x8E8D91))
+                        .child(crate::shell::glyph_mark(Glyph::Working, 13.0, "tp-sub-making-mark", theme, cx))
+                        .child(crate::i18n::count(making, "sub.making")),
+                ))
+            })
             .children(adding.map(|add| div().pt(px(2.0)).child(add)))
             .children(empty)
             .into_any_element()

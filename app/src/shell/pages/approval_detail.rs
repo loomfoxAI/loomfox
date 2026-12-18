@@ -71,6 +71,56 @@ pub(in crate::shell) struct DetailUi {
     pub reached: std::collections::HashMap<u32, String>,
     /// A file it names, open in the viewer over the page.
     pub file: Option<Entity<crate::shell::organisms::viewer::FileViewer>>,
+    /// The decisions in flight, and the key guard after each.
+    pub decisions: DecideGuard,
+}
+
+/// How long after a decision a key or button press waits before it decides again. Deciding
+/// moves the selection on to the next request, so a quick second press would otherwise decide
+/// a request you never saw.
+pub(in crate::shell) const DECIDE_GUARD_MS: u64 = 400;
+
+/// Decisions in flight, by company folder and approval number, and when the last one was made.
+/// Every decision passes [`Self::begin`] (a repeat while one is in flight is dropped); presses
+/// also wait [`DECIDE_GUARD_MS`] after the last one ([`Self::ready`]). Times are milliseconds
+/// from any fixed point, passed in.
+#[derive(Default)]
+pub(in crate::shell) struct DecideGuard {
+    in_flight: std::collections::HashSet<(std::path::PathBuf, u32)>,
+    last: Option<u64>,
+}
+
+impl DecideGuard {
+    /// Starts deciding approval `n` of `company`: false (decide nothing) while it already is.
+    pub fn begin(&mut self, company: &Path, n: u32, now: u64) -> bool {
+        let fresh = self.in_flight.insert((company.to_path_buf(), n));
+        if fresh {
+            self.last = Some(now);
+        }
+        fresh
+    }
+
+    /// The decision on approval `n` of `company` landed (or failed): the guard runs from now.
+    pub fn finish(&mut self, company: &Path, n: u32, now: u64) {
+        if self.in_flight.remove(&(company.to_path_buf(), n)) {
+            self.last = Some(now);
+        }
+    }
+
+    /// Whether approval `n` of `company` is being decided: its buttons show it and wait.
+    pub fn busy(&self, company: &Path, n: u32) -> bool {
+        self.in_flight.contains(&(company.to_path_buf(), n))
+    }
+
+    /// Whether a press may decide now: the guard after the last decision has run out.
+    pub fn ready(&self, now: u64) -> bool {
+        self.last.is_none_or(|last| now.saturating_sub(last) >= DECIDE_GUARD_MS)
+    }
+}
+
+/// Now, in milliseconds, for [`DecideGuard`].
+pub(in crate::shell) fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_millis() as u64)
 }
 
 /// Where your questions on a waiting approval stand, for its pill.
@@ -399,8 +449,13 @@ impl Shell {
         self.co.nyd.note.as_ref().is_some_and(|(_, input)| input.read(cx).is_focused(window))
     }
 
-    /// Decides approval `n` from its page, with the note.
+    /// Decides approval `n` from its page (or a Needs you row), with the note. A press within
+    /// [`DECIDE_GUARD_MS`] of the last decision is dropped: it was meant for the request just
+    /// decided, not the one that took its place.
     pub(in crate::shell) fn decide_here(&mut self, n: u32, status: Status, cx: &mut Context<Self>) {
+        if !self.co.nyd.decisions.ready(now_ms()) {
+            return;
+        }
         let note = self.note_text(n, cx);
         if status == Status::ChangesRequested && note.is_none() {
             self.co.error = Some(t!("co.say_change").into());
@@ -421,6 +476,9 @@ impl Shell {
 
     /// Approves every step of `n`'s plan still waiting on you, each with the note.
     fn approve_plan(&mut self, n: u32, cx: &mut Context<Self>) {
+        if !self.co.nyd.decisions.ready(now_ms()) {
+            return;
+        }
         let Some(company) = self.current_company() else { return };
         let Some(item) = company.home.approvals.iter().find(|item| item.n == n) else { return };
         let steps = loomfox_core::approval::waiting_steps(&company.home.approvals, item, loomfox_core::time::now_secs());
@@ -1157,6 +1215,8 @@ impl Shell {
     /// The note and the buttons while it waits on you; what happened once decided.
     fn approval_decision(&self, company: &CompanyView, item: &Approval, who: &str, now: u64, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let n = item.n;
+        // Its decision is under way (a folder Allow runs off the UI thread).
+        let deciding = self.co.nyd.decisions.busy(&company.path, n);
         if item.status.decided() {
             return self.approval_outcome(company, item, now, theme, cx);
         }
@@ -1242,15 +1302,20 @@ impl Shell {
                 .gap(px(8.0))
                 .child(probed(
                     "card-approve",
-                    Button::new("card-approve", t!("needs.allow"))
-                        .leading(icon(CHECK).size(px(14.0)).text_color(brand::ink()))
-                        .trailing(Kbd::new("⌘↵"))
-                        .on_click(cx.listener(move |this, _, _, cx| this.decide_here(n, Status::Approved, cx))),
+                    if deciding {
+                        Button::new("card-approve", t!("needs.allowing")).leading(crate::shell::glyph_mark(Glyph::Working, 14.0, "card-approve-busy", theme, cx)).disabled(true)
+                    } else {
+                        Button::new("card-approve", t!("needs.allow"))
+                            .leading(icon(CHECK).size(px(14.0)).text_color(brand::ink()))
+                            .trailing(Kbd::new("⌘↵"))
+                            .on_click(cx.listener(move |this, _, _, cx| this.decide_here(n, Status::Approved, cx)))
+                    },
                 ))
                 .child(probed(
                     "card-decline",
                     Button::new("card-decline", t!("needs.not_now"))
                         .variant(ButtonVariant::Outline)
+                        .disabled(deciding)
                         .trailing(Kbd::new("esc"))
                         .on_click(cx.listener(move |this, _, _, cx| this.decide_here(n, Status::Declined, cx))),
                 ))
@@ -1537,11 +1602,16 @@ impl Shell {
                 .child(crate::shell::glyph_mark(if allowed { Glyph::Done } else { Glyph::Paused }, 14.0, "approval-outcome-mark", theme, cx))
                 .child(div().flex_1().min_w_0().text_size(px(14.0)).font_weight(FontWeight::MEDIUM).child(text))
                 .when(still_open, |this| {
+                    let deciding = self.co.nyd.decisions.busy(&company.path, n);
                     this.child(probed(
                         "card-approve",
-                        Button::new("card-approve", t!("needs.allow"))
-                            .trailing(Kbd::new("⌘↵"))
-                            .on_click(cx.listener(move |this, _, _, cx| this.decide_here(n, Status::Approved, cx))),
+                        if deciding {
+                            Button::new("card-approve", t!("needs.allowing")).leading(crate::shell::glyph_mark(Glyph::Working, 14.0, "card-approve-busy", theme, cx)).disabled(true)
+                        } else {
+                            Button::new("card-approve", t!("needs.allow"))
+                                .trailing(Kbd::new("⌘↵"))
+                                .on_click(cx.listener(move |this, _, _, cx| this.decide_here(n, Status::Approved, cx)))
+                        },
                     ))
                 })
                 .when_some(item.channel.clone().filter(|_| allowed), |this, channel| {
@@ -1983,6 +2053,38 @@ pub(in crate::shell) fn meter(share: f32, theme: &Theme) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_decision_in_flight_takes_no_second_and_presses_wait_out_the_guard() {
+        let (co, other) = (Path::new("/c/oc"), Path::new("/c/shop"));
+        let mut guard = DecideGuard::default();
+        // Nothing decided yet: a press may decide.
+        assert!(guard.ready(0));
+        assert!(guard.begin(co, 3, 1_000));
+        // The same approval again while it is in flight: dropped, and it shows as busy.
+        assert!(!guard.begin(co, 3, 1_010));
+        assert!(guard.busy(co, 3));
+        // The same number in another company is another approval.
+        assert!(!guard.busy(other, 3));
+        // Presses wait out the guard from the start of the decision...
+        assert!(!guard.ready(1_000 + DECIDE_GUARD_MS - 1));
+        // ...and again from when it lands (a folder Allow lands later, off the UI thread).
+        guard.finish(co, 3, 2_000);
+        assert!(!guard.busy(co, 3));
+        assert!(!guard.ready(2_000 + DECIDE_GUARD_MS - 1));
+        assert!(guard.ready(2_000 + DECIDE_GUARD_MS));
+        // Done, it may be decided again (Allow after Not now).
+        assert!(guard.begin(co, 3, 3_000));
+        // Approve all steps: one decision after another, none refused by the press guard.
+        guard.finish(co, 3, 3_000);
+        for step in 4..8 {
+            assert!(guard.begin(co, step, 3_001));
+            guard.finish(co, step, 3_001);
+        }
+        // A finish for what was not in flight leaves the guard alone.
+        guard.finish(co, 99, 9_000);
+        assert!(guard.ready(3_001 + DECIDE_GUARD_MS));
+    }
 
     /// A file chip names the file relative to the company, says when it is gone, and opens
     /// text and pictures in the viewer (anything else is shown in Finder).

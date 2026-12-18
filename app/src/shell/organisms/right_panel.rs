@@ -451,9 +451,20 @@ impl Shell {
                         .flex()
                         .gap(px(6.0))
                         .when(row.task.is_some(), |this| {
+                            // Opening it pushes and calls GitHub for seconds: the button says so.
+                            let opening = self.tasks.pr_busy.as_ref() == Some(&path);
+                            let label = match (&pr, opening) {
+                                (Some(_), _) => t!("panel.pull_request"),
+                                (None, true) => t!("panel.opening_pull_request"),
+                                (None, false) => t!("panel.open_pull_request"),
+                            };
+                            let mut button = Button::new("sc-pr", label);
+                            if opening {
+                                button = button.leading(crate::shell::glyph_mark(crate::shell::atoms::glyphs::Glyph::Working, 13.0, "sc-pr-busy", theme, cx));
+                            }
                             this.child(
                                 div().flex_1().child(
-                                    Button::new("sc-pr", if pr.is_some() { t!("panel.pull_request") } else { t!("panel.open_pull_request") })
+                                    button
                                         .variant(ButtonVariant::Outline)
                                         .rounded_full()
                                         .full_width()

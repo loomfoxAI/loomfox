@@ -757,6 +757,11 @@ pub(in crate::shell) fn key_for(keystroke: &gpui::Keystroke, typing: bool, compo
     }
 }
 
+/// What a decision's button says while it is under way.
+pub(in crate::shell) fn busy_label(kind: Option<Kind>) -> std::borrow::Cow<'static, str> {
+    if kind == Some(Kind::Access) { t!("needs.allowing") } else { t!("needs.deciding") }
+}
+
 /// What History lists: what you decided and the replies you read, newest first.
 pub(in crate::shell) enum Past<'a> {
     Decided(&'a Approval),
@@ -898,6 +903,9 @@ impl Shell {
             NyKey::Next => self.ny_move(true, cx),
             NyKey::Prev => self.ny_move(false, cx),
             NyKey::OpenPage => self.open_need(row.page.clone(), row.open.clone(), window, cx),
+            // A decision moves the selection on: a second ⌘↵ too soon after it would decide the
+            // request that took its place, unseen. Answers are sent as before.
+            NyKey::Main if row.inline.is_none() && !self.co.nyd.decisions.ready(crate::shell::pages::approval_detail::now_ms()) => {},
             NyKey::Main => self.ny_main(&row, window, cx),
             NyKey::MarkRead => {
                 if let (Group::Replies, Act::MarkRead(mail)) = (row.group, row.secondary.as_ref().map(|btn| btn.act.clone()).unwrap_or(Act::Answer)) {
@@ -1184,10 +1192,19 @@ impl Shell {
                     )
                 })
         };
+        // A decision still under way (a folder Allow runs off the UI thread): the button says so
+        // and takes no second press.
+        let deciding = match (&row.primary.act, self.current_company()) {
+            (Act::Decide(n, _), Some(company)) => self.co.nyd.decisions.busy(&company.path, *n),
+            _ => false,
+        };
         let primary = {
             let (row_c, act) = (row.clone(), row.primary.act.clone());
-            let mut button = Button::new(SharedString::from(format!("ny-primary-{ix}")), row.primary.label.clone()).size(ButtonSize::Sm);
-            if replies {
+            let label = if deciding { busy_label(row.approval).into_owned() } else { row.primary.label.clone() };
+            let mut button = Button::new(SharedString::from(format!("ny-primary-{ix}")), label).size(ButtonSize::Sm).disabled(deciding);
+            if deciding {
+                button = button.leading(crate::shell::glyph_mark(Glyph::Working, 12.0, format!("ny-deciding-{ix}"), theme, cx));
+            } else if replies {
                 button = button.variant(ButtonVariant::Outline);
             } else if selected && wide {
                 button = button.trailing(Kbd::new("⌘↵"));
@@ -1991,6 +2008,54 @@ mod tests {
         assert_eq!(resolve(&list, Some(&ItemId::Approval(99)), 3), Some(3));
         assert_eq!(resolve(&list, None, 99), Some(list.len() - 1));
         assert_eq!(resolve(&[], None, 0), None);
+    }
+
+    /// What a press decides: the approval of the row seen selected, and nothing while the
+    /// guard after the last decision runs (the selection has moved on to a row not yet seen).
+    fn pressed(list: &[Row], selected: &ItemId, at: usize, guard: &crate::shell::pages::approval_detail::DecideGuard, now: u64) -> Option<u32> {
+        if !guard.ready(now) {
+            return None;
+        }
+        let row = &list[resolve(list, Some(selected), at)?];
+        match row.primary.act {
+            Act::Decide(n, _) => Some(n),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_decision_lands_on_the_row_seen_and_a_quick_second_press_is_dropped() {
+        use crate::shell::pages::approval_detail::{DECIDE_GUARD_MS, DecideGuard};
+        let (root, co) = company();
+        let list = |company: &CompanyView| rows(company, &crate::shell::templates::companies::needs(company, NOW * 2), NOW * 2, &parts);
+        let before = list(&load(root.path()));
+        // Approval 5 is selected: the press decides 5, never the row under it.
+        let at = resolve(&before, Some(&ItemId::Approval(5)), 0).unwrap();
+        let next = before[at + 1].id.clone();
+        let mut guard = DecideGuard::default();
+        let t0 = 10_000;
+        assert_eq!(pressed(&before, &ItemId::Approval(5), at, &guard, t0), Some(5));
+        assert!(guard.begin(&co, 5, t0));
+        // A repeat while it is in flight is dropped.
+        assert!(!guard.begin(&co, 5, t0 + 5));
+        assert!(guard.busy(&co, 5));
+        let item = loomfox_core::approval::get(&co, "5").unwrap();
+        loomfox_core::approval::decide(&co, &item, Status::Approved, None, None).unwrap();
+        guard.finish(&co, 5, t0 + 40);
+        assert!(!guard.busy(&co, 5));
+        // The row has gone and the selection falls to the one that took its place.
+        let after = list(&load(root.path()));
+        assert!(after.iter().all(|row| row.id != ItemId::Approval(5)));
+        assert_eq!(after[resolve(&after, Some(&ItemId::Approval(5)), at).unwrap()].id, next);
+        // A second press right after decides nothing: it was meant for 5.
+        assert_eq!(pressed(&after, &ItemId::Approval(5), at, &guard, t0 + 100), None);
+        assert_eq!(pressed(&after, &ItemId::Approval(5), at, &guard, t0 + 40 + DECIDE_GUARD_MS - 1), None);
+        // Once the guard has run out the press is deliberate: the row now shown.
+        let shown = match next {
+            ItemId::Approval(n) => Some(n),
+            _ => None,
+        };
+        assert_eq!(pressed(&after, &ItemId::Approval(5), at, &guard, t0 + 40 + DECIDE_GUARD_MS), shown);
     }
 
     #[test]
