@@ -2524,8 +2524,9 @@ echo stub-claude-done
 sleep 60"#
         ),
     );
-    // A user's own zsh files that put their folder (where the real claude is) first on PATH.
-    std::fs::write(env.home.join(".zshrc"), format!("export PATH='{stubs}':\"$PATH\"\n")).unwrap();
+    // A user's own zsh files that put their folder (where the real claude is) first on PATH. Its
+    // precmd notes that the prompt is up: keys typed while a slow zsh still starts can be lost.
+    std::fs::write(env.home.join(".zshrc"), format!("export PATH='{stubs}':\"$PATH\"\nprecmd() {{ : > '{stubs}/prompt'; }}\n")).unwrap();
     let state_dir = env.home.join("state");
     let mut host = Process::new(assert_cmd::cargo::cargo_bin("loomfox"))
         .arg("session-host")
@@ -2564,12 +2565,11 @@ sleep 60"#
     let size = loomfox_term::GridSize { cols: 100, rows: 30, cell_width: 8, cell_height: 16 };
     let (_terminal, info) = client.spawn(&plan.spec, size, loomfox_host::launch::meta(&plan, &context)).unwrap();
     let read = || loomfox_core::usage::read_session(&file, "booking").unwrap();
-    std::thread::sleep(Duration::from_millis(800));
-    client.type_into(info.id, b"command -v claude > \"$LOOMFOX_SHIMS/../found\"; { echo \"PATH=$PATH\"; echo \"SHIMS=$LOOMFOX_SHIMS ZDOTDIR=$ZDOTDIR\"; type -a claude; ls -la \"$LOOMFOX_SHIMS\"; } > \"$LOOMFOX_SHIMS/../why\" 2>&1; claude\r").unwrap();
+    wait_until("the prompt", || env.stubs.join("prompt").exists());
+    client.type_into(info.id, b"command -v claude > \"$LOOMFOX_SHIMS/../found\"; claude\r").unwrap();
     wait_until("the trust prompt", || read().status.as_deref() == Some("needs_you"));
     let found = std::fs::read_to_string(state_dir.join("found")).unwrap();
-    let why = std::fs::read_to_string(state_dir.join("why")).unwrap_or_default();
-    assert_eq!(found.trim(), state_dir.join("shims/claude").to_string_lossy(), "the wrapper comes first, after the user's .zshrc\n{why}");
+    assert_eq!(found.trim(), state_dir.join("shims/claude").to_string_lossy(), "the wrapper comes first, after the user's .zshrc");
     let now = || loomfox_core::time::now_secs();
     let state_of = |session: &loomfox_core::usage::Session| {
         task_state::for_session(&SessionFacts { session, liveness: Liveness::Alive, open_jobs: Vec::new() }, false, 0, now())
