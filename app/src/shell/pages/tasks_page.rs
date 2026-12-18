@@ -2523,8 +2523,6 @@ mod tests {
         let general = Channel { name: "general".into(), ..Channel::default() };
         assert_eq!(plan_answers(&company, &general, "plan our first week").as_deref(), Some("Reed, Mira, Nadia and Theo answer"));
         assert_eq!(plan_answers(&company, &general, "@Reed plan our first week").as_deref(), Some("Reed answers"));
-        let called = Channel { unmentioned: loomfox_core::channel::Unmentioned::Nobody, ..general };
-        assert_eq!(plan_answers(&company, &called, "plan our first week"), None);
         let with = CompanyView { channels: vec![Channel { name: "contribution".into(), ..Channel::default() }, Channel { name: "general".into(), ..Channel::default() }], ..CompanyView::default() };
         assert_eq!(plan_channel(&with).map(|channel| channel.name.as_str()), Some("general"));
     }

@@ -1793,8 +1793,7 @@ impl Shell {
             .flex_col()
             .gap_1p5()
             .child(label(t!("ch.when_unmentioned").to_string()))
-            .child(radio("nch-everyone", form.unmentioned == Unmentioned::Everyone, None, t!("ch.u_everyone").to_string(), Unmentioned::Everyone, cx))
-            .child(radio("nch-nobody", form.unmentioned == Unmentioned::Nobody, None, t!("ch.u_nobody").to_string(), Unmentioned::Nobody, cx));
+            .child(radio("nch-everyone", form.unmentioned == Unmentioned::Everyone, None, t!("ch.u_everyone").to_string(), Unmentioned::Everyone, cx));
         // The lead is picked when you post (see `channel::pick_lead`), so this choice is there
         // before anyone is hired.
         unmentioned = unmentioned.child(radio(
@@ -4644,7 +4643,7 @@ pub(in crate::shell) enum Answers {
     Bots(Vec<String>),
     /// `@channel` and no bot: the members get it as a message.
     Members,
-    /// Nobody: no lead, the channel set to bots-only-when-called, or a thread with no bot.
+    /// Nobody: no bot can answer (none hired and unpaused, no lead), or a thread with no bot.
     Nobody,
 }
 
@@ -4928,17 +4927,14 @@ mod tests {
             let expected = if core.is_empty() { Answers::Nobody } else { Answers::Bots(core) };
             assert_eq!(who_answers(view, room, &[], None, "hi"), expected);
         }
-        let quiet = Channel { unmentioned: Unmentioned::Nobody, ..general.clone() };
         let bots = |ids: &[&str]| Answers::Bots(ids.iter().map(|id| id.to_string()).collect());
         assert_eq!(who_answers(&company, &general, &[], None, "ship it"), bots(&["morgan"]), "the CEO, with no project");
         assert_eq!(who_answers(&company, &video, &[], None, "ship it"), bots(&["piper"]), "the project's lead");
         assert_eq!(who_answers(&company, &general, &[], None, "@Wren and @piper look"), bots(&["wren", "piper"]));
         assert_eq!(who_answers(&company, &general, &[], None, "@channel heads up"), Answers::Members);
-        assert_eq!(who_answers(&company, &quiet, &[], None, "ship it"), Answers::Nobody);
-        assert_eq!(who_answers(&company, &quiet, &[], None, "@wren ship it"), bots(&["wren"]));
         // In a thread: the bots who posted there, whatever the channel's setting.
         let posts = [said("p1", loomfox_core::fox::GOD, None), said("p2", "wren", Some("p1")), said("p3", loomfox_core::fox::GOD, Some("p1"))];
-        assert_eq!(who_answers(&company, &quiet, &posts, Some("p1"), "thanks"), bots(&["wren"]));
+        assert_eq!(who_answers(&company, &general, &posts, Some("p1"), "thanks"), bots(&["wren"]));
         assert_eq!(who_answers(&company, &general, &posts[..1], Some("p1"), "thanks"), Answers::Nobody, "a thread no bot is in");
         assert_eq!(who_answers(&CompanyView::default(), &general, &[], None, "hello"), Answers::Nobody, "no bots yet");
     }
