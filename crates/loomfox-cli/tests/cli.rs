@@ -2524,8 +2524,12 @@ echo stub-claude-done
 sleep 60"#
         ),
     );
-    // A user's own zsh files that put their folder (where the real claude is) first on PATH.
-    std::fs::write(env.home.join(".zshrc"), format!("export PATH='{stubs}':\"$PATH\"\n")).unwrap();
+    // A user's own zsh files that put their folder (where the real claude is) first on PATH. Its
+    // precmd notes that the prompt is up: keys typed while a slow zsh still starts can be lost.
+    // The machine's own /etc/zsh files stay out: Ubuntu's runs compinit, which on a CI image
+    // stops at "insecure directories ... [y/n]" and eats the first key typed.
+    std::fs::write(env.home.join(".zshenv"), "unsetopt GLOBAL_RCS\n").unwrap();
+    std::fs::write(env.home.join(".zshrc"), format!("export PATH='{stubs}':\"$PATH\"\nprecmd() {{ : > '{stubs}/prompt'; }}\n")).unwrap();
     let state_dir = env.home.join("state");
     let mut host = Process::new(assert_cmd::cargo::cargo_bin("loomfox"))
         .arg("session-host")
@@ -2564,7 +2568,7 @@ sleep 60"#
     let size = loomfox_term::GridSize { cols: 100, rows: 30, cell_width: 8, cell_height: 16 };
     let (_terminal, info) = client.spawn(&plan.spec, size, loomfox_host::launch::meta(&plan, &context)).unwrap();
     let read = || loomfox_core::usage::read_session(&file, "booking").unwrap();
-    std::thread::sleep(Duration::from_millis(800));
+    wait_until("the prompt", || env.stubs.join("prompt").exists());
     client.type_into(info.id, b"command -v claude > \"$LOOMFOX_SHIMS/../found\"; claude\r").unwrap();
     wait_until("the trust prompt", || read().status.as_deref() == Some("needs_you"));
     let found = std::fs::read_to_string(state_dir.join("found")).unwrap();
@@ -3405,16 +3409,18 @@ fn a_session_resumed_after_the_host_went_is_handed_the_mail_that_waited_for_it_o
     env.booking();
     let stubs = env.stubs.to_string_lossy().into_owned();
     let bin = assert_cmd::cargo::cargo_bin("loomfox").to_string_lossy().into_owned();
-    // A stand-in for Claude Code at its prompt: every line typed into it is noted in seen-<n>
-    // (`<&0`: a background job of a script otherwise reads /dev/null). It says it is up, as
-    // Claude Code's SessionStart hook does.
+    // A stand-in for Claude Code at its prompt: every line typed into it is noted in seen-<n>.
+    // A background job of a script reads /dev/null, and dash (Ubuntu's /bin/sh) does that even
+    // with `<&0`, so the terminal goes to fd 3 first. It says it is up, as Claude Code's
+    // SessionStart hook does.
     env.stub(
         "claude",
         &format!(
             r#"trap '' HUP
 n=$(ls '{stubs}' | grep -c '^started-')
 printf '%s\n' "$@" > "{stubs}/started-$n"
-cat <&0 >> "{stubs}/seen-$n" &
+exec 3<&0
+cat <&3 >> "{stubs}/seen-$n" &
 echo $$ > "{stubs}/pid-$n"
 '{bin}' hook --session "$LOOMFOX_SESSION" --claude SessionStart < /dev/null
 while [ ! -f '{stubs}/finish' ]; do sleep 0.1; done

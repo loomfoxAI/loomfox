@@ -2317,8 +2317,10 @@ prunable gitdir file points to non-existent location
         untrust(&repo).unwrap();
         assert!(!trusted(&repo));
         trust(&repo).unwrap();
-        // Another repository at the same path isn't the one trusted.
-        std::fs::remove_dir_all(repo.join(".git")).unwrap();
+        // Another repository at the same path isn't the one trusted. The old .git is moved
+        // aside, not deleted: Linux hands a freed inode straight to the next folder, and the
+        // trust key is the .git folder's inode.
+        std::fs::rename(repo.join(".git"), dir.path().join("old.git")).unwrap();
         tests::run(&repo, &["init", "-q", "-b", "main"]);
         assert!(!trusted(&repo));
         // A symlinked .git is never trusted.
