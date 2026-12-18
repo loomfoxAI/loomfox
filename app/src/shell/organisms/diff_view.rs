@@ -54,14 +54,23 @@ pub enum DiffState {
     Error(String),
     /// A finished read found no changes.
     Empty,
-    /// There are changes to show (a re-read on its way, or one that failed, keeps them shown).
+    /// There are changes to show (a re-read on its way keeps them shown).
     Changes,
+    /// The last read failed, and the diff shown is an earlier one: why. It stays shown, marked,
+    /// and nothing acts on it (Merge, Viewed) until a read works again.
+    Stale(String),
+}
+
+/// Whether Merge and Viewed may act on what is shown: only a diff the last read gave.
+pub fn can_act(state: &DiffState) -> bool {
+    *state == DiffState::Changes
 }
 
 /// [`DiffState`] from what is known: whether a read has finished, its error, and how many
 /// files it found (or an earlier one did).
 pub fn diff_state(read: bool, error: Option<&str>, files: usize) -> DiffState {
     match (files, read, error) {
+        (1.., true, Some(error)) => DiffState::Stale(error.to_string()),
         (1.., _, _) => DiffState::Changes,
         (0, false, _) => DiffState::Loading,
         (0, true, Some(error)) => DiffState::Error(error.to_string()),
@@ -172,7 +181,7 @@ impl DiffView {
     }
 
     /// A finished read of the same worktree: its base, its files and why it failed. The current
-    /// file stays current when it is still there. A failed re-read keeps the diff already shown.
+    /// file stays current when it is still there. A failed re-read keeps the diff already shown, marked stale.
     pub fn set_read(&mut self, base: String, files: Vec<ReviewFile>, error: Option<String>, cx: &mut Context<Self>) {
         self.read = true;
         self.error = error;
@@ -264,6 +273,9 @@ impl DiffView {
     }
 
     fn toggle_viewed(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if !can_act(&self.state()) {
+            return;
+        }
         let Some(file) = self.files.get(ix) else { return };
         let viewed = !self.notes.is_viewed(file);
         self.notes.set_viewed(file, viewed);
@@ -578,6 +590,7 @@ impl DiffView {
                 .child(
                     Checkbox::new(("diff-viewed", ix), viewed)
                         .label("Viewed")
+                        .disabled(!can_act(&self.state()))
                         .on_toggle(cx.listener(move |this, _: &bool, _, cx| this.toggle_viewed(ix, cx))),
                 )
                 .into_any_element()
@@ -932,6 +945,7 @@ impl DiffView {
 
     /// The bottom of Review changes: how many comments, and what to do with the work.
     fn actions(&self, theme: &Theme, cx: &mut Context<Self>) -> Div {
+        let merge = can_act(&self.state());
         let comments = self.comment_count();
         let who = self.who.clone();
         let request = who.as_ref().map(|who| format!("Request changes from {who}")).unwrap_or_else(|| "Request changes".into());
@@ -981,10 +995,15 @@ impl DiffView {
                     .text_color(theme.background)
                     .text_size(px(13.0))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .cursor_pointer()
-                    .hover(|this| this.bg(brand::done()))
+                    .when(merge, |this| this.cursor_pointer().hover(|this| this.bg(brand::done())))
+                    .when(!merge, |this| this.opacity(0.4))
                     .child(format!("Merge into {}", self.base))
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(DiffEvent::Merge))),
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        // Never on a diff the last read couldn't confirm.
+                        if can_act(&this.state()) {
+                            cx.emit(DiffEvent::Merge);
+                        }
+                    })),
             )
     }
 }
@@ -1006,8 +1025,24 @@ impl Render for DiffView {
             .bg(theme.background)
             .child(bar);
         let base = if self.base.is_empty() { t!("diff.its_base").into_owned() } else { self.base.clone() };
+        let mut stale = None;
         match self.state() {
             DiffState::Changes => {},
+            // The earlier diff stays, marked: what the read said, and that Merge waits.
+            DiffState::Stale(error) => {
+                stale = Some(
+                    div()
+                        .id("diff-stale")
+                        .flex_none()
+                        .px_5()
+                        .py(px(8.0))
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child(t!("diff.stale", base = base, error = error).into_owned()),
+                );
+            },
             // The shape of a diff until the real one lands: never a false "No changes".
             DiffState::Loading => {
                 let bars: &[(f32, f32)] = &[(0.32, 12.0), (0.9, 10.0), (0.75, 10.0), (0.84, 10.0), (0.4, 12.0), (0.88, 10.0), (0.62, 10.0)];
@@ -1068,7 +1103,7 @@ impl Render for DiffView {
         }
         column.extend(self.files_column(&theme, cx));
         column.push(div().h(px(16.0)).into_any_element());
-        root.child(
+        root.when_some(stale, |this, line| this.child(line)).child(
             div()
                 .id("diff-scroll")
                 .flex_1()
@@ -1085,7 +1120,7 @@ impl Render for DiffView {
 
 #[cfg(test)]
 mod tests {
-    use super::{DiffState, diff_state, file_name};
+    use super::{DiffState, can_act, diff_state, file_name};
 
     #[test]
     fn no_changes_only_follows_a_finished_read() {
@@ -1098,7 +1133,17 @@ mod tests {
         // Changes: shown, and kept shown while a re-read runs or after one fails.
         assert_eq!(diff_state(true, None, 3), DiffState::Changes);
         assert_eq!(diff_state(false, None, 3), DiffState::Changes);
-        assert_eq!(diff_state(true, Some("git failed"), 3), DiffState::Changes);
+    }
+
+    #[test]
+    fn a_failed_re_read_keeps_the_old_diff_marked_and_blocks_merge() {
+        let stale = diff_state(true, Some("git failed"), 3);
+        assert_eq!(stale, DiffState::Stale("git failed".into()));
+        assert!(!can_act(&stale), "Merge and Viewed wait for a read that works");
+        assert!(can_act(&diff_state(true, None, 3)));
+        for state in [DiffState::Loading, DiffState::Empty, DiffState::Error("x".into())] {
+            assert!(!can_act(&state));
+        }
     }
 
     #[test]

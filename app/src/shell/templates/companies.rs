@@ -1490,14 +1490,14 @@ impl Shell {
 
     /// Decides approval `n` as you, from the app: a hire's worker is made able to work, or (on
     /// decline) its folder goes to the Trash.
+    /// A press: dropped within [`crate::shell::pages::approval_detail::DECIDE_GUARD_MS`] of the
+    /// last decision ([`Self::press_decide_in`]).
     pub(in crate::shell) fn decide(&mut self, n: u32, status: Status, note: Option<&str>, cx: &mut Context<Self>) {
         let Some(company) = self.current_company().map(|company| company.path.clone()) else { return };
         self.decide_in(company, n, status, note, cx);
     }
 
-    /// [`Self::decide`] for approval `n` of the company at `company`, selected or not. Every
-    /// button and key that decides comes through here: a second decision on the same approval
-    /// while the first is in flight is dropped, and so is one that repeats what it already is.
+    /// [`Self::decide`] for approval `n` of the company at `company`, selected or not.
     pub(in crate::shell) fn decide_in(
         &mut self,
         company: std::path::PathBuf,
@@ -1506,14 +1506,53 @@ impl Shell {
         note: Option<&str>,
         cx: &mut Context<Self>,
     ) {
+        self.press_decide_in(company, n, status, note, cx);
+    }
+
+    /// A button or key that decides comes through here: false, and nothing decided, when it
+    /// comes within the guard after the last decision (it was meant for the request just
+    /// decided, not what took its place) or while this approval is already being decided.
+    pub(in crate::shell) fn press_decide_in(
+        &mut self,
+        company: std::path::PathBuf,
+        n: u32,
+        status: Status,
+        note: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.co.nyd.decisions.ready(crate::shell::pages::approval_detail::now_ms()) {
+            return false;
+        }
+        self.decide_step_in(company, n, status, note, cx)
+    }
+
+    /// [`Self::decide_step_in`] in the selected company.
+    pub(in crate::shell) fn decide_step(&mut self, n: u32, status: Status, note: Option<&str>, cx: &mut Context<Self>) {
+        let Some(company) = self.current_company().map(|company| company.path.clone()) else { return };
+        self.decide_step_in(company, n, status, note, cx);
+    }
+
+    /// One decision of several the app makes in a row for one press (Approve all steps, Approve
+    /// team, a take-over), or one whose press was already checked: no press guard, but a second
+    /// decision on the same approval while the first is in flight is still dropped (false), and
+    /// so is one that repeats what it already is.
+    pub(in crate::shell) fn decide_step_in(
+        &mut self,
+        company: std::path::PathBuf,
+        n: u32,
+        status: Status,
+        note: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         use crate::shell::pages::approval_detail::now_ms;
         if !self.co.nyd.decisions.begin(&company, n, now_ms()) {
-            return;
+            return false;
         }
         let pending = self.decide_once(company.clone(), n, status, note, cx);
         if !pending {
             self.co.nyd.decisions.finish(&company, n, now_ms());
         }
+        true
     }
 
     /// The decision itself: true while it goes on off the UI thread (a folder Allow), which

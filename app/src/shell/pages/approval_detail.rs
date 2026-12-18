@@ -465,7 +465,8 @@ impl Shell {
         self.co.nyd.changes = false;
         self.co.nyd.asking = false;
         self.co.nyd.deciding_here = true;
-        self.decide(n, status, note.as_deref(), cx);
+        // The press was checked above.
+        self.decide_step(n, status, note.as_deref(), cx);
         self.co.nyd.deciding_here = false;
         if self.co.error.is_none()
             && let Some((_, input)) = &self.co.nyd.note
@@ -485,7 +486,7 @@ impl Shell {
         let note = self.note_text(n, cx);
         let mut failed = None;
         for step in steps {
-            self.decide(step, Status::Approved, note.as_deref(), cx);
+            self.decide_step(step, Status::Approved, note.as_deref(), cx);
             failed = failed.or(self.co.error.take());
         }
         self.co.error = failed;
@@ -2053,6 +2054,55 @@ pub(in crate::shell) fn meter(share: f32, theme: &Theme) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Presses from any entry point (here the one the bell, browser cards, task and bot pages
+    /// use), on the real Shell.
+    mod presses {
+        use super::*;
+        use gpui::TestAppContext;
+
+        /// A Loomfox folder with one company and two plain decisions waiting on you.
+        fn root() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("loomfox");
+            let company = root.join("globes/demo/companies/opn");
+            std::fs::create_dir_all(company.join("approvals")).unwrap();
+            std::fs::write(root.join("globes/demo/globe.toml"), "name = \"demo\"\n").unwrap();
+            std::fs::write(company.join("company.toml"), "name = \"Opensource\"\nprefix = \"OPN\"\n").unwrap();
+            for n in [1, 2] {
+                std::fs::write(
+                    company.join(format!("approvals/{n}-x.md")),
+                    format!("+++\nkind = \"decision\"\ntitle = \"Pick a name {n}\"\nrequested_by = \"GOD\"\nstatus = \"pending\"\ncreated = \"2026-12-13T05:3{n}:00Z\"\n+++\n"),
+                )
+                .unwrap();
+            }
+            (dir, root, company)
+        }
+
+        fn status(company: &Path, n: u32) -> Status {
+            loomfox_core::approval::get(company, &n.to_string()).unwrap().status
+        }
+
+        #[gpui::test]
+        fn a_second_press_right_after_a_decision_is_dropped_wherever_it_comes_from(cx: &mut TestAppContext) {
+            let (_dir, root, company) = root();
+            cx.update(crate::tokens::theme::init);
+            let (shell, cx) = cx.add_window_view(move |window, cx| Shell::new(Some(root), "Menlo".into(), window, cx));
+            let pressed = shell.update_in(cx, |shell, _, cx| {
+                let first = shell.press_decide_in(company.clone(), 1, Status::Approved, None, cx);
+                // The next request took its place: a press now was meant for the first.
+                let second = shell.press_decide_in(company.clone(), 2, Status::Approved, None, cx);
+                (first, second)
+            });
+            assert_eq!(pressed, (true, false));
+            assert_eq!(status(&company, 1), Status::Approved);
+            assert_eq!(status(&company, 2), Status::Pending, "the second press decided nothing");
+            // Once the guard has run out, a press is deliberate.
+            std::thread::sleep(std::time::Duration::from_millis(DECIDE_GUARD_MS + 50));
+            assert!(shell.update_in(cx, |shell, _, cx| shell.press_decide_in(company.clone(), 2, Status::Declined, None, cx)));
+            assert_eq!(status(&company, 2), Status::Declined);
+        }
+    }
 
     #[test]
     fn a_decision_in_flight_takes_no_second_and_presses_wait_out_the_guard() {

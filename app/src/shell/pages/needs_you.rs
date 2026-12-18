@@ -1201,7 +1201,9 @@ impl Shell {
         let primary = {
             let (row_c, act) = (row.clone(), row.primary.act.clone());
             let label = if deciding { busy_label(row.approval).into_owned() } else { row.primary.label.clone() };
-            let mut button = Button::new(SharedString::from(format!("ny-primary-{ix}")), label).size(ButtonSize::Sm).disabled(deciding);
+            // Keyed by the item, not its place: when a decided row leaves, the one taking its place
+            // must not inherit its pressed button.
+            let mut button = Button::new(SharedString::from(format!("ny-primary-{}", row.key)), label).size(ButtonSize::Sm).disabled(deciding);
             if deciding {
                 button = button.leading(crate::shell::glyph_mark(Glyph::Working, 12.0, format!("ny-deciding-{ix}"), theme, cx));
             } else if replies {
@@ -1221,7 +1223,7 @@ impl Shell {
             let row_c = row.clone();
             probed(
                 format!("ny-secondary-{ix}"),
-                Button::new(SharedString::from(format!("ny-secondary-{ix}")), second.label.clone())
+                Button::new(SharedString::from(format!("ny-secondary-{}", row.key)), second.label.clone())
                     .variant(ButtonVariant::Ghost)
                     .size(ButtonSize::Sm)
                     .on_click(cx.listener(move |this, _, window, cx| {
