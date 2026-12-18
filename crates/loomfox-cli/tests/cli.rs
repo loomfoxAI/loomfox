@@ -2526,6 +2526,9 @@ sleep 60"#
     );
     // A user's own zsh files that put their folder (where the real claude is) first on PATH. Its
     // precmd notes that the prompt is up: keys typed while a slow zsh still starts can be lost.
+    // The machine's own /etc/zsh files stay out: Ubuntu's runs compinit, which on a CI image
+    // stops at "insecure directories ... [y/n]" and eats the first key typed.
+    std::fs::write(env.home.join(".zshenv"), "unsetopt GLOBAL_RCS\n").unwrap();
     std::fs::write(env.home.join(".zshrc"), format!("export PATH='{stubs}':\"$PATH\"\nprecmd() {{ : > '{stubs}/prompt'; }}\n")).unwrap();
     let state_dir = env.home.join("state");
     let mut host = Process::new(assert_cmd::cargo::cargo_bin("loomfox"))
