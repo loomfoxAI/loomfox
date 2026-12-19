@@ -211,8 +211,8 @@ pub enum Ollama {
     /// Claude Code: Ollama's Anthropic-compatible API, through `ANTHROPIC_BASE_URL` and the
     /// model variables ([`crate::ollama::env`]).
     AnthropicEnv,
-    /// Codex: `--oss` with its built-in `ollama` provider, or a provider of Loomfox's own
-    /// (`-c model_providers.…`) for another host.
+    /// Codex: a provider of Loomfox's own with the host in it (`-c model_providers.…`), never
+    /// `--oss`'s built-in one ([`crate::ollama::provider_args`]).
     CodexOss,
     /// It can't be.
     #[default]

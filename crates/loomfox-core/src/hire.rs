@@ -391,7 +391,7 @@ pub fn one_shot_call_on(
     let mut args = one_shot_args_reading(caps, model, reading)?;
     let mut env = Vec::new();
     if let Some(run) = ollama {
-        args.extend(crate::ollama::provider_args(caps, run, true));
+        args.extend(crate::ollama::provider_args(caps, run));
         if let Some(extra) = crate::ollama::settings_env(caps, run) {
             for arg in args.iter_mut().filter(|arg| arg.starts_with("--settings=")) {
                 let mut settings: serde_json::Value = serde_json::from_str(&arg["--settings=".len()..]).unwrap_or_else(|_| serde_json::json!({}));
@@ -506,9 +506,14 @@ fn full_prompt(caps: &crate::agents::Caps, system: &str, prompt: &str) -> String
 /// under `scratch`. Returns what it printed, or a plain error; past `timeout` it is ended with
 /// everything it started.
 pub fn run(program: &Path, args: &[String], prompt: &str, path: &str, scratch: &Path, timeout: Duration) -> Result<String, String> {
+    run_with(program, args, prompt, path, &[], scratch, timeout)
+}
+
+/// [`run`] with `env` given to the agent besides (a bot on Ollama's, [`crate::ollama::env`]).
+pub fn run_with(program: &Path, args: &[String], prompt: &str, path: &str, env: &[(String, String)], scratch: &Path, timeout: Duration) -> Result<String, String> {
     std::fs::create_dir_all(scratch).map_err(|error| format!("{}: {error}", scratch.display()))?;
     let cwd = tempfile::Builder::new().prefix("hire-").tempdir_in(scratch).map_err(|error| error.to_string())?;
-    run_in(program, args, prompt, path, cwd.path(), &[], timeout)
+    run_in(program, args, prompt, path, cwd.path(), env, timeout)
 }
 
 /// [`run`], in `cwd` itself.
@@ -732,7 +737,7 @@ mod tests {
     }
 
     /// A bot on Ollama asks it, not the cloud: Claude Code with Ollama's environment (in its
-    /// `--settings` too) and the tag; Codex with `--oss` on Ollama's own provider. Without a
+    /// `--settings` too) and the tag; Codex with Loomfox's provider for the host. Without a
     /// run, the call is as before.
     #[test]
     fn a_one_shot_call_on_ollama_goes_to_ollama() {
@@ -753,9 +758,11 @@ mod tests {
         assert_eq!(settings["env"]["ANTHROPIC_BASE_URL"], crate::ollama::DEFAULT_HOST);
         assert_eq!(claude.args.iter().filter(|arg| arg.starts_with("--settings")).count(), 1);
         let codex = one_shot_call_on(&CODEX, Some(&run), "gpt-5", "", "", "hi", None, &scratch).unwrap();
-        for flag in ["exec", "--ignore-user-config", "--oss", "--local-provider=ollama", "--model=qwen3:8b"] {
+        let provider = format!(r#"model_providers.loomfox_ollama={{name="Ollama",base_url="{}/v1",wire_api="responses"}}"#, crate::ollama::DEFAULT_HOST);
+        for flag in ["exec", "--ignore-user-config", provider.as_str(), r#"model_provider="loomfox_ollama""#, "--model=qwen3:8b"] {
             assert!(codex.args.iter().any(|arg| arg == flag), "{flag}: {:?}", codex.args);
         }
+        assert!(!codex.args.iter().any(|arg| arg.contains("oss")), "never --oss's own provider: {:?}", codex.args);
         assert!(codex.env.is_empty());
         // Not set: the cloud call is unchanged; an agent with no Ollama option ignores a run.
         let cloud = one_shot_call_on(&CLAUDE, None, "opus", "", "", "hi", None, &scratch).unwrap();

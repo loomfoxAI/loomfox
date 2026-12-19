@@ -295,10 +295,8 @@ impl Shell {
         }
         let own = self.agents.worker_agent(&fox.agent);
         let mut choice = dm_choice(&own, &worker::model(company, &fox.id), &pick);
-        // On its own agent a bot on Ollama answers on its tag.
-        if choice.agent == own
-            && let Some(tag) = self.agents.spec(&own).and_then(|spec| ollama_tag(company, &fox.id, spec.caps))
-        {
+        // A bot on Ollama answers on its tag, on any agent that can run there.
+        if let Some(tag) = self.agents.spec(&choice.agent).and_then(|spec| ollama_tag(company, &fox.id, spec.caps)) {
             choice.model = tag;
         }
         choice
@@ -411,7 +409,7 @@ impl Shell {
         // Model: the chosen agent's.
         let row_saved = if chosen.id == own { saved.as_str() } else { "" };
         let known = if open(Menu::Model) { self.known_models(&chosen.id) } else { Vec::new() };
-        let tag = if chosen.id == own { ollama_tag(&company.path, &fox.id, chosen.caps) } else { None };
+        let tag = ollama_tag(&company.path, &fox.id, chosen.caps);
         let models = match &tag {
             Some(tag) => vec![(tag.clone(), tag.clone())],
             None => with_known(dm_models(chosen.caps, row_saved), &known),

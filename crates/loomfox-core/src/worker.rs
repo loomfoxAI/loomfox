@@ -1263,10 +1263,11 @@ mod tests {
         assert_eq!(settings_of(&yours.args)["env"]["ANTHROPIC_MODEL"], "qwen3-coder");
         set_use_user_setup(&co, "fern", false).unwrap();
 
-        // Codex: --oss on Ollama's own provider and the tag; Settings › Agents' Codex model
+        // Codex: Loomfox's provider with the host, and the tag; Settings › Agents' Codex model
         // doesn't win over it.
         let codex = setup("codex");
-        assert_eq!(&codex.args[..5], ["--oss", "--local-provider", "ollama", "-m", "qwen3-coder"]);
+        assert_eq!(&codex.args[..6], crate::ollama::args(&crate::agents::CODEX, &crate::ollama::Run { host: crate::ollama::DEFAULT_HOST.into(), model: "qwen3-coder".into() }).as_slice());
+        assert!(codex.args[1].contains("base_url=\"http://127.0.0.1:11434/v1\"") && !codex.args.iter().any(|arg| arg == "--oss"), "{:?}", codex.args);
         assert_eq!(codex.args.iter().filter(|arg| *arg == "-m").count(), 1);
         assert!(codex.env.is_empty());
         // Another agent has no such option: the cloud, its model flag as ever.

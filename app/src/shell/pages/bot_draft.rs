@@ -69,7 +69,7 @@ impl Values {
             soul: settings.soul.trim().to_string(),
             agent: found.agent.clone(),
             model: worker::model(company, id),
-            runs_on: loomfox_core::ollama::runs_on(company, id),
+            runs_on: loomfox_core::ollama::runs_on(company, id)?,
             max_tasks: settings.max_tasks.unwrap_or(1),
             use_user_setup: settings.use_user_setup,
             may_propose_foxes: found.may_propose_foxes,

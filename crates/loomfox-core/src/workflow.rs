@@ -634,8 +634,8 @@ pub fn dry_run(
     let canonical = crate::platform::real_path(company).map_err(|error| format!("{}: {error}", company.display()))?;
     // The lead's own model: a dry run reads many files, and the default can be the dearest.
     let mut args = dry_run_args(agent.caps, &canonical)?;
-    crate::notes_skill::with_model(&mut args, agent.caps, agent.model);
-    let out = crate::hire::run(agent.program, &args, &dry_run_prompt(workflow, &canonical, offer), agent.path, scratch, timeout)?;
+    let env = agent.put_model_on(&mut args)?;
+    let out = crate::hire::run_with(agent.program, &args, &dry_run_prompt(workflow, &canonical, offer), agent.path, &env, scratch, timeout)?;
     let (text, usd_micros) = crate::notes_skill::read_reply(agent.caps, &out)?;
     let (steps, notes) = parse_dry_run(&text, workflow.steps.len())?;
     Ok(DryRun { steps, notes, usd_micros })
@@ -878,7 +878,7 @@ mod tests {
         let reply = r#"{"type":"result","is_error":false,"result":"{\"steps\":[\"a\",\"b\",\"c\"],\"notes\":\"n\"}","total_cost_usd":0.03}"#;
         std::fs::write(&program, format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.args\"\ncat > /dev/null\nprintf '%s' '{reply}'\n")).unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let agent = crate::notes_skill::Agent { caps: &crate::agents::CLAUDE, program: &program, path: "/usr/bin:/bin", model: "haiku" };
+        let agent = crate::notes_skill::Agent { caps: &crate::agents::CLAUDE, program: &program, path: "/usr/bin:/bin", model: "haiku", ollama: None };
         let report = dry_run(&company, &weekly(), &offer(), &agent, &scratch, std::time::Duration::from_secs(10)).unwrap();
         assert_eq!(report, DryRun { steps: vec!["a".into(), "b".into(), "c".into()], notes: "n".into(), usd_micros: Some(30_000) });
         let args = std::fs::read_to_string(bin.join("claude.args")).unwrap();
@@ -889,5 +889,40 @@ mod tests {
         std::fs::remove_file(bin.join("claude.args")).unwrap();
         assert_eq!(dry_run(&company, &weekly(), &offer(), &codex, &scratch, std::time::Duration::from_secs(10)).unwrap_err(), DRY_RUN_CANT);
         assert!(!bin.join("claude.args").exists(), "codex never ran");
+    }
+
+    /// A lead on Ollama dry-runs on Ollama: its tag, never its cloud model, Ollama's environment
+    /// in the process and in the one --settings.
+    #[cfg(unix)]
+    #[test]
+    fn a_lead_on_ollama_dry_runs_on_ollama() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let (company, bin, scratch) = (tmp.path().join("co"), tmp.path().join("bin"), tmp.path().join("scratch"));
+        for dir in [&company, &bin] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let program = bin.join("claude");
+        let reply = r#"{"type":"result","is_error":false,"result":"{\"steps\":[\"a\",\"b\",\"c\"],\"notes\":\"n\"}"}"#;
+        std::fs::write(
+            &program,
+            format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.args\"\nenv > \"$0.env\"\ncat > /dev/null\nprintf '%s' '{reply}'\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let run = crate::ollama::Run { host: crate::ollama::DEFAULT_HOST.into(), model: "qwen3:8b".into() };
+        let agent = crate::notes_skill::Agent { caps: &crate::agents::CLAUDE, program: &program, path: "/usr/bin:/bin", model: "opus", ollama: Some(&run) };
+        dry_run(&company, &weekly(), &offer(), &agent, &scratch, std::time::Duration::from_secs(10)).unwrap();
+        let args = std::fs::read_to_string(bin.join("claude.args")).unwrap();
+        assert!(args.ends_with("--model\nqwen3:8b\n") && !args.contains("opus"), "{args}");
+        let lines: Vec<&str> = args.lines().collect();
+        assert_eq!(lines.iter().filter(|line| **line == "--settings").count(), 1, "{args}");
+        let settings: serde_json::Value = serde_json::from_str(lines[lines.iter().position(|line| *line == "--settings").unwrap() + 1]).unwrap();
+        assert_eq!(settings["disableAllHooks"], true);
+        assert_eq!(settings["env"]["ANTHROPIC_BASE_URL"], crate::ollama::DEFAULT_HOST);
+        let env = std::fs::read_to_string(bin.join("claude.env")).unwrap();
+        for line in ["ANTHROPIC_BASE_URL=http://127.0.0.1:11434", "ANTHROPIC_AUTH_TOKEN=ollama", "ANTHROPIC_API_KEY=", "CLAUDE_CODE_SUBAGENT_MODEL=qwen3:8b"] {
+            assert!(env.lines().any(|var| var == line), "{line} in {env}");
+        }
     }
 }

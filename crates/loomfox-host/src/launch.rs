@@ -702,7 +702,7 @@ pub(crate) mod tests {
     /// A bot whose tab opens (the app) or whose run starts (`loomfox agent launch`, a wake)
     /// gets its setup as they put it on ([`loomfox_core::worker::SessionSetup::put_on`]), then
     /// [`plan`]: on Ollama, Claude Code has Ollama's environment in the process and in its one
-    /// `--settings` (with Loomfox's hooks), Codex `--oss` and the tag; on the cloud, neither.
+    /// `--settings` (with Loomfox's hooks), Codex Loomfox's provider for the host and the tag; on the cloud, neither.
     #[test]
     fn a_bot_launched_on_ollama_starts_with_its_provider() {
         use loomfox_core::ollama::{DEFAULT_HOST, RunsOn};
@@ -739,6 +739,7 @@ pub(crate) mod tests {
         }
         let (codex, argv) = launched("codex");
         assert!(!codex.spec.env.contains_key("ANTHROPIC_BASE_URL"));
-        assert_eq!(&argv[1..6], ["--oss", "--local-provider", "ollama", "-m", "qwen3:8b"], "{argv:?}");
+        let codex_args = loomfox_core::ollama::args(&loomfox_core::agents::CODEX, &loomfox_core::ollama::Run { host: DEFAULT_HOST.into(), model: "qwen3:8b".into() });
+        assert!(argv.windows(codex_args.len()).any(|w| w == codex_args.as_slice()) && !argv.iter().any(|arg| arg == "--oss"), "{argv:?}");
     }
 }

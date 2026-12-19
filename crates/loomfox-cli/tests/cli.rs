@@ -1963,7 +1963,7 @@ fn a_claude_workers_session_is_clean_unless_it_uses_your_setup() {
 
 /// `loomfox agent launch` starts a bot on Ollama with Ollama's environment, through the login
 /// shell, over a key your shell exports: Claude Code with the tag, the host, a token that isn't
-/// your login and an empty API key (also in its one --settings); Codex with `--oss` and the tag.
+/// your login and an empty API key (also in its one --settings); Codex with Loomfox's provider for the host and the tag, never `--oss`.
 /// Set to Ollama with no tag, nothing starts.
 #[cfg(unix)]
 #[test]
@@ -2007,7 +2007,9 @@ fn a_bot_on_ollama_is_launched_on_ollama_never_the_cloud() {
     assert_eq!(settings["env"]["ANTHROPIC_API_KEY"], "");
 
     let (args, _) = launch("codex");
-    assert!(args.contains("--oss\n--local-provider\nollama\n-m\nqwen3:8b\n"), "{args}");
+    let provider = r#"model_providers.loomfox_ollama={name="Ollama",base_url="http://127.0.0.1:11434/v1",wire_api="responses"}"#;
+    assert!(args.contains(&format!("-c\n{provider}\n-c\nmodel_provider=\"loomfox_ollama\"\n-m\nqwen3:8b\n")), "{args}");
+    assert!(!args.lines().any(|line| line == "--oss"), "{args}");
 
     // On Ollama with no tag: refused, and no agent starts on the cloud in its place.
     let text = std::fs::read_to_string(&fox).unwrap().replace("model = \"qwen3:8b\"", "model = \"\"");

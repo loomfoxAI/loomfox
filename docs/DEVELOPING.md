@@ -1247,21 +1247,26 @@ it: `ollama::host_for` reads only the globe's `agents.toml`.
 `worker::session_args` puts it on for every launch path (the app's tab, `loomfox agent launch`,
 the wake loop and a task's start through `summon::start`, and `recover::build` for resumes and
 restores), as `SessionSetup { args, env }` applied with `put_on`; one-shot calls (Hire's
-Generate, the new company's drafts, a DM's answer) go through `hire::one_shot_call_on`:
+Generate, the new company's drafts, a DM's answer) go through `hire::one_shot_call_on`, and the
+workflow dry run (the lead reads the company) through `notes_skill::Agent::put_model_on`. A
+note's skill runs as you, never as a bot, so it stays on your agent's cloud:
 
 - Claude Code: `--model <tag>` and, in the process and in its one `--settings` `env` (so a login
   shell's exports can't win), `ANTHROPIC_BASE_URL=<host>`, `ANTHROPIC_AUTH_TOKEN=ollama`,
-  `ANTHROPIC_API_KEY=` (empty), `CLAUDE_CODE_USE_BEDROCK/VERTEX/FOUNDRY=` (empty), and the tag
+  and emptied `ANTHROPIC_API_KEY`, every provider switch (`CLAUDE_CODE_USE_BEDROCK`,
+  `_ANTHROPIC_AWS`, `_ANTHROPIC_GOOGLE_CLOUD`, `_FOUNDRY`, `_MANTLE`, `_VERTEX`) and
+  `ANTHROPIC_CUSTOM_HEADERS` (`ollama::CLAUDE_CODE_CLEARED`), and the tag
   for `ANTHROPIC_MODEL`, `ANTHROPIC_DEFAULT_{OPUS,SONNET,HAIKU,FABLE}_MODEL`,
   `ANTHROPIC_SMALL_FAST_MODEL`, `CLAUDE_CODE_SUBAGENT_MODEL`, `CLAUDE_CODE_AUTO_MODE_MODEL` and
   `CLAUDE_CODE_WEB_SEARCH_MODEL`, so no side call goes to Anthropic or uses your login.
-- Codex on the default address: `--oss --local-provider ollama -m <tag>` (Codex's own `ollama`
-  provider). On another address: `-c model_providers.loomfox_ollama={name="Ollama",
-  base_url="<host>/v1",wire_api="responses"} -c model_provider="loomfox_ollama" -m <tag>`
-  (Codex's built-in providers can't be overridden). Never `ollama launch codex` or a profile
+- Codex, whatever the address: `-c model_providers.loomfox_ollama={name="Ollama",
+  base_url="<host>/v1",wire_api="responses"} -c model_provider="loomfox_ollama" -m <tag>`.
+  Never `--oss`: its built-in provider takes its address from `CODEX_OSS_BASE_URL` or
+  `CODEX_OSS_PORT`, which a login shell could export. Never `ollama launch codex` or a profile
   file; the globe's Codex model never replaces the tag.
 
-A bot set to Ollama with no usable tag doesn't start (the tab says why, the CLI and wake loop
+A bot set to Ollama with no usable tag, or whose `runs_on` can't be read (a broken `fox.toml`, a
+value that isn't a word, a word Loomfox doesn't know), doesn't start (the tab says why, the CLI and wake loop
 return the error); it never falls back to the cloud. The DM pills of a bot on Ollama offer only
 its tag, and its model's mark is read from the tag, not "Anthropic" or "OpenAI" because of the
 agent. Plan usage reads the vendors' own plan endpoints, so runs on Ollama never count there.
@@ -1559,7 +1564,7 @@ notice (`dx self-update` would break the match).
   tests check the built args and environment, and a stub agent's view of them. The model is
   typed: there is no list from Ollama's `/api/tags` (the app has no HTTP client to ask it with).
   A session recorded on Ollama and resumed after the bot is set back to the cloud may be refused
-  as changed (its `--oss` isn't Loomfox's now), and a wake may reuse a live Ollama session of a
+  as changed (its provider flags aren't Loomfox's now), and a wake may reuse a live Ollama session of a
   Codex bot whose model was left unchanged. A subagent file naming a full Claude model id still
   asks Ollama for that id. A DM model picked before the bot moved to Ollama is dropped, not kept.
 

@@ -133,6 +133,29 @@ pub struct Agent<'a> {
     pub path: &'a str,
     /// The model to ask for (`--model`), or empty for the agent's own default.
     pub model: &'a str,
+    /// A bot's run on Ollama ([`crate::ollama::run_for`]): its tag in place of `model`, and
+    /// Ollama's environment. None for yours, or a bot on the cloud.
+    pub ollama: Option<&'a crate::ollama::Run>,
+}
+
+impl Agent<'_> {
+    /// Puts its model on `args` (made by [`args`]), and for a bot on Ollama its environment in
+    /// the one `--settings` too; returns what the process is given besides.
+    pub fn put_model_on(&self, args: &mut Vec<String>) -> Result<Vec<(String, String)>, String> {
+        let Some(run) = self.ollama.filter(|_| self.caps.ollama != crate::agents::Ollama::None) else {
+            with_model(args, self.caps, self.model);
+            return Ok(Vec::new());
+        };
+        args.extend(crate::ollama::provider_args(self.caps, run));
+        with_model(args, self.caps, &run.model);
+        if let Some(env) = crate::ollama::settings_env(self.caps, run) {
+            let at = args.iter().position(|arg| arg == "--settings").ok_or("no --settings to put Ollama's environment in")?;
+            let mut settings: serde_json::Value = serde_json::from_str(&args[at + 1]).map_err(|error| error.to_string())?;
+            settings["env"] = env;
+            args[at + 1] = settings.to_string();
+        }
+        Ok(crate::ollama::env(self.caps, run))
+    }
 }
 
 /// Runs the skill `note` names in a fresh folder under `scratch`, reading `company`, and keeps
@@ -143,8 +166,8 @@ pub fn run(company: &Path, globe: &Path, note: &Post, agent: &Agent, scratch: &P
     let body = std::fs::read_to_string(&skill.path).map_err(|error| format!("/{name}: {error}"))?;
     let canonical = crate::platform::real_path(company).map_err(|error| format!("{}: {error}", company.display()))?;
     let mut args = args(agent.caps, &body, &canonical)?;
-    with_model(&mut args, agent.caps, agent.model);
-    let out = crate::hire::run(agent.program, &args, &prompt(&canonical, rest), agent.path, scratch, timeout)?;
+    let env = agent.put_model_on(&mut args)?;
+    let out = crate::hire::run_with(agent.program, &args, &prompt(&canonical, rest), agent.path, &env, scratch, timeout)?;
     let (text, usd_micros) = read_reply(agent.caps, &out)?;
     if text.is_empty() {
         return Err("it gave no answer".into());
@@ -260,7 +283,7 @@ mod tests {
         std::fs::write(company.join("company.toml"), "name = \"Co\"\n").unwrap();
         let company_view = crate::Company::open(&company).unwrap();
         let note = channel::note_to_self(&company_view, "/summarize-week since Monday", &[]).unwrap().post;
-        let agent = Agent { caps: &crate::agents::CLAUDE, program: &program, path: "/usr/bin:/bin", model: "" };
+        let agent = Agent { caps: &crate::agents::CLAUDE, program: &program, path: "/usr/bin:/bin", model: "", ollama: None };
         let answer = run(&company, &globe, &note, &agent, &scratch, Duration::from_secs(10)).unwrap();
         assert_eq!((answer.text.as_str(), answer.usd_micros, answer.thread.as_deref()), ("Gift cards shipped.", Some(40_000), Some(note.id.as_str())));
         assert_eq!(answer.by, "skill:summarize-week");
@@ -291,19 +314,19 @@ mod tests {
         std::fs::write(company.join("company.toml"), "name = \"Co\"\n").unwrap();
         let company_view = crate::Company::open(&company).unwrap();
         let program = stub(&bin, "", 1);
-        let agent = Agent { caps: &crate::agents::CLAUDE, program: &program, path: "/usr/bin:/bin", model: "" };
+        let agent = Agent { caps: &crate::agents::CLAUDE, program: &program, path: "/usr/bin:/bin", model: "", ollama: None };
         let unknown = channel::note_to_self(&company_view, "/nope hi", &[]).unwrap().post;
         assert_eq!(run(&company, &globe, &unknown, &agent, &scratch, Duration::from_secs(10)).unwrap_err(), "No skill named /nope");
         let failing = channel::note_to_self(&company_view, "/remind", &[]).unwrap().post;
         let error = run(&company, &globe, &failing, &agent, &scratch, Duration::from_secs(10)).unwrap_err();
         assert!(error.contains("signed in"), "{error}");
         let refused = stub(&bin, r#"{"is_error":true,"result":"Credit balance is too low"}"#, 0);
-        let agent = Agent { caps: &crate::agents::CLAUDE, program: &refused, path: "/usr/bin:/bin", model: "" };
+        let agent = Agent { caps: &crate::agents::CLAUDE, program: &refused, path: "/usr/bin:/bin", model: "", ollama: None };
         assert_eq!(run(&company, &globe, &failing, &agent, &scratch, Duration::from_secs(10)).unwrap_err(), "Credit balance is too low");
         assert_eq!(channel::posts(&channel::notes(&company)).len(), 2, "only the two notes");
         assert!(args(&crate::agents::GEMINI, "x", &company).is_err());
         // Codex is refused before it runs: no note kept, nothing started.
-        let codex = Agent { caps: &crate::agents::CODEX, program: &program, path: "/usr/bin:/bin", model: "" };
+        let codex = Agent { caps: &crate::agents::CODEX, program: &program, path: "/usr/bin:/bin", model: "", ollama: None };
         std::fs::remove_file(bin.join("claude.args")).ok();
         assert_eq!(run(&company, &globe, &failing, &codex, &scratch, Duration::from_secs(10)).unwrap_err(), CANT_READ_ONLY);
         assert!(!bin.join("claude.args").exists());

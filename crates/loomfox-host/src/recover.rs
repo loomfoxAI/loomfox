@@ -875,7 +875,8 @@ mod tests {
         assert!(claude.plan.cmd.contains("ANTHROPIC_BASE_URL"), "in its --settings too: {}", claude.plan.cmd);
         let codex = resumed("codex");
         assert_eq!(codex.plan.args[..2], ["resume".to_string(), id.to_string()]);
-        assert!(codex.plan.args.windows(5).any(|w| w == ["--oss", "--local-provider", "ollama", "-m", "gpt-oss:20b"]), "{:?}", codex.plan.args);
+        let codex_args = loomfox_core::ollama::args(&loomfox_core::agents::CODEX, &loomfox_core::ollama::Run { host: DEFAULT_HOST.into(), model: "gpt-oss:20b".into() });
+        assert!(codex.plan.args.windows(codex_args.len()).any(|w| w == codex_args.as_slice()), "{:?}", codex.plan.args);
         // Set to Ollama with no tag: it isn't started again on the cloud.
         loomfox_core::worker::set_model(&company, "fern", "").unwrap();
         let spec = never_home(catalog::builtins().into_iter().find(|spec| spec.id == "claude").unwrap());

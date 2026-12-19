@@ -93,16 +93,21 @@ pub fn host_for(company: &Path) -> Result<String, String> {
     }
 }
 
-/// Where bot `id` runs (`runs_on` in its `fox.toml`; anything but `ollama` is the cloud).
-pub fn runs_on(company: &Path, id: &str) -> RunsOn {
-    let word = crate::fox::fox_dir(company, id)
-        .ok()
-        .and_then(|dir| crate::read_regular(&dir.join("fox.toml")))
-        .and_then(|text| text.parse::<toml::Table>().ok())
-        .and_then(|table| table.get("runs_on").and_then(|value| value.as_str()).map(|word| word.trim().to_string()));
-    match word.as_deref() {
-        Some("ollama") => RunsOn::Ollama,
-        _ => RunsOn::Cloud,
+/// Where bot `id` runs: `runs_on` in its `fox.toml`, the cloud only when it is missing or "".
+/// A file that can't be read or parsed, a value that isn't a string, or a word Loomfox doesn't
+/// know is an error, so a bot meant for Ollama is never started on the cloud by mistake.
+pub fn runs_on(company: &Path, id: &str) -> Result<RunsOn, String> {
+    let file = crate::fox::fox_dir(company, id)?.join("fox.toml");
+    let text = crate::read_regular(&file).ok_or_else(|| format!("{}: couldn't be read", file.display()))?;
+    let table = text.parse::<toml::Table>().map_err(|error| format!("{}: {error}", file.display()))?;
+    match table.get("runs_on") {
+        None => Ok(RunsOn::Cloud),
+        Some(toml::Value::String(word)) => match word.trim() {
+            "" => Ok(RunsOn::Cloud),
+            "ollama" => Ok(RunsOn::Ollama),
+            other => Err(format!("{id} runs on \"{other}\", which Loomfox doesn't know. Pick where it runs on its bot page.")),
+        },
+        Some(_) => Err(format!("{}: runs_on isn't a word", file.display())),
     }
 }
 
@@ -110,7 +115,7 @@ pub fn runs_on(company: &Path, id: &str) -> RunsOn {
 /// no Ollama option. An error when it is set to Ollama but has no model that may go on a command
 /// line, or the host can't be read: the caller doesn't start it.
 pub fn run_for(company: &Path, id: &str, caps: &Caps) -> Result<Option<Run>, String> {
-    if caps.ollama == Ollama::None || runs_on(company, id) != RunsOn::Ollama {
+    if caps.ollama == Ollama::None || runs_on(company, id)? != RunsOn::Ollama {
         return Ok(None);
     }
     let model = crate::worker::model(company, id);
@@ -121,28 +126,22 @@ pub fn run_for(company: &Path, id: &str, caps: &Caps) -> Result<Option<Run>, Str
     Ok(Some(Run { host: host_for(company)?, model }))
 }
 
-/// Codex's provider for a host that isn't Ollama's own (its built-in `ollama` provider can't be
-/// pointed elsewhere from config).
-const CODEX_PROVIDER: &str = "loomfox_ollama";
+/// Codex's provider for Ollama, Loomfox's own: given on the command line with the host in it.
+pub const CODEX_PROVIDER: &str = "loomfox_ollama";
 
 /// What points `caps`' agent at `run`, before its model: nothing for Claude Code (its
-/// environment does it, [`env`]); for Codex, `--oss --local-provider ollama` on Ollama's own
-/// host, else a provider of Loomfox's own given on the command line.
+/// environment does it, [`env`]); for Codex, a provider of Loomfox's own with `run`'s host in
+/// it, given on the command line, whatever the host.
 ///
-/// Codex (codex-rs `model-provider-info/src/lib.rs`): the built-in `ollama` provider is
-/// `http://localhost:11434/v1` with the `responses` wire API, and "Built-in providers are not
-/// generally overridable", so another host is a `model_providers.<id>` of its own, as Ollama's
-/// Codex page writes it (`base_url = "…/v1/"`, `wire_api = "responses"`). `--local-provider`
-/// (`utils/cli/src/shared_options.rs`) picks the provider: without it and with no `oss_provider`
-/// in the user's config, interactive Codex asks and `codex exec` stops. Nothing is written to
-/// `~/.codex`.
-pub fn provider_args(caps: &Caps, run: &Run, joined: bool) -> Vec<String> {
+/// Codex (codex-rs `model-provider-info/src/lib.rs`): the built-in `ollama` provider (what
+/// `--oss` picks) takes its address from `CODEX_OSS_BASE_URL` or `CODEX_OSS_PORT` in the
+/// environment, which a login shell may export, and "Built-in providers are not generally
+/// overridable". So every bot on Ollama gets a `model_providers.<id>` of Loomfox's, as Ollama's
+/// Codex page writes it (`base_url = "…/v1/"`, `wire_api = "responses"`), and `-c` overrides
+/// rank above the user's config. Nothing is written to `~/.codex`.
+pub fn provider_args(caps: &Caps, run: &Run) -> Vec<String> {
     let quote = |text: &str| toml::Value::String(text.to_string()).to_string();
     match caps.ollama {
-        Ollama::CodexOss if same_host(&run.host, DEFAULT_HOST) => match joined {
-            true => vec!["--oss".into(), "--local-provider=ollama".into()],
-            false => vec!["--oss".into(), "--local-provider".into(), "ollama".into()],
-        },
         Ollama::CodexOss => {
             let provider = format!(
                 "model_providers.{CODEX_PROVIDER}={{name={},base_url={},wire_api={}}}",
@@ -158,25 +157,31 @@ pub fn provider_args(caps: &Caps, run: &Run, joined: bool) -> Vec<String> {
 
 /// [`provider_args`], then the model with the agent's model flag: what a session starts with.
 pub fn args(caps: &Caps, run: &Run) -> Vec<String> {
-    let mut args = provider_args(caps, run, false);
+    let mut args = provider_args(caps, run);
     if let Some(flag) = caps.model_flag {
         args.extend([flag.to_string(), run.model.clone()]);
     }
     args
 }
 
-/// Whether two addresses name the same server (`localhost` and `127.0.0.1` alike).
-fn same_host(a: &str, b: &str) -> bool {
-    let parts = |host: &str| {
-        let url = url::Url::parse(host).ok()?;
-        let name = match url.host()? {
-            url::Host::Domain(name) if name.eq_ignore_ascii_case("localhost") => "127.0.0.1".to_string(),
-            other => other.to_string(),
-        };
-        Some((url.scheme().to_string(), name, url.port_or_known_default(), url.path().trim_end_matches('/').to_string()))
-    };
-    parts(a).is_some_and(|a| Some(a) == parts(b))
-}
+/// What a bot on Ollama has emptied for Claude Code, in its process and its `--settings`, so
+/// nothing the user's shell exports sends its work, or a header with it, anywhere but Ollama:
+/// `ANTHROPIC_API_KEY` (as Ollama's Claude Code page sets it), every provider switch Claude
+/// Code's environment variables page lists ("Use Amazon Bedrock", "Use Claude Platform on AWS",
+/// "Use Claude Models on Google Cloud (Anthropic managed)", "Use Microsoft Foundry", "Use the
+/// Amazon Bedrock Mantle endpoint", "Use Google Cloud's Agent Platform"; "Claude Code treats an
+/// empty value as unset for provider selection", https://code.claude.com/docs/en/env-vars), and
+/// `ANTHROPIC_CUSTOM_HEADERS` ("Extra request headers", which could carry a key).
+pub const CLAUDE_CODE_CLEARED: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+    "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_USE_MANTLE",
+    "CLAUDE_CODE_USE_VERTEX",
+    "ANTHROPIC_CUSTOM_HEADERS",
+];
 
 /// The environment that points `caps`' agent at `run` (Codex needs none).
 ///
@@ -184,8 +189,7 @@ fn same_host(a: &str, b: &str) -> bool {
 /// `ANTHROPIC_AUTH_TOKEN=ollama` and an empty `ANTHROPIC_API_KEY`. The token ranks above every
 /// login but a cloud provider's (https://code.claude.com/docs/en/authentication, "Authentication
 /// precedence": cloud provider credentials, then `ANTHROPIC_AUTH_TOKEN`, … subscription OAuth
-/// last), so the cloud provider switches are emptied ("Claude Code treats an empty value as
-/// unset for provider selection", https://code.claude.com/docs/en/env-vars) and the user's own
+/// last), so every cloud provider switch is emptied ([`CLAUDE_CODE_CLEARED`]) and the user's own
 /// login is never used or sent. Then every model Claude Code picks by itself is the tag, so no
 /// side call asks the server for a model it lacks (https://code.claude.com/docs/en/env-vars):
 /// `ANTHROPIC_MODEL`; `ANTHROPIC_DEFAULT_{OPUS,SONNET,HAIKU,FABLE}_MODEL`, what its aliases
@@ -197,17 +201,11 @@ pub fn env(caps: &Caps, run: &Run) -> Vec<(String, String)> {
     if caps.ollama != Ollama::AnthropicEnv {
         return Vec::new();
     }
-    let mut env: Vec<(String, String)> = [
-        ("ANTHROPIC_BASE_URL", run.host.as_str()),
-        ("ANTHROPIC_AUTH_TOKEN", "ollama"),
-        ("ANTHROPIC_API_KEY", ""),
-        ("CLAUDE_CODE_USE_BEDROCK", ""),
-        ("CLAUDE_CODE_USE_VERTEX", ""),
-        ("CLAUDE_CODE_USE_FOUNDRY", ""),
-    ]
-    .into_iter()
-    .map(|(key, value)| (key.to_string(), value.to_string()))
-    .collect();
+    let mut env: Vec<(String, String)> = [("ANTHROPIC_BASE_URL", run.host.as_str()), ("ANTHROPIC_AUTH_TOKEN", "ollama")]
+        .into_iter()
+        .chain(CLAUDE_CODE_CLEARED.iter().map(|key| (*key, "")))
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect();
     for key in [
         "ANTHROPIC_MODEL",
         "ANTHROPIC_DEFAULT_OPUS_MODEL",
@@ -265,8 +263,9 @@ mod tests {
         let env: std::collections::HashMap<String, String> = env(&CLAUDE, &run(DEFAULT_HOST)).into_iter().collect();
         assert_eq!(env["ANTHROPIC_BASE_URL"], DEFAULT_HOST);
         assert_eq!(env["ANTHROPIC_AUTH_TOKEN"], "ollama");
-        assert_eq!(env["ANTHROPIC_API_KEY"], "");
-        assert_eq!(env["CLAUDE_CODE_USE_BEDROCK"], "");
+        for key in CLAUDE_CODE_CLEARED {
+            assert_eq!(env[*key], "", "{key}");
+        }
         for key in ["ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL", "ANTHROPIC_SMALL_FAST_MODEL", "CLAUDE_CODE_AUTO_MODE_MODEL"] {
             assert_eq!(env[key], "qwen3-coder", "{key}");
         }
@@ -274,22 +273,62 @@ mod tests {
         assert_eq!(settings_env(&CLAUDE, &run(DEFAULT_HOST)).unwrap()["ANTHROPIC_BASE_URL"], DEFAULT_HOST);
     }
 
+    /// Every provider switch Claude Code's environment variables page lists is emptied, and the
+    /// extra headers with them: none of them, exported by your shell, can win over Ollama.
     #[test]
-    fn codex_uses_its_oss_provider_or_one_of_loomfoxs_for_another_host() {
-        assert!(env(&CODEX, &run(DEFAULT_HOST)).is_empty());
-        assert_eq!(args(&CODEX, &run(DEFAULT_HOST)), ["--oss", "--local-provider", "ollama", "-m", "qwen3-coder"]);
-        assert_eq!(args(&CODEX, &run("http://localhost:11434")), ["--oss", "--local-provider", "ollama", "-m", "qwen3-coder"]);
+    fn claude_codes_provider_switches_and_extra_headers_are_emptied() {
         assert_eq!(
-            args(&CODEX, &run("http://192.168.1.4:11434")),
+            CLAUDE_CODE_CLEARED,
             [
-                "-c",
-                r#"model_providers.loomfox_ollama={name="Ollama",base_url="http://192.168.1.4:11434/v1",wire_api="responses"}"#,
-                "-c",
-                r#"model_provider="loomfox_ollama""#,
-                "-m",
-                "qwen3-coder",
+                "ANTHROPIC_API_KEY",
+                "CLAUDE_CODE_USE_BEDROCK",
+                "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+                "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+                "CLAUDE_CODE_USE_FOUNDRY",
+                "CLAUDE_CODE_USE_MANTLE",
+                "CLAUDE_CODE_USE_VERTEX",
+                "ANTHROPIC_CUSTOM_HEADERS",
             ]
         );
+        let settings = settings_env(&CLAUDE, &run(DEFAULT_HOST)).unwrap();
+        for key in CLAUDE_CODE_CLEARED {
+            assert_eq!(settings[*key], "", "{key} in --settings too");
+        }
+    }
+
+    /// Codex always gets Loomfox's provider with the host in it, the default host too: `--oss`'s
+    /// built-in provider would take its address from CODEX_OSS_BASE_URL or CODEX_OSS_PORT.
+    #[test]
+    fn codex_always_gets_loomfoxs_provider_with_the_host() {
+        assert!(env(&CODEX, &run(DEFAULT_HOST)).is_empty());
+        for host in [DEFAULT_HOST, "http://192.168.1.4:11434"] {
+            let provider = format!(r#"model_providers.loomfox_ollama={{name="Ollama",base_url="{host}/v1",wire_api="responses"}}"#);
+            assert_eq!(args(&CODEX, &run(host)), ["-c", provider.as_str(), "-c", r#"model_provider="loomfox_ollama""#, "-m", "qwen3-coder"]);
+            assert!(!args(&CODEX, &run(host)).iter().any(|arg| arg.contains("oss")));
+        }
+    }
+
+    /// Where a bot runs is the cloud only when its file says nothing (or ""): a broken file, a
+    /// value that isn't a word, or a word Loomfox doesn't know stops it, on every agent.
+    #[test]
+    fn a_runs_on_that_cant_be_read_starts_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let company = dir.path().join("acme");
+        std::fs::create_dir_all(company.join("foxes")).unwrap();
+        crate::fox::create_fox(&company, &crate::fox::NewFox { name: "fern".into(), role: "dev".into(), model: "qwen3".into(), ..Default::default() }).unwrap();
+        let fox = company.join("foxes/fern/fox.toml");
+        let text = std::fs::read_to_string(&fox).unwrap();
+        assert_eq!(runs_on(&company, "fern"), Ok(RunsOn::Cloud));
+        std::fs::write(&fox, format!("runs_on = \"\"\n{text}")).unwrap();
+        assert_eq!(runs_on(&company, "fern"), Ok(RunsOn::Cloud));
+        for bad in [format!("runs_on = \"olama\"\n{text}"), format!("runs_on = true\n{text}"), format!("runs_on = \"ollama\"\n{text}\n[[[")] {
+            std::fs::write(&fox, &bad).unwrap();
+            assert!(runs_on(&company, "fern").is_err(), "{bad}");
+            assert!(run_for(&company, "fern", &CLAUDE).is_err() && run_for(&company, "fern", &CODEX).is_err(), "{bad}");
+            assert!(crate::worker::session_args(&company, "fern", "claude", &CLAUDE, &dir.path().join("s"), None).is_err(), "{bad}");
+        }
+        std::fs::remove_file(&fox).unwrap();
+        assert!(runs_on(&company, "fern").is_err(), "a bot with no fox.toml");
     }
 
     /// Only Claude Code (and Claude Agent Teams, the same CLI) and Codex have the option.

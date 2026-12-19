@@ -1058,7 +1058,7 @@ impl Shell {
                     setup = got;
                 },
                 // A bot on Ollama never starts without its provider: that would be the cloud.
-                Err(error) if loomfox_core::ollama::runs_on(&company.path, fox) == loomfox_core::ollama::RunsOn::Ollama => {
+                Err(error) if spec.caps.ollama != loomfox_core::agents::Ollama::None && loomfox_core::ollama::runs_on(&company.path, fox) != Ok(loomfox_core::ollama::RunsOn::Cloud) => {
                     eprintln!("loomfox: {error}");
                     self.co.launch_refused = Some(error);
                     cx.notify();
