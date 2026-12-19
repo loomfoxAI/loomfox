@@ -120,13 +120,16 @@ pub fn ask_git(company: &Path, new: &NewGitAsk) -> Result<Option<Approval>, Stri
 /// OpenAI and Slack. Slack's is `xox` and one more letter (`xoxb-`).
 const TOKEN_PREFIXES: [&str; 8] = ["ghp_", "gho_", "ghu_", "ghs_", "github_pat_", "glpat-", "sk-", "xox"];
 
+/// What a token is made of: letters, digits and `_ - . + / = ~`, so a run is blanked to the
+/// next space, quote or URL delimiter.
 fn token_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '_' | '-')
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+' | '/' | '=' | '~')
 }
 
 /// `said` with what could be a secret blanked, over the whole text: a user name or password in
 /// a URL (`https://me:pass@host` → `https://***@host`), known token shapes anywhere, and what
-/// follows "Bearer" or "Basic". Git's words go into the company folder.
+/// follows "Bearer", "Basic" or "token" (`Authorization: token …`). Git's words go into the
+/// company folder.
 pub fn redact(said: &str) -> String {
     // A URL's user part: everything after `scheme://` up to its last '@' before '/', '?', '#'
     // or a space. Quotes, commas and brackets don't end it when an '@' follows.
@@ -172,12 +175,12 @@ pub fn redact(said: &str) -> String {
             },
         }
     }
-    // What follows "Bearer" or "Basic", past any spaces.
+    // What follows "Bearer", "Basic" or "token", past any spaces.
     let mut done = String::with_capacity(text.len());
     let mut rest = text.as_str();
     loop {
         let lower = rest.to_ascii_lowercase();
-        let found = ["bearer", "basic"]
+        let found = ["bearer", "basic", "token"]
             .iter()
             .filter_map(|word| {
                 lower.match_indices(word).find(|(at, _)| {
@@ -366,7 +369,12 @@ mod tests {
         assert_eq!(redact("https://me:p'a,s(s)@w@github.com/x"), "https://***@github.com/x");
         assert_eq!(redact("'https://github.com/o/n.git' (x@y)"), "'https://github.com/o/n.git' (x@y)");
         // Tokens anywhere: alone, in a URL, after '=' or ':'.
-        assert_eq!(redact("token ghp_abcdefghijklmnop1234 and glpat-ABCDEFGHIJ12 sk-proj-abcdefghij"), "token *** and *** ***");
+        assert_eq!(redact("key ghp_abcdefghijklmnop1234 and glpat-ABCDEFGHIJ12 sk-proj-abcdefghij"), "key *** and *** ***");
+        // A token runs on through . + / = ~ to the next space, quote or URL delimiter.
+        assert_eq!(redact("ghs_abcdefgh.ijkl/mn+op=q~r end"), "*** end");
+        assert_eq!(redact("'glpat-abcdefgh.ijklmnop' x"), "'***' x");
+        assert_eq!(redact("https://h/x?t=glpat-abcdefgh.ij&y=1"), "https://h/x?t=***&y=1");
+        assert_eq!(redact("Authorization: token 0123456789abcdef0123456789abcdef01234567"), "Authorization: token ***");
         assert_eq!(redact("https://github.com/o/n?access_token=gho_abcdefghijkl123"), "https://github.com/o/n?access_token=***");
         assert_eq!(redact("password:github_pat_11ABCDEFGH0123456789 x"), "password:*** x");
         assert_eq!(redact("xoxb-1234567890-abc xoxp-abcdefghijkl"), "*** ***");
