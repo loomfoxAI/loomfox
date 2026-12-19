@@ -3,7 +3,7 @@
 //! name, role, when) with Copy, Good, Bad and Retry under it (always on the newest answer, on
 //! hover elsewhere). A DM call keeps no transcript Loomfox reads, so an answer has no trace rows.
 
-use gpui::{AnyElement, Context, SharedString, div, prelude::*, px};
+use gpui::{AnyElement, App, Context, SharedString, div, prelude::*, px};
 
 use loomfox_core::activity::{self, verb};
 use loomfox_core::workflow_chat::Turn;
@@ -12,6 +12,7 @@ use super::model::{self, Action};
 use super::trace as ai;
 use crate::data::FoxView;
 use crate::shell::Shell;
+use crate::shell::atoms::arrive::{self, Arrivals, Entry};
 use crate::shell::molecules::foxes::LinkLook;
 use crate::shell::pages::approval_detail::clock;
 use crate::shell::pages::onboarding::probed;
@@ -28,7 +29,48 @@ pub(in crate::shell) fn dm_events(company: &std::path::Path, fox: &str) -> Vec<a
     events
 }
 
+/// The key of the row that stands for a DM's answer on its way (see [`Shell::dm_busy_row`]).
+pub(in crate::shell) const BUSY: &str = "busy";
+
 impl Shell {
+    /// Which of the shown DM's rows arrive this frame, and each turn's key. Your messages are
+    /// there at once; an answer rises in, taking the busy row's place when it ends one.
+    pub(in crate::shell) fn dm_arrivals(&self, narrow: bool, cx: &App) -> (Arrivals, Vec<String>) {
+        let dm = &self.direct;
+        let company = self.current_company().map(|company| company.path.display().to_string()).unwrap_or_default();
+        let keys: Vec<String> = dm.turns.iter().enumerate().map(|(ix, turn)| format!("{ix}-{}", turn.ts)).collect();
+        let mut rows: Vec<(String, Entry)> =
+            keys.iter().zip(&dm.turns).map(|(key, turn)| (key.clone(), if turn.yours() { Entry::Quick } else { Entry::Rise })).collect();
+        if dm.busy.is_some() {
+            rows.push((BUSY.to_string(), Entry::Rise));
+        }
+        (arrive::arrivals(&format!("dm-{company}-{}-{narrow}", dm.fox), &rows, dm.busy.is_some(), cx), keys)
+    }
+
+    /// The answer on its way, shaped as the answer will be (the bot's face and name over its
+    /// words) so the answer takes its place without a jump: "Thinking · 12s" ("Drafting" for
+    /// the lead) with its live line.
+    pub(in crate::shell) fn dm_busy_row(&self, bot: &FoxView, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let dm = &self.direct;
+        let now = loomfox_core::time::now_secs();
+        let secs = now.saturating_sub(dm.busy_since.unwrap_or(now));
+        let verb = if self.direct_drafting() { "dm.drafting" } else { "dm.thinking" };
+        let words = t!(verb, time = crate::shell::molecules::chat::short_elapsed(secs)).into_owned();
+        let face = self.bot_link("dm-busy-face", &bot.id, LinkLook::Face, crate::shell::molecules::foxes::fox_avatar(&bot.name, bot.portrait.as_ref(), 24.0), cx);
+        let name = self.bot_link("dm-busy-name", &bot.id, LinkLook::Name, bot.name.clone(), cx);
+        let role = bot.role.as_deref().map(crate::shell::organisms::workflow_chat::role_label);
+        let head = ai::message_head_by(face, name, role, None, None);
+        let line = div()
+            .min_h(px(22.75))
+            .flex()
+            .items_center()
+            .text_size(px(14.0))
+            .font_features(crate::tokens::fonts::numeric())
+            .child(crate::shell::molecules::chat::live_line(&format!("dm-busy-{}", bot.id), words, theme, cx))
+            .into_any_element();
+        probed("dm-busy", self.bot_message("dm-busy-row", head, vec![line]))
+    }
+
     /// Turn `ix` of the conversation with `bot`: your bubble, or the bot's Message.
     pub(in crate::shell) fn dm_turn(&self, bot: &FoxView, ix: usize, extra: Vec<AnyElement>, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let dm = &self.direct;
@@ -49,6 +91,11 @@ impl Shell {
             let answered = dm.turns.get(ix + 1).filter(|next| !next.yours()).and_then(at).zip(at(turn)).and_then(|(answer, sent)| model::answered_words(sent, answer));
             if let Some(words) = answered {
                 said.push(ai::delivery_line(icon(CIRCLE_CHECK).size(px(12.0)).text_color(ok).into_any_element(), words, ok));
+            }
+            // While its answer is on its way, the room "Answered in 12s" will take is held, so
+            // the answer comes in where the busy row was, without the column stepping down.
+            if said.is_empty() && dm.busy.is_some() && ix + 1 == dm.turns.len() {
+                said.push(div().h(px(16.0)).into_any_element());
             }
             let line = (!said.is_empty()).then(|| div().flex().items_center().gap(px(10.0)).children(said).into_any_element());
             return probed(format!("dm-turn-{ix}"), ai::bubble(body, line));

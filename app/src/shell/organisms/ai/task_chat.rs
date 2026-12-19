@@ -23,6 +23,7 @@ use super::model::{self, AccessShown, Action, Row};
 use super::trace::{self as ai, dim, words};
 use crate::data::{CompanyView, DispatchView, Turn};
 use crate::shell::Shell;
+use crate::shell::atoms::arrive;
 use crate::shell::molecules::foxes::{LinkLook, fox_avatar};
 use crate::shell::organisms::run_trace::trace_of;
 use crate::shell::pages::approval_detail::clock;
@@ -257,17 +258,20 @@ impl Shell {
             _ => None,
         });
         let last_bot = entries.iter().rposition(|(_, entry)| matches!(entry, Entry::Turn(_) | Entry::Said(_) | Entry::Ask(_)));
-        let keys: Vec<String> = entries
-            .iter()
-            .filter_map(|(_, entry)| match entry {
-                Entry::Yours(ix) => Some(format!("y{}", data.chat[*ix].ts)),
-                _ => None,
-            })
-            .collect();
-        let rising = ai::rising(&format!("tp-thread-{}-{}", data.project_id, task.key), &keys);
-
         let mut shown: Vec<AnyElement> = Vec::new();
+        // Where each message sits in `shown`, for its arrival: yours at once, a bot's rising in.
+        let mut posted: Vec<(usize, String, arrive::Entry)> = Vec::new();
         for (n, (_, entry)) in entries.iter().enumerate() {
+            let arrival = match entry {
+                Entry::Yours(ix) => Some((format!("y{}", data.chat[*ix].ts), arrive::Entry::Quick)),
+                Entry::Turn(k) => Some((format!("t{}-{}", turns[*k].start, turns[*k].fox), arrive::Entry::Rise)),
+                Entry::Said(ix) => Some((format!("s{}", data.chat[*ix].ts), arrive::Entry::Rise)),
+                Entry::Ask(ix) => Some((format!("a{}", asks[*ix].n), arrive::Entry::Rise)),
+                Entry::Edit(_) | Entry::Mail(_) => None,
+            };
+            if let Some((key, arrival)) = arrival {
+                posted.push((shown.len(), key, arrival));
+            }
             let element = match entry {
                 Entry::Yours(ix) => {
                     let message = &data.chat[*ix];
@@ -279,9 +283,7 @@ impl Shell {
                         line = Some(div().flex().items_center().gap(px(10.0)).child(said).children(line).into_any_element());
                     }
                     let body = self.message_body(company, data, *ix, theme, cx);
-                    let key = format!("y{}", message.ts);
-                    let bubble = probed(format!("tp-you-{ix}"), ai::bubble(body, line));
-                    ai::rise_in(&key, rising.get(&key).copied(), bubble, cx)
+                    probed(format!("tp-you-{ix}"), ai::bubble(body, line))
                 },
                 Entry::Turn(k) => {
                     let turn = &turns[*k];
@@ -317,6 +319,7 @@ impl Shell {
             };
             shown.push(element);
         }
+        arrive::play_in(&format!("tp-thread-{}-{}-{}", company.path.display(), data.project_id, task.key), &mut shown, &posted, false, cx);
         // Your messages on their way: dimmed under the rest until the chat holds them.
         for (k, pending) in self.tp.pending.iter().filter(|pending| pending.company == company.path && pending.project == data.project_id && pending.task == task.key).enumerate() {
             shown.push(self.pending_reply(company, pending, k, theme, cx));
@@ -946,7 +949,9 @@ impl Shell {
         }
         let spin = |cx: &mut Context<Self>| crate::shell::molecules::chat::spin(format!("tp-you-{ix}-spin"), theme, cx);
         let working = |since: u64, cx: &mut Context<Self>| {
-            Some(ai::delivery_line(spin(cx), t!("brief.is_working", name = name, elapsed = model::elapsed(now.saturating_sub(since))).into_owned(), brand::working()))
+            let words = t!("brief.is_working", name = name, elapsed = model::elapsed(now.saturating_sub(since))).into_owned();
+            let words = crate::shell::molecules::chat::live_words(&format!("tp-you-{ix}"), words, brand::working(), false, cx);
+            Some(ai::delivery_line_of(spin(cx), words, brand::working()))
         };
         if let Some(sent_now) = self.tp.sent.as_ref().filter(|sent_now| sent_now.task == task.key && sent_now.at + 2 >= sent) {
             return match delivery(sent_now, &data.chat, &data.runs) {
