@@ -186,12 +186,19 @@ fn start_wake(
     spec.args.splice(0..0, first);
     // Going on with the bot's last conversation on the task, where its agent can resume one.
     resume_conversation(&mut spec, wake.resume.as_deref());
+    // Your message in a To do task's chat: the task starts now (Doing, its folder made), after
+    // the checks above, so the turn runs in it and is its run, as Start would make it.
+    let task = match &wake.task {
+        Some(task) if task.status == TaskStatus::Todo => Some(loomfox_core::task::start(&wake.project, task)?),
+        Some(task) if task.started() => Some(task.clone()),
+        _ => None,
+    };
     let host = connect()?;
     summon::start(&host, company, spec, Start {
         project: &wake.project,
         worker: &wake.fox,
         prompt: wake.prompt.clone(),
-        task: wake.task.as_ref(),
+        task: task.as_ref(),
         by: Some(loomfox_core::fox::GOD.to_string()),
         goal: wake.goal,
         channel: wake.channel.as_deref(),
@@ -411,6 +418,39 @@ mod tests {
         let same = Work { approved: Some(("Budget".into(), String::new())), ..work(&made[2]) };
         assert!(start_task(|| Ok(host.clone()), &dir.join("claude.json"), &company, &same, |_| Ok(stub())).is_ok());
         assert_eq!(dispatch::list(&company).len(), 2);
+    }
+
+    /// The bug: "Please do this task now." in a To do task's chat was answered from the
+    /// project's own folder, and the task stayed To do with no run. The message starts the task
+    /// (Doing, its folder made) and the turn is the task's run, in that folder.
+    #[cfg(unix)]
+    #[test]
+    fn a_message_in_a_to_do_tasks_chat_runs_in_the_task() {
+        let (_tmp, dir, host, company) = fixture();
+        // A code project: a To do task there has no folder until it starts.
+        let calc = company.path.join("projects/calc");
+        let repo = calc.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(calc.join("project.toml"), "name = \"calc\"\nkind = \"code\"\n").unwrap();
+        std::fs::write(repo.join("README.md"), "calc\n").unwrap();
+        for args in [&["init", "-q", "-b", "main"][..], &["add", "."], &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "first"]] {
+            assert!(std::process::Command::new("git").arg("-C").arg(&repo).args(args).status().unwrap().success());
+        }
+        let company = Company::open(&company.path).unwrap();
+        let project = company.projects().into_iter().find(|project| project.id == "calc").unwrap();
+        let made = task::create(&project, &task::NewTask { title: "Fix the calculator".into(), fox: Some("theo".into()), ..Default::default() }).unwrap();
+        assert!(!made.started());
+        let reach = decided::task_message(&company, &project, &made, "Please do this task now.", &[], &crate::summon::live_files(&host)).unwrap();
+        let reached = super::reach(|| Ok(host.clone()), Some(&dir), &dir.join("claude.json"), &company, reach, |_| Ok(stub()));
+        let Reached::Woken(n) = reached else { panic!("not woken: {reached:?}") };
+        let run = dispatch::get(&company, n).unwrap();
+        let id = made.id.clone().unwrap_or_else(|| made.key.clone());
+        assert_eq!((run.worker.as_deref(), run.task.as_deref()), (Some("theo"), Some(id.as_str())), "the task's own run: {run:?}");
+        let now = task::get(&project, &[], &id).unwrap();
+        assert_eq!(now.status, task::TaskStatus::Doing);
+        assert!(now.started() && now.started_at.is_some(), "its folder is made and it says when it started");
+        let session = loomfox_core::usage::read_session(&run.session_file, &project.id);
+        assert!(session.as_ref().is_none_or(|session| session.task.as_deref() == Some(made.key.as_str())), "{session:?}");
     }
 
     #[cfg(unix)]

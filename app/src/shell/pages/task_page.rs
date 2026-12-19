@@ -161,6 +161,8 @@ pub(in crate::shell) struct TaskPageUi {
     /// Archive refused for these uncommitted files, until Archive anyway.
     pub archive_dirty: Option<Vec<String>>,
     pub archiving: bool,
+    /// Start was pressed on this To do task and its run is being started.
+    pub starting: bool,
     pub reply_to_menu: bool,
     /// The + menu of the chat box is open.
     pub attach_menu: bool,
@@ -236,6 +238,7 @@ impl TaskPageUi {
             dep_add: None,
             archive_dirty: None,
             archiving: false,
+            starting: false,
             reply_to_menu: false,
             attach_menu: false,
             reply_to: None,
@@ -2436,6 +2439,52 @@ impl Shell {
         self.change_task(cx, approve);
     }
 
+    /// Start on a To do task's page: its bot's run on it, through the guarded path a chat card's
+    /// Start takes ([`crate::host::decided::start_task`]: paused, over budget, folder trust, the
+    /// task moved to Doing), off the UI thread. The line under the chat says how it went.
+    pub(in crate::shell) fn start_shown_task(&mut self, cx: &mut Context<Self>) {
+        if self.tp.starting {
+            return;
+        }
+        let Some(data) = &self.tp.data else { return };
+        let Some(company) = self.current_company() else { return };
+        let Some(fox) = data.task.fox.clone() else { return };
+        let name = company.profile(&fox).map(|fox| fox.name.clone()).unwrap_or_else(|| fox.clone());
+        let (path, project_id, key) = (company.path.clone(), data.project_id.clone(), data.task.key.clone());
+        self.tp.starting = true;
+        self.tp.notice = None;
+        cx.notify();
+        let job = cx.background_spawn(async move {
+            let open = loomfox_core::Company::open(&path).ok_or_else(|| t!("co.company_gone").into_owned())?;
+            let project = open.projects().into_iter().find(|project| project.id == project_id && !project.removed).ok_or_else(|| t!("chat.gone").into_owned())?;
+            // Read again here: Start acts on the task as it is now.
+            let task = task::get(&project, &[], &key)?;
+            if task.status != TaskStatus::Todo {
+                return Err(t!("chat.gone").into_owned());
+            }
+            let work = loomfox_core::decided::Work { project, task, assignee: fox, by: Some(GOD.to_string()), channel: None, approved: None };
+            let globe = loomfox_core::worker::globe_of(&open.path).unwrap_or_default();
+            let claude_json = loomfox_core::folder_trust::user_claude_json().unwrap_or_default();
+            let host = || crate::host::shared().ok_or_else(|| t!("co.no_host").into_owned());
+            crate::host::decided::start_task(host, &claude_json, &open, &work, |worker| crate::host::summon::agent_for(&globe, &open, worker))
+        });
+        cx.spawn(async move |this, cx| {
+            let started = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.tp.starting = false;
+                let reached = match started {
+                    Ok(n) => crate::host::decided::Reached::Woken(n),
+                    Err(why) => crate::host::decided::Reached::Waits(why),
+                };
+                this.tp.notice = Some(task_reached_words(&name, &reached));
+                this.reload(cx);
+                this.load_task_page(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Reopen: back to In review, waking nobody.
     pub(in crate::shell) fn reopen_review(&mut self, cx: &mut Context<Self>) {
         self.change_task(cx, |project, task| move_to(project, task, TaskStatus::Review));
@@ -4336,6 +4385,39 @@ mod tests {
             cx.simulate_keystrokes("s");
             cx.run_until_parked();
             assert!(shell.read_with(cx, |shell, _| shell.tp.subs.add.is_some()));
+        }
+
+        /// A To do task's page has Start once a hired bot has the task; nobody's, or once it
+        /// is under way, it has none.
+        #[gpui::test]
+        fn a_to_do_task_for_a_bot_has_start(cx: &mut TestAppContext) {
+            let (_dir, root, project, made) = root();
+            let company = root.join("globes/demo/companies/opn");
+            std::fs::create_dir_all(company.join("foxes/mira")).unwrap();
+            std::fs::write(company.join("foxes/mira/fox.toml"), "name = \"Mira\"\nagent = \"claude\"\n").unwrap();
+            let (shell, cx) = open(cx, &root, &made.key);
+            let has_start = |shell: &gpui::Entity<Shell>, cx: &mut VisualTestContext| {
+                shell.update(cx, |shell, cx| {
+                    let status = shell.tp.data.as_ref().unwrap().task.status;
+                    shell.task_action_slot(status, cx).is_some()
+                })
+            };
+            assert!(!has_start(&shell, cx), "nobody has it yet");
+            task::assign(&project, &made, Some("mira")).unwrap();
+            shell.update(cx, |shell, cx| {
+                shell.refresh(cx);
+                shell.load_task_page(cx);
+            });
+            cx.run_until_parked();
+            assert!(has_start(&shell, cx), "To do, for Mira");
+            let now = task::get(&project, &[], &made.key).unwrap();
+            task::start(&project, &now).unwrap();
+            shell.update(cx, |shell, cx| {
+                shell.refresh(cx);
+                shell.load_task_page(cx);
+            });
+            cx.run_until_parked();
+            assert!(!has_start(&shell, cx), "Doing: under way");
         }
 
         fn states(shell: &gpui::Entity<Shell>, cx: &mut VisualTestContext) -> Vec<PendingState> {
