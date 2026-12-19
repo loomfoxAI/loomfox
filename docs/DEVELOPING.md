@@ -1412,6 +1412,37 @@ view". To check pages, run the normal build with `LOOMFOX_OPEN_URL=<url>` (opens
 on start) and `LOOMFOX_LOG_PAGES=1` (prints where the web view was placed and each page's
 address and title).
 
+### Hot reload
+
+```sh
+cargo binstall dioxus-cli@0.7.10 -y   # once; or: cargo install dioxus-cli --version 0.7.10 --locked
+scripts/dev-hot.sh                    # --real-data to use your real Loomfox folder
+```
+
+This runs `dx serve --hot-patch` on a debug build with the `hot-reload` feature (GPUI's
+Subsecond hot patching). The first build takes about two minutes. After that, save a file and
+the running window redraws with the change in about 10 s, keeping its state; the log shows
+"GPUI hot reload applied". The script calls `~/.cargo/bin/dx`, since Homebrew's `dx` is Deno's.
+dx must be 0.7.10, the version of the `subsecond` crate GPUI pins: ignore its "new dx version"
+notice (`dx self-update` would break the match).
+
+- **Patched**: a view's `render` (`Render`, `RenderOnce`) and everything it calls.
+- **Not patched**: custom `Element` code (`request_layout`, `prepaint`, `paint`), `main` and
+  setup that already ran, struct layouts and new fields, and `locales/*.yml` (compiled in by a
+  macro). Statics such as a `OnceLock` read from patched code can come back empty: the headline
+  font, picked once at start, falls back from Georgia to Inter until a restart. Press `r` in dx
+  (or rerun the script) for a full rebuild.
+- **Only the app crate**: hyuskui's atoms (`app/src/ui`) patch, as they live in it. Saving a
+  change in another workspace crate (seen with `loomfox-core`) makes dx fail with
+  "Build failed: Missing rustc args for replay: 'loomfox'", and every later patch fails the same
+  way, even after you undo it. Restart the script after editing those crates.
+- **Debug only**: GPUI turns hot reloading on only with debug assertions, so a release build
+  never has it, even with the feature on. Default builds don't link `subsecond` at all.
+- **Dev data**: by default the app uses `~/.loomfox-dev` (`LOOMFOX_DEV_DIR`) for
+  `LOOMFOX_ROOT`, `LOOMFOX_STATE_DIR` and `LOOMFOX_HOST_DIR`, so it never touches your Loomfox
+  folder or the installed app's session host. The script stops the dev session host when dx exits.
+- dx builds into `$CARGO_TARGET_DIR/dx/loomfox-app/debug/macos/LoomfoxApp.app`.
+
 ### Build notes
 
 - `gpui_platform` is built with two features:

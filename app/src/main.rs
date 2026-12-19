@@ -35,6 +35,8 @@ mod tabs;
 mod tokens;
 mod host;
 mod i18n;
+#[cfg(feature = "hot-reload")]
+mod hot_reload_log;
 mod update;
 mod ui_state;
 // rust-i18n's `t!` is wrapped by the app's own (top of this file).
@@ -104,6 +106,9 @@ fn main() {
         }
         return;
     }
+    // Only the window's process: `hook` and the shims answer on stdout.
+    #[cfg(feature = "hot-reload")]
+    hot_reload_log::init();
     let app = gpui_platform::application();
     // An offscreen screenshot run starts as an accessory app (no Dock icon, no menu bar), so a
     // sweep of them never takes focus from what the user is doing. Its window still draws.
