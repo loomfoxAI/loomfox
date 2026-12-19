@@ -3391,6 +3391,25 @@ impl Shell {
                 let run = item.session.as_ref().and_then(|id| company.home.runs.iter().find(|run| run.session.id == *id));
                 let state = chat::waking(item.talking, item.since, run.and_then(|run| run.detail.as_deref()), now);
                 let words = chat::waking_words(&state, &place);
+                // Its agent waits on a command request: it says so, with the request a click away.
+                if run.is_some_and(crate::shell::pages::task_page::waits_on_command)
+                    && let Some(asked) = loomfox_core::approval::command::waiting_for(&company.home.approvals, &item.worker, now)
+                {
+                    let n = asked.n;
+                    let command = asked.access.as_ref().map(|ask| loomfox_core::approval::command::first_line(&ask.target)).unwrap_or_default();
+                    let open = crate::shell::pages::approval_detail::link_text("ch-held-open", t!("dm.held_open"))
+                        .on_click(cx.listener(move |this, _, _, cx| this.go(crate::shell::templates::companies::Page::Approval(n), cx)));
+                    let line = div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(10.0))
+                        .text_sm()
+                        .child(div().text_color(theme.muted_foreground).child(t!("dm.held_cmd", command = command).into_owned()))
+                        .child(probed(format!("{key}-held"), open))
+                        .into_any_element();
+                    return probed(key, chat::bot_row(face, name, line, theme));
+                }
                 // Its run's trace, once its agent has done something it records: the trace and
                 // "Working for 3m · step 3 of 4" with Stop, in place of the one live line.
                 let dispatch = company.home.dispatches.iter().find(|run| run.n == item.n);

@@ -398,7 +398,8 @@ pub(in crate::shell) fn kv_row(key: impl Into<gpui::SharedString>, value: impl I
 pub(in crate::shell) fn kv(rows: Vec<[AnyElement; 2]>) -> Div {
     let mut grid = div().flex().flex_col().gap(px(10.0)).text_size(px(13.0));
     for [key, value] in rows {
-        grid = grid.child(div().flex().items_center().gap(px(10.0)).child(div().w(px(96.0)).flex_none().child(key)).child(div().flex_1().min_w_0().child(value)));
+        // Top-aligned: a value that wraps (a long folder) keeps its label on its first line.
+        grid = grid.child(div().flex().items_start().gap(px(10.0)).child(div().w(px(96.0)).flex_none().child(key)).child(div().flex_1().min_w_0().child(value)));
     }
     grid
 }
@@ -1018,7 +1019,9 @@ impl Shell {
     /// An access request's facts: the folder, and what allowing means, one line each.
     fn approval_folder(&self, item: &Approval, theme: &Theme) -> Option<AnyElement> {
         if let Some(ask) = command_ask(item) {
-            return Some(self.approval_command(item, ask, theme));
+            // Nothing left to show of what it ran (an old request Loomfox kept nothing of): no
+            // empty "$" box, its title says it.
+            return (!ask.target.is_empty()).then(|| self.approval_command(item, ask, theme));
         }
         let ask = item.access.as_ref().filter(|_| item.kind == Kind::Access)?;
         let path = div()

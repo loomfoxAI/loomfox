@@ -582,7 +582,12 @@ pub(in crate::shell) fn needs(company: &CompanyView, now: u64) -> Vec<Need<'_>> 
         run.fox.as_deref().is_some_and(|fox| fox != loomfox_core::fox::GOD)
             && run.detail.as_deref().is_some_and(loomfox_core::usage::is_trust_detail)
     };
-    out.extend(company.home.runs.iter().filter(|run| run.needs_you && !trust_item(run)).map(Need::Question));
+    // A bot's session waiting on a command request is that request above, not a question.
+    let command_item = |run: &RunView| {
+        run.fox.as_deref().is_some_and(|fox| fox != loomfox_core::fox::GOD)
+            && run.detail.as_deref().is_some_and(loomfox_core::approval::command::is_waiting_detail)
+    };
+    out.extend(company.home.runs.iter().filter(|run| run.needs_you && !trust_item(run) && !command_item(run)).map(Need::Question));
     // A plain reply to a question you asked on an approval shows on that approval's row.
     out.extend(company.home.mail.iter().filter(|mail| !crate::shell::pages::reply_page::answers_question(company, mail)).map(Need::Mail));
     out.extend(company.home.conflicts.iter().map(Need::Memory));

@@ -322,7 +322,13 @@ impl Shell {
                         // "Mira needs your OK to work in #contribution", with what it waits on.
                         Kind::Access => match &approval.access {
                             // "Nadia wants to run git push origin task/2".
-                            Some(ask) if ask.kind == loomfox_core::approval::AccessKind::Command => approval.title.clone(),
+                            // The name is beside it already: "Mira · wants to run date -u".
+                            Some(ask) if ask.kind == loomfox_core::approval::AccessKind::Command && !ask.target.is_empty() => {
+                                t!("notify.wants_run", target = loomfox_core::approval::command::first_line(&ask.target)).into_owned()
+                            },
+                            Some(ask) if ask.kind == loomfox_core::approval::AccessKind::Command => {
+                                approval.title.strip_prefix(parts.who.as_str()).map(|rest| rest.trim_start().to_string()).unwrap_or_else(|| approval.title.clone())
+                            },
                             Some(ask) if ask.also.is_empty() => t!("notify.needs_ok_one", place = ask.place).into_owned(),
                             Some(ask) => t!("notify.needs_ok_many", place = ask.place).into_owned(),
                             None => approval.title.clone(),

@@ -2053,6 +2053,40 @@ mod tests {
     }
 
     #[test]
+    fn a_bots_session_waiting_on_a_command_request_isnt_a_second_item() {
+        let (root, _) = company();
+        let mut company = load(root.path());
+        let before = crate::shell::templates::companies::needs(&company, NOW * 2).len();
+        let state = loomfox_core::task_state::TaskState::NeedsYou { question: String::new(), since: NOW };
+        let session = loomfox_core::usage::Session { id: "s1".into(), agent: "claude".into(), file: "/nowhere/s1.jsonl".into(), ..Default::default() };
+        let run = |detail: String| crate::data::RunView {
+            file: session.file.clone(),
+            worktree: None,
+            fox: Some("theo".into()),
+            project: "app".into(),
+            task: None,
+            task_key: None,
+            agent: "claude".into(),
+            started: NOW,
+            last: NOW,
+            needs_you: true,
+            state: state.clone(),
+            reachable: true,
+            detail: Some(detail),
+            usd: 0.0,
+            status: None,
+            session: session.clone(),
+            open_jobs: Vec::new(),
+        };
+        // A question of its own is an item; waiting on its command request is not a second one.
+        company.home.runs = vec![run("Which port?".into())];
+        assert_eq!(crate::shell::templates::companies::needs(&company, NOW * 2).len(), before + 1);
+        company.home.runs = vec![run(loomfox_core::approval::command::waiting_detail("date -u"))];
+        let needs = crate::shell::templates::companies::needs(&company, NOW * 2);
+        assert_eq!(needs.len(), before, "the request is the item, not its session too");
+    }
+
+    #[test]
     fn a_start_step_and_a_held_message_read_in_plain_words() {
         let (root, _) = company();
         let company = load(root.path());

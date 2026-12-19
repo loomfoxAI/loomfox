@@ -329,9 +329,13 @@ pub fn run(args: &[String], stdin: impl Read) -> Result<HookOutput, String> {
                 None => format!("Allow {tool}?"),
             };
             let asked = SessionEvent::Status { status, detail: Some(detail) };
-            // A bot's run: the tab shows it needs you while the request waits in Needs you.
+            // A bot's run: the tab shows it needs you while the request waits in Needs you, as
+            // waiting on that request ("Waiting for your OK to run …"), never as a question of
+            // its own: the request is the one thing to answer.
             if loomfox_core::dispatch::by_session_file(Path::new(&session)).is_some_and(|(_, run)| run.worker.is_some() && run.ended.is_none()) {
-                session::append(Path::new(&session), asked.clone()).map_err(|error| format!("{session}: {error}"))?;
+                let what = loomfox_core::approval::command::target_of(tool, input);
+                let waiting = SessionEvent::Status { status, detail: Some(loomfox_core::approval::command::waiting_detail(&what)) };
+                session::append(Path::new(&session), waiting).map_err(|error| format!("{session}: {error}"))?;
                 if let Some(print) = bridge_permission(Path::new(&session), &payload, PERMISSION_WAIT, Duration::from_millis(500)) {
                     let _ = session::append(Path::new(&session), SessionEvent::Status { status: SessionStatus::Working, detail: Some("Answered in Needs you".into()) });
                     output.print = Some(print);

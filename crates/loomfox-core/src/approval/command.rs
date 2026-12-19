@@ -196,6 +196,60 @@ pub(crate) fn state_path(dir: &str, key: &str) -> Option<PathBuf> {
     crate::git::state_file(dir).map(|dir| dir.join(format!("{name}.json")))
 }
 
+/// What a bot's session says while a request of its waits in Needs you: "Waiting for your OK to
+/// run date -u". Not a question for you: the request is the item to answer ([`is_waiting_detail`]).
+pub const WAITING_PREFIX: &str = "Waiting for your OK to run ";
+
+/// The session detail for a request to run `target` ([`WAITING_PREFIX`]).
+pub fn waiting_detail(target: &str) -> String {
+    format!("{WAITING_PREFIX}{}", first_line(target))
+}
+
+/// Whether a session's detail says it waits on a command request ([`waiting_detail`]).
+pub fn is_waiting_detail(detail: &str) -> bool {
+    detail.starts_with(WAITING_PREFIX)
+}
+
+/// The command request bot `fox` waits on in Needs you, from `items` (the screens' approvals).
+pub fn waiting_for<'a>(items: impl IntoIterator<Item = &'a Approval>, fox: &str, now: u64) -> Option<&'a Approval> {
+    items.into_iter().filter(|item| is_command(item) && item.waiting(now) && item.requested_by == fox).min_by_key(|item| item.n)
+}
+
+/// What an answered, timed-out or let-go request showed, kept for its page only: no hash, so it
+/// never lets anything through ([`shown`]).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+struct ShownCopy {
+    company: String,
+    n: u32,
+    fox: String,
+    name: String,
+    agent: String,
+    tool: String,
+    target: String,
+    cwd: String,
+    #[serde(default)]
+    place: String,
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default)]
+    task: Option<String>,
+    #[serde(default)]
+    channel: Option<String>,
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    extra: String,
+}
+
+fn shown_file(company: &Path, n: u32) -> Option<PathBuf> {
+    state_path("command-shown", &format!("{}\0{n}", canonical(company)))
+}
+
+fn shown_copy(company: &Path, n: u32) -> Option<ShownCopy> {
+    let copy: ShownCopy = serde_json::from_str(&crate::read_regular(&shown_file(company, n)?)?).ok()?;
+    (copy.company == canonical(company) && copy.n == n).then_some(copy)
+}
+
 fn record_file(company: &Path, n: u32) -> Option<PathBuf> {
     state_path("command-requests", &format!("{}\0{n}", canonical(company)))
 }
@@ -315,7 +369,9 @@ pub fn is_command(item: &Approval) -> bool {
 /// `item` as the screens show it: for a command request, everything it says (what it asks, who,
 /// where, why, its hash) comes from its record ([`record`]), and nothing else the company
 /// folder holds (body, risks, files, questions, a plan) is shown. One with no record shows as a
-/// request Loomfox can't check, with no command and no hash, so it can only be denied.
+/// request Loomfox can't check, with no command and no hash, so it can only be denied. One
+/// already over (answered, timed out, let go) shows what it asked from the copy kept when its
+/// record went ([`forget`]), with no hash: it is never allowed from that.
 pub fn shown(company: &Path, mut item: Approval) -> Approval {
     if !is_command(&item) {
         // Only a command request carries a hash or a tool to answer with.
@@ -326,6 +382,7 @@ pub fn shown(company: &Path, mut item: Approval) -> Approval {
         return item;
     }
     let record = record(company, item.n);
+    let over = item.status != Status::Pending || expired(&item, time::now_secs());
     let expires = item.access.as_ref().and_then(|ask| ask.expires.clone());
     item.body = String::new();
     item.risks = String::new();
@@ -359,6 +416,30 @@ pub fn shown(company: &Path, mut item: Approval) -> Approval {
             ask.project = record.project;
             ask.task = record.task;
             ask.session = Some(record.session).filter(|session| !session.is_empty());
+        },
+        None if over => match shown_copy(company, item.n) {
+            Some(copy) => {
+                item.title = format!("{} wants to run {}", copy.name, first_line(&copy.target));
+                item.summary = copy.summary;
+                item.requested_by = copy.fox.clone();
+                item.project = copy.project.clone();
+                item.task = copy.task.clone();
+                item.channel = copy.channel;
+                ask.fox = copy.fox;
+                ask.agent = copy.agent;
+                ask.tool = copy.tool;
+                ask.target = copy.target;
+                ask.cwd = copy.cwd;
+                ask.place = copy.place;
+                ask.project = copy.project;
+                ask.task = copy.task;
+                ask.extra = copy.extra;
+            },
+            // Nothing kept: its own title, and no command to show.
+            None => {
+                item.summary = String::new();
+                ask.fox = item.requested_by.clone();
+            },
         },
         None => {
             item.title = "A command request Loomfox can't check".into();
@@ -443,6 +524,26 @@ pub fn private_decision(company: &Path, n: u32, session: &str, hash: &str) -> Op
 
 /// Request `n` is over (answered, timed out or let go): its record goes.
 pub fn forget(company: &Path, n: u32) {
+    // What it showed stays, for its page only.
+    if let (Some(record), Some(file)) = (record(company, n), shown_file(company, n)) {
+        let copy = ShownCopy {
+            company: record.company.clone(),
+            n,
+            extra: if record.tool == "Bash" { super::command_rules::extra_fields(&record.input) } else { String::new() },
+            fox: record.fox,
+            name: record.name,
+            agent: record.agent,
+            tool: record.tool,
+            target: record.target,
+            cwd: record.cwd,
+            place: record.place,
+            project: record.project,
+            task: record.task,
+            channel: record.channel,
+            summary: record.summary,
+        };
+        let _ = write_private(&file, &copy);
+    }
     if let Some(file) = record_file(company, n) {
         let _ = std::fs::remove_file(file);
     }
@@ -703,6 +804,51 @@ mod tests {
         let item = ask_command(&company, &date("uname -a", true, true)).unwrap();
         assert!(answer_command(&company, item.n, CommandAnswer::Always, &hash("date -u")).is_err());
         assert_eq!(rules(&company).len(), 1);
+    }
+
+    #[test]
+    fn an_answered_request_still_shows_what_it_asked_and_allows_nothing() {
+        let (_dir, company) = company();
+        let item = ask_command(&company, &ask()).unwrap();
+        answer_command(&company, item.n, CommandAnswer::Once, &h(PUSH)).unwrap();
+        forget(&company, item.n);
+        assert_eq!(record(&company, item.n), None);
+        let page = shown(&company, get(&company, item.n));
+        assert_eq!(page.title, format!("Nadia wants to run {PUSH}"));
+        let ask_shown = page.access.unwrap();
+        assert_eq!((ask_shown.target.as_str(), ask_shown.agent.as_str(), ask_shown.place.as_str(), ask_shown.cwd.as_str()), (PUSH, "Claude Code", "forge", "/work/forge"));
+        assert!(ask_shown.hash.is_empty() && !ask_shown.always, "the copy never authorizes");
+        // Timed out and let go: the same.
+        let late = ask_command(&company, &ask()).unwrap();
+        expire_command(&late, 9).unwrap();
+        forget(&company, late.n);
+        assert_eq!(shown(&company, get(&company, late.n)).access.unwrap().target, PUSH);
+        // A pending one whose record is gone is still one Loomfox can't check, copy or not.
+        let pending = ask_command(&company, &ask()).unwrap();
+        forget(&company, pending.n);
+        let page = shown(&company, get(&company, pending.n));
+        assert_eq!(page.title, "A command request Loomfox can't check");
+        assert!(answer_command(&company, pending.n, CommandAnswer::Once, &h(PUSH)).is_err());
+        // Over with nothing kept: its own title, no command.
+        let bare = ask_command(&company, &ask()).unwrap();
+        answer_command(&company, bare.n, CommandAnswer::Deny, "").unwrap();
+        std::fs::remove_file(record_file(&company, bare.n).unwrap()).unwrap();
+        let page = shown(&company, get(&company, bare.n));
+        assert_eq!((page.title.as_str(), page.access.unwrap().target.as_str()), (format!("Nadia wants to run {PUSH}").as_str(), ""));
+    }
+
+    #[test]
+    fn a_session_waiting_on_a_request_isnt_a_question() {
+        let detail = waiting_detail("date -u\nrm -rf ~");
+        assert_eq!(detail, "Waiting for your OK to run date -u…");
+        assert!(is_waiting_detail(&detail));
+        assert!(!is_waiting_detail("Allow Bash: date -u?"));
+        let (_dir, company) = company();
+        let item = shown(&company, ask_command(&company, &ask()).unwrap());
+        let items = [item.clone()];
+        assert_eq!(waiting_for(&items, "nadia", time::now_secs()).map(|item| item.n), Some(item.n));
+        assert!(waiting_for(&items, "mira", time::now_secs()).is_none());
+        assert!(waiting_for(&items, "nadia", time::now_secs() + WAIT_SECS + 5).is_none(), "timed out");
     }
 
     #[test]

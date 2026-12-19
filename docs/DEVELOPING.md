@@ -654,7 +654,12 @@ loomfox hook --session <file> --status needs_you [--detail <text>]
   (`dispatch::record_launch_bot`, not the run record in the company folder). The hook answers a
   covered call, in exactly the rule's folder, without filing it. Rules are listed in Settings ›
   Access with Remove; firing a bot drops its rules (`fire::revoke_all`) and Undo doesn't bring
-  them back. The bot's page has no list of them yet.
+  them back. The bot's page has no list of them yet. While a request waits, the bot's session
+  says `Waiting for your OK to run …` (`command::waiting_detail`), never a question: Needs you,
+  the bell and the toast list only the request, the task banner and the DM or channel line say
+  it waits for your OK with Open in Needs you, and a reply doesn't unblock it. Once a request is
+  answered, timed out or let go its record goes; a display copy (`command-shown`, no hash) keeps
+  its page showing the command, who and where, and never allows anything.
 - **Codex** starts as `codex -c 'notify=["<loomfox>","hook","--session","<file>","--codex"]'`.
   Codex runs that program with one JSON argument. Its only event, `agent-turn-complete`, maps to
   ready. Otherwise a running Codex tab shows working.

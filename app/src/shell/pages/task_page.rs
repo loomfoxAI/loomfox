@@ -325,6 +325,11 @@ pub(in crate::shell) enum LiveShown {
     Neither,
 }
 
+/// Whether a bot's run waits on a command request in Needs you, not on a question of its own.
+pub(in crate::shell) fn waits_on_command(run: &crate::data::RunView) -> bool {
+    run.needs_you && run.detail.as_deref().is_some_and(loomfox_core::approval::command::is_waiting_detail)
+}
+
 pub(in crate::shell) fn live_shown(state: &TaskState) -> LiveShown {
     match state {
         TaskState::NeedsYou { .. } => LiveShown::Question,
@@ -1290,7 +1295,8 @@ impl Shell {
         let waits = row.and_then(|(_, info)| crate::shell::organisms::home_work::waits_on(company, info, run));
         // A reply answers its session's question, or ends a wait marked on you: not a wait on
         // another task or bot.
-        let on_you = run.is_some_and(|run| run.needs_you)
+        // A run waiting on a command request isn't answered by a reply: the request is.
+        let on_you = run.is_some_and(|run| run.needs_you && !waits_on_command(run))
             || task.blocked.as_ref().is_some_and(|blocked| loomfox_core::task_state::by_you(&blocked.by));
         let state = shown_state(company, row, task.status, now);
         let name_of = |id: &str| -> String {
@@ -1485,6 +1491,37 @@ impl Shell {
                     .unwrap_or_else(|| t!("task.waiting_answer", worker = worker).into_owned()),
             };
             let answer = run.clone();
+            // A command request, not a question: answered in Needs you, never in its terminal.
+            if waits_on_command(run) {
+                let fox = task.fox.clone().unwrap_or_default();
+                let n = loomfox_core::approval::command::waiting_for(&company.home.approvals, &fox, now).map(|item| item.n);
+                let what = run.detail.as_deref().and_then(|detail| detail.strip_prefix(loomfox_core::approval::command::WAITING_PREFIX)).unwrap_or_default().to_string();
+                return banner_line(div())
+                    .px_4()
+                    .py(px(10.0))
+                    .rounded(px(12.0))
+                    .border_1()
+                    .border_color(gpui::rgb(0x4a2a26))
+                    .bg(gpui::rgb(0x1d1311))
+                    .child(crate::shell::glyph_mark(Glyph::of(&run.state), 14.0, "tp-asking", theme, cx))
+                    .child(banner_words(
+                        div()
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child(t!("task.cmd_waiting_title")))
+                            .child(div().text_sm().text_color(theme.muted_foreground).child(t!("task.cmd_waiting", worker = worker, command = what).into_owned())),
+                    ))
+                    .child(probed(
+                        "tp-answer",
+                        crate::shell::pages::onboarding::pill_button(
+                            "tp-answer",
+                            t!("dm.held_open").into(),
+                            false,
+                            cx.listener(move |this, _, _, cx| match n {
+                                Some(n) => this.go(crate::shell::templates::companies::Page::Approval(n), cx),
+                                None => this.go(crate::shell::templates::companies::Page::Inbox, cx),
+                            }),
+                        ),
+                    ));
+            }
             banner_line(div())
                 .px_4()
                 .py(px(10.0))
@@ -2033,6 +2070,14 @@ impl Shell {
             Some(fox)
                 if company.home.runs.iter().any(|run| {
                     run.fox.as_deref() == Some(fox.id.as_str()) && run.task_key.as_deref() == Some(task.key.as_str()) && run.reachable && matches!(run.state, TaskState::Working { .. })
+                }) =>
+            {
+                Reaches::AtTurnEnd
+            },
+            // Its run waits on a command request mid-turn: it reads the message when that turn ends.
+            Some(fox)
+                if company.home.runs.iter().any(|run| {
+                    run.fox.as_deref() == Some(fox.id.as_str()) && run.task_key.as_deref() == Some(task.key.as_str()) && run.reachable && waits_on_command(run)
                 }) =>
             {
                 Reaches::AtTurnEnd
