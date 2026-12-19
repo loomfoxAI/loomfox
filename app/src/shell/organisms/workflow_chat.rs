@@ -87,6 +87,8 @@ pub(in crate::shell) struct DirectUi {
     pub company: std::path::PathBuf,
     /// Chat-card starts under way (company and task id): another press waits for them.
     pub starting: std::collections::HashSet<String>,
+    /// Your message shown is being written down: the bot is asked once it is.
+    pub saying: bool,
 }
 
 impl DirectUi {
@@ -144,6 +146,7 @@ impl DirectUi {
             left: None,
             company: std::path::PathBuf::new(),
             starting: Default::default(),
+            saying: false,
         }
     }
 }
@@ -292,9 +295,10 @@ impl Shell {
     }
 
     /// Writes `text` down as your message, with `held` files saved in the conversation's folder
-    /// (the bot's prompt names them), and asks the lead; false when it wasn't sent.
+    /// (the bot's prompt names them), and asks the lead: shown at once, written off the UI
+    /// thread. False when it wasn't taken (a message not written goes back in the box).
     pub(in crate::shell) fn direct_say(&mut self, text: String, held: &[std::path::PathBuf], window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.direct.busy.is_some() || !self.direct_here() {
+        if self.direct.busy.is_some() || self.direct.saying || !self.direct_here() {
             return false;
         }
         let Some(company) = self.current_company() else { return false };
@@ -313,23 +317,62 @@ impl Shell {
             }
         }
         let Some(company) = self.current_company() else { return false };
-        let folder = workflow_chat::files_dir(&company.path, &self.direct.fox);
-        let saved = crate::shell::molecules::attachments::attach_into(&folder, held).map(|names| names.into_iter().map(|name| folder.join(name)).collect::<Vec<_>>());
-        let said = saved.and_then(|saved| workflow_chat::say(&company.path, &self.direct.fox, &text, &saved));
-        match said {
-            Ok(turn) => {
-                self.direct.turns.push(turn);
-                self.direct.tasked = None;
-                self.direct.scroll.yours();
-                self.direct_ask(window, cx);
-                true
-            },
+        let (path, fox) = (company.path.clone(), self.direct.fox.clone());
+        let mine = match workflow_chat::yours(&text, held) {
+            Ok(turn) => turn,
             Err(error) => {
                 self.direct.error = Some(error);
                 cx.notify();
-                false
+                return false;
             },
-        }
+        };
+        // Your message is in the conversation at once, drawn with this frame; it is written
+        // down (its files copied in) off the UI thread, and the bot asked once it is.
+        self.direct.turns.push(mine.clone());
+        self.direct.tasked = None;
+        self.direct.saying = true;
+        self.direct.scroll.yours();
+        cx.notify();
+        let (held, folder) = (held.to_vec(), workflow_chat::files_dir(&path, &fox));
+        let (keep_path, keep_fox, ts) = (path.clone(), fox.clone(), mine.ts.clone());
+        let job = cx.background_spawn(async move {
+            let saved = crate::shell::molecules::attachments::attach_into(&folder, &held)?;
+            let turn = Turn { files: saved.into_iter().map(|name| folder.join(name)).collect(), ..mine };
+            workflow_chat::keep(&keep_path, &keep_fox, &turn)?;
+            Ok::<_, String>(turn)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let kept = job.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.direct.saying = false;
+                // The conversation shown may be another by now: nothing is asked there.
+                let here = this.direct.fox == fox && this.direct.company == path;
+                let at = if here { this.direct.turns.iter().rposition(|turn| turn.yours() && turn.ts == ts) } else { None };
+                match (kept, at) {
+                    (Ok(turn), Some(at)) => {
+                        this.direct.turns[at] = turn;
+                        this.direct_ask(window, cx);
+                    },
+                    (Ok(_), None) => {},
+                    (Err(error), at) => {
+                        // Not sent: it leaves the conversation and goes back in the box.
+                        if let Some(at) = at {
+                            let turn = this.direct.turns.remove(at);
+                            if this.direct.input.text.read(cx).text().is_empty() {
+                                this.direct.input.text.update(cx, |input, cx| input.set_text(turn.text.clone(), window, cx));
+                                this.direct.input.files = turn.files.clone();
+                            }
+                        }
+                        if here {
+                            this.direct.error = Some(error);
+                        }
+                    },
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        true
     }
 
     /// Holds files in the DM's box, each once.
@@ -493,9 +536,9 @@ impl Shell {
             return;
         };
         // The bot works with its own tools, in its own run: the same gates (paused, budget,
-        // hired, folder trust) and launch as a channel wake.
-        let actions = loomfox_core::chat_actions::section_for(&path, &fox);
-        let prompt = workflow_chat::work_prompt(&name, &who, &self.direct.turns, &actions);
+        // hired, folder trust) and launch as a channel wake. Its prompt is made off the UI
+        // thread (the actions it may take read the company).
+        let (turns, prompt_who) = (self.direct.turns.clone(), who.clone());
         // Your message the answer is to, kept here: its actions are checked against it ("start
         // it"), never against what a run could write into the conversation.
         let asked = workflow_chat::last_asked(&self.direct.turns);
@@ -510,6 +553,8 @@ impl Shell {
         let (launch_path, launch_fox) = (path.clone(), fox.clone());
         let job = cx.background_executor().spawn(async move {
             let open = loomfox_core::Company::open(&launch_path).ok_or_else(|| t!("chat.gone").into_owned())?;
+            let actions = loomfox_core::chat_actions::section_for(&launch_path, &launch_fox);
+            let prompt = workflow_chat::work_prompt(&name, &prompt_who, &turns, &actions);
             let host = crate::host::shared().ok_or_else(|| t!("co.no_host").into_owned())?;
             let globe = loomfox_core::worker::globe_of(&open.path).unwrap_or_default();
             let claude_json = loomfox_core::folder_trust::user_claude_json().unwrap_or_default();
@@ -1369,5 +1414,48 @@ mod tests {
         let line = loomfox_core::hire::signed_out_line("codex");
         assert_eq!(super::dm_error("Mira", &line), "Codex isn't signed in. Run `codex login` in Terminal, then Try again.");
         assert_eq!(super::dm_error("Mira", "codex took longer than 600s. Try again."), "Mira couldn't answer that: codex took longer than 600s. Try again.");
+    }
+
+    /// Enter in a DM, on the real Shell: your message is in the conversation, and the box
+    /// empty, before it is written down; written once the job runs.
+    mod send {
+        use super::super::*;
+        use gpui::TestAppContext;
+
+        #[gpui::test]
+        fn your_message_shows_before_it_is_written(cx: &mut TestAppContext) {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("loomfox");
+            let company = root.join("globes/demo/companies/opn");
+            std::fs::create_dir_all(&company).unwrap();
+            std::fs::write(root.join("globes/demo/globe.toml"), "name = \"demo\"\n").unwrap();
+            std::fs::write(company.join("company.toml"), "name = \"Opensource\"\nprefix = \"OPN\"\n").unwrap();
+            for (id, name, boss) in [("nadia", "Nadia", "GOD"), ("reed", "Reed", "nadia")] {
+                std::fs::create_dir_all(company.join(format!("foxes/{id}/memories"))).unwrap();
+                std::fs::write(company.join(format!("foxes/{id}/fox.toml")), format!("name = \"{name}\"\nrole = \"\"\nreports_to = \"{boss}\"\nmodel = \"\"\n")).unwrap();
+            }
+            cx.update(crate::tokens::theme::init);
+            let (shell, cx) = cx.add_window_view(move |window, cx| Shell::new(Some(root), "Menlo".into(), window, cx));
+            shell.update_in(cx, |shell, window, cx| {
+                shell.set_mode(crate::shell::COMPANIES_MODE, window, cx);
+                shell.open_direct("reed".into(), cx);
+            });
+            cx.run_until_parked();
+            shell.update_in(cx, |shell, window, cx| {
+                shell.direct.input.text.update(cx, |input, cx| input.prefill("Morning, Reed", cx));
+                shell.direct_send(window, cx);
+            });
+            // Before any job ran: shown, the box empty, nothing written yet.
+            let shown = |shell: &gpui::Entity<Shell>, cx: &mut gpui::VisualTestContext| {
+                shell.read_with(cx, |shell, _| shell.direct.turns.iter().filter(|turn| turn.yours()).map(|turn| turn.text.clone()).collect::<Vec<_>>())
+            };
+            assert_eq!(shown(&shell, cx), ["Morning, Reed"]);
+            assert_eq!(shell.read_with(cx, |shell, cx| shell.direct.input.text.read(cx).text().to_string()), "");
+            assert!(workflow_chat::turns(&company, "reed").is_empty(), "written off the UI thread");
+            cx.run_until_parked();
+            let kept: Vec<String> = workflow_chat::turns(&company, "reed").into_iter().filter(|turn| turn.yours()).map(|turn| turn.text).collect();
+            assert_eq!(kept, ["Morning, Reed"], "written once");
+            assert_eq!(shown(&shell, cx), ["Morning, Reed"], "and still shown once");
+        }
     }
 }
