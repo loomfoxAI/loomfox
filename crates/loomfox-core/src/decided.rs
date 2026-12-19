@@ -69,10 +69,8 @@ pub struct Wake {
     pub prompt: String,
     pub channel: Option<String>,
     pub goal: Option<u32>,
-    /// The task it is woken about (the run works in its folder and is one of its sessions).
-    /// Started, or To do: only your message in a To do task's chat wakes it about one, and the
-    /// task is started (Doing, its folder made) once the bot may run, so the turn is the task's
-    /// run. Waking never moves a task otherwise.
+    /// The task it is woken about, started (the run works in its folder and is one of its
+    /// sessions). Waking never moves the task.
     pub task: Option<Task>,
     /// The agent conversation to go on with (its resume flag), when the bot's last session on the
     /// task has ended: it picks up where it stopped instead of starting cold.
@@ -340,6 +338,9 @@ fn own_live_run(company: &Company, task: &Task, fox: &str, pick: Option<&Session
     crate::dispatch::list(company).into_iter().filter(|run| of_task(run) && picked(run) && orchestrate::is_live(run, live)).map(|run| run.n).max()
 }
 
+/// Why your message in a To do task's chat woke nobody: the task starts only with Start.
+pub const TODO_WAITS: &str = "the task is To do. Press Start and its run gets your message";
+
 fn message_in_task(company: &Company, project: &Project, task: &Task, text: &str, files: &[std::path::PathBuf], live: Live, pick: Option<&SessionPick>) -> Result<Reach, String> {
     let text = text.trim();
     task::post(project, task, GOD, text)?;
@@ -390,6 +391,12 @@ fn message_in_task(company: &Company, project: &Project, task: &Task, text: &str
         task: Some(id.clone()),
         interrupt: false,
     })?;
+    // A To do task isn't started by a message: nothing runs outside it, and nothing starts that
+    // you didn't press Start on. Its first run (Start) has the message in its mail.
+    if task.status == TaskStatus::Todo {
+        out.why = Some(TODO_WAITS.into());
+        return Ok(out);
+    }
     let resume = match pick {
         // The picked session's own conversation (checked to be a plain token above).
         Some(pick) => pick.conversation.clone(),
@@ -401,9 +408,7 @@ fn message_in_task(company: &Company, project: &Project, task: &Task, text: &str
         prompt: format!("{body}\n\nThe same message is in your mail."),
         channel: None,
         goal: task.goal,
-        // A To do task's chat runs in the task too: started when its run starts, never in the
-        // project's own folder beside it.
-        task: (task.started() || task.status == TaskStatus::Todo).then(|| task.clone()),
+        task: task.started().then(|| task.clone()),
         resume,
     });
     Ok(out)

@@ -386,6 +386,8 @@ enum Reaches {
     AtTurnEnd,
     /// The bot is paused: nothing starts until it is resumed.
     Paused,
+    /// The task is To do: nothing starts until you press Start; its run gets the message.
+    AtStart,
 }
 
 /// The line beside the reply's recipient: what sending does, truthfully.
@@ -397,6 +399,7 @@ fn reply_hint(on_you: bool, reassigning: bool, to: Option<&str>, reaches: Reache
             Reaches::Wakes => t!("task.is_woken", name = name).into_owned(),
             Reaches::AtTurnEnd => t!("task.reads_turn_end", name = name).into_owned(),
             Reaches::Paused => t!("task.is_paused", name = name).into_owned(),
+            Reaches::AtStart => t!("task.gets_at_start", name = name).into_owned(),
         },
         (false, false, None) => t!("task.nobody_has").into_owned(),
     }
@@ -2024,6 +2027,8 @@ impl Shell {
         let reassigning = to.is_some() && to != task.fox;
         let reaches = match to_fox {
             Some(fox) if fox.paused_reason.is_some() => Reaches::Paused,
+            // A To do task's message starts nothing ([`loomfox_core::decided::TODO_WAITS`]).
+            Some(_) if task.status == TaskStatus::Todo => Reaches::AtStart,
             // Only this task's own run takes the message (never the bot's other sessions).
             Some(fox)
                 if company.home.runs.iter().any(|run| {
@@ -4797,6 +4802,7 @@ mod tests {
         assert_eq!(reply_placeholder(Some("Nadia"), "OPN-2", true), "Ask Nadia for changes…");
         assert_eq!(reply_placeholder(None, "OPN-2", true), "Reply, or @mention someone");
         assert_eq!(reply_hint(false, false, Some("Nadia"), Reaches::Wakes), "Nadia is woken to answer");
+        assert_eq!(reply_hint(false, false, Some("Nadia"), Reaches::AtStart), "Nadia gets it when you press Start");
         assert_eq!(reply_hint(false, false, Some("Nadia"), Reaches::AtTurnEnd), "Nadia reads it when this turn ends");
         assert_eq!(reply_hint(false, false, Some("Nadia"), Reaches::Paused), "Nadia is paused; resume to deliver");
         assert_eq!(reply_hint(true, false, Some("Sam"), Reaches::Wakes), "Sending a reply unblocks the task");
