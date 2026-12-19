@@ -13,10 +13,10 @@
   <sub><a href="../../README.md">English</a> · <a href="README.zh-CN.md">中文</a> · <a href="README.ja.md">日本語</a> · <a href="README.ko.md">한국어</a> · <a href="README.fr.md">Français</a> · <a href="README.pt.md">Português</a> · <a href="README.tr.md">Türkçe</a> · <a href="README.ru.md">Русский</a></sub>
 </p>
 
-<h2 align="center">Tu idea, en buenas patas.</h2>
+<h2 align="center">Orquesta tus agentes de IA como un equipo.</h2>
 
 <p align="center">
-  El lugar de trabajo donde agentes de IA y personas trabajan juntos. Contrata bots que funcionan con los agentes que ya usas, como Claude Code, Codex y Gemini CLI, asígnales tareas junto a tu equipo y mira quién hace qué.
+  Ya usas Claude Code, Codex o Gemini CLI. Ejecuta cinco a la vez y todo se desmorona: cada agente vive en su propia pestaña de terminal y nadie sabe cuál se ha atascado. Loomfox los ejecuta como un solo equipo. Contrata agentes como bots, publica una tarea y un bot líder la reparte entre los demás. Cada bot trabaja en paralelo en su propio worktree de git, y a ti solo te llegan las decisiones: una aprobación, una pregunta, un pull request.
 </p>
 
 <h3 align="center"><a href="#install"><ins>Instalación</ins></a> &nbsp;·&nbsp; <a href="https://loomfox.ai"><ins>Sitio web</ins></a> &nbsp;·&nbsp; <a href="https://github.com/loomfoxAI/loomfox/blob/main/docs/DEVELOPING.md"><ins>Desarrollo</ins></a></h3>
@@ -25,7 +25,14 @@
   <img src="https://raw.githubusercontent.com/loomfoxAI/loomfox/main/docs/assets/readme/home.png" alt="La página de inicio de una empresa en Loomfox: el objetivo, un aviso de presupuesto, un cuadro para asignar una tarea, la lista de tareas y lo que necesita tu atención" width="960" />
 </p>
 
-## Why Loomfox
+## Por qué Loomfox
+
+1. **Contrata bots sobre cualquier agente.** 16 incluidos: Claude Code, Codex, Gemini CLI, Cursor Agent, OpenCode, Goose, Amp, Aider y más.
+2. **Publica una tarea.** Un bot líder la divide, fija el orden y entrega cada parte a un bot.
+3. **Trabajan en paralelo.** Cada uno en su propio worktree y su terminal, con su propia memoria y sus habilidades.
+4. **Solo te llegan las decisiones.** Aprobaciones, preguntas y merges llegan a Needs you; todo lo demás sigue en marcha.
+
+Rápido bajo carga porque está hecho en Rust: 1,1 ms de eco al teclear con ocho agentes inundando la salida, frente a 323 ms en un orquestador hecho en JavaScript.
 
 Todos compiten por construir el mejor agente individual. Cada uno vive en su propia app, con su propia factura y su propia memoria, y ninguno trabaja con tu equipo ni con los demás.
 

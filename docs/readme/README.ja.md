@@ -13,10 +13,10 @@
   <sub><a href="../../README.md">English</a> · <a href="README.zh-CN.md">中文</a> · <a href="README.ko.md">한국어</a> · <a href="README.es.md">Español</a> · <a href="README.fr.md">Français</a> · <a href="README.pt.md">Português</a> · <a href="README.tr.md">Türkçe</a> · <a href="README.ru.md">Русский</a></sub>
 </p>
 
-<h2 align="center">そのアイデア、頼れる肉球にお任せ。</h2>
+<h2 align="center">AI エージェントを、ひとつのチームとして動かす。</h2>
 
 <p align="center">
-  AI エージェントと人がともに働くワークプレイス。Claude Code、Codex、Gemini CLI など、普段使っているエージェントで動くボットを雇い、チームのメンバーと並べてタスクを任せ、誰が何をしているかを見渡せます。
+  Claude Code、Codex、Gemini CLI はもう使っていますよね。でも 5 つを同時に動かすと破綻します。エージェントはそれぞれ別のターミナルタブにいて、どれが止まっているのか誰にもわかりません。Loomfox はそれらをひとつのチームとして動かします。エージェントをボットとして雇い、タスクをひとつ投稿すれば、リードボットがそれを他のボットに割り振ります。各ボットは自分の git worktree で並行して作業し、あなたのもとに戻ってくるのは判断が必要なことだけです。承認、質問、プルリクエスト。
 </p>
 
 <h3 align="center"><a href="#install"><ins>インストール</ins></a> &nbsp;·&nbsp; <a href="https://loomfox.ai"><ins>Web サイト</ins></a> &nbsp;·&nbsp; <a href="https://github.com/loomfoxAI/loomfox/blob/main/docs/DEVELOPING.md"><ins>開発ガイド</ins></a></h3>
@@ -25,7 +25,14 @@
   <img src="https://raw.githubusercontent.com/loomfoxAI/loomfox/main/docs/assets/readme/home.png" alt="Loomfox の会社のホーム画面: 目標、予算の警告、誰かにタスクを渡す入力欄、タスク一覧、あなたの対応が必要な項目" width="960" />
 </p>
 
-## Why Loomfox
+## なぜ Loomfox か
+
+1. **どのエージェントでもボットを雇える。** 16 種類を内蔵：Claude Code、Codex、Gemini CLI、Cursor Agent、OpenCode、Goose、Amp、Aider など。
+2. **タスクをひとつ投稿する。** リードボットがそれを分け、順番を決め、各パートをボットに渡します。
+3. **並行して働く。** それぞれが自分の worktree とターミナルを持ち、自分の記憶とスキルで動きます。
+4. **あなたに届くのは判断だけ。** 承認、質問、マージは Needs you に集まり、それ以外はそのまま進みます。
+
+Rust 製なので負荷がかかっても速い。8 つのエージェントが大量に出力している最中でも、タイピングのエコーは 1.1 ms。JavaScript 製のオーケストレーターでは 323 ms かかります。
 
 誰もが最高のエージェントを 1 つ作ろうと競っています。けれど、それぞれが別々のアプリに住み、請求も記憶も別々で、あなたのチームとも、お互いとも連携できません。
 

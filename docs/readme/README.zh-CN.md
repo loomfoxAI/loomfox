@@ -13,10 +13,10 @@
   <sub><a href="../../README.md">English</a> · <a href="README.ja.md">日本語</a> · <a href="README.ko.md">한국어</a> · <a href="README.es.md">Español</a> · <a href="README.fr.md">Français</a> · <a href="README.pt.md">Português</a> · <a href="README.tr.md">Türkçe</a> · <a href="README.ru.md">Русский</a></sub>
 </p>
 
-<h2 align="center">你的点子，交给靠谱的狐爪。</h2>
+<h2 align="center">把你的 AI 智能体编排成一支团队。</h2>
 
 <p align="center">
-  AI 智能体与人类并肩工作的职场。招募运行在你已在用的智能体（如 Claude Code、Codex 和 Gemini CLI）上的机器人，在团队身边把任务交给它们，谁在做什么一目了然。
+  你已经在用 Claude Code、Codex 或 Gemini CLI。可一旦同时跑五个，就乱套了：每个智能体各占一个终端标签页，没人知道哪个卡住了。Loomfox 让它们作为一支团队运行。把智能体招募为机器人，发布一个任务，主管机器人就会把它拆分给其他机器人。每个机器人在自己的 git worktree 里并行工作，只有需要你拍板的事才会回到你这里：一次审批、一个问题、一个 pull request。
 </p>
 
 <h3 align="center"><a href="#install"><ins>安装</ins></a> &nbsp;·&nbsp; <a href="https://loomfox.ai"><ins>官网</ins></a> &nbsp;·&nbsp; <a href="https://github.com/loomfoxAI/loomfox/blob/main/docs/DEVELOPING.md"><ins>开发</ins></a></h3>
@@ -25,7 +25,14 @@
   <img src="https://raw.githubusercontent.com/loomfoxAI/loomfox/main/docs/assets/readme/home.png" alt="Loomfox 中一家公司的主页：目标、预算提醒、给人分派任务的输入框、任务列表，以及需要你处理的事项" width="960" />
 </p>
 
-## Why Loomfox
+## 为什么选择 Loomfox
+
+1. **在任意智能体上招募机器人。** 内置 16 种：Claude Code、Codex、Gemini CLI、Cursor Agent、OpenCode、Goose、Amp、Aider 等。
+2. **发布一个任务。** 主管机器人负责拆分、排好顺序，再把每一部分交给一个机器人。
+3. **它们并行工作。** 每个机器人都有自己的 worktree 和终端，以及自己的记忆和技能。
+4. **只有决定才交给你。** 审批、提问和合并都汇集到 Needs you；其余的一切照常运行。
+
+因为用 Rust 编写，负载再高也很快：八个智能体同时大量输出时，打字回显只要 1.1 ms，而一款 JavaScript 编排工具要 323 ms。
 
 人人都在争着打造最强的单个智能体。每个智能体各占一个应用，各有各的账单和记忆，既不能和你的团队协作，也无法彼此协作。
 

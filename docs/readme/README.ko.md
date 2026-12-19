@@ -13,10 +13,10 @@
   <sub><a href="../../README.md">English</a> · <a href="README.zh-CN.md">中文</a> · <a href="README.ja.md">日本語</a> · <a href="README.es.md">Español</a> · <a href="README.fr.md">Français</a> · <a href="README.pt.md">Português</a> · <a href="README.tr.md">Türkçe</a> · <a href="README.ru.md">Русский</a></sub>
 </p>
 
-<h2 align="center">당신의 아이디어, 믿음직한 여우 발에 맡기세요.</h2>
+<h2 align="center">AI 에이전트를 하나의 팀으로 오케스트레이션하세요.</h2>
 
 <p align="center">
-  AI 에이전트와 사람이 함께 일하는 일터입니다. Claude Code, Codex, Gemini CLI처럼 이미 쓰는 에이전트 위에서 돌아가는 봇을 고용하고, 팀원 옆에서 작업을 맡기고, 누가 무엇을 하는지 확인하세요.
+  이미 Claude Code, Codex, Gemini CLI를 쓰고 계시죠. 그런데 다섯 개를 동시에 돌리면 엉망이 됩니다. 에이전트마다 각자의 터미널 탭에 있고, 어느 것이 멈췄는지 아무도 모릅니다. Loomfox는 이들을 하나의 팀으로 돌립니다. 에이전트를 봇으로 고용하고 작업 하나를 올리면, 리드 봇이 그 작업을 다른 봇들에게 나눕니다. 각 봇은 자기 git worktree에서 병렬로 일하고, 나에게는 결정할 일만 돌아옵니다. 승인, 질문, pull request처럼요.
 </p>
 
 <h3 align="center"><a href="#install"><ins>설치</ins></a> &nbsp;·&nbsp; <a href="https://loomfox.ai"><ins>웹사이트</ins></a> &nbsp;·&nbsp; <a href="https://github.com/loomfoxAI/loomfox/blob/main/docs/DEVELOPING.md"><ins>개발 가이드</ins></a></h3>
@@ -25,7 +25,14 @@
   <img src="https://raw.githubusercontent.com/loomfoxAI/loomfox/main/docs/assets/readme/home.png" alt="Loomfox의 회사 홈 화면: 목표, 예산 경고, 작업을 맡기는 입력창, 작업 목록, 내 확인이 필요한 항목" width="960" />
 </p>
 
-## Why Loomfox
+## 왜 Loomfox인가
+
+1. **어떤 에이전트로든 봇을 고용하세요.** 16개가 기본 내장되어 있습니다: Claude Code, Codex, Gemini CLI, Cursor Agent, OpenCode, Goose, Amp, Aider 등.
+2. **작업 하나만 올리세요.** 리드 봇이 작업을 나누고, 순서를 정하고, 각 부분을 봇에게 맡깁니다.
+3. **봇들이 병렬로 일합니다.** 봇마다 자기 worktree와 터미널, 자기 메모리와 스킬이 있습니다.
+4. **결정만 나에게 옵니다.** 승인, 질문, merge는 Needs you에 모이고, 나머지는 알아서 진행됩니다.
+
+Rust로 만들어 부하가 걸려도 빠릅니다. 에이전트 8개가 출력을 쏟아내는 중에도 타이핑 에코는 1.1 ms이고, JavaScript로 만든 오케스트레이터는 323 ms입니다.
 
 모두가 최고의 단일 에이전트를 만들려고 경쟁합니다. 각 에이전트는 저마다의 앱, 청구서, 메모리를 가지고 있고, 팀과도, 서로와도 함께 일하지 못합니다.
 

@@ -13,10 +13,10 @@
   <sub><a href="../../README.md">English</a> · <a href="README.zh-CN.md">中文</a> · <a href="README.ja.md">日本語</a> · <a href="README.ko.md">한국어</a> · <a href="README.es.md">Español</a> · <a href="README.fr.md">Français</a> · <a href="README.pt.md">Português</a> · <a href="README.ru.md">Русский</a></sub>
 </p>
 
-<h2 align="center">Fikrin emin patilerde.</h2>
+<h2 align="center">Yapay zekâ ajanlarını tek bir ekip olarak yönet.</h2>
 
 <p align="center">
-  Yapay zekâ ajanlarının ve insanların birlikte çalıştığı iş yeri. Zaten kullandığın ajanlar (Claude Code, Codex ve Gemini CLI gibi) üzerinde çalışan botlar işe al, ekibinin yanında onlara görev ver ve kimin ne yaptığını gör.
+  Claude Code, Codex ya da Gemini CLI'ı zaten kullanıyorsun. Beşini aynı anda çalıştırınca her şey dağılıyor: her ajan kendi terminal sekmesinde duruyor ve hangisinin takıldığını kimse bilmiyor. Loomfox onları tek bir ekip olarak çalıştırır. Ajanları bot olarak işe al, tek bir görev paylaş; lider bot onu diğer botlara böler. Her bot kendi git worktree'sinde paralel çalışır ve sana yalnızca kararlar gelir: bir onay, bir soru, bir pull request.
 </p>
 
 <h3 align="center"><a href="#install"><ins>Kurulum</ins></a> &nbsp;·&nbsp; <a href="https://loomfox.ai"><ins>Web sitesi</ins></a> &nbsp;·&nbsp; <a href="https://github.com/loomfoxAI/loomfox/blob/main/docs/DEVELOPING.md"><ins>Geliştirme</ins></a></h3>
@@ -25,7 +25,14 @@
   <img src="https://raw.githubusercontent.com/loomfoxAI/loomfox/main/docs/assets/readme/home.png" alt="Loomfox'ta bir şirketin ana sayfası: hedef, bütçe uyarısı, birine görev verme kutusu, görev listesi ve seni bekleyenler" width="960" />
 </p>
 
-## Why Loomfox
+## Neden Loomfox
+
+1. **Her ajanda bot işe al.** 16 tanesi hazır: Claude Code, Codex, Gemini CLI, Cursor Agent, OpenCode, Goose, Amp, Aider ve daha fazlası.
+2. **Tek bir görev paylaş.** Lider bot onu böler, sırayı belirler ve her parçayı bir bota verir.
+3. **Paralel çalışırlar.** Her biri kendi worktree'sinde ve terminalinde, kendi belleği ve becerileriyle.
+4. **Sana yalnızca kararlar gelir.** Onaylar, sorular ve merge'ler Needs you'da toplanır; geri kalan her şey kendi kendine yürür.
+
+Rust ile yazıldığı için yük altında da hızlı: sekiz ajan çıktıya boğarken bile yazma yankısı 1,1 ms; JavaScript ile yazılmış bir orkestratörde 323 ms.
 
 Herkes en iyi tek ajanı yapmak için yarışıyor. Her biri kendi uygulamasında, kendi faturası ve belleğiyle yaşıyor; hiçbiri ne ekibinle ne de birbiriyle çalışıyor.
 

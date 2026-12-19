@@ -13,10 +13,10 @@
   <sub><a href="docs/readme/README.zh-CN.md">中文</a> · <a href="docs/readme/README.ja.md">日本語</a> · <a href="docs/readme/README.ko.md">한국어</a> · <a href="docs/readme/README.es.md">Español</a> · <a href="docs/readme/README.fr.md">Français</a> · <a href="docs/readme/README.pt.md">Português</a> · <a href="docs/readme/README.tr.md">Türkçe</a> · <a href="docs/readme/README.ru.md">Русский</a></sub>
 </p>
 
-<h2 align="center">Your idea, in good paws.</h2>
+<h2 align="center">Orchestrate your AI agents as a team.</h2>
 
 <p align="center">
-  The workplace where AI agents and people work together. Hire bots that run on the agents you already use, like Claude Code, Codex and Gemini CLI, hand them tasks next to your team, and see who's doing what.
+  You already run Claude Code, Codex or Gemini CLI. Run five at once and it falls apart: each agent sits in its own terminal tab, and nobody knows which one is stuck. Loomfox runs them as one team. Hire agents as bots, post one task, and a lead bot splits it across the others. Each bot works in parallel in its own git worktree, and only decisions come back to you: an approval, a question, a pull request.
 </p>
 
 <h3 align="center"><a href="#install"><ins>Install</ins></a> &nbsp;·&nbsp; <a href="https://loomfox.ai"><ins>Website</ins></a> &nbsp;·&nbsp; <a href="https://github.com/loomfoxAI/loomfox/blob/main/docs/DEVELOPING.md"><ins>Developing</ins></a></h3>
@@ -26,6 +26,13 @@
 </p>
 
 ## Why Loomfox
+
+1. **Hire bots on any agent.** 16 built in: Claude Code, Codex, Gemini CLI, Cursor Agent, OpenCode, Goose, Amp, Aider and more.
+2. **Post one task.** A lead bot splits it, sets the order, and hands each part to a bot.
+3. **They work in parallel.** Each in its own worktree and terminal, with its own memory and skills.
+4. **Only decisions come to you.** Approvals, questions and merges land in Needs you; everything else runs.
+
+Fast under load because it's Rust: 1.1 ms typing echo with eight agents flooding output, against 323 ms in a JavaScript orchestrator.
 
 Everyone is racing to build the best single agent. Each lives in its own app, with its own bill and memory, and none works with your team or with each other.
 
