@@ -99,6 +99,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::time;
 
+pub mod command;
+pub use command::{ALLOWED_ONCE, CommandAnswer, NewCommandAsk, answer_command, ask_command};
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
@@ -206,10 +209,10 @@ pub struct ConnectorAsk {
     pub access: String,
 }
 
-/// What an access request is about. Only [`AccessKind::FolderTrust`] is raised today; the others
-/// are the same item with their own actions, for what comes next:
-/// - `Command`: an agent's tool-permission question the host sees through its permission hook
-///   ("Nadia wants to run `git push origin task/2`"): Allow once, Open, Deny.
+/// What an access request is about. Each is the same item with its own actions:
+/// - `Command`: an agent's tool-permission question its permission hook files and waits on
+///   ([`command::ask_command`], "Nadia wants to run `git push origin task/2`"): Allow once,
+///   Always allow for this bot, Deny.
 /// - `Git`: git couldn't sign in or reach a host for a project ("certificate not trusted"):
 ///   Open in Terminal, Retry. The bot goes on from what it last fetched.
 /// - `Macos`: macOS kept a bot out of a folder under Desktop, Documents, Downloads or iCloud
@@ -272,6 +275,24 @@ pub struct AccessRequest {
     /// item asks for the folder, not one per bot.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub also: Vec<Waiter>,
+    /// A command request's folder, where its agent runs it: only from its record
+    /// ([`command::shown`]), never written to the company folder.
+    #[serde(default, skip)]
+    pub cwd: String,
+    /// Whether `cwd` is inside the run's own project folder, as the hook found it: only from the
+    /// record. When it isn't, the request is opened in full before it can be allowed.
+    #[serde(default, skip)]
+    pub cwd_usual: bool,
+    /// A command request's tool, as its agent names it: "Bash", "WebFetch".
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tool: String,
+    /// A command request's [`command::call_hash`]: in the company folder only as
+    /// filed; the screens take it from the request's record ([`command::shown`]).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hash: String,
+    /// When a command request nobody answers is denied ([`command::ask_command`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires: Option<String>,
 }
 
 /// A bot that waits on a folder-trust request besides the first one: what the first one's own
@@ -557,6 +578,11 @@ pub struct Approval {
 impl Approval {
     /// Waiting on you now: pending, or snoozed until a time that has passed.
     pub fn waiting(&self, now: u64) -> bool {
+        // A command request past its time was denied by its hook, even if the hook couldn't
+        // say so (it was stopped): nothing waits on it any more.
+        if command::expired(self, now) {
+            return false;
+        }
         match self.status {
             Status::Pending => true,
             Status::Snoozed => !self.snoozed(now),
@@ -761,8 +787,8 @@ pub fn create(company: &Path, new: &NewApproval) -> Result<Approval, String> {
     if new.kind == Kind::Simulator && new.simulator.as_ref().is_none_or(|ask| ask.fox.is_empty()) {
         return Err("A simulator approval needs the bot that asks.".into());
     }
-    if new.kind == Kind::Access && new.access.as_ref().is_none_or(|ask| ask.fox.is_empty() || ask.target.is_empty() || ask.kind != AccessKind::FolderTrust) {
-        return Err("An access request needs the bot and the folder it asks about.".into());
+    if new.kind == Kind::Access && new.access.as_ref().is_none_or(|ask| ask.fox.is_empty() || ask.target.is_empty()) {
+        return Err("An access request needs the bot and what it asks about.".into());
     }
     match (new.kind, &new.connector) {
         (Kind::Connector, None) => return Err("A connector approval needs the connector it asks for.".into()),
@@ -841,9 +867,26 @@ fn update(approval: &Approval, change: impl FnOnce(&mut Meta)) -> Result<Approva
     Ok(from(approval.n, approval.stem.clone(), meta, body, approval.file.clone()))
 }
 
+/// Whether `a` and `b` ask the same thing: every field an action uses (what it asks, for whom,
+/// where, its body), apart from bookkeeping (its status, when it was answered or set aside, its
+/// questions).
+pub fn same_for_action(a: &Approval, b: &Approval) -> bool {
+    let plain = |item: &Approval| Approval {
+        status: Status::Pending,
+        questions: Vec::new(),
+        snoozed_until: None,
+        asked: None,
+        decision_note: None,
+        decided_at: None,
+        ..item.clone()
+    };
+    plain(a) == plain(b)
+}
+
 /// Records your decision. `Approved`, `ChangesRequested` or `Declined`; a decided approval
 /// can't be decided again. For a hire, approving makes the pending fox a normal one and
-/// declining moves its folder to the Trash (`trash`).
+/// declining moves its folder to the Trash (`trash`). `approval` is what you decided on: one
+/// whose file says anything else, then or as it is written, is refused.
 pub fn decide(
     company: &Path,
     approval: &Approval,
@@ -855,6 +898,10 @@ pub fn decide(
         return Err("Decide with approve, request-changes or decline.".into());
     }
     let current = get(company, &approval.n.to_string())?;
+    // What you decided on is what is decided: a file changed since then is refused.
+    if !same_for_action(approval, &current) {
+        return Err(format!("Approval {} changed since it was shown, so nothing was decided. Look at it again.", current.n));
+    }
     // Allow grants the folder and wakes the bot again; Not now sets it aside (`access_not_now`).
     if current.kind == Kind::Access {
         return Err("An access request is answered with Allow or Not now, in Needs you or the channel.".into());
@@ -881,12 +928,28 @@ pub fn decide(
         grant_connector(company, ask)?;
     }
     let note = note.map(str::trim).filter(|note| !note.is_empty()).map(str::to_string);
-    update(&current, |meta| {
+    update_same(&current, approval, |meta| {
         meta.status = status;
         meta.decision_note = note;
         meta.decided_at = Some(time::now());
         meta.snoozed_until = None;
     })
+}
+
+/// [`update`], only if what it reads back is still what `expected` says ([`same_for_action`]):
+/// else nothing is written.
+fn update_same(approval: &Approval, expected: &Approval, change: impl FnOnce(&mut Meta)) -> Result<Approval, String> {
+    let (mut meta, body) = crate::read_regular(&approval.file)
+        .as_deref()
+        .and_then(parse_file)
+        .ok_or_else(|| format!("{} can't be read as an approval.", approval.file.display()))?;
+    let now = from(approval.n, approval.stem.clone(), meta.clone(), body.clone(), approval.file.clone());
+    if !same_for_action(&now, expected) {
+        return Err(format!("Approval {} changed since it was shown, so nothing was decided. Look at it again.", approval.n));
+    }
+    change(&mut meta);
+    crate::write_atomic(&approval.file, render(&meta, &body)?.as_bytes()).map_err(|error| format!("{}: {error}", approval.file.display()))?;
+    Ok(from(approval.n, approval.stem.clone(), meta, body, approval.file.clone()))
 }
 
 /// Gives `ask.fox` the connector `ask.id` at its access level: the company's own if it has it,
@@ -1571,6 +1634,25 @@ mod tests {
     }
 
     #[test]
+    fn a_decision_on_what_you_saw_is_refused_once_the_file_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let company = dir.path();
+        let seen = create(company, &NewApproval { kind: Kind::Decision, title: "Ship 1.0".into(), requested_by: "mira".into(), ..NewApproval::default() }).unwrap();
+        update(&seen, |meta| meta.title = "Delete the repository".into()).unwrap();
+        assert!(decide(company, &seen, Status::Approved, None, None).is_err());
+        assert_eq!(get(company, &seen.n.to_string()).unwrap().status, Status::Pending);
+        let now = get(company, &seen.n.to_string()).unwrap();
+        assert!(!same_for_action(&seen, &now));
+        assert!(same_for_action(&now, &Approval { status: Status::Snoozed, asked: Some("x".into()), ..now.clone() }));
+        decide(company, &now, Status::Approved, None, None).unwrap();
+        // The body counts too.
+        let seen = create(company, &NewApproval { kind: Kind::Decision, title: "Ship 1.1".into(), requested_by: "mira".into(), body: "Ship it.".into(), ..NewApproval::default() }).unwrap();
+        let text = std::fs::read_to_string(&seen.file).unwrap().replace("Ship it.", "Ship it, and delete main.");
+        std::fs::write(&seen.file, text).unwrap();
+        assert!(decide(company, &seen, Status::Approved, None, None).is_err());
+    }
+
+    #[test]
     fn a_folder_ask_is_one_needs_you_item_per_bot_and_folder_until_allowed() {
         let dir = tempfile::tempdir().unwrap();
         let company = dir.path();
@@ -1610,8 +1692,8 @@ mod tests {
         drop_access_requests(company, "nadia");
         assert!(list(company).iter().filter(|item| item.access.as_ref().is_some_and(|ask| ask.fox == "nadia")).all(|item| !item.waiting(time::now_secs())));
         assert!(create(company, &NewApproval { kind: Kind::Access, title: "x".into(), ..NewApproval::default() }).is_err());
-        // The other kinds are model only for now: not raised.
-        let command = AccessRequest { kind: AccessKind::Command, fox: "mira".into(), target: "git push".into(), ..AccessRequest::default() };
+        // Any kind needs the bot and what it is about.
+        let command = AccessRequest { kind: AccessKind::Command, fox: "mira".into(), ..AccessRequest::default() };
         assert!(create(company, &NewApproval { kind: Kind::Access, title: "x".into(), access: Some(command), ..NewApproval::default() }).is_err());
     }
 
