@@ -732,6 +732,14 @@ async fn run(request: &Value, window: WindowHandle<Shell>, cx: &mut AsyncApp) ->
         settle(&view, window, cx).await;
     }
     let page = eval(&view, window, READ_JS, cx).await;
+    // The page may have moved since the step was let through (a redirect, a script, or while you
+    // had the tab): its text goes back only if the rules let the bot be where it is now.
+    let now = window.update(cx, |_, _, cx| view.read(cx).page_url()).ok().flatten();
+    if let Some(now) = now.filter(|now| !window.update(cx, |_, _, cx| view.read(cx).may_be_on(now)).unwrap_or(false)) {
+        let why = format!("The page is now on {now}, which the rules don't allow on its own. Open it with `loomfox browser open` to ask.");
+        log(&entry, Outcome::Refused, approval, &why);
+        return reply("refused", why);
+    }
     let blocked = window.update(cx, |_, _, cx| view.read(cx).take_blocked()).ok().flatten();
     let note = blocked
         .map(|blocked| {

@@ -16,6 +16,8 @@ use objc2_web_kit::{WKNavigationAction, WKNavigationActionPolicy, WKNavigationDe
 pub struct Ivars {
     /// wry's navigation delegate, which everything but a frame's load goes to.
     inner: Retained<ProtocolObject<dyn WKNavigationDelegate>>,
+    /// Whether a frame may load this address (a web page, not a site the rules block).
+    frame_allows: Box<dyn Fn(&str) -> bool>,
 }
 
 define_class!(
@@ -38,7 +40,7 @@ define_class!(
             let frame_url = unsafe { frame_load(action) };
             match frame_url {
                 Some(url) => {
-                    let allow = url.as_deref().is_some_and(super::browser::web_allowed);
+                    let allow = url.as_deref().is_some_and(|url| (self.ivars().frame_allows)(url));
                     handler.call((if allow { WKNavigationActionPolicy::Allow } else { WKNavigationActionPolicy::Cancel },));
                 },
                 None => unsafe {
@@ -86,12 +88,12 @@ unsafe fn frame_load(action: &WKNavigationAction) -> Option<Option<String>> {
 static KEY: u8 = 0;
 
 /// Puts the frame delegate in front of `webview`'s own (wry's).
-pub fn install(webview: &wry::WebView) {
+pub fn install(webview: &wry::WebView, frame_allows: Box<dyn Fn(&str) -> bool>) {
     use wry::WebViewExtMacOS;
     let Some(mtm) = MainThreadMarker::new() else { return };
     let view = webview.webview();
     let Some(inner) = (unsafe { view.navigationDelegate() }) else { return };
-    let this = FrameDelegate::alloc(mtm).set_ivars(Ivars { inner });
+    let this = FrameDelegate::alloc(mtm).set_ivars(Ivars { inner, frame_allows });
     let this: Retained<FrameDelegate> = unsafe { msg_send![super(this), init] };
     unsafe {
         view.setNavigationDelegate(Some(ProtocolObject::from_ref(&*this)));
