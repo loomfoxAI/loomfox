@@ -190,9 +190,24 @@ const DM_POLL_MS: u64 = 700;
 /// allowed its folder, longer, as the run Allow starts gets going.
 const DM_GONE_SECS: u64 = 3;
 const DM_ALLOWED_SECS: u64 = 60;
+/// How long after the bot's turn ended (its agent said so) a reply may still land before the
+/// DM counts as answered without one. A DM session stays open between messages, so its run
+/// never ends by itself: without this the DM would show its busy row for the whole wait.
+const DM_QUIET_SECS: u64 = 3;
 /// How long after a reply without a block the app waits for the bot's turn to end, to read the
 /// block it may have ended its turn with instead ([`said_after_reply`]).
 const DM_SAID_WAIT_SECS: u64 = 30;
+
+/// Whether a DM's answer is over though its run is still open: its turn ended (`ended_at`, its
+/// agent's word) after your message was `sent`, and [`DM_QUIET_SECS`] went by since that was
+/// first seen (`quiet`) with no reply. Returns the new `quiet` and whether it's over.
+fn turn_over(ended_at: Option<u64>, sent: u64, quiet: Option<u64>, now: u64) -> (Option<u64>, bool) {
+    if !ended_at.is_some_and(|at| at > sent) {
+        return (None, false);
+    }
+    let quiet = quiet.unwrap_or(now);
+    (Some(quiet), now.saturating_sub(quiet) >= DM_QUIET_SECS)
+}
 
 /// The final message bot's run `n` ended the turn that sent `reply` with
 /// ([`loomfox_core::run_trace::final_said`]), read only when the reply carries no block, and only
@@ -654,6 +669,8 @@ impl Shell {
             let before = workflow_chat::turns(&launch_path, &launch_fox).len();
             let follow_up = workflow_chat::follow_up(&turns);
             let first = workflow_chat::dm_runs(&open, &launch_fox).last().map_or(0, |run| run.n);
+            // A turn end counts only after this: an earlier message's turn never ends this one.
+            let sent = loomfox_core::time::now_secs();
             let mut watch = match crate::host::summon::dm_wake(&host, &open, &launch_fox, prompt, follow_up, spec, &claude_json, None)? {
                 crate::host::summon::DmStart::Run(n) => Some(n),
                 // Held for its folder in Needs you: Allow there starts the run, waited for below.
@@ -661,6 +678,7 @@ impl Shell {
             };
             let mut since = loomfox_core::time::now_secs();
             let mut gone: Option<u64> = None;
+            let mut quiet: Option<u64> = None;
             let mut was_held = false;
             loop {
                 // Only the run watched (the one started or mailed for it, or the one your Allow
@@ -693,6 +711,15 @@ impl Shell {
                 }
                 // Gone a moment (between your Allow and the run it starts), or for good.
                 let now = loomfox_core::time::now_secs();
+                // Its turn ended without a reply (the run stays open for the next message).
+                let ended_at = watch.and_then(|n| loomfox_core::dispatch::get(&open, n)).and_then(|run| loomfox_core::read_regular(&run.session_file)).and_then(|session| loomfox_core::run_trace::turn_end(&session));
+                let over;
+                (quiet, over) = turn_over(ended_at, sent, quiet, now);
+                if over {
+                    let turn = workflow_chat::reply_after(workflow_chat::turns(&launch_path, &launch_fox), before, &launch_fox, watch).ok_or_else(|| t!("dm.no_reply").into_owned())?;
+                    let said = said_after_reply(&open, turn.run.unwrap_or_default(), &turn);
+                    return Ok((turn, said));
+                }
                 gone = if watch.is_some_and(live) { None } else { gone.or(Some(now)) };
                 let grace = if was_held { DM_ALLOWED_SECS } else { DM_GONE_SECS };
                 if gone.is_some_and(|at| now.saturating_sub(at) >= grace) || now.saturating_sub(since) > DM_WAIT_SECS {
@@ -1519,6 +1546,22 @@ fn only_if_asked(reply: workflow_chat::Reply, asked: &Option<String>) -> workflo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dm_turn_that_ends_without_a_reply_is_over_after_a_quiet_moment() {
+        // Sent at 100; the bot is still on it: not over, nothing counted.
+        assert_eq!(turn_over(None, 100, None, 150), (None, false));
+        // The turn the session ended before your message is an earlier one's.
+        assert_eq!(turn_over(Some(90), 100, None, 150), (None, false));
+        assert_eq!(turn_over(Some(100), 100, None, 150), (None, false));
+        // Its turn ended at 160 with no reply: counted from when that was first seen...
+        assert_eq!(turn_over(Some(160), 100, None, 161), (Some(161), false));
+        assert_eq!(turn_over(Some(160), 100, Some(161), 163), (Some(161), false));
+        // ...and over once a reply had time to land and none did.
+        assert_eq!(turn_over(Some(160), 100, Some(161), 161 + DM_QUIET_SECS), (Some(161), true));
+        // It started working again (a tool, a question): the count starts over.
+        assert_eq!(turn_over(None, 100, Some(161), 170), (None, false));
+    }
 
     #[test]
     fn the_post_goes_without_its_mention() {
