@@ -25,7 +25,7 @@ use crate::data::{CompanyView, DispatchView, Turn};
 use crate::shell::Shell;
 use crate::shell::atoms::arrive;
 use crate::shell::molecules::foxes::{LinkLook, fox_avatar};
-use crate::shell::organisms::run_trace::trace_of;
+use crate::shell::organisms::run_trace::{trace_of, turn_of};
 use crate::shell::pages::approval_detail::clock;
 use crate::shell::pages::onboarding::probed;
 use crate::shell::pages::task_page::{Delivery, TaskPageData, delivery};
@@ -142,7 +142,7 @@ impl Shell {
     /// Run `ix` of the page's task as the channels' traces read runs.
     fn task_run_view(&self, company: &CompanyView, data: &TaskPageData, ix: usize) -> DispatchView {
         let session = &data.runs[ix].session;
-        let view = company.home.runs.iter().find(|view| view.file == session.file);
+        let open = company.home.sessions.iter().find(|open| open.session.file == session.file);
         DispatchView {
             n: ix as u32,
             worker: session.fox.clone(),
@@ -152,9 +152,12 @@ impl Shell {
             channel: None,
             started: session.started,
             ended: session.exited.then_some(session.last),
-            live: view.is_some_and(|view| view.reachable),
+            // Its own program, read fresh: never whether it heads its task's list of runs (one
+            // per task, while the task is to do or doing), which a second run on the task, or a
+            // task in review, would leave out while its program still works.
+            live: crate::data::program_may_run(open.map_or(session, |open| &open.session)),
             session: Some(session.clone()),
-            state: company.home.sessions.iter().find(|open| open.session.file == session.file).map(|open| open.state.clone()),
+            state: open.map(|open| open.state.clone()),
             open_jobs: Vec::new(),
         }
     }
@@ -234,7 +237,7 @@ impl Shell {
                 // the prompt); a run held before it started has no turn, so it stands alone.
                 Status::Pending | Status::Snoozed => turn_of(&access.fox, asked).filter(|k| {
                     let turn = &turns[*k];
-                    turn.turn + 1 == traces[turn.run].turns.len() && matches!(views[turn.run].turn(), Turn::Working { .. } | Turn::Asking)
+                    turn.turn + 1 == traces[turn.run].turns.len() && matches!(crate::shell::organisms::run_trace::turn_of(&views[turn.run]), Turn::Working { .. } | Turn::Asking)
                 }),
                 _ => starts
                     .get(&access.fox)
@@ -449,7 +452,7 @@ impl Shell {
         let key = format!("tp-t{}-{}", turn.run, turn.turn);
         let items: Vec<&Item> = trace.turn_items(turn.turn).map(|(_, item, _)| item).collect();
         let last_of_run = turn.turn + 1 == trace.turns.len();
-        let running = last_of_run && matches!(view.turn(), Turn::Working { .. });
+        let running = last_of_run && matches!(turn_of(view), Turn::Working { .. });
         let answers: Vec<&Message> = turn.answers.iter().map(|ix| &data.chat[*ix]).collect();
         let answered_at = answers.first().and_then(|message| loomfox_core::time::parse_rfc3339(&message.ts));
         // An answered turn is done even when a step in it failed; its run's end (failed, cut
@@ -973,7 +976,7 @@ impl Shell {
         // Opened later: a turn of its bot that began after it says it got it.
         let turn = turns.iter().find(|turn| turn.fox == fox && turn.start + 2 >= sent)?;
         let last_of_run = turn.turn + 1 == traces[turn.run].turns.len();
-        if last_of_run && matches!(views[turn.run].turn(), Turn::Working { .. }) {
+        if last_of_run && matches!(turn_of(&views[turn.run]), Turn::Working { .. }) {
             return working(turn.start, cx);
         }
         Some(ai::delivery_line(still(CHECK, ok), t!("tchat.got", name = name, at = clock(turn.start, now)).into_owned(), ok))

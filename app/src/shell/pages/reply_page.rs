@@ -80,7 +80,7 @@ pub(in crate::shell) fn answers_question(company: &CompanyView, mail: &Mail) -> 
 /// A bot's turn now, from its runs' sessions (#121's [`crate::data::DispatchView::turn`]):
 /// Working when one is mid-turn, else the latest that asks or worked.
 pub(in crate::shell) fn bot_turn(company: &CompanyView, fox: &str) -> Turn {
-    let turns: Vec<Turn> = company.home.dispatches.iter().filter(|run| run.worker.as_deref() == Some(fox)).map(|run| run.turn()).collect();
+    let turns: Vec<Turn> = company.home.dispatches.iter().filter(|run| run.worker.as_deref() == Some(fox)).map(crate::shell::organisms::run_trace::turn_of).collect();
     turns
         .iter()
         .copied()
