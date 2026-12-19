@@ -40,6 +40,60 @@ pub(in crate::shell) struct Work {
     /// The bot's done report, if it left one.
     pub report: Option<String>,
     pub error: Option<String>,
+    /// Why its uncommitted files couldn't be read (git status failed).
+    pub changes_error: Option<String>,
+    /// Where it stood when read: HEAD's commit and a digest of its uncommitted files. Merge
+    /// acts on that reading only, never on a worktree that moved since.
+    pub at: Option<Spot>,
+}
+
+/// A worktree's HEAD commit and a digest of its uncommitted files (git status).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::shell) struct Spot {
+    pub head: Option<String>,
+    pub tree: u64,
+}
+
+impl Spot {
+    /// Where `dir` stands now. Off the UI thread: it runs git twice.
+    pub fn now(dir: &Path) -> Result<Self, String> {
+        use std::hash::{Hash, Hasher};
+        let changes = loomfox_core::git::file_statuses(dir)?;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        changes.hash(&mut hasher);
+        // Uncommitted edits to a file already listed change its contents, not its letter.
+        for (_, file) in &changes {
+            if let Ok(meta) = std::fs::metadata(dir.join(file)) {
+                (meta.len(), meta.modified().ok()).hash(&mut hasher);
+            }
+        }
+        Ok(Self { head: loomfox_core::git::head(dir), tree: hasher.finish() })
+    }
+}
+
+/// Why Merge may not go ahead on what was shown: nothing read yet, or the worktree moved since.
+pub(in crate::shell) fn merge_refusal(shown: Option<&Spot>, now: Result<&Spot, &str>) -> Option<String> {
+    match (shown, now) {
+        (None, _) => Some(t!("diff.merge_unread").into_owned()),
+        (_, Err(error)) => Some(t!("diff.merge_unchecked", error = error).into_owned()),
+        (Some(shown), Ok(now)) if shown != now => Some(t!("diff.merge_moved").into_owned()),
+        _ => None,
+    }
+}
+
+/// What Source control shows for a worktree's uncommitted files, as Review changes does for
+/// its diff: loading until the first read lands, "Nothing uncommitted" only after a read
+/// found none, and why when the read failed.
+pub(in crate::shell) fn source_control_state(work: Option<&Work>) -> crate::shell::organisms::diff_view::DiffState {
+    crate::shell::organisms::diff_view::diff_state(work.is_some(), work.and_then(|work| work.changes_error.as_deref()), work.map_or(0, |work| work.changes.len()))
+}
+
+/// Its uncommitted files, as git status gives them, or why it couldn't.
+fn read_changes(dir: &Path, work: &mut Work) {
+    match loomfox_core::git::file_statuses(dir) {
+        Ok(changes) => work.changes = changes,
+        Err(error) => work.changes_error = Some(error),
+    }
 }
 
 /// One check's state in one worktree.
@@ -138,19 +192,19 @@ impl Shell {
         self.right.asked.borrow_mut().insert(path.to_path_buf(), Instant::now());
         let dir = path.to_path_buf();
         let job = cx.background_executor().spawn(async move {
-            let mut work = Work::default();
+            let mut work = Work { at: Spot::now(&dir).ok(), ..Work::default() };
             let base = base.or_else(|| loomfox_core::git::default_base(&repo)).unwrap_or_else(|| "main".into());
             work.base = base.clone();
             if dir == repo {
                 // Your own checkout: nothing to compare it with but its uncommitted files.
-                work.changes = loomfox_core::git::file_statuses(&dir).unwrap_or_default();
+                read_changes(&dir, &mut work);
                 return work;
             }
             match loomfox_core::review::read(&dir, &base) {
                 Ok(files) => work.files = files,
                 Err(error) => work.error = Some(error),
             }
-            work.changes = loomfox_core::git::file_statuses(&dir).unwrap_or_default();
+            read_changes(&dir, &mut work);
             work.ahead = loomfox_core::git::ahead_of(&dir, &base, "HEAD");
             let task_key = row.as_ref().and_then(|row| row.task.as_ref()).map(|task| task.key.clone());
             if let Some(key) = task_key {
@@ -173,7 +227,13 @@ impl Shell {
         .detach();
     }
 
-    fn take_work(&mut self, path: PathBuf, work: Work, cx: &mut Context<Self>) {
+    fn take_work(&mut self, path: PathBuf, mut work: Work, cx: &mut Context<Self>) {
+        // A re-read that failed keeps the files read before, marked stale by its error.
+        if work.changes_error.is_some()
+            && let Some(before) = self.right.work.get(&path)
+        {
+            work.changes = before.changes.clone();
+        }
         if let Some(view) = self.right.full.get(&path) {
             view.update(cx, |view, cx| view.set_read(work.base.clone(), work.files.clone(), work.error.clone(), cx));
         }
@@ -253,12 +313,43 @@ impl Shell {
     fn watch_diff(&mut self, view: &Entity<DiffView>, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         // Its title follows the current file.
         cx.observe(view, |_, _, cx| cx.notify()).detach();
-        cx.subscribe_in(view, window, move |this, _, event: &DiffEvent, window, cx| match event {
+        cx.subscribe_in(view, window, move |this, _, event: &DiffEvent, _window, cx| match event {
             DiffEvent::RequestChanges(text) => this.post_to_task(&path, text.clone(), "Sent your comments.", cx),
             DiffEvent::Commit => this.commit_work(path.clone(), cx),
-            DiffEvent::Merge => this.open_merge(path.clone(), window, cx),
+            DiffEvent::Merge => this.merge_as_read(path.clone(), cx),
         })
         .detach();
+    }
+
+    /// Merge, bound to the diff last shown: where the worktree stood when read is checked
+    /// against where it stands now, and Merge opens only if nothing moved. Else it says so and
+    /// reads the worktree again, so you merge what you looked at.
+    pub(in crate::shell) fn merge_as_read(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let shown = self.right.work.get(&path).and_then(|work| work.at.clone());
+        let dir = path.clone();
+        let job = cx.background_spawn(async move { Spot::now(&dir) });
+        let window = self.window;
+        cx.spawn(async move |this, cx| {
+            let now = job.await;
+            let _ = cx.update_window(window, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| this.merge_checked(path, shown, now, window, cx));
+            });
+        })
+        .detach();
+    }
+
+    fn merge_checked(&mut self, path: PathBuf, shown: Option<Spot>, now: Result<Spot, String>, window: &mut Window, cx: &mut Context<Self>) {
+        match merge_refusal(shown.as_ref(), now.as_ref().map_err(String::as_str)) {
+            None => self.open_merge(path, window, cx),
+            Some(why) => {
+                self.right.error = Some(why.clone());
+                self.flash(why, cx);
+                // Read it again now, so what is shown is what Merge would take.
+                self.right.asked.borrow_mut().remove(&path);
+                self.want_work(&path, cx);
+                cx.notify();
+            },
+        }
     }
 
     /// The bot's summary and the checks, at the top of Review changes.
@@ -474,5 +565,62 @@ mod tests {
         assert_eq!(check_glyph(&outcome(true, false, "")), (Glyph::Done, "Passed"));
         assert_eq!(check_glyph(&outcome(false, false, "")), (Glyph::Failed, "Failed"));
         assert_eq!(check_glyph(&outcome(false, true, "")), (Glyph::Interrupted, "Timed out"));
+    }
+
+    /// Source control's uncommitted files: loading, then empty only after a read found none,
+    /// and why when git status failed (the files of an earlier read kept, marked).
+    #[test]
+    fn source_control_says_loading_empty_or_why() {
+        assert_eq!(source_control_state(None), DiffState::Loading);
+        assert_eq!(source_control_state(Some(&Work::default())), DiffState::Empty);
+        let failed = Work { changes_error: Some("not a git repository".into()), ..Work::default() };
+        assert_eq!(source_control_state(Some(&failed)), DiffState::Error("not a git repository".into()));
+        let changed = Work { changes: vec![('M', "src/a.rs".into())], ..Work::default() };
+        assert_eq!(source_control_state(Some(&changed)), DiffState::Changes);
+        let stale = Work { changes_error: Some("index.lock exists".into()), ..changed };
+        assert_eq!(source_control_state(Some(&stale)), DiffState::Stale("index.lock exists".into()));
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let done = std::process::Command::new("git")
+            .args(["-c", "user.name=Loomfox Test", "-c", "user.email=test@loomfox.invalid", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&done.stderr));
+    }
+
+    /// The bug: Merge took whatever the branch held when pressed, not the diff you looked at.
+    #[test]
+    fn merge_is_refused_once_head_or_the_worktree_moved_since_the_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git(repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-q", "-m", "one"]);
+        let shown = Spot::now(repo).unwrap();
+        assert!(shown.head.is_some());
+        // Nothing moved: Merge goes ahead.
+        assert_eq!(merge_refusal(Some(&shown), Ok(&Spot::now(repo).unwrap())), None);
+        // Nothing read yet, or the check failed: refused, saying why.
+        assert!(merge_refusal(None, Ok(&shown)).is_some());
+        assert!(merge_refusal(Some(&shown), Err("git failed")).unwrap().contains("git failed"));
+        // A new commit (the bot went on working): refused.
+        std::fs::write(repo.join("a.txt"), "two\n").unwrap();
+        git(repo, &["commit", "-q", "-am", "two"]);
+        let moved = Spot::now(repo).unwrap();
+        assert_ne!(moved.head, shown.head);
+        assert_eq!(merge_refusal(Some(&shown), Ok(&moved)), Some(t!("diff.merge_moved").into_owned()));
+        // Read again: Merge goes ahead; then an uncommitted edit moves it again.
+        assert_eq!(merge_refusal(Some(&moved), Ok(&Spot::now(repo).unwrap())), None);
+        std::fs::write(repo.join("b.txt"), "new\n").unwrap();
+        assert!(merge_refusal(Some(&moved), Ok(&Spot::now(repo).unwrap())).is_some());
+        let edited = Spot::now(repo).unwrap();
+        std::fs::write(repo.join("b.txt"), "newer, and longer\n").unwrap();
+        assert!(merge_refusal(Some(&edited), Ok(&Spot::now(repo).unwrap())).is_some(), "an edit to a file already uncommitted");
     }
 }

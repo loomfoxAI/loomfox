@@ -191,7 +191,13 @@ impl Shell {
 
     /// The flash on screen, if there is one.
     pub(in crate::shell) fn flash_toast(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (_, text) = self.bar.flash.clone()?;
+        use crate::shell::atoms::glyphs::Glyph;
+        // Check for Updates asking GitHub: said here until its answer comes as a notice.
+        let (text, glyph) = match self.bar.flash.clone() {
+            Some((_, text)) => (text, Glyph::Done),
+            None if self.bar.checking_updates => (t!("update.checking").into_owned(), Glyph::Working),
+            None => return None,
+        };
         let card = crate::shell::pages::onboarding::probed(
             "flash",
             div()
@@ -209,7 +215,7 @@ impl Shell {
                 .border_color(crate::tokens::brand::done().opacity(0.3))
                 .bg(crate::tokens::brand::panel_raised())
                 .text_sm()
-                .child(crate::shell::glyph_mark(crate::shell::atoms::glyphs::Glyph::Done, 14.0, "flash-mark", theme, cx))
+                .child(crate::shell::glyph_mark(glyph, 14.0, "flash-mark", theme, cx))
                 .child(div().flex_1().min_w_0().child(text))
                 .child(
                     div()
@@ -253,9 +259,11 @@ impl Shell {
             return;
         }
         if self.bar.checking_updates {
+            // Already asking: its toast says so; a second ask adds nothing.
             return;
         }
         self.bar.checking_updates = true;
+        cx.notify();
         // Screenshot runs don't leave the machine unless pointed at a local releases address.
         let offline = cfg!(feature = "screenshot")
             && std::env::var_os("LOOMFOX_SCREENSHOT").is_some()

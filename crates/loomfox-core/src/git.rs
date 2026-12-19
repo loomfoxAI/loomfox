@@ -985,6 +985,12 @@ pub fn current_branch(repo: &Path) -> Option<String> {
     (!branch.is_empty() && branch != "HEAD").then_some(branch)
 }
 
+/// HEAD's full commit id at `dir`.
+pub fn head(dir: &Path) -> Option<String> {
+    let sha = git(dir, &["rev-parse", "--verify", "HEAD^{commit}"]).ok()?.trim().to_string();
+    (!sha.is_empty()).then_some(sha)
+}
+
 /// HEAD's short commit id, for a checkout on a detached HEAD (no branch).
 pub fn head_short(repo: &Path) -> Option<String> {
     let sha = git(repo, &["rev-parse", "--short", "HEAD"]).ok()?.trim().to_string();
