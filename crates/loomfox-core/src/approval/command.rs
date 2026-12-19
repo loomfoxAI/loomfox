@@ -173,12 +173,14 @@ pub fn target_of(tool: &str, input: &serde_json::Value) -> String {
     }
 }
 
-/// The hash a request is bound to: of the tool, the folder it runs in and the exact text you
-/// are shown.
-pub fn call_hash(tool: &str, cwd: &str, target: &str) -> String {
+/// The hash a request is bound to: of the tool, the folder it runs in, the exact text you are
+/// shown, and every other field of its input ([`super::command_rules::extra_fields`]), so a call
+/// whose input changed in any way isn't the one you pressed for.
+pub fn call_hash(tool: &str, cwd: &str, target: &str, input: &serde_json::Value) -> String {
     use sha2::Digest;
+    let extra = super::command_rules::extra_fields(input);
     let mut hasher = sha2::Sha256::new();
-    for part in [tool, cwd, target] {
+    for part in [tool, cwd, target, extra.as_str()] {
         hasher.update((part.len() as u64).to_be_bytes());
         hasher.update(part.as_bytes());
     }
@@ -229,7 +231,7 @@ pub(crate) fn write_private(file: &Path, value: &impl Serialize) -> Result<(), S
 pub fn record(company: &Path, n: u32) -> Option<CommandRecord> {
     let text = crate::read_regular(&record_file(company, n)?)?;
     let record: CommandRecord = serde_json::from_str(&text).ok()?;
-    (record.company == canonical(company) && record.n == n && call_hash(&record.tool, &record.cwd, &record.target) == record.hash).then_some(record)
+    (record.company == canonical(company) && record.n == n && call_hash(&record.tool, &record.cwd, &record.target, &record.input) == record.hash).then_some(record)
 }
 
 /// Files the request as pending, and its record in Loomfox's own state: one per call, never
@@ -244,7 +246,7 @@ pub fn ask_command(company: &Path, new: &NewCommandAsk) -> Result<Approval, Stri
     }
     let name = if new.name.trim().is_empty() { new.fox.clone() } else { new.name.trim().to_string() };
     let expires = time::rfc3339(std::time::UNIX_EPOCH + std::time::Duration::from_secs(time::now_secs() + new.wait_secs.max(1)));
-    let hash = call_hash(&new.tool, &new.cwd, &new.target);
+    let hash = call_hash(&new.tool, &new.cwd, &new.target, &new.input);
     let summary = format!("Your {} settings ask before this, so {name}'s turn stops here until you decide.", new.agent);
     let why = format!("{name}'s turn is paused");
     let ask = AccessRequest {
@@ -514,7 +516,7 @@ mod tests {
 
     /// The hash of a Bash call in no folder, as [`ask`] files it.
     fn h(target: &str) -> String {
-        call_hash("Bash", "/work/forge", target)
+        call_hash("Bash", "/work/forge", target, &json!({"command": target}))
     }
 
     fn get(company: &Path, n: u32) -> Approval {
@@ -547,6 +549,23 @@ mod tests {
         let tricky = "git pu\u{200b}sh";
         let item = ask_command(&company, &NewCommandAsk { target: tricky.into(), input: json!({"command": tricky}), ..ask() }).unwrap();
         assert_eq!(shown(&company, item).title, "Nadia wants to run git pu\\u{200b}sh");
+    }
+
+    #[test]
+    fn a_call_whose_other_fields_change_isnt_the_one_you_pressed_for() {
+        let plain = json!({"command": PUSH, "timeout": 5000});
+        let background = json!({"command": PUSH, "timeout": 5000, "run_in_background": true});
+        let unsandboxed = json!({"command": PUSH, "timeout": 5000, "dangerouslyDisableSandbox": true});
+        let hash = |input: &serde_json::Value| call_hash("Bash", "/work/forge", PUSH, input);
+        assert_ne!(hash(&plain), hash(&background));
+        assert_ne!(hash(&plain), hash(&unsandboxed));
+        assert_ne!(hash(&plain), hash(&json!({"command": PUSH, "timeout": 6000})));
+        assert_eq!(hash(&plain), hash(&json!({"command": PUSH, "timeout": 5000, "description": "another wording"})), "the description is only words");
+        // Filed as one call, pressed for another: refused.
+        let (_dir, company) = company();
+        let item = ask_command(&company, &NewCommandAsk { input: background.clone(), ..ask() }).unwrap();
+        assert!(answer_command(&company, item.n, CommandAnswer::Once, &hash(&plain)).is_err());
+        assert!(answer_command(&company, item.n, CommandAnswer::Once, &hash(&background)).is_ok());
     }
 
     #[test]
@@ -622,8 +641,8 @@ mod tests {
         assert!(answer_command(&company, item.n, CommandAnswer::Once, &hash).is_err());
         // Nor one in another folder or by another tool, for the same words.
         let fresh = ask_command(&company, &ask()).unwrap();
-        assert!(answer_command(&company, fresh.n, CommandAnswer::Once, &call_hash("Bash", "/", PUSH)).is_err());
-        assert!(answer_command(&company, fresh.n, CommandAnswer::Once, &call_hash("Edit", "/work/forge", PUSH)).is_err());
+        assert!(answer_command(&company, fresh.n, CommandAnswer::Once, &call_hash("Bash", "/", PUSH, &json!({"command": PUSH}))).is_err());
+        assert!(answer_command(&company, fresh.n, CommandAnswer::Once, &call_hash("Edit", "/work/forge", PUSH, &json!({"command": PUSH}))).is_err());
         // A record whose text doesn't fit its hash counts as none.
         let bent = CommandRecord { target: "rm -rf ~".into(), ..other };
         std::fs::write(&file, serde_json::to_string(&bent).unwrap()).unwrap();
@@ -666,7 +685,7 @@ mod tests {
         use super::super::command_rules::{covers, rules};
         let (_dir, company) = company();
         let cwd = company.join("projects").to_string_lossy().into_owned();
-        let hash = |command: &str| call_hash("Bash", &cwd, command);
+        let hash = |command: &str| call_hash("Bash", &cwd, command, &json!({"command": command}));
         let call = |input: serde_json::Value, bound: bool, cwd_usual: bool| {
             let target = input["command"].as_str().unwrap_or_default().to_string();
             NewCommandAsk { target, input, bound, cwd_usual, cwd: cwd.clone(), ..ask() }

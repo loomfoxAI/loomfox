@@ -648,13 +648,18 @@ loomfox hook --session <file> --status needs_you [--detail <text>]
   Code's `--settings`. It is offered only when the Bash input holds nothing but `command`,
   `description` and `timeout` (`dangerouslyDisableSandbox` only as false; any other field is
   shown on the request), the command uses an allowlist of characters (no quotes, `$`, `;`, `&`,
-  `|`, redirects, globs or line breaks), and its program is on `command_rules::PROGRAMS`
-  (read-only programs such as date, ls, cat; not git, whose repository config can run programs),
+  `|`, redirects, globs or line breaks), its program is on `command_rules::PROGRAMS`, named
+  exactly (date, uname, pwd, whoami, id, echo, ls, du, df, stat; not git, whose repository config
+  can run programs, and nothing that reads a file, since a path can be a link out of the folder),
+  and it names no path (flags only; no `/` or `..`; no flag that follows links),
   run in the folder Loomfox launched the run in, for a run whose bot Loomfox recorded at launch
   (`dispatch::record_launch_bot`, not the run record in the company folder). The hook answers a
   covered call, in exactly the rule's folder, without filing it. Rules are listed in Settings ›
   Access with Remove; firing a bot drops its rules (`fire::revoke_all`) and Undo doesn't bring
-  them back. The bot's page has no list of them yet.
+  them back (Undo drops any rule for the bot first and refuses if one is left). A request's hash
+  covers every input field besides the description, so a call that changed isn't the one you
+  pressed for; one with any field besides `timeout` opens on its own page before it can be
+  answered. The bot's page has no list of them yet.
 - **Codex** starts as `codex -c 'notify=["<loomfox>","hook","--session","<file>","--codex"]'`.
   Codex runs that program with one JSON argument. Its only event, `agent-turn-complete`, maps to
   ready. Otherwise a running Codex tab shows working.
