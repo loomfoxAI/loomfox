@@ -114,8 +114,7 @@ pub const PERMISSION_WAIT: Duration = Duration::from_secs(loomfox_core::approval
 
 /// A bot's agent asks permission (Claude Code's PermissionRequest hook, `payload` its stdin): the
 /// request goes to Needs you as an Access item and this waits, up to `wait`, for your answer,
-/// then returns what to print, Claude Code's decision. A rule you chose "Always allow" for that
-/// covers this exact call answers at once. None, and nothing printed, when the session isn't a
+/// then returns what to print, Claude Code's decision: allowed this once, or no. None, and nothing printed, when the session isn't a
 /// bot's live run (your own tab asks you there) or the request can't be filed: Claude Code then
 /// asks in the tab, as before.
 pub fn bridge_permission(session: &Path, payload: &Value, wait: Duration, poll: Duration) -> Option<String> {
@@ -132,13 +131,7 @@ pub fn bridge_permission(session: &Path, payload: &Value, wait: Duration, poll: 
     if target.len() > command::MAX_TARGET {
         return Some(permission_output(false, "This call is too long for the person to read in Needs you, so Loomfox said no. Split it into smaller steps."));
     }
-    let root = payload.get("cwd").and_then(Value::as_str).map(Path::new);
-    let rule = command::rule_for(tool, &input, root);
-    if let Some(rule) = &rule
-        && loomfox_core::worker::allowed_rules(&company, &fox).contains(rule)
-    {
-        return Some(permission_output(true, ""));
-    }
+    let cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or_default().to_string();
     let view = loomfox_core::Company::open(&company)?;
     let name = view.foxes().into_iter().find(|bot| bot.id == fox).map(|bot| bot.name).unwrap_or_else(|| fox.clone());
     let project = view.projects().into_iter().find(|project| project.id == run.project);
@@ -153,14 +146,14 @@ pub fn bridge_permission(session: &Path, payload: &Value, wait: Duration, poll: 
         name,
         agent: "Claude Code".into(),
         tool: tool.to_string(),
+        input,
         target,
+        cwd,
         place,
         project: Some(run.project.clone()).filter(|id| !id.is_empty()),
         task: run.task.clone(),
         channel: run.channel.clone(),
         session: Some(session.to_string_lossy().into_owned()),
-        rule: rule.unwrap_or_default(),
-        hash: hash.clone(),
         wait_secs: wait.as_secs().max(1),
     };
     let item = match command::ask_command(&company, &new) {
@@ -176,6 +169,7 @@ pub fn bridge_permission(session: &Path, payload: &Value, wait: Duration, poll: 
         // Only your answer in Loomfox's own state, bound to this request, session and call,
         // decides: the item in the company folder is for showing, and the agent can write it.
         if let Some(allow) = command::private_decision(&company, item.n, &session_key, &hash) {
+            command::forget(&company, item.n);
             let why = if allow { String::new() } else { "The person said no to this. Go on without it, or explain why it is needed.".to_string() };
             return Some(permission_output(allow, &why));
         }
@@ -183,9 +177,11 @@ pub fn bridge_permission(session: &Path, payload: &Value, wait: Duration, poll: 
             let minutes = wait.as_secs().div_ceil(60);
             // Answered just as it timed out: that answer stands.
             if let Some(allow) = command::private_decision(&company, item.n, &session_key, &hash) {
+                command::forget(&company, item.n);
                 return Some(permission_output(allow, if allow { "" } else { "The person said no to this." }));
             }
             let _ = command::expire_command(&item, minutes);
+            command::forget(&company, item.n);
             return Some(permission_output(false, &command::timed_out_note(minutes)));
         }
         std::thread::sleep(poll);
@@ -568,8 +564,14 @@ mod tests {
         std::thread::spawn(move || {
             loomfox_core::git::use_trust_file_on_this_thread(state);
             for _ in 0..200 {
-                if let Some(item) = loomfox_core::approval::list(&company).into_iter().find(|item| item.status == loomfox_core::approval::Status::Pending) {
-                    loomfox_core::approval::answer_command(&company, &item, answer).unwrap();
+                // Filed, and its record written (just after the item).
+                if let Some(item) = loomfox_core::approval::list(&company)
+                    .into_iter()
+                    .find(|item| item.status == loomfox_core::approval::Status::Pending && loomfox_core::approval::command::record(&company, item.n).is_some())
+                {
+                    let item = loomfox_core::approval::command::shown(&company, item);
+                    let hash = item.access.as_ref().map(|ask| ask.hash.clone()).unwrap_or_default();
+                    loomfox_core::approval::answer_command(&company, item.n, answer, &hash).unwrap();
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(10));
@@ -603,7 +605,8 @@ mod tests {
         let item = loomfox_core::approval::list(&company).pop().unwrap();
         assert_eq!(item.title, "Nadia wants to run git push origin task/2");
         let ask = item.access.unwrap();
-        assert_eq!((ask.kind, ask.rule.as_str(), ask.place.as_str()), (loomfox_core::approval::AccessKind::Command, "Bash(git push origin task/2)", "Forge"));
+        assert_eq!((ask.kind, ask.place.as_str()), (loomfox_core::approval::AccessKind::Command, "Forge"));
+        assert_eq!(loomfox_core::approval::command::record(&company, item.n), None, "an answered request's record goes");
 
         let answering = answer_when_filed(company.clone(), CommandAnswer::Deny);
         let out: Value = serde_json::from_str(&bridge_permission(&file, &push(), wait, poll).unwrap()).unwrap();
@@ -616,19 +619,6 @@ mod tests {
         assert_eq!(out["hookSpecificOutput"]["decision"]["behavior"], "deny");
         assert!(out["hookSpecificOutput"]["decision"]["message"].as_str().unwrap().starts_with("No answer in 1 minute,"));
 
-        // Always allow: the rule is the bot's own, and the same call is let through at once.
-        let answering = answer_when_filed(company.clone(), CommandAnswer::Always);
-        bridge_permission(&file, &push(), wait, poll).unwrap();
-        answering.join().unwrap();
-        assert_eq!(loomfox_core::worker::allowed_rules(&company, "nadia"), vec!["Bash(git push origin task/2)".to_string()]);
-        let filed = loomfox_core::approval::list(&company).len();
-        let out: Value = serde_json::from_str(&bridge_permission(&file, &push(), wait, poll).unwrap()).unwrap();
-        assert_eq!(out["hookSpecificOutput"]["decision"]["behavior"], "allow");
-        assert_eq!(loomfox_core::approval::list(&company).len(), filed, "no new request for an allowed rule");
-        // Never a wider call it doesn't cover.
-        let wider = json!({"tool_name":"Bash","tool_input":{"command":"git push origin x && rm -rf ~"}});
-        let out = bridge_permission(&file, &wider, Duration::from_millis(30), poll).unwrap();
-        assert!(out.contains("deny"));
         // Too long to read: refused without asking.
         let long = json!({"tool_name":"Bash","tool_input":{"command": "x".repeat(loomfox_core::approval::command::MAX_TARGET + 1)}});
         let filed = loomfox_core::approval::list(&company).len();
@@ -657,11 +647,6 @@ mod tests {
         let out = bridge_permission(&file, &push(), Duration::from_millis(600), Duration::from_millis(10)).unwrap();
         forging.join().unwrap();
         assert!(out.contains("\"deny\""), "{out}");
-        // Nor does a rule it writes into a settings file of its own.
-        let fox = company.join("foxes/nadia");
-        std::fs::write(fox.join("permissions.json"), r#"{"permissions":{"allow":["Bash(git push origin task/2)"]}}"#).unwrap();
-        assert!(loomfox_core::worker::allowed_rules(&company, "nadia").is_empty());
-        assert!(bridge_permission(&file, &push(), Duration::from_millis(50), Duration::from_millis(10)).unwrap().contains("\"deny\""));
     }
 
     #[test]
@@ -683,6 +668,7 @@ mod tests {
         let session = file.to_string_lossy().into_owned();
         let new = loomfox_core::approval::command::NewCommandAsk {
             fox: "nadia".into(),
+            tool: "Bash".into(),
             target: "git push".into(),
             session: Some(session.clone()),
             wait_secs: 60,
