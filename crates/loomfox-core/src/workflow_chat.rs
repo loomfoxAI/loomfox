@@ -55,6 +55,9 @@ pub struct Turn {
     /// The model it was asked to use (`""`: the agent's own default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// What the answer's action block came to ([`crate::chat_actions`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acted: Option<crate::chat_actions::Acted>,
 }
 
 /// Which agent and model wrote an answer, as a [`Turn`] keeps them.
@@ -180,7 +183,8 @@ pub fn start_drafting(company: &Path, fox: &str) -> Result<(), String> {
     crate::write_atomic(&folder.join("drafting"), b"").map_err(|error| error.to_string())
 }
 
-/// Whether your message drops the workflow: "no workflow", "make it a task", "drop it". The
+/// Whether your message drops the workflow: "no workflow", "make it a task", "drop it" (a short
+/// message, or one that starts with it). The
 /// conversation then leaves drafting, and the message goes to the lead as any other.
 pub fn says_no_workflow(text: &str) -> bool {
     const PHRASES: [&str; 22] = [
@@ -191,8 +195,12 @@ pub fn says_no_workflow(text: &str) -> bool {
     ];
     let lower = text.to_lowercase().replace(['\u{2019}', '\''], " ");
     let words: Vec<&str> = lower.split(|ch: char| !ch.is_alphanumeric()).filter(|word| !word.is_empty()).collect();
+    // Only a short message, or one that starts with it: "drop it in the shared folder" is about
+    // something else.
     let line = format!(" {} ", words.join(" "));
-    PHRASES.iter().any(|phrase| line.contains(&format!(" {phrase} ")))
+    let short = words.len() <= 6;
+    // "drop it" says too little to count at the start of a longer message.
+    PHRASES.iter().any(|phrase| if short { line.contains(&format!(" {phrase} ")) } else { *phrase != "drop it" && line.starts_with(&format!(" {phrase} ")) })
 }
 
 /// Drops the draft and leaves drafting, keeping the conversation: Discard draft, Make it a task
@@ -221,7 +229,7 @@ pub fn task_from_request(asked: Option<&str>, turns: &[Turn]) -> Option<(String,
 
 /// What the worker is asked after each of your messages: the conversation, the draft as it
 /// stands, and the JSON to reply with.
-pub fn prompt(offer: &Offer, name: &str, turns: &[Turn], draft: Option<&Workflow>) -> String {
+pub fn prompt(offer: &Offer, name: &str, turns: &[Turn], draft: Option<&Workflow>, actions: &str) -> String {
     let workers = offer
         .workers
         .iter()
@@ -248,8 +256,7 @@ pub fn prompt(offer: &Offer, name: &str, turns: &[Turn], draft: Option<&Workflow
          One-off work is a task, not a workflow: something to do once (\"set up the landing page\", \"fix the login\") \
          goes to the team as a task. Draft a workflow only when the user wants it to repeat (every week, each morning, \
          on a schedule) or asked for a workflow, routine or automation. If the request reads as one-off, or you aren't \
-         sure, leave \"draft\" null: say it sounds like a task (they can tap Make it a task instead), or ask whether it \
-         should repeat. You can't make the task yourself here.\n\
+         sure, leave \"draft\" null, and make it a task (see \"actions\") or ask whether it should repeat.\n\
          Change the draft only when the user's message is about the workflow. When it is about something else, answer \
          it and leave \"draft\" null.\n\n\
          The conversation:\n<conversation>\n{talk}\n</conversation>\n\n{current}\
@@ -260,7 +267,9 @@ pub fn prompt(offer: &Offer, name: &str, turns: &[Turn], draft: Option<&Workflow
            \"name\", \"when\" ({{\"kind\": \"weekly\", \"day\": one of {days}, \"time\": \"HH:MM\"}}, {{\"kind\": \"daily\", \"time\": \"HH:MM\"}}, \
            {{\"kind\": \"monthly\", \"day\": 1 to 31, \"time\": \"HH:MM\"}} or {{\"kind\": \"manual\"}}), \"budget_per_run\" (whole dollars), \"steps\" (a list of {{\"title\", \"rule\", \"who\"}} where \"who\" is \
            {{\"kind\": \"worker\", \"id\": a worker id}}, {{\"kind\": \"by_where\", \"options\": [two or more worker ids], \"rule\": how the step before picks}} \
-           or {{\"kind\": \"you\"}}), \"project\" (one of {projects}, or \"\") and \"channel\" (one of {channels}, or \"\")\n\n\
+           or {{\"kind\": \"you\"}}), \"project\" (one of {projects}, or \"\") and \"channel\" (one of {channels}, or \"\")\n\
+         - \"actions\": null, or the object described below (put it here, not in a fenced block)\n\n\
+         {actions}\n\n\
          Ask about what you can't guess (which project, how often, who approves); don't ask about what the user already said.\n\
          Workers (id, then name and role): {workers}\n",
         company = offer.company,
@@ -281,6 +290,8 @@ pub struct Reply {
     pub questions: Vec<String>,
     pub draft: Option<Workflow>,
     pub draft_error: Option<String>,
+    /// Its `actions` object, as JSON ([`crate::chat_actions`]).
+    pub actions: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -291,6 +302,8 @@ struct RawReply {
     questions: Vec<serde_json::Value>,
     #[serde(default)]
     draft: Option<serde_json::Value>,
+    #[serde(default)]
+    actions: Option<serde_json::Value>,
 }
 
 /// Reads a reply: the first JSON object in it. Anything else is an error (the reason, for
@@ -319,10 +332,11 @@ pub fn parse_reply(reply: &str, offer: &Offer) -> Result<Reply, String> {
         },
     };
     let text = raw.reply.trim().chars().take(MAX_MESSAGE).collect::<String>();
-    if text.is_empty() && draft.is_none() {
+    let actions = raw.actions.filter(|value| !value.is_null()).map(|value| value.to_string());
+    if text.is_empty() && draft.is_none() && actions.is_none() {
         return Err("the reply said nothing".into());
     }
-    Ok(Reply { text, questions, draft, draft_error })
+    Ok(Reply { text, questions, draft, draft_error, actions })
 }
 
 /// The steps of `after` that differ from `before` (new, or a changed title, rule or who): the
@@ -408,9 +422,10 @@ pub fn reads_like_a_workflow(text: &str) -> bool {
     })
 }
 
-/// What a worker (not the lead drafting a workflow) is asked after each of your messages: the
-/// conversation, and to answer the last one in plain text. Who it is comes in the system prompt.
-pub fn chat_prompt(company: &str, name: &str, turns: &[Turn]) -> String {
+/// What a bot (not the lead drafting a workflow) is asked after each of your messages: the
+/// conversation, and to answer the last one in plain text. Who it is comes in the system prompt;
+/// `actions` is what it may do from the chat ([`crate::chat_actions::section`]).
+pub fn chat_prompt(company: &str, name: &str, turns: &[Turn], actions: &str) -> String {
     let skip = turns.len().saturating_sub(PROMPT_TURNS);
     let mut talk: Vec<String> = Vec::new();
     if skip > 0 {
@@ -419,21 +434,24 @@ pub fn chat_prompt(company: &str, name: &str, turns: &[Turn]) -> String {
     talk.extend(turns.iter().skip(skip).map(|turn| format!("{}: {}", if turn.yours() { "User" } else { name }, said(turn))));
     format!(
         "You are {name}, a bot in the company {company}, in a direct conversation with the user (who runs the company). \
-         You have no tools here: you can't run anything, read files or change anything, so answer from what you know and \
-         say plainly when something needs a task instead.\n\n\
+         This answer is one call: you don't run commands or read files here, so the work itself goes in a task.\n\n\
+         {actions}\n\n\
          The conversation:\n<conversation>\n{}\n</conversation>\n\n\
-         Reply to the user's last message in plain text, as {name}, briefly (a few sentences at most).",
+         Reply to the user's last message in plain text, as {name}, briefly (a few sentences at most), then the block if you act.",
         talk.join("\n"),
     )
 }
 
 /// Writes a worker's plain answer down (see [`chat_prompt`]); an empty one is an error.
-pub fn answer_text(company: &Path, fox: &str, reply: &str, by: Option<&WrittenBy>) -> Result<Turn, String> {
-    let text: String = reply.trim().chars().take(MAX_MESSAGE).collect();
-    if text.is_empty() {
+pub fn answer_text(company: &Path, fox: &str, reply: &str, by: Option<&WrittenBy>, asked: &str) -> Result<Turn, String> {
+    let (text, block) = crate::chat_actions::split(reply);
+    let text: String = text.trim().chars().take(MAX_MESSAGE).collect();
+    let acted = crate::chat_actions::act(company, fox, block.as_deref(), asked);
+    if text.is_empty() && acted.is_none() {
         return Err("the reply was empty".into());
     }
     let turn = Turn {
+        acted,
         ts: crate::time::now(),
         by: fox.to_string(),
         text,
@@ -446,7 +464,7 @@ pub fn answer_text(company: &Path, fox: &str, reply: &str, by: Option<&WrittenBy
 }
 
 /// Writes the worker's reply down, and its draft (keeping the one before when it gave none).
-pub fn answer(company: &Path, fox: &str, reply: &Reply, by: Option<&WrittenBy>) -> Result<Turn, String> {
+pub fn answer(company: &Path, fox: &str, reply: &Reply, by: Option<&WrittenBy>, asked: &str) -> Result<Turn, String> {
     let mut drafted = false;
     if let Some(draft) = &reply.draft {
         // Once Create saved the draft, it carries that workflow's id; a later reply keeps it, so
@@ -473,9 +491,16 @@ pub fn answer(company: &Path, fox: &str, reply: &Reply, by: Option<&WrittenBy>) 
         files: Vec::new(),
         agent: by.map(|by| by.agent.clone()),
         model: by.map(|by| by.model.clone()),
+        acted: crate::chat_actions::act(company, fox, reply.actions.as_deref(), asked),
     };
     append(company, fox, &turn)?;
     Ok(turn)
+}
+
+/// Your latest message in the conversation: what an answer's actions are checked against
+/// ("start it", "make a task").
+pub fn last_asked(turns: &[Turn]) -> String {
+    turns.iter().rev().find(|turn| turn.yours()).map(|turn| turn.text.clone()).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -500,7 +525,7 @@ mod tests {
         let turn = say(company, "mira", "Does this change the list?", std::slice::from_ref(&saved)).unwrap();
         assert_eq!(turn.files, std::slice::from_ref(&saved));
         assert_eq!(turns(company, "mira")[0].files, std::slice::from_ref(&saved));
-        let prompt = chat_prompt("Acme", "Mira", &turns(company, "mira"));
+        let prompt = chat_prompt("Acme", "Mira", &turns(company, "mira"), "");
         assert!(prompt.contains(&format!("(They attached these files: {})", saved.display())), "{prompt}");
         // Only files is a message too; nothing at all is not.
         assert!(say(company, "mira", " ", std::slice::from_ref(&saved)).is_ok());
@@ -527,7 +552,7 @@ mod tests {
         let titles: Vec<&str> = kept.steps.iter().map(|step| step.title.as_str()).collect();
         assert_eq!(titles, ["Read last week's orders", "Approve"]);
         // The lead's next prompt carries the edited draft.
-        assert!(prompt(&offer(), "Reed", &[], Some(&kept)).contains("Read last week's orders"));
+        assert!(prompt(&offer(), "Reed", &[], Some(&kept), "").contains("Read last week's orders"));
     }
 
     #[test]
@@ -535,11 +560,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let company = dir.path();
         say(company, "ren", "How is the calendar fix going?", &[]).unwrap();
-        let prompt = chat_prompt("Kitsune Studio", "Ren", &turns(company, "ren"));
-        assert!(prompt.contains("User: How is the calendar fix going?") && prompt.contains("no tools"), "{prompt}");
-        assert!(!prompt.contains("JSON"), "no workflow draft: {prompt}");
-        assert!(answer_text(company, "ren", "  \n ", None).is_err());
-        let turn = answer_text(company, "ren", " Nearly done: the time zones are next. ", None).unwrap();
+        let prompt = chat_prompt("Kitsune Studio", "Ren", &turns(company, "ren"), "ACTIONS-SECTION");
+        assert!(prompt.contains("User: How is the calendar fix going?") && prompt.contains("ACTIONS-SECTION"), "{prompt}");
+        assert!(!prompt.contains("no tools") && !prompt.contains("\"draft\""), "no tools line, no workflow draft: {prompt}");
+        assert!(answer_text(company, "ren", "  \n ", None, "").is_err());
+        let turn = answer_text(company, "ren", " Nearly done: the time zones are next. ", None, "").unwrap();
         assert_eq!(turn.text, "Nearly done: the time zones are next.");
         assert_eq!(turns(company, "ren").len(), 2);
         assert!(draft(company, "ren").is_none());
@@ -552,8 +577,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let company = dir.path();
         let by = WrittenBy { agent: "codex".into(), model: String::new() };
-        answer_text(company, "ren", "Done.", Some(&by)).unwrap();
-        answer(company, "ren", &parse_reply(r#"{"reply": "Anything else?"}"#, &offer()).unwrap(), Some(&WrittenBy { agent: "claude".into(), model: "haiku".into() })).unwrap();
+        answer_text(company, "ren", "Done.", Some(&by), "").unwrap();
+        answer(company, "ren", &parse_reply(r#"{"reply": "Anything else?"}"#, &offer()).unwrap(), Some(&WrittenBy { agent: "claude".into(), model: "haiku".into() }), "").unwrap();
         let read = turns(company, "ren");
         assert_eq!((read[0].agent.as_deref(), read[0].model.as_deref()), (Some("codex"), Some("")));
         assert_eq!((read[1].agent.as_deref(), read[1].model.as_deref()), (Some("claude"), Some("haiku")));
@@ -597,7 +622,7 @@ mod tests {
         let turns: Vec<Turn> = (0..25)
             .map(|n| Turn { by: if n % 2 == 0 { GOD.into() } else { "reed".into() }, text: format!("message {n}"), ..Turn::default() })
             .collect();
-        let text = prompt(&offer(), "Reed", &turns, None);
+        let text = prompt(&offer(), "Reed", &turns, None, "");
         assert!(text.contains("(Earlier, 5 messages; the user said: message 0 / message 2 / message 4)"), "{text}");
         assert!(!text.contains("User: message 4\n") && text.contains("Reed: message 5") && text.contains("User: message 24"), "{text}");
     }
@@ -642,23 +667,23 @@ mod tests {
         )
         .unwrap();
         assert_eq!(reply.draft_error, None);
-        let turn = answer(company, "reed", &reply, None).unwrap();
+        let turn = answer(company, "reed", &reply, None, "").unwrap();
         assert!(turn.drafted && !turn.yours());
         let all = turns(company, "reed");
         assert_eq!(all.len(), 2);
         assert!(all[0].yours() && all[1].questions == vec!["Ask me first"]);
         assert_eq!(draft(company, "reed").unwrap().name, "Top complaint");
         // The prompt carries the conversation and the draft.
-        let text = prompt(&offer(), "Reed", &all, draft(company, "reed").as_ref());
+        let text = prompt(&offer(), "Reed", &all, draft(company, "reed").as_ref(), "");
         assert!(text.contains("User: Every Monday, fix the top complaint.") && text.contains("Reed: Drafted.") && text.contains("Top complaint"), "{text}");
         assert!(text.contains("ren (Ren, backend)") && text.contains("one of booking"), "{text}");
         // A reply with no draft keeps the one before.
-        answer(company, "reed", &parse_reply(r#"{"reply": "Anything else?"}"#, &offer()).unwrap(), None).unwrap();
+        answer(company, "reed", &parse_reply(r#"{"reply": "Anything else?"}"#, &offer()).unwrap(), None, "").unwrap();
         assert_eq!(draft(company, "reed").unwrap().name, "Top complaint");
         // Once saved as a workflow, the draft keeps its id through later replies.
         let saved = Workflow { id: "top-complaint".into(), ..draft(company, "reed").unwrap() };
         save_draft(company, "reed", &saved).unwrap();
-        answer(company, "reed", &reply, None).unwrap();
+        answer(company, "reed", &reply, None, "").unwrap();
         assert_eq!(draft(company, "reed").unwrap().id, "top-complaint");
         clear(company, "reed").unwrap();
         assert!(turns(company, "reed").is_empty() && draft(company, "reed").is_none());
@@ -667,10 +692,12 @@ mod tests {
     /// The lead is told that a one-off ask is a task, and to draft only what repeats.
     #[test]
     fn the_lead_is_told_one_off_work_is_a_task() {
-        let text = prompt(&offer(), "Reed", &[], None);
+        let text = prompt(&offer(), "Reed", &[], None, "ACTIONS-SECTION");
         assert!(text.contains("One-off work is a task, not a workflow"), "{text}");
         assert!(text.contains("Draft a workflow only when the user wants it to repeat"), "{text}");
         assert!(text.contains("leave \"draft\" null"), "{text}");
+        assert!(text.contains("ACTIONS-SECTION") && text.contains("\"actions\""), "{text}");
+        assert!(!text.contains("can't make the task"), "{text}");
     }
 
     /// Discard draft drops the draft and its saved id, keeps the conversation, and leaves a
@@ -731,7 +758,7 @@ mod tests {
         for text in ["make a task, and start the task", "No workflow please", "Don't make a workflow", "just drop it", "Make it a task instead", "discard the draft"] {
             assert!(says_no_workflow(text), "{text}");
         }
-        for text in ["Every Monday send the numbers", "Which project? Website", "Ask me before the last step"] {
+        for text in ["Every Monday send the numbers", "Which project? Website", "Ask me before the last step", "drop it in the shared folder when the report is ready", "the step after review should make a task for Mira"] {
             assert!(!says_no_workflow(text), "{text}");
         }
         assert!(!says_no_workflow("taskforce report weekly"));
@@ -744,8 +771,8 @@ mod tests {
         let company = tmp.path();
         let json = r#"{"reply": "Drafted.", "draft": {"name": "Top complaint", "budget_per_run": 5, "steps": [{"title": "Fix", "rule": "", "who": {"kind": "worker", "id": "ren"}}]}}"#;
         let reply = parse_reply(json, &offer()).unwrap();
-        assert!(answer(company, "reed", &reply, None).unwrap().drafted);
+        assert!(answer(company, "reed", &reply, None, "").unwrap().drafted);
         let again = parse_reply(&json.replace("Drafted.", "I can't do that here."), &offer()).unwrap();
-        assert!(!answer(company, "reed", &again, None).unwrap().drafted);
+        assert!(!answer(company, "reed", &again, None, "").unwrap().drafted);
     }
 }

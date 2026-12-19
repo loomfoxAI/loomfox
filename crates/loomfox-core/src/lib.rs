@@ -26,6 +26,7 @@ pub mod bots;
 pub mod browser;
 pub mod approval;
 pub mod channel;
+pub mod chat_actions;
 pub mod decided;
 pub mod dm_read;
 pub mod checks;

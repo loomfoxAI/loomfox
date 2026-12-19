@@ -241,7 +241,7 @@ pub fn wake(host: &Arc<Host>, company: &Company, channel: &Channel, post: &Post,
     }
     let fox = company.foxes().into_iter().find(|fox| fox.id == worker).ok_or("The bot is gone.")?;
     let project = project_for(company, channel);
-    let mut prompt = channel::wake_prompt(channel, &channel::posts(channel), post, &fox.name);
+    let mut prompt = channel::wake_prompt_for(company, channel, &channel::posts(channel), post, worker, &fox.name);
     if project.id.is_empty() {
         prompt.push_str(&format!("\n\nYou're in #{}'s folder; no code project is linked.", channel.name));
     }

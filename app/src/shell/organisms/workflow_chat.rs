@@ -77,6 +77,8 @@ pub(in crate::shell) struct DirectUi {
     /// The lead's conversation is drafting a workflow ([`workflow_chat::drafting`]); otherwise
     /// it is a conversation like any other bot's.
     pub drafting: bool,
+    /// What followed the answers' actions: tasks made from a proposal, and starts.
+    pub ledger: loomfox_core::chat_actions::Ledger,
 }
 
 impl DirectUi {
@@ -129,6 +131,7 @@ impl DirectUi {
             tasked: None,
             making: false,
             drafting: false,
+            ledger: Default::default(),
         }
     }
 }
@@ -171,6 +174,7 @@ impl Shell {
         self.direct.events = crate::shell::organisms::ai::dm::dm_events(&path, fox);
         self.direct.draft = workflow_chat::draft(&path, fox);
         self.direct.drafting = workflow_chat::drafting(&path, fox);
+        self.direct.ledger = loomfox_core::chat_actions::Ledger::read(&workflow_chat::dir(&path, fox));
         self.direct.fox = fox.to_string();
     }
 
@@ -353,7 +357,8 @@ impl Shell {
                 let offer = self.wf_offer();
                 let (turns, reading, line) = Self::dm_files(&path, &fox, &self.direct.turns, &writer.who);
                 refused = line;
-                let prompt = workflow_chat::prompt(&offer, &writer.who, &turns, self.direct.draft.as_ref());
+                let actions = loomfox_core::chat_actions::section_for(&path, &fox);
+                let prompt = workflow_chat::prompt(&offer, &writer.who, &turns, self.direct.draft.as_ref(), &actions);
                 Self::ask_as_reading(writer, prompt, reading, cx).map(|(who, task)| (who, task, offer))
             });
         let (who, task, offer) = match started {
@@ -364,6 +369,8 @@ impl Shell {
                 return;
             },
         };
+        // Your message the answer is to: its actions are checked against it ("start it").
+        let asked = workflow_chat::last_asked(&self.direct.turns);
         self.direct.run += 1;
         let run = self.direct.run;
         self.direct.busy = Some(t!("dm.drafting_who", who = who).into_owned());
@@ -375,7 +382,7 @@ impl Shell {
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             let reply = task.await;
-            let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 if this.direct.run != run || this.direct.fox != fox {
                     return;
                 }
@@ -384,10 +391,12 @@ impl Shell {
                 let read = reply
                     .map_err(|error| error.lines().next().unwrap_or_default().chars().take(160).collect::<String>())
                     .and_then(|reply| workflow_chat::parse_reply(&reply, &offer))
-                    .and_then(|reply| workflow_chat::answer(&path, &fox, &reply, written.as_ref()));
+                    .and_then(|reply| workflow_chat::answer(&path, &fox, &reply, written.as_ref(), &asked));
                 match read {
                     Ok(turn) => {
+                        let acted = turn.acted.clone();
                         this.direct.turns.push(turn);
+                        this.chat_after_answer(&fox, acted.as_ref(), window, cx);
                         this.direct.draft = workflow_chat::draft(&path, &fox);
                         if let Some(after) = &this.direct.draft
                             && before.as_ref() != Some(after)
@@ -439,7 +448,8 @@ impl Shell {
                 written = Some(by);
                 let (turns, reading, line) = Self::dm_files(&path, &fox, &self.direct.turns, &writer.who);
                 refused = line;
-                let prompt = workflow_chat::chat_prompt(&name, &writer.who, &turns);
+                let actions = loomfox_core::chat_actions::section_for(&path, &fox);
+                let prompt = workflow_chat::chat_prompt(&name, &writer.who, &turns, &actions);
                 Self::ask_as_reading(writer, prompt, reading, cx)
             });
         let (who, task) = match started {
@@ -450,6 +460,8 @@ impl Shell {
                 return;
             },
         };
+        // Your message the answer is to: its actions are checked against it ("start it").
+        let asked = workflow_chat::last_asked(&self.direct.turns);
         self.direct.run += 1;
         let run = self.direct.run;
         self.direct.busy = Some(t!("dm.writing_who", who = who).into_owned());
@@ -460,16 +472,20 @@ impl Shell {
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             let reply = task.await;
-            let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 if this.direct.run != run || this.direct.fox != fox {
                     return;
                 }
                 this.direct.busy = None;
                 let read = reply
                     .map_err(|error| error.lines().next().unwrap_or_default().chars().take(160).collect::<String>())
-                    .and_then(|reply| workflow_chat::answer_text(&path, &fox, &reply, written.as_ref()));
+                    .and_then(|reply| workflow_chat::answer_text(&path, &fox, &reply, written.as_ref(), &asked));
                 match read {
-                    Ok(turn) => this.direct.turns.push(turn),
+                    Ok(turn) => {
+                        let acted = turn.acted.clone();
+                        this.direct.turns.push(turn);
+                        this.chat_after_answer(&fox, acted.as_ref(), window, cx);
+                    },
                     Err(why) => this.direct.error = Some(dm_error(&who, &why)),
                 }
                 cx.notify();
@@ -563,6 +579,8 @@ impl Shell {
         // Once the task is made, the button goes: a second press would make it again.
         let made = matches!(self.direct.tasked, Some(Ok(_)));
         let asked = !made && (self.direct.asked.is_some() || self.direct.turns.iter().any(Turn::yours));
+        // Drafting with nothing drafted yet still has a way out.
+        let draft = draft || self.direct.drafting;
         if !asked && !draft && self.direct.tasked.is_none() {
             return None;
         }
@@ -683,6 +701,10 @@ impl Shell {
                 let mut extra: Vec<AnyElement> = Vec::new();
                 if turn.drafted {
                     extra.push(div().text_xs().text_color(brand::apricot()).child(t!("dm.updated_draft").to_string()).into_any_element());
+                }
+                if let Some(acted) = turn.acted.as_ref().filter(|_| !turn.yours()) {
+                    let place = crate::shell::organisms::chat_actions::Place::Dm { fox: dm.fox.clone() };
+                    extra.extend(self.acted_card(&format!("dm-acted-{ix}"), place, &turn.ts, acted, &dm.ledger, theme, cx));
                 }
                 if !turn.yours() && ix == last && dm.busy.is_none() && !turn.questions.is_empty() {
                     extra.push(

@@ -3685,13 +3685,22 @@ impl Shell {
         // A bot's face and name open its page; the rest of the row opens the thread.
         let face = self.bot_link(format!("ch-face-{ix}"), &post.by, crate::shell::molecules::foxes::LinkLook::Face, face, cx);
         let arrived = changes::arrived(&self.post_scope(company), &post.id, changes::paced(motion::ENTER * 2)).is_some();
-        let cards: Vec<AnyElement> = channel::task_ids(&post.text)
+        let mut cards: Vec<AnyElement> = channel::task_ids(&post.text)
             .into_iter()
             .filter(|id| owners.get(id).is_none_or(|owner| *owner == post.id))
             .filter_map(|id| task_row(company, &id).map(|row| (id, row)))
             .enumerate()
             .map(|(k, (id, row))| self.post_task_card(company, row, &id, &format!("{ix}-{k}"), theme, cx))
             .collect();
+        // A bot's action block: shown as a card to press, never run from the post.
+        let (shown_text, block) = if post.by == GOD { (post.text.clone(), None) } else { loomfox_core::chat_actions::split(&post.text) };
+        let channel_name = self.ch.data.as_ref().map(|data| data.name.clone()).unwrap_or_default();
+        if let (Some(json), Some(item)) = (block, company.channels.iter().find(|item| item.name == channel_name)) {
+            let acted = crate::shell::organisms::chat_actions::channel_acted(&company.path, &post.by, &json);
+            let ledger = crate::shell::organisms::chat_actions::channel_ledger(&item.dir);
+            let place = crate::shell::organisms::chat_actions::Place::Channel { name: channel_name.clone(), post: post.id.clone() };
+            cards.extend(self.acted_card(&format!("ch-acted-{ix}"), place, &post.id, &acted, &ledger, theme, cx));
+        }
         let data = self.ch.data.as_ref();
         let session = post.run.and_then(|run| data.and_then(|data| data.session(run)));
         // The files it names that are there; a click shows one in its folder.
@@ -3845,7 +3854,7 @@ impl Shell {
                 let mark = icon(crate::tokens::icons::CHECK).size(px(12.0)).text_color(gpui::rgb(0xAAA9AD)).into_any_element();
                 probed(format!("ch-sent-{ix}"), crate::shell::organisms::ai::trace::delivery_line(mark, words, gpui::rgb(0x8E8D91).into()))
             });
-            let text = div().child(self.chat_text(&format!("post-{}", post.id), &post.text, Some(company), theme, cx)).into_any_element();
+            let text = div().child(self.chat_text(&format!("post-{}", post.id), &shown_text, Some(company), theme, cx)).into_any_element();
             div()
                 .id(("ch-post", ix))
                 .group(group.clone())
@@ -3899,7 +3908,7 @@ impl Shell {
                         )
                         .when(!run_line.is_empty(), |this| this.child(div().mt_1().mb_1().flex().flex_col().children(run_line)))
                         // Markdown, fenced code with Copy, and @mentions, task ids and links that open.
-                        .child(div().text_sm().line_height(px(21.0)).child(self.chat_text(&format!("post-{}", post.id), &post.text, Some(company), theme, cx)))
+                        .child(div().text_sm().line_height(px(21.0)).child(self.chat_text(&format!("post-{}", post.id), &shown_text, Some(company), theme, cx)))
                         .when(!checkpoints.is_empty(), |this| this.child(div().mt_2().flex().flex_col().gap_1().children(checkpoints)))
                         .when(!pictures.is_empty(), |this| this.child(div().mt_2().flex().flex_wrap().gap_2().children(pictures)))
                         .when(!chips.is_empty(), |this| this.child(div().mt_2().flex().flex_wrap().gap_2().children(chips)))
