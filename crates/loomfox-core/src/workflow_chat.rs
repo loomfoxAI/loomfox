@@ -475,9 +475,13 @@ pub fn work_prompt(company: &str, name: &str, turns: &[Turn], actions: &str) -> 
          Use your tools: look things up, read and change files, run what you need. Code changes in a code project go on \
          a branch or worktree, never straight onto main.\n\n\
          The conversation:\n<conversation>\n{}\n</conversation>\n\n\
-         When you are done, send your reply to the user's last message once, briefly, with the block at its end if you act:\n\
+         When you are done, send your reply to the user's last message once, briefly:\n\
          loomfox dm reply --body \"…\"\n\
-         (or --body-file for a long one). The user sees only what you send that way.",
+         The user sees only what you send that way. When you act, the block goes inside that reply, at its end, never \
+         only in your last words: write the whole reply, block included, to a file and send it with \
+         loomfox dm reply --body-file <file>. The app does what the block asks and shows how it went in its own card \
+         under your reply, so never say a task was made or started, or a page opened: say what you asked for \
+         (\"I asked for two tasks: …\").",
         talk.join("\n"),
     )
 }
@@ -822,6 +826,9 @@ mod tests {
         assert!(prompt.contains("User: Find out why the login fails") && prompt.contains("ACTIONS-SECTION"), "{prompt}");
         assert!(prompt.contains("loomfox dm reply --body") && prompt.contains("Use your tools") && prompt.contains("never straight onto main"), "{prompt}");
         assert!(!prompt.contains("no tools") && !prompt.contains("don't run commands"), "{prompt}");
+        // The block goes inside the reply, sent from a file; and the bot never claims what the app's card says.
+        assert!(prompt.contains("the block goes inside that reply") && prompt.contains("loomfox dm reply --body-file <file>"), "{prompt}");
+        assert!(prompt.contains("never say a task was made or started"), "{prompt}");
         let turn = reply_from_run(company, "mira", 7, " The session cookie expires early. ").unwrap();
         assert_eq!((turn.by.as_str(), turn.text.as_str(), turn.run, turn.acted.as_ref()), ("mira", "The session cookie expires early.", Some(7), None));
         assert_eq!(turns(company, "mira").last(), Some(&turn));

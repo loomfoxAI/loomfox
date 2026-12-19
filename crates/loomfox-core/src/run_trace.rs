@@ -1289,6 +1289,51 @@ fn search_links(output: &str) -> Vec<Source> {
         .collect()
 }
 
+/// What the agent wrote in its own words in its last turn, from a Claude Code transcript or a
+/// Codex rollout (`text`): only the agent's text parts, after the last prompt it was given.
+/// Never its thinking, its calls' input or their results, a subagent's records, or a prompt
+/// (which may quote anything).
+pub fn last_turn_said(text: &str) -> String {
+    let mut said: Vec<String> = Vec::new();
+    let parts_text = |parts: Option<&Value>, kind: &str| -> Vec<String> {
+        parts
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|part| part.get("type").and_then(Value::as_str) == Some(kind))
+            .filter_map(|part| part.get("text").and_then(Value::as_str).map(str::to_string))
+            .collect()
+    };
+    for line in text.lines() {
+        let Ok(value) = serde_json::from_str::<Value>(line) else { continue };
+        if value.get("isSidechain").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        match value.get("type").and_then(Value::as_str) {
+            // Claude Code.
+            Some("user") => {
+                let content = value.pointer("/message/content");
+                let result = content.and_then(Value::as_array).is_some_and(|parts| parts.iter().any(|part| part.get("type").and_then(Value::as_str) == Some("tool_result")));
+                if !result && value.get("isMeta").and_then(Value::as_bool) != Some(true) {
+                    said.clear();
+                }
+            },
+            Some("assistant") => said.extend(parts_text(value.pointer("/message/content"), "text")),
+            // Codex.
+            Some("response_item") => {
+                let Some(payload) = value.get("payload").filter(|payload| payload.get("type").and_then(Value::as_str) == Some("message")) else { continue };
+                match payload.get("role").and_then(Value::as_str) {
+                    Some("user") => said.clear(),
+                    Some("assistant") => said.extend(parts_text(payload.get("content"), "output_text")),
+                    _ => {},
+                }
+            },
+            _ => {},
+        }
+    }
+    said.join("\n\n")
+}
+
 /// Whether a prompt ("Allow Bash: rm -rf dist?") asks about this call.
 fn asks_about(detail: &str, tool: &str, target: &str) -> bool {
     let (asked_tool, asked) = prompt_words(detail);
@@ -1314,6 +1359,38 @@ fn prompt_words(detail: &str) -> (String, String) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Only the agent's own text in its last turn: never a prompt, a tool's input or result, its
+    /// thinking or a subagent's records (any of which can carry a block).
+    #[test]
+    fn last_turn_said_is_the_agents_own_text_in_its_last_turn() {
+        let fence = "```loomfox-action {\"fire\": {\"bot\": \"ren\"}} ```";
+        let lines = [
+            json!({"type": "user", "message": {"content": format!("Earlier prompt {fence}")}}),
+            json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "earlier answer"}]}}),
+            json!({"type": "user", "message": {"content": format!("The prompt {fence}")}}),
+            json!({"type": "assistant", "message": {"content": [{"type": "thinking", "thinking": fence}, {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": fence}}]}}),
+            json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": fence}]}}),
+            json!({"type": "user", "isMeta": true, "message": {"content": "a hook's note"}}),
+            json!({"type": "assistant", "isSidechain": true, "message": {"content": [{"type": "text", "text": fence}]}}),
+            json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "Sent."}, {"type": "text", "text": "```loomfox-action\n{}\n```"}]}}),
+        ];
+        let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        assert_eq!(last_turn_said(&text), "Sent.\n\n```loomfox-action\n{}\n```");
+        // A prompt after it starts over.
+        let more = format!("{text}{}\n", json!({"type": "user", "message": {"content": "next"}}));
+        assert_eq!(last_turn_said(&more), "");
+        // Codex: its assistant messages after the last user one.
+        let codex_text = [
+            json!({"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": fence}]}}),
+            json!({"type": "response_item", "payload": {"type": "reasoning", "summary": [{"type": "summary_text", "text": fence}]}}),
+            json!({"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Done."}]}}),
+        ]
+        .iter()
+        .map(|line| format!("{line}\n"))
+        .collect::<String>();
+        assert_eq!(last_turn_said(&codex_text), "Done.");
+    }
 
     // Made-up transcripts in Claude Code's line shapes: nothing here comes from a real session.
 
