@@ -289,6 +289,14 @@ pub struct AccessRequest {
     /// ([`command::CommandRecord::can_always`]), never the company folder.
     #[serde(default, skip)]
     pub always: bool,
+    /// Whether the call itself could have an Always allow rule (a plain call of a read-only
+    /// program), wherever it runs: only from the record.
+    #[serde(default, skip)]
+    pub plain: bool,
+    /// What a Bash call asks besides its command and description, as JSON ("timeout",
+    /// "dangerouslyDisableSandbox"): only from the record, shown on its page.
+    #[serde(default, skip)]
+    pub extra: String,
     /// A command request's tool, as its agent names it: "Bash", "WebFetch".
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub tool: String,

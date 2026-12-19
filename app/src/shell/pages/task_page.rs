@@ -2660,7 +2660,7 @@ impl Shell {
                         Button::new(("tp-run-stop", n), t!("co.stop")).variant(ButtonVariant::Outline).size(ButtonSize::Xs).on_click(cx.listener(
                             move |this, _, _, cx| {
                                 cx.stop_propagation();
-                                this.co.stop = Some(live.clone());
+                                this.stop_run(live.clone(), cx);
                                 cx.notify();
                             },
                         )),

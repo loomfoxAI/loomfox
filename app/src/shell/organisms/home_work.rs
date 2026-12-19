@@ -712,7 +712,7 @@ impl Shell {
             TaskAction::Answer(run) => self.need_action(NeedAction::Answer(run), window, cx),
             TaskAction::Resume(bot) => self.resume(&bot, cx),
             TaskAction::Stop(run) => {
-                self.co.stop = Some(run);
+                self.stop_run(run, cx);
                 cx.notify();
             },
         }

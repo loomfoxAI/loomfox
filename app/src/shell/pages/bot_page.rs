@@ -1982,11 +1982,11 @@ impl Shell {
                 None => this,
             })
             .when_some(live, |this, live| {
-                // The same Stop as Home's: it asks first, then ends the session.
+                // The same Stop as Home's: it ends the session at once.
                 this.child(probed(
                     "worker-run-stop",
                     outline("worker-run-stop", t!("bot.stop_run").to_string()).on_click(cx.listener(move |this, _, _, cx| {
-                        this.co.stop = Some(live.clone());
+                        this.stop_run(live.clone(), cx);
                         cx.notify();
                     })),
                 ))

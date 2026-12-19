@@ -24,6 +24,11 @@ pub(in crate::shell) enum CardTone {
     Live,
 }
 
+/// A chat's Stop with "esc" beside it: Esc stops the bot's turn too (see `Shell::escape_stops`).
+pub(in crate::shell) fn stop_with_esc(stop: impl IntoElement) -> Div {
+    div().flex().flex_none().items_center().gap(px(6.0)).child(crate::ui::kbd::Kbd::new("esc")).child(stop)
+}
+
 /// The frame every card shares: at most [`CARD_WIDTH`], a hairline border, rounded, padded.
 pub(in crate::shell) fn card(tone: CardTone, theme: &Theme) -> Div {
     let (border, fill) = match tone {

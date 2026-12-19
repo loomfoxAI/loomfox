@@ -68,6 +68,11 @@ impl TextSelection {
         Self::default()
     }
 
+    /// `focus` is one of the selection's own: the keys are on the chat's text, clicked to select.
+    pub fn owns(&self, focus: &FocusHandle) -> bool {
+        self.0.borrow().focus.values().any(|own| own == focus)
+    }
+
     fn focus(&self, scope: &SharedString, cx: &mut App) -> FocusHandle {
         self.0.borrow_mut().focus.entry(scope.clone()).or_insert_with(|| cx.focus_handle()).clone()
     }
