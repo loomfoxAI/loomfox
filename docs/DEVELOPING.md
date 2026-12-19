@@ -90,7 +90,11 @@ Reads the `~/loomfox` folder described in `~/loomfox/README.md`:
   stood on it alone is taken back). Revocation fails closed: an unreadable ledger
   (`folder-trust.json`) or Claude Code file is an error and nothing is written; a missing home
   folder counts as failed; the firing still completes and names the folders to remove in
-  Settings › Access. `loomfox_wrote` reads every company's ledger (Claude Code's file is the
+  Settings › Access. Its grants and ledger entries are dropped even then; a ledger entry left
+  standing on no bot whose take-back failed is marked `pending_revoke`, retried by every sweep,
+  and listed in Settings › Access with Remove (`folder_trust::left_trusted`). `trust_claude_for`
+  reads the ledger before touching Claude Code's file, and takes the trust back if recording it
+  fails. Undo refuses while any grant or ledger entry for the id is left. `loomfox_wrote` reads every company's ledger (Claude Code's file is the
   user's), and an unreadable one counts as Loomfox's. Undo clears `trust_folders` and
   `trust_projects` in the Trash copy, checked by re-reading it, before the folder moves back,
   and gives no grant or trust back (the bot asks again through Allow; the notice says how many

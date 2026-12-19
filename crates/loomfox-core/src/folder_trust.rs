@@ -114,6 +114,10 @@ pub struct Written {
     pub scope: String,
     pub bots: Vec<String>,
     pub at: String,
+    /// Standing on no bot, it should have been taken back from Claude Code's file and that
+    /// failed: [`sweep`] and the next revoke try again, and Settings › Access lists it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending_revoke: bool,
 }
 
 /// The ledger: none yet is empty; one that can't be read or parsed is an error, so nothing that
@@ -186,19 +190,20 @@ pub fn loomfox_wrote(company: &Path, dir: &Path) -> bool {
 /// bots, time), and a later bot standing on the same entry is added to it. An entry that was
 /// there already, which you made, is never recorded.
 pub fn trust_claude_for(company: &Path, bots: &[String], scope: &str, file: &Path, dir: &Path) -> Result<Trusted, String> {
+    // The ledger first: an unreadable one stops this before Claude Code's file is touched.
+    let mut entries = read_ledger(company)?;
     let done = trust_claude(file, dir)?;
     if done == Trusted::NoClaude {
         return Ok(done);
     }
     let key = key_of(dir);
-    let mut entries = read_ledger(company)?;
     let at = entries.iter().position(|entry| entry.folder == key && entry.scope == scope);
     if at.is_none() && done == Trusted::Already {
         return Ok(done);
     }
     let before = entries.clone();
     let at = at.unwrap_or_else(|| {
-        entries.push(Written { agent: "claude".into(), folder: key, scope: scope.into(), bots: Vec::new(), at: crate::time::now() });
+        entries.push(Written { agent: "claude".into(), folder: key, scope: scope.into(), bots: Vec::new(), at: crate::time::now(), pending_revoke: false });
         entries.len() - 1
     });
     for bot in bots {
@@ -206,8 +211,15 @@ pub fn trust_claude_for(company: &Path, bots: &[String], scope: &str, file: &Pat
             entries[at].bots.push(bot.clone());
         }
     }
-    if entries != before {
-        write_ledger(company, &entries)?;
+    entries[at].pending_revoke = false;
+    if entries != before
+        && let Err(error) = write_ledger(company, &entries)
+    {
+        // Unrecorded, the entry would pass for one of yours: take back what was just written.
+        if done == Trusted::Written {
+            let _ = untrust_claude(file, dir);
+        }
+        return Err(error);
     }
     Ok(done)
 }
@@ -355,9 +367,77 @@ pub struct FolderGrant {
     pub at: String,
 }
 
-/// The folders you let single bots work in.
+/// The folders you let single bots work in (none when the file can't be read; [`grants`] says).
 pub fn folder_grants(company: &Path) -> Vec<FolderGrant> {
-    crate::read_regular(&company.join(GRANTS)).and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
+    grants(company).unwrap_or_default()
+}
+
+/// [`folder_grants`], or why the file can't be read: none yet is empty.
+pub fn grants(company: &Path) -> Result<Vec<FolderGrant>, String> {
+    let path = company.join(GRANTS);
+    match std::fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("{}: {error}", path.display())),
+        Ok(meta) if !meta.is_file() => return Err(format!("{} isn't a file.", path.display())),
+        Ok(_) => {},
+    }
+    let text = crate::read_regular(&path).ok_or_else(|| format!("{} can't be read.", path.display()))?;
+    serde_json::from_str(&text).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+/// Bot `bot` is gone: its grants come out of the grants file, whether or not Claude Code's file
+/// can be changed too. An unreadable grants file is left and is an error.
+pub fn drop_grants(company: &Path, bot: &str) -> Result<(), String> {
+    let mut list = grants(company)?;
+    let before = list.len();
+    list.retain(|grant| grant.bot != bot);
+    if list.len() != before { write_grants(company, &list) } else { Ok(()) }
+}
+
+/// Bot `bot` is gone: it comes off every entry of the ledger, without touching Claude Code's
+/// file. An entry left standing on no bot is marked [`Written::pending_revoke`], for [`sweep`]
+/// and Settings › Access.
+pub fn drop_from_ledger(company: &Path, bot: &str) -> Result<(), String> {
+    let mut entries = read_ledger(company)?;
+    let before = entries.clone();
+    for entry in entries.iter_mut().filter(|entry| entry.bots.iter().any(|id| id == bot)) {
+        entry.bots.retain(|id| id != bot);
+        entry.pending_revoke |= entry.bots.is_empty();
+    }
+    if entries != before { write_ledger(company, &entries) } else { Ok(()) }
+}
+
+/// Whether bot `bot` has no grant and no ledger entry left; an unreadable file is an error.
+pub fn holds_nothing(company: &Path, bot: &str) -> Result<bool, String> {
+    Ok(!grants(company)?.iter().any(|grant| grant.bot == bot) && !read_ledger(company)?.iter().any(|entry| entry.bots.iter().any(|id| id == bot)))
+}
+
+/// The folders Loomfox wrote Claude Code's trust of that no bot stands behind and that are still
+/// trusted (a take-back failed, or is waiting): Settings › Access lists them with Remove.
+pub fn left_trusted(company: &Path, claude_json: &Path) -> Vec<String> {
+    let mut out: Vec<String> = written(company)
+        .into_iter()
+        .filter(|entry| entry.bots.is_empty() && (entry.pending_revoke || entry.scope.starts_with("project:")))
+        .filter(|entry| claude_trusted(claude_json, Path::new(&entry.folder)))
+        .map(|entry| entry.folder)
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Remove on a [`left_trusted`] row: takes back Claude Code's trust of `folder` and clears the
+/// entry's mark. Only for an entry standing on no bot.
+pub fn remove_left(company: &Path, folder: &str, claude_json: &Path) -> Result<(), String> {
+    let mut entries = read_ledger(company)?;
+    if !entries.iter().any(|entry| entry.folder == folder && entry.bots.is_empty()) {
+        return Err("A bot still stands behind that folder; remove its access instead.".into());
+    }
+    untrust_claude(claude_json, Path::new(folder))?;
+    for entry in entries.iter_mut().filter(|entry| entry.folder == folder && entry.bots.is_empty()) {
+        entry.pending_revoke = false;
+    }
+    write_ledger(company, &entries)
 }
 
 fn write_grants(company: &Path, grants: &[FolderGrant]) -> Result<(), String> {
@@ -405,7 +485,7 @@ pub fn grant_folder(company: &Path, bot: &str, dir: &Path, claude_json: &Path, c
 /// Takes back one bot's grant of one folder ([`grant_folder`]); Claude Code's trust Loomfox wrote
 /// for it goes when nothing else stands behind it ([`sweep`]).
 pub fn revoke_folder(company: &Path, bot: &str, folder: &str, claude_json: &Path) -> Result<Revoked, String> {
-    let mut grants = folder_grants(company);
+    let mut grants = grants(company)?;
     let before = grants.len();
     grants.retain(|grant| !(grant.bot == bot && grant.folder == folder));
     let mut revoked = Revoked::default();
@@ -447,6 +527,17 @@ fn sweep(company: &Path, claude_json: &Path) -> Result<Vec<(String, Vec<String>)
     let mut undone = Vec::new();
     for mut entry in read_ledger(company)? {
         if entry.scope.starts_with("project:") {
+            // One whose take-back failed before is tried again; failing, it stays marked.
+            if entry.pending_revoke && entry.bots.is_empty() {
+                match untrust_claude(claude_json, Path::new(&entry.folder)) {
+                    Ok(true) => {
+                        entry.pending_revoke = false;
+                        undone.push((entry.folder.clone(), Vec::new()));
+                    },
+                    Ok(false) => entry.pending_revoke = false,
+                    Err(_) => {},
+                }
+            }
             left.push(entry);
             continue;
         }
@@ -481,6 +572,7 @@ pub fn drop_from_projects(company: &Path, bot: &str, claude_json: &Path) -> Resu
                 Ok(false) => {},
                 Err(_) => failed.push(entry.folder.clone()),
             }
+            entry.pending_revoke = failed.last() == Some(&entry.folder);
         }
     }
     if let Err(error) = write_ledger(company, &entries) {
@@ -720,6 +812,65 @@ mod tests {
         assert_eq!(std::fs::read_to_string(company.join(LEDGER)).unwrap(), "not json", "left as it was");
         assert!(revoke_bot(&company, "fern", &claude).is_err(), "the sweep stops too");
         assert!(claude_trusted(&claude, &folder));
+    }
+
+    #[test]
+    fn an_unreadable_ledger_stops_a_trust_before_claude_codes_file_is_touched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let company = tmp.path().join("co");
+        let folder = tmp.path().join("work");
+        std::fs::create_dir_all(&company).unwrap();
+        std::fs::create_dir_all(&folder).unwrap();
+        let claude = tmp.path().join(".claude.json");
+        std::fs::write(&claude, "{\"projects\": {}}").unwrap();
+        std::fs::write(company.join(LEDGER), "not json").unwrap();
+        assert!(trust_claude_for(&company, &["fern".to_string()], CHANNELS, &claude, &folder).is_err());
+        assert_eq!(std::fs::read_to_string(&claude).unwrap(), "{\"projects\": {}}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_ledger_that_cant_be_written_takes_the_trust_back() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let company = tmp.path().join("co");
+        let folder = tmp.path().join("work");
+        std::fs::create_dir_all(&company).unwrap();
+        std::fs::create_dir_all(&folder).unwrap();
+        let claude = tmp.path().join(".claude.json");
+        std::fs::write(&claude, "{\"projects\": {}}").unwrap();
+        std::fs::set_permissions(&company, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let done = trust_claude_for(&company, &["fern".to_string()], CHANNELS, &claude, &folder);
+        std::fs::set_permissions(&company, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(done.is_err());
+        assert!(!claude_trusted(&claude, &folder), "rolled back");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_project_take_back_is_kept_listed_and_tried_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let company = tmp.path().join("co");
+        let folder = tmp.path().join("work");
+        let home = tmp.path().join("home");
+        for dir in [&company, &folder, &home] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let claude = home.join(".claude.json");
+        std::fs::write(&claude, "{\"projects\": {}}").unwrap();
+        trust_claude_for(&company, &["fern".to_string()], "project:shop", &claude, &folder).unwrap();
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let failed = drop_from_projects(&company, "fern", &claude);
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(failed.is_err());
+        assert!(written(&company)[0].pending_revoke, "marked");
+        assert_eq!(left_trusted(&company, &claude), [key_of(&folder)], "listed in Settings › Access");
+        // The next revoke's sweep tries again.
+        revoke_bot(&company, "nobody", &claude).unwrap();
+        assert!(!claude_trusted(&claude, &folder));
+        assert!(!written(&company)[0].pending_revoke);
+        assert!(left_trusted(&company, &claude).is_empty());
     }
 
     #[test]

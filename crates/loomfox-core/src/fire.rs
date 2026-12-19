@@ -372,7 +372,17 @@ fn revoke_all(company: &Path, id: &str, grants: &[crate::folder_trust::FolderGra
     };
     let mut failed: Vec<String> = Vec::new();
     match claude_json {
-        None => failed.extend(grants.iter().map(|grant| grant.folder.clone()).chain(mine)),
+        None => {
+            // Claude Code's file can't be changed, but the grants and the ledger still let go of
+            // it: what is left trusted shows in Settings › Access.
+            failed.extend(grants.iter().map(|grant| grant.folder.clone()).chain(mine));
+            if let Err(error) = crate::folder_trust::drop_grants(company, id) {
+                failed.push(error);
+            }
+            if let Err(error) = crate::folder_trust::drop_from_ledger(company, id) {
+                failed.push(error);
+            }
+        },
         Some(claude_json) => {
             for grant in grants {
                 if crate::folder_trust::revoke_folder(company, id, &grant.folder, claude_json).is_err() {
@@ -384,6 +394,12 @@ fn revoke_all(company: &Path, id: &str, grants: &[crate::folder_trust::FolderGra
             }
             if let Err(folders) = crate::folder_trust::drop_from_projects(company, id, claude_json) {
                 failed.extend(folders);
+            }
+            // Whatever is still recorded for it (a revoke that stopped early) goes too.
+            for left in [crate::folder_trust::drop_grants(company, id), crate::folder_trust::drop_from_ledger(company, id)] {
+                if let Err(error) = left {
+                    failed.push(error);
+                }
             }
         },
     }
@@ -441,6 +457,12 @@ pub fn undo(company: &Company, fired: &Fired, trash: &Path) -> Result<BroughtBac
     let home = company.path.join("foxes").join(&fired.id);
     if home.exists() {
         return Err(format!("There is a bot called {} again, so {} can't come back.", fired.id, fired.name));
+    }
+    // No grant or ledger entry may be left for its id when it comes back.
+    let _ = crate::folder_trust::drop_grants(&company.path, &fired.id);
+    let _ = crate::folder_trust::drop_from_ledger(&company.path, &fired.id);
+    if !crate::folder_trust::holds_nothing(&company.path, &fired.id).unwrap_or(false) {
+        return Err(format!("{}'s folder access couldn't be cleared, so they stay in the Trash.", fired.name));
     }
     let file = fired.moved_to.join("fox.toml");
     crate::fox::remove_top_level(&file, "trust_folders")?;
@@ -779,6 +801,19 @@ mod tests {
         let fired = fire(&s.company, "fern", &Plan { successor: "reed".into(), new_lead: None }, &s.trash, None).unwrap();
         assert_eq!(fired.revoke_failed.len(), 1, "{:?}", fired.revoke_failed);
         assert!(crate::folder_trust::claude_trusted(&s.claude, &folder), "nothing pretended");
+        assert!(crate::folder_trust::folder_grants(&s.company.path).is_empty(), "its grant goes all the same");
+        assert!(crate::folder_trust::holds_nothing(&s.company.path, "fern").unwrap());
+        assert!(!crate::folder_trust::left_trusted(&s.company.path, &s.claude).is_empty(), "listed to remove by hand");
+    }
+
+    #[test]
+    fn undo_refuses_while_a_grant_for_its_id_cant_be_cleared() {
+        let s = setup(&[("reed", "CEO", GOD), ("fern", "Frontend", "reed")]);
+        let fired = fire(&s.company, "fern", &Plan { successor: "reed".into(), new_lead: None }, &s.trash, Some(&s.claude)).unwrap();
+        // A grants file nobody can read: the id may still hold something.
+        std::fs::write(s.company.path.join("folder-grants.json"), "not json").unwrap();
+        assert!(undo(&s.company, &fired, &s.trash).unwrap_err().contains("stay in the Trash"));
+        assert!(fired.moved_to.is_dir() && !s.company.path.join("foxes/fern").exists());
     }
 
     #[test]
