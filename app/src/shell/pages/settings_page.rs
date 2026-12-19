@@ -277,14 +277,8 @@ impl Shell {
                 theme,
             ),
             SettingsSection::Project(ix) => self.project_page(ix, theme, cx),
-            SettingsSection::Hire => self.page_frame(
-                "Hire a bot",
-                self.current_company().map(|company| {
-                    format!("A bot in {}, with its own skills, connectors and memory.", company.name)
-                }),
-                self.hire_page(theme, cx),
-                theme,
-            ),
+            // Hire is its two steps, a dialog over this page ([`Shell::hire_onboard`]).
+            SettingsSection::Hire => div().into_any_element(),
             SettingsSection::You => self.page_frame("You", None, self.you_page(theme, cx), theme),
             SettingsSection::Company => self.page_frame(
                 "Company",
@@ -324,7 +318,6 @@ impl Shell {
             ),
         };
         let onboard = (section == SettingsSection::Hire).then(|| self.hire_onboard(theme, cx)).flatten();
-        let dialog = onboard.is_some();
         div()
             .id("settings-page")
             .relative()
@@ -335,7 +328,7 @@ impl Shell {
                 match (event.keystroke.key.as_str(), event.keystroke.modifiers.platform) {
                     ("escape", false) if this.globe_settings.renaming.is_some() => this.cancel_globe_rename(cx),
                     ("escape", false) => this.close_settings(cx),
-                    ("enter", true) if this.settings_section() == SettingsSection::Hire => this.create_new_fox(window, cx),
+                    ("enter", true) if this.settings_section() == SettingsSection::Hire => this.onboard_hire(window, cx),
                     ("f", true) => {
                         let handle = gpui::Focusable::focus_handle(this.projects.settings_search.read(cx), cx);
                         window.focus(&handle, cx);
@@ -367,7 +360,7 @@ impl Shell {
                                     .child(page),
                             ),
                     )
-                    .when(section == SettingsSection::Hire && !dialog, |this| this.child(self.hire_footer(theme, cx))),
+
             )
             .children(onboard)
             .into_any_element()

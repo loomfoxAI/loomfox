@@ -178,15 +178,8 @@ impl Shell {
             return;
         }
         match opens {
-            Opens::Hire { name, role, reports_to, brief } => {
-                self.open_hire(reports_to, window, cx);
-                // Straight to the form (Name, Role, Reports to), as filled in from the chat.
-                self.hire.onboard.step = None;
-                for (input, value) in [(&self.new_fox.name, name), (&self.new_fox.role, role), (&self.hire.brief, brief)] {
-                    input.update(cx, |input, cx| input.set_text(value, window, cx));
-                }
-                cx.notify();
-            },
+            // Straight to Make it yours (Name, Role, Reports to), as filled in from the chat.
+            Opens::Hire { name, role, reports_to, brief } => self.open_hire_filled(name, role, reports_to, brief, window, cx),
             // The Fire confirm and Make lead sheets: the user decides there.
             Opens::Fire { bot, successor } => self.open_fire_sheet(&bot, successor, window, cx),
             Opens::Lead { bot } => self.open_make_lead(Some(bot), cx),

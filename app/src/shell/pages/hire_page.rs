@@ -1,28 +1,27 @@
-//! Settings › Hire a worker: a page in place of the old dialog. "Describe who you need" asks the
-//! company's CEO worker (else the default agent) for a draft that fills every section; role chips
-//! start from a template; "Suggest" and "Write for me" fill one field. Nothing is written until
-//! Hire is pressed, and the whole worker is then written at once ([`fox::create_fox`]).
+//! Hire a bot: the form behind the two steps ([`super::hire_onboard`]). "Describe who you need"
+//! asks the company's CEO bot (else the default agent) for a draft that fills every field; a
+//! template fills them from the bots list; "Suggest" and "Write for me" fill one field. Nothing is
+//! written until Hire is pressed, and the whole bot is then written at once ([`fox::create_fox`]).
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use gpui::{AnyElement, App, Context, Entity, FontWeight, SharedString, Window, div, prelude::*, px};
+use gpui::{AnyElement, App, Context, Entity, SharedString, Window, div, prelude::*, px};
 use loomfox_agents::catalog::AgentSpec;
 use loomfox_core::agents::FolderTrust;
-use loomfox_core::fox::{self, GOD};
+use loomfox_core::fox;
 use loomfox_core::hire::{self, Draft, Offer};
 use loomfox_core::skills::{self, LevelSkill};
 use loomfox_core::worker::{self, ASK_BEFORE};
 
 use crate::shell::Shell;
-use crate::shell::pages::onboarding::{chalk_button, pill_button, probed};
+use crate::shell::pages::onboarding::probed;
 use crate::shell::pages::settings_page::SettingsSection;
 use crate::shell::organisms::worker_settings::{
     agent_choice, field, field_row, initials_tile, model_typed, models, pill_chip, section, select_trigger, suggested, tag, text_row,
 };
 use crate::tokens::brand;
-use crate::tokens::icons::{SPARKLES, icon};
 use crate::tokens::theme::Theme;
 use crate::ui::button::{Button, ButtonSize, ButtonVariant};
 use crate::ui::dropdown_menu::{DropdownMenu, MenuItem};
@@ -31,24 +30,17 @@ use crate::ui::popover::Side;
 use crate::ui::switch::Switch;
 use crate::ui::textarea::Textarea;
 
-/// The width of the Hire page's column, footer included.
-pub(in crate::shell) const HIRE_COLUMN: f32 = 720.0;
-
 /// How long a draft may take.
 pub(in crate::shell) const DRAFT_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Briefs offered under "Try:".
-const TRIES: [&str; 3] = [
-    "Someone to keep our docs and changelog up to date",
-    "A backend engineer for our API, careful with migrations",
-    "A researcher who reads competitors' launches every week",
-];
+/// Briefs offered under "Try:", by key.
+pub(in crate::shell) const TRIES: [&str; 3] = ["hire.try_docs", "hire.try_backend", "hire.try_research"];
 
-/// Names "Suggest" offers, in order, skipping taken ones.
+/// Names "Suggest another name" offers, in order, skipping taken ones.
 pub(in crate::shell) const NAMES: [&str; 16] =
     ["Fern", "Juniper", "Wren", "Ash", "Hazel", "Rowan", "Sage", "Bram", "Ivy", "Linden", "Moss", "Quill", "Reed", "Sorrel", "Tansy", "Yarrow"];
 
-/// The Hire page's state beyond the shared New worker form (`Shell::new_fox`).
+/// Hire's state beyond the shared New bot form (`Shell::new_fox`).
 pub(in crate::shell) struct HireUi {
     pub brief: Entity<TextInput>,
     pub instructions: Entity<TextInput>,
@@ -94,16 +86,12 @@ pub(in crate::shell) struct HireUi {
 impl HireUi {
     pub fn new(cx: &mut Context<Shell>) -> Self {
         Self {
-            brief: cx.new(|cx| Textarea::new(cx).placeholder("e.g. Someone to keep our docs up to date, who checks every claim against the code")),
-            instructions: cx.new(|cx| {
-                Textarea::new(cx).placeholder("How this bot should work: what it owns, what to check, what to avoid.")
-            }),
-            soul: cx.new(|cx| {
-                Textarea::new(cx).placeholder("Who this bot is: temperament, voice, what it cares about. Left empty, it starts with headings to fill in.")
-            }),
-            monthly: cx.new(|cx| TextInput::new(cx).placeholder("No limit")),
-            per_task: cx.new(|cx| TextInput::new(cx).placeholder("No limit")),
-            model_text: cx.new(|cx| TextInput::new(cx).placeholder("The agent's default")),
+            brief: cx.new(|cx| Textarea::new(cx).placeholder(t!("hire.brief_placeholder"))),
+            instructions: cx.new(|cx| Textarea::new(cx).placeholder(t!("hire.instructions_placeholder"))),
+            soul: cx.new(|cx| Textarea::new(cx).placeholder(t!("hire.soul_placeholder"))),
+            monthly: cx.new(|cx| TextInput::new(cx).placeholder(t!("hire.no_limit"))),
+            per_task: cx.new(|cx| TextInput::new(cx).placeholder(t!("hire.no_limit"))),
+            model_text: cx.new(|cx| TextInput::new(cx).placeholder(t!("hire.model_default"))),
             library: BTreeSet::new(),
             connectors: Vec::new(),
             read_only: Vec::new(),
@@ -133,7 +121,7 @@ fn dollars(text: &str) -> Result<Option<u32>, String> {
     }
     match text.parse::<f64>() {
         Ok(usd) if usd.is_finite() && usd > 0.0 => Ok(Some(usd.round() as u32)),
-        _ => Err(format!("\"{text}\" isn't an amount in dollars.")),
+        _ => Err(t!("hire.not_dollars", text = text).into_owned()),
     }
 }
 
@@ -170,7 +158,7 @@ pub(in crate::shell) struct Writer {
 }
 
 impl Shell {
-    /// Opens Settings › Hire a worker, reporting to `reports_to` (else you).
+    /// Opens Hire a bot on What's your goal?, reporting to `reports_to` (else you).
     pub(in crate::shell) fn open_hire(&mut self, reports_to: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         self.reset_new_fox(window, cx);
         if let Some(to) = reports_to {
@@ -197,15 +185,9 @@ impl Shell {
         }
         self.open_settings_section(SettingsSection::Hire, window, cx);
         self.new_fox.open = true;
-        // Every hire starts from a goal, then a face; the page under it is where "Describe who
-        // you need instead" and Start from scratch land.
-        if !loomfox_core::bots::templates().is_empty() {
-            self.open_onboard(window, cx);
-            self.hire.onboard.cancels = true;
-        } else {
-            let handle = gpui::Focusable::focus_handle(self.hire.brief.read(cx), cx);
-            window.focus(&handle, cx);
-        }
+        // Every hire is the two steps: a goal, then a face. With no templates the list is
+        // Start from scratch alone.
+        self.open_onboard(window, cx);
         cx.notify();
     }
 
@@ -382,7 +364,7 @@ impl Shell {
         };
         self.hire.run += 1;
         let run = self.hire.run;
-        self.hire.busy = Some(busy.replace("{who}", &who));
+        self.hire.busy = Some(busy.replace("%{who}", &who));
         self.hire.error = None;
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
@@ -403,18 +385,22 @@ impl Shell {
     }
 
     /// "Generate worker": a draft from the brief fills every section.
-    fn hire_generate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn hire_generate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let brief = self.hire.brief.read(cx).text().trim().to_string();
         if brief.is_empty() {
-            self.hire.error = Some("Describe who you need first, or start from a role below.".into());
+            self.hire.error = Some(t!("hire.describe_first").into_owned());
             cx.notify();
             return;
         }
         let offer = self.hire_offer();
         let prompt = hire::draft_prompt(&brief, &offer);
-        self.hire_ask("{who} is drafting a bot…".into(), prompt, window, cx, move |this, reply, window, cx| {
+        self.hire_ask(t!("hire.drafting").into_owned(), prompt, window, cx, move |this, reply, window, cx| {
             match hire::parse_draft(&reply, &offer) {
-                Ok(draft) => this.hire_apply(draft, window, cx),
+                // The draft is the whole bot: it lands on Make it yours, filled in.
+                Ok(draft) => {
+                    this.hire_apply(draft, window, cx);
+                    this.onboard_drafted(window, cx);
+                },
                 Err(error) => this.hire.error = Some(error),
             }
         });
@@ -453,29 +439,14 @@ impl Shell {
         let brief = self.hire.brief.read(cx).text().to_string();
         let role = if role.is_empty() { "team member".to_string() } else { role };
         let prompt = hire::instructions_prompt(if name.is_empty() { "the new bot" } else { &name }, &role, &brief);
-        self.hire_ask("{who} is writing the instructions…".into(), prompt, window, cx, |this, reply, window, cx| {
+        self.hire_ask(t!("hire.writing").into_owned(), prompt, window, cx, |this, reply, window, cx| {
             let text = reply.trim().to_string();
             if text.is_empty() {
-                this.hire.error = Some("The agent wrote nothing. Try again, or write them yourself.".into());
+                this.hire.error = Some(t!("hire.wrote_nothing").into_owned());
             } else {
                 this.hire.instructions.update(cx, |input, cx| input.set_text(text, window, cx));
             }
         });
-    }
-
-    /// "Suggest" next to Name: the next free name of [`NAMES`].
-    fn hire_suggest_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let taken: Vec<String> = self.current_company().map(|c| c.profiles.iter().map(|f| f.name.to_lowercase()).collect()).unwrap_or_default();
-        let current = self.new_fox.name.read(cx).text().to_lowercase();
-        for step in 0..NAMES.len() {
-            let ix = (self.hire.next_name + step) % NAMES.len();
-            let name = NAMES[ix];
-            if !taken.contains(&name.to_lowercase()) && name.to_lowercase() != current {
-                self.hire.next_name = ix + 1;
-                self.new_fox.name.update(cx, |input, cx| input.set_text(name, window, cx));
-                return;
-            }
-        }
     }
 
     /// Fills the form from template `id` (None: a blank bot): its role, instructions, preset
@@ -500,7 +471,7 @@ impl Shell {
         cx.notify();
     }
 
-    /// What the footer's Hire writes, beyond the shared form: checked first, so a bad budget
+    /// What Hire writes, beyond the shared form: checked first, so a bad budget
     /// writes nothing.
     pub(in crate::shell) fn hire_extras(&self, new: &mut fox::NewFox, cx: &Context<Self>) -> Result<Vec<String>, String> {
         let library = library();
@@ -539,197 +510,51 @@ impl Shell {
         Ok(self.hire.connectors.iter().filter(|id| !have.contains(id)).cloned().collect())
     }
 
-    /// The Hire page.
-    pub(in crate::shell) fn hire_page(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    /// "Customize everything" on Make it yours: the rarely changed settings, compact, scrolling
+    /// inside the card: how it works and who it is, its agent, skills, connectors, first memory
+    /// and budget.
+    pub(in crate::shell) fn hire_more(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let Some(company) = self.current_company() else { return div().into_any_element() };
-        let busy = self.hire.busy.is_some();
-        let describe = div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .p_5()
-            .rounded(px(12.0))
-            .border_1()
-            .border_color(gpui::rgb(0x5a4630))
-            .bg(gpui::rgb(0x1a1510))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(icon(SPARKLES).size(px(14.0)).text_color(brand::apricot()))
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Describe who you need"))
-                    .child(div().text_xs().text_color(theme.muted_foreground).child("AI fills in everything below")),
-            )
-            .child(div().h(px(72.0)).child(probed("hire-brief", self.hire.brief.clone())))
-            .child(field(
-                "Try:",
-                None,
-                div().flex().flex_wrap().gap_2().children(TRIES.iter().enumerate().map(|(ix, text)| {
-                    probed(
-                        format!("hire-try-{ix}"),
-                        pill_chip(("hire-try", ix), *text, false, theme).on_click(cx.listener(move |this, _, window, cx| {
-                            this.hire.brief.update(cx, |input, cx| input.set_text(*text, window, cx));
-                        })),
-                    )
-                })),
-                theme,
-            ))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(probed(
-                        "hire-generate",
-                        chalk_button("hire-generate", if busy { "Working…" } else { "Generate bot" }, {
-                            let this = cx.entity().downgrade();
-                            move |_, window, cx| {
-                                let _ = this.update(cx, |this, cx| {
-                                    if this.hire.busy.is_none() {
-                                        this.hire_generate(window, cx);
-                                    }
-                                });
-                            }
-                        }),
-                    ))
-                    .child(div().flex_1().min_w_0().text_xs().text_color(theme.muted_foreground).child(
-                        self.hire.busy.clone().unwrap_or_else(|| {
-                            "Picks a name, face, role, agent, skills, connectors and budget. You review every section before hiring.".into()
-                        }),
-                    )),
-            )
-            .children(self.hire.error.clone().map(|error| probed("hire-error", div().text_xs().text_color(theme.destructive).child(error))));
-        let current = self.hire.template.as_deref().and_then(loomfox_core::bots::template);
-        let roles = field(
-            "Or start from a template",
-            None,
-            div()
-                .flex()
-                .items_center()
-                .gap_3()
-                .when_some(current, |this, t| {
-                    this.child(super::hire_onboard::template_tile(t, 28.0))
-                        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(t.name.clone()))
-                        .child(div().text_sm().text_color(theme.muted_foreground).child(t.tagline.clone()))
-                })
-                .child(probed(
-                    "hire-templates",
-                    pill_chip("hire-templates", if current.is_some() { "Change template" } else { "Browse templates" }, false, theme)
-                        .on_click(cx.listener(|this, _, window, cx| this.open_onboard(window, cx))),
-                )),
-            theme,
-        );
-        // While it generates, each section is a placeholder shaped like it; the filled form
-        // then fades in where they were.
-        let form: AnyElement = if busy {
-            use crate::shell::atoms::waiting::placeholder;
-            let shapes: [&[(f32, f32)]; 6] = [
-                &[(0.2, 14.0), (1.0, 40.0), (0.48, 32.0), (0.48, 32.0)],
-                &[(0.2, 14.0), (0.7, 36.0)],
-                &[(0.2, 14.0), (1.0, 28.0), (1.0, 28.0), (1.0, 28.0)],
-                &[(0.25, 14.0), (1.0, 28.0), (1.0, 28.0)],
-                &[(0.25, 14.0), (1.0, 56.0)],
-                &[(0.2, 14.0), (0.5, 32.0)],
-            ];
-            div()
-                .flex()
-                .flex_col()
-                .gap_8()
-                .children(shapes.iter().enumerate().map(|(ix, bars)| placeholder(&format!("hire-{ix}"), bars, 10.0, cx)))
-                .into_any_element()
-        } else {
-            // Sections 32px apart, 12px from a heading to what it heads: a heading belongs to
-            // the section under it.
-            div()
-                .flex()
-                .flex_col()
-                .gap_8()
-                .child(self.hire_identity(company, theme, cx))
-                .child(self.hire_agent(theme, cx))
-                .child(self.hire_skills(theme, cx))
-                .child(self.hire_connectors(company, theme, cx))
-                .child(
-                    section("First memory", None, theme)
-                        .child(div().text_xs().text_color(theme.muted_foreground).child("Optional. Something it should always remember."))
-                        .child(div().h(px(64.0)).child(probed("hire-memory", self.new_fox.memory.clone()))),
-                )
-                .child(self.hire_budget(theme, cx))
-                .into_any_element()
-        };
-        let form = crate::shell::atoms::waiting::settled("hire", busy, form, cx);
-        div()
-            .flex()
-            .flex_col()
-            .gap_8()
-            .pb_8()
-            .child(describe)
-            .child(roles)
-            .child(form)
-            .into_any_element()
-    }
-
-    fn hire_identity(&self, company: &crate::data::CompanyView, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let small = |id: &'static str, text: &'static str| {
-            Button::new(id, text).variant(ButtonVariant::Ghost).size(ButtonSize::Xs)
-        };
-        let manager = company.profile(&self.new_fox.reports_to).map(|fox| fox.name.clone()).unwrap_or_else(|| "You".into());
-        let mut reports = DropdownMenu::new("hire-reports-menu", self.new_fox.reports_open)
-            .full_width(true)
-            .side(Side::Bottom)
-            .width(px(200.0))
-            .trigger(probed("hire-reports", select_trigger("hire-reports", manager, theme)))
-            .on_open_change(cx.listener(|this, open: &bool, _, cx| {
-                this.new_fox.reports_open = *open;
-                cx.notify();
-            }));
-        let choices = std::iter::once((GOD.to_string(), "You".to_string()))
-            .chain(company.profiles.iter().filter(|fox| !fox.pending).map(|fox| (fox.id.clone(), fox.name.clone())));
-        for (id, name) in choices {
-            let on = self.new_fox.reports_to == id;
-            reports = reports.item(MenuItem::new(name).checked(on).on_select(cx.listener(move |this, _, _, cx| {
-                this.new_fox.reports_open = false;
-                this.new_fox.reports_to = id.clone();
-                cx.notify();
-            })));
-        }
-        let suggest = probed(
-            "hire-suggest",
-            small("hire-suggest", "Suggest").on_click(cx.listener(|this, _, window, cx| this.hire_suggest_name(window, cx))),
-        );
+        let small = |id: &'static str, text: String| Button::new(id, text).variant(ButtonVariant::Ghost).size(ButtonSize::Xs);
         let write = probed(
             "hire-write",
-            small("hire-write", "Write for me").on_click(cx.listener(|this, _, window, cx| {
+            small("hire-write", t!("hire.write_for_me").into_owned()).on_click(cx.listener(|this, _, window, cx| {
                 if this.hire.busy.is_none() {
                     this.hire_write_instructions(window, cx);
                 }
             })),
         );
-        section("Identity", None, theme)
-            // Name, Role and Reports to come first, on one row of three (the grid the Agent and
-            // Budget rows below keep): they're what a hire needs, and the face picker under them
-            // would otherwise push them below the Hire bar at the default window size.
+        let work = section(&t!("hire.how_it_works"), None, theme)
+            .child(field(
+                t!("hire.instructions"),
+                Some(write.into_any_element()),
+                div().min_h(px(96.0)).child(probed("hire-instructions", self.hire.instructions.clone())),
+                theme,
+            ))
+            .child(field(t!("hire.soul"), None, div().min_h(px(72.0)).child(probed("hire-soul", self.hire.soul.clone())), theme))
+            .children(self.hire.busy.clone().map(|busy| div().text_xs().text_color(theme.muted_foreground).child(busy)))
+            .children(self.hire.error.clone().map(|error| probed("hire-error", div().text_xs().text_color(theme.destructive).child(error))));
+        let memory = section(&t!("hire.first_memory"), None, theme)
+            .child(div().text_xs().text_color(theme.muted_foreground).child(t!("hire.first_memory_line")))
+            .child(div().h(px(64.0)).child(probed("hire-memory", self.new_fox.memory.clone())));
+        div()
+            .id("hire-more")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .pr_1()
             .child(
-                field_row(3)
-                    .child(field("Name", Some(suggest.into_any_element()), probed("hire-name", self.new_fox.name.clone()), theme))
-                    .child(field("Role", None, probed("hire-role", self.new_fox.role.clone()), theme))
-                    .child(field("Reports to", None, reports, theme)),
-            )
-            .child(self.portrait_picker(&self.new_fox.portrait, |this| &mut this.new_fox.portrait, theme, cx))
-            .child(
-                field_row(2)
-                    .child(field(
-                        "Instructions · written to AGENTS.md",
-                        Some(write.into_any_element()),
-                        div().min_h(px(96.0)).child(probed("hire-instructions", self.hire.instructions.clone())),
-                        theme,
-                    ))
-                    .child(field(
-                        "Soul · written to SOUL.md",
-                        None,
-                        div().min_h(px(96.0)).child(probed("hire-soul", self.hire.soul.clone())),
-                        theme,
-                    )),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_6()
+                    .pb_2()
+                    .child(work)
+                    .child(self.hire_agent(theme, cx))
+                    .child(self.hire_skills(theme, cx))
+                    .child(self.hire_connectors(company, theme, cx))
+                    .child(memory)
+                    .child(self.hire_budget(theme, cx)),
             )
             .into_any_element()
     }
@@ -749,7 +574,7 @@ impl Shell {
             probed(
                 format!("hire-agent-{ix}"),
                 agent_choice(("hire-agent", ix), &choice.id, &choice.name, agent == choice.id, theme)
-                    .when(badge, |this| this.child(div().text_xs().text_color(brand::apricot()).child("Recommended")))
+                    .when(badge, |this| this.child(div().text_xs().text_color(brand::apricot()).child(t!("hire.recommended"))))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.new_fox.agent = Some(id.clone());
                         this.hire.model.clear();
@@ -783,7 +608,7 @@ impl Shell {
         } else {
             probed(
                 "hire-model",
-                div().h(px(32.0)).flex().items_center().text_sm().text_color(theme.muted_foreground).child("Set in the agent itself"),
+                div().h(px(32.0)).flex().items_center().text_sm().text_color(theme.muted_foreground).child(t!("hire.model_in_agent")),
             )
             .into_any_element()
         };
@@ -803,13 +628,13 @@ impl Shell {
             .child(probed("hire-max-down", stepper("−", "hire-max-down", -1)))
             .child(div().w(px(20.0)).text_center().text_sm().child(max.to_string()))
             .child(probed("hire-max-up", stepper("+", "hire-max-up", 1)))
-            .child(div().text_sm().text_color(theme.muted_foreground).child(if max == 1 { "task at once" } else { "tasks at once" }));
-        section("Agent", None, theme)
+            .child(div().text_sm().text_color(theme.muted_foreground).child(if max == 1 { t!("hire.task_at_once") } else { t!("hire.tasks_at_once") }));
+        section(&t!("hire.agent"), None, theme)
             .child(div().flex().flex_wrap().gap_2().children(chips))
             .child(
-                field_row(3)
-                    .child(field("Model", None, model_field, theme))
-                    .child(field("Runs at most", None, runs, theme)),
+                field_row(2)
+                    .child(field(t!("hire.model"), None, model_field, theme))
+                    .child(field(t!("hire.runs_at_most"), None, runs, theme)),
             )
             .when(spec.as_ref().is_some_and(|spec| spec.caps.clean_settings), |this| {
                 this.child(user_setup_toggle(
@@ -845,8 +670,8 @@ impl Shell {
         let required = loomfox_core::agent_skill::SKILLS.iter().enumerate().map(|(ix, skill)| {
             text_row(
                 initials_tile(skill.name, theme),
-                div().flex().items_center().gap_2().child(div().text_sm().child(skill.name)).child(tag("required", theme)),
-                "installed by Loomfox".into(),
+                div().flex().items_center().gap_2().child(div().text_sm().child(skill.name)).child(tag(t!("hire.required"), theme)),
+                t!("hire.installed_by_loomfox").into_owned(),
                 Switch::new(if ix == 0 { "hire-skill-cli".into() } else { SharedString::from(format!("hire-skill-req-{ix}")) }, true)
                     .disabled(true)
                     .into_any_element(),
@@ -862,9 +687,9 @@ impl Shell {
             let name = preset.name.clone();
             text_row(
                 initials_tile(&preset.name, theme),
-                div().flex().items_center().gap_2().child(div().text_sm().child(preset.name.clone())).child(tag("Loomfox preset", theme)),
+                div().flex().items_center().gap_2().child(div().text_sm().child(preset.name.clone())).child(tag(t!("hire.loomfox_preset"), theme)),
                 if edited {
-                    "The company's copy in presets/ was edited, so it stays as it is and isn't linked.".into()
+                    t!("hire.preset_edited").into_owned()
                 } else {
                     preset.description.clone()
                 },
@@ -894,12 +719,12 @@ impl Shell {
                 .child(div().text_sm().child(skill.name.clone()))
                 .when(
                     wanted.contains(&skill.name.as_str()) || template.is_some_and(|t| t.library.contains(&skill.name)),
-                    |this| this.child(tag("suggested", theme)),
+                    |this| this.child(tag(t!("hire.suggested"), theme)),
                 );
             text_row(
                 initials_tile(&skill.name, theme),
                 title,
-                if on { "linked on hire".into() } else { skill.description.clone().unwrap_or_else(|| "from skills.sh".into()) },
+                if on { t!("hire.linked_on_hire").into_owned() } else { skill.description.clone().unwrap_or_else(|| t!("hire.from_skills_sh").into_owned()) },
                 probed(
                     format!("hire-skill-{ix}"),
                     Switch::new(("hire-skill", ix), on).on_toggle(cx.listener(move |this, on: &bool, _, cx| {
@@ -915,12 +740,12 @@ impl Shell {
                 theme,
             )
         });
-        section("Skills", Some(loomfox_core::agent_skill::SKILLS.len() + preset_count + self.hire.library.len()), theme)
+        section(&t!("hire.skills"), Some(loomfox_core::agent_skill::SKILLS.len() + preset_count + self.hire.library.len()), theme)
             .children(required)
             .children(presets)
             .children(rows)
             .when(library.is_empty(), |this| {
-                this.child(div().text_xs().text_color(theme.muted_foreground).child("The skills library is empty. Skills installed with skills.sh show here."))
+                this.child(div().text_xs().text_color(theme.muted_foreground).child(t!("hire.library_empty")))
             })
             .into_any_element()
     }
@@ -939,7 +764,7 @@ impl Shell {
             let read_only = self.hire.read_only.contains(&id);
             let access = {
                 let id = id.clone();
-                Button::new(("hire-access", ix), if read_only { "Read only" } else { "Read and write" })
+                Button::new(("hire-access", ix), if read_only { t!("hire.read_only") } else { t!("hire.read_write") })
                     .variant(ButtonVariant::Outline)
                     .size(ButtonSize::Sm)
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -968,8 +793,8 @@ impl Shell {
                     .items_center()
                     .gap_2()
                     .child(div().text_sm().child(name))
-                    .when(!added, |this| this.child(tag("adds to the company on hire", theme))),
-                if added { "in this company".into() } else { "from the connectors list".into() },
+                    .when(!added, |this| this.child(tag(t!("hire.adds_on_hire"), theme))),
+                if added { t!("hire.in_company").into_owned() } else { t!("hire.from_list").into_owned() },
                 div()
                     .flex()
                     .items_center()
@@ -980,10 +805,8 @@ impl Shell {
                 theme,
             )
         });
-        section("Connectors", Some(self.hire.connectors.len()), theme)
-            .child(div().text_xs().text_color(theme.muted_foreground).child(
-                "Started with each of its sessions. Access is asked of the bot, not enforced by the server.",
-            ))
+        section(&t!("hire.connectors"), Some(self.hire.connectors.len()), theme)
+            .child(div().text_xs().text_color(theme.muted_foreground).child(t!("hire.connectors_line")))
             .children(rows)
             .into_any_element()
     }
@@ -1002,110 +825,18 @@ impl Shell {
                 })),
             )
         });
-        section("Budget and approvals", None, theme)
+        section(&t!("hire.budget"), None, theme)
             .child(
-                field_row(3)
-                    .child(field("Monthly budget ($)", None, probed("hire-monthly", self.hire.monthly.clone()), theme))
-                    .child(field("Per task limit ($)", None, probed("hire-per-task", self.hire.per_task.clone()), theme)),
+                field_row(2)
+                    .child(field(t!("hire.monthly"), None, probed("hire-monthly", self.hire.monthly.clone()), theme))
+                    .child(field(t!("hire.per_task"), None, probed("hire-per-task", self.hire.per_task.clone()), theme)),
             )
-            .child(field("Ask before", None, div().flex().flex_wrap().gap_2().children(chips), theme))
-            .into_any_element()
-    }
-
-    /// The sticky footer: what is being hired, Cancel, and Hire {name} ⌘↵. Its row is the page's
-    /// column, so the summary starts where the form starts and Hire ends where it ends.
-    pub(in crate::shell) fn hire_footer(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let Some(company) = self.current_company() else { return div().into_any_element() };
-        let name = self.new_fox.name.read(cx).text().trim().to_string();
-        let shown = if name.is_empty() { "the bot".to_string() } else { name.clone() };
-        let team = if self.new_fox.reports_to == GOD {
-            "your team".to_string()
-        } else {
-            company.profile(&self.new_fox.reports_to).map(|fox| format!("{}'s team", fox.name)).unwrap_or_else(|| "your team".into())
-        };
-        let agent = self.agent_label(&self.hire_agent_id());
-        // As many as the Skills list shows: Loomfox's own, then the ones linked from the library.
-        let presets = self
-            .hire
-            .template
-            .as_deref()
-            .and_then(loomfox_core::bots::template)
-            .map(|t| t.skills.iter().filter(|name| self.hire.presets.contains(*name)).count())
-            .unwrap_or(0);
-        let skills = loomfox_core::agent_skill::SKILLS.len() + presets + self.hire.library.len();
-        let connectors = self.hire.connectors.len();
-        let mut summary = format!(
-            "{shown} joins {team} · {agent} · {skills} skill{} · {connectors} connector{}",
-            if skills == 1 { "" } else { "s" },
-            if connectors == 1 { "" } else { "s" },
-        );
-        if let Ok(Some(usd)) = dollars(&self.hire.monthly.read(cx).text()) {
-            summary.push_str(&format!(" · ${usd} a month"));
-        }
-        let busy = self.new_fox.busy;
-        let label = if busy { "Hiring…".to_string() } else { format!("Hire {}", if name.is_empty() { "bot" } else { &name }) };
-        div()
-            .flex_none()
-            .border_t_1()
-            .border_color(theme.border)
-            .bg(brand::panel())
-            .child(
-                div()
-                    .w_full()
-                    .max_w(px(HIRE_COLUMN))
-                    .mx_auto()
-                    .flex()
-                    .items_center()
-                    .gap_6()
-                    .px_8()
-                    .py_3()
-                    .child(
-                        // Takes only the width the buttons leave (min 0, clipped), so it wraps
-                        // rather than running under them; the budget at its end is part of the check.
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .flex()
-                            .flex_col()
-                            .child(probed(
-                                format!("hire-footer-skills-{skills}"),
-                                div().w_full().text_sm().text_color(theme.muted_foreground).child(summary),
-                            ))
-                            .children(self.new_fox.error.clone().map(|error| {
-                                probed("hire-footer-error", div().text_xs().text_color(theme.destructive).child(error))
-                            })),
-                    )
-                    .child(
-                        // The buttons never shrink: the summary gives way to them.
-                        div()
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(probed(
-                                "hire-cancel",
-                                Button::new("hire-cancel", "Cancel").variant(ButtonVariant::Ghost).on_click(
-                                    cx.listener(|this, _, _, cx| this.close_settings(cx)),
-                                ),
-                            ))
-                            .child(probed(
-                                "hire-save",
-                                pill_button("hire-save", label, !busy, {
-                                    let this = cx.entity().downgrade();
-                                    move |_, window, cx| {
-                                        let _ = this.update(cx, |this, cx| this.create_new_fox(window, cx));
-                                    }
-                                })
-                                .when(busy, |this| this.opacity(0.6).cursor_default()),
-                            )),
-                    ),
-            )
+            .child(field(t!("hire.ask_before"), None, div().flex().flex_wrap().gap_2().children(chips), theme))
             .into_any_element()
     }
 }
 
-/// "Use my Claude Code setup" with what off means under it; for the Hire page and the bot page.
+/// "Use my Claude Code setup" with what off means under it; for Hire and the bot page.
 pub(in crate::shell) fn user_setup_toggle(
     probe: &'static str,
     on: bool,
@@ -1122,7 +853,7 @@ pub(in crate::shell) fn user_setup_toggle(
                 .items_center()
                 .gap_2()
                 .child(probed(probe, Switch::new(probe, on).on_toggle(toggle)))
-                .child(div().text_sm().child("Use my Claude Code setup")),
+                .child(div().text_sm().child(t!("hire.user_setup"))),
         )
         // Under the label, not the switch: the switch's 32px and the 8px gap.
         .child(
@@ -1130,7 +861,7 @@ pub(in crate::shell) fn user_setup_toggle(
                 .pl(px(40.0))
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child("Off: your Claude Code plugins, hooks and MCP servers aren't loaded."),
+                .child(t!("hire.user_setup_off")),
         )
         .into_any_element()
 }
@@ -1145,7 +876,7 @@ pub(in crate::shell) fn trust_toggle(
     theme: &Theme,
     toggle: impl Fn(&bool, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    let whose = if bot.is_empty() { "this bot's".to_string() } else { format!("{bot}'s") };
+    let named = if bot.is_empty() { t!("hire.this_bot").into_owned() } else { bot.to_string() };
     div()
         .flex()
         .flex_col()
@@ -1156,14 +887,14 @@ pub(in crate::shell) fn trust_toggle(
                 .items_center()
                 .gap_2()
                 .child(probed(probe, Switch::new(probe, on).on_toggle(toggle)))
-                .child(div().text_sm().child(format!("Let {whose} agent ({agent}) work in this company's channel folders and in your DMs with {}", if bot.is_empty() { "it" } else { bot }))),
+                .child(div().text_sm().child(t!("hire.trust", bot = named, agent = agent))),
         )
         .child(
             div()
                 .pl(px(40.0))
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child(format!("Off: {agent} asks to trust a channel's folder, or its DM folder, the first time, and the bot waits for your OK.")),
+                .child(t!("hire.trust_off", agent = agent)),
         )
         .into_any_element()
 }
