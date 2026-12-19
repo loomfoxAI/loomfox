@@ -91,14 +91,15 @@ impl Shell {
             .then(|| run.session.as_ref().and_then(|session| company.home.runs.iter().find(|view| view.file == session.file)).cloned())
             .flatten()
             .map(|stop| {
-                probed(
+                self.co.esc_stops.borrow_mut().push(stop.file.clone());
+                crate::shell::molecules::chat::stop_with_esc(probed(
                     format!("{key}-stop"),
                     ai::pill(format!("{key}-stop"), t!("ch.stop").to_string(), false, true).on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        this.co.stop = Some(stop.clone());
+                        this.stop_run(stop.clone(), cx);
                         cx.notify();
                     })),
-                )
+                ))
             });
         let mut out = vec![div().flex().items_center().gap(px(8.0)).child(row).children(stop).into_any_element()];
         if open && let Some(rows) = self.trace_view_of(company, run, trace, line.turn, copied, key, theme, cx) {
