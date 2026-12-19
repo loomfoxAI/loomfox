@@ -56,6 +56,8 @@ enum Revoke {
     Bot(String),
     /// A bot's access to one folder (as grants key it).
     Folder(String, String),
+    /// Claude Code's trust of a folder Loomfox wrote that no bot stands behind any more.
+    Left(String),
 }
 
 impl Shell {
@@ -1252,6 +1254,10 @@ impl Shell {
             let place = std::path::Path::new(folder).file_name().map(|name| format!("#{}", name.to_string_lossy())).unwrap_or_else(|| folder.clone());
             rows.push((format!("folder-{ix}"), name_of(bot), format!("Can work in {place}\u{2019}s folder only."), Revoke::Folder(bot.clone(), folder.clone())));
         }
+        let claude_json = loomfox_core::folder_trust::user_claude_json().unwrap_or_default();
+        for (ix, folder) in loomfox_core::folder_trust::left_trusted(&path, &claude_json).into_iter().enumerate() {
+            rows.push((format!("left-{ix}"), folder.clone(), "Still trusted in Claude Code, though no bot has access any more.".into(), Revoke::Left(folder)));
+        }
         if rows.is_empty() {
             return div()
                 .id("access-none")
@@ -1300,6 +1306,7 @@ impl Shell {
             Revoke::Everyone => revoke_everyone(company, &claude_json),
             Revoke::Bot(bot) => revoke_bot(company, bot, &claude_json),
             Revoke::Folder(bot, folder) => revoke_folder(company, bot, folder, &claude_json),
+            Revoke::Left(folder) => loomfox_core::folder_trust::remove_left(company, folder, &claude_json).map(|()| Default::default()),
         };
         match taken {
             Ok(taken) => {
