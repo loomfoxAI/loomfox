@@ -120,9 +120,10 @@ pub fn host_live_files() -> Option<Vec<std::path::PathBuf>> {
 /// nothing listening on it: no session can run then). A host folder that can't be found, a
 /// timeout, another version, no welcome, a permission error or a failed list all give None.
 pub fn running_session_files() -> Option<Vec<std::path::PathBuf>> {
-    let host = match Host::connect(&loomfox_host::dir()?) {
+    let dir = loomfox_host::dir()?;
+    let host = match Host::connect(&dir) {
         Ok(host) => host,
-        Err(error) => return host_absent(&error).then(Vec::new),
+        Err(error) => return (host_absent(&error) || no_socket(&dir)).then(Vec::new),
     };
     let sessions = host.list();
     host.close();
@@ -132,6 +133,13 @@ pub fn running_session_files() -> Option<Vec<std::path::PathBuf>> {
 /// Whether connecting failed because no host is there at all.
 fn host_absent(error: &std::io::Error) -> bool {
     matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused)
+}
+
+/// Whether the host folder has no socket. Windows reports connecting to a missing socket with
+/// other errors than "not found", so the file itself is asked. Anything but "not found" (a
+/// folder that can't be read, say) is not an answer.
+fn no_socket(dir: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(loomfox_host::server::Paths::new(dir).socket).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// Waits until the terminal's output has been quiet for `quiet` (at most `limit`).
@@ -683,5 +691,16 @@ mod delete_tests {
             assert!(!super::host_absent(&Error::from(kind)), "{kind:?}");
         }
         assert!(!super::host_absent(&Error::other("session host speaks version 9")));
+    }
+
+    #[test]
+    fn a_folder_without_a_socket_has_no_host() {
+        let dir = std::env::temp_dir().join(format!("lf-no-socket-{}", std::process::id()));
+        assert!(super::no_socket(&dir), "no folder at all");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(super::no_socket(&dir), "an empty folder");
+        std::fs::write(loomfox_host::server::Paths::new(&dir).socket, "").unwrap();
+        assert!(!super::no_socket(&dir), "something is there, so connecting decides");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
