@@ -19,6 +19,12 @@
   You already run Claude Code, Codex or Gemini CLI. Run five at once and it falls apart: each agent sits in its own terminal tab, and nobody knows which one is stuck. Loomfox runs them as one team. Hire agents as bots, post one task, and a lead bot splits it across the others. Each bot works in parallel in its own git worktree, and only decisions come back to you: an approval, a question, a pull request.
 </p>
 
+<p align="center">
+  <img src="docs/assets/readme/agents/claude.svg" alt="Claude Code" title="Claude Code" height="26" /> &nbsp;&nbsp; <img src="docs/assets/readme/agents/openai.svg" alt="Codex" title="Codex" height="26" /> &nbsp;&nbsp; <img src="docs/assets/readme/agents/googlegemini.svg" alt="Gemini CLI" title="Gemini CLI" height="26" /> &nbsp;&nbsp; <img src="docs/assets/readme/agents/cursor.svg" alt="Cursor Agent" title="Cursor Agent" height="26" /> &nbsp;&nbsp; <img src="docs/assets/readme/agents/githubcopilot.svg" alt="GitHub Copilot CLI" title="GitHub Copilot CLI" height="26" /> &nbsp;&nbsp; <img src="docs/assets/readme/agents/opencode.svg" alt="OpenCode" title="OpenCode" height="26" /> &nbsp;&nbsp; <img src="docs/assets/readme/agents/qwen.svg" alt="Qwen Code" title="Qwen Code" height="26" />
+  <br />
+  <sub>Claude Code · Codex · Gemini CLI · Cursor Agent · GitHub Copilot CLI · OpenCode · Qwen Code · Goose · Aider · Amp · Grok · Kiro · Devin · Factory Droid · Crush</sub>
+</p>
+
 <h3 align="center"><a href="#install"><ins>Install</ins></a> &nbsp;·&nbsp; <a href="https://loomfox.ai"><ins>Website</ins></a> &nbsp;·&nbsp; <a href="https://github.com/loomfoxAI/loomfox/blob/main/docs/DEVELOPING.md"><ins>Developing</ins></a></h3>
 
 <p align="center">
@@ -184,3 +190,5 @@ Third-party code is credited in [THIRD_PARTY_NOTICES.md](https://github.com/loom
 
 Copyright (c) 2026 Digital Native, CO. The Loomfox name, logo and fox illustrations are trademarks of Digital Native, CO
 and are not covered by the code license; see [TRADEMARKS.md](https://github.com/loomfoxAI/loomfox/blob/main/TRADEMARKS.md).
+
+Agent names and logos belong to their owners; Loomfox isn't affiliated with or endorsed by them. Logos from [Simple Icons](https://simpleicons.org) (CC0).

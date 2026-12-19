@@ -19,6 +19,12 @@
   Vous utilisez déjà Claude Code, Codex ou Gemini CLI. Lancez-en cinq à la fois et tout s'effondre : chaque agent reste dans son propre onglet de terminal, et personne ne sait lequel est bloqué. Loomfox les fait travailler comme une seule équipe. Recrutez des agents comme bots, publiez une tâche, et un bot lead la répartit entre les autres. Chaque bot travaille en parallèle dans son propre worktree git, et seules les décisions vous reviennent : une validation, une question, une pull request.
 </p>
 
+<p align="center">
+  <img src="../../docs/assets/readme/agents/claude.svg" alt="Claude Code" title="Claude Code" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/openai.svg" alt="Codex" title="Codex" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/googlegemini.svg" alt="Gemini CLI" title="Gemini CLI" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/cursor.svg" alt="Cursor Agent" title="Cursor Agent" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/githubcopilot.svg" alt="GitHub Copilot CLI" title="GitHub Copilot CLI" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/opencode.svg" alt="OpenCode" title="OpenCode" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/qwen.svg" alt="Qwen Code" title="Qwen Code" height="26" />
+  <br />
+  <sub>Claude Code · Codex · Gemini CLI · Cursor Agent · GitHub Copilot CLI · OpenCode · Qwen Code · Goose · Aider · Amp · Grok · Kiro · Devin · Factory Droid · Crush</sub>
+</p>
+
 <h3 align="center"><a href="#install"><ins>Installation</ins></a> &nbsp;·&nbsp; <a href="https://loomfox.ai"><ins>Site web</ins></a> &nbsp;·&nbsp; <a href="https://github.com/loomfoxAI/loomfox/blob/main/docs/DEVELOPING.md"><ins>Développement</ins></a></h3>
 
 <p align="center">
@@ -185,3 +191,5 @@ Le code tiers est crédité dans [THIRD_PARTY_NOTICES.md](https://github.com/loo
 
 Copyright (c) 2026 Digital Native, CO. Le nom Loomfox, le logo et les illustrations de renard sont des marques de Digital Native, CO
 et ne sont pas couverts par la licence du code ; voir [TRADEMARKS.md](https://github.com/loomfoxAI/loomfox/blob/main/TRADEMARKS.md).
+
+Les noms et logos des agents appartiennent à leurs propriétaires ; Loomfox n'est ni affilié à eux ni soutenu par eux. Logos de [Simple Icons](https://simpleicons.org) (CC0).

@@ -19,6 +19,12 @@
   Claude Code, Codex ya da Gemini CLI'ı zaten kullanıyorsun. Beşini aynı anda çalıştırınca her şey dağılıyor: her ajan kendi terminal sekmesinde duruyor ve hangisinin takıldığını kimse bilmiyor. Loomfox onları tek bir ekip olarak çalıştırır. Ajanları bot olarak işe al, tek bir görev paylaş; lider bot onu diğer botlara böler. Her bot kendi git worktree'sinde paralel çalışır ve sana yalnızca kararlar gelir: bir onay, bir soru, bir pull request.
 </p>
 
+<p align="center">
+  <img src="../../docs/assets/readme/agents/claude.svg" alt="Claude Code" title="Claude Code" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/openai.svg" alt="Codex" title="Codex" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/googlegemini.svg" alt="Gemini CLI" title="Gemini CLI" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/cursor.svg" alt="Cursor Agent" title="Cursor Agent" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/githubcopilot.svg" alt="GitHub Copilot CLI" title="GitHub Copilot CLI" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/opencode.svg" alt="OpenCode" title="OpenCode" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/qwen.svg" alt="Qwen Code" title="Qwen Code" height="26" />
+  <br />
+  <sub>Claude Code · Codex · Gemini CLI · Cursor Agent · GitHub Copilot CLI · OpenCode · Qwen Code · Goose · Aider · Amp · Grok · Kiro · Devin · Factory Droid · Crush</sub>
+</p>
+
 <h3 align="center"><a href="#install"><ins>Kurulum</ins></a> &nbsp;·&nbsp; <a href="https://loomfox.ai"><ins>Web sitesi</ins></a> &nbsp;·&nbsp; <a href="https://github.com/loomfoxAI/loomfox/blob/main/docs/DEVELOPING.md"><ins>Geliştirme</ins></a></h3>
 
 <p align="center">
@@ -185,3 +191,5 @@ Tercihine göre [Apache License 2.0](https://github.com/loomfoxAI/loomfox/blob/m
 
 Copyright (c) 2026 Digital Native, CO. Loomfox adı, logosu ve tilki çizimleri Digital Native, CO'nun ticari markalarıdır
 ve kod lisansının kapsamında değildir; bkz. [TRADEMARKS.md](https://github.com/loomfoxAI/loomfox/blob/main/TRADEMARKS.md).
+
+Ajan adları ve logoları sahiplerine aittir; Loomfox onlarla bağlantılı değildir ve onlar tarafından desteklenmemektedir. Logolar [Simple Icons](https://simpleicons.org) (CC0) kaynaklıdır.

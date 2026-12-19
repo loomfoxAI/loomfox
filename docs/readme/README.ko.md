@@ -19,6 +19,12 @@
   이미 Claude Code, Codex, Gemini CLI를 쓰고 계시죠. 그런데 다섯 개를 동시에 돌리면 엉망이 됩니다. 에이전트마다 각자의 터미널 탭에 있고, 어느 것이 멈췄는지 아무도 모릅니다. Loomfox는 이들을 하나의 팀으로 돌립니다. 에이전트를 봇으로 고용하고 작업 하나를 올리면, 리드 봇이 그 작업을 다른 봇들에게 나눕니다. 각 봇은 자기 git worktree에서 병렬로 일하고, 나에게는 결정할 일만 돌아옵니다. 승인, 질문, pull request처럼요.
 </p>
 
+<p align="center">
+  <img src="../../docs/assets/readme/agents/claude.svg" alt="Claude Code" title="Claude Code" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/openai.svg" alt="Codex" title="Codex" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/googlegemini.svg" alt="Gemini CLI" title="Gemini CLI" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/cursor.svg" alt="Cursor Agent" title="Cursor Agent" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/githubcopilot.svg" alt="GitHub Copilot CLI" title="GitHub Copilot CLI" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/opencode.svg" alt="OpenCode" title="OpenCode" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/qwen.svg" alt="Qwen Code" title="Qwen Code" height="26" />
+  <br />
+  <sub>Claude Code · Codex · Gemini CLI · Cursor Agent · GitHub Copilot CLI · OpenCode · Qwen Code · Goose · Aider · Amp · Grok · Kiro · Devin · Factory Droid · Crush</sub>
+</p>
+
 <h3 align="center"><a href="#install"><ins>설치</ins></a> &nbsp;·&nbsp; <a href="https://loomfox.ai"><ins>웹사이트</ins></a> &nbsp;·&nbsp; <a href="https://github.com/loomfoxAI/loomfox/blob/main/docs/DEVELOPING.md"><ins>개발 가이드</ins></a></h3>
 
 <p align="center">
@@ -185,3 +191,5 @@ cargo clippy --workspace --all-targets
 
 Copyright (c) 2026 Digital Native, CO. Loomfox 이름, 로고, 여우 일러스트는 Digital Native, CO의 상표이며
 코드 라이선스의 적용을 받지 않습니다. 자세한 내용은 [TRADEMARKS.md](https://github.com/loomfoxAI/loomfox/blob/main/TRADEMARKS.md)를 참고하세요.
+
+각 에이전트의 이름과 로고는 해당 소유자의 것이며, Loomfox는 그들과 제휴하거나 보증을 받지 않았습니다. 로고 출처: [Simple Icons](https://simpleicons.org) (CC0).

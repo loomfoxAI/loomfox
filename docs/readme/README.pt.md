@@ -19,6 +19,12 @@
   Você já usa Claude Code, Codex ou Gemini CLI. Rode cinco ao mesmo tempo e tudo desanda: cada agente fica na sua própria aba de terminal, e ninguém sabe qual travou. O Loomfox roda todos como uma só equipe. Contrate agentes como bots, publique uma tarefa, e um bot líder a divide entre os outros. Cada bot trabalha em paralelo na sua própria worktree do git, e só as decisões voltam para você: uma aprovação, uma pergunta, um pull request.
 </p>
 
+<p align="center">
+  <img src="../../docs/assets/readme/agents/claude.svg" alt="Claude Code" title="Claude Code" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/openai.svg" alt="Codex" title="Codex" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/googlegemini.svg" alt="Gemini CLI" title="Gemini CLI" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/cursor.svg" alt="Cursor Agent" title="Cursor Agent" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/githubcopilot.svg" alt="GitHub Copilot CLI" title="GitHub Copilot CLI" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/opencode.svg" alt="OpenCode" title="OpenCode" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/qwen.svg" alt="Qwen Code" title="Qwen Code" height="26" />
+  <br />
+  <sub>Claude Code · Codex · Gemini CLI · Cursor Agent · GitHub Copilot CLI · OpenCode · Qwen Code · Goose · Aider · Amp · Grok · Kiro · Devin · Factory Droid · Crush</sub>
+</p>
+
 <h3 align="center"><a href="#install"><ins>Instalação</ins></a> &nbsp;·&nbsp; <a href="https://loomfox.ai"><ins>Site</ins></a> &nbsp;·&nbsp; <a href="https://github.com/loomfoxAI/loomfox/blob/main/docs/DEVELOPING.md"><ins>Desenvolvimento</ins></a></h3>
 
 <p align="center">
@@ -185,3 +191,5 @@ O código de terceiros recebe os devidos créditos em [THIRD_PARTY_NOTICES.md](h
 
 Copyright (c) 2026 Digital Native, CO. O nome Loomfox, o logotipo e as ilustrações da raposa são marcas comerciais da Digital Native, CO
 e não estão cobertos pela licença do código; veja [TRADEMARKS.md](https://github.com/loomfoxAI/loomfox/blob/main/TRADEMARKS.md).
+
+Os nomes e logotipos dos agentes pertencem aos seus donos; o Loomfox não é afiliado a eles nem endossado por eles. Logotipos do [Simple Icons](https://simpleicons.org) (CC0).

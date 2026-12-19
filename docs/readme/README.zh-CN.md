@@ -19,6 +19,12 @@
   你已经在用 Claude Code、Codex 或 Gemini CLI。可一旦同时跑五个，就乱套了：每个智能体各占一个终端标签页，没人知道哪个卡住了。Loomfox 让它们作为一支团队运行。把智能体招募为机器人，发布一个任务，主管机器人就会把它拆分给其他机器人。每个机器人在自己的 git worktree 里并行工作，只有需要你拍板的事才会回到你这里：一次审批、一个问题、一个 pull request。
 </p>
 
+<p align="center">
+  <img src="../../docs/assets/readme/agents/claude.svg" alt="Claude Code" title="Claude Code" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/openai.svg" alt="Codex" title="Codex" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/googlegemini.svg" alt="Gemini CLI" title="Gemini CLI" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/cursor.svg" alt="Cursor Agent" title="Cursor Agent" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/githubcopilot.svg" alt="GitHub Copilot CLI" title="GitHub Copilot CLI" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/opencode.svg" alt="OpenCode" title="OpenCode" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/qwen.svg" alt="Qwen Code" title="Qwen Code" height="26" />
+  <br />
+  <sub>Claude Code · Codex · Gemini CLI · Cursor Agent · GitHub Copilot CLI · OpenCode · Qwen Code · Goose · Aider · Amp · Grok · Kiro · Devin · Factory Droid · Crush</sub>
+</p>
+
 <h3 align="center"><a href="#install"><ins>安装</ins></a> &nbsp;·&nbsp; <a href="https://loomfox.ai"><ins>官网</ins></a> &nbsp;·&nbsp; <a href="https://github.com/loomfoxAI/loomfox/blob/main/docs/DEVELOPING.md"><ins>开发</ins></a></h3>
 
 <p align="center">
@@ -185,3 +191,5 @@ cargo clippy --workspace --all-targets
 
 Copyright (c) 2026 Digital Native, CO。Loomfox 名称、标志和狐狸插画是 Digital Native, CO 的商标，
 不在代码许可证的授权范围内；详见 [TRADEMARKS.md](https://github.com/loomfoxAI/loomfox/blob/main/TRADEMARKS.md)。
+
+各智能体的名称和标志归其所有者所有；Loomfox 与它们没有关联，也未获其认可。标志来自 [Simple Icons](https://simpleicons.org)（CC0）。
