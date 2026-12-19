@@ -3,9 +3,10 @@
 //! A bot woken in a channel with no project works in `channels/<name>/` (a folder with no code,
 //! made by Loomfox). Claude Code and Codex ask once before working in a folder they haven't
 //! trusted, and Loomfox never answers that prompt. So the user grants it in Loomfox instead:
-//! when hiring the bot ("Let its agent work in this company's channel folders"), or with Allow
+//! when hiring the bot ("Let its agent work in this company's channel folders and in your DMs"), or with Allow
 //! on the thread's note for a bot hired before. The grant is kept in `fox.toml`
-//! (`trust_folders = true`) and only ever covers the company's channel folders:
+//! (`trust_folders = true`) and only ever covers the company's channel folders and the bot's own DM
+//! folder (`direct/<bot>`, where it works when you message it):
 //! - Claude Code has no per-launch way to trust a folder; its record is `~/.claude.json`'s
 //!   `projects["<folder>"].hasTrustDialogAccepted`. Loomfox writes that one key for each channel
 //!   folder ([`trust_claude`]): every other byte of the file is kept, and the write is atomic.
@@ -271,12 +272,14 @@ fn channel_folders(company: &Path) -> Vec<PathBuf> {
     crate::channel::list(company).into_iter().map(|channel| channel.dir).collect()
 }
 
-/// You let worker `id`'s agent work in the company's channel folders: the grant is saved in its
-/// `fox.toml`, and Claude Code's trust is recorded in `claude_json` for every channel folder
-/// there is now (later ones get it as they are made, [`channel_created`]).
+/// You let worker `id`'s agent work in the company's channel folders, and in its own DM folder
+/// (`direct/<id>`, where it works when you message it): the grant is saved in its `fox.toml`,
+/// and Claude Code's trust is recorded in `claude_json` for every such folder there is now
+/// (later ones get it as they are made, [`channel_created`], or at the bot's first DM).
 pub fn grant(company: &Path, id: &str, claude_json: &Path) -> Result<(), String> {
     crate::fox::set_trust_folders(company, id, true)?;
-    for dir in channel_folders(company) {
+    let dm = crate::workflow_chat::dir(company, id);
+    for dir in channel_folders(company).into_iter().chain(dm.is_dir().then_some(dm)) {
         trust_claude_for(company, &[id.to_string()], CHANNELS, claude_json, &dir)?;
     }
     Ok(())
@@ -542,10 +545,12 @@ fn sweep(company: &Path, claude_json: &Path) -> Result<Vec<(String, Vec<String>)
             continue;
         }
         let in_channels = channels.contains(&entry.folder);
-        let granted = |bot: &str| everyone || (in_channels && trusting.iter().any(|id| id == bot)) || grants.iter().any(|grant| grant.bot == bot && grant.folder == entry.folder);
+        // A bot's own DM folder stands on its grant of the channel folders too, and on no other's.
+        let own_dm = |bot: &str| trusting.iter().any(|id| id == bot) && key_of(&crate::workflow_chat::dir(company, bot)) == entry.folder;
+        let granted = |bot: &str| everyone || (in_channels && trusting.iter().any(|id| id == bot)) || own_dm(bot) || grants.iter().any(|grant| grant.bot == bot && grant.folder == entry.folder);
         let gone: Vec<String> = entry.bots.iter().filter(|bot| !granted(bot)).cloned().collect();
         entry.bots.retain(|bot| granted(bot));
-        let stands = everyone || (in_channels && !trusting.is_empty()) || grants.iter().any(|grant| grant.folder == entry.folder);
+        let stands = everyone || (in_channels && !trusting.is_empty()) || trusting.iter().any(|bot| own_dm(bot)) || grants.iter().any(|grant| grant.folder == entry.folder);
         if !stands && untrust_claude(claude_json, Path::new(&entry.folder))? {
             undone.push((entry.folder.clone(), gone));
         }
@@ -1053,6 +1058,29 @@ mod tests {
         assert!(claude_trusted(&file, &one) && !claude_trusted(&file, &two));
         // Taking back a bot that has no all-folders setting changes nothing.
         assert_eq!(revoke_bot(&company, "nadia", &file).unwrap(), Revoked::default());
+    }
+
+    /// The grant at hire covers the bot's own DM folder: written with the channel folders, kept
+    /// by a sweep while the grant stands (and never for another bot's DM), taken back with it.
+    #[test]
+    fn the_hire_grant_covers_the_bots_own_dm_folder_and_no_other() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (company, file, _one, _two) = setup(&tmp);
+        let nadia_dm = crate::workflow_chat::dir(&company, "nadia");
+        let mira_dm = crate::workflow_chat::dir(&company, "mira");
+        std::fs::create_dir_all(&nadia_dm).unwrap();
+        std::fs::create_dir_all(&mira_dm).unwrap();
+        grant(&company, "nadia", &file).unwrap();
+        assert!(claude_trusted(&file, &nadia_dm), "written at the grant");
+        assert!(!claude_trusted(&file, &mira_dm), "another bot's DM isn't");
+        // Another bot's revoke sweeps: Nadia's DM entry still stands on her grant.
+        grant_folder(&company, "mira", &mira_dm, &file, true).unwrap();
+        revoke_folder(&company, "mira", &key_of(&mira_dm), &file).unwrap();
+        assert!(claude_trusted(&file, &nadia_dm) && !claude_trusted(&file, &mira_dm));
+        assert!(written(&company).iter().any(|entry| entry.folder == key_of(&nadia_dm) && entry.bots == ["nadia"]));
+        // Her grant goes: so does her DM folder's entry.
+        revoke_bot(&company, "nadia", &file).unwrap();
+        assert!(!claude_trusted(&file, &nadia_dm));
     }
 
     #[test]

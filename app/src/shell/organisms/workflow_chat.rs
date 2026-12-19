@@ -186,6 +186,10 @@ pub(in crate::shell) fn asks_for_a_workflow(company: &CompanyView, post: &loomfo
 /// How long a DM waits for the bot's run to reply, and how often it looks.
 const DM_WAIT_SECS: u64 = 60 * 60;
 const DM_POLL_MS: u64 = 700;
+/// How long no run answers your DM before it counts as stopped without replying; once you
+/// allowed its folder, longer, as the run Allow starts gets going.
+const DM_GONE_SECS: u64 = 3;
+const DM_ALLOWED_SECS: u64 = 60;
 /// How long after a reply without a block the app waits for the bot's turn to end, to read the
 /// block it may have ended its turn with instead ([`said_after_reply`]).
 const DM_SAID_WAIT_SECS: u64 = 30;
@@ -645,24 +649,51 @@ impl Shell {
             let globe = loomfox_core::worker::globe_of(&open.path).unwrap_or_default();
             let claude_json = loomfox_core::folder_trust::user_claude_json().unwrap_or_default();
             let spec = crate::host::summon::agent_for(&globe, &open, &launch_fox)?;
-            let n = crate::host::summon::dm_wake(&host, &open, &launch_fox, prompt, spec, &claude_json)?;
-            // Its reply comes with `loomfox dm reply`, marked with this run; or the run ends
-            // without one.
-            let since = loomfox_core::time::now_secs();
+            // Its reply comes after your message as it was sent; the bot's DM session still open
+            // from an earlier one answers it too, so an earlier reply of that run never counts.
+            let before = workflow_chat::turns(&launch_path, &launch_fox).len();
+            let follow_up = workflow_chat::follow_up(&turns);
+            let first = workflow_chat::dm_runs(&open, &launch_fox).last().map_or(0, |run| run.n);
+            let mut watch = match crate::host::summon::dm_wake(&host, &open, &launch_fox, prompt, follow_up, spec, &claude_json, None)? {
+                crate::host::summon::DmStart::Run(n) => Some(n),
+                // Held for its folder in Needs you: Allow there starts the run, waited for below.
+                crate::host::summon::DmStart::Held => None,
+            };
+            let mut since = loomfox_core::time::now_secs();
+            let mut gone: Option<u64> = None;
+            let mut was_held = false;
             loop {
-                if let Some(turn) = workflow_chat::turns(&launch_path, &launch_fox).into_iter().rev().find(|turn| turn.run == Some(n)) {
-                    let said = said_after_reply(&open, n, &turn);
+                if let Some(turn) = workflow_chat::reply_after(workflow_chat::turns(&launch_path, &launch_fox), before) {
+                    let said = said_after_reply(&open, turn.run.unwrap_or_default(), &turn);
                     return Ok::<(Turn, Option<String>), String>((turn, said));
                 }
-                let ended = loomfox_core::dispatch::get(&open, n).is_none_or(|run| run.ended.is_some());
-                if ended || loomfox_core::time::now_secs().saturating_sub(since) > DM_WAIT_SECS {
+                // Waiting on your OK (held, or stopped at the agent's question): no time runs out.
+                // Not now ends the wait, so the conversation isn't stuck on it.
+                let items = loomfox_core::approval::list(&launch_path);
+                let held = workflow_chat::held_by(&launch_path, &launch_fox, &items);
+                if held.is_some_and(|item| item.status == loomfox_core::approval::Status::Declined) {
+                    return Err(t!("dm.set_aside").into_owned());
+                }
+                if held.is_some() {
+                    since = loomfox_core::time::now_secs();
+                    was_held = true;
+                    std::thread::sleep(std::time::Duration::from_millis(DM_POLL_MS));
+                    continue;
+                }
+                let live = |n: u32| loomfox_core::dispatch::get(&open, n).is_some_and(|run| run.ended.is_none());
+                if !watch.is_some_and(live) {
+                    // Allow ended the run stopped at the question and started another for it.
+                    let after = watch.unwrap_or(first);
+                    watch = workflow_chat::dm_runs(&open, &launch_fox).into_iter().filter(|run| run.n > after && run.ended.is_none()).map(|run| run.n).max().or(watch);
+                }
+                // Gone a moment (between your Allow and the run it starts), or for good.
+                let now = loomfox_core::time::now_secs();
+                gone = if watch.is_some_and(live) { None } else { gone.or(Some(now)) };
+                let grace = if was_held { DM_ALLOWED_SECS } else { DM_GONE_SECS };
+                if gone.is_some_and(|at| now.saturating_sub(at) >= grace) || now.saturating_sub(since) > DM_WAIT_SECS {
                     // A reply sent just before it ended.
-                    let turn = workflow_chat::turns(&launch_path, &launch_fox)
-                        .into_iter()
-                        .rev()
-                        .find(|turn| turn.run == Some(n))
-                        .ok_or_else(|| t!("dm.no_reply").into_owned())?;
-                    let said = said_after_reply(&open, n, &turn);
+                    let turn = workflow_chat::reply_after(workflow_chat::turns(&launch_path, &launch_fox), before).ok_or_else(|| t!("dm.no_reply").into_owned())?;
+                    let said = said_after_reply(&open, turn.run.unwrap_or_default(), &turn);
                     return Ok((turn, said));
                 }
                 std::thread::sleep(std::time::Duration::from_millis(DM_POLL_MS));
@@ -1696,6 +1727,46 @@ mod tests {
             assert_eq!(shell.read_with(cx, |shell, cx| shell.direct.input.text.read(cx).text().to_string()), "Make the tasks and start them");
             assert!(shell.read_with(cx, |shell, _| shell.direct.input.files.is_empty()), "a turn from disk attaches no files");
             assert_eq!(shell.read_with(cx, |shell, _| shell.direct.error.clone()).as_deref(), Some("Attach the files again to resend"));
+        }
+
+        /// While a DM's run waits for your OK to work in the bot's DM folder, its line says so
+        /// and opens the request in Needs you; it never says Thinking.
+        #[gpui::test]
+        fn a_held_dm_waits_for_your_ok_not_thinking(cx: &mut TestAppContext) {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("loomfox");
+            let company = root.join("globes/demo/companies/opn");
+            std::fs::create_dir_all(&company).unwrap();
+            std::fs::write(root.join("globes/demo/globe.toml"), "name = \"demo\"\n").unwrap();
+            std::fs::write(company.join("company.toml"), "name = \"Opensource\"\nprefix = \"OPN\"\n").unwrap();
+            for (id, name, boss) in [("nadia", "Nadia", "GOD"), ("reed", "Reed", "nadia")] {
+                std::fs::create_dir_all(company.join(format!("foxes/{id}/memories"))).unwrap();
+                std::fs::write(company.join(format!("foxes/{id}/fox.toml")), format!("name = \"{name}\"\nrole = \"\"\nreports_to = \"{boss}\"\nmodel = \"\"\n")).unwrap();
+            }
+            let ask = loomfox_core::approval::AccessRequest {
+                fox: "reed".into(),
+                agent: "Claude Code".into(),
+                target: workflow_chat::dir(&company, "reed").to_string_lossy().into_owned(),
+                why: "Your message to Reed is waiting".into(),
+                ..Default::default()
+            };
+            let item = loomfox_core::approval::ask_folder(&company, &loomfox_core::approval::NewAccessRequest { ask, name: "Reed".into(), channel: None }).unwrap();
+            cx.update(crate::tokens::theme::init);
+            let (shell, cx) = cx.add_window_view(move |window, cx| Shell::new(Some(root), "Menlo".into(), window, cx));
+            shell.update_in(cx, |shell, window, cx| {
+                shell.set_mode(crate::shell::COMPANIES_MODE, window, cx);
+                shell.open_direct("reed".into(), cx);
+                shell.direct.busy = Some("Reed is writing…".into());
+                shell.direct.busy_since = Some(loomfox_core::time::now_secs());
+                cx.notify();
+            });
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("dm-held-open").is_some(), "Open in Needs you is drawn");
+            // Allowed: back to the live line.
+            loomfox_core::approval::folder_allowed(&company, Some("reed"), &item.access.unwrap().target);
+            shell.update_in(cx, |shell, _, cx| shell.reload_now(cx));
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("dm-busy").is_some() && cx.debug_bounds("dm-held-open").is_none(), "Thinking again");
         }
     }
 }
