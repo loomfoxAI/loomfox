@@ -54,7 +54,7 @@ impl Shell {
         let dm = &self.direct;
         let now = loomfox_core::time::now_secs();
         let secs = now.saturating_sub(dm.busy_since.unwrap_or(now));
-        let verb = if self.direct_is_lead() { "dm.drafting" } else { "dm.thinking" };
+        let verb = if self.direct_drafting() { "dm.drafting" } else { "dm.thinking" };
         let words = t!(verb, time = crate::shell::molecules::chat::short_elapsed(secs)).into_owned();
         let face = self.bot_link("dm-busy-face", &bot.id, LinkLook::Face, crate::shell::molecules::foxes::fox_avatar(&bot.name, bot.portrait.as_ref(), 24.0), cx);
         let name = self.bot_link("dm-busy-name", &bot.id, LinkLook::Name, bot.name.clone(), cx);
