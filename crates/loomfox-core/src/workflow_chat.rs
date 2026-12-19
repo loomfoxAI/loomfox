@@ -506,8 +506,9 @@ pub fn reply_after(turns: Vec<Turn>, before: usize, fox: &str, run: Option<u32>)
 }
 
 /// Where the messages that wait for their bot's DM folder are kept: Loomfox's own state, never
-/// the company's folder, which a bot's run can write.
-const HELD_DMS: &str = "held-dms.json";
+/// the company's folder, which a bot's run can write. One file per company and bot, so no two
+/// writers share one.
+const HELD_DMS: &str = "held-dms";
 
 /// One message kept for a bot's run that may wait on its folder ([`keep_held`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -517,53 +518,74 @@ pub struct HeldDm {
     /// What the bot's open DM session would be handed instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub follow_up: Option<String>,
+    /// The access request in Needs you it waits on: only Allow on that one starts it
+    /// ([`take_held`]). None until one is filed ([`bind_held`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<u32>,
 }
 
-fn held_key(company: &Path, fox: &str) -> String {
+/// The file kept for bot `fox` of `company`, named by a hash of both.
+fn held_file(company: &Path, fox: &str, suffix: &str) -> Option<PathBuf> {
+    use sha2::Digest;
     let company = crate::platform::real_path(company).unwrap_or_else(|_| company.to_path_buf());
-    format!("{}\n{fox}", company.display())
-}
-
-fn read_held() -> serde_json::Map<String, serde_json::Value> {
-    crate::git::state_file(HELD_DMS)
-        .and_then(|file| crate::read_regular(&file))
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .and_then(|value| value.as_object().cloned())
-        .unwrap_or_default()
+    let key = format!("{}\n{fox}", company.display());
+    let name: String = sha2::Sha256::digest(key.as_bytes()).iter().take(16).map(|byte| format!("{byte:02x}")).collect();
+    crate::git::state_file(HELD_DMS).map(|dir| dir.join(format!("{name}{suffix}.json")))
 }
 
 /// Keeps your message to bot `fox` exactly as it is sent, in Loomfox's own state: what Allow
 /// starts the run with if it waits on the bot's folder, never the conversation's file. The
-/// latest per bot.
+/// latest per bot, written whole in one rename.
 pub fn keep_held(company: &Path, fox: &str, held: &HeldDm) -> Result<(), String> {
-    let file = crate::git::state_file(HELD_DMS).ok_or("No folder for Loomfox's own settings: set HOME.")?;
-    let mut all = read_held();
-    all.insert(held_key(company, fox), serde_json::to_value(held).map_err(|error| error.to_string())?);
-    crate::approval::command::write_private(&file, &serde_json::Value::Object(all))
+    let file = held_file(company, fox, "").ok_or("No folder for Loomfox's own settings: set HOME.")?;
+    crate::approval::command::write_private(&file, held)
+}
+
+/// Binds the message kept for bot `fox` to access request `request` (filed for it), when it has
+/// none yet.
+pub fn bind_held(company: &Path, fox: &str, request: u32) -> Result<(), String> {
+    let Some(file) = held_file(company, fox, "") else { return Ok(()) };
+    let Some(mut held) = crate::read_regular(&file).and_then(|text| serde_json::from_str::<HeldDm>(&text).ok()) else { return Ok(()) };
+    if held.request.is_some() {
+        return Ok(());
+    }
+    held.request = Some(request);
+    crate::approval::command::write_private(&file, &held)
+}
+
+/// The message kept for bot `fox`, taken out to start a run for Allow on request `request`: the
+/// file is claimed first with one rename, so only one caller ever gets it, then read and removed.
+/// None (and nothing kept any more) when there is none, the claim or the removal fails, or it
+/// waits on another request.
+pub fn take_held(company: &Path, fox: &str, request: u32) -> Option<HeldDm> {
+    let file = held_file(company, fox, "")?;
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|at| at.as_nanos()).unwrap_or_default();
+    let claimed = held_file(company, fox, &format!(".claim-{}-{nanos}", std::process::id()))?;
+    std::fs::rename(&file, &claimed).ok()?;
+    let held = crate::read_regular(&claimed).and_then(|text| serde_json::from_str::<HeldDm>(&text).ok());
+    std::fs::remove_file(&claimed).ok()?;
+    held.filter(|held| held.request == Some(request))
+}
+
+/// Drops the message kept for bot `fox`: answered, handed to its open session, set aside, or a
+/// start that failed. Nothing kept: fine.
+pub fn drop_held(company: &Path, fox: &str) {
+    if let Some(file) = held_file(company, fox, "") {
+        let _ = std::fs::remove_file(file);
+    }
 }
 
 /// Records `run` as the one your Allow started for bot `fox`'s held message, in Loomfox's own
 /// state: the only new run the DM waits on ([`allowed_run`]).
 pub fn note_allowed_run(company: &Path, fox: &str, run: u32) -> Result<(), String> {
-    let file = crate::git::state_file(HELD_DMS).ok_or("No folder for Loomfox's own settings: set HOME.")?;
-    let mut all = read_held();
-    all.insert(format!("{}\nallowed", held_key(company, fox)), serde_json::Value::from(run));
-    crate::approval::command::write_private(&file, &serde_json::Value::Object(all))
+    let file = held_file(company, fox, ".allowed").ok_or("No folder for Loomfox's own settings: set HOME.")?;
+    crate::approval::command::write_private(&file, &run)
 }
 
 /// The run your Allow last started for bot `fox`'s held message ([`note_allowed_run`]).
 pub fn allowed_run(company: &Path, fox: &str) -> Option<u32> {
-    read_held().get(&format!("{}\nallowed", held_key(company, fox)))?.as_u64().and_then(|n| u32::try_from(n).ok())
-}
-
-/// The message kept for bot `fox` ([`keep_held`]), taken out: a run is started for it once.
-pub fn take_held(company: &Path, fox: &str) -> Option<HeldDm> {
-    let mut all = read_held();
-    let held = all.remove(&held_key(company, fox)).and_then(|value| serde_json::from_value(value).ok())?;
-    if let Some(file) = crate::git::state_file(HELD_DMS) {
-        let _ = crate::approval::command::write_private(&file, &serde_json::Value::Object(all));
-    }
-    Some(held)
+    let file = held_file(company, fox, ".allowed")?;
+    crate::read_regular(&file).and_then(|text| serde_json::from_str(&text).ok())
 }
 
 /// Whether `run` is a bot's run for your direct messages: no task, no channel, no project, and
@@ -928,12 +950,26 @@ mod tests {
     fn a_held_message_is_kept_apart_and_taken_once() {
         let tmp = tempfile::tempdir().unwrap();
         let company = tmp.path();
-        let held = HeldDm { prompt: "Why does login fail?".into(), follow_up: Some("And now?".into()) };
+        let held = HeldDm { prompt: "Why does login fail?".into(), follow_up: Some("And now?".into()), request: None };
         keep_held(company, "mira", &held).unwrap();
         assert!(!crate::list_dir(company).iter().any(|entry| entry.name.contains("held")), "nothing in the company's folder");
-        assert_eq!(take_held(company, "nadia"), None);
-        assert_eq!(take_held(company, "mira"), Some(held));
-        assert_eq!(take_held(company, "mira"), None, "taken once");
+        // Not yet bound to a request: no Allow starts it, and it is gone.
+        assert_eq!(take_held(company, "mira", 3), None);
+        keep_held(company, "mira", &held).unwrap();
+        bind_held(company, "mira", 4).unwrap();
+        bind_held(company, "mira", 9).unwrap();
+        assert_eq!(take_held(company, "nadia", 4), None, "another bot's");
+        // Allow on another request: refused, and nothing is kept to replay.
+        assert_eq!(take_held(company, "mira", 9), None);
+        assert_eq!(take_held(company, "mira", 4), None);
+        keep_held(company, "mira", &held).unwrap();
+        bind_held(company, "mira", 4).unwrap();
+        assert_eq!(take_held(company, "mira", 4), Some(HeldDm { request: Some(4), ..held.clone() }));
+        assert_eq!(take_held(company, "mira", 4), None, "taken once");
+        keep_held(company, "mira", &held).unwrap();
+        drop_held(company, "mira");
+        bind_held(company, "mira", 4).unwrap();
+        assert_eq!(take_held(company, "mira", 4), None, "dropped");
         assert_eq!(allowed_run(company, "mira"), None);
         note_allowed_run(company, "mira", 12).unwrap();
         assert_eq!(allowed_run(company, "mira"), Some(12));

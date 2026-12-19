@@ -667,7 +667,7 @@ impl Shell {
                 // started) by this bot; none while no run is known.
                 if let Some(turn) = workflow_chat::reply_after(workflow_chat::turns(&launch_path, &launch_fox), before, &launch_fox, watch) {
                     // Answered: nothing kept for an Allow to start again.
-                    let _ = workflow_chat::take_held(&launch_path, &launch_fox);
+                    workflow_chat::drop_held(&launch_path, &launch_fox);
                     let said = said_after_reply(&open, turn.run.unwrap_or_default(), &turn);
                     return Ok::<(Turn, Option<String>), String>((turn, said));
                 }
