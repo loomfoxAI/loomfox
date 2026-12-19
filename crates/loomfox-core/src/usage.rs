@@ -758,7 +758,7 @@ fn most_first(map: HashMap<String, f64>) -> Vec<(String, f64)> {
 }
 
 /// `month`'s spend from its month file, split by day, bot, project, model and run. `sessions`
-/// (from [`sessions`]) name each run's task and outcome.
+/// (from [`spend_sessions`]) name each run's task and outcome.
 pub fn month_report(company: &Path, month: &str, sessions: &[Session]) -> MonthReport {
     let mut report =
         MonthReport { month: month.to_string(), by_day: vec![0.0; days_in_month(month)], ..MonthReport::default() };

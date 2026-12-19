@@ -1726,6 +1726,9 @@ mod tests {
         folder_trust::grant(&company.path, "reed", &claude_json).unwrap();
         let company = Company::open(&company.path).unwrap();
         let DmStart::Run(n) = dm_wake(&host, &company, "reed", "first".into(), Some("first".into()), trusting.clone(), &claude_json, None).unwrap() else { panic!("held") };
+        // Its DM run's session is Reed's, so its spend counts toward Reed (`loomfox usage`, budgets).
+        let dm_sessions = loomfox_core::workflow_chat::dir(&company.path, "reed").join("sessions");
+        assert!(loomfox_core::usage::spend_sessions(&company.path).iter().any(|session| session.fox.as_deref() == Some("reed") && session.file.parent() == Some(dm_sessions.as_path())));
         folder_trust::revoke_bot(&company.path, "reed", &claude_json).unwrap();
         let company = Company::open(&company.path).unwrap();
         assert_eq!(dm_wake(&host, &company, "reed", "second".into(), Some("second".into()), trusting, &claude_json, None), Ok(DmStart::Held));
