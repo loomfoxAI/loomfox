@@ -68,8 +68,13 @@ pub fn ask_git(company: &Path, new: &NewGitAsk) -> Result<Option<Approval>, Stri
     if new.project.is_empty() || new.host.is_empty() {
         return Err("A git request needs the project and the host.".into());
     }
-    let (title, summary) = git_words(problem, &new.host, &new.project_name);
-    let said = redact(new.said.trim());
+    // Only the kind of problem and the host are kept: git's own words (which can carry a URL's
+    // password or a token) never go into the company folder.
+    let host = crate::blockers::git_host("", Some(&new.host)).unwrap_or_default();
+    if host.is_empty() {
+        return Err("A git request needs the host.".into());
+    }
+    let (title, summary) = git_words(problem, &host, &new.project_name);
     if let Some(item) = open_of(company, AccessKind::Git, |ask| ask.project.as_deref() == Some(new.project.as_str())) {
         return update(&item, |meta| {
             meta.title = title;
@@ -78,7 +83,7 @@ pub fn ask_git(company: &Path, new: &NewGitAsk) -> Result<Option<Approval>, Stri
                 ask.failures = ask.failures.saturating_add(1);
                 ask.problem = problem.as_str().into();
                 ask.op = new.op.clone();
-                ask.target = new.host.clone();
+                ask.target = host.clone();
                 if !new.fox.is_empty() {
                     ask.fox = new.fox.clone();
                     ask.task = new.task.clone().or(ask.task.take());
@@ -86,13 +91,13 @@ pub fn ask_git(company: &Path, new: &NewGitAsk) -> Result<Option<Approval>, Stri
                 }
             }
         })
-        .map(|item| Some(rewrite_body(item, &said)));
+        .map(Some);
     }
     let ask = AccessRequest {
         kind: AccessKind::Git,
         fox: if new.fox.is_empty() { crate::fox::GOD.to_string() } else { new.fox.clone() },
         agent: "git".into(),
-        target: new.host.clone(),
+        target: host.clone(),
         place: new.project_name.clone(),
         why: new.why.clone(),
         project: Some(new.project.clone()),
@@ -110,7 +115,6 @@ pub fn ask_git(company: &Path, new: &NewGitAsk) -> Result<Option<Approval>, Stri
         project: Some(new.project.clone()),
         task: new.task.clone(),
         access: Some(ask),
-        body: said,
         ..NewApproval::default()
     })
     .map(Some)
@@ -191,10 +195,20 @@ pub fn redact(said: &str) -> String {
             })
             .min();
         let Some((at, len)) = found else { break };
-        let keyword_end = at + len;
-        let spaces = rest[keyword_end..].len() - rest[keyword_end..].trim_start().len();
-        let value_start = keyword_end + spaces;
-        let value_len = rest[value_start..].find(char::is_whitespace).unwrap_or(rest.len() - value_start);
+        // Past the keyword, and any keywords right after it ("token Bearer …"): the first word
+        // that isn't one is the secret.
+        let mut value_start = at + len;
+        let value_len = loop {
+            let spaces = rest[value_start..].len() - rest[value_start..].trim_start().len();
+            value_start += spaces;
+            let len = rest[value_start..].find(char::is_whitespace).unwrap_or(rest.len() - value_start);
+            let word = &rest[value_start..value_start + len];
+            if len > 0 && ["bearer", "basic", "token"].iter().any(|keyword| word.eq_ignore_ascii_case(keyword)) {
+                value_start += len;
+                continue;
+            }
+            break len;
+        };
         done.push_str(&rest[..value_start]);
         if value_len > 0 {
             done.push_str("***");
@@ -203,17 +217,6 @@ pub fn redact(said: &str) -> String {
     }
     done.push_str(rest);
     done
-}
-
-/// The item with git's latest words as its body.
-fn rewrite_body(item: Approval, said: &str) -> Approval {
-    let said = redact(said);
-    let said = said.as_str();
-    let Some((meta, _)) = crate::read_regular(&item.file).as_deref().and_then(super::parse_file) else { return item };
-    match super::render(&meta, said) {
-        Ok(text) if crate::write_atomic(&item.file, text.as_bytes()).is_ok() => Approval { body: said.trim().to_string(), ..item },
-        _ => item,
-    }
 }
 
 /// What a git `op` (fetch, push) in `project`'s repository `repo` came to, put where you see it:
@@ -377,11 +380,11 @@ mod tests {
         let (_dir, company) = company();
         let item = ask_git(&company, &cert()).unwrap().unwrap();
         assert_eq!(item.title, "Git couldn't reach github.com for forge: the certificate isn't trusted");
-        assert!(item.body.contains("SSL certificate problem"));
+        assert_eq!(item.body, "");
         let again = ask_git(&company, &cert()).unwrap().unwrap();
         assert_eq!(again.n, item.n);
         assert_eq!(again.access.as_ref().unwrap().failures, 2);
-        assert!(again.body.contains("SSL certificate problem"));
+
         // A network that is down raises nothing.
         let down = NewGitAsk { said: "fatal: unable to access 'x': Could not resolve host: github.com".into(), project: "other".into(), ..cert() };
         assert!(ask_git(&company, &down).unwrap().is_none());
@@ -410,16 +413,41 @@ mod tests {
         // What follows Bearer or Basic, past any spaces.
         assert_eq!(redact("Authorization: Bearer eyJhbGciOi.x.y\nnext"), "Authorization: Bearer ***\nnext");
         assert_eq!(redact("Authorization: Basic   dXNlcjpwYXNz end"), "Authorization: Basic   *** end");
+        // A keyword after a keyword is copied through; the word after them is blanked.
+        assert_eq!(redact("token Bearer eyJ.x.y"), "token Bearer ***");
+        assert_eq!(redact("token Basic dXNlcjpwYXNz"), "token Basic ***");
+        assert_eq!(redact("Bearer token abc"), "Bearer token ***");
         assert_eq!(redact("fatal: Could not resolve host: github.com"), "fatal: Could not resolve host: github.com");
-        // Stored redacted, on filing and on a repeat.
+        // Git's words are never stored: only the problem and the host, on filing and on a repeat.
         let (_dir, company) = company();
         let leak = NewGitAsk { said: "fatal: unable to access 'https://me:hunter2@github.com/o/forge.git/': SSL certificate problem".into(), ..cert() };
         let item = ask_git(&company, &leak).unwrap().unwrap();
         let again = ask_git(&company, &leak).unwrap().unwrap();
         for item in [item, again] {
             let text = std::fs::read_to_string(&item.file).unwrap();
-            assert!(!text.contains("hunter2") && text.contains("https://***@github.com"), "{text}");
+            assert!(!text.contains("hunter2") && !text.contains("SSL certificate problem") && text.contains("github.com"), "{text}");
         }
+    }
+
+    #[test]
+    fn a_token_in_the_origin_never_reaches_the_request() {
+        // A fetch from a project whose origin carries a token, failing on the password.
+        let dir = tempfile::tempdir().unwrap();
+        let company = dir.path().join("co");
+        let project = company.join("projects/forge");
+        let repo = project.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(company.join("company.toml"), "name = \"Co\"\n").unwrap();
+        std::fs::write(project.join("project.toml"), "name = \"forge\"\nkind = \"code\"\n").unwrap();
+        crate::git::tests::run(&repo, &["init", "-q"]);
+        crate::git::tests::run(&repo, &["remote", "add", "origin", "https://ghp_abcdefghijklmnop1234@github.com/o/forge.git"]);
+        let said = "fatal: could not read Password for 'https://ghp_abcdefghijklmnop1234@github.com': terminal prompts disabled";
+        crate::approval::blocks::note_git(&crate::Project::open(&project), &repo, "fetch", &Err(said.into()), None);
+        let item = super::super::list(&company).pop().expect("filed");
+        let text = std::fs::read_to_string(&item.file).unwrap();
+        assert!(!text.contains("ghp_") && !text.contains("could not read"), "{text}");
+        let ask = item.access.unwrap();
+        assert_eq!((ask.target.as_str(), ask.problem.as_str()), ("github.com", "sign_in"));
     }
 
     #[test]
