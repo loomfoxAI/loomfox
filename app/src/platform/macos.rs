@@ -81,3 +81,25 @@ pub fn start_dictation() {
         app.sendAction_to_from(objc2::sel!(startDictation:), None, None);
     }
 }
+
+#[link(name = "ApplicationServices", kind = "framework")]
+unsafe extern "C" {
+    fn AXIsProcessTrusted() -> bool;
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGPreflightScreenCaptureAccess() -> bool;
+}
+
+/// Privacy & Security › Accessibility lets Loomfox in (read only: no prompt).
+pub fn accessibility_trusted() -> bool {
+    // SAFETY: takes nothing and only reads the process's trust.
+    unsafe { AXIsProcessTrusted() }
+}
+
+/// Privacy & Security › Screen Recording lets Loomfox in (preflight: no prompt).
+pub fn screen_recording_allowed() -> bool {
+    // SAFETY: takes nothing and only reads the permission.
+    unsafe { CGPreflightScreenCaptureAccess() }
+}

@@ -2,6 +2,7 @@
 //! settings, onboarding), built from organisms.
 
 pub(super) mod access_blockers;
+pub(super) mod access_checkup;
 pub(super) mod approval_detail;
 pub(super) mod bot_draft;
 pub(super) mod bot_edit;
