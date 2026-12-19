@@ -943,6 +943,10 @@ impl Shell {
             return;
         }
         let (typing, composing) = self.ny_typing(window, cx);
+        // Another box (or a terminal) has the keys: none of them is the list's.
+        if !typing && crate::shell::molecules::attachments::typing(window) {
+            return;
+        }
         let Some(key) = key_for(&event.keystroke, typing, composing) else { return };
         self.ny_run_key(key, window, cx);
         cx.stop_propagation();

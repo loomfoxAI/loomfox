@@ -171,6 +171,13 @@ pub(in crate::shell) fn clipboard_picture(cx: &gpui::App) -> Option<Result<std::
     Some(save_pasted(&image))
 }
 
+/// Whether something you type in has the keys now: a text box or a terminal on the focused
+/// path. A page's single-key shortcuts (S, ], J, K, E, C, D…) never fire then: the letter is
+/// being typed.
+pub(in crate::shell) fn typing(window: &gpui::Window) -> bool {
+    window.context_stack().iter().any(|context| context.contains("TextInput") || context.contains("Terminal"))
+}
+
 /// What a key means in a chat box, the same in every composer (channels, threads, a task's chat):
 /// ⌘V with a picture attaches it, Esc leaves the box, ↵ and ⌘↵ send (⇧↵ and ⌥↵ break the line).
 /// While an IME composes (Korean, Japanese…) every key is the IME's, so none of them.
