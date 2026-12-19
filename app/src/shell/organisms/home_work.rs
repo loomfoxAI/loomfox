@@ -280,7 +280,8 @@ pub(in crate::shell) fn waits_on(company: &CompanyView, task: &TaskRow, run: Opt
         }
         return Some(t!("home.waiting_on", who = blocked.by).into_owned());
     }
-    (!holds.open_deps.is_empty()).then(|| t!("home.waiting_on", who = holds.open_deps.join(", ")).into_owned())
+    // Only a task not yet started waits on its dependencies: one under way has moved past them.
+    (task.status == TaskStatus::Todo && !holds.open_deps.is_empty()).then(|| t!("home.waiting_on", who = holds.open_deps.join(", ")).into_owned())
 }
 
 /// The local clock's offset from UTC, in seconds.
@@ -1385,6 +1386,39 @@ mod tests {
         assert_eq!(day_word_at(at("2026-12-09T03:00:00Z"), now, kst), "Wed");
         assert_eq!(day_word_at(at("2026-12-18T03:00:00Z"), now, kst), "Dec 18");
         assert_eq!(day_word_at(at("2026-12-08T09:00:00Z"), now, 0), "Tue");
+    }
+
+    /// The bug: CLC-2 showed "Working" and "Waiting on other work" together, and the wait
+    /// stayed after Review. A task waits on its dependencies only while it is To do.
+    #[test]
+    fn only_a_to_do_task_waits_on_its_dependencies() {
+        let task = |status: TaskStatus| crate::data::TaskRow {
+            key: "2".into(),
+            n: Some(2),
+            id: Some("CLC-2".into()),
+            goal: None,
+            parent: None,
+            deps: vec!["CLC-1".into()],
+            blocked: None,
+            title: "Sketch".into(),
+            body: String::new(),
+            status,
+            agent: None,
+            base: None,
+            branch: None,
+            ahead: None,
+            legacy: false,
+            updated: String::new(),
+            pr: None,
+            merges_on_github: false,
+            archived: false,
+            labels: Vec::new(),
+        };
+        let company = CompanyView::default();
+        assert_eq!(waits_on(&company, &task(TaskStatus::Todo), None).as_deref(), Some("waiting on CLC-1"));
+        for status in [TaskStatus::Doing, TaskStatus::Review, TaskStatus::Done] {
+            assert_eq!(waits_on(&company, &task(status), None), None, "{status:?}");
+        }
     }
 
     #[test]

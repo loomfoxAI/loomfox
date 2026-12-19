@@ -1339,7 +1339,9 @@ fn dispatches_mail_each_other_and_done_merges_memory() {
 
     // Two dispatches under the goal; the short id works as the task.
     let ren = env.json(&["task", "start", &first_id, "--agent", "claude"]);
-    let sora = env.json(&["task", "start", &second_id, "--agent", "claude"]);
+    // The page waits for the API: refused, unless started anyway.
+    assert!(env.fails(&["task", "start", &second_id, "--agent", "claude"], 1).contains(&format!("waits on {first_id} (Doing)")));
+    let sora = env.json(&["task", "start", &second_id, "--agent", "claude", "--anyway"]);
     assert_eq!((ren["dispatch"].as_u64(), sora["dispatch"].as_u64()), (Some(1), Some(2)));
     let ren_file = ren["session_file"].as_str().unwrap().to_string();
     let sora_file = sora["session_file"].as_str().unwrap().to_string();

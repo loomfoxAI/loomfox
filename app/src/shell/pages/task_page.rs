@@ -525,14 +525,20 @@ fn start_refusal(task: &Task, shown: &(String, String), fox: &str) -> Option<Str
     ((task.title.trim(), task.body.trim()) != (shown.0.trim(), shown.1.trim())).then(|| t!("chat.changed").into_owned())
 }
 
-/// How a task-chat message reached its bot, in one line: what happened, or exactly why nothing
-/// started and what to do.
 /// The key a task's own chat box is kept under while another task is shown (its sessions' boxes
 /// are kept by [`SessionKey::slot`](crate::shell::organisms::ai::task_sessions::SessionKey::slot)).
 fn main_draft(project: &str, key: &str) -> String {
     format!("{project}/{key}")
 }
 
+/// Whether the line under the chat about a start or a message ([`task_reached_words`]) is over:
+/// the task moved on from `was` to review, done or discarded.
+pub(in crate::shell) fn stale_notice(was: Option<TaskStatus>, now: TaskStatus) -> bool {
+    was.is_some_and(|was| was != now) && matches!(now, TaskStatus::Review | TaskStatus::Done | TaskStatus::Discarded)
+}
+
+/// How a task-chat message reached its bot, in one line: what happened, or exactly why nothing
+/// started and what to do.
 fn task_reached_words(name: &str, reached: &crate::host::decided::Reached) -> String {
     use crate::host::decided::Reached;
     match reached {
@@ -1059,6 +1065,12 @@ impl Shell {
                     Ok(data) => {
                         if this.tp.target.as_ref().is_some_and(|(p, k)| *p == data.project_id && *k == data.task.key) {
                             reconcile_pending(&mut this.tp.pending, &data.company, &data.project_id, &data.task.key, &data.chat);
+                            // The line about its start ("Theo was woken to answer") is over once the
+                            // task moved on to review or done.
+                            let was = this.tp.data.as_ref().filter(|old| old.task.key == data.task.key).map(|old| old.task.status);
+                            if stale_notice(was, data.task.status) {
+                                this.tp.notice = None;
+                            }
                             this.tp.data = Some(data);
                             this.set_reply_placeholder(cx);
                         }
@@ -4307,6 +4319,17 @@ fn task_driver(company: &CompanyView, fox: Option<&str>, key: &str) -> Driver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The line about a start goes once the task moves on to review or done, never on the move
+    /// to Doing that the start itself made.
+    #[test]
+    fn the_start_line_goes_once_the_task_moved_on() {
+        assert!(stale_notice(Some(TaskStatus::Doing), TaskStatus::Review));
+        assert!(stale_notice(Some(TaskStatus::Doing), TaskStatus::Done));
+        assert!(!stale_notice(Some(TaskStatus::Todo), TaskStatus::Doing));
+        assert!(!stale_notice(Some(TaskStatus::Review), TaskStatus::Review));
+        assert!(!stale_notice(None, TaskStatus::Review), "a page just opened has no line yet");
+    }
     use loomfox_core::task::NewTask;
 
     /// Start on the page starts only what you saw: still To do, for the same bot, with the same

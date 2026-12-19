@@ -1289,6 +1289,42 @@ fn search_links(output: &str) -> Vec<Source> {
         .collect()
 }
 
+/// The question a Claude Code transcript's turn ended on (`text`, its last lines are enough):
+/// the agent's last record is its own words, with no tool call in it and nothing given to it
+/// after, and they end with a question mark. Its last paragraph, as said. None otherwise.
+pub fn ended_asking(text: &str) -> Option<String> {
+    for line in text.lines().rev() {
+        let Ok(record) = serde_json::from_str::<Value>(line) else { continue };
+        match record.get("type").and_then(Value::as_str) {
+            // A prompt, a tool's result or a hook's note came after: the turn didn't end on words.
+            Some("user") => return None,
+            Some("assistant") => {
+                if record.get("isSidechain").and_then(Value::as_bool) == Some(true) {
+                    continue;
+                }
+                let parts = record.pointer("/message/content").and_then(Value::as_array)?;
+                if parts.iter().any(|part| part.get("type").and_then(Value::as_str) == Some("tool_use")) {
+                    return None;
+                }
+                let said: Vec<&str> = parts.iter().filter(|part| part.get("type").and_then(Value::as_str) == Some("text")).filter_map(|part| part.get("text").and_then(Value::as_str)).collect();
+                let said = said.join("\n");
+                let said = said.trim();
+                // Only thinking in its last record: its words came in the one before.
+                if said.is_empty() {
+                    continue;
+                }
+                if !said.ends_with('?') {
+                    return None;
+                }
+                let last = said.rsplit("\n\n").next().unwrap_or(said).trim();
+                return Some(last.to_string());
+            },
+            _ => {},
+        }
+    }
+    None
+}
+
 /// The agent's final message of the turn that sent a reply at `replied` (Unix seconds), from a
 /// Claude Code transcript or a Codex rollout (`text`): only its own text after its last tool
 /// call and result. None when anything was given to it after the reply (a prompt, mail, a
@@ -2026,5 +2062,23 @@ More text."#;
         let text = lines(&[prompt(0, "clean"), bash(1, "t1", "rm -rf dist")]);
         let log = read(&text, &prompts(&session), false).items[0].log();
         assert_eq!(log, "$ rm -rf dist\n[asked to run, not answered]");
+    }
+
+    /// A run whose turn ended on a question to you: its last words, after its last call.
+    #[test]
+    fn a_turn_that_ends_on_a_question() {
+        let said = |text: &str| format!(r#"{{"type":"assistant","message":{{"content":[{{"type":"text","text":{}}}]}}}}"#, serde_json::to_string(text).unwrap());
+        let call = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]}}"#;
+        let result = r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"a"}]}}"#;
+        let asked = [call, result, &said("I found two ways.\n\nShould I use the faster one?")].join("\n");
+        assert_eq!(ended_asking(&asked).as_deref(), Some("Should I use the faster one?"));
+        // Ended on a statement, mid-call, or with something given after: not a question.
+        assert_eq!(ended_asking(&[call, result, &said("Done. Report sent.")].join("\n")), None);
+        assert_eq!(ended_asking(&[&said("Shall I?"), call].join("\n")), None);
+        assert_eq!(ended_asking(&[&said("Shall I?"), result].join("\n")), None);
+        // Thinking only in the last record: the words before it count.
+        let thinking = r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"hm"}]}}"#;
+        assert_eq!(ended_asking(&[&said("Which port?"), thinking].join("\n")).as_deref(), Some("Which port?"));
+        assert_eq!(ended_asking(""), None);
     }
 }
