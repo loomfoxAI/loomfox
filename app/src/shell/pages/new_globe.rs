@@ -131,6 +131,14 @@ impl Shell {
         });
         match made {
             Ok(made) => {
+                // The wizard goes on only once the new globe is the one shown.
+                let switched = self.switch_globe(&made.globe.account, window, cx);
+                let Some(new) = self.new_globe.as_mut() else { return };
+                if !switched {
+                    new.error = Some(t!("main.globe_not_opened").into_owned());
+                    cx.notify();
+                    return;
+                }
                 new.step = 2;
                 new.error = match made.skipped.as_slice() {
                     [] => None,
@@ -140,7 +148,6 @@ impl Shell {
                     )),
                 };
                 new.made = Some(made.globe.name());
-                self.switch_globe(&made.globe.account, window, cx);
             },
             Err(error) => new.error = Some(error),
         }
@@ -183,10 +190,18 @@ impl Shell {
         if self.companies.is_empty() {
             match self.make_company(&name) {
                 Ok(path) => {
-                    self.reload(cx);
-                    if let Some(ix) = self.companies.iter().position(|company| company.path == path) {
-                        self.select_company(ix, window, cx);
-                    }
+                    // The project goes in that company: picked once it is read.
+                    self.reload_then(cx, move |this, window, cx| {
+                        // Only into the company just made, never some other one.
+                        let Some(ix) = this.companies.iter().position(|company| company.path == path) else { return };
+                        this.select_company(ix, window, cx);
+                        if this.current_company().map(|company| &company.path) != Some(&path) {
+                            return;
+                        }
+                        this.go_code(cx);
+                        this.browse_for_project(window, cx);
+                    });
+                    return;
                 },
                 Err(error) => {
                     eprintln!("loomfox: {error}");
@@ -196,6 +211,34 @@ impl Shell {
         }
         self.go_code(cx);
         self.browse_for_project(window, cx);
+    }
+
+    /// A globe switched to, while its companies are read: its light and name, and shapes where
+    /// its companies come.
+    pub(in crate::shell) fn globe_opening(&self, name: &str, hue: u16, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        probed(
+            "globe-opening",
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_4()
+                .bg(theme.background)
+                .child(starburst(hue, 56.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_color(theme.muted_foreground)
+                        .child(crate::shell::glyph_mark(crate::shell::atoms::glyphs::Glyph::Working, 14.0, "globe-opening", theme, cx))
+                        .child(t!("main.opening_globe", name = name).into_owned()),
+                )
+                .child(div().w(px(320.0)).child(crate::shell::atoms::waiting::placeholder("globe-opening", &[(1.0, 14.0), (0.8, 14.0), (0.6, 14.0)], 10.0, cx))),
+        )
     }
 
     /// What an empty globe shows beside the rail: its light, and the two ways to start.

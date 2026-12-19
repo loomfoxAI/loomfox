@@ -154,6 +154,8 @@ pub struct TerminalView {
     /// Its program went with the session host and comes back only when you open it
     /// ([`Resume`]): until then it is idle, with nothing running.
     waiting: bool,
+    /// An agent started here that hasn't drawn anything yet: the tab says it is starting.
+    starting: bool,
 }
 
 /// See [`TerminalView::screen`].
@@ -250,7 +252,10 @@ impl TerminalView {
         };
         let own = (host.is_none() && terminal.is_ok()).then(|| session_path.clone()).flatten();
         let started = terminal.is_ok();
+        let agent = matches!(launch, Launch::Agent(_));
         let mut view = Self::with_terminal(terminal, launch, session, name, mono, cx);
+        // Until its agent first draws, the tab says it is starting.
+        view.starting = agent && started;
         if let Some(path) = &own {
             crate::data::app_session_started(path);
         }
@@ -384,6 +389,10 @@ impl TerminalView {
                     batch.push(event);
                 }
                 let applied = this.update(cx, |view, cx| {
+                    if view.starting && batch.iter().any(|event| matches!(event, TermEvent::Wakeup | TermEvent::Exited(_))) {
+                        view.starting = false;
+                        cx.notify();
+                    }
                     if batch.iter().any(|event| matches!(event, TermEvent::Wakeup))
                         && view.typed.is_none_or(|at| at.elapsed() >= ECHO)
                     {
@@ -490,6 +499,7 @@ impl TerminalView {
             bell: false,
             opened: loomfox_core::time::now_secs(),
             waiting: false,
+            starting: false,
         }
     }
 
@@ -1176,8 +1186,32 @@ impl Render for TerminalView {
         });
         // Waiting to resume, it shows what it last showed and how to go on.
         let exit_line = resume_line.or(exit_line);
+        // In the UI font, over the empty grid: Loomfox's words while the agent comes up.
+        let starting = (self.starting && exit.is_none()).then(|| {
+            let theme = crate::tokens::theme::ActiveTheme::theme(&**cx).clone();
+            let agent = match &self.launch {
+                Launch::Agent(spec) => spec.name.clone(),
+                Launch::Shell => self.name.clone(),
+            };
+            crate::shell::pages::onboarding::probed(
+                "term-starting",
+                div()
+                    .absolute()
+                    .top(px(PADDING_Y))
+                    .left(px(PADDING_X))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .font_family(crate::tokens::fonts::SANS)
+                    .text_size(px(13.0))
+                    .text_color(theme.muted_foreground)
+                    .child(crate::shell::glyph_mark(crate::shell::atoms::glyphs::Glyph::Working, 14.0, "term-starting", &theme, cx))
+                    .child(t!("term.starting_agent", agent = agent).into_owned()),
+            )
+        });
         root.flex()
             .flex_col()
+            .relative()
             .child(
                 canvas(
                     move |bounds, window, cx| prepaint(&view, &mono, bounds, window, cx),
@@ -1204,6 +1238,7 @@ impl Render for TerminalView {
                         .child(line),
                 )
             })
+            .children(starting)
     }
 }
 

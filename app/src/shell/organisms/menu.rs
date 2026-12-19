@@ -147,7 +147,13 @@ pub(in crate::shell) struct Menu {
     pub others: bool,
     /// The submenu lists every bot, not only the first few.
     pub all_bots: bool,
+    /// The company's files, as last indexed (kept between openings, and indexed again off the
+    /// UI thread each time the menu opens).
     pub files: Vec<FileEntry>,
+    /// The company `files` are of.
+    pub files_of: Option<PathBuf>,
+    /// The company whose files are being indexed now.
+    pub indexing: Option<PathBuf>,
     /// The `+` button's bounds, so clicking it toggles instead of closing and reopening.
     pub trigger: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// The menu bar's items that applied when the menu opened: (menu path, action).
@@ -353,10 +359,50 @@ impl Shell {
         self.menu.submenu = None;
         self.menu.others = false;
         self.menu.all_bots = false;
-        self.menu.files = self.current_company().map(|company| index_files(&company.path)).unwrap_or_default();
+        // The files found last time show at once; they are indexed again off the UI thread.
+        let company = self.current_company().map(|company| company.path.clone());
+        if self.menu.files_of != company {
+            self.menu.files.clear();
+            self.menu.files_of = None;
+        }
+        if let Some(company) = company {
+            self.index_menu_files(company, cx);
+        }
         self.menu.search.update(cx, |input, cx| input.set_text("", window, cx));
         let handle = self.menu.search.read(cx).focus_handle(cx);
         window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    /// Indexes `company`'s files for the menu off the UI thread (once at a time per company);
+    /// they replace the ones shown when it lands, if that company is still the one shown.
+    pub(in crate::shell) fn index_menu_files(&mut self, company: PathBuf, cx: &mut Context<Self>) {
+        if self.menu.indexing.as_ref() == Some(&company) {
+            return;
+        }
+        self.menu.indexing = Some(company.clone());
+        let job = {
+            let company = company.clone();
+            cx.background_spawn(async move { index_files(&company) })
+        };
+        cx.spawn(async move |this, cx| {
+            let files = job.await;
+            let _ = this.update(cx, |this, cx| this.menu_files_indexed(company, files, cx));
+        })
+        .detach();
+    }
+
+    /// `company`'s files were indexed: shown if it is still the company shown.
+    pub(in crate::shell) fn menu_files_indexed(&mut self, company: PathBuf, files: Vec<FileEntry>, cx: &mut Context<Self>) {
+        if self.menu.indexing.as_ref() == Some(&company) {
+            self.menu.indexing = None;
+        }
+        if self.current_company().map(|current| &current.path) != Some(&company) {
+            return;
+        }
+        // The highlight stays where it was: rows above the files are unchanged.
+        self.menu.files = files;
+        self.menu.files_of = Some(company);
         cx.notify();
     }
 
@@ -877,6 +923,7 @@ impl Shell {
     fn results(&self, items: &[Item], theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let mut rows: Vec<AnyElement> = Vec::new();
         let mut group: Option<Group> = None;
+        let mut indexing_shown = false;
         let available = self.agents.available();
         for (ix, item) in items.iter().enumerate() {
             let highlighted = ix == self.menu.highlight;
@@ -899,6 +946,11 @@ impl Shell {
                         .child(this_group.map(Group::heading).unwrap_or_default())
                         .into_any_element(),
                 );
+            }
+            // Files still being indexed for the first time: they come below what matched already.
+            if this_group.is_none() && !indexing_shown && self.menu.files.is_empty() && self.menu.indexing.is_some() {
+                indexing_shown = true;
+                rows.push(self.indexing_row(theme, cx));
             }
             if this_group.is_none() && ix > 0 {
                 rows.push(div().my_1().h(px(1.0)).bg(theme.border).into_any_element());
@@ -935,7 +987,7 @@ impl Shell {
                         .child(div().text_xs().text_color(theme.muted_foreground).child(t!("plus.start")))
                 },
                 Item::File(file) => {
-                    let file = &self.menu.files[*file];
+                    let Some(file) = self.menu.files.get(*file) else { continue };
                     row.child(icon(FILE).size(px(14.0)).text_color(theme.muted_foreground))
                         .child(div().flex_none().max_w(px(150.0)).truncate().child(file.name.clone()))
                         .child(
@@ -977,6 +1029,23 @@ impl Shell {
             rows.push(row.into_any_element());
         }
         div().py(px(LIST_PADDING)).flex().flex_col().children(rows).into_any_element()
+    }
+
+    /// The Files group while the company's files are indexed: a turning ring and a line.
+    fn indexing_row(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        crate::shell::pages::onboarding::probed(
+            "menu-indexing",
+            div()
+                .px_3()
+                .py(px(6.0))
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(crate::shell::glyph_mark(crate::shell::atoms::glyphs::Glyph::Working, 12.0, "menu-indexing", theme, cx))
+                .child(t!("plus.indexing_files").into_owned()),
+        )
     }
 
     /// "Claude, as a bot": this worktree's bot first, then the project's, then the rest (the first

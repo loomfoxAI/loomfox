@@ -98,6 +98,8 @@ pub(in crate::shell) struct NewCo {
     pub work_skipped: bool,
     pub spot: Spot,
     pub error: Option<String>,
+    /// Made, and being read in: the page stays until it can open the company's Home.
+    pub making: bool,
     /// The mode to go back to on cancel.
     pub back: usize,
     pub focus: FocusHandle,
@@ -146,6 +148,7 @@ impl Shell {
             work_skipped: false,
             spot: Spot::Name,
             error: None,
+            making: false,
             back: self.mode,
             focus,
             _subscriptions: subscriptions,
@@ -214,7 +217,7 @@ impl Shell {
     }
 
     pub(in crate::shell) fn new_company_continue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(step) = self.new_co.as_ref().map(|new| new.step) else { return };
+        let Some(step) = self.new_co.as_ref().filter(|new| !new.making).map(|new| new.step) else { return };
         let name_error = if step == 0 { self.new_company_name_error(cx) } else { None };
         if let Some(error) = name_error {
             if let Some(new) = self.new_co.as_mut() {
@@ -353,7 +356,7 @@ impl Shell {
     }
 
     /// The last button: makes the company, then lands on its Home.
-    fn new_company_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn new_company_create(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(spec) = self.new_company_spec(cx) else { return };
         let globe = match self.current_company().map(|company| company.globe.clone()) {
             Some(globe) => Ok(globe),
@@ -370,16 +373,35 @@ impl Shell {
                 return;
             },
         };
-        let Some(new) = self.new_co.take() else { return };
+        let Some(new) = self.new_co.as_mut() else { return };
         let clone_url = (!new.work_skipped)
             .then(|| new.clone.as_ref().map(|url| url.read(cx).text().trim().to_string()))
             .flatten()
             .filter(|url| !url.is_empty());
-        let companies = crate::data::load(self.root.clone());
-        let git = crate::data::statuses(&companies);
-        self.apply(companies, git, cx);
-        if let Some(ix) = self.companies.iter().position(|company| company.path == made.dir) {
-            self.select_company(ix, window, cx);
+        // Its Home opens once the folder is read again, off the UI thread; the page says it is
+        // being made meanwhile.
+        new.making = true;
+        new.error = None;
+        cx.notify();
+        self.reload_then(cx, move |this, window, cx| this.new_company_made(made, spec, clone_url, window, cx));
+    }
+
+    /// The company just made is read in: its Home, then the CEO's first plan, Hire, or the clone.
+    pub(in crate::shell) fn new_company_made(&mut self, made: company_new::Made, spec: NewCompany, clone_url: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.new_co.take().is_none() {
+            // Cancelled meanwhile: the company is made, and stays where it is in the list.
+            return;
+        }
+        // Only the company just made: if it isn't there (or another took its place), nothing
+        // below may run against some other company.
+        let Some(ix) = self.companies.iter().position(|company| company.path == made.dir) else {
+            cx.notify();
+            return;
+        };
+        self.select_company(ix, window, cx);
+        if self.current_company().map(|company| &company.path) != Some(&made.dir) {
+            cx.notify();
+            return;
         }
         self.mode = COMPANIES_MODE;
         self.go(crate::shell::templates::companies::Page::Home, cx);
@@ -416,15 +438,16 @@ impl Shell {
             }
             cx.notify();
         };
-        let writer = match self.hire_writer() {
+        // The company the plan is for, whichever one is shown now.
+        let Some(view) = self.companies.iter().find(|view| view.path == company) else {
+            return fail(self, t!("co.company_gone").into_owned(), cx);
+        };
+        let writer = match self.hire_writer_in(view) {
             Ok(writer) => writer,
             Err(error) => return fail(self, error, cx),
         };
-        let name = self.current_company().map(|company| company.name.clone()).unwrap_or_default();
-        let taken: Vec<String> = self
-            .current_company()
-            .map(|company| company.profiles.iter().map(|fox| fox.name.clone()).collect())
-            .unwrap_or_default();
+        let name = view.name.clone();
+        let taken: Vec<String> = view.profiles.iter().map(|fox| fox.name.clone()).collect();
         let scratch = loomfox_core::hire::scratch_dir(&crate::ui_state::state_dir().unwrap_or_else(std::env::temp_dir));
         let prompt = company_new::kickoff_prompt(&name, &goal, &taken);
         let call = match loomfox_core::hire::one_shot_call(writer.caps, &writer.model, "", &writer.system, &prompt, None, &scratch) {
@@ -574,10 +597,25 @@ impl Shell {
                 ))
             })
             .child(div().flex_1())
-            .child(probed(
-                "nc-next",
-                pill_button("nc-next", primary, false, cx.listener(|this, _, window, cx| this.new_company_continue(window, cx))),
-            ));
+            .child(if new.making {
+                // Made: its Home opens once it is read in.
+                probed(
+                    "nc-making",
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child(crate::shell::glyph_mark(crate::shell::atoms::glyphs::Glyph::Working, 14.0, "nc-making", theme, cx))
+                        .child(t!("nc.making").into_owned()),
+                )
+            } else {
+                probed(
+                    "nc-next",
+                    pill_button("nc-next", primary, false, cx.listener(|this, _, window, cx| this.new_company_continue(window, cx))),
+                )
+            });
         let form = div()
             .flex_1()
             .min_w_0()
