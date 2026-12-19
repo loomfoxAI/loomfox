@@ -262,6 +262,7 @@ fn agent_context_is_json_covering_every_command() {
         "channel read",
         "channel post",
         "channel allow",
+        "dm reply",
         "browser rules",
         "browser check",
         "browser open",

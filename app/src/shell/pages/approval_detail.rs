@@ -270,7 +270,8 @@ fn approve_word(kind: Kind) -> String {
 /// "Let Mira's Claude Code work in the #contribution folder": an access request's heading.
 pub(in crate::shell) fn access_heading(item: &Approval, who: &str) -> Option<String> {
     let ask = item.access.as_ref().filter(|_| item.kind == Kind::Access)?;
-    if !ask.also.is_empty() {
+    // A group, a git or a macOS block: its own title says what is wrong.
+    if !ask.also.is_empty() || matches!(ask.kind, loomfox_core::approval::AccessKind::Git | loomfox_core::approval::AccessKind::Macos) {
         return Some(item.title.clone());
     }
     Some(t!("appr.access_heading", who = who, agent = ask.agent, place = ask.place).into_owned())
@@ -582,7 +583,17 @@ impl Shell {
         let open = item.waiting(loomfox_core::time::now_secs()) || item.status == Status::Snoozed;
         // Folder access: Enter (or ⌘↵) is Allow, also once set aside with Not now.
         let command = command_ask(&item).is_some();
-        let folder_open = item.kind == Kind::Access && item.status != Status::Approved && !command;
+        // A git or macOS block: ⌘↵ (or ↵ outside the note) is its first button.
+        let blocker = crate::shell::pages::access_blockers::blocker_ask(&item).filter(|_| item.status == Status::Pending).map(|ask| ask.kind);
+        if keys.key == "enter" && !composing && (keys.modifiers.platform || !self.note_focused(window, cx)) {
+            match blocker {
+                Some(loomfox_core::approval::AccessKind::Git) => return self.retry_git_here(n, false, cx),
+                Some(_) if self.macos_allows(n) => return self.start_again_here(n, window, cx),
+                Some(_) => return self.open_macos_settings(cx),
+                None => {},
+            }
+        }
+        let folder_open = item.kind == Kind::Access && item.status != Status::Approved && !command && blocker.is_none();
         let command_open = command && item.waiting(loomfox_core::time::now_secs());
         match keys.key.as_str() {
             // A command: ⌘↵ (or ↵ outside the note) is Allow once; D is Deny.
@@ -1028,7 +1039,7 @@ impl Shell {
             .flatten()
             .unwrap_or_default();
         let company = self.current_company().map(|company| company.name.clone()).unwrap_or_default();
-        let means = item.on_approval.lines().filter(|line| !line.trim().is_empty()).map(|line| match level {
+        let means: Vec<_> = item.on_approval.lines().filter(|line| !line.trim().is_empty()).map(|line| match level {
             FolderLevel::Folder => line.to_string(),
             _ if line.starts_with("Their agents may read and write files in this one folder.") => match level {
                 FolderLevel::Bots => "Their agents may read and write files in all of this company's channel folders. They never reach above them.".to_string(),
@@ -1042,14 +1053,15 @@ impl Shell {
                 .gap(px(10.0))
                 .child(icon(CHECK).size(px(14.0)).mt(px(3.0)).text_color(theme.muted_foreground))
                 .child(div().flex_1().min_w_0().text_size(px(14.0)).line_height(px(21.0)).child(line.trim().to_string()))
-        });
+        })
+        .collect();
         Some(
             div()
                 .flex()
                 .flex_col()
                 .gap(px(20.0))
                 .child(probed_wide("approval-folder-path", path))
-                .child(probed_wide(
+                .when(!means.is_empty(), |this| this.child(probed_wide(
                     "approval-folder-means",
                     div()
                         .flex()
@@ -1057,7 +1069,7 @@ impl Shell {
                         .gap(px(10.0))
                         .child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).child(t!("appr.allowing_means")))
                         .children(means),
-                ))
+                )))
                 .into_any_element(),
         )
     }
@@ -1358,6 +1370,8 @@ impl Shell {
                         .trailing(Kbd::new("esc"))
                         .on_click(cx.listener(|this, _, window, cx| this.close_detail_changes(window, cx))),
                 ))
+        } else if let Some(ask) = crate::shell::pages::access_blockers::blocker_ask(item).filter(|_| item.status == Status::Pending) {
+            self.blocker_buttons(item, ask, theme, cx)
         } else if let Some(ask) = command_ask(item) {
             let checked = Some(&ask.hash).filter(|hash| !hash.is_empty());
             div()
@@ -2143,8 +2157,10 @@ impl Shell {
             .children(bots.map(|bots| probed_wide("approval-waiters", bots)))
             .child(rule(theme))
             .child(probed_wide("approval-details", kv(rows)))
-            .child(rule(theme))
-            .child(div().text_size(px(12.5)).line_height(px(19.0)).text_color(theme.muted_foreground).child(note))
+            // The agents' trust note is about folder trust only.
+            .when(crate::shell::pages::access_blockers::blocker_ask(item).is_none(), |this| {
+                this.child(rule(theme)).child(div().text_size(px(12.5)).line_height(px(19.0)).text_color(theme.muted_foreground).child(note))
+            })
             .into_any_element()
     }
 

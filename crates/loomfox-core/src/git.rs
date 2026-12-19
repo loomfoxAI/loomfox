@@ -503,13 +503,30 @@ fn command_in(dir: Option<&Path>, args: &[&str], hooks: Hooks, drivers: &[String
         if !own {
             command.args(NO_HELPER);
         }
+        // "Use my shell's setup", chosen for this project: its proxy and certificates, where
+        // git's own settings name none.
+        let shell = dir.filter(|_| REMOTE.contains(&sub)).and_then(crate::blockers::shell_setup_for);
         if let Credentials::User(user) = &credentials {
             for helper in &user.helpers {
                 command.arg("-c").arg(format!("credential.helper={helper}"));
             }
             command.args(PIN_TRANSPORT);
-            command.arg("-c").arg(format!("http.proxy={}", user.proxy));
-            command.arg("-c").arg(format!("http.sslCAInfo={}", user.ca_info));
+            let ca_info = match &shell {
+                Some(shell) if user.ca_info.is_empty() => shell.ca_file.clone(),
+                _ => user.ca_info.clone(),
+            };
+            let proxy = match &shell {
+                Some(shell) if user.proxy.is_empty() => shell.proxy.as_str(),
+                _ => user.proxy.as_str(),
+            };
+            if proxy.is_empty() {
+                command.args(["-c", "http.proxy="]);
+            } else {
+                // A proxy can carry a password: set in git's environment, never its arguments,
+                // which any program can list. Still command scope, over the repository's own.
+                command.env("GIT_CONFIG_COUNT", "1").env("GIT_CONFIG_KEY_0", "http.proxy").env("GIT_CONFIG_VALUE_0", proxy);
+            }
+            command.arg("-c").arg(format!("http.sslCAInfo={ca_info}"));
             command.arg("-c").arg(format!("http.sslCAPath={}", user.ca_path));
             // Tests stand in for github.com with a local server or folder.
             #[cfg(test)]
@@ -546,6 +563,19 @@ fn command_in(dir: Option<&Path>, args: &[&str], hooks: Hooks, drivers: &[String
     #[cfg(test)]
     if let Some(global) = TEST_GLOBAL_CONFIG.with(|global| global.borrow().clone()) {
         command.env("GIT_CONFIG_GLOBAL", global);
+    }
+    if !matches!(credentials, Credentials::User(_))
+        && let Some(shell) = dir.filter(|_| REMOTE.contains(&sub)).and_then(crate::blockers::shell_setup_for)
+    {
+        if !shell.proxy.is_empty() {
+            command.env("HTTPS_PROXY", &shell.proxy).env("HTTP_PROXY", &shell.proxy);
+            if !shell.no_proxy.is_empty() {
+                command.env("NO_PROXY", &shell.no_proxy);
+            }
+        }
+        if !shell.ca_file.is_empty() {
+            command.env("GIT_SSL_CAINFO", &shell.ca_file);
+        }
     }
     command
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -1602,6 +1632,34 @@ pub fn diff_from(dir: &Path, base: &str) -> Result<Vec<FileDiff>, String> {
 pub(crate) mod tests {
     use super::*;
 
+    #[test]
+    fn your_shells_proxy_never_goes_in_gits_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("projects/forge");
+        std::fs::create_dir_all(project.join("repo")).unwrap();
+        std::fs::write(project.join("project.toml"), "name = \"Forge\"\n").unwrap();
+        crate::blockers::SHELL_ENV_HERE.with(|here| *here.borrow_mut() = Some("HTTPS_PROXY=http://me:secret@proxy.corp:3128\n".into()));
+        crate::blockers::use_shell_setup(&project).unwrap();
+        let user = UserRemote { helpers: Vec::new(), proxy: String::new(), ca_info: String::new(), ca_path: String::new() };
+        let command = command_in(Some(&project.join("repo")), &["fetch", "origin"], Hooks::Off, &[], Credentials::User(user));
+        let args: Vec<String> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        assert!(!args.iter().any(|arg| arg.contains("secret") || arg.starts_with("http.proxy")), "{args:?}");
+        let env: std::collections::HashMap<String, String> =
+            command.get_envs().filter_map(|(key, value)| Some((key.to_string_lossy().into_owned(), value?.to_string_lossy().into_owned()))).collect();
+        assert_eq!(env.get("GIT_CONFIG_KEY_0").map(String::as_str), Some("http.proxy"));
+        assert_eq!(env.get("GIT_CONFIG_VALUE_0").map(String::as_str), Some("http://me:secret@proxy.corp:3128"));
+        // Nor your git's own proxy; no proxy at all is pinned empty in the arguments.
+        let user = UserRemote { helpers: Vec::new(), proxy: "http://you:pw@corp:8080".into(), ca_info: String::new(), ca_path: String::new() };
+        let command = command_in(Some(dir.path()), &["fetch", "origin"], Hooks::Off, &[], Credentials::User(user));
+        let args: Vec<String> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        assert!(!args.iter().any(|arg| arg.contains("pw@corp")), "{args:?}");
+        assert!(command.get_envs().any(|(key, value)| key == "GIT_CONFIG_VALUE_0" && value.is_some_and(|value| value == "http://you:pw@corp:8080")));
+        let user = UserRemote { helpers: Vec::new(), proxy: String::new(), ca_info: String::new(), ca_path: String::new() };
+        let command = command_in(Some(dir.path()), &["fetch", "origin"], Hooks::Off, &[], Credentials::User(user));
+        assert!(command.get_args().any(|arg| arg == "http.proxy="));
+        assert!(!command.get_envs().any(|(key, _)| key == "GIT_CONFIG_COUNT"));
+    }
+
     thread_local! {
         /// Each test thread's own trust file, never the user's.
         pub(crate) static TRUST_FILE: PathBuf = tempfile::tempdir().unwrap().keep().join("trusted-repos.toml");
@@ -1741,10 +1799,19 @@ pub(crate) mod tests {
         )
         .unwrap();
         let args = push_args();
-        for pin in ["http.proxy=http://proxy.corp.example:3128", "http.sslCAInfo=/etc/corp-ca.pem", "http.sslCAPath=/etc/corp-certs", "http.sslVerify=true"] {
+        for pin in ["http.sslCAInfo=/etc/corp-ca.pem", "http.sslCAPath=/etc/corp-certs", "http.sslVerify=true"] {
             assert!(args.iter().any(|arg| arg == pin), "{pin}: {args:?}");
         }
-        assert!(!args.iter().any(|arg| arg == "http.proxy="), "{args:?}");
+        // The proxy (it can carry a password) is pinned in git's environment, not its arguments.
+        assert!(!args.iter().any(|arg| arg.starts_with("http.proxy=")), "{args:?}");
+        let pinned = command_with(
+            Some(&repo),
+            &["push", "--end-of-options", "https://github.com/kitsune/booking.git", "refs/heads/main:refs/heads/main"],
+            Hooks::User,
+            Some(Credentials::User(user_remote())),
+        )
+        .unwrap();
+        assert!(pinned.get_envs().any(|(key, value)| key == "GIT_CONFIG_VALUE_0" && value.is_some_and(|value| value == "http://proxy.corp.example:3128")));
         std::fs::write(&global, settings).unwrap();
 
         // Anything that could send them elsewhere: no destination, so none of the user's helpers.

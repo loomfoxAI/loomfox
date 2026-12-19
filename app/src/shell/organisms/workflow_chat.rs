@@ -67,6 +67,27 @@ pub(in crate::shell) struct DirectUi {
     pub attach_menu: bool,
     /// The conversation's scroll: it follows the answers down while you are at the bottom.
     pub scroll: ChatScroll,
+    /// The channel post the conversation started from (Draft a workflow under it): what Make it
+    /// a task instead turns into a task.
+    pub asked: Option<String>,
+    /// Make it a task instead's outcome: the task made (its id), or why not.
+    pub tasked: Option<Result<String, String>>,
+    /// Make it a task instead is making the task.
+    pub making: bool,
+    /// The lead's conversation is drafting a workflow ([`workflow_chat::drafting`]); otherwise
+    /// it is a conversation like any other bot's.
+    pub drafting: bool,
+    /// What followed the answers' actions: tasks made from a proposal, and starts.
+    pub ledger: loomfox_core::chat_actions::Ledger,
+    /// Action cards whose details you closed, by card key.
+    pub shut: std::collections::HashSet<String>,
+    /// The ask that was on its way when you moved to another company: its answer is kept there.
+    pub left: Option<u64>,
+    /// The company the conversation shown belongs to: nothing is drawn or sent while another
+    /// company is on screen.
+    pub company: std::path::PathBuf,
+    /// Chat-card starts under way (company and task id): another press waits for them.
+    pub starting: std::collections::HashSet<String>,
 }
 
 impl DirectUi {
@@ -115,6 +136,15 @@ impl DirectUi {
             menu: None,
             attach_menu: false,
             scroll: ChatScroll::default(),
+            asked: None,
+            tasked: None,
+            making: false,
+            drafting: false,
+            ledger: Default::default(),
+            shut: Default::default(),
+            left: None,
+            company: std::path::PathBuf::new(),
+            starting: Default::default(),
         }
     }
 }
@@ -130,18 +160,23 @@ pub(in crate::shell) fn role_label(role: &str) -> String {
     if SHORT.contains(&role.to_lowercase().as_str()) { role.to_uppercase() } else { role.to_string() }
 }
 
-/// Whether `post` asks the lead for something that reads like a workflow: it @-mentions the lead
-/// and has a word like "every" or "workflow".
+/// Whether `post` asks the lead for a workflow: it @-mentions the lead and clearly asks for one
+/// ("workflow", "every Monday", "weekly"; see [`workflow_chat::reads_like_a_workflow`]). Any
+/// other ask stays a task.
 pub(in crate::shell) fn asks_for_a_workflow(company: &CompanyView, post: &loomfox_core::channel::Post) -> bool {
     let Some(lead) = lead_of(company) else { return false };
     post.by == loomfox_core::fox::GOD && post.mentions.contains(&lead.id) && workflow_chat::reads_like_a_workflow(&post.text)
 }
 
+/// How long a DM waits for the bot's run to reply, and how often it looks.
+const DM_WAIT_SECS: u64 = 60 * 60;
+const DM_POLL_MS: u64 = 700;
+
 impl Shell {
     /// Loads the conversation with `fox` (when it isn't the one shown).
-    fn direct_load(&mut self, fox: &str) {
+    pub(in crate::shell) fn direct_load(&mut self, fox: &str) {
         let Some(path) = self.current_company().map(|company| company.path.clone()) else { return };
-        if self.direct.fox != fox {
+        if self.direct.fox != fox || self.direct.company != path {
             self.direct.run += 1;
             self.direct.busy = None;
             self.direct.error = None;
@@ -149,11 +184,61 @@ impl Shell {
             self.direct.budget_changed = false;
             self.direct.created = None;
             self.direct.dry = false;
+            self.direct.asked = None;
+            self.direct.tasked = None;
         }
         self.direct.turns = workflow_chat::turns(&path, fox);
         self.direct.events = crate::shell::organisms::ai::dm::dm_events(&path, fox);
         self.direct.draft = workflow_chat::draft(&path, fox);
+        self.direct.drafting = workflow_chat::drafting(&path, fox);
+        self.direct.ledger = crate::shell::organisms::chat_actions::Place::dm(path.clone(), fox).ledger();
+        // A run's reply carries what the app made of its block, kept in the ledger.
+        for turn in self.direct.turns.iter_mut().filter(|turn| turn.run.is_some() && turn.acted.is_none()) {
+            turn.acted = self.direct.ledger.acted.get(&turn.ts).cloned();
+        }
         self.direct.fox = fox.to_string();
+        self.direct.company = path;
+    }
+
+    /// Whether the conversation in `DirectUi` is the current company's.
+    pub(in crate::shell) fn direct_here(&self) -> bool {
+        self.current_company().is_some_and(|company| company.path == self.direct.company)
+    }
+
+    /// After the company on screen changed: Direct shows the same bot there if it has one,
+    /// else Home.
+    pub(in crate::shell) fn direct_after_company(&mut self, cx: &mut Context<Self>) {
+        let crate::shell::templates::companies::Page::Direct(fox) = self.co.page.clone() else { return };
+        if self.current_company().is_some_and(|company| company.profile(&fox).is_some()) {
+            self.direct_load(&fox);
+            self.direct_hint(cx);
+        } else {
+            self.go(crate::shell::templates::companies::Page::Home, cx);
+        }
+    }
+
+    /// Whether the conversation shown drafts a workflow: it is the lead's, and you asked for one.
+    pub(in crate::shell) fn direct_drafting(&self) -> bool {
+        self.direct.drafting && self.direct_is_lead()
+    }
+
+    /// The box's placeholder: what the conversation is for, as it now stands.
+    pub(in crate::shell) fn direct_hint(&mut self, cx: &mut Context<Self>) {
+        let name = self.current_company().and_then(|company| company.profile(&self.direct.fox)).map(|fox| fox.name.clone()).unwrap_or_default();
+        let hint = match (self.direct_drafting(), self.direct.draft.is_some()) {
+            (true, true) => t!("dm.tell_change", name = name).into_owned(),
+            (true, false) => t!("dm.what_when").to_string(),
+            (false, _) => t!("dm.message", name = name).into_owned(),
+        };
+        self.direct.input.text.update(cx, |input, cx| input.set_placeholder(hint, cx));
+    }
+
+    /// Workflows › Ask the lead to set one up: the lead's conversation, drafting.
+    pub(in crate::shell) fn open_direct_drafting(&mut self, fox: String, cx: &mut Context<Self>) {
+        if let Some(path) = self.current_company().map(|company| company.path.clone()) {
+            let _ = workflow_chat::start_drafting(&path, &fox);
+        }
+        self.open_direct(fox, cx);
     }
 
     /// Whether the conversation shown is with the lead (who drafts a workflow), not another worker.
@@ -164,16 +249,8 @@ impl Shell {
     /// Direct › a worker: its page. The lead's drafts a workflow; anyone else's is a conversation.
     pub(in crate::shell) fn open_direct(&mut self, fox: String, cx: &mut Context<Self>) {
         self.direct_load(&fox);
-        let hint = if self.direct_is_lead() {
-            match (&self.direct.draft, self.current_company().and_then(|company| company.profile(&fox))) {
-                (Some(_), Some(lead)) => t!("dm.tell_change", name = lead.name).into_owned(),
-                _ => t!("dm.what_when").to_string(),
-            }
-        } else {
-            let name = self.current_company().and_then(|company| company.profile(&fox)).map(|fox| fox.name.clone()).unwrap_or_default();
-            t!("dm.message", name = name).into_owned()
-        };
-        self.direct.input.text.update(cx, |input, cx| input.set_placeholder(hint, cx));
+        self.direct.asked = None;
+        self.direct_hint(cx);
         self.direct.side = None;
         self.ch.notice = None;
         self.load_skills();
@@ -184,10 +261,15 @@ impl Shell {
     /// with the post (without the @-mention) as your message.
     pub(in crate::shell) fn draft_from_post(&mut self, channel: String, text: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(lead) = self.current_company().and_then(lead_of).map(|fox| (fox.id.clone(), fox.name.clone())) else { return };
+        if let Some(path) = self.current_company().map(|company| company.path.clone()) {
+            let _ = workflow_chat::start_drafting(&path, &lead.0);
+        }
         self.direct_load(&lead.0);
         self.ch.thread = None;
         self.direct.side = Some(channel);
         let text = strip_mention(&text, &lead.0, &lead.1);
+        self.direct.asked = Some(text.clone());
+        self.direct.tasked = None;
         self.direct_say(text, &[], window, cx);
     }
 
@@ -213,8 +295,23 @@ impl Shell {
     /// Writes `text` down as your message, with `held` files saved in the conversation's folder
     /// (the bot's prompt names them), and asks the lead; false when it wasn't sent.
     pub(in crate::shell) fn direct_say(&mut self, text: String, held: &[std::path::PathBuf], window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.direct.busy.is_some() {
+        if self.direct.busy.is_some() || !self.direct_here() {
             return false;
+        }
+        let Some(company) = self.current_company() else { return false };
+        let path = company.path.clone();
+        // The lead drafts a workflow only when you ask for one, and stops when you say not to.
+        if self.direct_is_lead() {
+            if self.direct.drafting && workflow_chat::says_no_workflow(&text) {
+                if let Err(error) = self.direct_drop_draft(&path) {
+                    self.direct.error = Some(error);
+                }
+                self.direct.side = None;
+                self.direct_hint(cx);
+            } else if !self.direct.drafting && workflow_chat::reads_like_a_workflow(&text) && workflow_chat::start_drafting(&path, &self.direct.fox).is_ok() {
+                self.direct.drafting = true;
+                self.direct_hint(cx);
+            }
         }
         let Some(company) = self.current_company() else { return false };
         let folder = workflow_chat::files_dir(&company.path, &self.direct.fox);
@@ -223,6 +320,7 @@ impl Shell {
         match said {
             Ok(turn) => {
                 self.direct.turns.push(turn);
+                self.direct.tasked = None;
                 self.direct.scroll.yours();
                 self.direct_ask(window, cx);
                 true
@@ -277,10 +375,10 @@ impl Shell {
 
     /// Asks the lead about the conversation as it stands (Send, a quick reply, Try again).
     pub(in crate::shell) fn direct_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.direct.busy.is_some() {
+        if self.direct.busy.is_some() || !self.direct_here() {
             return;
         }
-        if !self.direct_is_lead() {
+        if !self.direct_drafting() {
             return self.direct_ask_worker(window, cx);
         }
         let Some(company) = self.current_company() else { return };
@@ -298,7 +396,8 @@ impl Shell {
                 let offer = self.wf_offer();
                 let (turns, reading, line) = Self::dm_files(&path, &fox, &self.direct.turns, &writer.who);
                 refused = line;
-                let prompt = workflow_chat::prompt(&offer, &writer.who, &turns, self.direct.draft.as_ref());
+                let actions = loomfox_core::chat_actions::section_for(&path, &fox);
+                let prompt = workflow_chat::prompt(&offer, &writer.who, &turns, self.direct.draft.as_ref(), &actions);
                 Self::ask_as_reading(writer, prompt, reading, cx).map(|(who, task)| (who, task, offer))
             });
         let (who, task, offer) = match started {
@@ -309,6 +408,8 @@ impl Shell {
                 return;
             },
         };
+        // Your message the answer is to: its actions are checked against it ("start it").
+        let asked = workflow_chat::last_asked(&self.direct.turns);
         self.direct.run += 1;
         let run = self.direct.run;
         self.direct.busy = Some(t!("dm.drafting_who", who = who).into_owned());
@@ -320,8 +421,19 @@ impl Shell {
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             let reply = task.await;
-            let _ = this.update(cx, |this, cx| {
-                if this.direct.run != run || this.direct.fox != fox {
+            let _ = this.update_in(cx, |this, window, cx| {
+                // You moved to another company while it answered: the answer is kept in its own
+                // company and its tasks made there (data only: nothing starts, nothing opens).
+                if this.direct.left == Some(run) {
+                    this.direct.left = None;
+                    let place = crate::shell::organisms::chat_actions::Place::dm(path.clone(), &fox);
+                    let kept = reply.ok().and_then(|reply| workflow_chat::parse_reply(&reply, &offer).ok()).and_then(|reply| workflow_chat::answer(&path, &fox, &reply, written.as_ref(), &asked).ok());
+                    if let Some(acted) = kept.and_then(|turn| turn.acted) {
+                        this.chat_elsewhere(&place, &acted, cx);
+                    }
+                    return;
+                }
+                if this.direct.run != run || this.direct.fox != fox || this.direct.company != path {
                     return;
                 }
                 this.direct.busy = None;
@@ -329,10 +441,12 @@ impl Shell {
                 let read = reply
                     .map_err(|error| error.lines().next().unwrap_or_default().chars().take(160).collect::<String>())
                     .and_then(|reply| workflow_chat::parse_reply(&reply, &offer))
-                    .and_then(|reply| workflow_chat::answer(&path, &fox, &reply, written.as_ref()));
+                    .and_then(|reply| workflow_chat::answer(&path, &fox, &reply, written.as_ref(), &asked));
                 match read {
                     Ok(turn) => {
+                        let acted = turn.acted.clone();
                         this.direct.turns.push(turn);
+                        this.chat_after_answer(crate::shell::organisms::chat_actions::Place::dm(path.clone(), &fox), acted.as_ref(), window, cx);
                         this.direct.draft = workflow_chat::draft(&path, &fox);
                         if let Some(after) = &this.direct.draft
                             && before.as_ref() != Some(after)
@@ -374,53 +488,236 @@ impl Shell {
         let Some(company) = self.current_company() else { return };
         let (path, name) = (company.path.clone(), company.name.clone());
         let fox = self.direct.fox.clone();
-        let mut refused = None;
-        let mut written = None;
-        let started = company
-            .profile(&fox)
-            .ok_or_else(|| t!("dm.not_here").to_string())
-            .and_then(|worker| self.dm_writer(&path, worker))
-            .and_then(|(writer, by)| {
-                written = Some(by);
-                let (turns, reading, line) = Self::dm_files(&path, &fox, &self.direct.turns, &writer.who);
-                refused = line;
-                let prompt = workflow_chat::chat_prompt(&name, &writer.who, &turns);
-                Self::ask_as_reading(writer, prompt, reading, cx)
-            });
-        let (who, task) = match started {
-            Ok(started) => started,
-            Err(error) => {
-                self.direct.error = Some(error);
-                cx.notify();
-                return;
-            },
+        let Some(who) = company.profile(&fox).map(|bot| bot.name.clone()) else {
+            self.direct.error = Some(t!("dm.not_here").to_string());
+            cx.notify();
+            return;
         };
+        // The bot works with its own tools, in its own run: the same gates (paused, budget,
+        // hired, folder trust) and launch as a channel wake.
+        let actions = loomfox_core::chat_actions::section_for(&path, &fox);
+        let prompt = workflow_chat::work_prompt(&name, &who, &self.direct.turns, &actions);
+        // Your message the answer is to, kept here: its actions are checked against it ("start
+        // it"), never against what a run could write into the conversation.
+        let asked = workflow_chat::last_asked(&self.direct.turns);
         self.direct.run += 1;
         let run = self.direct.run;
         self.direct.busy = Some(t!("dm.writing_who", who = who).into_owned());
         crate::platform::play_sent_sound();
         self.direct.busy_since = Some(loomfox_core::time::now_secs());
         self.tick_while_live(cx);
-        self.direct.error = refused;
+        self.direct.error = None;
         cx.notify();
+        let (launch_path, launch_fox) = (path.clone(), fox.clone());
+        let job = cx.background_executor().spawn(async move {
+            let open = loomfox_core::Company::open(&launch_path).ok_or_else(|| t!("chat.gone").into_owned())?;
+            let host = crate::host::shared().ok_or_else(|| t!("co.no_host").into_owned())?;
+            let globe = loomfox_core::worker::globe_of(&open.path).unwrap_or_default();
+            let claude_json = loomfox_core::folder_trust::user_claude_json().unwrap_or_default();
+            let spec = crate::host::summon::agent_for(&globe, &open, &launch_fox)?;
+            let n = crate::host::summon::dm_wake(&host, &open, &launch_fox, prompt, spec, &claude_json)?;
+            // Its reply comes with `loomfox dm reply`, marked with this run; or the run ends
+            // without one.
+            let since = loomfox_core::time::now_secs();
+            loop {
+                if let Some(turn) = workflow_chat::turns(&launch_path, &launch_fox).into_iter().rev().find(|turn| turn.run == Some(n)) {
+                    return Ok(turn);
+                }
+                let ended = loomfox_core::dispatch::get(&open, n).is_none_or(|run| run.ended.is_some());
+                if ended || loomfox_core::time::now_secs().saturating_sub(since) > DM_WAIT_SECS {
+                    // A reply sent just before it ended.
+                    return workflow_chat::turns(&launch_path, &launch_fox)
+                        .into_iter()
+                        .rev()
+                        .find(|turn| turn.run == Some(n))
+                        .ok_or_else(|| t!("dm.no_reply").into_owned());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(DM_POLL_MS));
+            }
+        });
         cx.spawn_in(window, async move |this, cx| {
-            let reply = task.await;
-            let _ = this.update(cx, |this, cx| {
-                if this.direct.run != run || this.direct.fox != fox {
+            let reply = job.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let place = crate::shell::organisms::chat_actions::Place::dm(path.clone(), &fox);
+                // The app acts on the reply's block, against your message as kept above.
+                let acted = reply.as_ref().ok().and_then(|turn| {
+                    let acted = loomfox_core::chat_actions::act(&path, &fox, loomfox_core::chat_actions::split(&turn.text).1.as_deref(), &asked)?;
+                    if let Some(dir) = place.ledger_dir() {
+                        let _ = loomfox_core::chat_actions::record_acted(&dir, &turn.ts, &acted);
+                    }
+                    Some(acted)
+                });
+                // You moved to another company while it worked: its tasks are made there only.
+                if this.direct.left == Some(run) {
+                    this.direct.left = None;
+                    if let Some(acted) = &acted {
+                        this.chat_elsewhere(&place, acted, cx);
+                    }
+                    return;
+                }
+                if this.direct.run != run || this.direct.fox != fox || this.direct.company != path {
                     return;
                 }
                 this.direct.busy = None;
-                let read = reply
-                    .map_err(|error| error.lines().next().unwrap_or_default().chars().take(160).collect::<String>())
-                    .and_then(|reply| workflow_chat::answer_text(&path, &fox, &reply, written.as_ref()));
-                match read {
-                    Ok(turn) => this.direct.turns.push(turn),
+                match reply {
+                    Ok(mut turn) => {
+                        turn.acted = acted.clone();
+                        this.direct.ledger = place.ledger();
+                        this.direct.turns.push(turn);
+                        this.chat_after_answer(place, acted.as_ref(), window, cx);
+                    },
                     Err(why) => this.direct.error = Some(dm_error(&who, &why)),
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Before the company on screen changes: a DM answer on its way belongs to the company it
+    /// was asked in, never shown, started or opened in the next (see `chat_elsewhere`).
+    pub(in crate::shell) fn direct_leave_company(&mut self) {
+        if self.direct.busy.take().is_some() {
+            self.direct.left = Some(self.direct.run);
+        }
+        self.direct.run += 1;
+        // Nothing of the old company's conversation stays to be drawn or acted on.
+        self.direct.turns.clear();
+        self.direct.events.clear();
+        self.direct.draft = None;
+        self.direct.drafting = false;
+        self.direct.ledger = Default::default();
+        self.direct.shut.clear();
+        self.direct.side = None;
+        self.direct.fox.clear();
+        self.direct.company = std::path::PathBuf::new();
+        self.direct.asked = None;
+        self.direct.tasked = None;
+        self.direct.error = None;
+    }
+
+    /// Drops the draft (the conversation stays). A reply on its way is dropped too, so the draft
+    /// doesn't come back with it.
+    fn direct_drop_draft(&mut self, path: &std::path::Path) -> Result<(), String> {
+        if self.direct.busy.take().is_some() {
+            self.direct.run += 1;
+        }
+        workflow_chat::discard_draft(path, &self.direct.fox)?;
+        self.direct.draft = None;
+        self.direct.changed.clear();
+        self.direct.budget_changed = false;
+        self.direct.dry = false;
+        self.direct.created = None;
+        self.direct.editing = None;
+        self.direct.who_menu = None;
+        self.direct.step_error = None;
+        self.direct.drafting = false;
+        Ok(())
+    }
+
+    /// Discard draft: the draft goes, the conversation stays.
+    fn direct_discard(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.current_company().map(|company| company.path.clone()) else { return };
+        if let Err(error) = self.direct_drop_draft(&path) {
+            self.direct.step_error = Some(error);
+        }
+        self.direct.tasked = None;
+        self.direct.side = None;
+        self.direct_hint(cx);
+        cx.notify();
+    }
+
+    /// Make it a task instead: what you asked becomes a task for the lead (as a post to the lead
+    /// goes), in the channel's project (else the first project), and the draft goes.
+    fn direct_make_task(&mut self, cx: &mut Context<Self>) {
+        let Some(company) = self.current_company() else { return };
+        let path = company.path.clone();
+        let lead = self.direct.fox.clone();
+        if self.direct.making {
+            return;
+        }
+        let Some((title, body)) = workflow_chat::task_from_request(self.direct.asked.as_deref(), &self.direct.turns) else { return };
+        let own = self
+            .direct
+            .side
+            .as_deref()
+            .and_then(|name| company.channels.iter().find(|item| item.name == name))
+            .and_then(|item| item.project.as_deref())
+            .and_then(|id| company.projects.iter().find(|project| project.id == id));
+        let Some(project) = own.or_else(|| self.listed_projects().first().and_then(|ix| company.projects.get(*ix))).map(|project| project.path.clone()) else {
+            self.direct.tasked = Some(Err(t!("ch.add_project_first").to_string()));
+            cx.notify();
+            return;
+        };
+        let new = loomfox_core::task::NewTask { title, body, fox: Some(lead.clone()), by: Some(loomfox_core::fox::GOD.to_string()), ..Default::default() };
+        self.direct.making = true;
+        self.direct.tasked = None;
+        cx.notify();
+        let job = cx.background_executor().spawn(async move {
+            let made = loomfox_core::task::create(&loomfox_core::Project::open(project), &new)?;
+            Ok::<_, String>(made.id.clone().unwrap_or_else(|| made.key.clone()))
+        });
+        cx.spawn(async move |this, cx| {
+            let made = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.direct.making = false;
+                // The draft goes with it; the conversation shown may be another bot's by now.
+                let made = made.and_then(|id| {
+                    if this.direct.fox == lead { this.direct_drop_draft(&path) } else { workflow_chat::discard_draft(&path, &lead) }.map(|()| id)
+                });
+                if this.direct.fox == lead {
+                    this.direct.tasked = Some(made);
+                    this.direct_hint(cx);
+                }
+                this.reload(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Discard draft and Make it a task instead, and what Make it a task did.
+    fn direct_exit_row(&self, draft: bool, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        // Once the task is made, the button goes: a second press would make it again.
+        let made = matches!(self.direct.tasked, Some(Ok(_)));
+        let asked = !made && (self.direct.asked.is_some() || self.direct.turns.iter().any(Turn::yours));
+        // Drafting with nothing drafted yet still has a way out.
+        let draft = draft || self.direct.drafting;
+        if !asked && !draft && self.direct.tasked.is_none() {
+            return None;
+        }
+        let tasked = self.direct.tasked.clone().map(|tasked| match tasked {
+            Ok(id) => probed("dm-tasked", div().text_sm().text_color(theme.muted_foreground).child(t!("dm.made_task", id = id).into_owned())),
+            Err(why) => probed("dm-task-error", div().text_sm().text_color(theme.destructive).child(why)),
+        });
+        let row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .when(asked, |this| {
+                this.child(probed(
+                    "dm-make-task",
+                    Button::new("dm-make-task", t!("dm.make_task").to_string())
+                        .variant(ButtonVariant::Outline)
+                        .size(ButtonSize::Sm)
+                        .rounded_full()
+                        .disabled(self.direct.making)
+                        .on_click(cx.listener(|this, _, _, cx| this.direct_make_task(cx))),
+                ))
+            })
+            .child(div().flex_1())
+            .when(draft, |this| {
+                this.child(probed(
+                    "dm-discard",
+                    Button::new("dm-discard", t!("dm.discard_draft").to_string())
+                        .variant(ButtonVariant::Ghost)
+                        .size(ButtonSize::Sm)
+                        .rounded_full()
+                        .on_click(cx.listener(|this, _, _, cx| this.direct_discard(cx))),
+                ))
+            });
+        Some(div().w_full().flex().flex_col().gap_2().child(row).children(tasked).into_any_element())
     }
 
     /// Open in editor: the draft on the New workflow page.
@@ -507,6 +804,10 @@ impl Shell {
                 if turn.drafted {
                     extra.push(div().text_xs().text_color(brand::apricot()).child(t!("dm.updated_draft").to_string()).into_any_element());
                 }
+                if let Some(acted) = turn.acted.as_ref().filter(|_| !turn.yours()) {
+                    let place = crate::shell::organisms::chat_actions::Place::dm(dm.company.clone(), &dm.fox);
+                    extra.extend(self.acted_card(&format!("dm-acted-{ix}"), place, &turn.ts, acted, &dm.ledger, theme, cx));
+                }
                 if !turn.yours() && ix == last && dm.busy.is_none() && !turn.questions.is_empty() {
                     extra.push(
                         div()
@@ -537,7 +838,7 @@ impl Shell {
             rows.insert(ix, card);
         }
         let body: Vec<AnyElement> = if rows.is_empty() {
-            let hint = if self.direct_is_lead() {
+            let hint = if self.direct_drafting() {
                 t!(
                     "dm.lead_empty",
                     name = lead.name
@@ -553,7 +854,7 @@ impl Shell {
             // The answer on its way: who, and how long it has thought (the lead drafts).
             (Some(_), _) => {
                 let secs = loomfox_core::time::now_secs().saturating_sub(dm.busy_since.unwrap_or_else(loomfox_core::time::now_secs));
-                let verb = if self.direct_is_lead() { "dm.drafting" } else { "dm.thinking" };
+                let verb = if self.direct_drafting() { "dm.drafting" } else { "dm.thinking" };
                 let face = self.bot_link("dm-busy-face", &lead.id, LinkLook::Face, crate::shell::molecules::foxes::fox_avatar(&lead.name, lead.portrait.as_ref(), 24.0), cx);
                 let name = self.bot_link("dm-busy-name", &lead.id, LinkLook::Name, lead.name.clone(), cx);
                 let line = div()
@@ -581,6 +882,11 @@ impl Shell {
                             .on_click(cx.listener(|this, _, window, cx| this.direct_ask(window, cx))),
                     )),
             )),
+            // Make it a task instead's outcome, once the draft beside it has closed.
+            (None, None) if dm.tasked.is_some() && !self.direct_drafting() && !narrow => dm.tasked.clone().map(|tasked| match tasked {
+                Ok(id) => probed("dm-tasked", div().text_sm().text_color(theme.muted_foreground).child(t!("dm.made_task", id = id).into_owned())),
+                Err(why) => probed("dm-task-error", div().text_sm().text_color(theme.destructive).child(why)),
+            }),
             // Why a `/name` wasn't run (beside a channel, its page shows this).
             _ if !narrow => self.ch.notice.clone().map(|notice| probed("dm-notice", div().text_sm().text_color(brand::fox_orange()).child(notice))),
             _ => None,
@@ -710,6 +1016,7 @@ impl Shell {
                 .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(t!("dm.workflow_draft").to_string()))
                 .child(note)
                 .child(div().text_sm().text_color(theme.muted_foreground).child(t!("dm.nothing_drafted").to_string()))
+                .children(self.direct_exit_row(false, theme, cx))
                 .into_any_element();
         };
         let boxed = || div().w_full().min_w_0().flex().items_center().gap_3().px_3().py_2().rounded_lg().border_1().border_color(theme.border);
@@ -959,7 +1266,8 @@ impl Shell {
                 t!("dm.step_help").into_owned(),
             ))
             .child(actions)
-            .children(created);
+            .children(created)
+            .children(self.direct_exit_row(true, theme, cx));
         let dry = dm.dry.then(|| self.wf_dry_box(theme, cx)).flatten();
         div()
             .w_full()

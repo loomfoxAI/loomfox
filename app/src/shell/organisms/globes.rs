@@ -83,6 +83,7 @@ impl Shell {
         // Whatever was being read is the other globe's: dropped when it lands.
         self.loads.fence();
         self.companies.clear();
+        self.direct_leave_company();
         self.clear_fire_state();
         self.company = 0;
         self.selected = None;

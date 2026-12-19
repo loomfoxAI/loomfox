@@ -1045,6 +1045,17 @@ pub fn wake_prompt(channel: &Channel, all: &[Post], post: &Post, worker_name: &s
     )
 }
 
+/// [`wake_prompt`] for bot `worker` of `company`, with what it may do from its answer
+/// ([`crate::chat_actions::section`]): the same words as in a DM, for every bot.
+pub fn wake_prompt_for(company: &Company, channel: &Channel, all: &[Post], post: &Post, worker: &str, worker_name: &str) -> String {
+    let mut prompt = wake_prompt(channel, all, post, worker_name);
+    prompt.push_str(&format!(
+        "\n\n{}\nIn a channel, put the block at the end of the body you post; the user presses to carry it out.",
+        crate::chat_actions::section(&crate::chat_actions::Roster::of(company, worker))
+    ));
+    prompt
+}
+
 /// A name or purpose on one line.
 fn flat(text: &str) -> String {
     text.chars().map(|c| if c.is_control() { ' ' } else { c }).take(200).collect()

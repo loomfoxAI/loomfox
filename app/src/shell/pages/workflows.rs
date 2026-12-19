@@ -76,8 +76,10 @@ pub(in crate::shell) struct WorkflowUi {
     pub status: Option<String>,
     /// Past runs lists every run, not only the latest few.
     pub all_runs: bool,
-    /// Delete's confirm is open for the workflow read.
-    pub delete: bool,
+    /// Delete's confirm is open for this workflow (its id): the one read, or a row's ⋯.
+    pub delete: Option<String>,
+    /// The status table row (a workflow id) whose ⋯ menu is open.
+    pub row_menu: Option<String>,
 }
 
 impl WorkflowUi {
@@ -114,7 +116,8 @@ impl WorkflowUi {
             editing: true,
             status: None,
             all_runs: false,
-            delete: false,
+            delete: None,
+            row_menu: None,
         }
     }
 }

@@ -218,6 +218,22 @@ fn mail_json(mail: &mail::Mail) -> Value {
     })
 }
 
+/// `loomfox dm reply`: a bot's run sends its reply to your direct message. Only a run Loomfox
+/// started (a dispatch with a worker and no task) can, and it writes to its own bot's DM.
+pub fn dm(global: &Global, command: crate::cli::DmCommand) -> Result<Out> {
+    let here = context::company(global)?;
+    let crate::cli::DmCommand::Reply { body, body_file } = command;
+    let Sender::Run(run) = sender(&here)? else {
+        return Err("Only a bot's run can reply to a direct message.".into());
+    };
+    let Some(worker) = run.worker.clone().filter(|_| run.task.is_none() && run.channel.is_none()) else {
+        return Err("This run isn't answering a direct message.".into());
+    };
+    let text = body_of(body, body_file)?;
+    let turn = loomfox_core::workflow_chat::reply_from_run(&here.company.path, &worker, run.n, &text)?;
+    Ok(Out::new("Sent your reply.".to_string(), json!({ "fox": worker, "run": run.n, "ts": turn.ts })))
+}
+
 pub fn channel(global: &Global, command: crate::cli::ChannelCommand) -> Result<Out> {
     use crate::cli::ChannelCommand;
     use loomfox_core::channel;

@@ -115,6 +115,21 @@ pub fn reach(
     }
 }
 
+/// Starts `work` (a task you asked for from a chat) the way an approved step's task starts:
+/// [`summon::refusal`] (paused, over budget, not hired), the folder trust, the task moved to
+/// Doing, then [`summon::start`]. `host` is asked for only once the checks pass.
+pub fn start_task(
+    host: impl FnOnce() -> Result<Arc<Host>, String>,
+    claude_json: &Path,
+    company: &Company,
+    work: &Work,
+    agent: impl Fn(&str) -> Result<AgentSpec, String>,
+) -> Result<u32, String> {
+    let mut host = Some(host);
+    let mut connect = || host.take().map_or_else(|| Err("The session host isn't running".to_string()), |host| host());
+    start_work(&mut connect, claude_json, company, work, &agent)
+}
+
 fn start_work(
     connect: &mut impl FnMut() -> Result<Arc<Host>, String>,
     claude_json: &Path,
@@ -128,11 +143,18 @@ fn start_work(
     let mut spec = agent(&work.assignee)?;
     let first = summon::trust_line(claude_json, company, &work.project, &work.assignee, &spec)?;
     spec.args.splice(0..0, first);
+    if let Some(why) = work.changed(&work.task) {
+        return Err(why);
+    }
     let task = if work.task.started() && work.task.status == TaskStatus::Doing {
         work.task.clone()
     } else {
         loomfox_core::task::start(&work.project, &work.task)?
     };
+    // What the run is told is what you approved: checked again on the task as it now stands.
+    if let Some(why) = work.changed(&task) {
+        return Err(why);
+    }
     let ask = if task.body.trim().is_empty() { task.title.clone() } else { format!("{}\n\n{}", task.title, task.body.trim()) };
     let host = connect()?;
     summon::start(&host, company, spec, Start {
@@ -346,6 +368,49 @@ mod tests {
         assert_eq!(run.worker.as_deref(), Some("reed"));
         let mail = mail::waiting(&company.path, &Mailbox::Dispatch(run.n));
         assert_eq!(mail[0].body, "The user asked for changes to \"Start: Write the contributor guide\" (approval #1): Split it in two.");
+    }
+
+    /// Tasks a bot made from a chat ([`loomfox_core::chat_actions`]) start through the same
+    /// guarded path: a hired bot's starts on a stub agent; a paused one's is refused before the
+    /// host is asked, its task left To do; one that waits for another is never started.
+    #[cfg(unix)]
+    #[test]
+    fn a_chat_task_starts_through_the_guarded_path() {
+        use loomfox_core::chat_actions::{self, Action, Roster};
+        let (_tmp, dir, host, company) = fixture();
+        let json = r#"{"tasks": [{"title": "Write the guide", "assignee": "theo", "start": true}, {"title": "Review it", "assignee": "mira", "waits_for": [0], "start": true}, {"title": "Budget", "assignee": "reed", "start": true}]}"#;
+        let Action::Tasks { tasks: asks } = chat_actions::parse(json, &Roster::of(&company, "reed")).unwrap().remove(0) else { panic!() };
+        let made = chat_actions::make_tasks(&company, "reed", &asks, true);
+        assert_eq!(made.iter().map(|made| made.to_start).collect::<Vec<_>>(), [true, false, true]);
+        let project = company.projects().remove(0);
+        let work = |made: &chat_actions::Made| Work {
+            project: project.clone(),
+            task: task::get(&project, &[], made.id.as_deref().unwrap()).unwrap(),
+            assignee: made.assignee.clone(),
+            by: Some(loomfox_core::fox::GOD.into()),
+            channel: None,
+            approved: None,
+        };
+        let n = start_task(|| Ok(host.clone()), &dir.join("claude.json"), &company, &work(&made[0]), |_| Ok(stub())).unwrap();
+        let run = dispatch::get(&company, n).unwrap();
+        assert_eq!((run.worker.as_deref(), run.task.as_deref()), (Some("theo"), made[0].id.as_deref()));
+        assert_eq!(task::get(&project, &[], made[0].id.as_deref().unwrap()).unwrap().status, task::TaskStatus::Doing);
+
+        // Wren is paused: refused before the host is asked; the task stays To do.
+        let paused = chat_actions::make_tasks(&company, "reed", &[chat_actions::TaskAsk { title: "Ship".into(), assignee: "wren".into(), project: project.id.clone(), ..Default::default() }], true);
+        let refused = start_task(|| panic!("the host isn't asked"), &dir.join("claude.json"), &company, &work(&paused[0]), |_| Ok(stub()));
+        assert_eq!(refused.unwrap_err(), "Wren is paused · over budget");
+        assert_eq!(task::get(&project, &[], paused[0].id.as_deref().unwrap()).unwrap().status, task::TaskStatus::Todo);
+        assert_eq!(dispatch::list(&company).len(), 1, "only Theo's run");
+
+        // Approved with other words than the task now has: refused, no run, before the host.
+        let budget = Work { approved: Some(("Budget for Q1".into(), String::new())), ..work(&made[2]) };
+        let changed = start_task(|| panic!("the host isn't asked"), &dir.join("claude.json"), &company, &budget, |_| Ok(stub()));
+        assert!(changed.unwrap_err().contains("changed after you approved it"));
+        // Approved with what it says: it starts.
+        let same = Work { approved: Some(("Budget".into(), String::new())), ..work(&made[2]) };
+        assert!(start_task(|| Ok(host.clone()), &dir.join("claude.json"), &company, &same, |_| Ok(stub())).is_ok());
+        assert_eq!(dispatch::list(&company).len(), 2);
     }
 
     #[cfg(unix)]

@@ -992,10 +992,14 @@ pub fn start(project: &Project, task: &Task) -> Result<Task, String> {
 
 /// Where a base on `origin` starts from: `origin/<branch>` fetched just now; when origin can't
 /// be reached, the copy fetched last (or the local branch), with a line saying so.
-fn fetched_start(repo: &Path, base: &str) -> (String, Option<String>) {
+fn fetched_start(project: &Project, task: &Task, repo: &Path, base: &str) -> (String, Option<String>) {
     let Some(branch) = base.strip_prefix("origin/") else { return (base.to_string(), None) };
-    // Why (git's own words, with paths or URLs) stays out of the one line; the log has it.
-    let Err(why) = git::fetch_branch(repo, branch, FETCH_TIMEOUT) else { return (base.to_string(), None) };
+    // Why (git's own words, with paths or URLs) stays out of the one line; the log has it. A
+    // certificate or sign-in failure is also an access request in Needs you; a fetch that works
+    // closes it.
+    let fetched = git::fetch_branch(repo, branch, FETCH_TIMEOUT).map(|_| ());
+    crate::approval::blocks::note_git(project, repo, "fetch", &fetched, task.id.as_deref().or(Some(task.key.as_str())));
+    let Err(why) = fetched else { return (base.to_string(), None) };
     eprintln!("loomfox: git fetch origin {branch}: {why}");
     if git::has_ref(repo, base) {
         (base.to_string(), Some(format!("Couldn't reach origin, so it starts from {base} as last fetched.")))
@@ -1025,7 +1029,7 @@ pub fn start_noting(project: &Project, task: &Task) -> Result<(Task, Option<Stri
         let from = base.clone().or_else(|| git::default_base(&repo)).unwrap_or_else(|| "HEAD".into());
         let name = branch.clone().unwrap_or_else(|| format!("task/{}", task.stem));
         std::fs::create_dir_all(project.path.join("work")).map_err(|error| error.to_string())?;
-        let (start_at, fetched) = fetched_start(&repo, &from);
+        let (start_at, fetched) = fetched_start(project, task, &repo, &from);
         note = fetched;
         git::add_branch_worktree(&repo, &task.dir, &name, &start_at)?;
         if !sparse.is_empty() {
