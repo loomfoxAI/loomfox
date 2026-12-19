@@ -116,7 +116,8 @@ pub fn section(roster: &Roster) -> String {
          - \"hire\": {{\"name\", \"role\", \"reports_to\" (a bot id, or \"you\" for the user), \"brief\"}}: opens the Hire page filled in\n\
          - \"fire\": {{\"bot\" (a bot id), \"successor\" (a bot id, or null)}}: opens the Fire confirm\n\
          - \"lead\": {{\"bot\" (a bot id)}}: opens Make lead, to make that bot the company's lead\n\
-         Use only these keys and ids, and only when the user asked for it. Bots of {company} (id, then name and role): {bots}. \
+         Use only these keys and ids, and only when the user asked for it. The app does what the block asks (or holds \
+         it) and shows how it went in its own card, so never say it is done, made, started or opened. Bots of {company} (id, then name and role): {bots}. \
          Projects: {projects}.",
         company = roster.company,
         bots = list(&bots),
@@ -316,6 +317,19 @@ pub fn split(text: &str) -> (String, Option<String>) {
     };
     let kept = format!("{}{}", text[..at].trim_end(), if after.trim().is_empty() { String::new() } else { format!("\n\n{}", after.trim()) });
     (kept.trim().to_string(), Some(json.trim().to_string()))
+}
+
+/// The one block a run's reply acts on: the reply's own, else the last one the bot wrote in its
+/// own words in that turn (`said`, [`crate::run_trace::last_turn_said`]): bots often end their
+/// turn with the block instead of sending it. Never both, so nothing is asked for twice; either
+/// goes through the same checks ([`act`]).
+pub fn reply_block(reply: &str, said: &str) -> Option<String> {
+    if let Some(block) = split(reply).1 {
+        return Some(block);
+    }
+    let open = format!("```{FENCE}");
+    let at = said.rfind(&open)?;
+    split(&said[at..]).1
 }
 
 /// Whether your message asks to start the work now, not only to plan it: "start", "begin",
@@ -876,6 +890,31 @@ mod tests {
         assert_eq!((task.by.as_deref(), task.fox.as_deref()), (Some("reed"), Some("mira")));
         // A condition keeps it from starting on its own.
         assert!(!act(&company.path, "reed", Some(json), "make a task, start it once Ana replies").unwrap().made[0].to_start);
+    }
+
+    /// A bot that ends its turn with the block instead of sending it in its reply still gets it
+    /// read, through the same checks; the reply's own block wins, and only one is ever used.
+    #[test]
+    fn a_block_the_bot_ended_its_turn_with_is_read() {
+        let block = |title: &str| format!("```loomfox-action\n{{\"tasks\": [{{\"title\": \"{title}\", \"assignee\": \"mira\", \"start\": true}}]}}\n```");
+        let said = format!("Sent.\n\n{}\n\nLater:\n{}", block("Old"), block("Research"));
+        // The reply has none: the last one the bot wrote.
+        let json = reply_block("Done. I made a task for Mira.", &said).unwrap();
+        assert!(json.contains("Research") && !json.contains("Old"), "{json}");
+        // The reply has one: that one only.
+        let json = reply_block(&format!("Asked for it.\n{}", block("Hero")), &said).unwrap();
+        assert!(json.contains("Hero") && !json.contains("Research"), "{json}");
+        assert_eq!(reply_block("Hi.", "Nothing to do."), None);
+        assert_eq!(reply_block("Hi.", ""), None);
+        // The same checks: the user said not to start yet, so it is made and held.
+        let tmp = tempfile::tempdir().unwrap();
+        let company = kitsune(tmp.path());
+        let json = reply_block("Done, starting now.", &block("Research")).unwrap();
+        let acted = act(&company.path, "reed", Some(&json), "make a task for Mira, don't start yet").unwrap();
+        assert_eq!(acted.made.len(), 1);
+        assert!(!acted.made[0].to_start);
+        // Nothing asked for, from a bot that is not the lead: nothing made.
+        assert!(act(&company.path, "mira", Some(&json), "how is it going").is_none());
     }
 
     #[test]
