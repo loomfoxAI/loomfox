@@ -102,6 +102,8 @@ pub(in crate::shell) struct RightUi {
     pub work: HashMap<PathBuf, Work>,
     /// When each worktree was last asked for (render asks; a spawned read answers).
     pub asked: RefCell<HashMap<PathBuf, Instant>>,
+    /// Worktrees being read now: one read at a time each.
+    pub reading: RefCell<std::collections::HashSet<PathBuf>>,
     /// Review changes, by worktree, while it is on.
     pub full: HashMap<PathBuf, Entity<DiffView>>,
     /// Diff tabs opened from Source control, by worktree.
@@ -121,6 +123,7 @@ impl RightUi {
             commit_message: cx.new(|cx| TextInput::new(cx).multi_line(2).placeholder("Commit message")),
             work: HashMap::new(),
             asked: RefCell::new(HashMap::new()),
+            reading: RefCell::new(std::collections::HashSet::new()),
             full: HashMap::new(),
             tabs: Vec::new(),
             checks: HashMap::new(),
@@ -176,7 +179,7 @@ impl Shell {
     /// Reads `path` again off the UI thread if its reading is missing or old. Called from render.
     pub(in crate::shell) fn want_work(&self, path: &Path, cx: &mut Context<Self>) {
         let fresh = self.right.asked.borrow().get(path).is_some_and(|at| at.elapsed() < STALE);
-        if fresh {
+        if fresh || self.right.reading.borrow().contains(path) {
             return;
         }
         let Some((project_dir, repo, base, _)) = self.work_parts(path) else { return };
@@ -184,6 +187,7 @@ impl Shell {
         let row = company.rows.iter().find(|row| row.path == path).cloned();
         let foxes = company.foxes.clone();
         self.right.asked.borrow_mut().insert(path.to_path_buf(), Instant::now());
+        self.right.reading.borrow_mut().insert(path.to_path_buf());
         let dir = path.to_path_buf();
         let job = cx.background_executor().spawn(async move {
             let mut work = Work { at: spot_now(&dir).ok(), ..Work::default() };
@@ -223,6 +227,10 @@ impl Shell {
     }
 
     fn take_work(&mut self, path: PathBuf, mut work: Work, cx: &mut Context<Self>) {
+        self.right.reading.borrow_mut().remove(&path);
+        // Fresh from when it landed. One forgotten while it ran (a Merge refused) stays
+        // forgotten, so the next render reads it again.
+        self.right.asked.borrow_mut().entry(path.clone()).and_modify(|at| *at = Instant::now());
         // A re-read that failed keeps the files read before, marked stale by its error.
         if work.changes_error.is_some()
             && let Some(before) = self.right.work.get(&path)

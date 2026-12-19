@@ -1002,6 +1002,27 @@ pub fn tree_of(dir: &Path, rev: &str) -> Result<String, String> {
     Ok(git(dir, &["rev-parse", "--verify", &format!("{rev}^{{tree}}")])?.trim().to_string())
 }
 
+/// How long one git call of [`work_tree_id`] may run before it is killed.
+const WORK_TREE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// `path` opened to read, refusing a symlink in its place (it may have been swapped in since
+/// it was looked at).
+fn open_no_follow(path: &Path) -> Result<std::fs::File, String> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let meta = file.metadata().map_err(|error| format!("{}: {error}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} isn't a file.", path.display()));
+    }
+    Ok(file)
+}
+
 /// The id of the tree `dir`'s working tree would commit as now: its tracked files as they are
 /// on disk and its untracked ones that aren't ignored (contents, modes and symlink targets
 /// alike), each submodule and nested repository at its HEAD. Built in a throwaway copy of its
@@ -1018,23 +1039,53 @@ pub fn work_tree_id(dir: &Path) -> Result<String, String> {
     if Path::new(&index).is_file() {
         std::fs::copy(&index, &copy).map_err(|error| format!("{index}: {error}"))?;
     }
-    let call = |args: &[&str], input: Option<&[u8]>| -> Result<String, String> {
-        use std::io::Write;
+    // Every call reads its input from a file and writes to files, so no pipe can fill up and
+    // stall it, and one that runs too long is killed.
+    let call = |args: &[&str], input: Option<std::fs::File>| -> Result<String, String> {
+        let out = tempfile::tempfile().map_err(|error| format!("no scratch file: {error}"))?;
+        let err = tempfile::tempfile().map_err(|error| format!("no scratch file: {error}"))?;
         let mut command = command(Some(dir), args, Hooks::Off)?;
         command.env("GIT_INDEX_FILE", &copy);
-        command.stdin(if input.is_some() { std::process::Stdio::piped() } else { std::process::Stdio::null() });
-        command.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+        command.stdin(match input {
+            Some(file) => std::process::Stdio::from(file),
+            None => std::process::Stdio::null(),
+        });
+        command.stdout(out.try_clone().map_err(|error| error.to_string())?);
+        command.stderr(err.try_clone().map_err(|error| error.to_string())?);
         let mut child = command.spawn().map_err(|error| format!("could not run git: {error}"))?;
-        if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
-            stdin.write_all(input).map_err(|error| format!("could not write to git: {error}"))?;
-        }
-        let output = child.wait_with_output().map_err(|error| format!("could not run git: {error}"))?;
-        if output.status.success() {
-            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        let deadline = std::time::Instant::now() + WORK_TREE_TIMEOUT;
+        let status = loop {
+            match child.try_wait().map_err(|error| format!("could not run git: {error}"))? {
+                Some(status) => break status,
+                None if std::time::Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("git {} took too long", args.first().copied().unwrap_or_default()));
+                },
+                None => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+        };
+        let read_back = |mut file: std::fs::File| {
+            use std::io::{Read, Seek};
+            let mut text = String::new();
+            let _ = file.seek(std::io::SeekFrom::Start(0));
+            let mut bytes = Vec::new();
+            let _ = file.read_to_end(&mut bytes);
+            text.push_str(&String::from_utf8_lossy(&bytes));
+            text
+        };
+        if status.success() {
+            Ok(read_back(out))
         } else {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let stderr = read_back(err).trim().to_string();
             Err(if stderr.is_empty() { format!("git {} failed", args.join(" ")) } else { stderr })
         }
+    };
+    // A file's bytes, as git would store them with no filter: the file itself is git's input
+    // (opened here, never following a link), so no name is passed to git to misread.
+    let hash = |file: std::fs::File| -> Result<String, String> {
+        let sha = call(&["hash-object", "-w", "--no-filters", "--stdin"], Some(file))?.trim().to_string();
+        if sha.is_empty() { Err("git hash-object gave no id".into()) } else { Ok(sha) }
     };
     let zeros = |sha_len: usize| "0".repeat(sha_len);
     let mut lines: Vec<String> = Vec::new();
@@ -1054,9 +1105,10 @@ pub fn work_tree_id(dir: &Path) -> Result<String, String> {
         }
     }
     let listed = call(&["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames", "--ignore-submodules=all"], None)?;
-    let mut blobs: Vec<(String, String)> = Vec::new();
-    let links = tempfile::Builder::new().prefix("loomfox-links").tempdir().map_err(|error| format!("no scratch folder: {error}"))?;
-    let mut hash_paths: Vec<String> = Vec::new();
+    // A name that isn't UTF-8 wouldn't be found again by the name read here: refuse, never skip.
+    if listed.contains('\u{FFFD}') || staged.contains('\u{FFFD}') {
+        return Err("A file name here isn't UTF-8, so Loomfox can't tell exactly what changed.".into());
+    }
     for entry in listed.split('\0').filter(|entry| entry.len() > 3) {
         let path = &entry[3..];
         if gitlinks.contains(path.trim_end_matches('/')) {
@@ -1078,36 +1130,30 @@ pub fn work_tree_id(dir: &Path) -> Result<String, String> {
             lines.push(format!("160000 {head}\t{path}"));
         } else if meta.file_type().is_symlink() {
             let target = std::fs::read_link(&at).map_err(|error| format!("{}: {error}", at.display()))?;
-            let held = links.path().join(hash_paths.len().to_string());
-            std::fs::write(&held, target.as_os_str().as_encoded_bytes()).map_err(|error| format!("{}: {error}", held.display()))?;
-            hash_paths.push(held.to_string_lossy().into_owned());
-            blobs.push(("120000".into(), path.to_string()));
+            let mut held = tempfile::tempfile().map_err(|error| format!("no scratch file: {error}"))?;
+            {
+                use std::io::{Seek, Write};
+                held.write_all(target.as_os_str().as_encoded_bytes()).map_err(|error| error.to_string())?;
+                held.seek(std::io::SeekFrom::Start(0)).map_err(|error| error.to_string())?;
+            }
+            lines.push(format!("120000 {}\t{path}", hash(held)?));
         } else if meta.is_file() {
-            // Read here first: a file git can't read is an error, never left out.
-            std::fs::File::open(&at).map_err(|error| format!("{}: {error}", at.display()))?;
             let mode = if crate::platform::is_executable(&at) { "100755" } else { "100644" };
-            hash_paths.push(at.to_string_lossy().into_owned());
-            blobs.push((mode.into(), path.to_string()));
+            lines.push(format!("{mode} {}\t{path}", hash(open_no_follow(&at)?)?));
         } else {
             return Err(format!("{} isn't a file, folder or link.", at.display()));
-        }
-    }
-    if !hash_paths.is_empty() {
-        let mut input = hash_paths.join("\n");
-        input.push('\n');
-        let shas = call(&["hash-object", "-w", "--no-filters", "--stdin-paths"], Some(input.as_bytes()))?;
-        let shas: Vec<&str> = shas.lines().collect();
-        if shas.len() != blobs.len() {
-            return Err("git hash-object gave the wrong number of ids".into());
-        }
-        for ((mode, path), sha) in blobs.iter().zip(shas) {
-            lines.push(format!("{mode} {sha}\t{path}"));
         }
     }
     if !lines.is_empty() {
         let mut input = lines.join("\0");
         input.push('\0');
-        call(&["update-index", "-z", "--index-info"], Some(input.as_bytes()))?;
+        let mut file = tempfile::tempfile().map_err(|error| format!("no scratch file: {error}"))?;
+        {
+            use std::io::{Seek, Write};
+            file.write_all(input.as_bytes()).map_err(|error| error.to_string())?;
+            file.seek(std::io::SeekFrom::Start(0)).map_err(|error| error.to_string())?;
+        }
+        call(&["update-index", "-z", "--index-info"], Some(file))?;
     }
     let tree = call(&["write-tree"], None)?.trim().to_string();
     if tree.is_empty() {
@@ -2334,6 +2380,25 @@ prunable gitdir file points to non-existent location
         assert_eq!(parse_git_version("git version 2.50.1 (Apple Git-155)\n"), Some((2, 50)));
         assert_eq!(parse_git_version("git version 2.39.5\n"), Some((2, 39)));
         assert_eq!(parse_git_version("nonsense"), None);
+    }
+
+    /// The bug: names went to `hash-object --stdin-paths` one per line, so a name holding a
+    /// newline had git hash some other file (outside the repository, even) in its place.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_name_with_a_newline_is_hashed_as_itself() {
+        let (dir, repo, markers) = hostile_repo();
+        let _ = &dir;
+        // Read one name per line, this is "notes.md" and then "secret.txt".
+        std::fs::write(repo.join("secret.txt"), "not yours\n").unwrap();
+        let name = "notes.md\nsecret.txt".to_string();
+        std::fs::write(repo.join(&name), "mine\n").unwrap();
+        let tree = work_tree_id(&repo).unwrap();
+        let listing = run(&repo, &["ls-tree", "-z", &tree]);
+        let entry = listing.split('\0').find(|entry| entry.ends_with(&format!("\t{name}"))).expect("the file is in the tree");
+        let sha = entry.split_whitespace().nth(2).unwrap();
+        assert_eq!(run(&repo, &["cat-file", "blob", sha]), "mine\n");
+        assert!(fired(&markers).is_empty(), "{:?}", fired(&markers));
     }
 
     #[test]
