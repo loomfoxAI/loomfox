@@ -296,6 +296,22 @@ impl Shell {
                 .map(|(ix, fox)| row(ix, fox.name.clone(), role_label(fox.role.as_deref().unwrap_or_default()), fox.portrait.as_ref(), "hired"))
                 .collect();
         }
+        if body.is_empty() && self.drafting_ceo(&company.path).is_some() {
+            // The lead is drafting the team: a turning ring and a line, and where the hires come.
+            let name = company.profile(ceo).map(|fox| fox.name.clone()).unwrap_or_else(|| ceo.to_string());
+            body.push(probed(
+                "discovery-drafting",
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child(crate::shell::glyph_mark(crate::shell::atoms::glyphs::Glyph::Working, 14.0, "discovery-drafting", theme, cx))
+                    .child(t!("disc.drafting_team", name = name).into_owned()),
+            ));
+            body.push(crate::shell::atoms::waiting::placeholder("discovery-team", &[(1.0, 38.0), (1.0, 38.0), (1.0, 38.0)], 8.0, cx));
+        }
         if body.is_empty() {
             body.push(quiet("No one is proposed yet.", theme));
         }

@@ -975,8 +975,8 @@ impl Shell {
             },
         }
         self.co.ny.picked = None;
-        self.reload(cx);
-        self.ny_sync(cx);
+        // The answered row leaves once the folder is read again.
+        self.reload_then(cx, |this, _, cx| this.ny_sync(cx));
         cx.notify();
     }
 
@@ -1013,8 +1013,7 @@ impl Shell {
                     },
                     None => {},
                 }
-                self.reload(cx);
-                self.ny_sync(cx);
+                self.reload_then(cx, |this, _, cx| this.ny_sync(cx));
                 cx.notify();
             },
             Act::MarkRead(mail) => {

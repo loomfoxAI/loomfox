@@ -238,6 +238,11 @@ impl Shell {
     /// installed that does.
     pub(in crate::shell) fn hire_writer(&self) -> Result<Writer, String> {
         let company = self.current_company().ok_or("Open a company first.")?;
+        self.hire_writer_in(company)
+    }
+
+    /// [`Self::hire_writer`] for `company`, whichever company is shown.
+    pub(in crate::shell) fn hire_writer_in(&self, company: &crate::data::CompanyView) -> Result<Writer, String> {
         if let Some(ceo) = company.lead(None) {
             return self.writer_for(&company.path, ceo);
         }

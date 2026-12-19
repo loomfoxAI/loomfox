@@ -658,23 +658,45 @@ impl CompanyView {
 
 /// The globe the window shows, by account. Set by the Shell from the saved UI state before the
 /// first load, and on every switch; read by [`load`], which runs off the UI thread too.
+#[cfg(not(test))]
 static ACTIVE_GLOBE: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
 /// The active globe's hue, for the GOD's starburst wherever it is drawn.
+#[cfg(not(test))]
 static ACTIVE_HUE: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
 
+// Tests run side by side, each with its own window and globes (a GPUI test runs its
+// background work on its own thread): each keeps its own active globe.
+#[cfg(test)]
+thread_local! {
+    static ACTIVE_GLOBE: std::sync::RwLock<Option<String>> = const { std::sync::RwLock::new(None) };
+    static ACTIVE_HUE: std::sync::atomic::AtomicU16 = const { std::sync::atomic::AtomicU16::new(0) };
+}
+
+#[cfg(not(test))]
+fn with_active<R>(f: impl FnOnce(&std::sync::RwLock<Option<String>>, &std::sync::atomic::AtomicU16) -> R) -> R {
+    f(&ACTIVE_GLOBE, &ACTIVE_HUE)
+}
+
+#[cfg(test)]
+fn with_active<R>(f: impl FnOnce(&std::sync::RwLock<Option<String>>, &std::sync::atomic::AtomicU16) -> R) -> R {
+    ACTIVE_GLOBE.with(|globe| ACTIVE_HUE.with(|hue| f(globe, hue)))
+}
+
 pub fn set_active_globe(account: Option<String>, hue: u16) {
-    if let Ok(mut active) = ACTIVE_GLOBE.write() {
-        *active = account;
-    }
-    ACTIVE_HUE.store(hue, std::sync::atomic::Ordering::Relaxed);
+    with_active(|globe, stored| {
+        if let Ok(mut active) = globe.write() {
+            *active = account;
+        }
+        stored.store(hue, std::sync::atomic::Ordering::Relaxed);
+    });
 }
 
 pub fn active_account() -> Option<String> {
-    ACTIVE_GLOBE.read().ok().and_then(|active| active.clone())
+    with_active(|globe, _| globe.read().ok().and_then(|active| active.clone()))
 }
 
 pub fn active_hue() -> u16 {
-    ACTIVE_HUE.load(std::sync::atomic::Ordering::Relaxed)
+    with_active(|_, hue| hue.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// The globe `wanted` names, else the first one (by account); None without globes.
@@ -1422,6 +1444,18 @@ pub fn all_quiet(companies: &[CompanyView]) -> bool {
 /// Re-derives each listed run's state from what the last load read, the session host's latest
 /// word and the clock, reading no file: what only time changes ("No update in 1h") shows
 /// without a reload. True when a state changed or a run left the list.
+/// `run` as its session file says now: where it stands, whether it waits on you (and its
+/// program may still run), and what it asks. None when the file can't be read.
+pub fn run_now(run: &RunView) -> Option<(TaskState, bool)> {
+    let session = usage::read_session(&run.file, &run.project)?;
+    let now = loomfox_core::time::now_secs();
+    let status = run.status.unwrap_or(TaskStatus::Doing);
+    let state = task_state::derive(status, &[facts(&session)], app_started(now), now);
+    let reachable = !session.exited && may_run(liveness(&session.file));
+    let needs_you = state.face(now).needs_you && reachable;
+    Some((state, needs_you))
+}
+
 pub fn rederive(companies: &mut [CompanyView]) -> bool {
     let now = loomfox_core::time::now_secs();
     let app_started = app_started(now);

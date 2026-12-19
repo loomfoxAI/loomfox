@@ -323,6 +323,7 @@ impl Shell {
             return help(t!("panel.select_for_changes").into(), theme).p_4().into_any_element();
         };
         let path = row.path.clone();
+        let state = crate::shell::organisms::review_changes::source_control_state(self.right.work.get(&path));
         let work = self.right.work.get(&path).cloned().unwrap_or_default();
         let is_main = row.task.is_none() && row.fox.is_none();
         let totals = self.diff_totals(&path);
@@ -404,8 +405,37 @@ impl Shell {
             .when_some(self.right.error.clone(), |this, error| this.child(help(error, theme).text_color(brand::apricot())))
             .when_some(self.right.notice.clone(), |this, notice| this.child(help(notice, theme)))
             .child(group_name(t!("panel.changes_count", count = changes.len()).into(), theme));
-        if changes.is_empty() {
-            body = body.child(help(t!("panel.nothing_uncommitted").into(), theme));
+        {
+            use crate::shell::organisms::diff_view::DiffState;
+            match &state {
+                // Never a false "Nothing uncommitted" while the first read is on its way.
+                DiffState::Loading => {
+                    body = body.child(crate::shell::pages::onboarding::probed(
+                        "sc-reading",
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(crate::shell::glyph_mark(crate::shell::atoms::glyphs::Glyph::Working, 12.0, "sc-reading", theme, cx))
+                                    .child(help(t!("panel.reading_changes").into(), theme)),
+                            )
+                            .child(crate::shell::atoms::waiting::placeholder("sc-reading", &[(0.9, 12.0), (0.7, 12.0), (0.8, 12.0)], 10.0, cx)),
+                    ));
+                },
+                DiffState::Error(error) => {
+                    body = body.child(crate::shell::pages::onboarding::probed("sc-error", help(t!("panel.changes_unread", error = error).into(), theme).text_color(brand::apricot())));
+                },
+                DiffState::Stale(error) => {
+                    body = body.child(crate::shell::pages::onboarding::probed("sc-stale", help(t!("panel.changes_stale", error = error).into(), theme).text_color(brand::apricot())));
+                },
+                DiffState::Empty => body = body.child(crate::shell::pages::onboarding::probed("sc-empty", help(t!("panel.nothing_uncommitted").into(), theme))),
+                DiffState::Changes => {},
+            }
         }
         let shown_file = self.active_tab().and_then(|tab| match &tab.tab {
             crate::tabs::Tab::Diff(view) => view.read(cx).files().first().map(|_| view.read(cx).title()),

@@ -16,7 +16,7 @@ use crate::shell::pages::onboarding::probed;
 use crate::shell::organisms::setup_guide::Progress;
 use crate::shell::Shell;
 use crate::tokens::brand;
-use crate::data::{self, CompanyView, FoxView};
+use crate::data::{CompanyView, FoxView};
 use crate::tokens::icons::{CHEVRON_DOWN, NETWORK, PLUS, icon};
 use crate::shell::organisms::terminal_view::Launch;
 use crate::tokens::theme::Theme;
@@ -933,6 +933,7 @@ impl Shell {
         let new =
             NewTask { title, body, fox: Some(fox.to_string()), agent: Some(spec.id.clone()), goal, ..NewTask::default() };
         let root = self.root.clone();
+        let numbers = self.loads.numbers();
         self.home.busy = true;
         self.co.error = None;
         cx.notify();
@@ -940,17 +941,16 @@ impl Shell {
         let job = cx.background_executor().spawn(async move {
             let made = task::create(&project, &new)?;
             let made = task::start(&project, &made)?;
-            let companies = data::load(root);
-            let git = data::statuses(&companies);
-            Ok::<_, String>((made, companies, git))
+            let read = crate::shell::loads::Read::now(&numbers, root);
+            Ok::<_, String>((made, read))
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = job.await;
             let _ = this.update_in(cx, |this, _, cx| {
                 this.home.busy = false;
                 match result {
-                    Ok((made, companies, git)) => {
-                        this.apply(companies, git, cx);
+                    Ok((made, read)) => {
+                        this.show_read(read, cx);
                         let path = this.row_path(&made.dir).unwrap_or(made.dir.clone());
                         let prompt = crate::shell::organisms::tasks::task_prompt(&made.title, &made.body);
                         this.co.error = this.run_worktree_setup(&setup_project, &made, cx);

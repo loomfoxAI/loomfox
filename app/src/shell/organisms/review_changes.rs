@@ -40,6 +40,23 @@ pub(in crate::shell) struct Work {
     /// The bot's done report, if it left one.
     pub report: Option<String>,
     pub error: Option<String>,
+    /// Why its uncommitted files couldn't be read (git status failed).
+    pub changes_error: Option<String>,
+}
+
+/// What Source control shows for a worktree's uncommitted files, as Review changes does for
+/// its diff: loading until the first read lands, "Nothing uncommitted" only after a read
+/// found none, and why when the read failed.
+pub(in crate::shell) fn source_control_state(work: Option<&Work>) -> crate::shell::organisms::diff_view::DiffState {
+    crate::shell::organisms::diff_view::diff_state(work.is_some(), work.and_then(|work| work.changes_error.as_deref()), work.map_or(0, |work| work.changes.len()))
+}
+
+/// Its uncommitted files, as git status gives them, or why it couldn't.
+fn read_changes(dir: &Path, work: &mut Work) {
+    match loomfox_core::git::file_statuses(dir) {
+        Ok(changes) => work.changes = changes,
+        Err(error) => work.changes_error = Some(error),
+    }
 }
 
 /// One check's state in one worktree.
@@ -54,6 +71,8 @@ pub(in crate::shell) struct RightUi {
     pub work: HashMap<PathBuf, Work>,
     /// When each worktree was last asked for (render asks; a spawned read answers).
     pub asked: RefCell<HashMap<PathBuf, Instant>>,
+    /// Worktrees being read now: one read at a time each.
+    pub reading: RefCell<std::collections::HashSet<PathBuf>>,
     /// Review changes, by worktree, while it is on.
     pub full: HashMap<PathBuf, Entity<DiffView>>,
     /// Diff tabs opened from Source control, by worktree.
@@ -73,6 +92,7 @@ impl RightUi {
             commit_message: cx.new(|cx| TextInput::new(cx).multi_line(2).placeholder("Commit message")),
             work: HashMap::new(),
             asked: RefCell::new(HashMap::new()),
+            reading: RefCell::new(std::collections::HashSet::new()),
             full: HashMap::new(),
             tabs: Vec::new(),
             checks: HashMap::new(),
@@ -128,7 +148,7 @@ impl Shell {
     /// Reads `path` again off the UI thread if its reading is missing or old. Called from render.
     pub(in crate::shell) fn want_work(&self, path: &Path, cx: &mut Context<Self>) {
         let fresh = self.right.asked.borrow().get(path).is_some_and(|at| at.elapsed() < STALE);
-        if fresh {
+        if fresh || self.right.reading.borrow().contains(path) {
             return;
         }
         let Some((project_dir, repo, base, _)) = self.work_parts(path) else { return };
@@ -136,6 +156,7 @@ impl Shell {
         let row = company.rows.iter().find(|row| row.path == path).cloned();
         let foxes = company.foxes.clone();
         self.right.asked.borrow_mut().insert(path.to_path_buf(), Instant::now());
+        self.right.reading.borrow_mut().insert(path.to_path_buf());
         let dir = path.to_path_buf();
         let job = cx.background_executor().spawn(async move {
             let mut work = Work::default();
@@ -143,14 +164,14 @@ impl Shell {
             work.base = base.clone();
             if dir == repo {
                 // Your own checkout: nothing to compare it with but its uncommitted files.
-                work.changes = loomfox_core::git::file_statuses(&dir).unwrap_or_default();
+                read_changes(&dir, &mut work);
                 return work;
             }
             match loomfox_core::review::read(&dir, &base) {
                 Ok(files) => work.files = files,
                 Err(error) => work.error = Some(error),
             }
-            work.changes = loomfox_core::git::file_statuses(&dir).unwrap_or_default();
+            read_changes(&dir, &mut work);
             work.ahead = loomfox_core::git::ahead_of(&dir, &base, "HEAD");
             let task_key = row.as_ref().and_then(|row| row.task.as_ref()).map(|task| task.key.clone());
             if let Some(key) = task_key {
@@ -173,7 +194,17 @@ impl Shell {
         .detach();
     }
 
-    fn take_work(&mut self, path: PathBuf, work: Work, cx: &mut Context<Self>) {
+    fn take_work(&mut self, path: PathBuf, mut work: Work, cx: &mut Context<Self>) {
+        self.right.reading.borrow_mut().remove(&path);
+        // Fresh from when it landed. One forgotten while it ran stays
+        // forgotten, so the next render reads it again.
+        self.right.asked.borrow_mut().entry(path.clone()).and_modify(|at| *at = Instant::now());
+        // A re-read that failed keeps the files read before, marked stale by its error.
+        if work.changes_error.is_some()
+            && let Some(before) = self.right.work.get(&path)
+        {
+            work.changes = before.changes.clone();
+        }
         if let Some(view) = self.right.full.get(&path) {
             view.update(cx, |view, cx| view.set_read(work.base.clone(), work.files.clone(), work.error.clone(), cx));
         }
@@ -475,4 +506,19 @@ mod tests {
         assert_eq!(check_glyph(&outcome(false, false, "")), (Glyph::Failed, "Failed"));
         assert_eq!(check_glyph(&outcome(false, true, "")), (Glyph::Interrupted, "Timed out"));
     }
+
+    /// Source control's uncommitted files: loading, then empty only after a read found none,
+    /// and why when git status failed (the files of an earlier read kept, marked).
+    #[test]
+    fn source_control_says_loading_empty_or_why() {
+        assert_eq!(source_control_state(None), DiffState::Loading);
+        assert_eq!(source_control_state(Some(&Work::default())), DiffState::Empty);
+        let failed = Work { changes_error: Some("not a git repository".into()), ..Work::default() };
+        assert_eq!(source_control_state(Some(&failed)), DiffState::Error("not a git repository".into()));
+        let changed = Work { changes: vec![('M', "src/a.rs".into())], ..Work::default() };
+        assert_eq!(source_control_state(Some(&changed)), DiffState::Changes);
+        let stale = Work { changes_error: Some("index.lock exists".into()), ..changed };
+        assert_eq!(source_control_state(Some(&stale)), DiffState::Stale("index.lock exists".into()));
+    }
+
 }

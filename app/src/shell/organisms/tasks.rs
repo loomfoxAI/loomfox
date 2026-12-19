@@ -10,7 +10,7 @@ use loomfox_core::task::{self, NewTask, TaskError, TaskStatus};
 
 use crate::shell::Shell;
 use crate::tokens::brand;
-use crate::data::{self, CompanyView, TaskRow, WorktreeRow};
+use crate::data::{CompanyView, TaskRow, WorktreeRow};
 use crate::tabs::Tab;
 use crate::shell::organisms::terminal_view::Launch;
 use crate::tokens::theme::Theme;
@@ -351,6 +351,7 @@ impl Shell {
         }
         let spec = form.agent.as_deref().and_then(|id| self.agents.specs.iter().find(|spec| spec.id == id).cloned());
         let root = self.root.clone();
+        let numbers = self.loads.numbers();
         self.tasks.new_task.busy = true;
         self.tasks.new_task.error = None;
         cx.notify();
@@ -358,18 +359,17 @@ impl Shell {
         let job = cx.background_executor().spawn(async move {
             let made = task::create(&project, &new)?;
             let (made, note) = task::start_noting(&project, &made)?;
-            let companies = data::load(root);
-            let git = data::statuses(&companies);
-            Ok::<_, String>((made, note, companies, git))
+            let read = crate::shell::loads::Read::now(&numbers, root);
+            Ok::<_, String>((made, note, read))
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = job.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.tasks.new_task.busy = false;
                 match result {
-                    Ok((made, note, companies, git)) => {
+                    Ok((made, note, read)) => {
                         this.tasks.new_task.open = false;
-                        this.apply(companies, git, cx);
+                        this.show_read(read, cx);
                         let path = this.row_path(&made.dir).unwrap_or(made.dir.clone());
                         let (launch, prompt) = match spec {
                             Some(spec) => (Launch::Agent(spec), Some(task_prompt(&made.title, &made.body))),
@@ -449,22 +449,22 @@ impl Shell {
         let Some((project, row, foxes)) = self.task_parts(&path) else { return };
         let Some(key) = row.task.map(|task| task.key) else { return };
         let root = self.root.clone();
+        let numbers = self.loads.numbers();
         self.tasks.discard.busy = true;
         self.tasks.discard.error = None;
         cx.notify();
         let job = cx.background_executor().spawn(async move {
             let item = task::get(&project, &foxes, &key).map_err(TaskError::Message)?;
             task::discard(&project, &item, force)?;
-            let companies = data::load(root);
-            let git = data::statuses(&companies);
-            Ok::<_, TaskError>((companies, git))
+            let read = crate::shell::loads::Read::now(&numbers, root);
+            Ok::<_, TaskError>(read)
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = job.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.tasks.discard.busy = false;
                 match result {
-                    Ok((companies, git)) => {
+                    Ok(read) => {
                         this.tasks.discard.open = false;
                         // Only now: the programs in the removed folder have nothing left to do.
                         if let Some(set) = this.tab_sets.remove(&path) {
@@ -474,7 +474,7 @@ impl Shell {
                                 }
                             }
                         }
-                        this.apply(companies, git, cx);
+                        this.show_read(read, cx);
                         let first = this.rows().first().map(|row| row.path.clone());
                         this.select_worktree(first, window, cx);
                     },
@@ -505,20 +505,20 @@ impl Shell {
         self.tasks.error = None;
         cx.notify();
         let root = self.root.clone();
+        let numbers = self.loads.numbers();
         let job = cx.background_executor().spawn(async move {
             let (_, pr) = loomfox_core::pr::open(&project, &item)?;
-            let companies = data::load(root);
-            let git = data::statuses(&companies);
-            Ok::<_, String>((pr, companies, git))
+            let read = crate::shell::loads::Read::now(&numbers, root);
+            Ok::<_, String>((pr, read))
         });
         cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ = this.update(cx, |this, cx| {
                 this.tasks.pr_busy = None;
                 match result {
-                    Ok((pr, companies, git)) => {
+                    Ok((pr, read)) => {
                         this.tasks.prs.insert(path.clone(), pr);
-                        this.apply(companies, git, cx);
+                        this.show_read(read, cx);
                     },
                     Err(error) => this.tasks.error = Some(error),
                 }
@@ -539,7 +539,7 @@ impl Shell {
             .unwrap_or(std::time::Duration::from_secs(90));
         cx.spawn(async move |this, cx| {
             loop {
-                let Ok((asks, root)) = this.update(cx, |this, _| {
+                let Ok((asks, root, numbers)) = this.update(cx, |this, _| {
                     let asks: Vec<(PathBuf, loomfox_core::Project, task::Task)> = this
                         .company_view()
                         .map(|company| {
@@ -555,7 +555,7 @@ impl Shell {
                                 .collect()
                         })
                         .unwrap_or_default();
-                    (asks, this.root.clone())
+                    (asks, this.root.clone(), this.loads.numbers())
                 }) else {
                     return;
                 };
@@ -571,19 +571,15 @@ impl Shell {
                                     seen.push((path, pr));
                                 }
                             }
-                            let reload = merged.then(|| {
-                                let companies = data::load(root);
-                                let git = data::statuses(&companies);
-                                (companies, git)
-                            });
+                            let reload = merged.then(|| crate::shell::loads::Read::now(&numbers, root));
                             (seen, reload)
                         })
                         .await;
                     let _ = this.update(cx, |this, cx| {
                         let (seen, reload) = seen;
                         this.tasks.prs.extend(seen);
-                        if let Some((companies, git)) = reload {
-                            this.apply(companies, git, cx);
+                        if let Some(read) = reload {
+                            this.show_read(read, cx);
                         }
                         cx.notify();
                     });
@@ -644,22 +640,22 @@ impl Shell {
         let Some((project, row, foxes)) = self.task_parts(&path) else { return };
         let Some(key) = row.task.map(|task| task.key) else { return };
         let root = self.root.clone();
+        let numbers = self.loads.numbers();
         self.tasks.merge.busy = true;
         self.tasks.merge.error = None;
         cx.notify();
         let job = cx.background_executor().spawn(async move {
             let item = task::get(&project, &foxes, &key).map_err(TaskError::Message)?;
             let done = task::merge(&project, &item, commit_all)?;
-            let companies = data::load(root);
-            let git = data::statuses(&companies);
-            Ok::<_, TaskError>((done, companies, git))
+            let read = crate::shell::loads::Read::now(&numbers, root);
+            Ok::<_, TaskError>((done, read))
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = job.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.tasks.merge.busy = false;
                 match result {
-                    Ok((done, companies, git)) => {
+                    Ok((done, read)) => {
                         this.tasks.merge.open = false;
                         // The task's folder is gone: so are its tabs' programs' working folder.
                         if let Some(set) = this.tab_sets.remove(&path) {
@@ -669,7 +665,7 @@ impl Shell {
                                 }
                             }
                         }
-                        this.apply(companies, git, cx);
+                        this.show_read(read, cx);
                         let path = this.row_path(&done.dir).unwrap_or(done.dir);
                         this.select_worktree(Some(path), window, cx);
                     },
@@ -782,6 +778,7 @@ impl Shell {
             };
         let new = NewProject { name, kind: form.kind, source, lead: None, trust_hooks };
         let root = self.root.clone();
+        let numbers = self.loads.numbers();
         self.tasks.new_project.busy = true;
         self.tasks.new_project.error = None;
         self.tasks.new_project.progress = None;
@@ -791,9 +788,8 @@ impl Shell {
             let made = project::create_project(&company_path, &new, &mut |line| {
                 let _ = sender.send(line.to_string());
             })?;
-            let companies = data::load(root);
-            let git = data::statuses(&companies);
-            Ok::<_, String>((made, companies, git))
+            let read = crate::shell::loads::Read::now(&numbers, root);
+            Ok::<_, String>((made, read))
         });
         // Clone progress: the latest line, a few times a second.
         cx.spawn(async move |this, cx| {
@@ -825,11 +821,11 @@ impl Shell {
             let _ = this.update_in(cx, |this, window, cx| {
                 this.tasks.new_project.busy = false;
                 match result {
-                    Ok((made, companies, git)) => {
+                    Ok((made, read)) => {
                         this.tasks.new_project.open = false;
                         this.projects.forms.empty_open = false;
                         this.projects.clone.cloning = None;
-                        this.apply(companies, git, cx);
+                        this.show_read(read, cx);
                         // Added from a group (or with one picked in Clone from GitHub): it joins it.
                         if let Some(group) = this.projects.add_to_group.take() {
                             let id = made.id.clone();

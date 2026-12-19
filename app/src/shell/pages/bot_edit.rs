@@ -294,7 +294,9 @@ impl Shell {
             },
             Leave::Mode(mode) => self.set_mode(mode, window, cx),
             Leave::Company(ix) => self.select_company(ix, window, cx),
-            Leave::Globe(account) => self.switch_globe(&account, window, cx),
+            Leave::Globe(account) => {
+                let _ = self.switch_globe(&account, window, cx);
+            },
             Leave::Hide => cx.hide(),
             Leave::Quit => cx.quit(),
         }

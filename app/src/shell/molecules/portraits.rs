@@ -424,6 +424,7 @@ impl Shell {
         let portrait = form.picker.portrait();
         let company_path = company.path.clone();
         let root = self.root.clone();
+        let numbers = self.loads.numbers();
         self.profile.busy = true;
         self.profile.error = None;
         cx.notify();
@@ -438,22 +439,21 @@ impl Shell {
             if name_changed {
                 fox::set_name(&company_path, &id, &name)?;
             }
-            let companies = data::load(root);
-            let git = data::statuses(&companies);
-            Ok::<_, String>((written, companies, git))
+            let read = crate::shell::loads::Read::now(&numbers, root);
+            Ok::<_, String>((written, read))
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 this.profile.busy = false;
                 match result {
-                    Ok((written, companies, git)) => {
+                    Ok((written, read)) => {
                         // The same file name may now hold another image.
                         if let Some(path) = written {
                             ImageSource::from(path).remove_asset(cx);
                         }
                         this.profile.open = false;
-                        this.apply(companies, git, cx);
+                        this.show_read(read, cx);
                     },
                     Err(error) => this.profile.error = Some(error),
                 }
