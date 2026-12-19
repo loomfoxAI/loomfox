@@ -76,3 +76,5 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 # Banners with a subtitle, a thread per task, Time Sensitive and buttons (platform/banners.rs).
 objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "UNNotification", "UNNotificationAction", "UNNotificationCategory", "UNNotificationContent", "UNNotificationRequest", "UNNotificationSettings", "UNNotificationTrigger", "UNUserNotificationCenter"] }
 block2 = "0.6"
+# The Browser tab's frame delegate (shell/organisms/browser_frames.rs); the same version wry builds.
+objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-app-kit", "WKFrameInfo", "WKNavigationAction", "WKNavigationDelegate", "WKWebView"] }

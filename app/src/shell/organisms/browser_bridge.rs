@@ -353,6 +353,8 @@ impl Shell {
         // The tab goes to the step's page, wherever it has been since, and its site's pages may
         // come and go (a sign-in form's answer) while you have it.
         let elsewhere = view.read(cx).page_url().as_deref() != Some(step.url.as_str());
+        // You have the tab now: what you do on it isn't held to the bot's rules.
+        view.update(cx, |view, cx| view.set_taken(true, cx));
         if !step.url.is_empty() {
             view.update(cx, |view, cx| {
                 view.pass_host(browser::host_of(&step.url).ok());
@@ -685,6 +687,8 @@ async fn run(request: &Value, window: WindowHandle<Shell>, cx: &mut AsyncApp) ->
                 || step == "back"
                 || (approval.is_some() || always) && browser::approval_opens(&driver.company, driver.id(), &url);
             view.pass_host(if passes { host.clone() } else { None });
+            // The bot's step takes the tab back from you.
+            view.set_taken(false, cx);
             view.take_blocked();
             if step == "open" {
                 view.navigate(url.clone(), window, cx);
@@ -728,6 +732,20 @@ async fn run(request: &Value, window: WindowHandle<Shell>, cx: &mut AsyncApp) ->
         settle(&view, window, cx).await;
     }
     let page = eval(&view, window, READ_JS, cx).await;
+    // The page may have moved since the step was let through (a redirect, a script, or while you
+    // had the tab): its text goes back only if the rules let the bot be where it is now.
+    // Both the address read with the text and where the tab is now must be allowed.
+    let read_at = page.as_ref().and_then(|page| page["url"].as_str()).map(String::from);
+    let now = window.update(cx, |_, _, cx| view.read(cx).page_url()).ok().flatten();
+    let off = [read_at, now].into_iter().flatten().find(|at| {
+        !window.update(cx, |_, _, cx| view.read(cx).may_be_on(at)).unwrap_or(false)
+    });
+    if let Some(off) = off {
+        let site = browser::host_of(&off).ok().filter(|host| !host.is_empty()).unwrap_or_else(|| "another site".into());
+        let why = format!("The page is now on {site}, which the rules don't allow on its own. Open it with `loomfox browser open` to ask.");
+        log(&entry, Outcome::Refused, approval, &why);
+        return reply("refused", why);
+    }
     let blocked = window.update(cx, |_, _, cx| view.read(cx).take_blocked()).ok().flatten();
     let note = blocked
         .map(|blocked| {
