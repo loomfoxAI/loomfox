@@ -194,6 +194,32 @@ pub(in crate::shell) struct Pending {
     pub thread: Option<String>,
     pub text: String,
     pub failed: bool,
+    /// Typed while the post before it was being written: it goes once that one is.
+    pub queued: bool,
+    /// The company it was typed in: it is posted there or nowhere, whatever is shown by then.
+    pub company: std::path::PathBuf,
+}
+
+/// What a post of yours wrote, back on the UI thread: its channel (or your notes), the post,
+/// why anything failed, the bots it reached mid-run, and what is left to wake.
+struct Written {
+    key: String,
+    post: Post,
+    failed: Vec<String>,
+    busy: Vec<String>,
+    wake: Option<Wake>,
+}
+
+/// Who a written post calls, woken after it is shown (see `Shell::wake_for_post`).
+struct Wake {
+    /// The globe folder it was posted in: a switch meanwhile changes nothing.
+    globe: std::path::PathBuf,
+    company: loomfox_core::Company,
+    item: channel::Channel,
+    post: Post,
+    workers: Vec<String>,
+    /// It answered questions to you: they are delivered.
+    replied: bool,
 }
 
 /// A note's skill run, while it goes or after it failed (a finished one is in the notes).
@@ -452,6 +478,24 @@ fn action_chip(id: impl Into<SharedString>, theme: &Theme) -> gpui::Stateful<gpu
         .cursor_pointer()
         .text_color(theme.foreground)
         .hover(|this| this.bg(theme.accent))
+}
+
+/// The arrivals list of a channel's stream (see [`arrive`]).
+fn stream_list(company: &std::path::Path, channel: &str) -> String {
+    format!("ch-{}-{channel}", company.display())
+}
+
+/// The arrivals list of the thread under post `root` in a channel.
+fn thread_list(company: &std::path::Path, channel: &str, root: &str) -> String {
+    format!("ch-thread-{}-{channel}-{root}", company.display())
+}
+
+/// The lists `post` shows in: the stream (a thread's answers show under their post there too),
+/// and its thread when it is in one.
+fn arrival_lists(company: &std::path::Path, channel: &str, post: &Post) -> Vec<String> {
+    let mut lists = vec![stream_list(company, channel)];
+    lists.extend(post.thread.as_deref().map(|root| thread_list(company, channel, root)));
+    lists
 }
 
 /// How a post comes in when it arrives: yours at once, anyone else's rising in.
@@ -750,9 +794,6 @@ impl Shell {
     fn send_channel_post(&mut self, in_thread: bool, window: &mut Window, cx: &mut Context<Self>) {
         let input = if in_thread { self.ch.reply.clone() } else { self.ch.composer.clone() };
         let Some(key) = self.shown_key() else { return };
-        if self.ch.sending {
-            return;
-        }
         // Attached files go into the channel's folder and the post names them, so the page
         // shows them as file chips and bots can open them. The names land in the box first:
         // a post that fails keeps them there to send again.
@@ -1199,7 +1240,22 @@ impl Shell {
         clear: Option<Entity<TextInput>>,
         cx: &mut Context<Self>,
     ) {
-        if text.trim().is_empty() || self.ch.sending {
+        let Some(company) = self.current_company().map(|company| company.path.clone()) else { return };
+        self.post_text_in(company, key, text, thread, clear, cx);
+    }
+
+    /// [`Self::post_text`] in the company whose folder is `company_path`, shown or not. A
+    /// company no longer there gets nothing: the post is marked not sent.
+    fn post_text_in(
+        &mut self,
+        company_path: std::path::PathBuf,
+        key: String,
+        text: String,
+        thread: Option<String>,
+        clear: Option<Entity<TextInput>>,
+        cx: &mut Context<Self>,
+    ) {
+        if text.trim().is_empty() {
             return;
         }
         // A note naming one of your skills runs it; one run at a time. Typed in a channel, it
@@ -1219,15 +1275,36 @@ impl Shell {
             cx.notify();
             return;
         }
-        let Some(company) = self.current_company() else { return };
-        let (company_path, globe) = (company.path.clone(), company.globe.clone());
+        // Typed while your post before it is being written: shown at once, sent after it.
+        if self.ch.sending {
+            if skill.is_none() && key != NOTES && let Some(input) = &clear {
+                self.ch.pending_seq += 1;
+                let in_thread = thread.is_some();
+                self.ch.pending.push(Pending { id: self.ch.pending_seq, channel: key, thread, text, failed: false, queued: true, company: company_path });
+                input.update(cx, |input, cx| input.prefill("", cx));
+                if in_thread { &self.ch.thread_scroll } else { &self.ch.scroll }.yours();
+                cx.notify();
+            }
+            return;
+        }
+        let here = self.current_company().is_some_and(|company| company.path == company_path);
+        let Some(company) = self.companies.iter().find(|company| company.path == company_path) else {
+            if skill.is_none() && key != NOTES && clear.is_some() {
+                self.ch.pending_seq += 1;
+                self.ch.pending.push(Pending { id: self.ch.pending_seq, channel: key, thread, text, failed: true, queued: false, company: company_path });
+                self.ch.notice = Some(t!("ch.folder_gone").to_string());
+                cx.notify();
+            }
+            return;
+        };
+        let globe = company.globe.clone();
         // Your reply in a thread answers the questions to you waiting there (see `ask_box`).
         let asked: Vec<String> = match (&thread, company.channels.iter().find(|item| item.name == key)) {
             (Some(root), Some(item)) => self
                 .ch
                 .data
                 .as_ref()
-                .filter(|data| data.name == key)
+                .filter(|data| here && data.name == key)
                 .map(|data| {
                     data.posts
                         .iter()
@@ -1247,13 +1324,19 @@ impl Shell {
         self.ch.pending_seq += 1;
         let mine = self.ch.pending_seq;
         if shown {
-            self.ch.pending.push(Pending { id: mine, channel: key.clone(), thread: thread.clone(), text: text.clone(), failed: false });
+            self.ch.pending.push(Pending { id: mine, channel: key.clone(), thread: thread.clone(), text: text.clone(), failed: false, queued: false, company: company_path.clone() });
         }
         if shown && let Some(input) = &clear {
             input.update(cx, |input, cx| input.prefill("", cx));
             if in_thread { &self.ch.thread_scroll } else { &self.ch.scroll }.yours();
         }
+        // Drawn now, with this frame: never after the writing below.
+        cx.notify();
+        // First the post is written (quick); the bots it calls are woken after, apart, so the
+        // post is in the channel, and the box sends again, while they start (seconds).
+        let open_path = company_path.clone();
         let job = cx.background_executor().spawn(async move {
+            let company_path = open_path;
             let company = loomfox_core::Company::open(&company_path).ok_or_else(|| t!("ch.folder_gone").to_string())?;
             let live = crate::shell::live_session_files();
             if key == NOTES {
@@ -1266,21 +1349,15 @@ impl Shell {
                         _ => None,
                     })
                     .collect();
-                return Ok::<_, String>((key, posted.post, Vec::new(), failed, Vec::new()));
+                return Ok::<_, String>(Written { key, post: posted.post, failed, busy: Vec::new(), wake: None });
             }
             let item = channel::get(&company_path, &key).ok_or_else(|| t!("ch.channel_gone", name = key).into_owned())?;
             let posted = channel::post(&company, &item, &Sender::You, &text, thread.as_deref(), &live)?;
-            let mut woke = Vec::new();
             let mut failed = Vec::new();
             for id in &asked {
                 if let Err(error) = loomfox_core::orchestrate::reply(&company, &Sender::You, id, text.clone(), &live) {
                     failed.push(error);
                 }
-            }
-            if !asked.is_empty()
-                && let Some(dir) = crate::host::dir()
-            {
-                crate::host::wake::deliver_all(&dir, &company_path, false);
             }
             // Your mention of a bot mid-run went to that run: it reads it between steps.
             let mut busy = Vec::new();
@@ -1295,30 +1372,26 @@ impl Shell {
                     Outcome::Sent(_) => {},
                 }
             }
-            if !wake.is_empty() {
-                let host = || crate::host::shared().ok_or_else(|| t!("ch.no_host").to_string());
-                // Those that can't be woken get the post as mail, and one note in the thread
-                // says why for all of them; it is shown under the composer too.
-                let claude_json = loomfox_core::folder_trust::user_claude_json().unwrap_or_default();
-                let answered = summon::answer_all(host, &globe, &company, &item, &posted.post, &wake, &claude_json);
-                woke.extend(answered.each.into_iter().filter_map(|(worker, woken)| match woken {
-                    Woken::Started(n) => Some((worker, n)),
-                    Woken::Waiting(_) => None,
-                }));
-                failed.extend(answered.notes);
-            }
-            // A post to every bot can fail the same way for each: say it once.
-            let mut seen = std::collections::HashSet::new();
-            failed.retain(|line| seen.insert(line.clone()));
-            Ok((key, posted.post, woke, failed, busy))
+            let wake = (!asked.is_empty() || !wake.is_empty()).then(|| Wake { globe, company, item, post: posted.post.clone(), workers: wake, replied: !asked.is_empty() });
+            Ok(Written { key, post: posted.post, failed, busy, wake })
         });
         cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ = this.update(cx, |this, cx| {
-                this.ch.sending = false;
                 match result {
-                    Ok((key, post, woke, failed, busy)) => {
+                    Ok(Written { key, post, failed, busy, wake }) => {
                         this.ch.pending.retain(|pending| pending.id != mine);
+                        // In the stream as the pending row goes, in the same frame, and still
+                        // (it was there already): the read below brings the rest.
+                        let shown_here = this.current_company().is_some_and(|company| company.path == company_path);
+                        if shown_here && this.ch.data.as_ref().is_some_and(|data| data.name == key) {
+                            for list in arrival_lists(&company_path, &key, &post) {
+                                arrive::settle(&list, &post.id);
+                            }
+                            if let Some(data) = this.ch.data.as_mut().filter(|data| !data.posts.iter().any(|each| each.id == post.id)) {
+                                data.posts.push(post.clone());
+                            }
+                        }
                         let names: Vec<String> = match this.current_company() {
                             Some(company) => busy.iter().map(|id| company.fox_name(id)).collect(),
                             None => busy,
@@ -1327,21 +1400,6 @@ impl Shell {
                         if clear.is_some() {
                             crate::platform::play_sent_sound();
                         }
-                        let thread = post.thread.clone().unwrap_or_else(|| post.id.clone());
-                        for (worker, n) in woke {
-                            this.ch.reading.push(Reading {
-                                channel: key.clone(),
-                                post: post.id.clone(),
-                                thread: thread.clone(),
-                                worker,
-                                n,
-                                since: loomfox_core::time::now_secs(),
-                                talking: false,
-                                session: None,
-                            });
-                            if in_thread { &this.ch.thread_scroll } else { &this.ch.scroll }.yours();
-                        }
-                        this.tick_while_live(cx);
                         let mut notice = (!failed.is_empty()).then(|| failed.join(" "));
                         match (&skill, known) {
                             (Some(_), true) => {
@@ -1359,8 +1417,20 @@ impl Shell {
                             this.open_notes(cx);
                         }
                         this.ch.notice = notice;
+                        // Posts typed meanwhile wait for the bots to be woken, so each wake sees
+                        // the runs the one before started (and none starts twice).
+                        match wake {
+                            Some(wake) => this.wake_for_post(key, in_thread, wake, cx),
+                            None => this.ch.sending = false,
+                        }
                     },
                     Err(error) => {
+                        this.ch.sending = false;
+                        // Those typed after it are not sent ahead of it: each can be retried.
+                        for queued in this.ch.pending.iter_mut().filter(|pending| pending.queued) {
+                            queued.queued = false;
+                            queued.failed = true;
+                        }
                         if let Some(pending) = this.ch.pending.iter_mut().find(|pending| pending.id == mine) {
                             pending.failed = true;
                             // Back in view, should the stream have grown since.
@@ -1370,10 +1440,93 @@ impl Shell {
                     },
                 }
                 this.load_channel(cx);
+                this.send_queued(cx);
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// The bots a post of yours called (`wake`), woken off the UI thread once it is written; the
+    /// questions to you it answered are delivered. Who started shows as reading it.
+    fn wake_for_post(&mut self, key: String, in_thread: bool, wake: Wake, cx: &mut Context<Self>) {
+        let job = cx.background_executor().spawn(async move {
+            let Wake { globe, company, item, post, workers, replied } = wake;
+            if replied && let Some(dir) = crate::host::dir() {
+                crate::host::wake::deliver_all(&dir, &company.path, false);
+            }
+            let mut woke = Vec::new();
+            let mut failed = Vec::new();
+            if !workers.is_empty() {
+                let host = || crate::host::shared().ok_or_else(|| t!("ch.no_host").to_string());
+                // Those that can't be woken get the post as mail, and one note in the thread
+                // says why for all of them; it is shown under the composer too.
+                let claude_json = loomfox_core::folder_trust::user_claude_json().unwrap_or_default();
+                let answered = summon::answer_all(host, &globe, &company, &item, &post, &workers, &claude_json);
+                woke.extend(answered.each.into_iter().filter_map(|(worker, woken)| match woken {
+                    Woken::Started(n) => Some((worker, n)),
+                    Woken::Waiting(_) => None,
+                }));
+                failed.extend(answered.notes);
+            }
+            // A post to every bot can fail the same way for each: say it once.
+            let mut seen = std::collections::HashSet::new();
+            failed.retain(|line| seen.insert(line.clone()));
+            (post, woke, failed)
+        });
+        cx.spawn(async move |this, cx| {
+            let (post, woke, failed) = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.ch.sending = false;
+                let thread = post.thread.clone().unwrap_or_else(|| post.id.clone());
+                for (worker, n) in woke {
+                    this.ch.reading.push(Reading {
+                        channel: key.clone(),
+                        post: post.id.clone(),
+                        thread: thread.clone(),
+                        worker,
+                        n,
+                        since: loomfox_core::time::now_secs(),
+                        talking: false,
+                        session: None,
+                    });
+                    if in_thread { &this.ch.thread_scroll } else { &this.ch.scroll }.yours();
+                }
+                this.tick_while_live(cx);
+                if !failed.is_empty() {
+                    let line = failed.join(" ");
+                    this.ch.notice = Some(match this.ch.notice.take() {
+                        Some(before) => format!("{before} {line}"),
+                        None => line,
+                    });
+                }
+                this.load_channel(cx);
+                this.send_queued(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Your next post typed while one was being written goes now, in its place in the stream.
+    fn send_queued(&mut self, cx: &mut Context<Self>) {
+        if self.ch.sending {
+            return;
+        }
+        let Some(ix) = self.ch.pending.iter().position(|pending| pending.queued) else { return };
+        let pending = self.ch.pending.remove(ix);
+        let input = if pending.thread.is_some() { self.ch.reply.clone() } else { self.ch.composer.clone() };
+        let draft = input.read(cx).text();
+        let before = self.ch.pending.len();
+        self.post_text_in(pending.company, pending.channel, pending.text, pending.thread, Some(input.clone()), cx);
+        if self.ch.pending.len() > before
+            && let Some(sent) = self.ch.pending.pop()
+        {
+            self.ch.pending.insert(ix, sent);
+        }
+        if !draft.is_empty() {
+            input.update(cx, |input, cx| input.prefill(&draft, cx));
+        }
     }
 
     /// You pressed Allow on Loomfox's note asking your OK for bots to work in this channel's own
@@ -2303,7 +2456,7 @@ impl Shell {
         }
         // Your posts on their way, then the bots your mention woke, at the foot of the stream.
         let waking = self.waking_rows(company, name, None, theme, cx);
-        arrive::play_in(&format!("ch-{}-{name}", company.path.display()), &mut body, &posted, !waking.is_empty(), cx);
+        arrive::play_in(&stream_list(&company.path, name), &mut body, &posted, !waking.is_empty(), cx);
         body.extend(self.pending_rows(company, name, None, theme, cx));
         body.extend(waking);
         if self.ch.data.as_ref().is_none_or(|data| data.name != name) {
@@ -3310,7 +3463,7 @@ impl Shell {
         self.ch
             .pending
             .iter()
-            .filter(|pending| pending.channel == channel && pending.thread.as_deref() == thread)
+            .filter(|pending| pending.company == company.path && pending.channel == channel && pending.thread.as_deref() == thread)
             .enumerate()
             .map(|(k, pending)| self.pending_row(company, pending, k, theme, cx))
             .collect()
@@ -3329,7 +3482,9 @@ impl Shell {
         for post in shown {
             post.id.hash(&mut rows);
         }
-        let pending: Vec<&Pending> = self.ch.pending.iter().filter(|pending| pending.channel == channel && pending.thread.as_deref() == thread).collect();
+        let here = self.current_company().map(|company| company.path.clone()).unwrap_or_default();
+        let pending: Vec<&Pending> =
+            self.ch.pending.iter().filter(|pending| pending.company == here && pending.channel == channel && pending.thread.as_deref() == thread).collect();
         for pending in &pending {
             (pending.id, pending.failed).hash(&mut rows);
         }
@@ -3570,7 +3725,8 @@ impl Shell {
                 None => (false, text),
             };
             self.ch.pending_seq += 1;
-            self.ch.pending.push(Pending { id: self.ch.pending_seq, channel, thread: thread.clone(), text: text.to_string(), failed });
+            let company = self.current_company().map(|company| company.path.clone()).unwrap_or_default();
+            self.ch.pending.push(Pending { id: self.ch.pending_seq, channel, thread: thread.clone(), text: text.to_string(), failed, queued: false, company });
         }
         if thread.is_some() { &self.ch.thread_scroll } else { &self.ch.scroll }.yours();
         // A bot on a real run (`id:7`) gets its run's start and live session from the next read.
@@ -3605,7 +3761,7 @@ impl Shell {
         let pending = self.ch.pending.remove(ix);
         let input = if pending.thread.is_some() { self.ch.reply.clone() } else { self.ch.composer.clone() };
         let draft = input.read(cx).text();
-        self.post_text(pending.channel, pending.text, pending.thread, Some(input.clone()), cx);
+        self.post_text_in(pending.company, pending.channel, pending.text, pending.thread, Some(input.clone()), cx);
         if !draft.is_empty() {
             input.update(cx, |input, cx| input.prefill(&draft, cx));
         }
@@ -4232,7 +4388,7 @@ impl Shell {
             rows.push(self.post_row(company, reply, 10_001 + n, false, &owners, None, theme, cx));
         }
         let waking = self.waking_rows(company, &item.name, Some(&first.id), theme, cx);
-        arrive::play_in(&format!("ch-thread-{}-{}-{}", company.path.display(), item.name, first.id), &mut rows, &posted, !waking.is_empty(), cx);
+        arrive::play_in(&thread_list(&company.path, &item.name, &first.id), &mut rows, &posted, !waking.is_empty(), cx);
         rows.extend(self.pending_rows(company, &item.name, Some(&first.id), theme, cx));
         rows.extend(waking);
         rows.extend(self.answer_chips(company, &item.name, &first.id, replies, cx));
@@ -4622,7 +4778,7 @@ impl Shell {
             },
             |ix| act(Box::new(move |this, _, cx| this.remove_attachment(in_thread, ix, cx))),
         );
-        let can_send = !self.ch.sending && (!text.trim().is_empty() || !attached.is_empty());
+        let can_send = !text.trim().is_empty() || !attached.is_empty();
         // The @ and / lists float over the posts, just above the box, as on the board.
         let float = (picker.is_some() || slash.is_some()).then(|| {
             div()
@@ -5160,5 +5316,106 @@ mod tests {
         assert_eq!(finished_words(&Finished::default()), None);
     }
 
+
+    /// Enter in a channel, on the real Shell: your post is in the stream before any of the
+    /// writing (or the waking of bots) has run.
+    mod send {
+        use super::super::*;
+        use gpui::{TestAppContext, VisualTestContext};
+        use std::path::{Path, PathBuf};
+
+        /// A company with the bots Nadia and Reed and a #general with no members (a post there
+        /// goes to both): (dir, root, company).
+        fn root() -> (tempfile::TempDir, PathBuf, PathBuf) {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("loomfox");
+            let company = root.join("globes/demo/companies/opn");
+            std::fs::create_dir_all(&company).unwrap();
+            std::fs::write(root.join("globes/demo/globe.toml"), "name = \"demo\"\n").unwrap();
+            std::fs::write(company.join("company.toml"), "name = \"Opensource\"\nprefix = \"OPN\"\n").unwrap();
+            for (id, name) in [("nadia", "Nadia"), ("reed", "Reed")] {
+                std::fs::create_dir_all(company.join(format!("foxes/{id}/memories"))).unwrap();
+                std::fs::write(company.join(format!("foxes/{id}/fox.toml")), format!("name = \"{name}\"\nrole = \"\"\nreports_to = \"GOD\"\nmodel = \"\"\n")).unwrap();
+            }
+            channel::create(&company, &channel::NewChannel { name: "general".into(), ..Default::default() }).unwrap();
+            (dir, root, company)
+        }
+
+        fn open<'a>(cx: &'a mut TestAppContext, root: &Path) -> (gpui::Entity<Shell>, &'a mut VisualTestContext) {
+            cx.update(crate::tokens::theme::init);
+            let root = root.to_path_buf();
+            let (shell, cx) = cx.add_window_view(move |window, cx| Shell::new(Some(root), "Menlo".into(), window, cx));
+            shell.update_in(cx, |shell, window, cx| {
+                shell.set_mode(crate::shell::COMPANIES_MODE, window, cx);
+                shell.open_channel("general", cx);
+            });
+            cx.run_until_parked();
+            (shell, cx)
+        }
+
+        /// Types `text` in the composer and presses Send, without letting any job run.
+        fn send(shell: &gpui::Entity<Shell>, cx: &mut VisualTestContext, text: &str) {
+            shell.update_in(cx, |shell, window, cx| {
+                shell.ch.composer.update(cx, |input, cx| input.prefill(text, cx));
+                shell.send_channel_post(false, window, cx);
+            });
+        }
+
+        fn pending(shell: &gpui::Entity<Shell>, cx: &mut VisualTestContext) -> Vec<String> {
+            shell.read_with(cx, |shell, _| shell.ch.pending.iter().map(|pending| pending.text.clone()).collect())
+        }
+
+        fn posts(company: &Path) -> Vec<String> {
+            let item = channel::get(company, "general").unwrap();
+            channel::posts(&item).into_iter().filter(|post| post.by == GOD).map(|post| post.text).collect()
+        }
+
+        #[gpui::test]
+        fn your_post_shows_at_once_and_the_box_is_free_for_the_next(cx: &mut TestAppContext) {
+            let (_dir, root, company) = root();
+            let (shell, cx) = open(cx, &root);
+            let drawn = std::rc::Rc::new(std::cell::Cell::new(0));
+            let counter = drawn.clone();
+            cx.update(|_, cx| cx.observe(&shell, move |_, _| counter.set(counter.get() + 1)).detach());
+            send(&shell, cx, "Morning all");
+            // Before any job ran: in the stream, the Shell redrawn, the box empty.
+            assert_eq!(pending(&shell, cx), ["Morning all"]);
+            assert!(drawn.get() > 0, "the Shell is redrawn with it");
+            assert_eq!(shell.read_with(cx, |shell, cx| shell.ch.composer.read(cx).text().to_string()), "");
+            // A second Enter while the first is on its way shows too, and is never lost.
+            send(&shell, cx, "And a second thing");
+            assert_eq!(pending(&shell, cx), ["Morning all", "And a second thing"]);
+            cx.run_until_parked();
+            assert!(pending(&shell, cx).is_empty(), "both landed");
+            assert_eq!(posts(&company), ["Morning all", "And a second thing"], "in the order sent");
+            let shown: Vec<String> =
+                shell.read_with(cx, |shell, _| shell.ch.data.as_ref().unwrap().posts.iter().filter(|post| post.by == GOD).map(|post| post.text.clone()).collect());
+            assert_eq!(shown, ["Morning all", "And a second thing"]);
+        }
+
+        /// A post queued in one company is posted there, even when another company with a
+        /// channel of the same name is shown by the time it goes; never in the one shown.
+        #[gpui::test]
+        fn a_queued_post_goes_to_the_company_it_was_typed_in(cx: &mut TestAppContext) {
+            let (_dir, root, company) = root();
+            let other = root.join("globes/demo/companies/shop");
+            std::fs::create_dir_all(&other).unwrap();
+            std::fs::write(other.join("company.toml"), "name = \"Shop\"\nprefix = \"SHP\"\n").unwrap();
+            channel::create(&other, &channel::NewChannel { name: "general".into(), ..Default::default() }).unwrap();
+            let (shell, cx) = open(cx, &root);
+            send(&shell, cx, "First");
+            send(&shell, cx, "Queued in Opensource");
+            shell.update_in(cx, |shell, window, cx| {
+                let ix = shell.companies.iter().position(|each| each.path == other).unwrap();
+                shell.select_company(ix, window, cx);
+                shell.open_channel("general", cx);
+            });
+            // The other company's #general never shows it on its way.
+            assert!(shell.read_with(cx, |shell, _| shell.ch.pending.iter().all(|pending| pending.company == company)));
+            cx.run_until_parked();
+            assert_eq!(posts(&company), ["First", "Queued in Opensource"]);
+            assert!(posts(&other).is_empty(), "nothing went to the company shown");
+        }
+    }
 }
 

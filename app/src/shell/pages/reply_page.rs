@@ -424,44 +424,65 @@ impl Shell {
         let path = company_view.path.clone();
         // Attached files go into the DM's folder with the bot; the reply tells it where.
         let held = self.rp.files.clone();
-        let saved = match (held.is_empty(), Self::mail_by_id(company_view, id).and_then(|mail| Self::mail_bot(company_view, mail))) {
-            (true, _) => Ok(Vec::new()),
-            (false, Some(fox)) => {
-                let folder = loomfox_core::workflow_chat::files_dir(&path, &fox.id);
-                crate::shell::molecules::attachments::attach_into(&folder, &held).map(|names| names.into_iter().map(|name| folder.join(name)).collect::<Vec<_>>())
-            },
-            (false, None) => Err("Files can only go to a bot.".to_string()),
-        };
-        let saved = match saved {
-            Ok(saved) => saved,
-            Err(error) => {
-                self.co.error = Some(error);
+        let folder = match (held.is_empty(), Self::mail_by_id(company_view, id).and_then(|mail| Self::mail_bot(company_view, mail))) {
+            (true, _) => None,
+            (false, Some(fox)) => Some(loomfox_core::workflow_chat::files_dir(&path, &fox.id)),
+            (false, None) => {
+                self.co.error = Some("Files can only go to a bot.".to_string());
                 cx.notify();
                 return;
             },
         };
-        let result = loomfox_core::Company::open(&path)
-            .ok_or_else(|| "The company is gone.".to_string())
-            .and_then(|company| loomfox_core::decided::reply_from_you(&company, id, &text, &saved, &crate::shell::live_session_files()).map(|reach| (company, reach)));
-        match result {
-            Ok((company, reach)) => {
-                self.co.error = None;
-                self.rp.sent.insert(id.to_string(), SentReply { text, at: loomfox_core::time::now_secs(), reached: None });
-                if let Some((_, input)) = &self.rp.input {
-                    input.update(cx, |input, cx| input.prefill("", cx));
-                }
-                self.rp.files.clear();
-                let id = id.to_string();
-                self.reach_bot(company, reach, cx, move |this, words, _| {
-                    if let Some(sent) = this.rp.sent.get_mut(&id) {
-                        sent.reached = Some(words);
-                    }
-                });
-            },
-            Err(error) => self.co.error = Some(error),
+        // Your reply shows under the message at once, the box empty; it is written (and the
+        // bot reached) off the UI thread.
+        self.co.error = None;
+        self.rp.sent.insert(id.to_string(), SentReply { text: text.clone(), at: loomfox_core::time::now_secs(), reached: None });
+        if let Some((_, input)) = &self.rp.input {
+            input.update(cx, |input, cx| input.prefill("", cx));
         }
-        self.reload(cx);
+        self.rp.files.clear();
         cx.notify();
+        let (mail, said) = (id.to_string(), text.clone());
+        let files = held.clone();
+        let job = cx.background_spawn(async move {
+            let saved = match folder {
+                Some(folder) => crate::shell::molecules::attachments::attach_into(&folder, &files)?.into_iter().map(|name| folder.join(name)).collect(),
+                None => Vec::new(),
+            };
+            let company = loomfox_core::Company::open(&path).ok_or_else(|| "The company is gone.".to_string())?;
+            let reach = loomfox_core::decided::reply_from_you(&company, &mail, &said, &saved, &crate::shell::live_session_files())?;
+            Ok::<_, String>((company, reach))
+        });
+        let id = id.to_string();
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok((company, reach)) => {
+                        let id = id.clone();
+                        this.reach_bot(company, reach, cx, move |this, words, _| {
+                            if let Some(sent) = this.rp.sent.get_mut(&id) {
+                                sent.reached = Some(words);
+                            }
+                        });
+                    },
+                    Err(error) => {
+                        // Not sent: back in the box, to send again.
+                        this.rp.sent.remove(&id);
+                        if let Some((_, input)) = this.rp.input.as_ref().filter(|(at, input)| *at == id && input.read(cx).text().is_empty()) {
+                            input.update(cx, |input, cx| input.prefill(&text, cx));
+                            if this.rp.files.is_empty() {
+                                this.rp.files = held;
+                            }
+                        }
+                        this.co.error = Some(error);
+                    },
+                }
+                this.reload(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Got it, no reply (E): the message is read and leaves Needs you; Next goes on.
@@ -1662,6 +1683,24 @@ mod tests {
             cx.simulate_keystrokes("escape");
             cx.run_until_parked();
             assert_eq!(shell.read_with(cx, |shell, _| shell.rp.home_open.clone()), None, "Esc closes the answered row");
+        }
+
+        /// Send shows your reply under the message, and empties the box, before anything is
+        /// written; the reply is written (and the message leaves Needs you) off the UI thread.
+        #[gpui::test]
+        fn your_reply_shows_before_it_is_written(cx: &mut TestAppContext) {
+            let (_dir, root, company) = home_root();
+            let (shell, cx) = open_row(cx, &root, MESSAGE);
+            type_in(&shell, cx, "One row per reaction is fine.");
+            shell.update(cx, |shell, cx| shell.send_reply(MESSAGE, cx));
+            let sent = shell.read_with(cx, |shell, _| shell.rp.sent.get(MESSAGE).map(|sent| sent.text.clone()));
+            assert_eq!(sent.as_deref(), Some("One row per reaction is fine."), "shown at once");
+            let input = shell.read_with(cx, |shell, _| shell.rp.input.as_ref().map(|(_, input)| input.clone())).unwrap();
+            assert_eq!(input.read_with(cx, |input, _| input.text().to_string()), "");
+            assert!(waiting(&company, "1797260100-m"), "not written yet");
+            cx.run_until_parked();
+            assert!(!waiting(&company, "1797260100-m"), "written");
+            assert!(shell.read_with(cx, |shell, _| shell.rp.sent.contains_key(MESSAGE)));
         }
 
         /// ⇧↵ is a new line, and Return while an IME composes (Korean) belongs to the IME: neither

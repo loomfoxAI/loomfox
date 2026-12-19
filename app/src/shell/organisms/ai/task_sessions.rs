@@ -528,51 +528,58 @@ impl Shell {
             return;
         }
         let Some(project) = company.projects.iter().find(|project| project.id == key.project) else { return };
-        let project = loomfox_core::Project::open(project.path.clone());
-        let company_path = company.path.clone();
-        let task = match loomfox_core::task::get(&project, &company.foxes, &key.task) {
-            Ok(task) => task,
-            Err(error) => {
-                self.co.error = Some(error);
-                cx.notify();
-                return;
-            },
-        };
+        let (project_path, company_path, foxes) = (project.path.clone(), company.path.clone(), company.foxes.clone());
         let held = self.tp.files.clone();
-        let (text, paths) = match crate::shell::pages::task_page::save_attachments(&project, &task, &typed, &held) {
-            Ok(saved) => saved,
-            Err(error) => {
-                self.co.error = Some(error);
-                cx.notify();
-                return;
-            },
-        };
         let pick = loomfox_core::decided::SessionPick { fox: key.fox.clone(), conversation: session.last.conversation.clone(), files: session.files.clone() };
-        let result = loomfox_core::Company::open(&company_path)
-            .ok_or_else(|| "The company is gone.".to_string())
-            .and_then(|company| loomfox_core::decided::session_message(&company, &project, &task, &pick, &text, &paths, &crate::shell::live_session_files()).map(|reach| (company, reach)));
-        match result {
-            Ok((company, reach)) => {
-                self.tp.reply.update(cx, |input, cx| input.prefill("", cx));
-                self.tp.files.clear();
-                self.co.error = None;
-                if reach.fox.is_some() {
-                    // It resumes on the session's own agent, with the model it ran with unless
-                    // another was picked in this box.
-                    let mut pick = self.tp.session_picks.get(&key.slot()).cloned().unwrap_or_default();
-                    if pick.model.is_none() {
-                        pick.model = self.tp.session_ran.clone();
-                    }
-                    let agent = self.agents.spec(&session.agent).cloned();
-                    self.reach_bot_on(company, reach, agent, pick, cx, |_, _, _| {});
-                }
-            },
-            Err(error) => self.co.error = Some(error),
+        // It resumes on the session's own agent, with the model it ran with unless another was
+        // picked in this box.
+        let mut model_pick = self.tp.session_picks.get(&key.slot()).cloned().unwrap_or_default();
+        if model_pick.model.is_none() {
+            model_pick.model = self.tp.session_ran.clone();
         }
-        self.reload(cx);
-        self.load_task_page(cx);
-        self.load_session_data(cx);
+        let agent = self.agents.spec(&session.agent).cloned();
+        // The box is free at once; the message is written, and the session reached, off the UI
+        // thread.
+        self.tp.reply.update(cx, |input, cx| input.prefill("", cx));
+        self.tp.files.clear();
+        self.co.error = None;
         cx.notify();
+        let (files, said) = (held.clone(), typed.clone());
+        let job = cx.background_spawn(async move {
+            let project = loomfox_core::Project::open(project_path);
+            let task = loomfox_core::task::get(&project, &foxes, &key.task)?;
+            let (text, paths) = crate::shell::pages::task_page::save_attachments(&project, &task, &typed, &files)?;
+            let company = loomfox_core::Company::open(&company_path).ok_or_else(|| "The company is gone.".to_string())?;
+            let reach = loomfox_core::decided::session_message(&company, &project, &task, &pick, &text, &paths, &crate::shell::live_session_files())?;
+            Ok::<_, String>((company, reach))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok((company, reach)) => {
+                        if reach.fox.is_some() {
+                            this.reach_bot_on(company, reach, agent, model_pick, cx, |_, _, _| {});
+                        }
+                    },
+                    Err(error) => {
+                        // Not sent: back in the box, to send again.
+                        if this.tp.reply.read(cx).text().is_empty() {
+                            this.tp.reply.update(cx, |input, cx| input.prefill(&said, cx));
+                            if this.tp.files.is_empty() {
+                                this.tp.files = held;
+                            }
+                        }
+                        this.co.error = Some(error);
+                    },
+                }
+                this.reload(cx);
+                this.load_task_page(cx);
+                this.load_session_data(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 }
 
