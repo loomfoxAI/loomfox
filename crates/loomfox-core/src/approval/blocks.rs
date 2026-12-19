@@ -116,50 +116,90 @@ pub fn ask_git(company: &Path, new: &NewGitAsk) -> Result<Option<Approval>, Stri
     .map(Some)
 }
 
-/// Token shapes that are secrets whatever they're next to.
+/// Token shapes that are secrets wherever they stand (a URL, after `=` or `:`): GitHub, GitLab,
+/// OpenAI and Slack. Slack's is `xox` and one more letter (`xoxb-`).
 const TOKEN_PREFIXES: [&str; 8] = ["ghp_", "gho_", "ghu_", "ghs_", "github_pat_", "glpat-", "sk-", "xox"];
 
-/// `said` with what could be a secret blanked: a user name or password in a URL
-/// (`https://me:pass@host` → `https://***@host`), known token shapes (GitHub, GitLab, OpenAI,
-/// Slack) and what follows "Bearer". Git's words go into the company folder.
+fn token_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-')
+}
+
+/// `said` with what could be a secret blanked, over the whole text: a user name or password in
+/// a URL (`https://me:pass@host` → `https://***@host`), known token shapes anywhere, and what
+/// follows "Bearer" or "Basic". Git's words go into the company folder.
 pub fn redact(said: &str) -> String {
+    // A URL's user part: everything after `scheme://` up to its last '@' before '/', '?', '#'
+    // or a space. Quotes, commas and brackets don't end it when an '@' follows.
     let mut out = String::with_capacity(said.len());
-    let mut bearer = false;
-    for word in said.split_inclusive(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '(' | ')' | '<' | '>' | ',')) {
-        let end = word.len() - word.chars().last().filter(|c| c.is_whitespace() || matches!(c, '\'' | '"' | '(' | ')' | '<' | '>' | ',')).map_or(0, char::len_utf8);
-        let (body, sep) = word.split_at(end);
-        if bearer && !body.is_empty() {
-            out.push_str("***");
-            out.push_str(sep);
-            bearer = false;
-            continue;
+    let mut rest = said;
+    while let Some(at) = rest.find("://") {
+        let (head, tail) = rest.split_at(at + 3);
+        out.push_str(head);
+        let end = tail.find(|c: char| matches!(c, '/' | '?' | '#') || c.is_whitespace()).unwrap_or(tail.len());
+        match tail[..end].rfind('@') {
+            Some(user_end) => {
+                out.push_str("***");
+                rest = &tail[user_end..];
+            },
+            None => rest = tail,
         }
-        bearer = body.eq_ignore_ascii_case("bearer") || body.eq_ignore_ascii_case("token");
-        let token = |text: &str| {
-            let text = text.trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
-            TOKEN_PREFIXES.iter().any(|prefix| {
-                text.strip_prefix(prefix).is_some_and(|rest| {
-                    let rest = if *prefix == "xox" { rest.get(2..).unwrap_or_default() } else { rest };
-                    rest.len() >= 8
-                })
-            })
-        };
-        let redacted = if let Some(at) = body.find("://") {
-            let rest = &body[at + 3..];
-            let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-            match rest[..authority_end].rfind('@') {
-                Some(user_end) => format!("{}://***@{}", &body[..at], &rest[user_end + 1..]),
-                None => body.to_string(),
-            }
-        } else if token(body) {
-            "***".to_string()
-        } else {
-            body.to_string()
-        };
-        out.push_str(&redacted);
-        out.push_str(sep);
     }
-    out
+    out.push_str(rest);
+    // Known tokens, at any position after a character that isn't part of a word.
+    let mut text = String::with_capacity(out.len());
+    let mut ix = 0;
+    let bytes = out.as_str();
+    while ix < bytes.len() {
+        let here = &bytes[ix..];
+        let boundary = bytes[..ix].chars().next_back().is_none_or(|c| !c.is_ascii_alphanumeric());
+        let prefix = boundary.then(|| {
+            TOKEN_PREFIXES.iter().find_map(|prefix| {
+                let after = here.strip_prefix(prefix)?;
+                let after = if *prefix == "xox" { after.strip_prefix(|c: char| c.is_ascii_alphabetic())?.strip_prefix('-')? } else { after };
+                let run = after.find(|c: char| !token_char(c)).unwrap_or(after.len());
+                (run >= 8).then(|| here.len() - after.len() + run)
+            })
+        });
+        match prefix.flatten() {
+            Some(len) => {
+                text.push_str("***");
+                ix += len;
+            },
+            None => {
+                let c = here.chars().next().unwrap_or_default();
+                text.push(c);
+                ix += c.len_utf8().max(1);
+            },
+        }
+    }
+    // What follows "Bearer" or "Basic", past any spaces.
+    let mut done = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    loop {
+        let lower = rest.to_ascii_lowercase();
+        let found = ["bearer", "basic"]
+            .iter()
+            .filter_map(|word| {
+                lower.match_indices(word).find(|(at, _)| {
+                    let before = rest[..*at].chars().next_back();
+                    let after = rest[at + word.len()..].chars().next();
+                    before.is_none_or(|c| !c.is_ascii_alphanumeric()) && after.is_some_and(char::is_whitespace)
+                }).map(|(at, _)| (at, word.len()))
+            })
+            .min();
+        let Some((at, len)) = found else { break };
+        let keyword_end = at + len;
+        let spaces = rest[keyword_end..].len() - rest[keyword_end..].trim_start().len();
+        let value_start = keyword_end + spaces;
+        let value_len = rest[value_start..].find(char::is_whitespace).unwrap_or(rest.len() - value_start);
+        done.push_str(&rest[..value_start]);
+        if value_len > 0 {
+            done.push_str("***");
+        }
+        rest = &rest[value_start + value_len..];
+    }
+    done.push_str(rest);
+    done
 }
 
 /// The item with git's latest words as its body.
@@ -322,9 +362,18 @@ mod tests {
     #[test]
     fn secrets_in_gits_words_never_reach_the_company_folder() {
         assert_eq!(redact("fatal: unable to access 'https://me:hunter2@github.com/o/n.git/': 403"), "fatal: unable to access 'https://***@github.com/o/n.git/': 403");
+        // Quotes, commas or brackets inside the user part don't end it; the last '@' does.
+        assert_eq!(redact("https://me:p'a,s(s)@w@github.com/x"), "https://***@github.com/x");
+        assert_eq!(redact("'https://github.com/o/n.git' (x@y)"), "'https://github.com/o/n.git' (x@y)");
+        // Tokens anywhere: alone, in a URL, after '=' or ':'.
         assert_eq!(redact("token ghp_abcdefghijklmnop1234 and glpat-ABCDEFGHIJ12 sk-proj-abcdefghij"), "token *** and *** ***");
+        assert_eq!(redact("https://github.com/o/n?access_token=gho_abcdefghijkl123"), "https://github.com/o/n?access_token=***");
+        assert_eq!(redact("password:github_pat_11ABCDEFGH0123456789 x"), "password:*** x");
+        assert_eq!(redact("xoxb-1234567890-abc xoxp-abcdefghijkl"), "*** ***");
+        assert_eq!(redact("task-1234567890 desk-abcdefghij"), "task-1234567890 desk-abcdefghij", "not inside a word");
+        // What follows Bearer or Basic, past any spaces.
         assert_eq!(redact("Authorization: Bearer eyJhbGciOi.x.y\nnext"), "Authorization: Bearer ***\nnext");
-        assert_eq!(redact("xoxb-1234567890-abc github_pat_11ABCDEFGH0123456789"), "*** ***");
+        assert_eq!(redact("Authorization: Basic   dXNlcjpwYXNz end"), "Authorization: Basic   *** end");
         assert_eq!(redact("fatal: Could not resolve host: github.com"), "fatal: Could not resolve host: github.com");
         // Stored redacted, on filing and on a repeat.
         let (_dir, company) = company();

@@ -146,12 +146,26 @@ fn project_key(project: &Path) -> String {
     project.canonicalize().unwrap_or_else(|_| project.to_path_buf()).to_string_lossy().into_owned()
 }
 
+/// The projects you chose it for. An entry from an older Loomfox that kept the setup itself
+/// (a proxy with its password) is turned into the choice alone, and the file is written again
+/// at once, for you only.
 fn read_setups() -> serde_json::Map<String, serde_json::Value> {
-    crate::git::state_file(SHELL_SETUP_FILE)
+    let mut all = crate::git::state_file(SHELL_SETUP_FILE)
         .and_then(|file| crate::read_regular(&file))
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
         .and_then(|value| value.as_object().cloned())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let mut old = false;
+    for value in all.values_mut() {
+        if !value.is_boolean() {
+            *value = serde_json::Value::Bool(true);
+            old = true;
+        }
+    }
+    if old && let Err(error) = write_setups(all.clone()) {
+        eprintln!("loomfox: couldn't rewrite {SHELL_SETUP_FILE}: {error}");
+    }
+    all
 }
 
 fn write_setups(all: serde_json::Map<String, serde_json::Value>) -> Result<(), String> {
@@ -369,6 +383,32 @@ mod tests {
         assert_eq!(shell_setup_for(&inside.join("repo")), None);
         forget_shell_setup(&project).unwrap();
         assert_eq!(shell_setup_for(&project.join("repo")), None);
+    }
+
+    #[test]
+    fn an_older_file_with_the_proxy_in_it_keeps_only_the_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("projects/forge");
+        std::fs::create_dir_all(project.join("repo")).unwrap();
+        std::fs::write(project.join("project.toml"), "name = \"Forge\"\n").unwrap();
+        SHELL_ENV_HERE.with(|here| *here.borrow_mut() = Some("HTTPS_PROXY=http://proxy.corp:3128\n".into()));
+        let file = crate::git::state_file(SHELL_SETUP_FILE).unwrap();
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let old = serde_json::json!({ project_key(&project): { "proxy": "http://me:secret@proxy.corp:3128" } });
+        std::fs::write(&file, old.to_string()).unwrap();
+        // Read once, for a git call: written again with the choice alone, for you only.
+        assert_eq!(shell_setup_for(&project.join("repo")).unwrap().proxy, "http://proxy.corp:3128");
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(!text.contains("secret"), "{text}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        // And the same through choosing it again.
+        std::fs::write(&file, old.to_string()).unwrap();
+        use_shell_setup(&project).unwrap();
+        assert!(!std::fs::read_to_string(&file).unwrap().contains("secret"));
     }
 
     #[test]

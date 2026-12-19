@@ -515,16 +515,16 @@ fn command_in(dir: Option<&Path>, args: &[&str], hooks: Hooks, drivers: &[String
                 Some(shell) if user.ca_info.is_empty() => shell.ca_file.clone(),
                 _ => user.ca_info.clone(),
             };
-            match shell.as_ref().map(|shell| shell.proxy.as_str()).filter(|proxy| user.proxy.is_empty() && !proxy.is_empty()) {
-                // Your shell's proxy can carry a password: set in git's environment, never its
-                // arguments, which any program can list. Still command scope, over the
-                // repository's own config.
-                Some(proxy) => {
-                    command.env("GIT_CONFIG_COUNT", "1").env("GIT_CONFIG_KEY_0", "http.proxy").env("GIT_CONFIG_VALUE_0", proxy);
-                },
-                None => {
-                    command.arg("-c").arg(format!("http.proxy={}", user.proxy));
-                },
+            let proxy = match &shell {
+                Some(shell) if user.proxy.is_empty() => shell.proxy.as_str(),
+                _ => user.proxy.as_str(),
+            };
+            if proxy.is_empty() {
+                command.args(["-c", "http.proxy="]);
+            } else {
+                // A proxy can carry a password: set in git's environment, never its arguments,
+                // which any program can list. Still command scope, over the repository's own.
+                command.env("GIT_CONFIG_COUNT", "1").env("GIT_CONFIG_KEY_0", "http.proxy").env("GIT_CONFIG_VALUE_0", proxy);
             }
             command.arg("-c").arg(format!("http.sslCAInfo={ca_info}"));
             command.arg("-c").arg(format!("http.sslCAPath={}", user.ca_path));
@@ -1620,6 +1620,16 @@ pub(crate) mod tests {
             command.get_envs().filter_map(|(key, value)| Some((key.to_string_lossy().into_owned(), value?.to_string_lossy().into_owned()))).collect();
         assert_eq!(env.get("GIT_CONFIG_KEY_0").map(String::as_str), Some("http.proxy"));
         assert_eq!(env.get("GIT_CONFIG_VALUE_0").map(String::as_str), Some("http://me:secret@proxy.corp:3128"));
+        // Nor your git's own proxy; no proxy at all is pinned empty in the arguments.
+        let user = UserRemote { helpers: Vec::new(), proxy: "http://you:pw@corp:8080".into(), ca_info: String::new(), ca_path: String::new() };
+        let command = command_in(Some(dir.path()), &["fetch", "origin"], Hooks::Off, &[], Credentials::User(user));
+        let args: Vec<String> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        assert!(!args.iter().any(|arg| arg.contains("pw@corp")), "{args:?}");
+        assert!(command.get_envs().any(|(key, value)| key == "GIT_CONFIG_VALUE_0" && value.is_some_and(|value| value == "http://you:pw@corp:8080")));
+        let user = UserRemote { helpers: Vec::new(), proxy: String::new(), ca_info: String::new(), ca_path: String::new() };
+        let command = command_in(Some(dir.path()), &["fetch", "origin"], Hooks::Off, &[], Credentials::User(user));
+        assert!(command.get_args().any(|arg| arg == "http.proxy="));
+        assert!(!command.get_envs().any(|(key, _)| key == "GIT_CONFIG_COUNT"));
     }
 
     thread_local! {
@@ -1761,10 +1771,19 @@ pub(crate) mod tests {
         )
         .unwrap();
         let args = push_args();
-        for pin in ["http.proxy=http://proxy.corp.example:3128", "http.sslCAInfo=/etc/corp-ca.pem", "http.sslCAPath=/etc/corp-certs", "http.sslVerify=true"] {
+        for pin in ["http.sslCAInfo=/etc/corp-ca.pem", "http.sslCAPath=/etc/corp-certs", "http.sslVerify=true"] {
             assert!(args.iter().any(|arg| arg == pin), "{pin}: {args:?}");
         }
-        assert!(!args.iter().any(|arg| arg == "http.proxy="), "{args:?}");
+        // The proxy (it can carry a password) is pinned in git's environment, not its arguments.
+        assert!(!args.iter().any(|arg| arg.starts_with("http.proxy=")), "{args:?}");
+        let pinned = command_with(
+            Some(&repo),
+            &["push", "--end-of-options", "https://github.com/kitsune/booking.git", "refs/heads/main:refs/heads/main"],
+            Hooks::User,
+            Some(Credentials::User(user_remote())),
+        )
+        .unwrap();
+        assert!(pinned.get_envs().any(|(key, value)| key == "GIT_CONFIG_VALUE_0" && value.is_some_and(|value| value == "http://proxy.corp.example:3128")));
         std::fs::write(&global, settings).unwrap();
 
         // Anything that could send them elsewhere: no destination, so none of the user's helpers.
