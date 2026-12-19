@@ -372,8 +372,14 @@ pub(in crate::shell) struct CompaniesUi {
     pub org_notice: Option<String>,
     /// The org chart card whose ⋯ menu is open, by worker id.
     pub org_menu: Option<String>,
-    /// Remove {name} from the company?: the worker, and Keep its skills and memory.
-    pub org_remove: Option<(String, bool)>,
+    /// The open Fire sheet: who goes, what it has and who takes over.
+    pub fire: Option<crate::shell::organisms::fire_sheet::FireSheet>,
+    /// The last firing, while Undo shows.
+    pub fire_undo: Option<crate::shell::organisms::fire_sheet::FireUndo>,
+    /// Counts firings, so an older one's countdown can't close a newer Undo.
+    pub fire_undo_gen: u64,
+    /// The open Make lead sheet.
+    pub make_lead: Option<crate::shell::organisms::fire_sheet::LeadSheet>,
     /// The bot held over the org chart, and the card it is over (`GOD`: You), while dragging.
     pub org_drag: Option<(String, Option<String>)>,
     /// The last change of manager made on the org chart, while Undo shows.
@@ -638,7 +644,8 @@ impl Shell {
             .child(self.stop_dialog(theme, cx))
             .child(self.changes_dialog(theme, cx))
             .child(self.answer_dialog(theme, cx))
-            .child(self.org_dialogs(theme, cx))
+            .child(self.fire_dialogs(theme, cx))
+            .child(self.fire_toast(theme, cx))
             .child(self.bot_leave_dialog(theme, cx))
             .child(self.profile_dialog(theme, cx))
             .child(self.new_worktree_dialog(theme, cx))
