@@ -137,7 +137,9 @@ impl Shell {
             return;
         }
         for made in acted.made.iter().filter(|made| made.to_start) {
-            self.chat_start(place.clone(), made.clone(), cx);
+            // Just made from this answer: what it says is what you asked for.
+            let shown = (made.title.clone(), made.brief.clone());
+            self.chat_start(place.clone(), made.clone(), shown, cx);
         }
         // Only while you are still in the conversation; Fire and Make lead never open by themselves.
         let shown = matches!(&self.co.page, crate::shell::templates::companies::Page::Direct(open) if *open == place.bot) || self.direct.side.is_some();
@@ -215,16 +217,21 @@ impl Shell {
     }
 
     /// Starts task `made` through the guarded path ([`loomfox_host::decided::start_task`]), off
-    /// the UI thread, after [`check_start`], and keeps how it went in the ledger.
-    pub(in crate::shell) fn chat_start(&mut self, place: Place, made: Made, cx: &mut Context<Self>) {
+    /// the UI thread, after [`check_start`], and keeps how it went in the ledger. `shown` is
+    /// the title and brief the card showed when you pressed (taken on the UI thread, from the
+    /// ledger it was drawn from): the run starts only while the task still says exactly that.
+    /// A press while its start is under way is ignored.
+    pub(in crate::shell) fn chat_start(&mut self, place: Place, made: Made, shown: (String, String), cx: &mut Context<Self>) {
         if self.current_company().is_none_or(|company| company.path != place.company) {
             return;
         }
         let Some(dir) = place.ledger_dir() else { return };
         let Some(id) = made.id.clone() else { return };
+        let key = format!("{}\u{0}{id}", place.company.display());
+        if !self.direct.starting.insert(key.clone()) {
+            return;
+        }
         let job = cx.background_executor().spawn(async move {
-            // What the card showed when you pressed: the live text once it changed, else as made.
-            let shown = Ledger::read(&dir).shown(&made);
             let approved = chat_actions::snapshot(&shown.0, &shown.1);
             let started = (|| {
                 let open = loomfox_core::Company::open(&place.company).ok_or_else(|| t!("chat.gone").into_owned())?;
@@ -238,7 +245,14 @@ impl Shell {
                     Err(Refused::Other(why)) => return Err(why),
                 };
                 // You asked for it: you are who started it; the task's origin stays the bot.
-                let work = loomfox_core::decided::Work { project, task, assignee: made.assignee.clone(), by: Some(loomfox_core::fox::GOD.to_string()), channel: place.channel.clone() };
+                let work = loomfox_core::decided::Work {
+                    project,
+                    task,
+                    assignee: made.assignee.clone(),
+                    by: Some(loomfox_core::fox::GOD.to_string()),
+                    channel: place.channel.clone(),
+                    approved: Some(shown.clone()),
+                };
                 let globe = loomfox_core::worker::globe_of(&open.path).unwrap_or_default();
                 let claude_json = loomfox_core::folder_trust::user_claude_json().unwrap_or_default();
                 let host = || crate::host::shared().ok_or_else(|| t!("co.no_host").into_owned());
@@ -252,7 +266,10 @@ impl Shell {
         });
         cx.spawn(async move |this, cx| {
             let result = job.await;
-            let _ = this.update(cx, |this, cx| this.chat_done(result.err(), cx));
+            let _ = this.update(cx, |this, cx| {
+                this.direct.starting.remove(&key);
+                this.chat_done(result.err(), cx);
+            });
         })
         .detach();
     }
@@ -349,13 +366,14 @@ impl Shell {
                     },
                     // Not started (you didn't ask, or it was refused): Start, unless it waits for another.
                     _ if item.waits_for.is_empty() && !(item.to_start && start.is_none()) => {
-                        let (place, item) = (place.clone(), item.clone());
+                        // What the card shows now is what this press approves.
+                        let (place, item, shown) = (place.clone(), item.clone(), ledger.shown(item));
                         row = row.child(probed(
                             format!("{key}-start-{n}"),
                             Button::new(gpui::SharedString::from(format!("{key}-start-{n}")), t!("chat.start").to_string())
                                 .variant(ButtonVariant::Outline)
                                 .size(ButtonSize::Xs)
-                                .on_click(cx.listener(move |this, _, _, cx| this.chat_start(place.clone(), item.clone(), cx))),
+                                .on_click(cx.listener(move |this, _, _, cx| this.chat_start(place.clone(), item.clone(), shown.clone(), cx))),
                         ));
                     },
                     _ => {},

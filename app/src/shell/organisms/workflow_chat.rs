@@ -86,6 +86,8 @@ pub(in crate::shell) struct DirectUi {
     /// The company the conversation shown belongs to: nothing is drawn or sent while another
     /// company is on screen.
     pub company: std::path::PathBuf,
+    /// Chat-card starts under way (company and task id): another press waits for them.
+    pub starting: std::collections::HashSet<String>,
 }
 
 impl DirectUi {
@@ -142,6 +144,7 @@ impl DirectUi {
             shut: Default::default(),
             left: None,
             company: std::path::PathBuf::new(),
+            starting: Default::default(),
         }
     }
 }

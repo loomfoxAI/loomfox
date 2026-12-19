@@ -41,6 +41,9 @@ pub struct Roster {
     pub bots: Vec<RosterBot>,
     /// Project ids, the usual one first.
     pub projects: Vec<String>,
+    /// Whether `me` is the company's lead ([`crate::channel::pick_lead`]): it turns work it is
+    /// asked for into tasks for the right bots; every other bot does the work itself.
+    pub lead: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -63,7 +66,11 @@ impl Roster {
             .collect();
         let mut projects: Vec<_> = company.projects().into_iter().filter(|project| !project.hidden).collect();
         projects.sort_by(|a, b| a.id.cmp(&b.id));
-        Roster { company: company.name.clone(), me: me.to_string(), bots, projects: projects.into_iter().map(|project| project.id).collect() }
+        let foxes = company.foxes();
+        let leads: Vec<crate::channel::LeadBot> =
+            foxes.iter().map(|fox| crate::channel::LeadBot { id: &fox.id, role: fox.role.as_deref(), reports_to: &fox.reports_to, pending: fox.pending }).collect();
+        let lead = crate::channel::pick_lead(None, &leads) == Some(me);
+        Roster { company: company.name.clone(), me: me.to_string(), bots, projects: projects.into_iter().map(|project| project.id).collect(), lead }
     }
 
     fn bot(&self, id: &str) -> Option<&RosterBot> {
@@ -85,9 +92,21 @@ pub fn section(roster: &Roster) -> String {
         })
         .collect();
     let list = |items: &[String]| if items.is_empty() { "(none)".to_string() } else { items.join(", ") };
+    let role = if roster.lead {
+        format!(
+            "You lead {}. When the user asks for work, break it into tasks for the right bots (yourself included when it \
+             fits) and make them with the block below; they start when the user asks to start them. You may still answer \
+             questions directly.",
+            roster.company
+        )
+    } else {
+        "Do the work yourself and reply with the result. Make tasks only when the user asks for a task or for work by \
+         another bot."
+            .to_string()
+    };
     format!(
-        "You can act from this chat. One-off work becomes tasks: you make them, and they start when the user asks to \
-         start them. A workflow is only for work the user wants repeated on a schedule, or when they ask for one. \
+        "{role}\n\
+         A workflow is only for work the user wants repeated on a schedule, or when they ask for one. \
          To hire, fire or change the lead, you open the page for it and the user confirms there. Never say you can't \
          make a task, hire, fire or change the lead: ask for it with the block below.\n\
          To act, end your answer with one block fenced as ```{FENCE} holding one JSON object with any of these keys:\n\
@@ -302,8 +321,9 @@ pub fn split(text: &str) -> (String, Option<String>) {
 /// Whether your message asks to start the work now, not only to plan it: "start", "begin",
 /// "kick off", "go ahead", "get going", "do it now", "run it".
 pub fn asks_to_start(text: &str) -> bool {
-    // Quoted text and code are someone else's words, not yours.
-    let own = unquoted(text);
+    // Quoted text and code are someone else's words, not yours; quotes that don't balance
+    // can't be read, so they hold.
+    let Some(own) = unquoted(text) else { return false };
     // A question ("should we start?") only asks.
     if own.contains('?') {
         return false;
@@ -328,35 +348,54 @@ pub fn asks_to_start(text: &str) -> bool {
     starts.iter().any(|word| line.contains(&format!(" {word} ")))
 }
 
-/// `text` without what is quoted ("…", “…”, '…' after a space) or in code (`…`, ```…```).
-fn unquoted(text: &str) -> String {
+/// `text` without what is quoted ("…", “…”, '…' and ‘…’ where a word starts) or in code
+/// (`…`), or None when the quotes don't balance. An apostrophe inside a word (don't, don’t,
+/// o‘clock) is kept and never closes a quote.
+fn unquoted(text: &str) -> Option<String> {
+    let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
     let mut close: Option<char> = None;
-    let mut before = ' ';
-    for ch in text.chars() {
+    for (ix, &ch) in chars.iter().enumerate() {
+        let before = ix.checked_sub(1).map(|i| chars[i]);
+        let after = chars.get(ix + 1).copied();
+        let in_word = before.is_some_and(char::is_alphanumeric);
+        let between = in_word && after.is_some_and(char::is_alphanumeric);
         match close {
-            Some(end) if ch == end => close = None,
+            // An apostrophe between two letters doesn't end a single quote.
+            Some(end) if ch == end && !(between && matches!(end, '\'' | '\u{2019}')) => close = None,
             Some(_) => {},
             None => match ch {
                 '"' => close = Some('"'),
                 '`' => close = Some('`'),
                 '\u{201C}' => close = Some('\u{201D}'),
-                // ‘ opens a quote only where a word starts; inside one it is an apostrophe.
-                '\u{2018}' if before.is_whitespace() => close = Some('\u{2019}'),
-                '\'' if before.is_whitespace() => close = Some('\''),
+                '\'' if !in_word => close = Some('\''),
+                '\u{2018}' if !in_word => close = Some('\u{2019}'),
+                // A closing mark with nothing open is a quote we can't read.
+                '\u{201D}' => return None,
+                '\u{2019}' if !in_word => return None,
                 _ => out.push(ch),
             },
         }
-        before = ch;
     }
-    out
+    close.is_none().then_some(out)
 }
 
-/// Whether your message asks for tasks to be made (so the bot's tasks are made at once, not
-/// only proposed): it says "task", or asks to start.
-pub fn asks_for_tasks(text: &str) -> bool {
-    let lower = text.to_lowercase();
-    lower.split(|ch: char| !ch.is_alphanumeric()).any(|word| word == "task" || word == "tasks" || word == "todo" || word == "todos") || asks_to_start(text)
+/// Whether your message asks for tasks: it says so ("make it a task", "track this", "assign
+/// this to Mira", "start a task"), or asks for work by another bot of the roster ("have Theo
+/// do it", "Mira and then Theo"). Asking to start alone doesn't count: "go ahead and fix it"
+/// is work for the bot you asked.
+pub fn asks_for_tasks(text: &str, roster: &Roster) -> bool {
+    let own = unquoted(text).unwrap_or_else(|| text.to_string()).to_lowercase();
+    let words: Vec<&str> = own.split(|ch: char| !ch.is_alphanumeric()).filter(|word| !word.is_empty()).collect();
+    let line = format!(" {} ", words.join(" "));
+    let said = words.iter().any(|word| matches!(*word, "task" | "tasks" | "todo" | "todos" | "assign" | "assigned" | "delegate"))
+        || [" track this ", " track it ", " track that ", " ticket "].iter().any(|phrase| line.contains(phrase));
+    let other = roster
+        .bots
+        .iter()
+        .filter(|bot| bot.id != roster.me)
+        .any(|bot| words.iter().any(|word| *word == bot.id.to_lowercase() || *word == bot.name.to_lowercase()));
+    said || other
 }
 
 /// What became of one task an answer asked for.
@@ -453,15 +492,22 @@ pub fn act(company: &Path, me: &str, json: Option<&str>, asked: &str) -> Option<
         Ok(actions) => actions,
         Err(why) => return Some(Acted { error: Some(why), ..Acted::default() }),
     };
+    let roster = Roster::of(&open, me);
     let mut acted = Acted::default();
     for action in actions {
         match action {
-            Action::Tasks { tasks } if asks_for_tasks(asked) => acted.made = make_tasks(&open, me, &tasks, asks_to_start(asked)),
-            Action::Tasks { tasks } => acted.proposed = tasks,
+            // Asked for tasks (or work by another bot), or the lead asked for work: made.
+            Action::Tasks { tasks } if asks_for_tasks(asked, &roster) || (roster.lead && !asked.contains('?')) => {
+                acted.made = make_tasks(&open, me, &tasks, asks_to_start(asked))
+            },
+            // The lead talking it over: proposed, made when you press Make.
+            Action::Tasks { tasks } if roster.lead => acted.proposed = tasks,
+            // Any other bot does the work itself: nothing to show.
+            Action::Tasks { .. } => {},
             other => acted.opens.push(other),
         }
     }
-    Some(acted)
+    (acted != Acted::default()).then_some(acted)
 }
 
 /// One line of a chat's ledger (`acted.jsonl` beside its messages): tasks made from a proposal
@@ -478,6 +524,9 @@ struct Entry {
     run: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    /// What a run's reply (by `turn`) came to, acted on by the app.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    acted: Option<Acted>,
     /// The task's text as you approved it to start ([`snapshot`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     approved: Option<String>,
@@ -502,6 +551,8 @@ pub struct Ledger {
     pub approved: std::collections::HashMap<String, String>,
     /// A task's live title and brief, when they changed after the card showed them, by id.
     pub live: std::collections::HashMap<String, (String, String)>,
+    /// What each reply a bot's run sent came to, by its turn.
+    pub acted: std::collections::HashMap<String, Acted>,
 }
 
 /// Where a chat's ledger is kept: the app's own state folder (`LOOMFOX_STATE_DIR`), keyed by
@@ -519,7 +570,9 @@ impl Ledger {
         let mut ledger = Ledger::default();
         let text = crate::read_regular(&dir.join("acted.jsonl")).unwrap_or_default();
         for entry in text.lines().filter_map(|line| serde_json::from_str::<Entry>(line).ok()) {
-            if let Some(turn) = entry.turn {
+            if let (Some(turn), Some(acted)) = (&entry.turn, entry.acted) {
+                ledger.acted.insert(turn.clone(), acted);
+            } else if let Some(turn) = entry.turn {
                 ledger.made.insert(turn, entry.made);
             } else if let Some(task) = entry.task {
                 if let Some(live) = entry.live {
@@ -551,6 +604,11 @@ fn record(dir: &Path, entry: &Entry) -> Result<(), String> {
     let mut line = serde_json::to_string(entry).map_err(|error| error.to_string())?;
     line.push('\n');
     crate::fs::append_line(&dir.join("acted.jsonl"), line.as_bytes()).map_err(|error| error.to_string())
+}
+
+/// Keeps what the reply `turn` a bot's run sent came to.
+pub fn record_acted(dir: &Path, turn: &str, acted: &Acted) -> Result<(), String> {
+    record(dir, &Entry { turn: Some(turn.to_string()), acted: Some(acted.clone()), ..Entry::default() })
 }
 
 /// Keeps the tasks made from answer `turn`'s proposal.
@@ -707,6 +765,46 @@ mod tests {
         assert!(section_for(&kitsune.path, "reed").contains("ren (Ren, backend, paused)"));
     }
 
+    /// The lead turns work into tasks; every other bot does the work itself and makes tasks
+    /// only when asked for one, or for work by another bot.
+    #[test]
+    fn the_lead_makes_tasks_and_every_other_bot_does_the_work() {
+        let tmp = tempfile::tempdir().unwrap();
+        let company = company(tmp.path(), "Kitsune Studio", &[("reed", "Reed", "ceo"), ("mira", "Mira", "frontend"), ("theo", "Theo", "design")]);
+        let lead = section_for(&company.path, "reed");
+        let mira = section_for(&company.path, "mira");
+        assert!(lead.contains("break it into tasks for the right bots"), "{lead}");
+        assert!(mira.contains("Do the work yourself and reply with the result. Make tasks only when the user asks for a task or for work by another bot."), "{mira}");
+        assert!(!mira.contains("break it into tasks"), "{mira}");
+        for text in [&lead, &mira] {
+            assert!(!text.contains("One-off work becomes tasks") && !text.contains("no tools"), "{text}");
+        }
+
+        let research = r#"{"tasks": [{"title": "Research onboarding drop-off", "assignee": "mira"}]}"#;
+        // The CEO given "research X": a task, made.
+        let acted = act(&company.path, "reed", Some(research), "research why people drop off in onboarding").unwrap();
+        assert_eq!(acted.made.len(), 1);
+        assert!(!acted.made[0].to_start, "not asked to start");
+        // Mira given the same: she does it herself; a task block is dropped, nothing shown.
+        assert_eq!(act(&company.path, "mira", Some(research), "research why people drop off in onboarding"), None);
+        assert_eq!(act(&company.path, "mira", Some(research), "Find out why the login fails"), None);
+
+        // Asked for a task: made, and started on a plain imperative.
+        let mine = r#"{"tasks": [{"title": "Fix the login", "assignee": "mira", "start": true}]}"#;
+        let acted = act(&company.path, "mira", Some(mine), "Make this a task for Mira and start it").unwrap();
+        assert!(acted.made[0].id.is_some() && acted.made[0].to_start);
+
+        // Work by other bots: two tasks, the second waiting for the first; "after" holds the start.
+        let chain = r#"{"tasks": [{"title": "Lay out the page", "assignee": "mira", "start": true}, {"title": "Sketch it", "assignee": "theo", "waits_for": [0], "start": true}]}"#;
+        let acted = act(&company.path, "mira", Some(chain), "Have Theo sketch it after Mira").unwrap();
+        assert_eq!(acted.made.len(), 2);
+        assert_eq!(acted.made[1].waits_for, vec![acted.made[0].id.clone().unwrap()]);
+        assert!(acted.made.iter().all(|made| !made.to_start), "{:?}", acted.made);
+        let project = &company.projects()[0];
+        let sketch = crate::task::get(project, &[], acted.made[1].id.as_deref().unwrap()).unwrap();
+        assert_eq!((sketch.fox.as_deref(), sketch.deps.clone()), (Some("theo"), vec![acted.made[0].id.clone().unwrap()]));
+    }
+
     #[test]
     fn what_asks_to_start() {
         assert!(asks_to_start("make a task, and start the task"));
@@ -714,8 +812,14 @@ mod tests {
         assert!(!asks_to_start("make a task for Mira"));
         assert!(!asks_to_start("make the tasks but don't start them"));
         assert!(!asks_to_start("startup ideas"));
-        assert!(asks_for_tasks("make a task for Mira"));
-        assert!(!asks_for_tasks("what do you think of the logo?"));
+        let tmp = tempfile::tempdir().unwrap();
+        let roster = Roster::of(&kitsune(tmp.path()), "mira");
+        assert!(asks_for_tasks("make a task for Mira", &roster));
+        assert!(asks_for_tasks("track this", &roster));
+        assert!(asks_for_tasks("have Reed look at it", &roster), "work by another bot");
+        assert!(!asks_for_tasks("what do you think of the logo?", &roster));
+        assert!(!asks_for_tasks("go ahead and fix it", &roster), "work for the bot asked");
+        assert!(!asks_for_tasks("Mira, find out why the build fails", &roster), "naming the bot asked isn't another bot");
         // Plain imperatives start.
         for text in ["make a task for Mira and start it", "Kick it off.", "make 2 tasks and get started"] {
             assert!(asks_to_start(text), "{text}");
@@ -741,13 +845,23 @@ mod tests {
         for text in ["don\u{2019}t start them", "you shouldn\u{2019}t start", "don\u{02BC}t start it", "don\u{FF07}t start it", "don t start it", "won t start yet", "shouldn t start"] {
             assert!(!asks_to_start(text), "{text}");
         }
+        // Curly quotes: ‘ after a letter is an apostrophe; a quote isn't closed by one inside a
+        // word; quotes that don't balance hold.
+        assert!(!asks_to_start("don\u{2018}t start it"));
+        assert!(asks_to_start("start it at nine o\u{2018}clock sharp"));
+        assert!(!asks_to_start("make a task \u{2018}don\u{2019}t start the migration\u{2019}"));
+        assert!(!asks_to_start("make a task 'it's fine to start' for Mira"), "the quote runs past it's");
+        assert!(!asks_to_start("make a task \u{2018}start the migration and start it"), "unbalanced");
+        assert!(!asks_to_start("make \"start it"), "unbalanced");
+        assert!(!asks_to_start("start\u{201D} it"), "a stray closing mark");
+        assert!(unquoted("say 'it's here' now").as_deref() == Some("say  now"));
         // Start words in quotes or code are someone else's.
         for text in ["make a task titled \"start the migration\"", "add a task: run `start.sh`", "make a task called 'kick off the launch'", "a task “start here”"] {
             assert!(!asks_to_start(text), "{text}");
         }
         // The message the user sent while Reed was drafting: drops the draft, makes, starts.
         let said = "make a task, and start the task";
-        assert!(crate::workflow_chat::says_no_workflow(said) && asks_for_tasks(said) && asks_to_start(said));
+        assert!(crate::workflow_chat::says_no_workflow(said) && asks_for_tasks(said, &Roster::of(&kitsune(tmp.path()), "reed")) && asks_to_start(said));
     }
 
     #[test]
@@ -801,6 +915,11 @@ mod tests {
         let ledger = Ledger::read(&dir);
         assert_eq!(ledger.made_for("t1", &acted), &made[..]);
         assert_eq!(ledger.starts.get("KTS-9"), Some(&Ok(4)));
+        let acted = Acted { made: made.clone(), ..Acted::default() };
+        record_acted(&dir, "t2", &acted).unwrap();
+        let ledger = Ledger::read(&dir);
+        assert_eq!(ledger.acted.get("t2"), Some(&acted));
+        assert_eq!(ledger.made_for("t1", &Acted::default()), &made[..], "the proposal's makes stay");
         assert_eq!(ledger.starts.get("KTS-8"), Some(&Err("Mira is paused".to_string())));
         assert_eq!(ledger.approved.get("KTS-9"), Some(&snapshot("Hero", "")));
         assert_ne!(snapshot("Hero", "a"), snapshot("Hero", "b"));

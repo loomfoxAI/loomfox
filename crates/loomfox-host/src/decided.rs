@@ -143,11 +143,18 @@ fn start_work(
     let mut spec = agent(&work.assignee)?;
     let first = summon::trust_line(claude_json, company, &work.project, &work.assignee, &spec)?;
     spec.args.splice(0..0, first);
+    if let Some(why) = work.changed(&work.task) {
+        return Err(why);
+    }
     let task = if work.task.started() && work.task.status == TaskStatus::Doing {
         work.task.clone()
     } else {
         loomfox_core::task::start(&work.project, &work.task)?
     };
+    // What the run is told is what you approved: checked again on the task as it now stands.
+    if let Some(why) = work.changed(&task) {
+        return Err(why);
+    }
     let ask = if task.body.trim().is_empty() { task.title.clone() } else { format!("{}\n\n{}", task.title, task.body.trim()) };
     let host = connect()?;
     summon::start(&host, company, spec, Start {
@@ -382,6 +389,7 @@ mod tests {
             assignee: made.assignee.clone(),
             by: Some(loomfox_core::fox::GOD.into()),
             channel: None,
+            approved: None,
         };
         let n = start_task(|| Ok(host.clone()), &dir.join("claude.json"), &company, &work(&made[0]), |_| Ok(stub())).unwrap();
         let run = dispatch::get(&company, n).unwrap();
@@ -394,6 +402,15 @@ mod tests {
         assert_eq!(refused.unwrap_err(), "Wren is paused · over budget");
         assert_eq!(task::get(&project, &[], paused[0].id.as_deref().unwrap()).unwrap().status, task::TaskStatus::Todo);
         assert_eq!(dispatch::list(&company).len(), 1, "only Theo's run");
+
+        // Approved with other words than the task now has: refused, no run, before the host.
+        let budget = Work { approved: Some(("Budget for Q1".into(), String::new())), ..work(&made[2]) };
+        let changed = start_task(|| panic!("the host isn't asked"), &dir.join("claude.json"), &company, &budget, |_| Ok(stub()));
+        assert!(changed.unwrap_err().contains("changed after you approved it"));
+        // Approved with what it says: it starts.
+        let same = Work { approved: Some(("Budget".into(), String::new())), ..work(&made[2]) };
+        assert!(start_task(|| Ok(host.clone()), &dir.join("claude.json"), &company, &same, |_| Ok(stub())).is_ok());
+        assert_eq!(dispatch::list(&company).len(), 2);
     }
 
     #[cfg(unix)]
