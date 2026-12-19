@@ -48,6 +48,8 @@ pub struct Banner {
 enum Command {
     Post(Banner),
     Dismiss(String),
+    /// You pressed Turn on: macOS's prompt, now.
+    Ask,
 }
 
 const NOT_ASKED: u8 = 0;
@@ -58,6 +60,8 @@ const UNAVAILABLE: u8 = 3;
 const UNKNOWN: u8 = 4;
 
 static STATUS: AtomicU8 = AtomicU8::new(UNKNOWN);
+/// macOS's prompt is up, waiting on you.
+static ASKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static WORKER: OnceLock<Option<Mutex<mpsc::Sender<Command>>>> = OnceLock::new();
 
 /// What macOS said about Loomfox's notifications, as last read.
@@ -69,6 +73,22 @@ pub fn permission() -> Permission {
         UNAVAILABLE => Permission::Unavailable,
         _ => Permission::NotAsked,
     }
+}
+
+/// Asks macOS for permission now (its prompt shows once). Only from your press of Turn on,
+/// never at launch.
+pub fn ask() {
+    // No bundle (a dev build): nothing to ask, and nothing waits.
+    if worker().is_none() {
+        return;
+    }
+    ASKING.store(true, Ordering::Relaxed);
+    send(Command::Ask);
+}
+
+/// macOS's prompt is up ("Waiting for macOS…").
+pub fn asking() -> bool {
+    ASKING.load(Ordering::Relaxed)
 }
 
 pub fn post(banner: Banner) {
@@ -103,6 +123,12 @@ fn worker() -> Option<&'static Mutex<mpsc::Sender<Command>>> {
                     autoreleasepool(|_| match command {
                         Command::Post(banner) => center.post(banner),
                         Command::Dismiss(tag) => center.dismiss(&tag),
+                        Command::Ask => {
+                            if STATUS.load(Ordering::Relaxed) == NOT_ASKED {
+                                center.ask();
+                            }
+                            ASKING.store(false, Ordering::Relaxed);
+                        },
                     });
                 }
             });

@@ -98,6 +98,45 @@ pub fn banner_permission() -> crate::notify::Permission {
     crate::notify::Permission::Unavailable
 }
 
+/// You pressed Turn on: macOS's notification prompt, now (never at launch).
+pub fn ask_banner_permission() {
+    #[cfg(target_os = "macos")]
+    banners::ask();
+}
+
+/// macOS's notification prompt is up.
+pub fn asking_banner_permission() -> bool {
+    #[cfg(feature = "screenshot")]
+    if std::env::var_os("LOOMFOX_SCREENSHOT_ASKING").is_some() {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    return banners::asking();
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
+/// What macOS's Privacy & Security lets Loomfox do: Accessibility and Screen Recording. None
+/// where there is no such setting (not macOS).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Privacy {
+    pub accessibility: Option<bool>,
+    pub screen_recording: Option<bool>,
+}
+
+/// Reads [`Privacy`] without asking: neither check shows a prompt.
+pub fn privacy() -> Privacy {
+    #[cfg(feature = "screenshot")]
+    if let Some(value) = std::env::var_os("LOOMFOX_SCREENSHOT_PRIVACY") {
+        let value = value.to_string_lossy().into_owned();
+        return Privacy { accessibility: Some(value.contains("ax")), screen_recording: Some(value.contains("screen")) };
+    }
+    #[cfg(target_os = "macos")]
+    return Privacy { accessibility: Some(macos::accessibility_trusted()), screen_recording: Some(macos::screen_recording_allowed()) };
+    #[cfg(not(target_os = "macos"))]
+    Privacy::default()
+}
+
 /// A plain banner: `title` and `body`. `ask`: macOS's permission prompt may show for it (only
 /// what needs you, and Settings' test, ask).
 pub fn notify(tag: &str, title: &str, body: &str, ask: bool) {
