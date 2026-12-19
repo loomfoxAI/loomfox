@@ -2301,6 +2301,8 @@ impl Render for Shell {
                         .when_some(chip, |footer, chip| footer.child(chip)),
                 )
             })
+            // Hire opens over whatever page you're on.
+            .when_some(self.hire_onboard(&theme, cx), |this, hire| this.child(hire))
             .children(dialogs)
             .map(|this| match self.update_card(&theme, cx) {
                 Some(card) => this.child(card),

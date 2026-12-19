@@ -238,9 +238,6 @@ impl Shell {
         self.new_fox.open = false;
         self.hire.run += 1;
         self.hire.busy = None;
-        if let Some(mode) = self.hire.back.take() {
-            self.mode = mode;
-        }
         self.agent_settings.open = false;
         self.projects.settings_project = None;
         self.refocus = true;
@@ -319,7 +316,6 @@ impl Shell {
                 theme,
             ),
         };
-        let onboard = (section == SettingsSection::Hire).then(|| self.hire_onboard(theme, cx)).flatten();
         div()
             .id("settings-page")
             .relative()
@@ -330,7 +326,6 @@ impl Shell {
                 match (event.keystroke.key.as_str(), event.keystroke.modifiers.platform) {
                     ("escape", false) if this.globe_settings.renaming.is_some() => this.cancel_globe_rename(cx),
                     ("escape", false) => this.close_settings(cx),
-                    ("enter", true) if this.settings_section() == SettingsSection::Hire => this.onboard_hire(window, cx),
                     ("f", true) => {
                         let handle = gpui::Focusable::focus_handle(this.projects.settings_search.read(cx), cx);
                         window.focus(&handle, cx);
@@ -364,7 +359,6 @@ impl Shell {
                     )
 
             )
-            .children(onboard)
             .into_any_element()
     }
 

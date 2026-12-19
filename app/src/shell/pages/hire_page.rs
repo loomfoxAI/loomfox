@@ -17,7 +17,6 @@ use loomfox_core::worker::{self, ASK_BEFORE};
 
 use crate::shell::Shell;
 use crate::shell::pages::onboarding::probed;
-use crate::shell::pages::settings_page::SettingsSection;
 use crate::shell::organisms::worker_settings::{
     agent_choice, field, field_row, initials_tile, model_typed, models, pill_chip, section, select_trigger, suggested, tag, text_row,
 };
@@ -69,8 +68,6 @@ pub(in crate::shell) struct HireUi {
     pub error: Option<String>,
     /// The next name "Suggest" tries.
     pub next_name: usize,
-    /// The mode the page was opened from (Settings lives in Code), returned to on close.
-    pub back: Option<usize>,
     /// The template the form was filled from, by id.
     pub template: Option<String>,
     /// Its preset skills to link (all of them unless turned off).
@@ -116,7 +113,6 @@ impl HireUi {
             busy: None,
             error: None,
             next_name: 0,
-            back: None,
             template: None,
             presets: BTreeSet::new(),
             onboard: super::hire_onboard::OnboardUi::new(cx),
@@ -193,10 +189,7 @@ impl Shell {
         for input in [&hire.brief, &hire.instructions, &hire.soul, &hire.monthly, &hire.per_task, &hire.model_text] {
             input.update(cx, |input, cx| input.set_text("", window, cx));
         }
-        if !self.agent_settings.open {
-            self.hire.back = Some(self.mode);
-        }
-        self.open_settings_section(SettingsSection::Hire, window, cx);
+        // Hire opens over the page you're on and closes back to it.
         self.new_fox.open = true;
         // Every hire is the two steps: a goal, then a face. With no templates the list is
         // Start from scratch alone.
