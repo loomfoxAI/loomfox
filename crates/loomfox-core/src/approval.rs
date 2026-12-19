@@ -276,10 +276,14 @@ pub struct AccessRequest {
     /// item asks for the folder, not one per bot.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub also: Vec<Waiter>,
+    /// A command request's folder, where its agent runs it: only from its record
+    /// ([`command::shown`]), never written to the company folder.
+    #[serde(default, skip)]
+    pub cwd: String,
     /// A command request's tool, as its agent names it: "Bash", "WebFetch".
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub tool: String,
-    /// A command request's [`command::target_hash`] of `target`: in the company folder only as
+    /// A command request's [`command::call_hash`]: in the company folder only as
     /// filed; the screens take it from the request's record ([`command::shown`]).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub hash: String,

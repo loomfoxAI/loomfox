@@ -135,7 +135,7 @@ pub fn bridge_permission(session: &Path, payload: &Value, wait: Duration, poll: 
     let view = loomfox_core::Company::open(&company)?;
     let name = view.foxes().into_iter().find(|bot| bot.id == fox).map(|bot| bot.name).unwrap_or_else(|| fox.clone());
     let project = view.projects().into_iter().find(|project| project.id == run.project);
-    let hash = command::target_hash(&target);
+    let hash = command::call_hash(tool, &cwd, &target);
     let place = match (&run.channel, &project) {
         (_, Some(project)) => project.name.clone(),
         (Some(channel), None) => format!("#{channel}"),

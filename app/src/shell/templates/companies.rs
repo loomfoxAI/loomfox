@@ -1571,20 +1571,29 @@ impl Shell {
             cx.notify();
             return false;
         }
+        // Routed by what was shown, not by what is on disk now, which the agent can swap.
+        let displayed = self.companies.iter().find(|view| view.path == company).and_then(|view| view.home.approvals.iter().find(|item| item.n == n).cloned());
+        let on_disk = loomfox_core::approval::get(&company, &n.to_string()).ok();
+        let route = decide_route(displayed.as_ref(), on_disk.as_ref(), loomfox_core::approval::command::record(&company, n).is_some());
+        if route == DecideRoute::Refuse {
+            self.co.error = Some(t!("needs.changed_since_shown").into_owned());
+            self.reload(cx);
+            cx.notify();
+            return false;
+        }
         // A command a bot's agent asks to run: its hook waits on this answer and hands it over.
         // Allow is Allow once, for the call as it was shown (its hash); anything else denies.
-        if let Ok(item) = loomfox_core::approval::get(&company, &n.to_string())
-            && loomfox_core::approval::command::is_command(&item)
-        {
+        // answer_command refuses if what is on disk is no longer a command request.
+        if route == DecideRoute::Command {
             use loomfox_core::approval::CommandAnswer;
             let _ = note;
             // What the screens showed: the item as loaded, from the request's own record.
-            let shown = self
-                .companies
-                .iter()
-                .find(|view| view.path == company)
-                .and_then(|view| view.home.approvals.iter().find(|item| item.n == n).cloned())
-                .unwrap_or_else(|| loomfox_core::approval::command::shown(&company, item));
+            let Some(shown) = displayed.or_else(|| on_disk.map(|item| loomfox_core::approval::command::shown(&company, item))) else {
+                self.co.error = Some(t!("needs.changed_since_shown").into_owned());
+                self.reload(cx);
+                cx.notify();
+                return false;
+            };
             // A command that a row shows only the start of is allowed on its page, read whole.
             if status == Status::Approved && command_to_read(&shown) && !self.co.nyd.deciding_here {
                 self.co.error = Some(t!("needs.read_first_why").into_owned());
@@ -2036,6 +2045,32 @@ pub(in crate::shell) enum NeedAction {
     ReadFirst(u32),
 }
 
+/// Where a press on approval `n` goes, by what the screens showed (`displayed`) rather than what
+/// is on disk now (`on_disk`), which the agent can swap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::shell) enum DecideRoute {
+    /// To `answer_command`: a command request was shown, or Loomfox holds a record for `n`.
+    Command,
+    /// To the decision for its kind.
+    Other,
+    /// What is on disk isn't what was shown: refused.
+    Refuse,
+}
+
+pub(in crate::shell) fn decide_route(displayed: Option<&Approval>, on_disk: Option<&Approval>, has_record: bool) -> DecideRoute {
+    use loomfox_core::approval::command::is_command;
+    if displayed.is_some_and(is_command) || has_record || (displayed.is_none() && on_disk.is_some_and(is_command)) {
+        return DecideRoute::Command;
+    }
+    match (displayed, on_disk) {
+        (Some(shown), Some(disk)) => {
+            let access = |item: &Approval| item.access.as_ref().map(|ask| (ask.kind, ask.target.clone()));
+            if shown.kind != disk.kind || access(shown) != access(disk) { DecideRoute::Refuse } else { DecideRoute::Other }
+        },
+        _ => DecideRoute::Other,
+    }
+}
+
 /// A command request a row can't show whole (several lines, or long): read on its page first.
 /// One Loomfox can't check (no record of its call) opens too: there it can only be denied.
 pub(in crate::shell) fn command_to_read(item: &loomfox_core::approval::Approval) -> bool {
@@ -2317,6 +2352,40 @@ fn allowed_line(bots: &[String], folder: &str, answering: bool) -> String {
 mod tests {
     use crate::data::{CompanyView, FoxView};
     use super::{Page, allowed_line, folder_scope, folder_words};
+
+    #[test]
+    fn a_press_goes_where_what_was_shown_says() {
+        use super::{DecideRoute, decide_route};
+        use loomfox_core::approval::command::{NewCommandAsk, ask_command, shown};
+        let dir = tempfile::tempdir().unwrap();
+        loomfox_core::git::use_trust_file_on_this_thread(dir.path().join("state/trusted-repos.toml"));
+        let company = dir.path().join("co");
+        std::fs::create_dir_all(company.join("projects")).unwrap();
+        std::fs::write(company.join("company.toml"), "name = \"Co\"\n").unwrap();
+        let new = NewCommandAsk { fox: "nadia".into(), name: "Nadia".into(), tool: "Bash".into(), target: "git push".into(), session: Some("/s".into()), wait_secs: 60, ..Default::default() };
+        let command = shown(&company, ask_command(&company, &new).unwrap());
+        let folder = loomfox_core::approval::create(&company, &loomfox_core::approval::NewApproval {
+            kind: loomfox_core::approval::Kind::Access,
+            title: "Folder".into(),
+            requested_by: "nadia".into(),
+            access: Some(loomfox_core::approval::AccessRequest { kind: loomfox_core::approval::AccessKind::FolderTrust, fox: "nadia".into(), target: "/work/forge".into(), ..Default::default() }),
+            ..Default::default()
+        })
+        .unwrap();
+        // A command was shown; the agent swapped the file for a folder request: still a command.
+        assert_eq!(decide_route(Some(&command), Some(&folder), false), DecideRoute::Command);
+        // Loomfox holds a record for the number: a command, whatever was shown.
+        assert_eq!(decide_route(Some(&folder), Some(&folder), true), DecideRoute::Command);
+        // A folder was shown and is still the same folder: its own decision.
+        assert_eq!(decide_route(Some(&folder), Some(&folder), false), DecideRoute::Other);
+        // A folder was shown, but now the file asks for another folder: refused.
+        let mut swapped = folder.clone();
+        swapped.access.as_mut().unwrap().target = "/Users/me".into();
+        assert_eq!(decide_route(Some(&folder), Some(&swapped), false), DecideRoute::Refuse);
+        let mut other_kind = folder.clone();
+        other_kind.kind = loomfox_core::approval::Kind::Decision;
+        assert_eq!(decide_route(Some(&folder), Some(&other_kind), false), DecideRoute::Refuse);
+    }
 
     #[test]
     fn a_command_a_row_cant_show_whole_opens_for_review_first() {
