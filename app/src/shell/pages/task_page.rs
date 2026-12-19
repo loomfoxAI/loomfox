@@ -535,14 +535,20 @@ fn start_refusal(task: &Task, shown: &(String, String), fox: &str) -> Option<Str
     ((task.title.trim(), task.body.trim()) != (shown.0.trim(), shown.1.trim())).then(|| t!("chat.changed").into_owned())
 }
 
-/// How a task-chat message reached its bot, in one line: what happened, or exactly why nothing
-/// started and what to do.
+/// The key a task's own chat box is kept under while another task is shown (its sessions' boxes
+/// are kept by [`SessionKey::slot`](crate::shell::organisms::ai::task_sessions::SessionKey::slot)).
+fn main_draft(project: &str, key: &str) -> String {
+    format!("{project}/{key}")
+}
+
 /// Whether the line under the chat about a start or a message ([`task_reached_words`]) is over:
 /// the task moved on from `was` to review, done or discarded.
 pub(in crate::shell) fn stale_notice(was: Option<TaskStatus>, now: TaskStatus) -> bool {
     was.is_some_and(|was| was != now) && matches!(now, TaskStatus::Review | TaskStatus::Done | TaskStatus::Discarded)
 }
 
+/// How a task-chat message reached its bot, in one line: what happened, or exactly why nothing
+/// started and what to do.
 fn task_reached_words(name: &str, reached: &crate::host::decided::Reached) -> String {
     use crate::host::decided::Reached;
     match reached {
@@ -882,11 +888,18 @@ impl Shell {
         // The task on screen opened again while you type in it (its reply box, an add row):
         // the keys stay there, never on the page, whose single-key shortcuts would take them.
         let typing_here = same && self.co.page == Page::Task && !self.tp.focus.is_focused(window) && self.tp.focus.contains_focused(window, cx);
-        self.tp.target = Some((project.to_string(), key.to_string()));
+        let was = self.tp.target.replace((project.to_string(), key.to_string()));
         if !same {
             // Another task opens on its assignee's chat; the session's draft stays with it.
             if self.tp.session.is_some() {
                 self.open_task_session(None, window, cx);
+            }
+            // Each task keeps its own draft: what you typed on one never shows on the next.
+            let (input, files) = self.tp.drafts.remove(&main_draft(project, key)).unwrap_or_else(|| (crate::shell::organisms::ai::task_sessions::new_reply_box(cx), Vec::new()));
+            let old_input = std::mem::replace(&mut self.tp.reply, input);
+            let old_files = std::mem::replace(&mut self.tp.files, files);
+            if let Some((old_project, old_key)) = was {
+                self.tp.drafts.insert(main_draft(&old_project, &old_key), (old_input, old_files));
             }
             self.tp.data = None;
             self.tp.tab = TaskTab::Chat;
@@ -899,7 +912,12 @@ impl Shell {
         }
         self.co.page = Page::Task;
         self.co.error = None;
-        if !typing_here {
+        if !same {
+            // A task opens on its chat with the box taking the keys: what you type goes there,
+            // never to the page's single-key shortcuts (S, ]), which wait for a click on the page.
+            let handle = self.tp.reply.read(cx).focus_handle(cx);
+            window.focus(&handle, cx);
+        } else if !typing_here {
             window.focus(&self.tp.focus, cx);
         }
         self.load_task_page(cx);
@@ -4498,14 +4516,42 @@ mod tests {
             assert_eq!(reply_text(&shell, cx), "Do it now");
         }
 
-        /// With the page itself focused (nothing typed in), S still opens Add sub-task.
+        /// With the page itself focused (a click on it, nothing typed in), S still opens Add
+        /// sub-task.
         #[gpui::test]
         fn s_on_the_page_opens_add_subtask(cx: &mut TestAppContext) {
             let (_dir, root, _project, made) = root();
             let (shell, cx) = open(cx, &root, &made.key);
+            shell.update_in(cx, |shell, window, cx| window.focus(&shell.tp.focus, cx));
             cx.simulate_keystrokes("s");
             cx.run_until_parked();
             assert!(shell.read_with(cx, |shell, _| shell.tp.subs.add.is_some()));
+        }
+
+        /// The bugs: "ss" typed on CLC-4 showed up on CLC-5, and the first "s" typed on a task
+        /// just opened opened Add sub-task. Each task keeps its own draft, and a task opens with
+        /// its box taking the keys.
+        #[gpui::test]
+        fn each_task_keeps_its_draft_and_opens_with_the_box_focused(cx: &mut TestAppContext) {
+            let (_dir, root, project, made) = root();
+            let other = task::create(&project, &NewTask { title: "Check the dates".into(), ..NewTask::default() }).unwrap();
+            let (shell, cx) = open(cx, &root, &made.key);
+            cx.simulate_input("ss");
+            cx.run_until_parked();
+            assert_eq!(reply_text(&shell, cx), "ss");
+            assert!(shell.read_with(cx, |shell, _| shell.tp.subs.add.is_none()), "no Add sub-task row");
+            let key = other.key.clone();
+            shell.update_in(cx, |shell, window, cx| shell.open_task_page("forge", &key, window, cx));
+            cx.run_until_parked();
+            assert_eq!(reply_text(&shell, cx), "", "another task's draft never shows");
+            cx.simulate_input("s");
+            cx.run_until_parked();
+            assert_eq!(reply_text(&shell, cx), "s");
+            assert!(shell.read_with(cx, |shell, _| shell.tp.subs.add.is_none()), "no Add sub-task row");
+            let key = made.key.clone();
+            shell.update_in(cx, |shell, window, cx| shell.open_task_page("forge", &key, window, cx));
+            cx.run_until_parked();
+            assert_eq!(reply_text(&shell, cx), "ss", "its own draft is back");
         }
 
         /// A To do task's page has Start once a hired bot has the task; nobody's, or once it

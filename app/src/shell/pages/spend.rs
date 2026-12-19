@@ -325,7 +325,7 @@ impl Shell {
         let read = cx.background_spawn({
             let path = path.clone();
             let month = month.clone();
-            async move { usage::month_report(&path, &month, &usage::sessions(&path)) }
+            async move { usage::month_report(&path, &month, &usage::spend_sessions(&path)) }
         });
         cx.spawn(async move |this, cx| {
             let report = read.await;
