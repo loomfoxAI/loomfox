@@ -512,7 +512,7 @@ impl Shell {
                                         .rounded_full()
                                         .full_width()
                                         .height(px(40.0))
-                                        .on_click(cx.listener(move |this, _, _, cx| this.merge_as_read(merge_path.clone(), cx))),
+                                        .on_click(cx.listener(move |this, _, window, cx| this.open_merge(merge_path.clone(), window, cx))),
                                 ),
                             )
                         }),
