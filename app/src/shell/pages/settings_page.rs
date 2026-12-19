@@ -146,8 +146,8 @@ impl Shell {
             | SettingsSection::Hire
             | SettingsSection::Connectors
             | SettingsSection::Library
-            | SettingsSection::Access
             | SettingsSection::Notifications => {},
+            SettingsSection::Access => self.check_access(cx),
         }
         cx.notify();
     }
@@ -312,8 +312,8 @@ impl Shell {
             ),
             SettingsSection::Access => self.page_frame(
                 "Access",
-                Some("What you let bots do in this company's folders without asking again.".into()),
-                self.access_page(theme, cx),
+                Some("Everything bots need from you, and what you let them do without asking again.".into()),
+                div().flex().flex_col().gap(px(28.0)).child(self.access_checkup(theme, cx)).child(self.access_page(theme, cx)).into_any_element(),
                 theme,
             ),
             SettingsSection::Library => self.page_frame(

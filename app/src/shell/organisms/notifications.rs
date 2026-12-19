@@ -557,10 +557,14 @@ impl Shell {
             .children(companies);
         // macOS's permission.
         let permission = crate::platform::banner_permission();
+        let asking = crate::platform::asking_banner_permission();
+        // Not asked yet: the reason first, then Turn on asks macOS (never at launch).
+        let turn_on = permission == Permission::NotAsked && !asking;
         let (bold, rest, open) = match permission {
+            _ if asking => ("Waiting for macOS…", "Answer macOS's prompt to turn banners on.", false),
             Permission::Allowed => ("macOS permission is on.", "Banners use the alert style for Needs you and Failures.", true),
             Permission::Denied => ("macOS permission is off.", "Loomfox can't show banners until you turn it on.", true),
-            Permission::NotAsked => ("macOS hasn't been asked yet.", "Loomfox asks the first time a bot needs you.", false),
+            Permission::NotAsked => ("Banners are off for now.", "With them on, a bot that needs you reaches you even when Loomfox is in the background. macOS asks once.", false),
             Permission::Unavailable => ("macOS banners need the installed app.", "Toasts and the bell still work here.", false),
         };
         let permission_card = div()
@@ -595,8 +599,22 @@ impl Shell {
                     .gap_x(px(5.0))
                     .text_sm()
                     .text_color(theme.muted_foreground)
+                    .min_w_0()
                     .child(div().font_weight(FontWeight::SEMIBOLD).text_color(theme.foreground).child(bold))
-                    .child(rest)
+                    // A long reason wraps inside the card, on its own line.
+                    .child(if turn_on { div().w_full().child(rest) } else { div().child(rest) })
+                    .when(turn_on, |this| {
+                        this.child(probed(
+                            "notify-turn-on",
+                            div()
+                                .id("notify-turn-on")
+                                .cursor_pointer()
+                                .text_color(brand::apricot())
+                                .hover(|style| style.underline())
+                                .child("Turn on")
+                                .on_click(cx.listener(|this, _, window, cx| this.turn_on_banners(window, cx))),
+                        ))
+                    })
                     .when(open, |this| {
                         this.child(probed(
                             "notify-system-settings",
