@@ -4513,7 +4513,7 @@ mod tests {
                 detail: Some("Which plan?".into()),
                 ..Session::default()
             };
-            let state = derive(TaskStatus::Doing, &[SessionFacts { session: &session, liveness, open_jobs: Vec::new() }], NOW - 3600, NOW);
+            let state = derive(TaskStatus::Doing, &[SessionFacts { session: &session, liveness, open_jobs: Vec::new(), turn_runs: None }], NOW - 3600, NOW);
             (state.face(NOW).label, live_shown(&state))
         };
         // A live session asking: Waiting on you, and no Working card.
