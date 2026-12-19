@@ -349,8 +349,14 @@ pub(in crate::shell) struct CompaniesUi {
     pub macos_ok: std::collections::HashSet<(std::path::PathBuf, u32)>,
     /// Needs you's own state: its tab, selection and answer box.
     pub ny: crate::shell::pages::needs_you::NyUi,
-    /// A live run waiting for you to confirm Stop.
-    pub stop: Option<RunView>,
+    /// The session files of the Stops the chat on screen shows, as last drawn: Esc stops these
+    /// ([`Shell::escape_stops`]). Set while drawing, so it is only ever what you see.
+    pub esc_stops: std::cell::RefCell<Vec<std::path::PathBuf>>,
+    /// The DM on screen shows Stop for its bot's answer on its way.
+    pub esc_dm: std::cell::Cell<bool>,
+    /// The session files Stop and Esc ended, for tests (no session host runs there).
+    #[cfg(test)]
+    pub stopped: Vec<std::path::PathBuf>,
     /// Request changes: the approval and its note.
     pub changes: Option<(u32, Entity<TextInput>)>,
     /// The approval page's focus, note and Request changes.
@@ -658,7 +664,6 @@ impl Shell {
             .child(self.rail(theme, cx))
             .when(self.projects.state.view.sidebar, |this| this.child(self.companies_sidebar(company, theme, cx)))
             .child(div().flex_1().min_w_0().h_full().flex().flex_col().child(page))
-            .child(self.stop_dialog(theme, cx))
             .child(self.changes_dialog(theme, cx))
             .child(self.answer_dialog(theme, cx))
             .child(self.fire_dialogs(theme, cx))
@@ -1297,7 +1302,7 @@ impl Shell {
         let stop_run = run.clone();
         let stop = Button::new(("run-stop", ix), t!("co.stop")).variant(ButtonVariant::Outline).size(ButtonSize::Xs).on_click(
             cx.listener(move |this, _, _, cx| {
-                this.co.stop = Some(stop_run.clone());
+                this.stop_run(stop_run.clone(), cx);
                 cx.notify();
             }),
         );
@@ -1922,56 +1927,21 @@ impl Shell {
         }
     }
 
-    fn stop_dialog(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let run = self.co.stop.clone();
-        let name = run
-            .as_ref()
-            .and_then(|run| {
-                let id = run.fox.as_deref()?;
-                self.current_company()?.profile(id).map(|fox| fox.name.clone())
-            })
-            .or_else(|| run.as_ref().map(|run| run.agent.clone()))
-            .unwrap_or_default();
-        let what = run.as_ref().and_then(|run| run.task.clone()).unwrap_or_else(|| t!("co.its_work").into());
-        let footer = div()
-            .flex()
-            .gap_2()
-            .on_children_prepainted(|bounds, _, _| crate::probe::record_all("stop-footer-", &bounds))
-            .child(Button::new("stop-cancel", t!("co.keep_running")).variant(ButtonVariant::Outline).on_click(cx.listener(
-                |this, _, _, cx| {
-                    this.co.stop = None;
-                    cx.notify();
-                },
-            )))
-            .child(Button::new("stop-confirm", t!("co.stop")).variant(ButtonVariant::Destructive).on_click(cx.listener(
-                |this, _, _, cx| {
-                    if let Some(run) = this.co.stop.take() {
-                        this.stop_run(run, cx);
-                    }
-                    cx.notify();
-                },
-            )));
-        Dialog::new("stop-run", run.is_some())
-            .width(px(440.0))
-            .title(t!("co.stop_title", name = name))
-            .on_open_change(cx.listener(|this, open: &bool, _, cx| {
-                if !*open {
-                    this.co.stop = None;
-                    cx.notify();
-                }
-            }))
-            .child(div().text_sm().text_color(theme.muted_foreground).child(t!("co.stop_line", name = name, what = what)))
-            .footer(footer)
-            .into_any_element()
+    /// Ends a run's session in the session host, off the UI thread. Stop asks nothing first.
+    pub(in crate::shell) fn stop_run(&mut self, run: RunView, cx: &mut Context<Self>) {
+        self.stop_session(run.file, cx);
     }
 
-    /// Ends a run's session in the session host, off the UI thread.
-    fn stop_run(&mut self, run: RunView, cx: &mut Context<Self>) {
+    /// Ends the session the host knows by session file `file` (see [`Self::stop_run`]).
+    pub(in crate::shell) fn stop_session(&mut self, file: std::path::PathBuf, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        self.co.stopped.push(file.clone());
         let Some(host) = crate::host::shared() else {
             self.co.error = Some(t!("co.no_host_stop").into());
+            cx.notify();
             return;
         };
-        let file = run.file.to_string_lossy().into_owned();
+        let file = file.to_string_lossy().into_owned();
         let task = cx.background_executor().spawn(async move {
             let sessions = host.list().map_err(|error| error.to_string())?;
             let found: Vec<u64> = sessions
@@ -1998,6 +1968,99 @@ impl Shell {
             });
         })
         .detach();
+    }
+
+    /// Esc in a chat (a channel, a DM, a task's chat) stops the bots working there, as Esc
+    /// interrupts Claude Code: every Stop the chat shows. What is open over it (a menu, the
+    /// picture viewer, the + menu, a label or sub-task box, a sheet) closes first; a box with
+    /// a draft is only left (the draft stays), so the next Esc stops. Nothing happens while no
+    /// run is live, while an IME composes, or while the keys are somewhere else (a terminal).
+    /// True when Esc was taken.
+    pub(in crate::shell) fn escape_stops(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.mode != crate::shell::COMPANIES_MODE {
+            return false;
+        }
+        let chat = match &self.co.page {
+            Page::Channel(_) | Page::Direct(_) => true,
+            Page::Task => self.tp.tab == crate::shell::pages::task_page::TaskTab::Chat,
+            _ => false,
+        };
+        if !chat {
+            return false;
+        }
+        let boxes = [self.ch.composer.clone(), self.ch.reply.clone(), self.tp.reply.clone(), self.direct.input.text.clone()];
+        let composing = boxes.iter().any(|input| input.read(cx).is_composing());
+        let typing = boxes.iter().find(|input| input.read(cx).is_focused(window));
+        let typed = typing.is_some_and(|input| !input.read(cx).text().is_empty());
+        // The page, or its text clicked to select, has the keys: still the chat's.
+        let elsewhere = typing.is_none() && window.focused(cx).is_some_and(|focus| focus != self.root_focus && focus != self.tp.focus && !self.ch.select.owns(&focus));
+        let open = self.overlay_open(cx) || self.chat_menu_open();
+        let live: Vec<PathBuf> = {
+            let shown = self.co.esc_stops.borrow();
+            let runs = self.current_company().map(|company| company.home.runs.as_slice()).unwrap_or_default();
+            let mut live: Vec<PathBuf> = shown.iter().filter(|file| runs.iter().any(|run| run.file == **file)).cloned().collect();
+            // A bot reading a thread shows its Stop in the stream and the thread: stopped once.
+            live.sort();
+            live.dedup();
+            live
+        };
+        let dm = self.co.esc_dm.get() && self.direct.busy.is_some();
+        match esc_chat(open, composing, elsewhere, typed, !live.is_empty() || dm) {
+            EscChat::Pass => false,
+            EscChat::Leave => {
+                // The page keeps the keys (a task page's own keys work on).
+                let page = if self.co.page == Page::Task { self.tp.focus.clone() } else { self.root_focus.clone() };
+                window.focus(&page, cx);
+                cx.notify();
+                true
+            },
+            EscChat::Stop => {
+                let mut stopped = false;
+                for file in live {
+                    self.stop_session(file, cx);
+                    stopped = true;
+                }
+                stopped |= dm && self.stop_dm(cx);
+                cx.notify();
+                stopped
+            },
+        }
+    }
+
+    /// A menu or box of the chat shown is open: Esc closes it before it stops anything.
+    fn chat_menu_open(&self) -> bool {
+        let (ch, tp, dm) = (&self.ch, &self.tp, &self.direct);
+        ch.attach_menu.is_some()
+            || ch.preview.is_some()
+            || ch.viewing.is_some()
+            || ch.link_menu
+            || ch.send_menu.is_some()
+            || ch.copy_menu.is_some()
+            || ch.invite_menu
+            || ch.more_menu
+            || ch.new.is_some()
+            || tp.menu
+            || tp.status_menu
+            || tp.assignee_menu
+            || tp.reviewer_menu
+            || tp.goal_menu
+            || tp.agent_menu
+            || tp.reply_to_menu
+            || tp.attach_menu
+            || tp.label_add.is_some()
+            || tp.dep_add.is_some()
+            || tp.block.is_some()
+            || tp.subs.add.is_some()
+            || tp.subs.menu.is_some()
+            || tp.subs.who_menu.is_some()
+            || dm.menu.is_some()
+            || dm.attach_menu
+            || dm.who_menu.is_some()
+            || dm.editing.is_some()
+            || self.co.changes.is_some()
+            || self.co.answer.is_some()
+            || self.co.fire.is_some()
+            || self.co.make_lead.is_some()
     }
 
     fn changes_dialog(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -2408,6 +2471,30 @@ fn allowed_line(bots: &[String], folder: &str, answering: bool) -> String {
         (true, _) => t!("co.allowed_answering_other", who = who, folder = folder),
     }
     .into_owned()
+}
+
+/// What Esc does in a chat ([`Shell::escape_stops`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::shell) enum EscChat {
+    /// Not the chat's: something else takes it, or nothing happens.
+    Pass,
+    /// Leaves the box you typed in, the draft kept.
+    Leave,
+    /// Stops the bots working in the chat.
+    Stop,
+}
+
+/// Esc in a chat: `open`, something is open over it; `composing`, an IME composes; `elsewhere`,
+/// the keys are outside the chat; `typed`, the box with the keys has a draft; `live`, a bot's
+/// turn runs there.
+pub(in crate::shell) fn esc_chat(open: bool, composing: bool, elsewhere: bool, typed: bool, live: bool) -> EscChat {
+    if open || composing || elsewhere || !live {
+        EscChat::Pass
+    } else if typed {
+        EscChat::Leave
+    } else {
+        EscChat::Stop
+    }
 }
 
 #[cfg(test)]
@@ -2974,5 +3061,185 @@ mod tests {
         let companies = crate::data::load(Some(root.path().to_path_buf()));
         let stops = budget_stops(&companies, &tried, &loomfox_core::usage::this_month());
         assert!(stops.iter().all(|stop| !stop.write));
+    }
+}
+
+/// Stop ends a run at once, and Esc in a chat stops the bot working there.
+#[cfg(test)]
+mod esc_stop_tests {
+    use super::{EscChat, esc_chat};
+    use crate::shell::Shell;
+    use gpui::{Focusable, TestAppContext, VisualTestContext};
+
+    #[test]
+    fn esc_in_a_chat_closes_then_leaves_the_box_then_stops() {
+        // Something open over the chat: it closes first, nothing stops.
+        assert_eq!(esc_chat(true, false, false, false, true), EscChat::Pass);
+        // An IME composing: the key is the IME's.
+        assert_eq!(esc_chat(false, true, false, true, true), EscChat::Pass);
+        // The keys in a terminal or anywhere else: not the chat's.
+        assert_eq!(esc_chat(false, false, true, false, true), EscChat::Pass);
+        // Nothing live: nothing happens.
+        assert_eq!(esc_chat(false, false, false, false, false), EscChat::Pass);
+        assert_eq!(esc_chat(false, false, false, true, false), EscChat::Pass);
+        // A draft in the box: the first Esc leaves it, the next stops.
+        assert_eq!(esc_chat(false, false, false, true, true), EscChat::Leave);
+        assert_eq!(esc_chat(false, false, false, false, true), EscChat::Stop);
+    }
+
+    /// A company with Nadia (the lead) and Reed, and Reed's DM run live on disk: its session file.
+    fn root() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("loomfox");
+        let company = root.join("globes/demo/companies/opn");
+        std::fs::create_dir_all(&company).unwrap();
+        std::fs::write(root.join("globes/demo/globe.toml"), "name = \"demo\"\n").unwrap();
+        std::fs::write(company.join("company.toml"), "name = \"Opensource\"\nprefix = \"OPN\"\n").unwrap();
+        for (id, name, boss) in [("nadia", "Nadia", "GOD"), ("reed", "Reed", "nadia")] {
+            std::fs::create_dir_all(company.join(format!("foxes/{id}/memories"))).unwrap();
+            std::fs::write(company.join(format!("foxes/{id}/fox.toml")), format!("name = \"{name}\"\nrole = \"\"\nreports_to = \"{boss}\"\nmodel = \"\"\n")).unwrap();
+        }
+        let project = loomfox_core::workflow_chat::folder(&company, "reed");
+        std::fs::create_dir_all(project.sessions_dir()).unwrap();
+        let file = project.sessions_dir().join("2026-12-20-090000-aa.jsonl");
+        let new = loomfox_core::dispatch::NewRun {
+            project: &project,
+            task: None,
+            worker: Some("reed".into()),
+            by: Some(loomfox_core::fox::GOD.into()),
+            goal: None,
+            channel: None,
+            agent: "claude".into(),
+            session_id: "2026-12-20-090000-aa".into(),
+            session_file: file.clone(),
+        };
+        loomfox_core::dispatch::start(&company, new).unwrap();
+        (dir, root, file)
+    }
+
+    /// Reed's DM open, his answer on its way.
+    fn open(cx: &mut TestAppContext, root: std::path::PathBuf) -> (gpui::Entity<Shell>, &mut VisualTestContext) {
+        cx.update(crate::tokens::theme::init);
+        let (shell, cx) = cx.add_window_view(move |window, cx| Shell::new(Some(root), "Menlo".into(), window, cx));
+        shell.update_in(cx, |shell, window, cx| {
+            shell.set_mode(crate::shell::COMPANIES_MODE, window, cx);
+            shell.open_direct("reed".into(), cx);
+            shell.direct.busy = Some("Reed is writing…".into());
+            shell.direct.busy_since = Some(loomfox_core::time::now_secs());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        (shell, cx)
+    }
+
+    fn stopped(shell: &gpui::Entity<Shell>, cx: &mut VisualTestContext) -> Vec<std::path::PathBuf> {
+        shell.read_with(cx, |shell, _| shell.co.stopped.clone())
+    }
+
+    #[gpui::test]
+    fn stop_stops_at_once_with_no_dialog(cx: &mut TestAppContext) {
+        let (_dir, root, file) = root();
+        let (shell, cx) = open(cx, root);
+        let stop = cx.debug_bounds("dm-stop").expect("Stop beside the answer on its way");
+        cx.simulate_click(stop.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(stopped(&shell, cx), [file], "stopped on the click");
+        assert!(shell.read_with(cx, |shell, _| shell.direct.busy.is_none()), "no longer waiting on the answer");
+        assert!(cx.debug_bounds("dm-stop").is_none());
+    }
+
+    #[gpui::test]
+    fn esc_stops_the_bot_working_in_the_chat(cx: &mut TestAppContext) {
+        let (_dir, root, file) = root();
+        let (shell, cx) = open(cx, root);
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert_eq!(stopped(&shell, cx), [file]);
+    }
+
+    #[gpui::test]
+    fn esc_with_a_draft_only_leaves_the_box_first(cx: &mut TestAppContext) {
+        let (_dir, root, file) = root();
+        let (shell, cx) = open(cx, root);
+        shell.update_in(cx, |shell, window, cx| {
+            let handle = shell.direct.input.text.read(cx).focus_handle(cx);
+            window.focus(&handle, cx);
+        });
+        cx.simulate_input("half a thought");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(stopped(&shell, cx).is_empty(), "the first Esc stops nothing");
+        let (text, focused) = shell.update_in(cx, |shell, window, cx| {
+            let input = shell.direct.input.text.read(cx);
+            (input.text().to_string(), input.is_focused(window))
+        });
+        assert_eq!(text, "half a thought", "the draft stays");
+        assert!(!focused, "the box is left");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert_eq!(stopped(&shell, cx), [file], "the second Esc stops");
+    }
+
+    /// Text clicked to select it in the chat keeps Esc the chat's.
+    #[gpui::test]
+    fn esc_stops_after_a_click_on_the_chats_text(cx: &mut TestAppContext) {
+        let (_dir, root, file) = root();
+        let company = root.join("globes/demo/companies/opn");
+        loomfox_core::workflow_chat::say(&company, "reed", "Morning, Reed: how is the signup page?", &[]).unwrap();
+        let (shell, cx) = open(cx, root);
+        let text = cx.debug_bounds("dm-turn-0").expect("your message");
+        cx.simulate_click(text.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert!(shell.update_in(cx, |shell, window, cx| window.focused(cx).is_some_and(|focus| shell.ch.select.owns(&focus))), "the text has the keys");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert_eq!(stopped(&shell, cx), [file]);
+    }
+
+    #[gpui::test]
+    fn esc_with_nothing_live_does_nothing(cx: &mut TestAppContext) {
+        let (_dir, root, _file) = root();
+        let (shell, cx) = open(cx, root);
+        // No answer on its way: no Stop shows, and Esc stops nothing.
+        shell.update_in(cx, |shell, _, cx| {
+            shell.direct.busy = None;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("dm-stop").is_none());
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(stopped(&shell, cx).is_empty());
+    }
+
+    #[gpui::test]
+    fn a_menu_or_sheet_closes_before_esc_stops(cx: &mut TestAppContext) {
+        let (_dir, root, file) = root();
+        let (shell, cx) = open(cx, root);
+        // A menu open over the chat takes Esc: nothing stops.
+        shell.update_in(cx, |shell, _, cx| {
+            shell.direct.attach_menu = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(stopped(&shell, cx).is_empty(), "the menu's, not a stop");
+        shell.update_in(cx, |shell, _, cx| {
+            shell.direct.attach_menu = false;
+            cx.notify();
+        });
+        // A sheet: the first Esc closes it, the next stops.
+        shell.update_in(cx, |shell, window, cx| shell.open_fire_sheet("reed", None, window, cx));
+        cx.run_until_parked();
+        assert!(shell.read_with(cx, |shell, _| shell.co.fire.is_some()));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(shell.read_with(cx, |shell, _| shell.co.fire.is_none()), "the sheet closed");
+        assert!(stopped(&shell, cx).is_empty(), "and nothing stopped");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert_eq!(stopped(&shell, cx), [file]);
     }
 }

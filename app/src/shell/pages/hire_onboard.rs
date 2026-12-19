@@ -464,10 +464,15 @@ impl Shell {
 
     /// Closes Hire, back where it was opened from: a chat gets its composer back, with what you
     /// were typing.
-    fn close_hire(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn close_hire(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.hire.onboard.step = None;
         let back = self.hire.onboard.return_focus.take();
-        self.close_settings(cx);
+        self.new_fox.open = false;
+        // A draft still being written is dropped.
+        self.hire.run += 1;
+        self.hire.busy = None;
+        self.refocus = true;
+        cx.notify();
         if let Some(back) = back {
             self.refocus = false;
             window.focus(&back, cx);
@@ -748,7 +753,7 @@ impl Shell {
         cx.stop_propagation();
     }
 
-    /// The dialog: What's your goal? or Make it yours, over Settings while Hire is open.
+    /// The dialog: What's your goal? or Make it yours, over the page you're on while Hire is open.
     pub(in crate::shell) fn hire_onboard(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let step = self.hire.onboard.step?;
         let (left, right) = match (step, self.hire.onboard.describe) {

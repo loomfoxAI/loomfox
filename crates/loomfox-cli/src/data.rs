@@ -857,8 +857,12 @@ pub fn task(global: &Global, command: TaskCommand) -> Result<Out> {
             let started = if start { format!(", started in {}", made.dir.display()) } else { String::new() };
             Ok(Out::new(format!("Created task {} in {}: {}{started}.", made.key, project.id, made.title), value))
         },
-        TaskCommand::Start { task, project, agent: Some(agent), prompt } => {
+        TaskCommand::Start { task, project, agent: Some(agent), prompt, anyway } => {
             let (project, item) = find_task(&here, project.as_deref(), &task)?;
+            // Refused while tasks it waits for aren't done, unless you said to start anyway.
+            if anyway && item.status == TaskStatus::Todo {
+                task::start_anyway(&project, &item)?;
+            }
             crate::agent::launch_agent(&here, Some(item.key.clone()), &project.id, Some(agent), None, prompt)
         },
         TaskCommand::Ready { project } => {
@@ -894,9 +898,9 @@ pub fn task(global: &Global, command: TaskCommand) -> Result<Out> {
                 json!({ "tasks": ready.iter().map(|(project, task)| { let mut value = task_json(&here, task); value["project"] = project.clone().into(); value }).collect::<Vec<_>>() }),
             ))
         },
-        TaskCommand::Start { task, project, agent: None, prompt: _ } => {
+        TaskCommand::Start { task, project, agent: None, prompt: _, anyway } => {
             let (project, item) = find_task(&here, project.as_deref(), &task)?;
-            let started = task::start(&project, &item)?;
+            let started = if anyway { task::start_anyway(&project, &item)? } else { task::start(&project, &item)? };
             Ok(Out::new(
                 format!(
                     "Started task {} on {} in {}.",

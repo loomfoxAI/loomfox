@@ -488,14 +488,16 @@ impl Shell {
                 plan.iter().position(|step| step.state == PlanState::InProgress).map(|on| t!("tchat.step_of", n = on + 1, total = plan.len()).into_owned())
             });
             let stop = view.session.as_ref().and_then(|session| company.home.runs.iter().find(|run| run.file == session.file)).cloned().map(|stop| {
-                probed(
+                self.co.esc_stops.borrow_mut().push(stop.file.clone());
+                crate::shell::molecules::chat::stop_with_esc(probed(
                     "tp-stop",
                     ai::pill("tp-stop".into(), t!("tchat.stop").to_string(), false, true).on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        this.co.stop = Some(stop.clone());
+                        this.stop_run(stop.clone(), cx);
                         cx.notify();
                     })),
-                )
+                ))
+                .into_any_element()
             });
             body.push(self.ai_working(&key, now.saturating_sub(turn.start), step, stop, theme, cx));
         } else if state == State::Failed {

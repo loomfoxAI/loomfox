@@ -343,6 +343,11 @@ pub fn run(args: &[String], stdin: impl Read) -> Result<HookOutput, String> {
                 return Ok(output);
             }
             asked
+        } else if event == "Stop"
+            && let Some(question) = ended_asking(Path::new(&session), &payload)
+        {
+            // A bot's run on a task ended its turn asking you something: it waits on you.
+            SessionEvent::Status { status: SessionStatus::NeedsYou, detail: Some(question) }
         } else {
             let detail = message.map(str::to_string).unwrap_or(event);
             SessionEvent::Status { status, detail: Some(detail) }
@@ -449,6 +454,31 @@ fn tool_preview(input: &Value) -> Option<String> {
         .iter()
         .find_map(|key| input.get(*key).and_then(Value::as_str).filter(|text| !text.trim().is_empty()))?;
     Some(truncate(text.lines().next().unwrap_or(text).trim(), 80))
+}
+
+/// How much of a transcript's end is read for the question a turn ended on.
+const TAIL_BYTES: u64 = 256 * 1024;
+
+/// The question a bot's run on a task (a dispatch with a worker and a task, not yet ended) ended
+/// its turn on, from the end of its transcript ([`loomfox_core::run_trace::ended_asking`]): its
+/// task then waits on you, as the session design's Needs you, never plain Doing. None for any
+/// other session, or a turn that ended otherwise.
+fn ended_asking(session: &Path, payload: &Value) -> Option<String> {
+    let (_, run) = loomfox_core::dispatch::by_session_file(session)?;
+    if run.ended.is_some() || run.task.is_none() || run.worker.as_deref().is_none_or(str::is_empty) {
+        return None;
+    }
+    let path = payload.get("transcript_path").and_then(Value::as_str).filter(|path| !path.is_empty())?;
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    use std::io::Seek;
+    file.seek(std::io::SeekFrom::Start(len.saturating_sub(TAIL_BYTES))).ok()?;
+    let mut bytes = Vec::new();
+    file.take(TAIL_BYTES).read_to_end(&mut bytes).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    // The first line may be cut: from the second on.
+    let text = if len > TAIL_BYTES { text.split_once('\n').map(|(_, rest)| rest).unwrap_or("") } else { &text };
+    loomfox_core::run_trace::ended_asking(text).map(|question| truncate(&question, 200))
 }
 
 fn truncate(text: &str, max: usize) -> String {
@@ -989,6 +1019,43 @@ mod tests {
         post(&company, "One more thing.");
         assert!(stop(true).print.is_some());
         assert_eq!(stop(true).print, None);
+    }
+
+    /// The bug: CLC-4 stayed Doing after Mira ended her turn with a question for you. A bot's
+    /// run on a task whose turn ends on a question needs you; any other ending stays Ready.
+    #[test]
+    fn a_task_run_that_ends_on_a_question_needs_you() {
+        use loomfox_core::dispatch::{read as read_run, save};
+        let (dir, _company, file) = dispatch_fixture();
+        let session = file.to_str().unwrap();
+        let transcript = dir.path().join("t.jsonl");
+        let said = |text: &str| format!(r#"{{"type":"assistant","message":{{"content":[{{"type":"text","text":{}}}]}}}}"#, serde_json::to_string(text).unwrap());
+        let stop = || {
+            let stdin = json!({ "hook_event_name": "Stop", "stop_hook_active": false, "transcript_path": transcript.to_str().unwrap() }).to_string();
+            run(&args(&["--session", session, "--claude", "Stop"]), stdin.as_bytes()).unwrap();
+            let records = read(&file).unwrap();
+            let detail = records.iter().rev().find_map(|record| match &record.event {
+                SessionEvent::Status { detail, .. } => Some(detail.clone().unwrap_or_default()),
+                _ => None,
+            });
+            (latest_status(&records), detail.unwrap_or_default())
+        };
+        std::fs::write(&transcript, said("I can't reproduce it on main. Which branch has the bug?") + "\n").unwrap();
+        // Not on a task (no task, no bot): a plain end.
+        assert_eq!(stop().0, Some(SessionStatus::Ready));
+        let mut task_run = read_run(&file.parent().unwrap().join("runs/1.toml")).unwrap();
+        task_run.task = Some("4".into());
+        task_run.worker = Some("mira".into());
+        save(&task_run).unwrap();
+        assert_eq!(stop(), (Some(SessionStatus::NeedsYou), "I can't reproduce it on main. Which branch has the bug?".to_string()));
+        // A turn that ends on a statement: Ready, as before.
+        std::fs::write(&transcript, said("Fixed it on task/4.") + "\n").unwrap();
+        assert_eq!(stop().0, Some(SessionStatus::Ready));
+        // A run that already ended (it reported): never asked again.
+        std::fs::write(&transcript, said("Anything else?") + "\n").unwrap();
+        task_run.ended = Some("2026-12-20T00:00:00Z".into());
+        save(&task_run).unwrap();
+        assert_eq!(stop().0, Some(SessionStatus::Ready));
     }
 
     #[test]

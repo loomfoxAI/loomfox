@@ -3444,7 +3444,8 @@ impl Shell {
                                     .child(div().min_w_0().truncate().text_color(theme.muted_foreground).child(format!("· {detail}"))),
                             )
                             .children(stop.map(|stop| {
-                                probed(
+                                self.co.esc_stops.borrow_mut().push(stop.file.clone());
+                                crate::shell::molecules::chat::stop_with_esc(probed(
                                     format!("{key}-stop"),
                                     Button::new(SharedString::from(format!("{key}-stop")), t!("ch.stop").to_string())
                                         .variant(ButtonVariant::Outline)
@@ -3452,10 +3453,10 @@ impl Shell {
                                         .rounded_full()
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
-                                            this.co.stop = Some(stop.clone());
+                                            this.stop_run(stop.clone(), cx);
                                             cx.notify();
                                         })),
-                                )
+                                ))
                             }))
                             .into_any_element()
                     },
@@ -4190,7 +4191,7 @@ impl Shell {
                         .rounded_full()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            this.co.stop = Some(stop.clone());
+                            this.stop_run(stop.clone(), cx);
                             cx.notify();
                         })),
                 ))

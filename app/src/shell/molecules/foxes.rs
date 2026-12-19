@@ -277,11 +277,11 @@ impl Shell {
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
-            let _ = this.update_in(cx, |this, _, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 this.new_fox.busy = false;
                 match result {
                     Ok(read) => {
-                        this.close_settings(cx);
+                        this.close_hire(window, cx);
                         this.show_read(read, cx);
                         cx.notify();
                     },
