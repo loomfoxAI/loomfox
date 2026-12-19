@@ -329,6 +329,10 @@ impl Shell {
     }
 
     fn confirm_remove(&mut self, cx: &mut Context<Self>) {
+        // One removal at a time: a second press while it runs does nothing.
+        if self.projects.remove.busy {
+            return;
+        }
         let Some(company) = self.current_company() else { return };
         let form = &self.projects.remove;
         let Some(project) = company.projects.get(form.project).cloned() else { return };
@@ -355,8 +359,24 @@ impl Shell {
             [Some(project.path.clone()), project.external.clone()].into_iter().flatten().collect();
         let paths: Vec<PathBuf> =
             self.tab_sets.keys().filter(|path| roots.iter().any(|root| path.starts_with(root))).cloned().collect();
-        match project::remove(&company.path, &project.id, trash.as_deref()) {
-            Ok(_) => {
+        // Moving a folder to the Trash can take a while: off the UI thread, the dialog saying so.
+        let (company_path, id) = (company.path.clone(), project.id.clone());
+        self.projects.remove.busy = true;
+        self.projects.remove.error = None;
+        cx.notify();
+        let job = cx.background_spawn(async move { project::remove(&company_path, &id, trash.as_deref()) });
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |this, cx| this.project_removed(project.id, paths, result.map(|_| ()), cx));
+        })
+        .detach();
+    }
+
+    /// The removal of project `id` landed: its tabs end and the dialog closes, or it says why.
+    fn project_removed(&mut self, id: String, paths: Vec<PathBuf>, result: Result<(), String>, cx: &mut Context<Self>) {
+        self.projects.remove.busy = false;
+        match result {
+            Ok(()) => {
                 for path in paths {
                     if let Some(set) = self.tab_sets.remove(&path) {
                         for tab in set.panes.into_values().flat_map(|pane| pane.tabs) {
@@ -367,7 +387,7 @@ impl Shell {
                     }
                 }
                 self.projects.remove.open = false;
-                self.update_company_ui(|ui| ui.order.retain(|id| *id != project.id), cx);
+                self.update_company_ui(move |ui| ui.order.retain(|each| *each != id), cx);
                 self.reload(cx);
             },
             Err(error) => self.projects.remove.error = Some(error),
@@ -425,8 +445,17 @@ impl Shell {
                 },
             )))
             .child(
-                Button::new("remove-confirm", if form.trash { t!("remove.confirm_trash") } else { t!("remove.confirm") })
+                Button::new(
+                    "remove-confirm",
+                    match (form.busy, form.trash) {
+                        (true, true) => t!("remove.trashing"),
+                        (true, false) => t!("remove.removing"),
+                        (false, true) => t!("remove.confirm_trash"),
+                        (false, false) => t!("remove.confirm"),
+                    },
+                )
                     .variant(ButtonVariant::Destructive)
+                    .when(form.busy, |button| button.leading(crate::shell::glyph_mark(crate::shell::atoms::glyphs::Glyph::Working, 14.0, "remove-busy", theme, cx)))
                     .disabled(form.busy)
                     .on_click(cx.listener(|this, _, _, cx| this.confirm_remove(cx))),
             );

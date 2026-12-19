@@ -404,7 +404,9 @@ fn reply_hint(on_you: bool, reassigning: bool, to: Option<&str>, reaches: Reache
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::shell) struct PendingReply {
     pub id: u64,
-    /// The task's project id and key.
+    /// The company's folder (in its globe), then the task's project id and key: all three
+    /// name the task, whichever company or globe is shown later.
+    pub company: PathBuf,
     pub project: String,
     pub task: String,
     /// What you typed, and the files held with it: sent again as they were by Retry.
@@ -432,11 +434,11 @@ pub(in crate::shell) fn yours_saying(chat: &[task::Message], text: &str) -> usiz
     chat.iter().filter(|message| message.by == GOD && message.text.trim() == text.trim()).count()
 }
 
-/// Drops the pending messages of task (`project`, `key`) that `chat` now holds. A failed one
-/// stays, with why, until it is sent again; one still being written stays.
-pub(in crate::shell) fn reconcile_pending(pending: &mut Vec<PendingReply>, project: &str, key: &str, chat: &[task::Message]) {
+/// Drops the pending messages of task (`project`, `key`) in `company` that `chat` now holds. A
+/// failed one stays, with why, until it is sent again; one still being written stays.
+pub(in crate::shell) fn reconcile_pending(pending: &mut Vec<PendingReply>, company: &std::path::Path, project: &str, key: &str, chat: &[task::Message]) {
     pending.retain(|each| {
-        if each.project != project || each.task != key {
+        if each.company != company || each.project != project || each.task != key {
             return true;
         }
         match &each.state {
@@ -538,6 +540,18 @@ fn with_paths(text: &str, paths: &[PathBuf]) -> String {
         return text.to_string();
     }
     format!("{text}\n(Attached: {})", paths.iter().map(|path| path.display().to_string()).collect::<Vec<_>>().join(", "))
+}
+
+/// Whether `run`, read again as `now` (its state, and whether it waits on you), still waits on
+/// you with the same plain question it asked when it was seen: only then is an answer typed in.
+pub(in crate::shell) fn still_asking(seen: &TaskState, now: Option<(TaskState, bool)>) -> bool {
+    let question = |state: &TaskState| match state {
+        TaskState::NeedsYou { question, .. } => Some(question.clone()),
+        _ => None,
+    };
+    let Some((state, needs_you)) = now else { return false };
+    let (Some(seen), Some(asked)) = (question(seen), question(&state)) else { return false };
+    needs_you && seen == asked && may_type_answer(&asked)
 }
 
 /// Whether a question a session waits on may get your chat message typed in as its answer: a
@@ -1002,7 +1016,7 @@ impl Shell {
                 match result {
                     Ok(data) => {
                         if this.tp.target.as_ref().is_some_and(|(p, k)| *p == data.project_id && *k == data.task.key) {
-                            reconcile_pending(&mut this.tp.pending, &data.project_id, &data.task.key, &data.chat);
+                            reconcile_pending(&mut this.tp.pending, &data.company, &data.project_id, &data.task.key, &data.chat);
                             this.tp.data = Some(data);
                             this.set_reply_placeholder(cx);
                         }
@@ -1037,7 +1051,7 @@ impl Shell {
                 if data.task != live.task || data.chat != live.chat || data.detail_edits != live.edits || data.runs != live.runs || data.events != live.events {
                     moved = data.task.status != live.task.status;
                     (data.task, data.chat, data.detail_edits, data.runs, data.events) = (live.task, live.chat, live.edits, live.runs, live.events);
-                    reconcile_pending(&mut this.tp.pending, &data.project_id, &data.task.key, &data.chat);
+                    reconcile_pending(&mut this.tp.pending, &data.company, &data.project_id, &data.task.key, &data.chat);
                     cx.notify();
                 }
                 // The placeholder says "Ask … for changes" only while it is in review.
@@ -2250,6 +2264,7 @@ impl Shell {
         self.tp.next_pending += 1;
         self.tp.pending.push(PendingReply {
             id,
+            company: company_path.clone(),
             project: data.project_id.clone(),
             task: task.key.clone(),
             text: typed.clone(),
@@ -2260,7 +2275,6 @@ impl Shell {
         });
         self.co.error = None;
         cx.notify();
-        let wants_answer = answering.is_some();
         let job = cx.background_spawn(async move {
             // Attached files go into the task's folder and the message names them, so the chat
             // shows them and the bot, given their paths, can open them.
@@ -2272,7 +2286,10 @@ impl Shell {
                 Some(fox) => task::assign(&project, &task, Some(fox))?,
                 None => task,
             };
-            let reach = if wants_answer {
+            // Checked again now that the files are saved: typed in only if it still waits on the
+            // same plain question; else it goes as mail, as any other message.
+            let answering = answering.filter(|run| still_asking(&run.state, crate::data::run_now(run)));
+            let reach = if answering.is_some() {
                 task::post(&project, &task, GOD, &text)?;
                 None
             } else {
@@ -2284,10 +2301,14 @@ impl Shell {
             if on_you {
                 task::set_blocked(&project, &task, None)?;
             }
-            Ok::<_, String>((text, before, paths, reach))
+            Ok::<_, String>((text, before, paths, reach, answering))
         });
         cx.spawn(async move |this, cx| {
-            let result = job.await;
+            let result = job.await.map(|(text, before, paths, reach, answering)| ((text, before, paths, reach), answering));
+            let (result, answering) = match result {
+                Ok((sent, answering)) => (Ok(sent), answering),
+                Err(error) => (Err(error), None),
+            };
             let _ = this.update(cx, |this, cx| this.task_text_sent(id, result, answering, retried, cx));
         })
         .detach();
@@ -2313,17 +2334,20 @@ impl Shell {
                 return;
             },
         };
-        let (project, key) = (self.tp.pending[at].project.clone(), self.tp.pending[at].task.clone());
+        let (company, project, key) = (self.tp.pending[at].company.clone(), self.tp.pending[at].project.clone(), self.tp.pending[at].task.clone());
         self.tp.pending[at].state = PendingState::Sent(text.clone());
         self.tp.pending[at].before = before;
-        let shown = self.tp.target.as_ref() == Some(&(project.clone(), key.clone()));
+        // Its task is the one on the page: same company (and so globe), project and key.
+        let shown = self.shows_task(&company, &project, &key);
         if shown {
             self.tp.notice = answering.map(|run| deliver_answer(&run, &with_paths(&text, &paths)));
         }
         if let Some((company, reach)) = reach.filter(|(_, reach)| reach.fox.is_some()) {
             let fox = reach.fox.clone().unwrap_or_default();
             let fox_id = fox.clone();
-            self.tp.sent = Some(TaskSent { task: key.clone(), fox, at: loomfox_core::time::now_secs(), reached: None, kind: None });
+            if shown {
+                self.tp.sent = Some(TaskSent { task: key.clone(), fox, at: loomfox_core::time::now_secs(), reached: None, kind: None });
+            }
             let name = company.foxes().into_iter().find(|each| each.id == fox_id).map(|each| each.name).unwrap_or_else(|| fox_id.clone());
             let sent_key = key.clone();
             self.reach_bot(company, reach, cx, move |this, _, reached| {
@@ -2335,7 +2359,7 @@ impl Shell {
         }
         // Retry under an answer: the message it sent reads "Retried", by its time in the chat.
         if retried {
-            self.note_retried(&project, &key, &text);
+            self.note_retried(&company, &project, &key, &text);
         }
         self.reload(cx);
         if shown {
@@ -2345,8 +2369,8 @@ impl Shell {
     }
 
     /// Writes the "Retried" mark for your newest message saying `text` in task `key`'s chat.
-    fn note_retried(&self, project: &str, key: &str, text: &str) {
-        let Some(company) = self.current_company() else { return };
+    fn note_retried(&self, company: &std::path::Path, project: &str, key: &str, text: &str) {
+        let Some(company) = self.companies.iter().find(|each| each.path == company) else { return };
         let Some(dir) = company.projects.iter().find(|each| each.id == project).map(|each| each.path.clone()) else { return };
         let core = loomfox_core::Project::open(dir);
         let Ok(task) = task::get(&core, &company.foxes, key) else { return };
@@ -2358,10 +2382,29 @@ impl Shell {
     }
 
     /// Not sent · Retry: the pending message `id` is sent again as it was.
+    /// Only on its own task's page: anywhere else (another company, globe or task) it is
+    /// refused and kept, so it is never sent to some other task.
     pub(in crate::shell) fn retry_pending_reply(&mut self, id: u64, cx: &mut Context<Self>) {
         let Some(at) = self.tp.pending.iter().position(|pending| pending.id == id) else { return };
+        let (company, project, key) = {
+            let pending = &self.tp.pending[at];
+            (pending.company.clone(), pending.project.clone(), pending.task.clone())
+        };
+        if !self.shows_task(&company, &project, &key) {
+            self.co.error = Some(t!("tchat.retry_elsewhere").into_owned());
+            cx.notify();
+            return;
+        }
         let pending = self.tp.pending.remove(at);
         self.send_task_text(pending.text, pending.files, pending.to, false, cx);
+    }
+
+    /// Whether the task page shows task `key` of project `project` in company `company` (its
+    /// data read, in the company shown).
+    pub(in crate::shell) fn shows_task(&self, company: &std::path::Path, project: &str, key: &str) -> bool {
+        self.current_company().is_some_and(|current| current.path == company)
+            && self.tp.target.as_ref().is_some_and(|(p, k)| p == project && k == key)
+            && self.tp.data.as_ref().is_some_and(|data| data.company == company && data.project_id == project && data.task.key == key)
     }
 
     /// Retry under an answer: `text` (your message before it) sent to the task's bot again, as
@@ -4109,6 +4152,12 @@ fn pasteable(text: &str) -> String {
 /// Types `text` into the session that asked, as the answer, through the session host. Says
 /// what happened.
 pub(in crate::shell) fn deliver_answer(run: &crate::data::RunView, text: &str) -> String {
+    // What it asked may have changed since you pressed Send (it went on, or stopped at a
+    // permission prompt): typed into anything but the same plain question, it would answer
+    // that instead. Then it stays as the message you sent, read when its turn comes.
+    if !still_asking(&run.state, crate::data::run_now(run)) {
+        return t!("task.saved_moved_on").into_owned();
+    }
     let Some(host) = crate::host::shared() else {
         return t!("task.saved_not_running").into_owned();
     };
@@ -4234,6 +4283,56 @@ mod tests {
             assert!(states(&shell, cx).is_empty());
             assert_eq!(yours_saying(&task::chat(&project, &made), "See the picture\nnotes.png"), 1);
         }
+
+        #[gpui::test]
+        fn a_retry_after_switching_company_is_refused_and_kept(cx: &mut TestAppContext) {
+            let (_dir, root, project, made) = root();
+            // A second company, with a project and task of the same names.
+            let other = root.join("globes/demo/companies/shop");
+            std::fs::create_dir_all(other.join("projects/forge")).unwrap();
+            std::fs::write(other.join("company.toml"), "name = \"Shop\"\nprefix = \"SHP\"\n").unwrap();
+            std::fs::write(other.join("projects/forge/project.toml"), "name = \"forge\"\nkind = \"folder\"\n").unwrap();
+            let theirs = loomfox_core::Project::open(other.join("projects/forge"));
+            task::create(&theirs, &NewTask { title: "Write the notes".into(), ..NewTask::default() }).unwrap();
+            let (shell, cx) = open(cx, &root, &made.key);
+            let gone = root.join("nowhere/notes.png");
+            shell.update(cx, |shell, cx| shell.send_task_text("See the picture".into(), vec![gone.clone()], None, false, cx));
+            cx.run_until_parked();
+            assert!(matches!(states(&shell, cx).as_slice(), [PendingState::Failed(_)]));
+            std::fs::create_dir_all(gone.parent().unwrap()).unwrap();
+            std::fs::write(&gone, b"png").unwrap();
+            // The other company is shown now: Retry there sends nothing anywhere.
+            shell.update_in(cx, |shell, window, cx| {
+                let ix = shell.companies.iter().position(|company| company.path == other).unwrap();
+                shell.select_company(ix, window, cx);
+            });
+            cx.run_until_parked();
+            let id = shell.read_with(cx, |shell, _| shell.tp.pending[0].id);
+            shell.update(cx, |shell, cx| shell.retry_pending_reply(id, cx));
+            cx.run_until_parked();
+            assert!(matches!(states(&shell, cx).as_slice(), [PendingState::Failed(_)]), "kept, still not sent");
+            for each in [&project, &theirs] {
+                let key = task::list(each, &[], &|fox| fox.to_string())[0].clone();
+                assert_eq!(yours_saying(&task::chat(each, &key), "See the picture\nnotes.png"), 0, "sent nowhere");
+            }
+        }
+    }
+
+    /// The bug: Send decided to type the answer in when pressed, but typed it after the files
+    /// were saved, by when the agent had moved on or stopped at a permission prompt.
+    #[test]
+    fn an_answer_is_typed_in_only_while_the_same_plain_question_waits() {
+        let asks = |question: &str| TaskState::NeedsYou { question: question.into(), since: 1 };
+        let seen = asks("Which tone?");
+        // Still waiting on the same question: typed in.
+        assert!(still_asking(&seen, Some((asks("Which tone?"), true))));
+        // Another question came meanwhile, or a permission prompt: sent as mail instead.
+        assert!(!still_asking(&seen, Some((asks("Which colour?"), true))));
+        assert!(!still_asking(&seen, Some((asks("Allow Bash: rm -rf build?"), true))));
+        // It went on working, its program is gone, or its file can't be read: mail.
+        assert!(!still_asking(&seen, Some((TaskState::Working { detail: None }, false))));
+        assert!(!still_asking(&seen, Some((asks("Which tone?"), false))));
+        assert!(!still_asking(&seen, None));
     }
 
     #[test]
@@ -4241,6 +4340,7 @@ mod tests {
         let message = |text: &str| task::Message { by: GOD.into(), text: text.into(), ..Default::default() };
         let pending = |id, state| PendingReply {
             id,
+            company: PathBuf::from("/g/demo/companies/opn"),
             project: "forge".into(),
             task: "t1".into(),
             text: "ok".into(),
@@ -4251,13 +4351,16 @@ mod tests {
         };
         let mut list = vec![pending(0, PendingState::Sending), pending(1, PendingState::Sent("ok".into())), pending(2, PendingState::Failed("disk full".into()))];
         // An "ok" from before: not this one yet.
-        reconcile_pending(&mut list, "forge", "t1", &[message("ok")]);
+        let opn = std::path::Path::new("/g/demo/companies/opn");
+        reconcile_pending(&mut list, opn, "forge", "t1", &[message("ok")]);
         assert_eq!(list.len(), 3);
-        // Another task's chat leaves this one's alone.
-        reconcile_pending(&mut list, "forge", "t2", &[message("ok"), message("ok")]);
+        // Another task's chat leaves this one's alone, and so does the same project and key
+        // in another company (or globe).
+        reconcile_pending(&mut list, opn, "forge", "t2", &[message("ok"), message("ok")]);
+        reconcile_pending(&mut list, std::path::Path::new("/g/other/companies/opn"), "forge", "t1", &[message("ok"), message("ok")]);
         assert_eq!(list.len(), 3);
         // One more "ok": the sent one is there; the one being written and the failed one stay.
-        reconcile_pending(&mut list, "forge", "t1", &[message("ok"), message("ok")]);
+        reconcile_pending(&mut list, opn, "forge", "t1", &[message("ok"), message("ok")]);
         assert_eq!(list.iter().map(|each| each.id).collect::<Vec<_>>(), [0, 2]);
     }
 

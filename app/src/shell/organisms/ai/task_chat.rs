@@ -318,7 +318,7 @@ impl Shell {
             shown.push(element);
         }
         // Your messages on their way: dimmed under the rest until the chat holds them.
-        for (k, pending) in self.tp.pending.iter().filter(|pending| pending.project == data.project_id && pending.task == task.key).enumerate() {
+        for (k, pending) in self.tp.pending.iter().filter(|pending| pending.company == company.path && pending.project == data.project_id && pending.task == task.key).enumerate() {
             shown.push(self.pending_reply(company, pending, k, theme, cx));
         }
         if shown.is_empty() {

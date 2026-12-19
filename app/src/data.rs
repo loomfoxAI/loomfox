@@ -1444,6 +1444,18 @@ pub fn all_quiet(companies: &[CompanyView]) -> bool {
 /// Re-derives each listed run's state from what the last load read, the session host's latest
 /// word and the clock, reading no file: what only time changes ("No update in 1h") shows
 /// without a reload. True when a state changed or a run left the list.
+/// `run` as its session file says now: where it stands, whether it waits on you (and its
+/// program may still run), and what it asks. None when the file can't be read.
+pub fn run_now(run: &RunView) -> Option<(TaskState, bool)> {
+    let session = usage::read_session(&run.file, &run.project)?;
+    let now = loomfox_core::time::now_secs();
+    let status = run.status.unwrap_or(TaskStatus::Doing);
+    let state = task_state::derive(status, &[facts(&session)], app_started(now), now);
+    let reachable = !session.exited && may_run(liveness(&session.file));
+    let needs_you = state.face(now).needs_you && reachable;
+    Some((state, needs_you))
+}
+
 pub fn rederive(companies: &mut [CompanyView]) -> bool {
     let now = loomfox_core::time::now_secs();
     let app_started = app_started(now);
