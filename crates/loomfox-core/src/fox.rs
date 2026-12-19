@@ -477,6 +477,11 @@ pub fn trust_project(company: &Path, id: &str, project: &str) -> Result<(), Stri
     set_top_level_value(&path, "trust_projects", toml::Value::Array(projects))
 }
 
+/// Clears `trust_projects`: its agent asks again before working in any project's folders.
+pub fn clear_trust_projects(company: &Path, id: &str) -> Result<(), String> {
+    remove_top_level(&fox_dir(company, id)?.join("fox.toml"), "trust_projects")
+}
+
 /// Sets `[budget] monthly_usd`.
 pub fn set_monthly_budget(company: &Path, id: &str, usd: f64) -> Result<(), String> {
     if !(usd.is_finite() && usd > 0.0) {

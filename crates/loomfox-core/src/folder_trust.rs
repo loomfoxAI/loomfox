@@ -416,6 +416,25 @@ fn sweep(company: &Path, claude_json: &Path) -> Result<Vec<(String, Vec<String>)
     Ok(undone)
 }
 
+/// Bot `bot` is gone (fired): it comes off the project-folder entries Loomfox wrote, and an
+/// entry that stood on it alone is taken back from Claude Code's file. The record stays, standing
+/// on no bot, as [`sweep`] keeps it. Returns the folders taken back.
+pub fn drop_from_projects(company: &Path, bot: &str, claude_json: &Path) -> Result<Vec<String>, String> {
+    let mut entries = read_ledger(company);
+    let before = entries.clone();
+    let mut undone = Vec::new();
+    for entry in entries.iter_mut().filter(|entry| entry.scope.starts_with("project:") && entry.bots.iter().any(|id| id == bot)) {
+        entry.bots.retain(|id| id != bot);
+        if entry.bots.is_empty() && untrust_claude(claude_json, Path::new(&entry.folder))? {
+            undone.push(entry.folder.clone());
+        }
+    }
+    if entries != before {
+        write_ledger(company, &entries)?;
+    }
+    Ok(undone)
+}
+
 /// A channel was made: when any hired bot of the company has the grant, Claude Code's trust is
 /// recorded for its folder too.
 pub fn channel_created(company: &crate::Company, channel: &crate::channel::Channel, claude_json: &Path) -> Result<(), String> {

@@ -127,6 +127,9 @@ pub struct Fired {
     /// The folders you let it work in one by one, taken back when it was fired. Shown only.
     #[serde(default)]
     pub grants: Vec<crate::folder_trust::FolderGrant>,
+    /// The projects whose folders you let it work in (`trust_projects`). Shown only.
+    #[serde(default)]
+    pub trust_projects: Vec<String>,
 }
 
 /// What [`bring_back`] couldn't put back.
@@ -307,6 +310,7 @@ pub fn fire(company: &Company, id: &str, plan: &Plan, trash: &Path, claude_json:
 
     fired.trust_folders = foxes.iter().any(|fox| fox.id == id && fox.trust_folders);
     fired.grants = crate::folder_trust::folder_grants(&company.path).into_iter().filter(|grant| grant.bot == id).collect();
+    fired.trust_projects = foxes.iter().find(|fox| fox.id == id).map(|fox| fox.trust_projects.clone()).unwrap_or_default();
 
     let taken: Vec<String> = crate::list_dir(trash).into_iter().map(|entry| entry.name).collect();
     let target = trash.join(crate::fox::unique_id(&format!("fox-{id}"), &taken));
@@ -322,6 +326,7 @@ pub fn fire(company: &Company, id: &str, plan: &Plan, trash: &Path, claude_json:
         let _ = crate::folder_trust::revoke_folder(&company.path, id, &grant.folder, claude_json);
     }
     let _ = crate::folder_trust::revoke_bot(&company.path, id, claude_json);
+    let _ = crate::folder_trust::drop_from_projects(&company.path, id, claude_json);
     crate::approval::drop_access_requests(&company.path, id);
     crate::activity::append(&company.path, &crate::activity::Event::new(crate::activity::verb::REMOVED).fox(Some(id)));
     // The record is what lets you bring it back; a failure to write it doesn't undo the firing.
@@ -418,6 +423,7 @@ pub fn bring_back(company: &Company, fired: &Fired, trash: &Path) -> Result<Brou
     // Its own fox.toml may still say it may work in every channel folder: it asks again unless
     // that grant is still good.
     let _ = crate::fox::set_trust_folders(&company.path, &fired.id, false);
+    let _ = crate::fox::clear_trust_projects(&company.path, &fired.id);
     let foxes = company.foxes();
     // Its own manager may have left since: then it reports to you.
     if let Some(fox) = foxes.iter().find(|fox| fox.id == fired.id)
@@ -426,7 +432,7 @@ pub fn bring_back(company: &Company, fired: &Fired, trash: &Path) -> Result<Brou
         let _ = crate::fox::set_reports_to(&company.path, &fired.id, GOD);
     }
     let mut back = hand_back(company, fired);
-    back.grants_dropped = fired.grants.len() + usize::from(fired.trust_folders);
+    back.grants_dropped = fired.grants.len() + usize::from(fired.trust_folders) + fired.trust_projects.len();
     if let Some(path) = record_path(&company.path, fired) {
         let _ = std::fs::remove_file(path);
     }
@@ -682,9 +688,16 @@ mod tests {
         std::fs::write(&s.claude, "{\"projects\": {}}\n").unwrap();
         crate::folder_trust::grant_folder(&s.company.path, "fern", &folder, &s.claude, true).unwrap();
         crate::fox::set_trust_folders(&s.company.path, "fern", true).unwrap();
+        // A project's folder trusted for Fern alone, and for Fern and Reed.
+        let alone = s.company.path.join("projects").join(&s.project.id).join("tasks");
+        std::fs::create_dir_all(&alone).unwrap();
+        crate::fox::trust_project(&s.company.path, "fern", &s.project.id).unwrap();
+        let scope = format!("project:{}", s.project.id);
+        crate::folder_trust::trust_claude_for(&s.company.path, &["fern".to_string()], &scope, &s.claude, &alone).unwrap();
         assert!(crate::folder_trust::claude_trusted(&s.claude, &folder));
         let fired = fire(&s.company, "fern", &Plan { successor: "reed".into(), new_lead: None }, &s.trash, &s.claude).unwrap();
-        assert!(fired.trust_folders && fired.grants.len() == 1);
+        assert!(fired.trust_folders && fired.grants.len() == 1 && fired.trust_projects == vec![s.project.id.clone()]);
+        assert!(!crate::folder_trust::claude_trusted(&s.claude, &alone), "a project entry that stood on it alone goes");
         assert!(crate::folder_trust::folder_grants(&s.company.path).is_empty(), "its grants go");
         assert!(!crate::folder_trust::claude_trusted(&s.claude, &folder), "and the trust nothing stands behind");
         // A new bot can't take its id while its record is kept.
@@ -695,7 +708,8 @@ mod tests {
 
         // Back, it has no trust until you allow it again.
         let back = bring_back(&s.company, &fired, &s.trash).unwrap();
-        assert_eq!(back.grants_dropped, 2);
+        assert_eq!(back.grants_dropped, 3);
+        assert!(s.company.foxes().iter().any(|fox| fox.id == "fern" && fox.trust_projects.is_empty()), "trust_projects is cleared");
         assert!(crate::folder_trust::folder_grants(&s.company.path).is_empty());
         assert!(!crate::folder_trust::claude_trusted(&s.claude, &folder));
         assert!(s.company.foxes().iter().any(|fox| fox.id == "fern" && !fox.trust_folders), "its own fox.toml no longer says so");
