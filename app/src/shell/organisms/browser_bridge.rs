@@ -353,6 +353,8 @@ impl Shell {
         // The tab goes to the step's page, wherever it has been since, and its site's pages may
         // come and go (a sign-in form's answer) while you have it.
         let elsewhere = view.read(cx).page_url().as_deref() != Some(step.url.as_str());
+        // You have the tab now: what you do on it isn't held to the bot's rules.
+        view.update(cx, |view, cx| view.set_taken(true, cx));
         if !step.url.is_empty() {
             view.update(cx, |view, cx| {
                 view.pass_host(browser::host_of(&step.url).ok());
@@ -685,6 +687,8 @@ async fn run(request: &Value, window: WindowHandle<Shell>, cx: &mut AsyncApp) ->
                 || step == "back"
                 || (approval.is_some() || always) && browser::approval_opens(&driver.company, driver.id(), &url);
             view.pass_host(if passes { host.clone() } else { None });
+            // The bot's step takes the tab back from you.
+            view.set_taken(false, cx);
             view.take_blocked();
             if step == "open" {
                 view.navigate(url.clone(), window, cx);
