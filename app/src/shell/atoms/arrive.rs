@@ -102,6 +102,14 @@ pub(crate) fn arrivals(list: &str, rows: &[(String, Entry)], busy: bool, cx: &Ap
     Arrivals { rows, reduced }
 }
 
+/// Row `key` of `list` is there already: it draws still when it comes. For your own post taking
+/// the place of the row that showed it on its way, so it never fades in a second time.
+pub(crate) fn settle(list: &str, key: &str) {
+    LISTS.with(|lists| {
+        lists.borrow_mut().entry(list.to_string()).or_default().known.insert(key.to_string());
+    });
+}
+
 /// [`arrivals`] for rows already built into `body`: `at` gives each one's place in it, key
 /// and entry, in order. Rows not named there (day lines, cards) draw as they are.
 pub(crate) fn play_in(list: &str, body: &mut [AnyElement], at: &[(usize, String, Entry)], busy: bool, cx: &App) {
@@ -261,6 +269,22 @@ mod tests {
             next_render();
             let now = arrivals(list, &[("you".into(), Entry::Quick), ("reply".into(), Entry::Rise)], false, cx);
             assert!(now.rows.get("reply").is_some_and(|arrival| arrival.handoff));
+        });
+    }
+
+    /// Your post that takes the place of the row that showed it on its way draws still: it was
+    /// on screen already, so it never fades in again. Anything after it still arrives.
+    #[gpui::test]
+    fn a_settled_post_of_yours_draws_still(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let list = "test-settle";
+            next_render();
+            arrivals(list, &keys(&["a"]), false, cx);
+            settle(list, "mine");
+            next_render();
+            assert!(!arrivals(list, &[("a".into(), Entry::Rise), ("mine".into(), Entry::Quick)], false, cx).plays("mine"));
+            next_render();
+            assert!(arrivals(list, &[("a".into(), Entry::Rise), ("mine".into(), Entry::Quick), ("reply".into(), Entry::Rise)], false, cx).plays("reply"));
         });
     }
 }

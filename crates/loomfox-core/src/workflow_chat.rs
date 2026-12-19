@@ -161,6 +161,14 @@ pub fn save_draft(company: &Path, fox: &str, draft: &Workflow) -> Result<(), Str
 /// Your message, written down before the worker is asked. `files` are already saved in
 /// [`files_dir`]; a message may be only files.
 pub fn say(company: &Path, fox: &str, text: &str, files: &[PathBuf]) -> Result<Turn, String> {
+    let turn = yours(text, files)?;
+    keep(company, fox, &turn)?;
+    Ok(turn)
+}
+
+/// Your message as [`say`] writes it, not written yet (refused as `say` refuses): the app
+/// shows it at once and writes it with [`keep`] off the UI thread.
+pub fn yours(text: &str, files: &[PathBuf]) -> Result<Turn, String> {
     let text = text.trim();
     if text.is_empty() && files.is_empty() {
         return Err("Write something to send.".into());
@@ -168,9 +176,12 @@ pub fn say(company: &Path, fox: &str, text: &str, files: &[PathBuf]) -> Result<T
     if text.len() > MAX_MESSAGE {
         return Err(format!("Keep a message under {} KB.", MAX_MESSAGE / 1000));
     }
-    let turn = Turn { ts: crate::time::now(), by: GOD.into(), text: text.to_string(), files: files.to_vec(), ..Turn::default() };
-    append(company, fox, &turn)?;
-    Ok(turn)
+    Ok(Turn { ts: crate::time::now(), by: GOD.into(), text: text.to_string(), files: files.to_vec(), ..Turn::default() })
+}
+
+/// Writes down `turn` (from [`yours`]) as it is.
+pub fn keep(company: &Path, fox: &str, turn: &Turn) -> Result<(), String> {
+    append(company, fox, turn)
 }
 
 /// A message by `by` (a bot's id, or GOD) kept as it was said elsewhere: a bot's mail you
