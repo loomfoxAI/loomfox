@@ -4297,6 +4297,37 @@ mod tests {
             assert!(shell.read_with(cx, |shell, _| shell.tp.subs.add.is_none()), "no Add sub-task row");
         }
 
+        /// The bug: with the Fire sheet open over a chat whose box had the keys, Esc only left
+        /// the box, the sheet stayed, and the next message typed went nowhere. Esc closes the
+        /// sheet first and the box keeps what you type.
+        #[gpui::test]
+        fn escape_closes_a_sheet_before_it_leaves_the_box(cx: &mut TestAppContext) {
+            let (_dir, root, _project, made) = root();
+            let company = root.join("globes/demo/companies/opn");
+            std::fs::create_dir_all(company.join("foxes/mira")).unwrap();
+            std::fs::write(company.join("foxes/mira/fox.toml"), "name = \"Mira\"\nagent = \"claude\"\n").unwrap();
+            let (shell, cx) = open(cx, &root, &made.key);
+            shell.update_in(cx, |shell, window, cx| {
+                shell.refresh(cx);
+                let handle = shell.tp.reply.read(cx).focus_handle(cx);
+                window.focus(&handle, cx);
+            });
+            cx.run_until_parked();
+            shell.update_in(cx, |shell, window, cx| {
+                shell.open_fire_sheet("mira", None, window, cx);
+                let handle = shell.tp.reply.read(cx).focus_handle(cx);
+                window.focus(&handle, cx);
+            });
+            cx.run_until_parked();
+            assert!(shell.read_with(cx, |shell, _| shell.co.fire.is_some()), "the sheet is open");
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+            assert!(shell.read_with(cx, |shell, _| shell.co.fire.is_none()), "Esc closed the sheet");
+            cx.simulate_input("Do it now");
+            cx.run_until_parked();
+            assert_eq!(reply_text(&shell, cx), "Do it now");
+        }
+
         /// With the page itself focused (nothing typed in), S still opens Add sub-task.
         #[gpui::test]
         fn s_on_the_page_opens_add_subtask(cx: &mut TestAppContext) {

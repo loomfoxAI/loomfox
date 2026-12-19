@@ -268,6 +268,45 @@ impl Shell {
 
     /// Closes the Fire and Make lead sheets and drops Undo: on a switch of company or globe,
     /// nothing opened for one company acts on another.
+    /// Esc with a company sheet open (Fire, Make lead, Stop, Delete task, Leave, Request
+    /// changes, Answer) closes it first, wherever the keys are: a chat box behind it keeps its
+    /// focus and what you type next. False when no sheet is open, or its box's IME composes.
+    pub(in crate::shell) fn close_sheet_on_escape(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.mode != crate::shell::COMPANIES_MODE {
+            return false;
+        }
+        let composing = |input: &gpui::Entity<crate::ui::input::TextInput>| input.read(cx).is_composing();
+        // Drawn only over their own company's pages.
+        let here = self.current_company().map(|company| company.path.clone());
+        let shown = |company: &std::path::PathBuf| here.as_ref() == Some(company);
+        let closed = if self.co.fire.as_ref().is_some_and(|sheet| shown(&sheet.company)) {
+            self.co.fire = None;
+            true
+        } else if self.co.make_lead.as_ref().is_some_and(|sheet| shown(&sheet.company)) {
+            self.co.make_lead = None;
+            true
+        } else if self.co.stop.take().is_some() {
+            true
+        } else if self.co.task_delete.as_ref().is_some_and(|sheet| shown(&sheet.company) && !sheet.busy) {
+            self.co.task_delete = None;
+            true
+        } else if self.co.bot.leave.take().is_some() {
+            true
+        } else if self.co.changes.as_ref().is_some_and(|(_, input)| !composing(input)) {
+            self.co.changes = None;
+            true
+        } else if self.co.answer.as_ref().is_some_and(|(_, input)| !composing(input)) {
+            self.co.answer = None;
+            true
+        } else {
+            false
+        };
+        if closed {
+            cx.notify();
+        }
+        closed
+    }
+
     pub(in crate::shell) fn clear_fire_state(&mut self) {
         self.co.fire = None;
         self.co.fire_undo = None;
