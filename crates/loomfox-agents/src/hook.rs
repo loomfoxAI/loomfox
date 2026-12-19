@@ -124,7 +124,12 @@ pub fn bridge_permission(session: &Path, payload: &Value, wait: Duration, poll: 
         return None;
     }
     let (company, run) = loomfox_core::dispatch::by_session_file(session)?;
-    let fox = run.worker.clone().filter(|_| run.ended.is_none())?;
+    let worker = run.worker.clone().filter(|_| run.ended.is_none())?;
+    // Whose run it is, from Loomfox's own launch record when there is one: the run record in
+    // the company folder can be rewritten by the agent, so only the launch record is "bound".
+    let launched = loomfox_core::dispatch::launch_bot(session, &company);
+    let bound = launched.is_some();
+    let fox = launched.unwrap_or(worker);
     let input = payload.get("tool_input").cloned().unwrap_or(Value::Null);
     // What you are shown is the whole call, never cut: one too long to read is refused.
     let target = command::target_of(tool, &input);
@@ -140,6 +145,11 @@ pub fn bridge_permission(session: &Path, payload: &Value, wait: Duration, poll: 
     // project's settings), or the request must be read in full first.
     let cwd_usual = !cwd.is_empty()
         && loomfox_core::dispatch::launch_dir(session).is_some_and(|dir| Path::new(&cwd).canonicalize().is_ok_and(|cwd| cwd.starts_with(dir)));
+    // Always allow: a rule you kept for this bot and this exact command answers it unasked, for a
+    // run Loomfox launched for that bot, in the folder it launched it in.
+    if bound && cwd_usual && loomfox_core::approval::command_rules::covers(&company, &fox, tool, &input) {
+        return Some(permission_output(true, ""));
+    }
     let place = match (&run.channel, &project) {
         (_, Some(project)) => project.name.clone(),
         (Some(channel), None) => format!("#{channel}"),
@@ -154,6 +164,7 @@ pub fn bridge_permission(session: &Path, payload: &Value, wait: Duration, poll: 
         target,
         cwd,
         cwd_usual,
+        bound,
         place,
         project: Some(run.project.clone()).filter(|id| !id.is_empty()),
         task: run.task.clone(),
@@ -683,6 +694,48 @@ mod tests {
         let out = bridge_permission(&file, &push(), Duration::from_millis(600), Duration::from_millis(10)).unwrap();
         forging.join().unwrap();
         assert!(out.contains("\"deny\""), "{out}");
+    }
+
+    #[test]
+    fn an_always_allow_rule_answers_only_its_exact_command_for_its_bot() {
+        use loomfox_core::approval::command_rules::add_rule;
+        loomfox_core::git::use_trust_file_on_this_thread(state_file());
+        let (_dir, company, file) = bot_run();
+        let forge = company.join("projects/forge");
+        let call = |command: &str, wait: Duration| {
+            let payload = json!({"tool_name":"Bash","tool_input":{"command": command},"cwd": forge.to_string_lossy()});
+            bridge_permission(&file, &payload, wait, Duration::from_millis(10)).unwrap()
+        };
+        let filed = || loomfox_core::approval::list(&company).len();
+        add_rule(&company, "nadia", "date -u").unwrap();
+        // No launch record of whose run it is: the run record alone (the agent can write it)
+        // never lets a rule answer.
+        loomfox_core::dispatch::record_launch_dir(&file, &forge).unwrap();
+        assert!(call("date -u", Duration::from_millis(50)).contains("\"deny\""));
+        assert_eq!(filed(), 1, "it asked");
+        loomfox_core::dispatch::record_launch_bot(&file, &company, "nadia").unwrap();
+        // The exact command: allowed, nothing filed.
+        let out: Value = serde_json::from_str(&call("date -u", Duration::from_millis(50))).unwrap();
+        assert_eq!(out["hookSpecificOutput"]["decision"]["behavior"], "allow");
+        assert_eq!(filed(), 1, "nothing filed");
+        // Any other text asks (and, unanswered, is denied).
+        for other in ["date -u -R", "date -u; id", "date"] {
+            assert!(call(other, Duration::from_millis(50)).contains("\"deny\""), "{other}");
+        }
+        assert_eq!(filed(), 4);
+        // Another bot's rule, or a forged worker in the run record, covers nothing here.
+        let toml = std::fs::read_dir(file.parent().unwrap().join("runs"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "toml"))
+            .unwrap();
+        add_rule(&company, "mira", "uname -a").unwrap();
+        let text = std::fs::read_to_string(&toml).unwrap().replace("worker = \"nadia\"", "worker = \"mira\"");
+        std::fs::write(&toml, text).unwrap();
+        assert!(call("uname -a", Duration::from_millis(50)).contains("\"deny\""));
+        // Outside the folder it was launched in: asks.
+        let payload = json!({"tool_name":"Bash","tool_input":{"command": "date -u"},"cwd": company.to_string_lossy()});
+        assert!(bridge_permission(&file, &payload, Duration::from_millis(50), Duration::from_millis(10)).unwrap().contains("\"deny\""));
     }
 
     #[test]

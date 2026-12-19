@@ -58,6 +58,8 @@ enum Revoke {
     Folder(String, String),
     /// Claude Code's trust of a folder Loomfox wrote that no bot stands behind any more.
     Left(String),
+    /// A bot's Always allow for one exact command (bot, command).
+    Command(String, String),
 }
 
 impl Shell {
@@ -1258,13 +1260,17 @@ impl Shell {
         for (ix, folder) in loomfox_core::folder_trust::left_trusted(&path, &claude_json).into_iter().enumerate() {
             rows.push((format!("left-{ix}"), folder.clone(), "Still trusted in Claude Code, though no bot has access any more.".into(), Revoke::Left(folder)));
         }
+        // Always allow: one row per bot and exact command, in the UI font like the card shows it.
+        for (ix, rule) in loomfox_core::approval::command_rules::rules(&path).into_iter().enumerate() {
+            rows.push((
+                format!("command-{ix}"),
+                t!("access.cmd_title", who = name_of(&rule.fox), command = rule.command).into_owned(),
+                t!("access.cmd_line").into_owned(),
+                Revoke::Command(rule.fox, rule.command),
+            ));
+        }
         if rows.is_empty() {
-            return div()
-                .id("access-none")
-                .text_sm()
-                .text_color(theme.muted_foreground)
-                .child("No bot may work in a folder unasked. When you allow one, it is listed here.")
-                .into_any_element();
+            return div().id("access-none").text_sm().text_color(theme.muted_foreground).child(t!("access.none")).into_any_element();
         }
         let list = rows.into_iter().map(|(id, title, line, revoke)| {
             let path = path.clone();
@@ -1307,6 +1313,17 @@ impl Shell {
             Revoke::Bot(bot) => revoke_bot(company, bot, &claude_json),
             Revoke::Folder(bot, folder) => revoke_folder(company, bot, folder, &claude_json),
             Revoke::Left(folder) => loomfox_core::folder_trust::remove_left(company, folder, &claude_json).map(|()| Default::default()),
+            Revoke::Command(bot, command) => {
+                let who = self.current_company().and_then(|company| company.profile(bot)).map(|fox| fox.name.clone()).unwrap_or_else(|| bot.clone());
+                let line = match loomfox_core::approval::command_rules::remove_rule(company, bot, command) {
+                    Ok(_) => t!("access.cmd_removed", who = who, command = command).into_owned(),
+                    Err(error) => error,
+                };
+                self.flash(line, cx);
+                self.reload(cx);
+                cx.notify();
+                return;
+            },
         };
         match taken {
             Ok(taken) => {

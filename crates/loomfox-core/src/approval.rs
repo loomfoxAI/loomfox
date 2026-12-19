@@ -101,7 +101,8 @@ use crate::time;
 
 pub mod blocks;
 pub mod command;
-pub use command::{ALLOWED_ONCE, CommandAnswer, NewCommandAsk, answer_command, ask_command};
+pub mod command_rules;
+pub use command::{ALLOWED_ONCE, ALWAYS_ALLOWED, CommandAnswer, NewCommandAsk, answer_command, ask_command};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -284,6 +285,10 @@ pub struct AccessRequest {
     /// record. When it isn't, the request is opened in full before it can be allowed.
     #[serde(default, skip)]
     pub cwd_usual: bool,
+    /// Whether Always allow can be offered for this command request: only from the record
+    /// ([`command::CommandRecord::can_always`]), never the company folder.
+    #[serde(default, skip)]
+    pub always: bool,
     /// A command request's tool, as its agent names it: "Bash", "WebFetch".
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub tool: String,
