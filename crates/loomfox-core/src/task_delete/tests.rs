@@ -141,7 +141,9 @@ fn review_keeps_unmerged_work_as_a_trash_branch_and_undo_puts_the_worktree_back(
     assert_eq!(git::current_branch(&task.dir).as_deref(), Some(branch.as_str()));
     assert_eq!(git::dirty_files(&task.dir).unwrap(), vec!["notes.txt".to_string()]);
     let list = worktrees(&s.repo);
-    assert!(list.contains(&format!("worktree {}", task.dir.real_path().unwrap().display())), "{list}");
+    // Git writes `/` in paths on Windows too.
+    let dir = task.dir.real_path().unwrap().display().to_string().replace('\\', "/");
+    assert!(list.contains(&format!("worktree {dir}")), "{list}");
     assert!(!list.contains("prunable") && !list.contains("Trash"), "{list}");
     assert_eq!(s.get(&task).unwrap().status, TaskStatus::Review);
 }
