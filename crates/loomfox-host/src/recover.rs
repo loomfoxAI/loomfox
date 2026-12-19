@@ -561,6 +561,8 @@ fn plan_in(host_dir: &Path, file: &Path, agents: &[AgentSpec]) -> Result<Recover
     else {
         return Err(format!("{} has no start record", file.display()));
     };
+    // A task deleted since unlinked it: it starts again with no task.
+    let task = task.and(session::task_of(&records));
     // The folder as it really is, so what is checked is what it starts in.
     let cwd = PathBuf::from(&worktree).canonicalize().ok().filter(|cwd| cwd.is_dir()).ok_or_else(|| format!("{worktree} is gone"))?;
     // Yours: never a bot's identity, whatever the file says.
