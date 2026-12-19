@@ -152,12 +152,18 @@ struct Guard {
 impl Guard {
     /// Whether the bot's rules block `url`'s site outright (Never): kept out even while you have
     /// the tab, and out of the page's frames.
+    /// A web address whose site can't be read, or whose rules can't be, counts as blocked.
     fn never(&self, url: &str) -> bool {
         let Some(driver) = &self.driver else { return false };
-        let Ok(host) = loomfox_core::browser::host_of(url) else { return false };
-        !host.is_empty()
-            && loomfox_core::browser::browser(&driver.company, driver.id())
-                .is_ok_and(|rules| rules.site(&host) == loomfox_core::browser::Policy::Never)
+        let lower = url.trim().to_ascii_lowercase();
+        if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+            return false;
+        }
+        let Ok(host) = loomfox_core::browser::host_of(url) else { return true };
+        match loomfox_core::browser::browser(&driver.company, driver.id()) {
+            Ok(rules) => host.is_empty() || rules.site(&host) == loomfox_core::browser::Policy::Never,
+            Err(_) => true,
+        }
     }
 
     /// A load inside one of the page's frames: any web page but the sites the rules block.
@@ -348,7 +354,11 @@ impl BrowserView {
     /// Take over: you drive the tab (`true`) until the bot's next step takes it back (`false`).
     pub fn set_taken(&self, taken: bool, cx: &mut Context<Self>) {
         let mut guard = self.guard.borrow_mut();
-        guard.signin = None;
+        // Taking the tab back ends any sign-in hand-off; taking it over keeps one, so answering
+        // that sign-in still gives the tab back.
+        if !taken {
+            guard.signin = None;
+        }
         if guard.taken != taken {
             guard.taken = taken;
             cx.notify();
@@ -991,6 +1001,7 @@ mod tests {
         assert!(bots.frame_allows("https://newassets.hcaptcha.com/captcha/v1/static/hcaptcha.html"), "a page's frames load");
         assert!(!bots.frame_allows("https://ads.tracker.example.net/frame"), "but not from a site the rules block");
         assert!(!bots.frame_allows("file:///etc/passwd"));
+        assert!(!bots.frame_allows("https://bad_host!.example.net/"), "an address whose site can't be read stays out");
     }
 
     #[test]

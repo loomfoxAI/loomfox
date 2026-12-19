@@ -734,9 +734,15 @@ async fn run(request: &Value, window: WindowHandle<Shell>, cx: &mut AsyncApp) ->
     let page = eval(&view, window, READ_JS, cx).await;
     // The page may have moved since the step was let through (a redirect, a script, or while you
     // had the tab): its text goes back only if the rules let the bot be where it is now.
+    // Both the address read with the text and where the tab is now must be allowed.
+    let read_at = page.as_ref().and_then(|page| page["url"].as_str()).map(String::from);
     let now = window.update(cx, |_, _, cx| view.read(cx).page_url()).ok().flatten();
-    if let Some(now) = now.filter(|now| !window.update(cx, |_, _, cx| view.read(cx).may_be_on(now)).unwrap_or(false)) {
-        let why = format!("The page is now on {now}, which the rules don't allow on its own. Open it with `loomfox browser open` to ask.");
+    let off = [read_at, now].into_iter().flatten().find(|at| {
+        !window.update(cx, |_, _, cx| view.read(cx).may_be_on(at)).unwrap_or(false)
+    });
+    if let Some(off) = off {
+        let site = browser::host_of(&off).ok().filter(|host| !host.is_empty()).unwrap_or_else(|| "another site".into());
+        let why = format!("The page is now on {site}, which the rules don't allow on its own. Open it with `loomfox browser open` to ask.");
         log(&entry, Outcome::Refused, approval, &why);
         return reply("refused", why);
     }
