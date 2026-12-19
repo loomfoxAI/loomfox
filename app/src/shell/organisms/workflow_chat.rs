@@ -663,7 +663,11 @@ impl Shell {
             let mut gone: Option<u64> = None;
             let mut was_held = false;
             loop {
-                if let Some(turn) = workflow_chat::reply_after(workflow_chat::turns(&launch_path, &launch_fox), before) {
+                // Only the run watched (the one started or mailed for it, or the one your Allow
+                // started) by this bot; none while no run is known.
+                if let Some(turn) = workflow_chat::reply_after(workflow_chat::turns(&launch_path, &launch_fox), before, &launch_fox, watch) {
+                    // Answered: nothing kept for an Allow to start again.
+                    let _ = workflow_chat::take_held(&launch_path, &launch_fox);
                     let said = said_after_reply(&open, turn.run.unwrap_or_default(), &turn);
                     return Ok::<(Turn, Option<String>), String>((turn, said));
                 }
@@ -682,9 +686,10 @@ impl Shell {
                 }
                 let live = |n: u32| loomfox_core::dispatch::get(&open, n).is_some_and(|run| run.ended.is_none());
                 if !watch.is_some_and(live) {
-                    // Allow ended the run stopped at the question and started another for it.
+                    // Allow ended the run stopped at the question and started another for it: only
+                    // that one, as Allow recorded it in Loomfox's own state.
                     let after = watch.unwrap_or(first);
-                    watch = workflow_chat::dm_runs(&open, &launch_fox).into_iter().filter(|run| run.n > after && run.ended.is_none()).map(|run| run.n).max().or(watch);
+                    watch = workflow_chat::allowed_run(&launch_path, &launch_fox).filter(|n| *n > after && live(*n)).or(watch);
                 }
                 // Gone a moment (between your Allow and the run it starts), or for good.
                 let now = loomfox_core::time::now_secs();
@@ -692,7 +697,7 @@ impl Shell {
                 let grace = if was_held { DM_ALLOWED_SECS } else { DM_GONE_SECS };
                 if gone.is_some_and(|at| now.saturating_sub(at) >= grace) || now.saturating_sub(since) > DM_WAIT_SECS {
                     // A reply sent just before it ended.
-                    let turn = workflow_chat::reply_after(workflow_chat::turns(&launch_path, &launch_fox), before).ok_or_else(|| t!("dm.no_reply").into_owned())?;
+                    let turn = workflow_chat::reply_after(workflow_chat::turns(&launch_path, &launch_fox), before, &launch_fox, watch).ok_or_else(|| t!("dm.no_reply").into_owned())?;
                     let said = said_after_reply(&open, turn.run.unwrap_or_default(), &turn);
                     return Ok((turn, said));
                 }

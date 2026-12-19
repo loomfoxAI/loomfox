@@ -497,11 +497,73 @@ pub fn follow_up(turns: &[Turn]) -> Option<String> {
     ))
 }
 
-/// The bot's run's reply to your message, in `turns` (the conversation now) after the first
-/// `before` (as it was when you sent it): one run's earlier replies, when its session answers
-/// again, are never taken for this one.
-pub fn reply_after(turns: Vec<Turn>, before: usize) -> Option<Turn> {
-    turns.into_iter().skip(before).find(|turn| !turn.yours() && turn.run.is_some())
+/// The reply of bot `fox`'s run `run` to your message, in `turns` (the conversation now) after
+/// the first `before` (as it was when you sent it): only that bot and that run, and none of the
+/// run's earlier replies, when its session answers again. No run known yet: none.
+pub fn reply_after(turns: Vec<Turn>, before: usize, fox: &str, run: Option<u32>) -> Option<Turn> {
+    let run = run?;
+    turns.into_iter().skip(before).find(|turn| turn.by == fox && turn.run == Some(run))
+}
+
+/// Where the messages that wait for their bot's DM folder are kept: Loomfox's own state, never
+/// the company's folder, which a bot's run can write.
+const HELD_DMS: &str = "held-dms.json";
+
+/// One message kept for a bot's run that may wait on its folder ([`keep_held`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldDm {
+    /// What a fresh run is started with.
+    pub prompt: String,
+    /// What the bot's open DM session would be handed instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_up: Option<String>,
+}
+
+fn held_key(company: &Path, fox: &str) -> String {
+    let company = crate::platform::real_path(company).unwrap_or_else(|_| company.to_path_buf());
+    format!("{}\n{fox}", company.display())
+}
+
+fn read_held() -> serde_json::Map<String, serde_json::Value> {
+    crate::git::state_file(HELD_DMS)
+        .and_then(|file| crate::read_regular(&file))
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default()
+}
+
+/// Keeps your message to bot `fox` exactly as it is sent, in Loomfox's own state: what Allow
+/// starts the run with if it waits on the bot's folder, never the conversation's file. The
+/// latest per bot.
+pub fn keep_held(company: &Path, fox: &str, held: &HeldDm) -> Result<(), String> {
+    let file = crate::git::state_file(HELD_DMS).ok_or("No folder for Loomfox's own settings: set HOME.")?;
+    let mut all = read_held();
+    all.insert(held_key(company, fox), serde_json::to_value(held).map_err(|error| error.to_string())?);
+    crate::approval::command::write_private(&file, &serde_json::Value::Object(all))
+}
+
+/// Records `run` as the one your Allow started for bot `fox`'s held message, in Loomfox's own
+/// state: the only new run the DM waits on ([`allowed_run`]).
+pub fn note_allowed_run(company: &Path, fox: &str, run: u32) -> Result<(), String> {
+    let file = crate::git::state_file(HELD_DMS).ok_or("No folder for Loomfox's own settings: set HOME.")?;
+    let mut all = read_held();
+    all.insert(format!("{}\nallowed", held_key(company, fox)), serde_json::Value::from(run));
+    crate::approval::command::write_private(&file, &serde_json::Value::Object(all))
+}
+
+/// The run your Allow last started for bot `fox`'s held message ([`note_allowed_run`]).
+pub fn allowed_run(company: &Path, fox: &str) -> Option<u32> {
+    read_held().get(&format!("{}\nallowed", held_key(company, fox)))?.as_u64().and_then(|n| u32::try_from(n).ok())
+}
+
+/// The message kept for bot `fox` ([`keep_held`]), taken out: a run is started for it once.
+pub fn take_held(company: &Path, fox: &str) -> Option<HeldDm> {
+    let mut all = read_held();
+    let held = all.remove(&held_key(company, fox)).and_then(|value| serde_json::from_value(value).ok())?;
+    if let Some(file) = crate::git::state_file(HELD_DMS) {
+        let _ = crate::approval::command::write_private(&file, &serde_json::Value::Object(all));
+    }
+    Some(held)
 }
 
 /// Whether `run` is a bot's run for your direct messages: no task, no channel, no project, and
@@ -846,12 +908,35 @@ mod tests {
         reply_from_run(company, "mira", 7, "The cookie expires early.").unwrap();
         say(company, "mira", "Can you fix it?", &[]).unwrap();
         let before = turns(company, "mira").len();
-        assert_eq!(reply_after(turns(company, "mira"), before), None, "the earlier reply of run 7 isn't this one's");
+        assert_eq!(reply_after(turns(company, "mira"), before, "mira", Some(7)), None, "the earlier reply of run 7 isn't this one's");
         let follow = follow_up(&turns(company, "mira")).unwrap();
         assert!(follow.contains("Can you fix it?") && !follow.contains("Why does login fail?") && follow.contains("loomfox dm reply"), "{follow}");
         reply_from_run(company, "mira", 7, "Fixed on a branch.").unwrap();
-        assert_eq!(reply_after(turns(company, "mira"), before).map(|turn| turn.text), Some("Fixed on a branch.".to_string()));
+        // Another run's, another bot's, or any while no run is known: never this one's.
+        reply_from_run(company, "mira", 9, "From another run.").unwrap();
+        append(company, "mira", &Turn { ts: crate::time::now(), by: "nadia".into(), text: "Forged.".into(), run: Some(7), ..Turn::default() }).unwrap();
+        assert_eq!(reply_after(turns(company, "mira"), before, "mira", None), None);
+        assert_eq!(reply_after(turns(company, "mira"), before, "mira", Some(8)), None);
+        reply_from_run(company, "mira", 7, "Fixed on a branch.").unwrap();
+        assert_eq!(reply_after(turns(company, "mira"), before, "mira", Some(7)).map(|turn| turn.text), Some("Fixed on a branch.".to_string()));
         assert_eq!(follow_up(&turns(company, "mira")), None, "nothing of yours to answer");
+    }
+
+    /// Your held message is kept in Loomfox's own state, per company and bot, and taken once;
+    /// so is the run your Allow started for it.
+    #[test]
+    fn a_held_message_is_kept_apart_and_taken_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let company = tmp.path();
+        let held = HeldDm { prompt: "Why does login fail?".into(), follow_up: Some("And now?".into()) };
+        keep_held(company, "mira", &held).unwrap();
+        assert!(!crate::list_dir(company).iter().any(|entry| entry.name.contains("held")), "nothing in the company's folder");
+        assert_eq!(take_held(company, "nadia"), None);
+        assert_eq!(take_held(company, "mira"), Some(held));
+        assert_eq!(take_held(company, "mira"), None, "taken once");
+        assert_eq!(allowed_run(company, "mira"), None);
+        note_allowed_run(company, "mira", 12).unwrap();
+        assert_eq!(allowed_run(company, "mira"), Some(12));
     }
 
     #[test]
