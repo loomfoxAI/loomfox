@@ -1066,7 +1066,14 @@ impl Shell {
     fn approval_command(&self, item: &Approval, ask: &loomfox_core::approval::AccessRequest, theme: &Theme) -> AnyElement {
         // All of it, as the agent asked, line by line: nothing is cut.
         let bash = ask.tool == "Bash" || ask.tool.is_empty();
-        let lines: Vec<String> = ask.target.lines().enumerate().map(|(ix, line)| if bash && ix == 0 { format!("$ {line}") } else { line.to_string() }).collect();
+        // What doesn't print as itself shows escaped, so what you read is what runs.
+        let lines: Vec<String> = ask
+            .target
+            .split('\n')
+            .map(loomfox_core::visible::escaped)
+            .enumerate()
+            .map(|(ix, line)| if bash && ix == 0 { format!("$ {line}") } else { line })
+            .collect();
         let place = [Some(ask.place.clone()).filter(|place| !place.is_empty()), item.task.clone().map(|task| t!("appr.cmd_task", task = task).into_owned())]
             .into_iter()
             .flatten()
@@ -2097,6 +2104,9 @@ impl Shell {
         if ask.kind == loomfox_core::approval::AccessKind::Command {
             if !ask.tool.is_empty() {
                 rows.push(kv_row(t!("appr.tool"), ask.tool.clone(), theme));
+            }
+            if !ask.cwd.is_empty() {
+                rows.push(kv_row(t!("appr.cmd_cwd"), div().flex_1().min_w_0().child(loomfox_core::visible::escaped(&ask.cwd)), theme));
             }
             let now = loomfox_core::time::now_secs();
             if item.waiting(now)
