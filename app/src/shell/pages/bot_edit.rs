@@ -836,7 +836,7 @@ impl Shell {
             && self.current_company().is_none_or(|c| loomfox_core::worker::globe_model(&c.path, &agent).is_none());
         let codex_note = globe_default.then(|| {
             let name = spec.as_ref().map(|spec| spec.name.clone()).unwrap_or_default();
-            probed("worker-codex-default", div().px_4().text_xs().text_color(theme.muted_foreground).child(t!("bot.uses_default_model", name = name).to_string()))
+            crate::shell::templates::companies::probed_wide("worker-codex-default", div().px_4().text_xs().text_color(theme.muted_foreground).child(t!("bot.uses_default_model", name = name).to_string()))
         });
         // Only agents that start clean (Claude Code's settings sources) have the switch.
         let setup = spec.as_ref().is_some_and(|spec| spec.caps.clean_settings).then(|| {
@@ -940,13 +940,12 @@ impl Shell {
 
     /// Under the model of a bot on Ollama: what to type, where it runs (this computer, another
     /// one, or Ollama's cloud for a `:cloud` tag), and the context length its agent needs.
-    fn bot_ollama_notes(&self, on_ollama: bool, model: &str, theme: &Theme) -> Option<AnyElement> {
-        if !on_ollama {
-            return None;
-        }
-        let company = self.current_company()?;
+    fn bot_ollama_notes(&self, on_ollama: bool, model: &str, theme: &Theme) -> Vec<AnyElement> {
+        let Some(company) = self.current_company().filter(|_| on_ollama) else {
+            return Vec::new();
+        };
         let model = model.trim();
-        let note = |id: &'static str, text: String| probed(id, div().px_4().text_xs().text_color(theme.muted_foreground).child(text));
+        let note = |id: &'static str, text: String| crate::shell::templates::companies::probed_wide(id, div().px_4().text_xs().text_color(theme.muted_foreground).child(text));
         let place = match loomfox_core::ollama::host_for(&company.path) {
             _ if model.is_empty() => t!("bot.ollama_tag").to_string(),
             _ if loomfox_core::ollama::on_ollama_cloud(model) => t!("bot.ollama_cloud", model = model).to_string(),
@@ -954,15 +953,8 @@ impl Shell {
             Ok(host) => t!("bot.ollama_there", host = host).to_string(),
             Err(error) => error,
         };
-        Some(
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(note("worker-ollama-place", place))
-                .child(note("worker-ollama-context", t!("bot.ollama_context").to_string()))
-                .into_any_element(),
-        )
+        // Full width (probed_wide), so each line wraps at the card's edge instead of running past it.
+        vec![note("worker-ollama-place", place), note("worker-ollama-context", t!("bot.ollama_context").to_string())]
     }
 
     /// Profile's last card: Pause (or Resume) and Remove, both at once.
