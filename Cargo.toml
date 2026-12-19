@@ -4,7 +4,7 @@ members = ["app", "crates/loomfox-core", "crates/loomfox-agents", "crates/loomfo
 default-members = ["app", "crates/loomfox-core", "crates/loomfox-agents", "crates/loomfox-term", "crates/loomfox-host", "crates/loomfox-cli"]
 
 [workspace.package]
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/loomfoxAI/loomfox"
@@ -13,10 +13,10 @@ publish = false
 
 [workspace.dependencies]
 # The version is what crates.io resolves; the path is what this workspace builds.
-loomfox-core = { path = "crates/loomfox-core", version = "0.1.4" }
-loomfox-agents = { path = "crates/loomfox-agents", version = "0.1.4" }
-loomfox-term = { path = "crates/loomfox-term", version = "0.1.4" }
-loomfox-host = { path = "crates/loomfox-host", version = "0.1.4" }
+loomfox-core = { path = "crates/loomfox-core", version = "0.1.5" }
+loomfox-agents = { path = "crates/loomfox-agents", version = "0.1.5" }
+loomfox-term = { path = "crates/loomfox-term", version = "0.1.5" }
+loomfox-host = { path = "crates/loomfox-host", version = "0.1.5" }
 # hyuskui is tested against this Zed commit; keep both GPUI crates on it.
 gpui = { git = "https://github.com/zed-industries/zed", rev = "a36d4850f3c087bfef8a3552e2e15d72d97efdf4" }
 # font-kit: macOS text. Without it gpui_macos uses a no-op text system and draws no text at all.
