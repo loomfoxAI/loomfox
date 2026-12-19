@@ -216,6 +216,34 @@ fn rewrite_body(item: Approval, said: &str) -> Approval {
     }
 }
 
+/// What a git `op` (fetch, push) in `project`'s repository `repo` came to, put where you see it:
+/// a certificate or sign-in failure files (or brings up to date) the project's git request; a
+/// success closes it. Anything else (a network that is down) is left to the caller.
+pub fn note_git(project: &crate::Project, repo: &std::path::Path, op: &str, result: &Result<(), String>, task: Option<&str>) {
+    let Some(company) = project.path.parent().filter(|dir| dir.file_name().is_some_and(|name| name == "projects")).and_then(std::path::Path::parent) else { return };
+    match result {
+        Ok(()) => {
+            git_fixed(company, &project.id);
+        },
+        Err(said) => {
+            let url = crate::git::origin_url(repo);
+            let Some(host) = crate::blockers::git_host(said, url.as_deref()) else { return };
+            let new = NewGitAsk {
+                project: project.id.clone(),
+                project_name: project.name.clone(),
+                host,
+                op: op.into(),
+                said: said.clone(),
+                task: task.map(str::to_string),
+                ..NewGitAsk::default()
+            };
+            if let Err(error) = ask_git(company, &new) {
+                eprintln!("loomfox: couldn't file the git request: {error}");
+            }
+        },
+    }
+}
+
 /// Git reached the host for `project` again: its request closes.
 pub fn git_fixed(company: &Path, project: &str) -> Option<Approval> {
     let item = open_of(company, AccessKind::Git, |ask| ask.project.as_deref() == Some(project))?;
