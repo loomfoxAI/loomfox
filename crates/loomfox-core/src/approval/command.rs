@@ -5,7 +5,13 @@
 //! denies it and says why ([`expire_command`]).
 //!
 //! Loomfox never answers for you: Allow once lets this one call run; Always allow also adds a
-//! rule to the bot's own settings ([`crate::worker::allow_rule`]), never yours or another bot's.
+//! rule for that bot alone ([`crate::worker::allow_rule`]), never yours or another bot's.
+//!
+//! The item in the company folder is what Needs you shows; the agent can write that folder, so
+//! nothing there decides. Your answer is also written to Loomfox's own state folder, bound to
+//! the request's number, its session and a hash of the exact text you were shown
+//! ([`private_decision`]), and only that is what the hook hands over. Always allow rules live
+//! there too.
 
 use std::path::Path;
 
@@ -22,6 +28,22 @@ pub const DENIED: &str = "Denied";
 pub const TIMED_OUT: &str = "No answer in";
 /// The note on a command request its agent stopped waiting on (its turn ended).
 pub const GONE: &str = "The agent stopped waiting for this.";
+
+/// The most a request may hold for you to read; a longer call is denied without asking.
+pub const MAX_TARGET: usize = 64 * 1024;
+
+/// Commands whose program and subcommand only read or check, so "Always allow" may cover the
+/// command with any arguments (`Bash(git status:*)`). Everything else is allowed exactly as asked.
+pub const SAFE_PREFIXES: [&str; 9] =
+    ["git status", "git diff", "git log", "git show", "git branch", "cargo check", "cargo test", "npm test", "pnpm test"];
+
+/// Programs that run other code (interpreters, launchers, shells): never a prefix rule, and never
+/// allowed always, even exactly (the code they run can change under the same words).
+const RUNNERS: [&str; 40] = [
+    "sudo", "su", "doas", "env", "sh", "bash", "zsh", "fish", "dash", "ksh", "xargs", "eval", "exec", "nohup", "time",
+    "timeout", "nice", "command", "osascript", "open", "python", "python3", "node", "deno", "bun", "perl", "ruby", "php",
+    "npx", "uvx", "uv", "find", "ssh", "make", "awk", "gawk", "sed", "watch", "script", "pnpx",
+];
 
 /// How long a command request waits for you before its hook denies it: 9 minutes, under
 /// the 10 the hook is given ([`WAIT_SECS`] < the hook's timeout).
@@ -55,6 +77,8 @@ pub struct NewCommandAsk {
     pub session: Option<String>,
     /// The rule Always allow would add ([`rule_for`]); empty: Allow once and Deny only.
     pub rule: String,
+    /// [`target_hash`] of `target`, as the hook read it from the agent.
+    pub hash: String,
     /// Seconds until it is denied ([`WAIT_SECS`]).
     pub wait_secs: u64,
 }
@@ -75,13 +99,16 @@ pub fn ask_command(company: &Path, new: &NewCommandAsk) -> Result<Approval, Stri
     if new.fox.is_empty() || what.is_empty() {
         return Err("A command request needs the bot and what it asks to run.".into());
     }
+    if new.target.len() > MAX_TARGET {
+        return Err("This call is too long to read in Needs you.".into());
+    }
     let name = if new.name.trim().is_empty() { new.fox.clone() } else { new.name.trim().to_string() };
     let expires = time::rfc3339(std::time::UNIX_EPOCH + std::time::Duration::from_secs(time::now_secs() + new.wait_secs.max(1)));
     let ask = AccessRequest {
         kind: AccessKind::Command,
         fox: new.fox.clone(),
         agent: new.agent.clone(),
-        target: new.target.trim().to_string(),
+        target: new.target.clone(),
         place: new.place.clone(),
         why: format!("{name}'s turn is paused"),
         project: new.project.clone(),
@@ -89,6 +116,7 @@ pub fn ask_command(company: &Path, new: &NewCommandAsk) -> Result<Approval, Stri
         session: new.session.clone(),
         tool: new.tool.clone(),
         rule: new.rule.clone(),
+        hash: new.hash.clone(),
         expires: Some(expires),
         ..AccessRequest::default()
     };
@@ -131,6 +159,10 @@ pub fn answer_command(company: &Path, item: &Approval, answer: CommandAnswer) ->
     if expired(&current, time::now_secs()) {
         return Err("This request timed out: the bot was told no.".into());
     }
+    // Bound to what you were shown: the item's own text, hashed here, not a hash it carries.
+    if answer != CommandAnswer::Deny && target_hash(&ask.target) != ask.hash {
+        return Err("This request was changed after it was filed, so it can't be allowed. Deny it.".into());
+    }
     let (status, note) = match answer {
         CommandAnswer::Once => (Status::Approved, ALLOWED_ONCE),
         CommandAnswer::Always => {
@@ -142,6 +174,7 @@ pub fn answer_command(company: &Path, item: &Approval, answer: CommandAnswer) ->
         },
         CommandAnswer::Deny => (Status::Declined, DENIED),
     };
+    write_private(company, current.n, &ask, status == Status::Approved)?;
     update(&current, |meta| {
         meta.status = status;
         meta.decision_note = Some(note.into());
@@ -150,8 +183,46 @@ pub fn answer_command(company: &Path, item: &Approval, answer: CommandAnswer) ->
     })
 }
 
-/// What the hook hands the agent: Some(allow) once you answered (or it timed out, false), None
-/// while it waits. The reason goes with a no.
+/// The hash a request is bound to: of the exact text Needs you shows.
+pub fn target_hash(target: &str) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(target.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Where your answer to request `n` of `company` for `session` is kept: Loomfox's own state
+/// folder, never the company's.
+fn private_file(company: &Path, n: u32, session: &str) -> Option<std::path::PathBuf> {
+    use sha2::Digest;
+    let company = company.canonicalize().unwrap_or_else(|_| company.to_path_buf());
+    let key = format!("{}\0{n}\0{session}", company.display());
+    let name: String = sha2::Sha256::digest(key.as_bytes()).iter().take(16).map(|byte| format!("{byte:02x}")).collect();
+    crate::git::state_file("command-answers").map(|dir| dir.join(format!("{name}.json")))
+}
+
+fn write_private(company: &Path, n: u32, ask: &AccessRequest, allow: bool) -> Result<(), String> {
+    let session = ask.session.as_deref().unwrap_or_default();
+    let file = private_file(company, n, session).ok_or("No folder for Loomfox's own settings: set HOME.")?;
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+    }
+    let text = serde_json::json!({ "n": n, "session": session, "hash": ask.hash, "allow": allow }).to_string();
+    crate::write_atomic(&file, text.as_bytes()).map_err(|error| format!("{}: {error}", file.display()))
+}
+
+/// Your answer to request `n`, as the hook may trust it: only from Loomfox's own state folder,
+/// and only when it names this request, this session and this exact call (`hash`). Some(allow)
+/// once answered; None while it waits.
+pub fn private_decision(company: &Path, n: u32, session: &str, hash: &str) -> Option<bool> {
+    let file = private_file(company, n, session)?;
+    let value: serde_json::Value = serde_json::from_str(&crate::read_regular(&file)?).ok()?;
+    let matches = value["n"].as_u64() == Some(u64::from(n)) && value["session"].as_str() == Some(session) && value["hash"].as_str() == Some(hash);
+    let allow = value["allow"].as_bool()?;
+    let _ = std::fs::remove_file(&file);
+    Some(matches && allow)
+}
+
+/// What the item says: Some(allow) once answered (or timed out, false), None while it waits.
+/// For showing only: the hook decides by [`private_decision`]. The reason goes with a no.
 pub fn decision(item: &Approval) -> Option<(bool, String)> {
     command_of(item)?;
     match item.status {
@@ -198,56 +269,100 @@ pub fn close_session_commands(company: &Path, session: &str) {
     }
 }
 
-/// The rule Always allow adds for a call of `tool` with `input`, in Claude Code's permission
-/// syntax: `Bash(git push:*)` for a plain command (its program and subcommand), the bare tool
-/// for others. None when it would allow more than the call shows: a shell line with operators,
-/// redirections or substitutions, a command that runs another (`sudo`, `env`, `sh -c`), or a
-/// tool name that isn't a plain word.
-pub fn rule_for(tool: &str, input: &serde_json::Value) -> Option<String> {
-    if tool.is_empty() || !tool.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-        return None;
-    }
-    if tool != "Bash" {
-        // Reading and searching tools never ask; these do, and are allowed by name.
-        return matches!(tool, "WebFetch" | "WebSearch" | "Edit" | "Write" | "MultiEdit" | "NotebookEdit").then(|| tool.to_string());
-    }
-    let command = input.get("command").and_then(serde_json::Value::as_str)?.trim();
-    if command.is_empty() || command.contains(['\n', '\r', ';', '&', '|', '<', '>', '`', '$', '(', ')', '{', '}', '\\', '"', '\'', '*', '?', '[', ']', '#', '~', '!']) {
-        return None;
-    }
-    let mut words = command.split_whitespace();
-    let program = words.next()?;
-    let plain = |word: &str| word.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) && !word.starts_with('-');
-    if !plain(program) || program.contains('=') {
-        return None;
-    }
-    // These run whatever follows them: allowing them by name would allow anything.
-    const RUNNERS: [&str; 16] =
-        ["sudo", "su", "env", "sh", "bash", "zsh", "fish", "xargs", "eval", "exec", "nohup", "time", "command", "doas", "osascript", "open"];
-    if RUNNERS.contains(&program) {
-        return None;
-    }
-    let rule = match words.next().filter(|word| plain(word) && word.chars().next().is_some_and(|c| c.is_ascii_alphabetic())) {
-        Some(sub) => format!("Bash({program} {sub}:*)"),
-        None => format!("Bash({program}:*)"),
-    };
-    Some(rule)
+/// A shell line plain enough to name in a rule: no operators, redirections, substitutions,
+/// quotes, globs or line breaks, and a program that doesn't run other code ([`RUNNERS`]).
+fn plain_command(command: &str) -> bool {
+    let plain = |word: &str| !word.is_empty() && word.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':' | '=' | '@' | '+' | ',' | '%'));
+    let mut words = command.split(' ');
+    let Some(program) = words.next() else { return false };
+    !command.is_empty()
+        && command.trim() == command
+        && !command.contains("  ")
+        && plain(program)
+        && !program.contains(['=', '/'])
+        && !RUNNERS.contains(&program)
+        && !program.starts_with("python")
+        && words.all(plain)
 }
 
-/// Whether a stored rule is one [`rule_for`] could have written: what a bot's settings file may
-/// carry into its agent ([`crate::worker::allow_rule`]).
-pub fn valid_rule(rule: &str) -> bool {
-    let tool_ok = |tool: &str| !tool.is_empty() && tool.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-    match rule.split_once('(') {
-        None => tool_ok(rule) && rule != "Bash",
-        Some((tool, rest)) => {
-            let Some(inner) = rest.strip_suffix(":*)") else { return false };
-            tool == "Bash"
-                && !inner.is_empty()
-                && inner.split(' ').count() <= 2
-                && inner.split(' ').all(|word| !word.is_empty() && !word.starts_with('-') && word.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
+/// The rule Always allow adds for a call of `tool` with `input`, in Claude Code's permission
+/// syntax, never wider than the call you saw:
+/// - Bash: the exact command (`Bash(git push origin task/2)`), or for a read-only or check
+///   command on [`SAFE_PREFIXES`] the command with any arguments (`Bash(git status:*)`). None
+///   for a shell line that isn't plain ([`plain_command`]).
+/// - WebFetch: its domain (`WebFetch(domain:docs.rs)`).
+/// - Edit, Write, MultiEdit, NotebookEdit: edits under the run's folder `root`
+///   (`Edit(//Users/me/…/forge/**)`), when the file is inside it.
+/// - Anything else: None, so Allow once and Deny only.
+pub fn rule_for(tool: &str, input: &serde_json::Value, root: Option<&Path>) -> Option<String> {
+    let text = |key: &str| input.get(key).and_then(serde_json::Value::as_str);
+    match tool {
+        "Bash" => {
+            let command = text("command")?;
+            if !plain_command(command) {
+                return None;
+            }
+            let mut words = command.split(' ');
+            let prefix = format!("{} {}", words.next()?, words.next().unwrap_or_default());
+            Some(if SAFE_PREFIXES.contains(&prefix.as_str()) { format!("Bash({prefix}:*)") } else { format!("Bash({command})") })
         },
+        "WebFetch" => {
+            let url = text("url")?;
+            let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?;
+            let host: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-')).collect();
+            let next = rest[host.len()..].chars().next();
+            (host.contains('.') && next.is_none_or(|c| matches!(c, '/' | '?' | '#'))).then(|| format!("WebFetch(domain:{host})"))
+        },
+        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => {
+            let root = root?;
+            let file = Path::new(text("file_path").or_else(|| text("notebook_path"))?);
+            let usable = root.is_absolute() && root.components().count() > 3 && !root.to_string_lossy().contains(['(', ')', '*', '?', '[', ']', '{', '}']);
+            let inside = file.is_absolute() && !file.components().any(|part| matches!(part, std::path::Component::ParentDir)) && file.starts_with(root);
+            (usable && inside).then(|| format!("Edit(/{}/**)", root.display()))
+        },
+        _ => None,
     }
+}
+
+/// Whether a stored rule is one [`rule_for`] could have written: what a bot's grants may carry
+/// into its agent ([`crate::worker::allow_rule`]).
+pub fn valid_rule(rule: &str) -> bool {
+    let Some((tool, rest)) = rule.split_once('(') else { return false };
+    let Some(inner) = rest.strip_suffix(')') else { return false };
+    match tool {
+        "Bash" => match inner.strip_suffix(":*") {
+            Some(prefix) => SAFE_PREFIXES.contains(&prefix),
+            None => plain_command(inner),
+        },
+        "WebFetch" => inner.strip_prefix("domain:").is_some_and(|host| host.contains('.') && host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))),
+        "Edit" => inner.strip_prefix("//").and_then(|path| path.strip_suffix("/**")).is_some_and(|path| {
+            let root = Path::new("/").join(path);
+            !path.is_empty() && root.components().count() > 3 && !path.contains(['(', ')', '*', '?', '[', ']', '{', '}']) && !root.components().any(|part| matches!(part, std::path::Component::ParentDir))
+        }),
+        _ => false,
+    }
+}
+
+/// What a call shows you, whole, and its rule: a Bash command as it is; any other tool as its
+/// name and its whole input, one line when short, so the file content or the edit is in it too.
+pub fn target_of(tool: &str, input: &serde_json::Value) -> String {
+    if tool == "Bash"
+        && let Some(command) = input.get("command").and_then(serde_json::Value::as_str)
+    {
+        return command.to_string();
+    }
+    let compact = serde_json::to_string(input).unwrap_or_default();
+    if compact.chars().count() <= 120 && !compact.contains("\\n") {
+        format!("{tool} {compact}")
+    } else {
+        format!("{tool}\n{}", serde_json::to_string_pretty(input).unwrap_or(compact))
+    }
+}
+
+/// Whether Needs you must open the request on its page, where all of it shows, before it can be
+/// allowed: what a one-line row would cut (several lines, or long).
+pub fn needs_review(target: &str) -> bool {
+    target.contains('\n') || target.contains('\r') || target.chars().count() > 120
 }
 
 #[cfg(test)]
@@ -275,33 +390,58 @@ mod tests {
             place: "forge".into(),
             session: Some("/s/a.jsonl".into()),
             rule: rule.into(),
+            hash: target_hash("git push origin task/2-pr-checklist"),
             wait_secs: WAIT_SECS,
             ..NewCommandAsk::default()
         }
     }
 
     #[test]
-    fn rules_cover_only_what_the_call_shows() {
-        assert_eq!(rule_for("Bash", &json!({"command": "git push origin task/2"})).as_deref(), Some("Bash(git push:*)"));
-        assert_eq!(rule_for("Bash", &json!({"command": "ls"})).as_deref(), Some("Bash(ls:*)"));
-        assert_eq!(rule_for("Bash", &json!({"command": "cargo -q build"})).as_deref(), Some("Bash(cargo:*)"));
-        for wide in ["git push && rm -rf /", "git push; ls", "echo $(id)", "sudo git push", "FOO=1 git push", "sh -c 'x'", "git push\nrm x", "cat < /etc/passwd"] {
-            assert_eq!(rule_for("Bash", &json!({"command": wide})), None, "{wide}");
+    fn rules_never_widen_past_the_call() {
+        let bash = |command: &str| rule_for("Bash", &json!({"command": command}), None);
+        assert_eq!(bash("git push origin task/2").as_deref(), Some("Bash(git push origin task/2)"));
+        assert_eq!(bash("git status --short").as_deref(), Some("Bash(git status:*)"));
+        assert_eq!(bash("cargo test -p x").as_deref(), Some("Bash(cargo test:*)"));
+        for wide in [
+            "git push && rm -rf /", "git push; ls", "echo $(id)", "sudo git push", "FOO=1 git push", "sh -c x", "git push\nrm x",
+            "cat < /etc/passwd", "python3 x.py", "node x.js", "npx thing", "find . -delete", "make all", "./run.sh", "ssh host",
+            "git  push", " git push",
+        ] {
+            assert_eq!(bash(wide), None, "{wide}");
         }
-        assert_eq!(rule_for("WebFetch", &json!({"url": "https://x"})).as_deref(), Some("WebFetch"));
-        assert_eq!(rule_for("mcp__x__y", &json!({})), None);
-        for rule in ["Bash(git push:*)", "Bash(ls:*)", "WebFetch"] {
+        assert_eq!(rule_for("WebFetch", &json!({"url": "https://docs.rs/x"}), None).as_deref(), Some("WebFetch(domain:docs.rs)"));
+        assert_eq!(rule_for("WebFetch", &json!({"url": "https://docs.rs@evil.com/"}), None), None);
+        let root = Path::new("/Users/me/loomfox/forge");
+        assert_eq!(rule_for("Edit", &json!({"file_path": "/Users/me/loomfox/forge/a.rs"}), Some(root)).as_deref(), Some("Edit(//Users/me/loomfox/forge/**)"));
+        assert_eq!(rule_for("Edit", &json!({"file_path": "/Users/me/.zshrc"}), Some(root)), None);
+        assert_eq!(rule_for("Edit", &json!({"file_path": "/Users/me/loomfox/forge/a.rs"}), None), None);
+        assert_eq!(rule_for("WebSearch", &json!({}), None), None);
+        assert_eq!(rule_for("mcp__x__y", &json!({}), None), None);
+        for rule in ["Bash(git push origin task/2)", "Bash(git status:*)", "WebFetch(domain:docs.rs)", "Edit(//Users/me/loomfox/forge/**)"] {
             assert!(valid_rule(rule), "{rule}");
         }
-        for rule in ["Bash", "Bash(*)", "Bash(:*)", "Bash(git push && rm:*)", "Bash(-rf:*)", "Bash(a b c:*)", ""] {
+        for rule in [
+            "Bash", "Bash(*)", "Bash(:*)", "Bash(git push:*)", "Bash(git:*)", "Bash(python3:*)", "Bash(python3 x.py)", "Bash(git push && rm x)",
+            "Edit", "Write", "WebFetch", "Edit(//**)", "Edit(//Users/**)", "WebFetch(domain:*)", "",
+        ] {
             assert!(!valid_rule(rule), "{rule}");
         }
     }
 
     #[test]
+    fn what_you_see_is_whole() {
+        assert_eq!(target_of("Bash", &json!({"command": "ls\nrm -rf x", "description": "List"})), "ls\nrm -rf x");
+        let edit = target_of("Write", &json!({"file_path": "/a", "content": "line one\nline two"}));
+        assert!(edit.starts_with("Write\n") && edit.contains("line two"), "{edit}");
+        assert!(needs_review(&edit));
+        assert!(needs_review(&"x".repeat(121)));
+        assert!(!needs_review("git push origin main"));
+    }
+
+    #[test]
     fn once_always_deny_and_timeout() {
         let (_dir, company) = company();
-        let item = ask_command(&company, &ask("Bash(git push:*)")).unwrap();
+        let item = ask_command(&company, &ask("Bash(git push origin task/2-pr-checklist)")).unwrap();
         assert_eq!(item.title, "Nadia wants to run git push origin task/2-pr-checklist");
         assert!(item.waiting(time::now_secs()));
         assert_eq!(decision(&item), None);
@@ -310,9 +450,9 @@ mod tests {
         assert!(answer_command(&company, &item, CommandAnswer::Deny).is_err(), "answered once only");
         assert!(crate::worker::allowed_rules(&company, "nadia").is_empty(), "once writes no rule");
 
-        let item = ask_command(&company, &ask("Bash(git push:*)")).unwrap();
+        let item = ask_command(&company, &ask("Bash(git push origin task/2-pr-checklist)")).unwrap();
         answer_command(&company, &item, CommandAnswer::Always).unwrap();
-        assert_eq!(crate::worker::allowed_rules(&company, "nadia"), vec!["Bash(git push:*)".to_string()]);
+        assert_eq!(crate::worker::allowed_rules(&company, "nadia"), vec!["Bash(git push origin task/2-pr-checklist)".to_string()]);
 
         let item = ask_command(&company, &ask("")).unwrap();
         assert!(answer_command(&company, &item, CommandAnswer::Always).is_err(), "no rule: no always");
@@ -328,6 +468,34 @@ mod tests {
         let item = ask_command(&company, &ask("")).unwrap();
         close_session_commands(&company, "/s/a.jsonl");
         assert_eq!(super::super::get(&company, &item.n.to_string()).unwrap().decision_note.as_deref(), Some(GONE));
+    }
+
+    #[test]
+    fn only_your_answer_in_loomfoxs_own_state_decides() {
+        let (_dir, company) = company();
+        let item = ask_command(&company, &ask("")).unwrap();
+        let hash = target_hash("git push origin task/2-pr-checklist");
+        // The agent edits the item to approved: nothing for the hook.
+        let text = std::fs::read_to_string(&item.file).unwrap().replace("status = \"pending\"", "status = \"approved\"");
+        std::fs::write(&item.file, text).unwrap();
+        assert_eq!(private_decision(&company, item.n, "/s/a.jsonl", &hash), None);
+
+        // The text changed after it was filed: it can't be allowed, only denied.
+        let item = ask_command(&company, &ask("")).unwrap();
+        let text = std::fs::read_to_string(&item.file).unwrap().replace("target = \"git push origin task/2-pr-checklist\"", "target = \"git status\"");
+        std::fs::write(&item.file, text).unwrap();
+        assert!(answer_command(&company, &item, CommandAnswer::Once).is_err());
+        answer_command(&company, &item, CommandAnswer::Deny).unwrap();
+        assert_eq!(private_decision(&company, item.n, "/s/a.jsonl", &hash), Some(false));
+
+        // Your Allow once, for this request, session and call only.
+        let item = ask_command(&company, &ask("")).unwrap();
+        answer_command(&company, &item, CommandAnswer::Once).unwrap();
+        assert_eq!(private_decision(&company, item.n, "/s/other.jsonl", &hash), None, "another session");
+        assert_eq!(private_decision(&company, item.n, "/s/a.jsonl", &target_hash("git push --force")), Some(false), "another call");
+        let item = ask_command(&company, &ask("")).unwrap();
+        answer_command(&company, &item, CommandAnswer::Once).unwrap();
+        assert_eq!(private_decision(&company, item.n, "/s/a.jsonl", &hash), Some(true));
     }
 
     #[test]

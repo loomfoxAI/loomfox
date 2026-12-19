@@ -428,7 +428,9 @@ fn approval_row(company: &CompanyView, item: &Approval, parts: NeedParts, now: u
     let task_id = task.and_then(|task| task.id.clone().or_else(|| Some(task.key.clone())));
     let wait = asked_at.map(|at| crate::i18n::age(now.saturating_sub(at))).unwrap_or_default();
     let command = access.is_some_and(|ask| ask.kind == loomfox_core::approval::AccessKind::Command);
-    let (primary, secondary) = if command {
+    let (primary, secondary) = if command && crate::shell::templates::companies::command_to_read(item) {
+        (btn(t!("needs.read_first"), Act::Do(NeedAction::ReadFirst(item.n))), Some(btn(t!("needs.deny"), Act::Decide(item.n, Status::Declined))))
+    } else if command {
         (btn(t!("needs.allow_once"), Act::Decide(item.n, Status::Approved)), Some(btn(t!("needs.deny"), Act::Decide(item.n, Status::Declined))))
     } else if item.kind == Kind::Access {
         (btn(t!("needs.allow"), Act::Decide(item.n, Status::Approved)), Some(btn(t!("needs.not_now"), Act::Decide(item.n, Status::Declined))))

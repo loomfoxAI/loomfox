@@ -282,6 +282,9 @@ pub struct AccessRequest {
     /// request is too wide to allow always (a compound shell line).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub rule: String,
+    /// A command request's [`command::target_hash`] of `target`, as its hook read the call.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hash: String,
     /// When a command request nobody answers is denied ([`command::ask_command`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires: Option<String>,

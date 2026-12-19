@@ -126,9 +126,16 @@ pub(in crate::shell) fn command_ask(item: &Approval) -> Option<&loomfox_core::ap
 
 /// "git push" for the rule `Bash(git push:*)`; the tool's name for a bare one.
 pub(in crate::shell) fn rule_words(rule: &str) -> String {
-    match rule.split_once('(') {
-        Some((_, rest)) => rest.trim_end_matches(')').trim_end_matches(":*").to_string(),
-        None => rule.to_string(),
+    let Some((tool, rest)) = rule.split_once('(') else { return rule.to_string() };
+    let inner = rest.strip_suffix(')').unwrap_or(rest);
+    match tool {
+        "WebFetch" => t!("appr.rule_fetch", host = inner.trim_start_matches("domain:")).into_owned(),
+        "Edit" => {
+            let folder = inner.trim_start_matches('/').trim_end_matches("/**");
+            let name = Path::new("/").join(folder).file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+            t!("appr.rule_edit", folder = name).into_owned()
+        },
+        _ => inner.trim_end_matches(":*").to_string(),
     }
 }
 
@@ -492,7 +499,10 @@ impl Shell {
     /// Always allow on a command request: allowed, and its rule added to the bot's own settings.
     pub(in crate::shell) fn always_allow_here(&mut self, n: u32, cx: &mut Context<Self>) {
         let Some(company) = self.current_company().map(|company| company.path.clone()) else { return };
+        // Pressed on the page, where the whole command shows.
+        self.co.nyd.deciding_here = true;
         self.press_decide_in(company, n, Status::Approved, Some(loomfox_core::approval::ALWAYS_ALLOW), cx);
+        self.co.nyd.deciding_here = false;
     }
 
     /// Approves every step of `n`'s plan still waiting on you, each with the note.
@@ -1085,7 +1095,9 @@ impl Shell {
 
     /// A command request's facts: what it runs, whole, and where.
     fn approval_command(&self, item: &Approval, ask: &loomfox_core::approval::AccessRequest, theme: &Theme) -> AnyElement {
-        let line = ask.target.lines().map(str::trim).filter(|line| !line.is_empty()).collect::<Vec<_>>().join(" ");
+        // All of it, as the agent asked, line by line: nothing is cut.
+        let bash = ask.tool == "Bash" || ask.tool.is_empty();
+        let lines: Vec<String> = ask.target.lines().enumerate().map(|(ix, line)| if bash && ix == 0 { format!("$ {line}") } else { line.to_string() }).collect();
         let place = [Some(ask.place.clone()).filter(|place| !place.is_empty()), item.task.clone().map(|task| t!("appr.cmd_task", task = task).into_owned())]
             .into_iter()
             .flatten()
@@ -1105,10 +1117,15 @@ impl Shell {
                 .bg(brand::panel())
                 .child(
                     div()
+                        .id("approval-command-text")
+                        .max_h(px(360.0))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
                         .text_size(px(14.0))
                         .font_family(crate::tokens::fonts::SANS)
                         .text_color(theme.foreground)
-                        .child(format!("$ {line}")),
+                        .children(lines.into_iter().map(|line| div().whitespace_normal().child(if line.is_empty() { " ".to_string() } else { line }))),
                 )
                 .when(!place.is_empty(), |this| this.child(div().text_size(px(12.5)).text_color(theme.muted_foreground).child(place))),
         )

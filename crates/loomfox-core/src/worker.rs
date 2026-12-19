@@ -310,33 +310,50 @@ fn table(path: &Path) -> toml::Table {
     crate::read_regular(path).and_then(|text| text.parse().ok()).unwrap_or_default()
 }
 
-/// The file in a bot's own folder with the rules you chose "Always allow" for: Claude Code's
-/// settings JSON, `{"permissions":{"allow":[…]}}`, joined into its runs' `--settings`
-/// ([`session_args`]). Never your own settings, and never another bot's.
-pub const PERMISSIONS_FILE: &str = "permissions.json";
+/// Where the rules you chose "Always allow" for are kept: Loomfox's own state folder, by
+/// company folder and bot, written only by your answer in the app ([`allow_rule`]). Never the
+/// bot's folder, which its agent can write: nothing there grants anything.
+const RULES_FILE: &str = "bot-rules.json";
 
-/// The rules bot `id` may run without asking ([`allow_rule`]); only well-formed ones
-/// ([`crate::approval::command::valid_rule`]) count, whatever the file says.
-pub fn allowed_rules(company: &Path, id: &str) -> Vec<String> {
-    let Ok(dir) = fox_dir(company, id) else { return Vec::new() };
-    crate::read_regular(&dir.join(PERMISSIONS_FILE))
+fn rules_key(company: &Path, id: &str) -> String {
+    let company = company.canonicalize().unwrap_or_else(|_| company.to_path_buf());
+    format!("{}\n{id}", company.display())
+}
+
+fn read_all_rules() -> serde_json::Map<String, serde_json::Value> {
+    crate::git::state_file(RULES_FILE)
+        .and_then(|file| crate::read_regular(&file))
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .and_then(|value| value.pointer("/permissions/allow").and_then(|list| list.as_array()).cloned())
+        .and_then(|value| value.as_object().cloned())
         .unwrap_or_default()
-        .iter()
-        .filter_map(|rule| rule.as_str())
-        .filter(|rule| crate::approval::command::valid_rule(rule))
-        .map(str::to_string)
-        .collect()
+}
+
+/// The rules bot `id` of `company` may run without asking ([`allow_rule`]); only well-formed
+/// ones ([`crate::approval::command::valid_rule`]) count, whatever the file says.
+pub fn allowed_rules(company: &Path, id: &str) -> Vec<String> {
+    read_all_rules()
+        .get(&rules_key(company, id))
+        .and_then(|list| list.as_array())
+        .map(|list| list.iter().filter_map(|rule| rule.as_str()).filter(|rule| crate::approval::command::valid_rule(rule)).map(str::to_string).collect())
+        .unwrap_or_default()
 }
 
 fn write_rules(company: &Path, id: &str, rules: &[String]) -> Result<(), String> {
-    let path = fox_dir(company, id)?.join(PERMISSIONS_FILE);
-    let text = serde_json::to_string_pretty(&json!({ "permissions": { "allow": rules } })).map_err(|error| error.to_string())?;
-    crate::write_atomic(&path, format!("{text}\n").as_bytes()).map_err(|error| format!("{}: {error}", path.display()))
+    let file = crate::git::state_file(RULES_FILE).ok_or("No folder for Loomfox's own settings: set HOME.")?;
+    let mut all = read_all_rules();
+    if rules.is_empty() {
+        all.remove(&rules_key(company, id));
+    } else {
+        all.insert(rules_key(company, id), json!(rules));
+    }
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+    }
+    let text = serde_json::to_string_pretty(&serde_json::Value::Object(all)).map_err(|error| error.to_string())?;
+    crate::write_atomic(&file, format!("{text}\n").as_bytes()).map_err(|error| format!("{}: {error}", file.display()))
 }
 
-/// Adds `rule` to bot `id`'s own allow list: what you chose with "Always allow".
+/// Adds `rule` to bot `id`'s allow list: what you chose with "Always allow".
 pub fn allow_rule(company: &Path, id: &str, rule: &str) -> Result<(), String> {
     if !crate::approval::command::valid_rule(rule) {
         return Err(format!("{rule} isn't a rule Loomfox can allow always."));
