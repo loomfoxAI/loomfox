@@ -503,13 +503,24 @@ fn command_in(dir: Option<&Path>, args: &[&str], hooks: Hooks, drivers: &[String
         if !own {
             command.args(NO_HELPER);
         }
+        // "Use my shell's setup", chosen for this project: its proxy and certificates, where
+        // git's own settings name none.
+        let shell = dir.filter(|_| REMOTE.contains(&sub)).and_then(crate::blockers::shell_setup_for);
         if let Credentials::User(user) = &credentials {
             for helper in &user.helpers {
                 command.arg("-c").arg(format!("credential.helper={helper}"));
             }
             command.args(PIN_TRANSPORT);
-            command.arg("-c").arg(format!("http.proxy={}", user.proxy));
-            command.arg("-c").arg(format!("http.sslCAInfo={}", user.ca_info));
+            let proxy = match &shell {
+                Some(shell) if user.proxy.is_empty() => shell.proxy.clone(),
+                _ => user.proxy.clone(),
+            };
+            let ca_info = match &shell {
+                Some(shell) if user.ca_info.is_empty() => shell.ca_file.clone(),
+                _ => user.ca_info.clone(),
+            };
+            command.arg("-c").arg(format!("http.proxy={proxy}"));
+            command.arg("-c").arg(format!("http.sslCAInfo={ca_info}"));
             command.arg("-c").arg(format!("http.sslCAPath={}", user.ca_path));
             // Tests stand in for github.com with a local server or folder.
             #[cfg(test)]
@@ -546,6 +557,19 @@ fn command_in(dir: Option<&Path>, args: &[&str], hooks: Hooks, drivers: &[String
     #[cfg(test)]
     if let Some(global) = TEST_GLOBAL_CONFIG.with(|global| global.borrow().clone()) {
         command.env("GIT_CONFIG_GLOBAL", global);
+    }
+    if !matches!(credentials, Credentials::User(_))
+        && let Some(shell) = dir.filter(|_| REMOTE.contains(&sub)).and_then(crate::blockers::shell_setup_for)
+    {
+        if !shell.proxy.is_empty() {
+            command.env("HTTPS_PROXY", &shell.proxy).env("HTTP_PROXY", &shell.proxy);
+            if !shell.no_proxy.is_empty() {
+                command.env("NO_PROXY", &shell.no_proxy);
+            }
+        }
+        if !shell.ca_file.is_empty() {
+            command.env("GIT_SSL_CAINFO", &shell.ca_file);
+        }
     }
     command
         .env("GIT_TERMINAL_PROMPT", "0")

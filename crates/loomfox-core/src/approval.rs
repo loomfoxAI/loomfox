@@ -99,6 +99,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::time;
 
+pub mod blocks;
 pub mod command;
 pub use command::{ALLOWED_ONCE, ALWAYS_ALLOW, CommandAnswer, NewCommandAsk, answer_command, ask_command};
 
@@ -285,6 +286,16 @@ pub struct AccessRequest {
     /// A command request's [`command::target_hash`] of `target`, as its hook read the call.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub hash: String,
+    /// A git or macOS request's problem: `certificate`, `sign_in` or `ssh_key`
+    /// ([`crate::blockers::GitProblem`]), or the protected folder macOS keeps ("Documents").
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub problem: String,
+    /// A git request's operation: `fetch`, `push` or `clone`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub op: String,
+    /// How many times git failed this way since the request was filed.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub failures: u32,
     /// When a command request nobody answers is denied ([`command::ask_command`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires: Option<String>,
@@ -323,6 +334,10 @@ impl AccessRequest {
         }
         self.also = waiters.collect();
     }
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// "Mira, Nadia and Theo".
