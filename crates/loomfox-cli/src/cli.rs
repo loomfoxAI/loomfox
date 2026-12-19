@@ -175,6 +175,11 @@ pub enum Command {
         #[command(subcommand)]
         command: ChannelCommand,
     },
+    /// Direct messages: a bot's run sends its reply to the user's message with `dm reply`.
+    Dm {
+        #[command(subcommand)]
+        command: DmCommand,
+    },
     /// Worktrees nobody needs any more: what each cleanup rule matches, and clearing them.
     Cleanup {
         #[command(subcommand)]
@@ -1137,6 +1142,18 @@ pub enum ChannelCommand {
         name: String,
         /// The note's id (it says "… need your OK to work in #name's folder").
         note: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum DmCommand {
+    /// Send your reply to the user's direct message (only from the run their message started).
+    Reply {
+        #[arg(long, conflicts_with = "body_file")]
+        body: Option<String>,
+        /// Read the reply from this file (`-` for stdin).
+        #[arg(long, value_name = "FILE")]
+        body_file: Option<PathBuf>,
     },
 }
 

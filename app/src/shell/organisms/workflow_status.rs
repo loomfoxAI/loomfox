@@ -850,7 +850,7 @@ impl Shell {
     }
 
     /// Opens a run's task page by its key or short id ("KTS-4"), in Companies.
-    fn open_task_by_ref(&mut self, project: &str, task: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn open_task_by_ref(&mut self, project: &str, task: &str, window: &mut Window, cx: &mut Context<Self>) {
         let key = self.current_company().and_then(|company| {
             company
                 .task_rows()

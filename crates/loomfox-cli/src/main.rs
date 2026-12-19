@@ -168,5 +168,6 @@ fn run(cli: Cli) -> Result<Out> {
         Command::Done { report } => orchestrate::done(&global, report),
         Command::Inbox => orchestrate::inbox(&global),
         Command::Channel { command } => orchestrate::channel(&global, command),
+        Command::Dm { command } => orchestrate::dm(&global, command),
     }
 }
