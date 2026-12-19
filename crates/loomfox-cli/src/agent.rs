@@ -115,6 +115,15 @@ pub fn host_live_files() -> Option<Vec<std::path::PathBuf>> {
     Some(loomfox_host::settle::live_files(&sessions.ok()?))
 }
 
+/// The session files of running sessions: none without a running host (no session can run
+/// without one), None when the host is there but couldn't be asked.
+pub fn running_session_files() -> Option<Vec<std::path::PathBuf>> {
+    let Some(host) = running_host() else { return Some(Vec::new()) };
+    let sessions = host.list();
+    host.close();
+    Some(loomfox_host::settle::live_files(&sessions.ok()?))
+}
+
 /// Waits until the terminal's output has been quiet for `quiet` (at most `limit`).
 fn settle(terminal: &mut Terminal, quiet: Duration, limit: Duration) {
     let start = Instant::now();

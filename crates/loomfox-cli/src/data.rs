@@ -1069,6 +1069,33 @@ pub fn task(global: &Global, command: TaskCommand) -> Result<Out> {
             let folder = if back.started() { format!(", in {}", back.dir.display()) } else { String::new() };
             Ok(Out::new(format!("Unarchived task {}: {}{folder}.", back.key, back.title), task_json(&here, &back)))
         },
+        TaskCommand::Delete { task, keep_subtasks, project } => {
+            let (project, item) = find_task(&here, project.as_deref(), &task)?;
+            // What runs is the host's to say; a host that doesn't answer can't say nothing does.
+            let running = crate::agent::running_session_files().ok_or("The session host didn't answer, so Loomfox can't tell whether a session runs on the task. Nothing was deleted.")?;
+            let trash = loomfox_core::project::trash_dir().ok_or("No Trash folder: set HOME.")?;
+            let options = loomfox_core::task_delete::Options { keep_subtasks, running };
+            let gone = loomfox_core::task_delete::delete(&here.company, &project, &item.key, &options, &trash)?;
+            let label = gone.task.label();
+            let mut text = format!("Deleted task {label}: {}. It is in the Trash: {}.", gone.task.title, gone.moved_to.display());
+            if let Some(kept) = gone.kept_branch() {
+                text.push_str(&format!(" Its branch is kept as {kept}."));
+            }
+            let under = gone.gone.len() - 1;
+            if under > 0 {
+                text.push_str(&format!(" {under} sub-task{} went with it.", if under == 1 { "" } else { "s" }));
+            }
+            let stopped = gone.changes.iter().filter(|change| matches!(change, loomfox_core::task_delete::Change::Deps { .. } | loomfox_core::task_delete::Change::Blocked { .. })).count();
+            if stopped > 0 {
+                text.push_str(&format!(" {stopped} task{} stopped waiting for it.", if stopped == 1 { "" } else { "s" }));
+            }
+            let value = json!({
+                "deleted": gone.gone.iter().map(|one| json!({ "project": one.task.project, "key": one.task.key, "id": one.task.id, "title": one.task.title })).collect::<Vec<_>>(),
+                "trash": gone.moved_to,
+                "kept_branch": gone.kept_branch(),
+            });
+            Ok(Out::new(text, value))
+        },
         TaskCommand::Discard { task, force, project } => {
             let (project, item) = find_task(&here, project.as_deref(), &task)?;
             // Sessions record their folder as the system resolved it (/private/var for /var).

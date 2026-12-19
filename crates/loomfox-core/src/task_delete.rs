@@ -1,8 +1,8 @@
 //! Deleting a task, from any status: it goes to the Trash, with Undo right after.
 //!
 //! [`preview`] says what goes: the task, its chat and its sessions' links; its own folder (with
-//! the uncommitted files in it); its branch (kept as `trash/<id>` when it has commits its base
-//! doesn't, else deleted); its sub-tasks; and the tasks that wait for it. [`delete`] moves the
+//! the uncommitted files in it); its branch (renamed to `trash/<id>`, never deleted, and only
+//! when it is provably the task's own); its sub-tasks; and the tasks that wait for it. [`delete`] moves the
 //! task's record (`tasks/{stem}.*`) and its folder (`work/{stem}/`, still a git worktree) into
 //! one folder in the Trash, `task-{id}/`, and keeps what it did in `deleted/` in the company.
 //! The sessions themselves are untouched: a `relinked` line in each session file takes it off
@@ -63,9 +63,13 @@ pub struct Preview {
     pub base: Option<String>,
     /// The branch's commits its base doesn't have.
     pub unmerged: usize,
-    /// What the branch is kept as (`trash/FRG-12`): it has commits its base doesn't. None: it is
-    /// fully merged and goes.
+    /// What the branch is renamed to (`trash/FRG-12`), merged or not: a delete never deletes a
+    /// branch. None when it has none, or it isn't only this task's ([`Preview::left_branch`]).
     pub kept_as: Option<String>,
+    /// Its branch, left as it is: it isn't provably only this task's (it is the base or the
+    /// default branch, checked out in the repository, named by another task, or not the one
+    /// Loomfox made for it), or git couldn't say.
+    pub left_branch: Option<String>,
     /// Its sub-tasks.
     pub subtasks: Vec<TaskRef>,
     /// Every task under it: its sub-tasks, theirs, and so on.
@@ -95,18 +99,12 @@ pub struct Folder {
     pub git: bool,
 }
 
-/// What happened to its branch.
+/// Its branch, renamed out of the way (never deleted).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Branch {
     pub name: String,
-    /// The commit it pointed at.
-    pub tip: String,
-    /// The name it is kept under; None: it was fully merged and deleted.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub kept_as: Option<String>,
-    /// Its folder (a worktree) was taken off it first, to delete it.
-    #[serde(default)]
-    pub detached: bool,
+    /// The name it is kept under in the meantime: `trash/<id>`.
+    pub kept_as: String,
 }
 
 /// One task deleted.
@@ -164,7 +162,7 @@ pub struct Deleted {
 impl Deleted {
     /// Its branch kept in the Trash (`trash/FRG-12`), if any.
     pub fn kept_branch(&self) -> Option<&str> {
-        self.gone.first().and_then(|gone| gone.branch.as_ref()).and_then(|branch| branch.kept_as.as_deref())
+        self.gone.first().and_then(|gone| gone.branch.as_ref()).map(|branch| branch.kept_as.as_str())
     }
 }
 
@@ -275,11 +273,42 @@ fn trash_branch(repo: &Path, task: &Task) -> String {
     crate::fox::unique_id(&base, &git::local_branches(repo))
 }
 
-/// Its branch, when it has one there: (name, its commits its base doesn't have).
-fn branch_facts(repo: &Path, task: &Task) -> Result<Option<(String, Vec<String>)>, String> {
-    let Some(name) = task.branch.clone().filter(|branch| git::has_branch(repo, branch)) else { return Ok(None) };
-    git::check_plain_branch(repo, &name)?;
-    Ok(Some((name, task::unmerged(repo, task))))
+/// Its branch in `repo`, and whether it is provably only this task's.
+enum TaskBranch {
+    None,
+    /// Its own: renamed to `trash/<id>`. With its commits its base doesn't have.
+    Own(String, usize),
+    /// Left as it is.
+    Shared(String),
+}
+
+/// What [`TaskBranch`] the task has. Its own only when every check says so; a git error on
+/// the way leaves it alone. Never the base it merges into, the repository's default branch or
+/// the one checked out in it, nor a branch another task names; and it is either checked out in
+/// the task's own worktree or the `task/{stem}` Loomfox made for it (the task file, which an
+/// agent can write, isn't trusted alone).
+fn task_branch(repo: &Path, project: &Project, task: &Task, all: &[(Project, Task)]) -> TaskBranch {
+    let Some(name) = task.branch.clone().filter(|branch| !branch.trim().is_empty()) else { return TaskBranch::None };
+    if !git::has_branch(repo, &name) {
+        return TaskBranch::None;
+    }
+    if git::check_plain_branch(repo, &name).is_err() {
+        return TaskBranch::Shared(name);
+    }
+    let base = task::base_branch(repo, task).map(|base| task::merge_target(&base).to_string());
+    let default = git::default_base(repo).map(|base| task::merge_target(&base).to_string());
+    let protected = [base, default, git::current_branch(repo)].into_iter().any(|other| other.as_deref() == Some(name.as_str()));
+    let others = all.iter().any(|(p, other)| {
+        !(p.path == project.path && other.key == task.key) && other.branch.as_deref() == Some(name.as_str())
+    });
+    let in_folder = own_folder(project, task).is_some_and(|dir| {
+        git::top_level(&dir).is_some_and(|top| canonical(&top) == canonical(&dir)) && git::current_branch(&dir).as_deref() == Some(name.as_str())
+    });
+    let made = name == format!("task/{}", task.stem);
+    if protected || others || !(in_folder || made) {
+        return TaskBranch::Shared(name);
+    }
+    TaskBranch::Own(name.clone(), task::unmerged(repo, task).len())
 }
 
 /// Why `task` can't be deleted at all.
@@ -305,13 +334,20 @@ pub fn preview(company: &Company, project: &Project, key: &str) -> Result<Previe
         out.dirty = if git::top_level(&folder).is_some() { git::dirty_files(&folder).unwrap_or_default() } else { Vec::new() };
         out.folder = Some(folder);
     }
-    if let Some(repo) = project.repo()
-        && let Some((name, missing)) = branch_facts(&repo, &found)?
-    {
+    if let Some(repo) = project.repo() {
         out.base = task::base_branch(&repo, &found).map(|base| task::merge_target(&base).to_string());
-        out.unmerged = missing.len();
-        out.kept_as = (!missing.is_empty()).then(|| trash_branch(&repo, &found));
-        out.branch = Some(name);
+        match task_branch(&repo, project, &found, &all) {
+            TaskBranch::None => {},
+            TaskBranch::Own(name, unmerged) => {
+                out.unmerged = unmerged;
+                out.kept_as = Some(trash_branch(&repo, &found));
+                out.branch = Some(name);
+            },
+            TaskBranch::Shared(name) => {
+                out.left_branch = Some(name.clone());
+                out.branch = Some(name);
+            },
+        }
     }
     if let Some(id) = found.id.as_deref() {
         out.subtasks = all.iter().filter(|(_, other)| other.parent.as_deref() == Some(id)).map(|(p, t)| TaskRef::of(p, t)).collect();
@@ -354,7 +390,7 @@ pub fn delete(company: &Company, project: &Project, key: &str, options: &Options
 
     let mut gone: Vec<Gone> = Vec::new();
     for (ix, (p, t)) in doomed.iter().enumerate() {
-        match trash_one(p, t, &bundle, ix) {
+        match trash_one(p, t, &bundle, ix, &all) {
             Ok(one) => gone.push(one),
             Err(error) => {
                 for one in gone.iter().rev() {
@@ -398,15 +434,19 @@ pub fn delete(company: &Company, project: &Project, key: &str, options: &Options
 
 /// Moves one task into `bundle`: its folder, its branch out of the way, then its record. What
 /// it moved goes back when a step fails.
-fn trash_one(project: &Project, task: &Task, bundle: &Path, ix: usize) -> Result<Gone, String> {
+fn trash_one(project: &Project, task: &Task, bundle: &Path, ix: usize, all: &[(Project, Task)]) -> Result<Gone, String> {
     let n = deletable(task)?;
     let entry = format!("{ix}-{}", plain(&format!("{}-{}", project.id, task.stem)));
     let dir = bundle.join(&entry);
     std::fs::create_dir_all(dir.join("tasks")).map_err(|error| format!("{}: {error}", dir.display()))?;
     let mut one = Gone { task: TaskRef::of(project, task), n, stem: task.stem.clone(), entry, ..Gone::default() };
     let repo = project.repo();
+    // Read before its folder moves: whether the folder has it checked out counts.
     let branch = match &repo {
-        Some(repo) => branch_facts(repo, task)?,
+        Some(repo) => match task_branch(repo, project, task, all) {
+            TaskBranch::Own(name, _) => Some(name),
+            TaskBranch::None | TaskBranch::Shared(_) => None,
+        },
         None => None,
     };
     let fail = |one: &Gone, error: String| {
@@ -425,31 +465,13 @@ fn trash_one(project: &Project, task: &Task, bundle: &Path, ix: usize) -> Result
         one.folder = Some(Folder { git: worktree.is_some() });
     }
 
-    if let (Some(repo), Some((name, missing))) = (repo.as_deref(), branch) {
-        let Some(tip) = git::branch_tip(repo, &name) else {
-            return Err(fail(&one, format!("Could not read {name}, so {} wasn't deleted.", one.task.label())));
-        };
-        let moved_folder = dir.join("folder");
-        let mut fate = Branch { name: name.clone(), tip: tip.clone(), ..Branch::default() };
-        let result = if missing.is_empty() {
-            // Fully merged: it goes. Its folder leaves it first, keeping its files.
-            let on_it = one.folder.as_ref().is_some_and(|folder| folder.git) && git::current_branch(&moved_folder).as_deref() == Some(name.as_str());
-            let detached = if on_it { git::detach_head(&moved_folder, &tip).map(|_| true) } else { Ok(false) };
-            detached.and_then(|detached| {
-                fate.detached = detached;
-                git::delete_branch(repo, &name)
-            })
-        } else {
-            let kept = trash_branch(repo, task);
-            git::rename_branch(repo, &name, &kept).map(|_| fate.kept_as = Some(kept))
-        };
-        if let Err(error) = result {
-            if fate.detached {
-                let _ = git::attach_head(&moved_folder, &name);
-            }
+    if let (Some(repo), Some(name)) = (repo.as_deref(), branch) {
+        // Renamed, merged or not: a delete never deletes a branch.
+        let kept = trash_branch(repo, task);
+        if let Err(error) = git::rename_branch(repo, &name, &kept) {
             return Err(fail(&one, format!("Could not move {name} out of the way, so {} wasn't deleted: {error}", one.task.label())));
         }
-        one.branch = Some(fate);
+        one.branch = Some(Branch { name, kept_as: kept });
     }
 
     let from = task::tasks_dir(project);
@@ -479,11 +501,7 @@ fn put_back(project: &Project, one: &Gone, bundle: &Path) -> Result<(), String> 
     let folder = project.path.join("work").join(&one.stem);
     let repo = project.repo();
     if let (Some(fate), Some(repo)) = (&one.branch, repo.as_deref()) {
-        let back = match &fate.kept_as {
-            Some(kept) => git::rename_branch(repo, kept, &fate.name),
-            None => git::create_branch_at(repo, &fate.name, &fate.tip),
-        };
-        if let Err(error) = back {
+        if let Err(error) = git::rename_branch(repo, &fate.kept_as, &fate.name) {
             failed.push(format!("{}: {error}", fate.name));
         }
     }
@@ -493,15 +511,8 @@ fn put_back(project: &Project, one: &Gone, bundle: &Path) -> Result<(), String> 
             (true, Some(repo)) => git::move_worktree(repo, &from, &folder),
             _ => std::fs::rename(&from, &folder).map_err(|error| error.to_string()),
         };
-        match back {
-            Ok(()) => {
-                if let Some(fate) = one.branch.as_ref().filter(|fate| fate.detached)
-                    && let Err(error) = git::attach_head(&folder, &fate.name)
-                {
-                    failed.push(format!("{}: {error}", folder.display()));
-                }
-            },
-            Err(error) => failed.push(format!("{}: {error}", folder.display())),
+        if let Err(error) = back {
+            failed.push(format!("{}: {error}", folder.display()));
         }
     }
     // What is left of its place in the Trash, when empty.
@@ -667,10 +678,8 @@ pub fn undo(company: &Company, deleted: &Deleted, trash: &Path) -> Result<(), St
             if git::has_branch(&repo, &fate.name) {
                 return Err(format!("There is a branch {} again, so {name} stays in the Trash.", fate.name));
             }
-            if let Some(kept) = &fate.kept_as
-                && !git::has_branch(&repo, kept)
-            {
-                return Err(format!("Its branch {kept} is gone, so {name} stays in the Trash."));
+            if !git::has_branch(&repo, &fate.kept_as) {
+                return Err(format!("Its branch {} is gone, so {name} stays in the Trash.", fate.kept_as));
             }
         }
         places.push(project);

@@ -1543,26 +1543,12 @@ pub fn delete_merged_branch(repo: &Path, branch: &str) -> Result<(), String> {
     git(repo, &["branch", "-q", "-d", branch]).map(|_| ())
 }
 
-/// The commit local branch `branch` points at.
-pub fn branch_tip(repo: &Path, branch: &str) -> Option<String> {
-    git(repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}^{{commit}}")]).ok().map(|sha| sha.trim().to_string()).filter(|sha| !sha.is_empty())
-}
-
 /// Renames local branch `from` to `to` (`git branch -m`, refused when `to` exists). A worktree
 /// that has `from` checked out follows it to `to`.
 pub fn rename_branch(repo: &Path, from: &str, to: &str) -> Result<(), String> {
     check_plain_branch(repo, from)?;
     check_plain_branch(repo, to)?;
     git(repo, &["branch", "-m", "--", from, to]).map(|_| ())
-}
-
-/// Makes local branch `branch` at `commit`; refused when it exists.
-pub fn create_branch_at(repo: &Path, branch: &str, commit: &str) -> Result<(), String> {
-    check_plain_branch(repo, branch)?;
-    if !commit.chars().all(|c| c.is_ascii_hexdigit()) || commit.is_empty() {
-        return Err(format!("\"{commit}\" isn't a commit id."));
-    }
-    git(repo, &["branch", "--no-track", "--", branch, commit]).map(|_| ())
 }
 
 /// Moves the linked worktree at `from` to `to` (`git worktree move`): git keeps it linked, with
@@ -1572,17 +1558,6 @@ pub fn move_worktree(repo: &Path, from: &Path, to: &Path) -> Result<(), String> 
     git(repo, &["worktree", "move", &from, &to]).map(|_| ())
 }
 
-/// The worktree at `dir` leaves its branch and stays at `commit` (`HEAD` detached), its index
-/// and files untouched, so the branch can go.
-pub fn detach_head(dir: &Path, commit: &str) -> Result<(), String> {
-    git(dir, &["update-ref", "--no-deref", "HEAD", commit]).map(|_| ())
-}
-
-/// The worktree at `dir` is on local branch `branch` again (`git symbolic-ref HEAD`), its index
-/// and files untouched.
-pub fn attach_head(dir: &Path, branch: &str) -> Result<(), String> {
-    git(dir, &["symbolic-ref", "HEAD", &format!("refs/heads/{branch}")]).map(|_| ())
-}
 
 /// One file's changes.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -246,6 +246,7 @@ fn agent_context_is_json_covering_every_command() {
         "task pr",
         "task archive",
         "task unarchive",
+        "task delete",
         "task parent",
         "task order",
         "goal list",
@@ -290,7 +291,7 @@ fn agent_context_is_json_covering_every_command() {
     ] {
         assert!(commands.contains(&format!("loomfox {expected}").as_str()), "agent-context lacks {expected}");
     }
-    assert_eq!(commands.len(), 108, "a command was added: list it above too");
+    assert_eq!(commands.len(), 109, "a command was added: list it above too");
     let merge = context["commands"].as_array().unwrap().iter().find(|c| c["command"] == "loomfox task merge").unwrap();
     assert!(merge["args"].as_array().unwrap().iter().any(|arg| arg["long"] == "--commit-all"));
     assert!(context["global_options"].as_array().unwrap().iter().any(|arg| arg["long"] == "--json"));
@@ -820,6 +821,39 @@ fn task_archive_keeps_the_branch_and_discard_asks_before_unmerged_commits_go() {
     assert!(folder.is_dir());
     assert_eq!(env.json(&["task", "discard", "1", "--force"])["status"], "discarded");
     assert!(!git(&repo, &["branch", "--list"]).contains("task/1-shelf-it"));
+}
+
+#[test]
+fn task_delete_moves_it_to_the_trash_keeps_unmerged_work_and_frees_its_dependents() {
+    let env = Env::new();
+    env.booking();
+    env.ok(&["task", "create", "--project", "booking", "--title", "Try a new header", "--start"]);
+    let id = env.json(&["task", "show", "1"])["id"].as_str().unwrap().to_string();
+    env.ok(&["task", "create", "--project", "booking", "--title", "Header photos", "--parent", &id]);
+    env.ok(&["task", "create", "--project", "booking", "--title", "Ship the header", "--deps", &id]);
+    let folder = PathBuf::from(env.json(&["task", "show", "1"])["folder"].as_str().unwrap().to_string());
+    std::fs::write(folder.join("header.html"), "<h1>New</h1>\n").unwrap();
+    git(&folder, &["add", "-A"]);
+    git(&folder, &["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "Header"]);
+    std::fs::write(folder.join("draft.txt"), "not yet\n").unwrap();
+    let repo = env.company().join("projects/booking/repo");
+
+    let gone = env.json(&["task", "delete", "1", "--keep-subtasks"]);
+    let kept = format!("trash/{id}");
+    assert_eq!(gone["kept_branch"], kept.as_str());
+    assert_eq!(gone["deleted"].as_array().unwrap().len(), 1);
+    let trash = PathBuf::from(gone["trash"].as_str().unwrap());
+    assert!(trash.starts_with(env.home.join("Trash")), "{trash:?}");
+    assert!(!folder.exists());
+    let branches = git(&repo, &["branch", "--list"]);
+    assert!(branches.contains(&kept) && !branches.contains("task/1-try-a-new-header"), "{branches}");
+    assert!(env.fails(&["task", "show", "1"], 1).contains("No task 1"));
+    // The sub-task stays, as a top-level task; the one that waited for it doesn't any more.
+    assert_eq!(env.json(&["task", "show", "2"])["parent"], Value::Null);
+    assert_eq!(env.json(&["task", "show", "3"])["deps"], serde_json::json!([]));
+    // The work is in the Trash, uncommitted file and all.
+    let draft = std::fs::read_dir(&trash).unwrap().filter_map(Result::ok).map(|entry| entry.path().join("folder/draft.txt")).find(|path| path.is_file());
+    assert!(draft.is_some(), "the uncommitted file is in the Trash");
 }
 
 #[cfg(unix)]

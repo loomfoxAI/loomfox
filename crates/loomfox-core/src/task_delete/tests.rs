@@ -147,17 +147,37 @@ fn review_keeps_unmerged_work_as_a_trash_branch_and_undo_puts_the_worktree_back(
 }
 
 #[test]
-fn a_fully_merged_branch_goes_and_comes_back_with_undo() {
+fn a_merged_branch_is_renamed_not_deleted() {
     let s = setup();
     let task = task::start(&s.project, &s.make("Nothing yet")).unwrap();
     let branch = task.branch.clone().unwrap();
     let seen = preview(&s.company, &s.project, &task.key).unwrap();
-    assert_eq!((seen.unmerged, seen.kept_as.clone()), (0, None));
+    let kept = format!("trash/{}", task.id.clone().unwrap());
+    assert_eq!((seen.unmerged, seen.kept_as.as_deref(), seen.left_branch.clone()), (0, Some(kept.as_str()), None));
     let deleted = s.delete(&task, false).unwrap();
-    assert!(!git::has_branch(&s.repo, &branch));
-    assert!(!git::local_branches(&s.repo).iter().any(|name| name.starts_with("trash/")));
+    assert!(!git::has_branch(&s.repo, &branch) && git::has_branch(&s.repo, &kept), "merged or not, it is only renamed");
     s.undo(&deleted).unwrap();
     assert_eq!(git::current_branch(&task.dir).as_deref(), Some(branch.as_str()));
+    assert!(!git::has_branch(&s.repo, &kept));
+}
+
+#[test]
+fn a_task_naming_main_or_a_shared_branch_leaves_it_alone() {
+    let s = setup();
+    let on_main = task::create(&s.project, &NewTask { title: "On main".into(), branch: Some("main".into()), ..NewTask::default() }).unwrap();
+    let seen = preview(&s.company, &s.project, &on_main.key).unwrap();
+    assert_eq!((seen.left_branch.as_deref(), seen.kept_as.clone()), (Some("main"), None));
+    let deleted = s.delete(&on_main, false).unwrap();
+    assert!(deleted.gone[0].branch.is_none() && git::has_branch(&s.repo, "main"), "main is never touched");
+    assert_eq!(git::current_branch(&s.repo).as_deref(), Some("main"));
+
+    run(&s.repo, &["branch", "feature/shared"]);
+    let one = task::create(&s.project, &NewTask { title: "One".into(), branch: Some("feature/shared".into()), ..NewTask::default() }).unwrap();
+    task::create(&s.project, &NewTask { title: "Two".into(), branch: Some("feature/shared".into()), ..NewTask::default() }).unwrap();
+    assert_eq!(preview(&s.company, &s.project, &one.key).unwrap().left_branch.as_deref(), Some("feature/shared"));
+    let deleted = s.delete(&one, false).unwrap();
+    assert!(deleted.gone[0].branch.is_none() && git::has_branch(&s.repo, "feature/shared"), "another task names it");
+    assert!(!git::local_branches(&s.repo).iter().any(|name| name.starts_with("trash/")));
 }
 
 #[test]
