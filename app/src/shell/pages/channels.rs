@@ -19,6 +19,7 @@ use loomfox_core::orchestrate::{Sender, Sent};
 use loomfox_host::summon::{self, Woken};
 
 use crate::shell::Shell;
+use crate::shell::atoms::arrive::{self, Entry};
 use crate::shell::atoms::changes;
 use crate::shell::atoms::glyphs::Glyph;
 use crate::shell::molecules::attachments::{self, BoxKey, attach_into, file_words, is_image};
@@ -447,6 +448,11 @@ fn action_chip(id: impl Into<SharedString>, theme: &Theme) -> gpui::Stateful<gpu
         .cursor_pointer()
         .text_color(theme.foreground)
         .hover(|this| this.bg(theme.accent))
+}
+
+/// How a post comes in when it arrives: yours at once, anyone else's rising in.
+fn arrival_of(post: &Post) -> Entry {
+    if post.by == GOD { Entry::Quick } else { Entry::Rise }
 }
 
 fn day_divider(day: &str, theme: &Theme) -> AnyElement {
@@ -2092,6 +2098,8 @@ impl Shell {
         // The New line, above the first of others' posts you haven't read.
         let mut line = frame.line;
         let mut body: Vec<AnyElement> = Vec::new();
+        // Where each post sits in `body`, for its arrival (see `arrive`).
+        let mut posted: Vec<(usize, String, Entry)> = Vec::new();
         let mut last_day = String::new();
         // A task's card once, at its first mention as the column shows them: each post, then the
         // answers under it; later mentions keep only the task's link.
@@ -2266,10 +2274,12 @@ impl Shell {
             };
             let footer = (draft_chip.is_some() || replies_line.is_some())
                 .then(|| div().flex().flex_col().gap_1().children(replies_line).children(draft_chip.map(|chip| div().mt_1().child(chip))).into_any_element());
+            posted.push((body.len(), post.id.clone(), arrival_of(post)));
             body.push(self.post_row(company, post, ix, open, &owners, footer, theme, cx));
             if post.thread.is_none() && !thread.is_empty() {
                 // Ids apart from the stream's and the thread panel's rows.
                 for (n, answer) in inline.iter().enumerate() {
+                    posted.push((body.len(), answer.id.clone(), arrival_of(answer)));
                     body.push(self.post_row(company, answer, 20_000 + ix * 64 + n, open, &owners, None, theme, cx));
                 }
                 // Lined up with the answers' words (the link has its own 8px inset).
@@ -2282,8 +2292,10 @@ impl Shell {
             body.push(self.new_line(&self.ch.scroll, "ch-new-line"));
         }
         // Your posts on their way, then the bots your mention woke, at the foot of the stream.
+        let waking = self.waking_rows(company, name, None, theme, cx);
+        arrive::play_in(&format!("ch-{}-{name}", company.path.display()), &mut body, &posted, !waking.is_empty(), cx);
         body.extend(self.pending_rows(company, name, None, theme, cx));
-        body.extend(self.waking_rows(company, name, None, theme, cx));
+        body.extend(waking);
         if self.ch.data.as_ref().is_none_or(|data| data.name != name) {
             // Not read yet: rows shaped like posts, never "No messages yet" first.
             body = vec![div().w_full().child(probed("ch-loading", div().w_full().child(chat::loading_posts("ch-loading", cx)))).into_any_element()];
@@ -3246,7 +3258,7 @@ impl Shell {
                                     .flex()
                                     .gap_1()
                                     .text_sm()
-                                    .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).text_color(brand::working()).child(words))
+                                    .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(chat::live_words(&key, words, brand::working(), false, cx)))
                                     .child(div().min_w_0().truncate().text_color(theme.muted_foreground).child(format!("· {detail}"))),
                             )
                             .children(stop.map(|stop| {
@@ -3266,16 +3278,15 @@ impl Shell {
                             .into_any_element()
                     },
                     chat::Waking::Thinking(_) => {
-                        div().flex().items_center().gap_2().text_sm().text_color(theme.muted_foreground).child(chat::dots(&key, theme, cx)).child(words).into_any_element()
+                        div().flex().items_center().text_sm().font_features(crate::tokens::fonts::numeric()).child(chat::live_line(&key, words, theme, cx)).into_any_element()
                     },
                     chat::Waking::Starting => div()
                         .flex()
                         .items_center()
                         .gap_2()
                         .text_sm()
-                        .text_color(theme.muted_foreground)
                         .child(chat::spin(key.clone(), theme, cx))
-                        .child(words)
+                        .child(chat::live_words(&key, words, theme.muted_foreground, false, cx))
                         .into_any_element(),
                 };
                 probed(key, chat::bot_row(face, name, line, theme))
@@ -4190,17 +4201,22 @@ impl Shell {
             }
         };
         let mut rows = Vec::new();
+        let mut posted: Vec<(usize, String, Entry)> = Vec::new();
         new_line(first, &mut rows);
+        posted.push((rows.len(), first.id.clone(), arrival_of(first)));
         rows.push(self.post_row(company, first, 10_000, false, &owners, None, theme, cx));
         if !replies.is_empty() {
             rows.push(day_divider(&if replies.len() == 1 { t!("ch.reply_one").to_string() } else { t!("ch.replies", n = replies.len()).into_owned() }, theme));
         }
         for (n, reply) in replies.iter().enumerate() {
             new_line(reply, &mut rows);
+            posted.push((rows.len(), reply.id.clone(), arrival_of(reply)));
             rows.push(self.post_row(company, reply, 10_001 + n, false, &owners, None, theme, cx));
         }
+        let waking = self.waking_rows(company, &item.name, Some(&first.id), theme, cx);
+        arrive::play_in(&format!("ch-thread-{}-{}-{}", company.path.display(), item.name, first.id), &mut rows, &posted, !waking.is_empty(), cx);
         rows.extend(self.pending_rows(company, &item.name, Some(&first.id), theme, cx));
-        rows.extend(self.waking_rows(company, &item.name, Some(&first.id), theme, cx));
+        rows.extend(waking);
         rows.extend(self.answer_chips(company, &item.name, &first.id, replies, cx));
         let width = self.projects.state.view.thread_width.unwrap_or(crate::ui_state::THREAD_WIDTH);
         div()

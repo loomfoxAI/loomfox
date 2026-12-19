@@ -13,7 +13,6 @@ use loomfox_core::workflow_chat::{self, Turn};
 use crate::data::{CompanyView, FoxView};
 use crate::shell::Shell;
 use crate::shell::molecules::chat_scroll::ChatScroll;
-use crate::shell::molecules::foxes::LinkLook;
 use crate::shell::organisms::prompt_input::{PromptActions, PromptInput, prompt_input};
 use crate::shell::pages::onboarding::probed;
 use crate::shell::pages::workflows::{panel, who_label};
@@ -498,6 +497,7 @@ impl Shell {
     pub(in crate::shell) fn direct_chat(&self, lead: &FoxView, narrow: bool, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let dm = &self.direct;
         let last = dm.turns.len().saturating_sub(1);
+        let (arrivals, keys) = self.dm_arrivals(narrow, cx);
         let mut rows: Vec<AnyElement> = dm
             .turns
             .iter()
@@ -527,7 +527,7 @@ impl Shell {
                             .into_any_element(),
                     );
                 }
-                self.dm_turn(lead, ix, extra, theme, cx)
+                arrivals.row(&keys[ix], self.dm_turn(lead, ix, extra, theme, cx))
             })
             .collect();
         // Loomfox's budget warning, among the turns at the time the bot passed its alert.
@@ -535,6 +535,10 @@ impl Shell {
             let at = lead.budget_alert.unwrap_or(0);
             let ix = dm.turns.iter().position(|turn| loomfox_core::time::parse_rfc3339(&turn.ts).is_some_and(|ts| ts > at)).unwrap_or(rows.len());
             rows.insert(ix, card);
+        }
+        // The answer on its way, where it will be: the reply takes this row's place.
+        if dm.busy.is_some() {
+            rows.push(arrivals.row(crate::shell::organisms::ai::dm::BUSY, self.dm_busy_row(lead, theme, cx)));
         }
         let body: Vec<AnyElement> = if rows.is_empty() {
             let hint = if self.direct_is_lead() {
@@ -550,22 +554,8 @@ impl Shell {
             rows
         };
         let status = match (&dm.busy, &dm.error) {
-            // The answer on its way: who, and how long it has thought (the lead drafts).
-            (Some(_), _) => {
-                let secs = loomfox_core::time::now_secs().saturating_sub(dm.busy_since.unwrap_or_else(loomfox_core::time::now_secs));
-                let verb = if self.direct_is_lead() { "dm.drafting" } else { "dm.thinking" };
-                let face = self.bot_link("dm-busy-face", &lead.id, LinkLook::Face, crate::shell::molecules::foxes::fox_avatar(&lead.name, lead.portrait.as_ref(), 24.0), cx);
-                let name = self.bot_link("dm-busy-name", &lead.id, LinkLook::Name, lead.name.clone(), cx);
-                let line = div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child(crate::shell::molecules::chat::dots("dm-busy", theme, cx))
-                    .child(t!(verb, time = crate::shell::molecules::chat::short_elapsed(secs)).into_owned());
-                Some(probed("dm-busy", crate::shell::molecules::chat::bot_row(face, name, line, theme).px_0()))
-            },
+            // The answer on its way shows in the conversation, as its last row.
+            (Some(_), _) => None,
             (None, Some(error)) => Some(probed(
                 "dm-error",
                 div()
