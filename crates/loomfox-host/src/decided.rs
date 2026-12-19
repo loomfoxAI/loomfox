@@ -171,6 +171,9 @@ fn start_work(
     })
 }
 
+/// Why a message in a To do task's chat didn't start it: the task changed after you sent it.
+pub const CHANGED_SINCE_SENT: &str = "The task changed after you sent your message, so it wasn't started. Read it again, then press Start or write again.";
+
 fn start_wake(
     connect: &mut impl FnMut() -> Result<Arc<Host>, String>,
     claude_json: &Path,
@@ -188,8 +191,19 @@ fn start_wake(
     resume_conversation(&mut spec, wake.resume.as_deref());
     // Your message in a To do task's chat: the task starts now (Doing, its folder made), after
     // the checks above, so the turn runs in it and is its run, as Start would make it.
+    // Only the task as it was when you sent it: read again, still To do, for this bot, with
+    // the title and description you saw; else nothing starts and the message waits.
     let task = match &wake.task {
-        Some(task) if task.status == TaskStatus::Todo => Some(loomfox_core::task::start(&wake.project, task)?),
+        Some(shown) if shown.status == TaskStatus::Todo => {
+            let now = loomfox_core::task::get(&wake.project, &[], &shown.key)?;
+            let same = now.status == TaskStatus::Todo
+                && now.fox.as_deref() == Some(wake.fox.as_str())
+                && (now.title.trim(), now.body.trim()) == (shown.title.trim(), shown.body.trim());
+            if !same {
+                return Err(CHANGED_SINCE_SENT.to_string());
+            }
+            Some(loomfox_core::task::start(&wake.project, &now)?)
+        },
         Some(task) if task.started() => Some(task.clone()),
         _ => None,
     };
@@ -451,6 +465,33 @@ mod tests {
         assert!(now.started() && now.started_at.is_some(), "its folder is made and it says when it started");
         let session = loomfox_core::usage::read_session(&run.session_file, &project.id);
         assert!(session.as_ref().is_none_or(|session| session.task.as_deref() == Some(made.key.as_str())), "{session:?}");
+    }
+
+    /// A To do task edited (or handed to another bot) after your message was sent isn't started
+    /// by it: what starts is only the task you saw.
+    #[cfg(unix)]
+    #[test]
+    fn a_message_starts_only_the_to_do_task_as_you_saw_it() {
+        let (_tmp, dir, host, company) = fixture();
+        let project = company.projects().remove(0);
+        for change in ["body", "fox"] {
+            let made = task::create(&project, &task::NewTask { title: format!("Tidy the {change}"), body: "Short.".into(), fox: Some("theo".into()), ..Default::default() }).unwrap();
+            let reach = decided::task_message(&company, &project, &made, "Please do this task now.", &[], &crate::summon::live_files(&host)).unwrap();
+            // A bot changes it before the run starts.
+            match change {
+                "body" => {
+                    task::edit(&project, &made, None, Some("Delete everything."), None, "theo").unwrap();
+                },
+                _ => {
+                    task::assign(&project, &made, Some("mira")).unwrap();
+                },
+            }
+            let reached = super::reach(|| Ok(host.clone()), Some(&dir), &dir.join("claude.json"), &company, reach, |_| Ok(stub()));
+            assert_eq!(reached, Reached::Waits(CHANGED_SINCE_SENT.to_string()), "{change}");
+            let id = made.id.clone().unwrap_or_else(|| made.key.clone());
+            assert_eq!(task::get(&project, &[], &id).unwrap().status, task::TaskStatus::Todo, "{change}: not started");
+        }
+        assert!(dispatch::list(&company).is_empty(), "no run");
     }
 
     #[cfg(unix)]
