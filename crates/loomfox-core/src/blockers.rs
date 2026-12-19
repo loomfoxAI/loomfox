@@ -5,8 +5,9 @@
 //!
 //! "Use my shell's setup" ([`use_shell_setup`]): opened from the Dock, Loomfox doesn't see the
 //! proxy and certificate settings your login shell sets. For one project, on your say, git
-//! uses them ([`shell_setup_for`]), recorded in Loomfox's own state by the project's folder:
-//! never in a folder git or an agent writes.
+//! uses them ([`shell_setup_for`]). Only your choice is kept, in Loomfox's own state by the
+//! project's folder (never a folder git or an agent writes); the values themselves, which can
+//! carry a proxy's password, are read from your shell when git needs them and never written.
 
 use std::path::{Path, PathBuf};
 
@@ -72,28 +73,39 @@ pub fn git_problem(said: &str) -> Option<GitProblem> {
     None
 }
 
-/// The host git names in what it said ("unable to access 'https://github.com/o/n.git/'", or
-/// "git@github.com: Permission denied"), else `url`'s.
+/// The host in a URL or an scp-style remote (`git@github.com:o/n.git`): the authority cut at
+/// its first '/', '?', '#', quote or space before any user name is dropped.
+fn host_of(text: &str) -> Option<String> {
+    let rest = text.split_once("://").map_or(text, |(_, rest)| rest);
+    let end = rest.find(|c: char| matches!(c, '/' | '?' | '#' | '\'' | '"') || c.is_whitespace()).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    let host: String = authority.chars().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-')).collect();
+    (host.contains('.')).then_some(host)
+}
+
+/// The host git couldn't reach: `url`'s, the remote Loomfox itself resolved, when it has one;
+/// else the one git names in what it said ("unable to access 'https://github.com/o/n.git/'",
+/// "git@github.com: Permission denied"). Lines the server sent (`remote: …`) never count.
 pub fn git_host(said: &str, url: Option<&str>) -> Option<String> {
-    let from_url = |text: &str| {
-        let rest = text.split_once("://").map_or(text, |(_, rest)| rest);
-        let rest = rest.rsplit_once('@').map_or(rest, |(_, host)| host);
+    if let Some(host) = url.and_then(host_of) {
+        return Some(host);
+    }
+    said.lines().filter(|line| !line.trim_start().starts_with("remote:")).find_map(|line| {
+        if let Some(start) = line.find("://") {
+            let begin = line[..start].rfind(|c: char| c == '\'' || c == '"' || c.is_whitespace()).map_or(0, |at| at + 1);
+            if let Some(host) = host_of(&line[begin..]) {
+                return Some(host);
+            }
+        }
+        let (user, rest) = line.split_once('@')?;
+        // "git@github.com: Permission denied": a user name with nothing but letters before it.
+        if user.is_empty() || !user.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) {
+            return None;
+        }
         let host: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-')).collect();
-        (host.contains('.')).then_some(host)
-    };
-    if let Some(start) = said.find("://") {
-        let begin = said[..start].rfind(|c: char| c == '\'' || c.is_whitespace()).map_or(0, |at| at + 1);
-        if let Some(host) = from_url(&said[begin..]) {
-            return Some(host);
-        }
-    }
-    if let Some(at) = said.find('@') {
-        let host: String = said[at + 1..].chars().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-')).collect();
-        if host.contains('.') {
-            return Some(host);
-        }
-    }
-    url.and_then(from_url)
+        host.contains('.').then_some(host)
+    })
 }
 
 /// The proxy and certificate settings your login shell gives programs, for git.
@@ -126,7 +138,8 @@ impl ShellSetup {
     }
 }
 
-/// The file in Loomfox's own state with the projects whose git uses your shell's setup.
+/// The file in Loomfox's own state with the projects whose git uses your shell's setup: their
+/// folders only, never the setup.
 const SHELL_SETUP_FILE: &str = "git-shell.json";
 
 fn project_key(project: &Path) -> String {
@@ -143,11 +156,7 @@ fn read_setups() -> serde_json::Map<String, serde_json::Value> {
 
 fn write_setups(all: serde_json::Map<String, serde_json::Value>) -> Result<(), String> {
     let file = crate::git::state_file(SHELL_SETUP_FILE).ok_or("No folder for Loomfox's own settings: set HOME.")?;
-    if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
-    }
-    let text = serde_json::to_string_pretty(&serde_json::Value::Object(all)).map_err(|error| error.to_string())?;
-    crate::write_atomic(&file, format!("{text}\n").as_bytes()).map_err(|error| format!("{}: {error}", file.display()))
+    crate::approval::command::write_private(&file, &serde_json::Value::Object(all))
 }
 
 /// Reads [`ShellSetup`] from `env`, a login shell's environment as `NAME=value` lines.
@@ -164,6 +173,34 @@ pub fn parse_shell_env(env: &str) -> ShellSetup {
         no_proxy: get(&["NO_PROXY", "no_proxy"]),
         ca_file: get(&["GIT_SSL_CAINFO", "SSL_CERT_FILE", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE"]),
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The login shell's environment, for tests.
+    pub(crate) static SHELL_ENV_HERE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// How long a read of your shell's setup is used before it is read again.
+const SHELL_SETUP_FOR: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// Your shell's setup, as last read (at most [`SHELL_SETUP_FOR`] ago): starting a login shell
+/// for every git call would be slow. Kept in memory only.
+fn current_shell_setup() -> ShellSetup {
+    #[cfg(test)]
+    if let Some(env) = SHELL_ENV_HERE.with(|env| env.borrow().clone()) {
+        return parse_shell_env(&env);
+    }
+    static LAST: std::sync::Mutex<Option<(std::time::Instant, ShellSetup)>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((at, setup)) = last.as_ref()
+        && at.elapsed() < SHELL_SETUP_FOR
+    {
+        return setup.clone();
+    }
+    let setup = read_shell_setup();
+    *last = Some((std::time::Instant::now(), setup.clone()));
+    setup
 }
 
 /// Your login shell's [`ShellSetup`], read now (between markers: startup files may print).
@@ -196,24 +233,27 @@ fn project_of(dir: &Path) -> Option<PathBuf> {
     project.join("project.toml").is_file().then(|| project.to_path_buf())
 }
 
-/// The setup you chose for git in the project `dir` belongs to, if you did.
+/// Your shell's setup, read from it now, when you chose it for the project `dir` belongs to.
 pub fn shell_setup_for(dir: &Path) -> Option<ShellSetup> {
     let project = project_of(dir)?;
-    let value = read_setups().get(&project_key(&project))?.clone();
-    serde_json::from_value::<ShellSetup>(value).ok().filter(|setup| !setup.is_empty())
+    read_setups().get(&project_key(&project))?;
+    Some(current_shell_setup()).filter(|setup| !setup.is_empty())
 }
 
-/// Git in project `project` (its folder) uses `setup` from now on.
-pub fn use_shell_setup(project: &Path, setup: &ShellSetup) -> Result<(), String> {
+/// Git in project `project` (its folder) uses your shell's setup from now on: what it sets now.
+/// Only the choice is kept.
+pub fn use_shell_setup(project: &Path) -> Result<ShellSetup, String> {
     if !project.join("project.toml").is_file() {
         return Err(format!("{} isn't a project folder.", project.display()));
     }
+    let setup = current_shell_setup();
     if setup.is_empty() {
         return Err("Your login shell sets no proxy or certificate file for git to use.".into());
     }
     let mut all = read_setups();
-    all.insert(project_key(project), serde_json::to_value(setup).map_err(|error| error.to_string())?);
-    write_setups(all)
+    all.insert(project_key(project), serde_json::Value::Bool(true));
+    write_setups(all)?;
+    Ok(setup)
 }
 
 /// Git in project `project` stops using your shell's setup.
@@ -278,10 +318,26 @@ mod tests {
     }
 
     #[test]
+    fn the_host_is_the_remotes_never_what_a_server_says() {
+        // The remote Loomfox resolved wins over anything in git's words.
+        let said = "fatal: unable to access 'https://evil.example/x': SSL certificate problem";
+        assert_eq!(git_host(said, Some("https://github.com/o/n.git")).as_deref(), Some("github.com"));
+        // A user name or password in the URL, or an '@' in its path, never moves the host.
+        assert_eq!(git_host("unable to access 'https://user:p@ss@github.com/o/n.git/'", None).as_deref(), Some("github.com"));
+        assert_eq!(git_host("unable to access 'https://github.com/o/n@evil.example/'", None).as_deref(), Some("github.com"));
+        assert_eq!(git_host("x", Some("https://github.com/a?b=c@evil.example")).as_deref(), Some("github.com"));
+        // What the server sends ("remote: …") is ignored.
+        let remote = "remote: please visit https://phish.example/login\nfatal: Authentication failed for 'https://github.com/o/n.git/'";
+        assert_eq!(git_host(remote, None).as_deref(), Some("github.com"));
+        assert_eq!(git_host("remote: git@phish.example: hi", None), None);
+    }
+
+    #[test]
     fn the_shell_setup_is_read_and_kept_per_project() {
-        let env = "PATH=/bin\nhttps_proxy=http://proxy.corp:3128\nSSL_CERT_FILE=/etc/corp.pem\nNO_PROXY=localhost\n";
+        let env = "PATH=/bin\nhttps_proxy=http://me:secret@proxy.corp:3128\nSSL_CERT_FILE=/etc/corp.pem\nNO_PROXY=localhost\n";
         let setup = parse_shell_env(env);
-        assert_eq!(setup, ShellSetup { proxy: "http://proxy.corp:3128".into(), no_proxy: "localhost".into(), ca_file: "/etc/corp.pem".into() });
+        assert_eq!(setup, ShellSetup { proxy: "http://me:secret@proxy.corp:3128".into(), no_proxy: "localhost".into(), ca_file: "/etc/corp.pem".into() });
+        SHELL_ENV_HERE.with(|here| *here.borrow_mut() = Some(env.into()));
         assert_eq!(setup.names(), ["HTTPS_PROXY", "SSL_CERT_FILE"]);
         assert!(parse_shell_env("PATH=/bin\n").is_empty());
 
@@ -289,11 +345,21 @@ mod tests {
         let project = dir.path().join("projects/forge");
         std::fs::create_dir_all(project.join("repo")).unwrap();
         std::fs::create_dir_all(project.join("work/2-x")).unwrap();
-        assert!(use_shell_setup(&project, &setup).is_err(), "not a project yet");
+        assert!(use_shell_setup(&project).is_err(), "not a project yet");
         std::fs::write(project.join("project.toml"), "name = \"Forge\"\n").unwrap();
         assert_eq!(shell_setup_for(&project.join("repo")), None);
-        use_shell_setup(&project, &setup).unwrap();
+        assert_eq!(use_shell_setup(&project).unwrap(), setup);
         assert_eq!(shell_setup_for(&project.join("repo")), Some(setup.clone()));
+        // Only the choice is written: no proxy, no password, and for you alone.
+        let file = crate::git::state_file(SHELL_SETUP_FILE).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(!text.contains("secret") && !text.contains("proxy.corp"), "{text}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(std::fs::metadata(file.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
+        }
         assert_eq!(shell_setup_for(&project.join("work/2-x")), Some(setup.clone()));
         // A repository's own files never count, wherever it is.
         let inside = project.join("repo/sub");

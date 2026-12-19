@@ -155,7 +155,7 @@ fn answer_file(company: &Path, n: u32, session: &str) -> Option<PathBuf> {
 }
 
 /// Writes `value` to `file`, readable by you alone, in a folder only you can open.
-fn write_private(file: &Path, value: &impl Serialize) -> Result<(), String> {
+pub(crate) fn write_private(file: &Path, value: &impl Serialize) -> Result<(), String> {
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
         #[cfg(unix)]

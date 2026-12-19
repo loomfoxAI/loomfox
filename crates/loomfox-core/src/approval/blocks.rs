@@ -69,7 +69,7 @@ pub fn ask_git(company: &Path, new: &NewGitAsk) -> Result<Option<Approval>, Stri
         return Err("A git request needs the project and the host.".into());
     }
     let (title, summary) = git_words(problem, &new.host, &new.project_name);
-    let said = new.said.trim().to_string();
+    let said = redact(new.said.trim());
     if let Some(item) = open_of(company, AccessKind::Git, |ask| ask.project.as_deref() == Some(new.project.as_str())) {
         return update(&item, |meta| {
             meta.title = title;
@@ -116,8 +116,56 @@ pub fn ask_git(company: &Path, new: &NewGitAsk) -> Result<Option<Approval>, Stri
     .map(Some)
 }
 
+/// Token shapes that are secrets whatever they're next to.
+const TOKEN_PREFIXES: [&str; 8] = ["ghp_", "gho_", "ghu_", "ghs_", "github_pat_", "glpat-", "sk-", "xox"];
+
+/// `said` with what could be a secret blanked: a user name or password in a URL
+/// (`https://me:pass@host` → `https://***@host`), known token shapes (GitHub, GitLab, OpenAI,
+/// Slack) and what follows "Bearer". Git's words go into the company folder.
+pub fn redact(said: &str) -> String {
+    let mut out = String::with_capacity(said.len());
+    let mut bearer = false;
+    for word in said.split_inclusive(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '(' | ')' | '<' | '>' | ',')) {
+        let end = word.len() - word.chars().last().filter(|c| c.is_whitespace() || matches!(c, '\'' | '"' | '(' | ')' | '<' | '>' | ',')).map_or(0, char::len_utf8);
+        let (body, sep) = word.split_at(end);
+        if bearer && !body.is_empty() {
+            out.push_str("***");
+            out.push_str(sep);
+            bearer = false;
+            continue;
+        }
+        bearer = body.eq_ignore_ascii_case("bearer") || body.eq_ignore_ascii_case("token");
+        let token = |text: &str| {
+            let text = text.trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
+            TOKEN_PREFIXES.iter().any(|prefix| {
+                text.strip_prefix(prefix).is_some_and(|rest| {
+                    let rest = if *prefix == "xox" { rest.get(2..).unwrap_or_default() } else { rest };
+                    rest.len() >= 8
+                })
+            })
+        };
+        let redacted = if let Some(at) = body.find("://") {
+            let rest = &body[at + 3..];
+            let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+            match rest[..authority_end].rfind('@') {
+                Some(user_end) => format!("{}://***@{}", &body[..at], &rest[user_end + 1..]),
+                None => body.to_string(),
+            }
+        } else if token(body) {
+            "***".to_string()
+        } else {
+            body.to_string()
+        };
+        out.push_str(&redacted);
+        out.push_str(sep);
+    }
+    out
+}
+
 /// The item with git's latest words as its body.
 fn rewrite_body(item: Approval, said: &str) -> Approval {
+    let said = redact(said);
+    let said = said.as_str();
     let Some((meta, _)) = crate::read_regular(&item.file).as_deref().and_then(super::parse_file) else { return item };
     match super::render(&meta, said) {
         Ok(text) if crate::write_atomic(&item.file, text.as_bytes()).is_ok() => Approval { body: said.trim().to_string(), ..item },
@@ -269,6 +317,24 @@ mod tests {
         assert!(git_fixed(&company, "forge").is_some());
         assert!(!super::super::get(&company, &item.n.to_string()).unwrap().waiting(time::now_secs()));
         assert!(git_fixed(&company, "forge").is_none());
+    }
+
+    #[test]
+    fn secrets_in_gits_words_never_reach_the_company_folder() {
+        assert_eq!(redact("fatal: unable to access 'https://me:hunter2@github.com/o/n.git/': 403"), "fatal: unable to access 'https://***@github.com/o/n.git/': 403");
+        assert_eq!(redact("token ghp_abcdefghijklmnop1234 and glpat-ABCDEFGHIJ12 sk-proj-abcdefghij"), "token *** and *** ***");
+        assert_eq!(redact("Authorization: Bearer eyJhbGciOi.x.y\nnext"), "Authorization: Bearer ***\nnext");
+        assert_eq!(redact("xoxb-1234567890-abc github_pat_11ABCDEFGH0123456789"), "*** ***");
+        assert_eq!(redact("fatal: Could not resolve host: github.com"), "fatal: Could not resolve host: github.com");
+        // Stored redacted, on filing and on a repeat.
+        let (_dir, company) = company();
+        let leak = NewGitAsk { said: "fatal: unable to access 'https://me:hunter2@github.com/o/forge.git/': SSL certificate problem".into(), ..cert() };
+        let item = ask_git(&company, &leak).unwrap().unwrap();
+        let again = ask_git(&company, &leak).unwrap().unwrap();
+        for item in [item, again] {
+            let text = std::fs::read_to_string(&item.file).unwrap();
+            assert!(!text.contains("hunter2") && text.contains("https://***@github.com"), "{text}");
+        }
     }
 
     #[test]

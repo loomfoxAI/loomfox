@@ -511,15 +511,21 @@ fn command_in(dir: Option<&Path>, args: &[&str], hooks: Hooks, drivers: &[String
                 command.arg("-c").arg(format!("credential.helper={helper}"));
             }
             command.args(PIN_TRANSPORT);
-            let proxy = match &shell {
-                Some(shell) if user.proxy.is_empty() => shell.proxy.clone(),
-                _ => user.proxy.clone(),
-            };
             let ca_info = match &shell {
                 Some(shell) if user.ca_info.is_empty() => shell.ca_file.clone(),
                 _ => user.ca_info.clone(),
             };
-            command.arg("-c").arg(format!("http.proxy={proxy}"));
+            match shell.as_ref().map(|shell| shell.proxy.as_str()).filter(|proxy| user.proxy.is_empty() && !proxy.is_empty()) {
+                // Your shell's proxy can carry a password: set in git's environment, never its
+                // arguments, which any program can list. Still command scope, over the
+                // repository's own config.
+                Some(proxy) => {
+                    command.env("GIT_CONFIG_COUNT", "1").env("GIT_CONFIG_KEY_0", "http.proxy").env("GIT_CONFIG_VALUE_0", proxy);
+                },
+                None => {
+                    command.arg("-c").arg(format!("http.proxy={}", user.proxy));
+                },
+            }
             command.arg("-c").arg(format!("http.sslCAInfo={ca_info}"));
             command.arg("-c").arg(format!("http.sslCAPath={}", user.ca_path));
             // Tests stand in for github.com with a local server or folder.
@@ -1597,6 +1603,24 @@ pub fn diff_from(dir: &Path, base: &str) -> Result<Vec<FileDiff>, String> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn your_shells_proxy_never_goes_in_gits_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("projects/forge");
+        std::fs::create_dir_all(project.join("repo")).unwrap();
+        std::fs::write(project.join("project.toml"), "name = \"Forge\"\n").unwrap();
+        crate::blockers::SHELL_ENV_HERE.with(|here| *here.borrow_mut() = Some("HTTPS_PROXY=http://me:secret@proxy.corp:3128\n".into()));
+        crate::blockers::use_shell_setup(&project).unwrap();
+        let user = UserRemote { helpers: Vec::new(), proxy: String::new(), ca_info: String::new(), ca_path: String::new() };
+        let command = command_in(Some(&project.join("repo")), &["fetch", "origin"], Hooks::Off, &[], Credentials::User(user));
+        let args: Vec<String> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        assert!(!args.iter().any(|arg| arg.contains("secret") || arg.starts_with("http.proxy")), "{args:?}");
+        let env: std::collections::HashMap<String, String> =
+            command.get_envs().filter_map(|(key, value)| Some((key.to_string_lossy().into_owned(), value?.to_string_lossy().into_owned()))).collect();
+        assert_eq!(env.get("GIT_CONFIG_KEY_0").map(String::as_str), Some("http.proxy"));
+        assert_eq!(env.get("GIT_CONFIG_VALUE_0").map(String::as_str), Some("http://me:secret@proxy.corp:3128"));
+    }
 
     thread_local! {
         /// Each test thread's own trust file, never the user's.
