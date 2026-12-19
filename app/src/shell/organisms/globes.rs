@@ -52,7 +52,7 @@ impl Shell {
 
     pub(in crate::shell) fn switch_globe_at(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(account) = self.globes.get(ix).map(|globe| globe.account.clone()) {
-            self.switch_globe(&account, window, cx);
+            let _ = self.switch_globe(&account, window, cx);
         }
     }
 
@@ -61,13 +61,22 @@ impl Shell {
     ///
     /// The switch is at once: the rail and switcher show the globe and its page says it is
     /// opening, while its companies are read off the UI thread; they fill in when read.
-    pub(in crate::shell) fn switch_globe(&mut self, account: &str, _window: &mut Window, cx: &mut Context<Self>) {
+    ///
+    /// False when it didn't switch: the globe isn't there (even read again), or a bot's
+    /// unsaved changes hold the page.
+    pub(in crate::shell) fn switch_globe(&mut self, account: &str, _window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.globe_menu.open = false;
         if self.bot_blocks(crate::shell::pages::bot_edit::Leave::Globe(account.to_string()), cx) {
-            return;
+            return false;
         }
-        let Some(globe) = self.globes.iter().find(|globe| globe.account == account) else { return };
+        // A globe made just now isn't in the list read before it: read the list again.
+        if !self.globes.iter().any(|globe| globe.account == account) {
+            self.reload_globes();
+        }
+        let Some(globe) = self.globes.iter().find(|globe| globe.account == account) else { return false };
         data::set_active_globe(Some(account.to_string()), globe.hue);
+        // What waited for a read was asked for in the globe being left.
+        self.after_load.clear();
         self.projects.state.view.globe = Some(account.to_string());
         self.projects.state.globes.opened.insert(account.to_string(), loomfox_core::time::now_secs());
         self.projects.state.save();
@@ -91,6 +100,7 @@ impl Shell {
         })
         .detach();
         cx.notify();
+        true
     }
 
     /// Globe `account`'s companies were read: shown, its first company selected, unless
@@ -116,11 +126,15 @@ impl Shell {
     /// Switches to globe `ix` and opens Needs you, on its first company with an approval waiting.
     fn open_globe_needs(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let wanted = self.loads.upcoming();
-        self.switch_globe_at(ix, window, cx);
-        // Once the globe's companies are read.
-        self.after_load.push((
+        let Some(account) = self.globes.get(ix).map(|globe| globe.account.clone()) else { return };
+        if !self.switch_globe(&account, window, cx) {
+            return;
+        }
+        // Once the globe's companies are read (queued after the switch: bound to this globe).
+        self.wait_for_read(
             wanted,
-            Box::new(|this, window, cx| {
+            None,
+            |this, window, cx| {
                 let now = loomfox_core::time::now_secs();
                 if let Some(company) = this.companies.iter().position(|company| company.home.approvals.iter().any(|item| item.waiting(now)))
                     && company != this.company
@@ -130,8 +144,8 @@ impl Shell {
                 this.co.page = Page::Inbox;
                 this.co.ny.tab = crate::shell::pages::needs_you::NyTab::Open;
                 cx.notify();
-            }),
-        ));
+            },
+        );
         cx.notify();
     }
 

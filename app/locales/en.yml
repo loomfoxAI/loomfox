@@ -2479,3 +2479,6 @@ wf.enter_hint: "↵ to generate · ⇧↵ new line"
 # Reading in the background: loading and sending states.
 nc.making: "Making the company…"
 main.opening_globe: "Opening %{name}…"
+plus.indexing_files: "Finding files…"
+tchat.not_sent: "Not sent: %{why} ·"
+main.globe_not_opened: "The new globe couldn’t be opened. Try it from the globe switcher."

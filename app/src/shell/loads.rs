@@ -198,3 +198,164 @@ mod tests {
         assert!(next >= wanted, "the read after it does");
     }
 }
+
+/// The rules on the real Shell: what waits for a read, a globe switch, and reads landing out
+/// of order.
+#[cfg(test)]
+mod shell_tests {
+    use std::cell::Cell;
+    use std::path::{Path, PathBuf};
+    use std::rc::Rc;
+
+    use gpui::{TestAppContext, VisualTestContext};
+
+    use super::Read;
+    use crate::shell::Shell;
+
+    /// A company `slug` in globe `globe` under `root`.
+    fn company(root: &Path, globe: &str, slug: &str, name: &str) -> PathBuf {
+        let dir = root.join(format!("globes/{globe}/companies/{slug}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(root.join(format!("globes/{globe}/globe.toml")), format!("name = \"{globe}\"\n")).unwrap();
+        std::fs::write(dir.join("company.toml"), format!("name = \"{name}\"\n")).unwrap();
+        dir
+    }
+
+    /// Two globes, demo (shown first) and other, a company in each.
+    fn two_globes() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("loomfox");
+        company(&root, "demo", "opn", "Opensource");
+        company(&root, "other", "shop", "Shop");
+        (dir, root)
+    }
+
+    fn open<'a>(cx: &'a mut TestAppContext, root: &Path) -> (gpui::Entity<Shell>, &'a mut VisualTestContext) {
+        cx.update(crate::tokens::theme::init);
+        let root = root.to_path_buf();
+        let (shell, cx) = cx.add_window_view(move |window, cx| Shell::new(Some(root), "Menlo".into(), window, cx));
+        cx.run_until_parked();
+        (shell, cx)
+    }
+
+    fn names(shell: &gpui::Entity<Shell>, cx: &mut VisualTestContext) -> Vec<String> {
+        shell.read_with(cx, |shell, _| shell.companies.iter().map(|company| company.name.clone()).collect())
+    }
+
+    #[gpui::test]
+    fn what_waits_for_a_read_runs_in_its_globe_and_a_switch_drops_it(cx: &mut TestAppContext) {
+        let (_dir, root) = two_globes();
+        let (shell, cx) = open(cx, &root);
+        let account = shell.read_with(cx, |_, _| crate::data::active_account()).unwrap();
+        let other = if account == "demo" { "other" } else { "demo" };
+        // In its own globe, it runs once the read lands.
+        let ran = Rc::new(Cell::new(false));
+        let flag = ran.clone();
+        shell.update(cx, |shell, cx| shell.reload_then(cx, move |_, _, _| flag.set(true)));
+        assert!(!ran.get(), "it waits for the read");
+        cx.run_until_parked();
+        assert!(ran.get());
+        // Queued, then the globe is switched before the read lands: it never runs there.
+        let ran = Rc::new(Cell::new(false));
+        let flag = ran.clone();
+        let switched = shell.update_in(cx, |shell, window, cx| {
+            shell.reload_then(cx, move |_, _, _| flag.set(true));
+            shell.switch_globe(other, window, cx)
+        });
+        assert!(switched);
+        cx.run_until_parked();
+        assert!(!ran.get(), "asked for in the globe left: dropped");
+        assert_eq!(crate::data::active_account().as_deref(), Some(other));
+    }
+
+    #[gpui::test]
+    fn a_switch_shows_at_once_and_the_globe_fills_in_when_read(cx: &mut TestAppContext) {
+        let (_dir, root) = two_globes();
+        let (shell, cx) = open(cx, &root);
+        let account = crate::data::active_account().unwrap();
+        let other = if account == "demo" { "other" } else { "demo" };
+        let want = if other == "demo" { "Opensource" } else { "Shop" };
+        shell.update_in(cx, |shell, window, cx| assert!(shell.switch_globe(other, window, cx)));
+        // At once: the other globe's companies are gone and it says it is opening.
+        assert!(shell.read_with(cx, |shell, _| shell.globe_loading.is_some()));
+        assert!(names(&shell, cx).is_empty());
+        cx.run_until_parked();
+        assert!(shell.read_with(cx, |shell, _| shell.globe_loading.is_none()));
+        assert_eq!(names(&shell, cx), [want]);
+    }
+
+    #[gpui::test]
+    fn a_globe_made_after_the_list_was_read_can_be_switched_to(cx: &mut TestAppContext) {
+        let (_dir, root) = two_globes();
+        let (shell, cx) = open(cx, &root);
+        // Made on disk after the Shell read its globes (the New globe wizard, the CLI).
+        company(&root, "fresh", "lab", "Lab");
+        let switched = shell.update_in(cx, |shell, window, cx| shell.switch_globe("fresh", window, cx));
+        assert!(switched, "the list is read again for it");
+        cx.run_until_parked();
+        assert_eq!(crate::data::active_account().as_deref(), Some("fresh"));
+        assert_eq!(names(&shell, cx), ["Lab"]);
+        // A globe that isn't anywhere: no switch.
+        assert!(!shell.update_in(cx, |shell, window, cx| shell.switch_globe("nowhere", window, cx)));
+        assert_eq!(crate::data::active_account().as_deref(), Some("fresh"));
+    }
+
+    #[gpui::test]
+    fn an_older_read_landing_late_never_puts_older_companies_back(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("loomfox");
+        company(&root, "demo", "opn", "Opensource");
+        let (shell, cx) = open(cx, &root);
+        let numbers = shell.read_with(cx, |shell, _| shell.loads.numbers());
+        // A read begins, then a company is made and read again: the second read is newer.
+        let old = Read::now(&numbers, Some(root.clone()));
+        company(&root, "demo", "shop", "Shop");
+        let new = Read::now(&numbers, Some(root.clone()));
+        let shown = shell.update(cx, |shell, cx| (shell.show_read(new, cx), shell.show_read(old, cx)));
+        assert_eq!(shown, (true, false), "the older read is dropped");
+        let mut now = names(&shell, cx);
+        now.sort();
+        assert_eq!(now, ["Opensource", "Shop"]);
+    }
+
+    #[gpui::test]
+    fn reloads_asked_for_together_read_once_more_and_settle(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("loomfox");
+        company(&root, "demo", "opn", "Opensource");
+        let (shell, cx) = open(cx, &root);
+        let before = shell.read_with(cx, |shell, _| shell.loads.applied());
+        shell.update(cx, |shell, cx| {
+            shell.reload(cx);
+            // A change while it reads: coalesced, not a second read beside it.
+            company(&root, "demo", "shop", "Shop");
+            shell.reload(cx);
+            shell.reload(cx);
+            assert!(shell.loads.reading());
+        });
+        cx.run_until_parked();
+        let (reading, applied) = shell.read_with(cx, |shell, _| (shell.loads.reading(), shell.loads.applied()));
+        assert!(!reading);
+        assert!(applied >= before + 2, "the first read and exactly the one more after it");
+        assert_eq!(names(&shell, cx).len(), 2, "the change made while it read is shown");
+    }
+
+    #[gpui::test]
+    fn a_new_company_that_isnt_there_starts_no_kickoff(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("loomfox");
+        company(&root, "demo", "opn", "Opensource");
+        let (shell, cx) = open(cx, &root);
+        shell.update_in(cx, |shell, window, cx| {
+            shell.open_new_company(window, cx);
+            let made = loomfox_core::company_new::Made { dir: root.join("globes/demo/companies/gone"), goal: None, ceo: Some("reed".into()) };
+            let spec = loomfox_core::company_new::NewCompany { name: "Gone".into(), goal: "Ship it".into(), ..Default::default() };
+            shell.new_company_made(made, spec, None, window, cx);
+        });
+        cx.run_until_parked();
+        shell.read_with(cx, |shell, _| {
+            assert!(shell.kickoff.is_none(), "no plan is drafted for a company that isn't there");
+            assert_eq!(shell.current_company().map(|company| company.name.as_str()), Some("Opensource"));
+        });
+    }
+}

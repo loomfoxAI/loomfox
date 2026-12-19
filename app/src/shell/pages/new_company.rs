@@ -387,13 +387,21 @@ impl Shell {
     }
 
     /// The company just made is read in: its Home, then the CEO's first plan, Hire, or the clone.
-    fn new_company_made(&mut self, made: company_new::Made, spec: NewCompany, clone_url: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn new_company_made(&mut self, made: company_new::Made, spec: NewCompany, clone_url: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         if self.new_co.take().is_none() {
             // Cancelled meanwhile: the company is made, and stays where it is in the list.
             return;
         }
-        if let Some(ix) = self.companies.iter().position(|company| company.path == made.dir) {
-            self.select_company(ix, window, cx);
+        // Only the company just made: if it isn't there (or another took its place), nothing
+        // below may run against some other company.
+        let Some(ix) = self.companies.iter().position(|company| company.path == made.dir) else {
+            cx.notify();
+            return;
+        };
+        self.select_company(ix, window, cx);
+        if self.current_company().map(|company| &company.path) != Some(&made.dir) {
+            cx.notify();
+            return;
         }
         self.mode = COMPANIES_MODE;
         self.go(crate::shell::templates::companies::Page::Home, cx);
@@ -430,15 +438,16 @@ impl Shell {
             }
             cx.notify();
         };
-        let writer = match self.hire_writer() {
+        // The company the plan is for, whichever one is shown now.
+        let Some(view) = self.companies.iter().find(|view| view.path == company) else {
+            return fail(self, t!("co.company_gone").into_owned(), cx);
+        };
+        let writer = match self.hire_writer_in(view) {
             Ok(writer) => writer,
             Err(error) => return fail(self, error, cx),
         };
-        let name = self.current_company().map(|company| company.name.clone()).unwrap_or_default();
-        let taken: Vec<String> = self
-            .current_company()
-            .map(|company| company.profiles.iter().map(|fox| fox.name.clone()).collect())
-            .unwrap_or_default();
+        let name = view.name.clone();
+        let taken: Vec<String> = view.profiles.iter().map(|fox| fox.name.clone()).collect();
         let scratch = loomfox_core::hire::scratch_dir(&crate::ui_state::state_dir().unwrap_or_else(std::env::temp_dir));
         let prompt = company_new::kickoff_prompt(&name, &goal, &taken);
         let call = match loomfox_core::hire::one_shot_call(writer.caps, &writer.model, "", &writer.system, &prompt, None, &scratch) {

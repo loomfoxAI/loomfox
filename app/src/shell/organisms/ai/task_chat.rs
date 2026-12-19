@@ -317,6 +317,10 @@ impl Shell {
             };
             shown.push(element);
         }
+        // Your messages on their way: dimmed under the rest until the chat holds them.
+        for (k, pending) in self.tp.pending.iter().filter(|pending| pending.project == data.project_id && pending.task == task.key).enumerate() {
+            shown.push(self.pending_reply(company, pending, k, theme, cx));
+        }
         if shown.is_empty() {
             let who = task.fox.as_deref().and_then(|fox| company.profile(fox)).map(|fox| fox.name.clone());
             let line = match who {
@@ -326,6 +330,43 @@ impl Shell {
             return div().text_sm().text_color(dim()).child(line).into_any_element();
         }
         div().w_full().flex().flex_col().gap(px(24.0)).children(shown).into_any_element()
+    }
+
+    /// One of your messages on its way: its words dimmed, "Sending…" under it, or why it
+    /// wasn't sent and Retry.
+    fn pending_reply(&self, company: &CompanyView, pending: &crate::shell::pages::task_page::PendingReply, k: usize, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        use crate::shell::pages::task_page::PendingState;
+        let place = if k == 0 { "tp-pending".to_string() } else { format!("tp-pending-{k}") };
+        let body = div().opacity(0.55).child(self.chat_text(&format!("{place}-text"), &pending.text, Some(company), theme, cx)).into_any_element();
+        let line = match &pending.state {
+            PendingState::Failed(why) => {
+                let id = pending.id;
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .justify_end()
+                    .gap_1()
+                    .text_size(px(12.0))
+                    .text_color(crate::shell::atoms::glyphs::Glyph::Failed.color(theme))
+                    .child(t!("tchat.not_sent", why = why).into_owned())
+                    .child(probed(
+                        format!("{place}-retry"),
+                        div()
+                            .id(SharedString::from(format!("{place}-retry")))
+                            .cursor_pointer()
+                            .text_color(crate::tokens::brand::apricot())
+                            .hover(|this| this.underline())
+                            .child(t!("ch.retry").into_owned())
+                            .on_click(cx.listener(move |this, _, _, cx| this.retry_pending_reply(id, cx))),
+                    ))
+                    .into_any_element()
+            },
+            _ => {
+                let mark = crate::shell::glyph_mark(crate::shell::atoms::glyphs::Glyph::Working, 12.0, &format!("{place}-spin"), theme, cx);
+                ai::delivery_line(mark, t!("ch.sending").into_owned(), dim())
+            },
+        };
+        probed(place, ai::bubble(body, Some(line)))
     }
 
     /// A bot message: its head, then what it holds indented to its name. It is the hover group

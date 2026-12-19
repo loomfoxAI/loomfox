@@ -799,7 +799,13 @@ impl Shell {
             (None, None) => Err("No home folder for Loomfox.".into()),
         };
         match made {
-            Ok(Some(account)) => self.switch_globe(&account, window, cx),
+            Ok(Some(account)) => {
+                if !self.switch_globe(&account, window, cx) {
+                    self.onboarding.message = Some((false, t!("main.globe_not_opened").into_owned()));
+                    cx.notify();
+                    return false;
+                }
+            },
             Ok(None) => self.reload_globes(),
             Err(error) => {
                 self.onboarding.message = Some((false, error));

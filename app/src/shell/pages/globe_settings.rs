@@ -405,7 +405,7 @@ impl Shell {
                     let account = account.clone();
                     move |this, _, window, cx| {
                         this.globe_settings.menu = None;
-                        this.switch_globe(&account, window, cx);
+                        let _ = this.switch_globe(&account, window, cx);
                     }
                 })))
                 .separator()

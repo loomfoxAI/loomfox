@@ -121,6 +121,16 @@ type TabPane = crate::panes::Pane<OpenTab>;
 /// What runs once the folder has been read again: see [`Shell::reload_then`].
 type AfterLoad = Box<dyn FnOnce(&mut Shell, &mut Window, &mut Context<Shell>)>;
 
+/// Something waiting for a read: the first read number that will do, and where it was asked
+/// for. It runs only in that globe (and company, when it names one): a switch meanwhile drops
+/// it, so it never acts on a company it wasn't meant for.
+struct Waiting {
+    n: u64,
+    globe: Option<String>,
+    company: Option<PathBuf>,
+    then: AfterLoad,
+}
+
 pub struct Shell {
     root: Option<PathBuf>,
     companies: Vec<CompanyView>,
@@ -213,7 +223,7 @@ pub struct Shell {
     loads: loads::Loads,
     /// What waits for a read begun after it was asked for (a page that opens what was just
     /// made): by the first read number that will do.
-    after_load: Vec<(u64, AfterLoad)>,
+    after_load: Vec<Waiting>,
     /// A globe switched to whose companies are being read: its loading page shows meanwhile.
     globe_loading: Option<String>,
     /// This window: a read that lands runs what waits for it with the window.
@@ -372,6 +382,8 @@ impl Shell {
                 others: false,
                 all_bots: false,
                 files: Vec::new(),
+                files_of: None,
+                indexing: None,
                 trigger: Default::default(),
                 commands: Vec::new(),
             },
@@ -680,8 +692,20 @@ impl Shell {
         then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) {
         let wanted = self.loads.upcoming();
-        self.after_load.push((wanted, Box::new(then)));
+        let company = self.current_company().map(|company| company.path.clone());
+        self.wait_for_read(wanted, company, then);
         self.reload(cx);
+    }
+
+    /// Queues `then` for the first shown read numbered `n` or newer, bound to the active globe
+    /// and, when given, to `company` being the one shown.
+    pub(in crate::shell) fn wait_for_read(
+        &mut self,
+        n: u64,
+        company: Option<PathBuf>,
+        then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        self.after_load.push(Waiting { n, globe: data::active_account(), company, then: Box::new(then) });
     }
 
     /// Reads the folder now, on the UI thread. Only for the few places that can't go on until
@@ -724,10 +748,17 @@ impl Shell {
             return;
         }
         let applied = self.loads.applied();
-        let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.after_load).into_iter().partition(|(n, _)| *n <= applied);
+        let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.after_load).into_iter().partition(|wait| wait.n <= applied);
         self.after_load = waiting;
-        for (_, then) in ready {
-            then(self, window, cx);
+        for wait in ready {
+            // Asked for in another globe, or for a company no longer shown: dropped.
+            if wait.globe != data::active_account() {
+                continue;
+            }
+            if wait.company.is_some() && wait.company.as_ref() != self.current_company().map(|company| &company.path) {
+                continue;
+            }
+            (wait.then)(self, window, cx);
         }
         cx.notify();
     }

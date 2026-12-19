@@ -131,6 +131,14 @@ impl Shell {
         });
         match made {
             Ok(made) => {
+                // The wizard goes on only once the new globe is the one shown.
+                let switched = self.switch_globe(&made.globe.account, window, cx);
+                let Some(new) = self.new_globe.as_mut() else { return };
+                if !switched {
+                    new.error = Some(t!("main.globe_not_opened").into_owned());
+                    cx.notify();
+                    return;
+                }
                 new.step = 2;
                 new.error = match made.skipped.as_slice() {
                     [] => None,
@@ -140,7 +148,6 @@ impl Shell {
                     )),
                 };
                 new.made = Some(made.globe.name());
-                self.switch_globe(&made.globe.account, window, cx);
             },
             Err(error) => new.error = Some(error),
         }
@@ -185,8 +192,11 @@ impl Shell {
                 Ok(path) => {
                     // The project goes in that company: picked once it is read.
                     self.reload_then(cx, move |this, window, cx| {
-                        if let Some(ix) = this.companies.iter().position(|company| company.path == path) {
-                            this.select_company(ix, window, cx);
+                        // Only into the company just made, never some other one.
+                        let Some(ix) = this.companies.iter().position(|company| company.path == path) else { return };
+                        this.select_company(ix, window, cx);
+                        if this.current_company().map(|company| &company.path) != Some(&path) {
+                            return;
                         }
                         this.go_code(cx);
                         this.browse_for_project(window, cx);
