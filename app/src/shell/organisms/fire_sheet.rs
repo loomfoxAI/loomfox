@@ -5,7 +5,7 @@
 //! Both sheets only open from a press or a chat action; nothing fires without the press on the
 //! sheet's own button.
 
-use gpui::{AnyElement, Context, FontWeight, SharedString, Window, div, prelude::*, px};
+use gpui::{AnyElement, Context, Focusable, FontWeight, SharedString, Window, div, prelude::*, px};
 use loomfox_core::fire::{Fired, Holdings, Plan};
 use loomfox_core::fox::GOD;
 
@@ -84,6 +84,21 @@ pub(in crate::shell) fn default_successor(held: &Holdings, suggested: Option<&st
     held.manager.clone()
 }
 
+/// Who the Fire sheet opened from a chat has picked: the bot's request named one who can take
+/// over, or nobody, and you pick. With nothing to hand over, the usual default (no choice shows).
+pub(in crate::shell) fn chat_successor(held: &Holdings, asked: Option<&str>, profiles: &[FoxView]) -> String {
+    if !hands_over(held) {
+        return default_successor(held, None, profiles);
+    }
+    asked.filter(|id| successors(held).iter().any(|option| option == id)).map(str::to_string).unwrap_or_default()
+}
+
+/// Whether firing hands anything over (tasks, reports, workflow steps, projects or the lead), so
+/// who takes over must be picked.
+pub(in crate::shell) fn hands_over(held: &Holdings) -> bool {
+    !(held.tasks.is_empty() && held.reports.is_empty() && held.steps.is_empty() && held.projects.is_empty() && !held.needs_new_lead())
+}
+
 /// The bots `company` could hand `held`'s work to, in the sheet's order: its manager, its
 /// reports, then the rest; and You, unless a new lead is needed or a bot must take steps.
 pub(in crate::shell) fn successors(held: &Holdings) -> Vec<String> {
@@ -125,6 +140,21 @@ impl Shell {
         self.open_fire(id, suggested_successor.as_deref(), cx);
     }
 
+    /// The Fire sheet a bot's chat request opens: who takes over is the request's successor
+    /// when it can take over, else nobody is picked and Fire waits for your pick.
+    pub(in crate::shell) fn open_fire_from_chat(&mut self, id: &str, successor: Option<&str>, cx: &mut Context<Self>) {
+        let Some(company) = self.current_company() else { return };
+        match loomfox_core::fire::holdings(&core_company(company), id) {
+            Ok(held) => {
+                let successor = chat_successor(&held, successor, &company.profiles);
+                let error = deciding(self, company, id);
+                self.co.fire = Some(FireSheet { company: company.path.clone(), id: id.to_string(), held, successor, error });
+            },
+            Err(error) => self.co.error = Some(error),
+        }
+        cx.notify();
+    }
+
     /// [`Self::open_fire_sheet`] for menus and buttons that have no window at hand.
     pub(in crate::shell) fn open_fire(&mut self, id: &str, suggested: Option<&str>, cx: &mut Context<Self>) {
         let Some(company) = self.current_company() else { return };
@@ -158,6 +188,14 @@ impl Shell {
             cx.notify();
             return;
         };
+        // Nobody picked to take over what it hands over: nothing is fired.
+        if sheet.successor.is_empty() && hands_over(&sheet.held) {
+            if let Some(open) = self.co.fire.as_mut() {
+                open.error = Some(t!("fire.pick_first").into_owned());
+            }
+            cx.notify();
+            return;
+        }
         if let Some(busy) = deciding(self, company, &sheet.id) {
             if let Some(open) = self.co.fire.as_mut() {
                 open.error = Some(busy);
@@ -271,7 +309,7 @@ impl Shell {
     /// Esc with a company sheet open (Fire, Make lead, Stop, Delete task, Leave, Request
     /// changes, Answer) closes it first, wherever the keys are: a chat box behind it keeps its
     /// focus and what you type next. False when no sheet is open, or its box's IME composes.
-    pub(in crate::shell) fn close_sheet_on_escape(&mut self, cx: &mut Context<Self>) -> bool {
+    pub(in crate::shell) fn close_sheet_on_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.mode != crate::shell::COMPANIES_MODE {
             return false;
         }
@@ -302,9 +340,25 @@ impl Shell {
             false
         };
         if closed {
+            self.refocus_composer(window, cx);
             cx.notify();
         }
         closed
+    }
+
+    /// After a sheet closes, the chat box of the page on screen takes the keys again: the sheet
+    /// took them when it opened, and what you type next must not go nowhere.
+    pub(in crate::shell) fn refocus_composer(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = match &self.co.page {
+            Page::Direct(_) => Some(self.direct.input.text.clone()),
+            Page::Task => Some(self.tp.reply.clone()),
+            Page::Channel(_) => Some(if self.ch.thread.is_some() { self.ch.reply.clone() } else { self.ch.composer.clone() }),
+            _ => None,
+        };
+        if let Some(input) = input {
+            let handle = input.read(cx).focus_handle(cx);
+            window.focus(&handle, cx);
+        }
     }
 
     pub(in crate::shell) fn clear_fire_state(&mut self) {
@@ -438,7 +492,7 @@ impl Shell {
         });
 
         let mut after: Vec<String> = vec![t!("fire.what_happens", name = name).into_owned()];
-        if !held.reports.is_empty() {
+        if !held.reports.is_empty() && !sheet.successor.is_empty() {
             let heir = if held.reports.contains(&sheet.successor) && held.reports.len() == 1 { who(&held.manager) } else { to.clone() };
             after.push(t!("fire.reports_go", to = heir).into_owned());
         }
@@ -446,8 +500,11 @@ impl Shell {
             after.push(t!("fire.last_bot", name = name).into_owned());
         }
         let nothing = held.tasks.is_empty() && held.reports.is_empty() && held.steps.is_empty() && held.projects.is_empty() && !held.needs_new_lead();
+        let unpicked = sheet.successor.is_empty() && !nothing;
         let button = if nothing {
             t!("fire.button_plain", name = name).into_owned()
+        } else if unpicked {
+            t!("fire.button_pick").into_owned()
         } else if sheet.successor == GOD {
             t!("fire.button_you").into_owned()
         } else {
@@ -459,16 +516,22 @@ impl Shell {
         let footer = div()
             .flex()
             .gap_2()
-            .child(Button::new("fire-cancel", t!("common.cancel").to_string()).variant(ButtonVariant::Ghost).on_click(cx.listener(|this, _, _, cx| {
+            .child(Button::new("fire-cancel", t!("common.cancel").to_string()).variant(ButtonVariant::Ghost).on_click(cx.listener(|this, _, window, cx| {
                 this.co.fire = None;
+                this.refocus_composer(window, cx);
                 cx.notify();
             })))
             .child(probed(
                 "fire-confirm",
                 Button::new("fire-confirm", button)
                     .variant(ButtonVariant::Destructive)
-                    .disabled(blocked)
-                    .on_click(cx.listener(|this, _, _, cx| this.confirm_fire(cx))),
+                    .disabled(blocked || unpicked)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.confirm_fire(cx);
+                        if this.co.fire.is_none() {
+                            this.refocus_composer(window, cx);
+                        }
+                    })),
             ));
         let pickers = (!options.is_empty() && !(held.others.is_empty() && options == [GOD.to_string()] && nothing)).then(|| {
             div()
@@ -481,9 +544,10 @@ impl Shell {
         Dialog::new("fire", true)
             .width(px(460.0))
             .title(t!("fire.title", name = name).to_string())
-            .on_open_change(cx.listener(|this, open: &bool, _, cx| {
+            .on_open_change(cx.listener(|this, open: &bool, window, cx| {
                 if !*open {
                     this.co.fire = None;
+                    this.refocus_composer(window, cx);
                     cx.notify();
                 }
             }))
@@ -565,22 +629,29 @@ impl Shell {
         let footer = div()
             .flex()
             .gap_2()
-            .child(Button::new("lead-cancel", t!("common.cancel").to_string()).variant(ButtonVariant::Ghost).on_click(cx.listener(|this, _, _, cx| {
+            .child(Button::new("lead-cancel", t!("common.cancel").to_string()).variant(ButtonVariant::Ghost).on_click(cx.listener(|this, _, window, cx| {
                 this.co.make_lead = None;
+                this.refocus_composer(window, cx);
                 cx.notify();
             })))
             .child(probed(
                 "lead-confirm",
                 Button::new("lead-confirm", button)
                     .disabled(picked.is_none() || (same && !sheet.make_ceo))
-                    .on_click(cx.listener(|this, _, _, cx| this.confirm_make_lead(cx))),
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.confirm_make_lead(cx);
+                        if this.co.make_lead.is_none() {
+                            this.refocus_composer(window, cx);
+                        }
+                    })),
             ));
         Dialog::new("make-lead", true)
             .width(px(440.0))
             .title(t!("lead.title", company = company.name).to_string())
-            .on_open_change(cx.listener(|this, open: &bool, _, cx| {
+            .on_open_change(cx.listener(|this, open: &bool, window, cx| {
                 if !*open {
                     this.co.make_lead = None;
+                    this.refocus_composer(window, cx);
                     cx.notify();
                 }
             }))
@@ -649,7 +720,7 @@ mod tests {
     use loomfox_core::fire::Holdings;
     use loomfox_core::fox::GOD;
 
-    use super::{default_successor, successors};
+    use super::{chat_successor, default_successor, successors};
     use crate::data::FoxView;
 
     fn held(manager: &str, reports: &[&str], others: &[&str], leads: bool, steps: bool) -> Holdings {
@@ -693,5 +764,20 @@ mod tests {
         let last = held(GOD, &[], &[], true, true);
         assert_eq!(default_successor(&last, None, &profiles), GOD);
         assert_eq!(successors(&last), vec![GOD]);
+    }
+
+    /// The bug: a bot's request said no successor, yet the sheet read "Fire and hand everything
+    /// to Reed". From a chat, only the request's own pick is picked; none, and you choose.
+    #[test]
+    fn a_chat_request_picks_only_its_own_successor() {
+        let profiles = [bot("reed", "CEO"), bot("mira", "Design"), bot("fern", "CTO")];
+        let mut fern = held("reed", &[], &["reed", "mira"], false, false);
+        fern.tasks = vec![loomfox_core::fire::OpenTask { project: "calc".into(), key: "4".into(), title: "Divide".into(), status: loomfox_core::task::TaskStatus::Doing }];
+        assert_eq!(chat_successor(&fern, None, &profiles), "", "no successor asked: nobody picked");
+        assert_eq!(chat_successor(&fern, Some("mira"), &profiles), "mira");
+        assert_eq!(chat_successor(&fern, Some("ghost"), &profiles), "", "one who can't take over isn't picked");
+        // Nothing to hand over: no choice to make.
+        let idle = held("reed", &[], &["reed", "mira"], false, false);
+        assert_eq!(chat_successor(&idle, None, &profiles), "reed");
     }
 }

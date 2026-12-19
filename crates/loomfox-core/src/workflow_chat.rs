@@ -481,7 +481,8 @@ pub fn work_prompt(company: &str, name: &str, turns: &[Turn], actions: &str) -> 
          only in your last words: write the whole reply, block included, to a file and send it with \
          loomfox dm reply --body-file <file>. The app does what the block asks and shows how it went in its own card \
          under your reply, so never say a task was made or started, or a page opened: say what you asked for \
-         (\"I asked for two tasks: …\").",
+         (\"I've asked for two tasks: …\"). Nothing starts until the user presses Start (unless they asked you to start \
+         it), so never say you will start it (\"I'll start both\"): say \"Press Start when you're ready.\"",
         talk.join("\n"),
     )
 }
@@ -914,6 +915,7 @@ mod tests {
         // The block goes inside the reply, sent from a file; and the bot never claims what the app's card says.
         assert!(prompt.contains("the block goes inside that reply") && prompt.contains("loomfox dm reply --body-file <file>"), "{prompt}");
         assert!(prompt.contains("never say a task was made or started"), "{prompt}");
+        assert!(prompt.contains("Nothing starts until the user presses Start") && prompt.contains("never say you will start it") && prompt.contains("Press Start when you're ready."), "{prompt}");
         let turn = reply_from_run(company, "mira", 7, " The session cookie expires early. ").unwrap();
         assert_eq!((turn.by.as_str(), turn.text.as_str(), turn.run, turn.acted.as_ref()), ("mira", "The session cookie expires early.", Some(7), None));
         assert_eq!(turns(company, "mira").last(), Some(&turn));

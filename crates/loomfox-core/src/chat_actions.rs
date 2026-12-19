@@ -117,7 +117,11 @@ pub fn section(roster: &Roster) -> String {
          - \"fire\": {{\"bot\" (a bot id), \"successor\" (a bot id, or null)}}: opens the Fire confirm\n\
          - \"lead\": {{\"bot\" (a bot id)}}: opens Make lead, to make that bot the company's lead\n\
          Use only these keys and ids, and only when the user asked for it. The app does what the block asks (or holds \
-         it) and shows how it went in its own card, so never say it is done, made, started or opened. Bots of {company} (id, then name and role): {bots}. \
+         it) and shows how it went in its own card, so never say it is done, made, started or opened. A task starts only \
+         when the user presses Start on that card, unless the user's own message asked to start it now (then set \"start\"). \
+         Never promise to start, run or do a task yourself (\"I'll start both\", \"starting now\"): say what you asked for \
+         (\"I've asked for two tasks: …\") and, when it isn't started, \"Press Start when you're ready.\" \
+         Bots of {company} (id, then name and role): {bots}. \
          Projects: {projects}.",
         company = roster.company,
         bots = list(&bots),
@@ -812,6 +816,10 @@ mod tests {
             }
             assert!(text.contains(&format!("{me} (")) && text.contains(", you"), "{text}");
             assert!(!text.contains("no tools"), "{text}");
+            // The bot never claims a start the app didn't make: only Start, or the user's own ask, starts.
+            for word in ["A task starts only when the user presses Start", "Never promise to start", "I've asked for", "Press Start when you're ready."] {
+                assert!(text.contains(word), "{me}: {word}\n{text}");
+            }
         }
         assert!(section_for(&kitsune.path, "reed").contains("ren (Ren, backend, paused)"));
     }
