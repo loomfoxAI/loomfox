@@ -196,6 +196,8 @@ pub(in crate::shell) struct Pending {
     pub failed: bool,
     /// Typed while the post before it was being written: it goes once that one is.
     pub queued: bool,
+    /// The company it was typed in: it is posted there or nowhere, whatever is shown by then.
+    pub company: std::path::PathBuf,
 }
 
 /// What a post of yours wrote, back on the UI thread: its channel (or your notes), the post,
@@ -1238,6 +1240,21 @@ impl Shell {
         clear: Option<Entity<TextInput>>,
         cx: &mut Context<Self>,
     ) {
+        let Some(company) = self.current_company().map(|company| company.path.clone()) else { return };
+        self.post_text_in(company, key, text, thread, clear, cx);
+    }
+
+    /// [`Self::post_text`] in the company whose folder is `company_path`, shown or not. A
+    /// company no longer there gets nothing: the post is marked not sent.
+    fn post_text_in(
+        &mut self,
+        company_path: std::path::PathBuf,
+        key: String,
+        text: String,
+        thread: Option<String>,
+        clear: Option<Entity<TextInput>>,
+        cx: &mut Context<Self>,
+    ) {
         if text.trim().is_empty() {
             return;
         }
@@ -1263,22 +1280,31 @@ impl Shell {
             if skill.is_none() && key != NOTES && let Some(input) = &clear {
                 self.ch.pending_seq += 1;
                 let in_thread = thread.is_some();
-                self.ch.pending.push(Pending { id: self.ch.pending_seq, channel: key, thread, text, failed: false, queued: true });
+                self.ch.pending.push(Pending { id: self.ch.pending_seq, channel: key, thread, text, failed: false, queued: true, company: company_path });
                 input.update(cx, |input, cx| input.prefill("", cx));
                 if in_thread { &self.ch.thread_scroll } else { &self.ch.scroll }.yours();
                 cx.notify();
             }
             return;
         }
-        let Some(company) = self.current_company() else { return };
-        let (company_path, globe) = (company.path.clone(), company.globe.clone());
+        let here = self.current_company().is_some_and(|company| company.path == company_path);
+        let Some(company) = self.companies.iter().find(|company| company.path == company_path) else {
+            if skill.is_none() && key != NOTES && clear.is_some() {
+                self.ch.pending_seq += 1;
+                self.ch.pending.push(Pending { id: self.ch.pending_seq, channel: key, thread, text, failed: true, queued: false, company: company_path });
+                self.ch.notice = Some(t!("ch.folder_gone").to_string());
+                cx.notify();
+            }
+            return;
+        };
+        let globe = company.globe.clone();
         // Your reply in a thread answers the questions to you waiting there (see `ask_box`).
         let asked: Vec<String> = match (&thread, company.channels.iter().find(|item| item.name == key)) {
             (Some(root), Some(item)) => self
                 .ch
                 .data
                 .as_ref()
-                .filter(|data| data.name == key)
+                .filter(|data| here && data.name == key)
                 .map(|data| {
                     data.posts
                         .iter()
@@ -1298,7 +1324,7 @@ impl Shell {
         self.ch.pending_seq += 1;
         let mine = self.ch.pending_seq;
         if shown {
-            self.ch.pending.push(Pending { id: mine, channel: key.clone(), thread: thread.clone(), text: text.clone(), failed: false, queued: false });
+            self.ch.pending.push(Pending { id: mine, channel: key.clone(), thread: thread.clone(), text: text.clone(), failed: false, queued: false, company: company_path.clone() });
         }
         if shown && let Some(input) = &clear {
             input.update(cx, |input, cx| input.prefill("", cx));
@@ -1308,7 +1334,9 @@ impl Shell {
         cx.notify();
         // First the post is written (quick); the bots it calls are woken after, apart, so the
         // post is in the channel, and the box sends again, while they start (seconds).
+        let open_path = company_path.clone();
         let job = cx.background_executor().spawn(async move {
+            let company_path = open_path;
             let company = loomfox_core::Company::open(&company_path).ok_or_else(|| t!("ch.folder_gone").to_string())?;
             let live = crate::shell::live_session_files();
             if key == NOTES {
@@ -1350,17 +1378,15 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ = this.update(cx, |this, cx| {
-                this.ch.sending = false;
                 match result {
                     Ok(Written { key, post, failed, busy, wake }) => {
                         this.ch.pending.retain(|pending| pending.id != mine);
                         // In the stream as the pending row goes, in the same frame, and still
                         // (it was there already): the read below brings the rest.
-                        if this.ch.data.as_ref().is_some_and(|data| data.name == key) {
-                            if let Some(company) = this.current_company() {
-                                for list in arrival_lists(&company.path, &key, &post) {
-                                    arrive::settle(&list, &post.id);
-                                }
+                        let shown_here = this.current_company().is_some_and(|company| company.path == company_path);
+                        if shown_here && this.ch.data.as_ref().is_some_and(|data| data.name == key) {
+                            for list in arrival_lists(&company_path, &key, &post) {
+                                arrive::settle(&list, &post.id);
                             }
                             if let Some(data) = this.ch.data.as_mut().filter(|data| !data.posts.iter().any(|each| each.id == post.id)) {
                                 data.posts.push(post.clone());
@@ -1391,11 +1417,20 @@ impl Shell {
                             this.open_notes(cx);
                         }
                         this.ch.notice = notice;
-                        if let Some(wake) = wake {
-                            this.wake_for_post(key, in_thread, wake, cx);
+                        // Posts typed meanwhile wait for the bots to be woken, so each wake sees
+                        // the runs the one before started (and none starts twice).
+                        match wake {
+                            Some(wake) => this.wake_for_post(key, in_thread, wake, cx),
+                            None => this.ch.sending = false,
                         }
                     },
                     Err(error) => {
+                        this.ch.sending = false;
+                        // Those typed after it are not sent ahead of it: each can be retried.
+                        for queued in this.ch.pending.iter_mut().filter(|pending| pending.queued) {
+                            queued.queued = false;
+                            queued.failed = true;
+                        }
                         if let Some(pending) = this.ch.pending.iter_mut().find(|pending| pending.id == mine) {
                             pending.failed = true;
                             // Back in view, should the stream have grown since.
@@ -1442,6 +1477,7 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             let (post, woke, failed) = job.await;
             let _ = this.update(cx, |this, cx| {
+                this.ch.sending = false;
                 let thread = post.thread.clone().unwrap_or_else(|| post.id.clone());
                 for (worker, n) in woke {
                     this.ch.reading.push(Reading {
@@ -1465,6 +1501,7 @@ impl Shell {
                     });
                 }
                 this.load_channel(cx);
+                this.send_queued(cx);
                 cx.notify();
             });
         })
@@ -1481,7 +1518,7 @@ impl Shell {
         let input = if pending.thread.is_some() { self.ch.reply.clone() } else { self.ch.composer.clone() };
         let draft = input.read(cx).text();
         let before = self.ch.pending.len();
-        self.post_text(pending.channel, pending.text, pending.thread, Some(input.clone()), cx);
+        self.post_text_in(pending.company, pending.channel, pending.text, pending.thread, Some(input.clone()), cx);
         if self.ch.pending.len() > before
             && let Some(sent) = self.ch.pending.pop()
         {
@@ -3426,7 +3463,7 @@ impl Shell {
         self.ch
             .pending
             .iter()
-            .filter(|pending| pending.channel == channel && pending.thread.as_deref() == thread)
+            .filter(|pending| pending.company == company.path && pending.channel == channel && pending.thread.as_deref() == thread)
             .enumerate()
             .map(|(k, pending)| self.pending_row(company, pending, k, theme, cx))
             .collect()
@@ -3445,7 +3482,9 @@ impl Shell {
         for post in shown {
             post.id.hash(&mut rows);
         }
-        let pending: Vec<&Pending> = self.ch.pending.iter().filter(|pending| pending.channel == channel && pending.thread.as_deref() == thread).collect();
+        let here = self.current_company().map(|company| company.path.clone()).unwrap_or_default();
+        let pending: Vec<&Pending> =
+            self.ch.pending.iter().filter(|pending| pending.company == here && pending.channel == channel && pending.thread.as_deref() == thread).collect();
         for pending in &pending {
             (pending.id, pending.failed).hash(&mut rows);
         }
@@ -3686,7 +3725,8 @@ impl Shell {
                 None => (false, text),
             };
             self.ch.pending_seq += 1;
-            self.ch.pending.push(Pending { id: self.ch.pending_seq, channel, thread: thread.clone(), text: text.to_string(), failed, queued: false });
+            let company = self.current_company().map(|company| company.path.clone()).unwrap_or_default();
+            self.ch.pending.push(Pending { id: self.ch.pending_seq, channel, thread: thread.clone(), text: text.to_string(), failed, queued: false, company });
         }
         if thread.is_some() { &self.ch.thread_scroll } else { &self.ch.scroll }.yours();
         // A bot on a real run (`id:7`) gets its run's start and live session from the next read.
@@ -3721,7 +3761,7 @@ impl Shell {
         let pending = self.ch.pending.remove(ix);
         let input = if pending.thread.is_some() { self.ch.reply.clone() } else { self.ch.composer.clone() };
         let draft = input.read(cx).text();
-        self.post_text(pending.channel, pending.text, pending.thread, Some(input.clone()), cx);
+        self.post_text_in(pending.company, pending.channel, pending.text, pending.thread, Some(input.clone()), cx);
         if !draft.is_empty() {
             input.update(cx, |input, cx| input.prefill(&draft, cx));
         }
@@ -5351,6 +5391,30 @@ mod tests {
             let shown: Vec<String> =
                 shell.read_with(cx, |shell, _| shell.ch.data.as_ref().unwrap().posts.iter().filter(|post| post.by == GOD).map(|post| post.text.clone()).collect());
             assert_eq!(shown, ["Morning all", "And a second thing"]);
+        }
+
+        /// A post queued in one company is posted there, even when another company with a
+        /// channel of the same name is shown by the time it goes; never in the one shown.
+        #[gpui::test]
+        fn a_queued_post_goes_to_the_company_it_was_typed_in(cx: &mut TestAppContext) {
+            let (_dir, root, company) = root();
+            let other = root.join("globes/demo/companies/shop");
+            std::fs::create_dir_all(&other).unwrap();
+            std::fs::write(other.join("company.toml"), "name = \"Shop\"\nprefix = \"SHP\"\n").unwrap();
+            channel::create(&other, &channel::NewChannel { name: "general".into(), ..Default::default() }).unwrap();
+            let (shell, cx) = open(cx, &root);
+            send(&shell, cx, "First");
+            send(&shell, cx, "Queued in Opensource");
+            shell.update_in(cx, |shell, window, cx| {
+                let ix = shell.companies.iter().position(|each| each.path == other).unwrap();
+                shell.select_company(ix, window, cx);
+                shell.open_channel("general", cx);
+            });
+            // The other company's #general never shows it on its way.
+            assert!(shell.read_with(cx, |shell, _| shell.ch.pending.iter().all(|pending| pending.company == company)));
+            cx.run_until_parked();
+            assert_eq!(posts(&company), ["First", "Queued in Opensource"]);
+            assert!(posts(&other).is_empty(), "nothing went to the company shown");
         }
     }
 }
