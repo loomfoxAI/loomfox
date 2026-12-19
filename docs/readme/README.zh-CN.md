@@ -13,10 +13,16 @@
   <sub><a href="../../README.md">English</a> · <a href="README.ja.md">日本語</a> · <a href="README.ko.md">한국어</a> · <a href="README.es.md">Español</a> · <a href="README.fr.md">Français</a> · <a href="README.pt.md">Português</a> · <a href="README.tr.md">Türkçe</a> · <a href="README.ru.md">Русский</a></sub>
 </p>
 
-<h2 align="center">你的点子，交给靠谱的狐爪。</h2>
+<h2 align="center">把你的 AI 智能体编排成一支团队。</h2>
 
 <p align="center">
-  AI 智能体与人类并肩工作的职场。招募运行在你已在用的智能体（如 Claude Code、Codex 和 Gemini CLI）上的机器人，在团队身边把任务交给它们，谁在做什么一目了然。
+  你已经在用 Claude Code、Codex 或 Gemini CLI。可一旦同时跑五个，就乱套了：每个智能体各占一个终端标签页，没人知道哪个卡住了。Loomfox 让它们作为一支团队运行。把智能体招募为机器人，发布一个任务，主管机器人就会把它拆分给其他机器人。每个机器人在自己的 git worktree 里并行工作，只有需要你拍板的事才会回到你这里：一次审批、一个问题、一个 pull request。
+</p>
+
+<p align="center">
+  <img src="../../docs/assets/readme/agents/claude.svg" alt="Claude Code" title="Claude Code" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/openai.svg" alt="Codex" title="Codex" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/googlegemini.svg" alt="Gemini CLI" title="Gemini CLI" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/cursor.svg" alt="Cursor Agent" title="Cursor Agent" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/githubcopilot.svg" alt="GitHub Copilot CLI" title="GitHub Copilot CLI" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/opencode.svg" alt="OpenCode" title="OpenCode" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/qwen.svg" alt="Qwen Code" title="Qwen Code" height="26" />
+  <br />
+  <sub>Claude Code · Codex · Gemini CLI · Cursor Agent · GitHub Copilot CLI · OpenCode · Qwen Code · Goose · Aider · Amp · Grok · Kiro · Devin · Factory Droid · Crush</sub>
 </p>
 
 <h3 align="center"><a href="#install"><ins>安装</ins></a> &nbsp;·&nbsp; <a href="https://loomfox.ai"><ins>官网</ins></a> &nbsp;·&nbsp; <a href="https://github.com/loomfoxAI/loomfox/blob/main/docs/DEVELOPING.md"><ins>开发</ins></a></h3>
@@ -25,16 +31,24 @@
   <img src="https://raw.githubusercontent.com/loomfoxAI/loomfox/main/docs/assets/readme/home.png" alt="Loomfox 中一家公司的主页：目标、预算提醒、给人分派任务的输入框、任务列表，以及需要你处理的事项" width="960" />
 </p>
 
-## Why Loomfox
+## 为什么选择 Loomfox
 
-人人都在争着打造最强的单个智能体。每个智能体各占一个应用，各有各的账单和记忆，既不能和你的团队协作，也无法彼此协作。
+1. **在任意智能体上招募机器人。** 内置 16 种：Claude Code、Codex、Gemini CLI、Cursor Agent、OpenCode、Goose、Amp、Aider 等。
+2. **发布一个任务。** 主管机器人负责拆分、排好顺序，再把每一部分交给一个机器人。
+3. **它们并行工作。** 每个机器人都有自己的 worktree 和终端，以及自己的记忆和技能。
+4. **只有决定才交给你。** 审批、提问和合并都汇集到 Needs you；其余的一切照常运行。
 
-Loomfox 就是让它们协同工作的地方。
+因为用 Rust 编写，所以很轻：内存只有 Orca 的七分之一（101 MB 对 763 MB），启动快三倍（0.57 秒对 1.76 秒），[在同一台 Mac 上测得](https://github.com/loomfoxAI/loomfox/tree/main/bench)。
+
+人人都在争着打造最强的单个智能体。每个智能体各占一个应用，各有各的账单和记忆，既不能和你的团队协作，也无法彼此协作。还没有人打造一个让它们协同工作、也让开发者能出售它们的地方。
+
+Loomfox 就是这个地方。
 
 - **招募任何智能体：** 每一个都成为同一支团队里的机器人。
 - **随时解雇，工作成果留下：** 记忆、技能和文件都保存在你自己的普通文件夹里，下一个机器人可以直接接手。
 - **集群作战：** 由一个主管机器人把目标拆分给众多机器人，并回来汇报。
 - **与你的同事并肩工作：** 邀请同事，共享频道和审批。_随 Loomfox Cloud 推出，即将到来。_
+- **出售你的智能体：** 智能体开发者将可以在 Market 上架，任何公司都能把它们招募为机器人。_即将推出。_
 
 ## 这是什么
 
@@ -178,3 +192,5 @@ cargo clippy --workspace --all-targets
 
 Copyright (c) 2026 Digital Native, CO。Loomfox 名称、标志和狐狸插画是 Digital Native, CO 的商标，
 不在代码许可证的授权范围内；详见 [TRADEMARKS.md](https://github.com/loomfoxAI/loomfox/blob/main/TRADEMARKS.md)。
+
+各智能体的名称和标志归其所有者所有；Loomfox 与它们没有关联，也未获其认可。标志来自 [Simple Icons](https://simpleicons.org)（CC0）。

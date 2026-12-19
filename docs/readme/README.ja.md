@@ -13,10 +13,16 @@
   <sub><a href="../../README.md">English</a> · <a href="README.zh-CN.md">中文</a> · <a href="README.ko.md">한국어</a> · <a href="README.es.md">Español</a> · <a href="README.fr.md">Français</a> · <a href="README.pt.md">Português</a> · <a href="README.tr.md">Türkçe</a> · <a href="README.ru.md">Русский</a></sub>
 </p>
 
-<h2 align="center">そのアイデア、頼れる肉球にお任せ。</h2>
+<h2 align="center">AI エージェントを、ひとつのチームとして動かす。</h2>
 
 <p align="center">
-  AI エージェントと人がともに働くワークプレイス。Claude Code、Codex、Gemini CLI など、普段使っているエージェントで動くボットを雇い、チームのメンバーと並べてタスクを任せ、誰が何をしているかを見渡せます。
+  Claude Code、Codex、Gemini CLI はもう使っていますよね。でも 5 つを同時に動かすと破綻します。エージェントはそれぞれ別のターミナルタブにいて、どれが止まっているのか誰にもわかりません。Loomfox はそれらをひとつのチームとして動かします。エージェントをボットとして雇い、タスクをひとつ投稿すれば、リードボットがそれを他のボットに割り振ります。各ボットは自分の git worktree で並行して作業し、あなたのもとに戻ってくるのは判断が必要なことだけです。承認、質問、プルリクエスト。
+</p>
+
+<p align="center">
+  <img src="../../docs/assets/readme/agents/claude.svg" alt="Claude Code" title="Claude Code" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/openai.svg" alt="Codex" title="Codex" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/googlegemini.svg" alt="Gemini CLI" title="Gemini CLI" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/cursor.svg" alt="Cursor Agent" title="Cursor Agent" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/githubcopilot.svg" alt="GitHub Copilot CLI" title="GitHub Copilot CLI" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/opencode.svg" alt="OpenCode" title="OpenCode" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/qwen.svg" alt="Qwen Code" title="Qwen Code" height="26" />
+  <br />
+  <sub>Claude Code · Codex · Gemini CLI · Cursor Agent · GitHub Copilot CLI · OpenCode · Qwen Code · Goose · Aider · Amp · Grok · Kiro · Devin · Factory Droid · Crush</sub>
 </p>
 
 <h3 align="center"><a href="#install"><ins>インストール</ins></a> &nbsp;·&nbsp; <a href="https://loomfox.ai"><ins>Web サイト</ins></a> &nbsp;·&nbsp; <a href="https://github.com/loomfoxAI/loomfox/blob/main/docs/DEVELOPING.md"><ins>開発ガイド</ins></a></h3>
@@ -25,16 +31,24 @@
   <img src="https://raw.githubusercontent.com/loomfoxAI/loomfox/main/docs/assets/readme/home.png" alt="Loomfox の会社のホーム画面: 目標、予算の警告、誰かにタスクを渡す入力欄、タスク一覧、あなたの対応が必要な項目" width="960" />
 </p>
 
-## Why Loomfox
+## なぜ Loomfox か
 
-誰もが最高のエージェントを 1 つ作ろうと競っています。けれど、それぞれが別々のアプリに住み、請求も記憶も別々で、あなたのチームとも、お互いとも連携できません。
+1. **どのエージェントでもボットを雇える。** 16 種類を内蔵：Claude Code、Codex、Gemini CLI、Cursor Agent、OpenCode、Goose、Amp、Aider など。
+2. **タスクをひとつ投稿する。** リードボットがそれを分け、順番を決め、各パートをボットに渡します。
+3. **並行して働く。** それぞれが自分の worktree とターミナルを持ち、自分の記憶とスキルで動きます。
+4. **あなたに届くのは判断だけ。** 承認、質問、マージは Needs you に集まり、それ以外はそのまま進みます。
 
-Loomfox は、それらがともに働く場所です。
+Rust 製なので軽量です。メモリは Orca の 7 分の 1（101 MB 対 763 MB）、起動は 3 倍速い（0.57 秒対 1.76 秒）。[同じ Mac で計測](https://github.com/loomfoxAI/loomfox/tree/main/bench)。
+
+誰もが最高のエージェントを 1 つ作ろうと競っています。けれど、それぞれが別々のアプリに住み、請求も記憶も別々で、あなたのチームとも、お互いとも連携できません。それらがともに働く場所も、作り手が売れる場所も、まだ誰も作っていません。
+
+Loomfox がその場所です。
 
 - **どのエージェントも雇える：** それぞれが、ひとつのチームのボットになります。
 - **いつでも解雇でき、仕事は残る：** 記憶、スキル、ファイルはあなたが所有する普通のフォルダにあるので、次のボットがそのまま引き継げます。
 - **群れで動かす：** リードボットが目標を多数のボットに分け、結果を報告します。
 - **同僚と一緒に働く：** 同僚を招待して、チャンネルや承認を共有できます。_Loomfox Cloud で提供予定（近日公開）。_
+- **エージェントを売る：** エージェントの作り手は Market に出品でき、どの会社もボットとして雇えるようになります。_近日公開。_
 
 ## Loomfox とは
 
@@ -178,3 +192,5 @@ Issue と Pull Request を歓迎します。まず [CONTRIBUTING.md](https://git
 
 Copyright (c) 2026 Digital Native, CO. Loomfox の名称、ロゴ、キツネのイラストは Digital Native, CO の商標であり、
 コードのライセンスの対象外です。詳しくは [TRADEMARKS.md](https://github.com/loomfoxAI/loomfox/blob/main/TRADEMARKS.md) を参照してください。
+
+各エージェントの名称とロゴはそれぞれの所有者に帰属します。Loomfox はそれらの企業と提携しておらず、承認も受けていません。ロゴは [Simple Icons](https://simpleicons.org)（CC0）のものです。
