@@ -844,10 +844,14 @@ fn task_delete_moves_it_to_the_trash_keeps_unmerged_work_and_frees_its_dependent
     {
         std::fs::create_dir_all(&env.host).unwrap();
         loomfox_core::platform::set_mode(&env.host, 0o000).unwrap();
-        let refused = env.fails(&["task", "delete", "1"], 1);
+        // As root the mode doesn't bite, and there is nothing to check.
+        let locked = std::fs::read_dir(&env.host).is_err();
+        let refused = locked.then(|| env.fails(&["task", "delete", "1"], 1));
         loomfox_core::platform::set_mode(&env.host, 0o700).unwrap();
-        assert!(refused.contains("Couldn’t check for running sessions") && refused.contains("Nothing was deleted"), "{refused}");
-        assert!(folder.is_dir() && env.ok(&["task", "list"]).contains("Try a new header"));
+        if let Some(refused) = refused {
+            assert!(refused.contains("Couldn’t check for running sessions") && refused.contains("Nothing was deleted"), "{refused}");
+            assert!(folder.is_dir() && env.ok(&["task", "list"]).contains("Try a new header"));
+        }
     }
 
     let gone = env.json(&["task", "delete", "1", "--keep-subtasks"]);

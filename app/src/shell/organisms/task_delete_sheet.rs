@@ -46,6 +46,8 @@ pub(in crate::shell) struct DeleteSheet {
     pub targets: Vec<Target>,
     /// The approvals linked to them, by number: none may be being decided.
     pub approvals: Vec<u32>,
+    /// The approvals linked to the tasks under them: checked too unless they are kept.
+    pub below_approvals: Vec<u32>,
     pub keep_subtasks: bool,
     /// Stopping sessions or deleting, off the UI thread.
     pub busy: bool,
@@ -104,7 +106,8 @@ fn running(company: &CompanyView, sheet: &DeleteSheet) -> (Vec<PathBuf>, Option<
 
 /// Why the sheet can't delete now: an approval of one of its tasks is being decided.
 fn deciding(shell: &Shell, sheet: &DeleteSheet) -> Option<String> {
-    let busy = sheet.approvals.iter().any(|n| shell.co.nyd.decisions.busy(&sheet.company, *n));
+    let below: &[u32] = if sheet.keep_subtasks { &[] } else { &sheet.below_approvals };
+    let busy = sheet.approvals.iter().chain(below).any(|n| shell.co.nyd.decisions.busy(&sheet.company, *n));
     busy.then(|| t!("del.deciding", id = sheet.targets.first().map(|target| target.preview.task.label()).unwrap_or_default()).into_owned())
 }
 
@@ -135,6 +138,13 @@ impl Shell {
                     }
                     if let Ok(found) = loomfox_core::task::get(&project, &[], &key) {
                         sheet.approvals.extend(loomfox_core::task_delete::approvals_of(&core, &project, &found));
+                    }
+                    for under in &preview.below {
+                        let Some(view) = company.projects.iter().find(|view| view.id == under.project) else { continue };
+                        let at = loomfox_core::Project::open(view.path.clone());
+                        if let Ok(found) = loomfox_core::task::get(&at, &[], &under.key) {
+                            sheet.below_approvals.extend(loomfox_core::task_delete::approvals_of(&core, &at, &found));
+                        }
                     }
                     sheet.targets.push(Target { path: project.path.clone(), preview });
                 },
@@ -197,6 +207,10 @@ impl Shell {
             while still.iter().any(|file| live.contains(file)) && std::time::Instant::now() < until {
                 std::thread::sleep(std::time::Duration::from_millis(150));
                 still = loomfox_host::settle::live_files(&host.list().map_err(|error| error.to_string())?);
+            }
+            // Asked to stop and one didn't: say so, and delete nothing.
+            if still.iter().any(|file| live.contains(file)) {
+                return Err(t!("del.not_stopped", id = first.clone().unwrap_or_default()).into_owned());
             }
             let options = Options { keep_subtasks: sheet.keep_subtasks, running: still };
             let mut done: Vec<Deleted> = Vec::new();
