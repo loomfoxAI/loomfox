@@ -1265,11 +1265,14 @@ note's skill runs as you, never as a bot, so it stays on your agent's cloud:
   `CODEX_OSS_PORT`, which a login shell could export. Never `ollama launch codex` or a profile
   file; the globe's Codex model never replaces the tag.
 
-A bot set to Ollama with no usable tag, or whose `runs_on` can't be read (a broken `fox.toml`, a
-value that isn't a word, a word Loomfox doesn't know), doesn't start (the tab says why, the CLI and wake loop
-return the error); it never falls back to the cloud. The DM pills of a bot on Ollama offer only
-its tag, and its model's mark is read from the tag, not "Anthropic" or "OpenAI" because of the
-agent. Plan usage reads the vendors' own plan endpoints, so runs on Ollama never count there.
+A bot set to Ollama with no usable tag, or whose `runs_on` can't be read (a broken `fox.toml`,
+a value that isn't a word, a word Loomfox doesn't know), doesn't start (the tab says why, the
+CLI and wake loop return the error); it never falls back to the cloud. A DM's answer from a bot
+on Ollama goes to Ollama on any agent that can run there (its own, or Codex or Claude Code
+picked for the DM), and those pills offer only its tag; an agent that can't run there (Gemini),
+picked by you, says "on its own cloud" in the pills and keeps its own model. A tag's mark is
+read from the tag, not "Anthropic" or "OpenAI" because of the agent. Plan usage reads the
+vendors' own plan endpoints, so runs on Ollama never count there.
 
 ### Devin cloud
 

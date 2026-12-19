@@ -377,6 +377,12 @@ impl Shell {
         let choice = self.dm_choice_of(&company.path, fox);
         let detected = self.agents.detected;
         let rows = agent_rows(&self.agents.specs, |spec| detected.then(|| self.agents.location(spec).is_some()), &own);
+        // A bot on Ollama: an agent that can't run there says it answers on its own cloud.
+        let on_ollama = loomfox_core::ollama::runs_on(&company.path, &fox.id) == Ok(loomfox_core::ollama::RunsOn::Ollama);
+        let named = |row: &AgentRow| match on_ollama && row.caps.ollama == loomfox_core::agents::Ollama::None {
+            true => t!("dm.own_cloud", name = row.name).into_owned(),
+            false => row.name.clone(),
+        };
         let Some(chosen) = rows.iter().find(|row| row.id == choice.agent).or_else(|| rows.iter().find(|row| row.id == own)).cloned() else { return Vec::new() };
         let open = |which: Menu| self.direct.menu == Some((SURFACE, which));
         let muted = theme.muted_foreground;
@@ -384,7 +390,7 @@ impl Shell {
 
         // Agent.
         let lead = agent_mark(&chosen.id, &chosen.name, 18.0).into_any_element();
-        let mut menu = self.pill_menu(SURFACE, Some(lead), (None, chosen.name.clone()), Menu::Agent, theme, cx).width(px(320.0));
+        let mut menu = self.pill_menu(SURFACE, Some(lead), (None, named(&chosen)), Menu::Agent, theme, cx).width(px(320.0));
         for row in &rows {
             let mark = agent_mark(&row.id, &row.name, 16.0);
             if let Some(why) = row.why {
@@ -393,7 +399,7 @@ impl Shell {
                 continue;
             }
             let (id, agent, own) = (fox.id.clone(), row.id.clone(), own.clone());
-            menu = menu.item(MenuItem::new(row.name.clone()).icon(mark).radio(row.id == chosen.id).on_select(cx.listener(move |this, _, _, cx| {
+            menu = menu.item(MenuItem::new(named(row)).icon(mark).radio(row.id == chosen.id).on_select(cx.listener(move |this, _, _, cx| {
                 let (agent, own) = (agent.clone(), own.clone());
                 this.bot_choose(&id, move |pick| choose_agent_in_dm(pick, &own, &agent), cx);
             })));
@@ -416,7 +422,7 @@ impl Shell {
         };
         let lead = model_mark(&chosen.id, &chosen.name, &choice.model, 14.0, theme.foreground);
         let shown = model_words(chosen.caps, &choice.model);
-        let mut menu = self.pill_menu(SURFACE, Some(lead), (None, shown), Menu::Model, theme, cx).width(px(240.0)).label(chosen.name.clone());
+        let mut menu = self.pill_menu(SURFACE, Some(lead), (None, shown), Menu::Model, theme, cx).width(px(240.0)).label(named(&chosen));
         for (value, label) in models {
             let selected = value == choice.model;
             let mark = model_mark(&chosen.id, &chosen.name, &value, 14.0, muted);

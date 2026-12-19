@@ -2350,6 +2350,7 @@ mail.wrote: "%{name} wrote to you"
 mail.reply: "Reply"
 mail.reply_again: "Reply again"
 
+dm.own_cloud: "%{name}, on its own cloud"
 dm.default: "Default"
 dm.effort_minimal: "Minimal"
 dm.effort_low: "Low"

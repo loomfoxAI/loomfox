@@ -2355,6 +2355,7 @@ mail.wrote: "%{name}이(가) 나에게 썼어요"
 mail.reply: "답하기"
 mail.reply_again: "다시 답하기"
 
+dm.own_cloud: "%{name}, 자체 클라우드에서"
 dm.default: "기본값"
 dm.effort_minimal: "최소"
 dm.effort_low: "낮음"
