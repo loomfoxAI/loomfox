@@ -1213,9 +1213,8 @@ impl Shell {
         let name = chosen_company_name(&typed, &self.default_company_name(cx));
         let made = match self.make_company(&name) {
             Ok(path) => {
-                let companies = crate::data::load(self.root.clone());
-                let git = crate::data::statuses(&companies);
-                self.apply(companies, git, cx);
+                // Setup's next steps work in this company right away: read here (first run only).
+                self.reload_now(cx);
                 if let Some(ix) = self.companies.iter().position(|company| company.path == path) {
                     self.select_company(ix, window, cx);
                 }
@@ -1266,7 +1265,8 @@ impl Shell {
         if let Err(error) = loomfox_core::fox::create_fox(&company.path, &new) {
             self.onboarding.message = Some((false, error));
         }
-        self.reload(cx);
+        // The steps after it talk to this lead at once: read here (first run only).
+        self.reload_now(cx);
     }
 
     /// "Send to Reed": the brief, kept in the CEO's memory (`memories/brief.md`) until there is

@@ -1584,8 +1584,14 @@ impl Shell {
                     eprintln!("loomfox: {error}");
                 }
                 self.ch.new = None;
-                self.reload(cx);
+                // Opened now (its page reads its own file); its Details side follows the read.
                 self.open_channel(&made.name, cx);
+                let name = made.name.clone();
+                self.reload_then(cx, move |this, _, cx| {
+                    if this.shown_key().as_deref() == Some(name.as_str()) {
+                        this.open_channel(&name, cx);
+                    }
+                });
             },
             Err(error) => {
                 if let Some(form) = &mut self.ch.new {

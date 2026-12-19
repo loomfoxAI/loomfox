@@ -11,7 +11,7 @@ use loomfox_core::project::{self, ProjectKind};
 
 use crate::shell::Shell;
 use crate::shell::organisms::tasks::{SourceChoice, error_box};
-use crate::data::{self, ProjectView};
+use crate::data::ProjectView;
 use crate::tokens::theme::Theme;
 use crate::ui::button::{Button, ButtonVariant};
 use crate::ui::checkbox::Checkbox;
@@ -318,12 +318,6 @@ impl Shell {
         self.reload(cx);
     }
 
-    /// Reads the Loomfox folder again now (after a change the app made).
-    pub(in crate::shell) fn reload(&mut self, cx: &mut Context<Self>) {
-        let companies = data::load(self.root.clone());
-        let git = data::statuses(&companies);
-        self.apply(companies, git, cx);
-    }
 
     // Rename.
 

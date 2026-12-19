@@ -2475,3 +2475,7 @@ wf.create_workflow: "Create workflow"
 wf.try_again: "Try again"
 wf.describe_it: "Describe it"
 wf.enter_hint: "↵ to generate · ⇧↵ new line"
+
+# Reading in the background: loading and sending states.
+nc.making: "Making the company…"
+main.opening_globe: "Opening %{name}…"

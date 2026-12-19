@@ -1619,6 +1619,11 @@ impl Shell {
         });
         // A workflow's approval: its run moves on now.
         let workflow = result.as_ref().is_ok_and(|decided| decided.workflow.is_some());
+        // It leaves the lists now (Needs you moves on to the next request); the folder is read
+        // again off the UI thread.
+        if result.is_ok() {
+            self.mark_decided(&company, n, status);
+        }
         self.co.error = result.err();
         self.reload(cx);
         if workflow {
@@ -1626,6 +1631,15 @@ impl Shell {
         }
         cx.notify();
         false
+    }
+
+    /// What a decision just written changes in the companies shown, before they are read again:
+    /// approval `n` of `company` is `status`, so it leaves Needs you, Home and the bell at once.
+    pub(in crate::shell) fn mark_decided(&mut self, company: &std::path::Path, n: u32, status: Status) {
+        let Some(view) = self.companies.iter_mut().find(|view| view.path == company) else { return };
+        if let Some(item) = view.home.approvals.iter_mut().find(|item| item.n == n) {
+            item.status = status;
+        }
     }
 
     /// Allow on a folder-access item ([`crate::host::summon::allow_folder`]), off the UI thread:

@@ -58,41 +58,80 @@ impl Shell {
 
     /// Shows globe `account`: saved as the active one, its companies loaded, its first company
     /// selected. The other globes' tabs and agents keep running.
-    pub(in crate::shell) fn switch_globe(&mut self, account: &str, window: &mut Window, cx: &mut Context<Self>) {
+    ///
+    /// The switch is at once: the rail and switcher show the globe and its page says it is
+    /// opening, while its companies are read off the UI thread; they fill in when read.
+    pub(in crate::shell) fn switch_globe(&mut self, account: &str, _window: &mut Window, cx: &mut Context<Self>) {
         self.globe_menu.open = false;
         if self.bot_blocks(crate::shell::pages::bot_edit::Leave::Globe(account.to_string()), cx) {
             return;
         }
-        self.reload_globes();
         let Some(globe) = self.globes.iter().find(|globe| globe.account == account) else { return };
         data::set_active_globe(Some(account.to_string()), globe.hue);
         self.projects.state.view.globe = Some(account.to_string());
         self.projects.state.globes.opened.insert(account.to_string(), loomfox_core::time::now_secs());
         self.projects.state.save();
-        let companies = data::load(self.root.clone());
-        let git = data::statuses(&companies);
+        // Whatever was being read is the other globe's: dropped when it lands.
+        self.loads.fence();
+        self.companies.clear();
         self.company = 0;
+        self.selected = None;
         self.co.page = Page::Home;
-        self.apply(companies, git, cx);
+        self.globe_loading = Some(account.to_string());
+        let (root, numbers) = (self.root.clone(), self.loads.numbers());
+        let read = cx.background_spawn(async move {
+            let globes = data::globes(root.as_deref());
+            let read = crate::shell::loads::Read::now(&numbers, root);
+            (globes, read)
+        });
+        let (account, window) = (account.to_string(), self.window);
+        cx.spawn(async move |this, cx| {
+            let (globes, read) = read.await;
+            let _ = cx.update_window(window, |_, window, cx| this.update(cx, |this, cx| this.globe_read(&account, globes, read, window, cx)));
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Globe `account`'s companies were read: shown, its first company selected, unless
+    /// another globe was switched to meanwhile.
+    fn globe_read(&mut self, account: &str, globes: Vec<data::GlobeView>, read: crate::shell::loads::Read, window: &mut Window, cx: &mut Context<Self>) {
+        if self.globe_loading.as_deref() != Some(account) {
+            return;
+        }
+        self.globe_loading = None;
+        self.globes = globes;
+        let hue = self.active_globe().map(|globe| globe.hue).unwrap_or(0);
+        data::set_active_globe(data::active_account(), hue);
+        // A refresh begun after the switch may have shown them already: that read is as new.
+        self.show_read(read, cx);
         if self.companies.is_empty() {
             self.selected = None;
         } else {
             self.select_company(0, window, cx);
         }
-        cx.notify();
+        self.run_after_loads(window, cx);
     }
 
     /// Switches to globe `ix` and opens Needs you, on its first company with an approval waiting.
     fn open_globe_needs(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let wanted = self.loads.upcoming();
         self.switch_globe_at(ix, window, cx);
-        let now = loomfox_core::time::now_secs();
-        if let Some(company) = self.companies.iter().position(|company| company.home.approvals.iter().any(|item| item.waiting(now)))
-            && company != self.company
-        {
-            self.select_company(company, window, cx);
-        }
-        self.co.page = Page::Inbox;
-        self.co.ny.tab = crate::shell::pages::needs_you::NyTab::Open;
+        // Once the globe's companies are read.
+        self.after_load.push((
+            wanted,
+            Box::new(|this, window, cx| {
+                let now = loomfox_core::time::now_secs();
+                if let Some(company) = this.companies.iter().position(|company| company.home.approvals.iter().any(|item| item.waiting(now)))
+                    && company != this.company
+                {
+                    this.select_company(company, window, cx);
+                }
+                this.co.page = Page::Inbox;
+                this.co.ny.tab = crate::shell::pages::needs_you::NyTab::Open;
+                cx.notify();
+            }),
+        ));
         cx.notify();
     }
 

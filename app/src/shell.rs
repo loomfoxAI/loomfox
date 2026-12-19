@@ -13,6 +13,7 @@ use std::time::Duration;
 
 pub(crate) mod atoms;
 mod live;
+mod loads;
 pub(crate) use organisms::storage::live_session_files;
 mod molecules;
 pub(crate) mod organisms;
@@ -117,6 +118,8 @@ const REFRESH: Duration = Duration::from_secs(5);
 type TabSet = crate::panes::Layout<OpenTab>;
 /// One pane's tabs.
 type TabPane = crate::panes::Pane<OpenTab>;
+/// What runs once the folder has been read again: see [`Shell::reload_then`].
+type AfterLoad = Box<dyn FnOnce(&mut Shell, &mut Window, &mut Context<Shell>)>;
 
 pub struct Shell {
     root: Option<PathBuf>,
@@ -206,6 +209,15 @@ pub struct Shell {
     file_status: HashMap<PathBuf, char>,
     /// Startup is putting tabs back (in their saved panes).
     restoring_now: bool,
+    /// The reads of the folder off the UI thread: which may run, and which may be shown.
+    loads: loads::Loads,
+    /// What waits for a read begun after it was asked for (a page that opens what was just
+    /// made): by the first read number that will do.
+    after_load: Vec<(u64, AfterLoad)>,
+    /// A globe switched to whose companies are being read: its loading page shows meanwhile.
+    globe_loading: Option<String>,
+    /// This window: a read that lands runs what waits for it with the window.
+    window: gpui::AnyWindowHandle,
     refreshing: bool,
     /// A refresh was asked for while one was running: run another after it, since the running
     /// one may have read the folders before the change that asked.
@@ -394,6 +406,10 @@ impl Shell {
             install: organisms::agent_install::InstallUi::default(),
             file_status: HashMap::new(),
             restoring_now: false,
+            loads: Default::default(),
+            after_load: Vec::new(),
+            globe_loading: None,
+            window: window.window_handle(),
             refreshing: false,
             refresh_again: false,
             pruned_once: false,
@@ -603,11 +619,11 @@ impl Shell {
             .filter(|(_, set)| set.tabs().any(|tab| matches!(tab.tab, Tab::Viewer(_) | Tab::Markdown(_))))
             .map(|(path, _)| path.clone())
             .collect();
+        let numbers = self.loads.numbers();
         let task = cx.background_executor().spawn(async move {
             data::scan_usage(root.clone());
             let globes = data::globes(root.as_deref());
-            let companies = data::load(root);
-            let git = data::statuses(&companies);
+            let read = loads::Read::now(&numbers, root);
             let files: HashMap<PathBuf, char> = with_files
                 .iter()
                 .flat_map(|dir| {
@@ -615,21 +631,105 @@ impl Shell {
                     statuses.into_iter().map(move |(letter, path)| (dir.join(path), letter))
                 })
                 .collect();
-            (globes, companies, git, files)
+            (globes, read, files)
         });
+        let window = self.window;
         cx.spawn(async move |this, cx| {
-            let (globes, companies, git, files) = task.await;
-            let _ = this.update(cx, |this, cx| {
-                this.refreshing = false;
-                this.file_status = files;
-                this.globes = globes;
-                this.apply(companies, git, cx);
-                if std::mem::take(&mut this.refresh_again) {
-                    this.refresh(cx);
-                }
+            let (globes, read, files) = task.await;
+            let _ = cx.update_window(window, |_, window, cx| {
+                this.update(cx, |this, cx| {
+                    this.refreshing = false;
+                    this.file_status = files;
+                    // A newer read (a change the app made just now, a globe switch) is shown
+                    // already: these companies are older than it.
+                    if this.loads.land(read.n) {
+                        this.globes = globes;
+                        this.apply(read.companies, read.git, cx);
+                    }
+                    this.run_after_loads(window, cx);
+                    if std::mem::take(&mut this.refresh_again) {
+                        this.refresh(cx);
+                    }
+                })
             });
         })
         .detach();
+    }
+
+    /// Reads the Loomfox folder again (after a change the app made), off the UI thread; what
+    /// was read is shown when it lands. Asked for while a read runs, one more follows it.
+    pub(in crate::shell) fn reload(&mut self, cx: &mut Context<Self>) {
+        if !self.loads.begin() {
+            return;
+        }
+        let (root, numbers) = (self.root.clone(), self.loads.numbers());
+        let read = cx.background_spawn(async move { loads::Read::now(&numbers, root) });
+        let window = self.window;
+        cx.spawn(async move |this, cx| {
+            let read = read.await;
+            let _ = cx.update_window(window, |_, window, cx| this.update(cx, |this, cx| this.land_reload(read, window, cx)));
+        })
+        .detach();
+    }
+
+    /// [`Self::reload`], then `then` once a read begun after this call is shown: for what
+    /// looks up what the change just made (a new channel to open, the next request).
+    pub(in crate::shell) fn reload_then(
+        &mut self,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let wanted = self.loads.upcoming();
+        self.after_load.push((wanted, Box::new(then)));
+        self.reload(cx);
+    }
+
+    /// Reads the folder now, on the UI thread. Only for the few places that can't go on until
+    /// it is read (see the pull request that brought `reload` off the UI thread).
+    pub(in crate::shell) fn reload_now(&mut self, cx: &mut Context<Self>) {
+        let read = loads::Read::now(&self.loads.numbers(), self.root.clone());
+        self.show_read(read, cx);
+        // What waits for a read is run with the window, just after.
+        let window = self.window;
+        cx.spawn(async move |this, cx| {
+            let _ = cx.update_window(window, |_, window, cx| this.update(cx, |this, cx| this.run_after_loads(window, cx)));
+        })
+        .detach();
+    }
+
+    /// Shows what `read` found unless a newer read is shown already: whether it was.
+    pub(in crate::shell) fn show_read(&mut self, read: loads::Read, cx: &mut Context<Self>) -> bool {
+        if !self.loads.land(read.n) {
+            return false;
+        }
+        self.apply(read.companies, read.git, cx);
+        true
+    }
+
+    /// The reload came back: shown unless a newer read is, then what waited for it, then one
+    /// more read if a change was made while it ran.
+    fn land_reload(&mut self, read: loads::Read, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_read(read, cx);
+        let again = self.loads.finish();
+        self.run_after_loads(window, cx);
+        if again {
+            self.reload(cx);
+        }
+    }
+
+    /// Runs what waited for a read that has now been shown (or outdone by a newer one).
+    pub(in crate::shell) fn run_after_loads(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A globe being opened picks its first company before anything that waited runs.
+        if self.globe_loading.is_some() {
+            return;
+        }
+        let applied = self.loads.applied();
+        let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.after_load).into_iter().partition(|(n, _)| *n <= applied);
+        self.after_load = waiting;
+        for (_, then) in ready {
+            then(self, window, cx);
+        }
+        cx.notify();
     }
 
     /// Takes newly read companies, keeping the selected company and worktree where they still exist.
@@ -2046,6 +2146,8 @@ impl Render for Shell {
         } else if self.companies.is_empty() {
             // The rail stays, so another globe is a click away.
             let body = match self.active_globe() {
+                // Switched to just now: its companies are being read.
+                Some(globe) if self.globe_loading.is_some() => self.globe_opening(&globe.name.clone(), globe.hue, &theme, cx),
                 Some(globe) => self.empty_globe(&globe.name.clone(), globe.hue, &theme, cx),
                 None => {
                     let root = self.root.as_deref().map(display_path).unwrap_or_else(|| "~/loomfox".into());

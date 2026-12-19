@@ -2480,3 +2480,7 @@ wf.create_workflow: "워크플로 만들기"
 wf.try_again: "다시 시도"
 wf.describe_it: "설명하기"
 wf.enter_hint: "↵ 생성 · ⇧↵ 줄바꿈"
+
+# Reading in the background: loading and sending states.
+nc.making: "회사를 만드는 중…"
+main.opening_globe: "%{name} 여는 중…"

@@ -251,6 +251,7 @@ impl Shell {
             },
         };
         let root = self.root.clone();
+        let numbers = self.loads.numbers();
         self.new_fox.busy = true;
         self.new_fox.error = None;
         cx.notify();
@@ -271,18 +272,17 @@ impl Shell {
                     eprintln!("loomfox: {error}");
                 }
             }
-            let companies = data::load(root);
-            let git = data::statuses(&companies);
-            Ok::<_, String>((companies, git))
+            let read = crate::shell::loads::Read::now(&numbers, root);
+            Ok::<_, String>(read)
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |this, _, cx| {
                 this.new_fox.busy = false;
                 match result {
-                    Ok((companies, git)) => {
+                    Ok(read) => {
                         this.close_settings(cx);
-                        this.apply(companies, git, cx);
+                        this.show_read(read, cx);
                         cx.notify();
                     },
                     Err(error) => {
