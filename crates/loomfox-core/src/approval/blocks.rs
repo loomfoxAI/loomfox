@@ -5,8 +5,11 @@
 //! ([`git_fixed`]); macOS letting Loomfox in closes the macOS one ([`macos_granted`]) and the
 //! held run starts again.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
+use super::command::{canonical, state_path, write_private};
 use super::{AccessKind, AccessRequest, Approval, Kind, NewApproval, Status, create, list, update};
 use crate::blockers::GitProblem;
 use crate::time;
@@ -226,7 +229,7 @@ pub fn note_git(project: &crate::Project, repo: &std::path::Path, op: &str, resu
     let Some(company) = project.path.parent().filter(|dir| dir.file_name().is_some_and(|name| name == "projects")).and_then(std::path::Path::parent) else { return };
     match result {
         Ok(()) => {
-            git_fixed(company, &project.id);
+            git_fixed(company, &project.id, op);
         },
         Err(said) => {
             let url = crate::git::origin_url(repo);
@@ -260,9 +263,10 @@ pub fn git_place(company: &Path, item: &Approval) -> Result<(crate::Project, std
     Ok((project, repo))
 }
 
-/// Retry on a git request: fetches the project's default branch again. Ok once it works (the
-/// request closes); else why, in the request's own words, never git's.
-pub fn retry_git(company: &Path, item: &Approval) -> Result<(), String> {
+/// Retry on a git request: fetches the project's default branch again. Ok(true) once it works
+/// and the request closes; Ok(false) for a push request (git reaches the host, but only a push
+/// that works closes it); else why, in the request's own words, never git's.
+pub fn retry_git(company: &Path, item: &Approval) -> Result<bool, String> {
     let (project, repo) = git_place(company, item)?;
     let base = crate::git::default_base(&repo).unwrap_or_else(|| "origin/main".into());
     let branch = base.strip_prefix("origin/").unwrap_or(&base).to_string();
@@ -271,12 +275,14 @@ pub fn retry_git(company: &Path, item: &Approval) -> Result<(), String> {
     fetched.map_err(|said| match crate::blockers::git_problem(&said) {
         Some(problem) => git_words(problem, item.access.as_ref().map_or("", |ask| ask.target.as_str()), &project.name).0,
         None => format!("Git still couldn't reach origin for {}.", project.name),
-    })
+    })?;
+    Ok(item.access.as_ref().is_none_or(|ask| ask.op != "push"))
 }
 
 /// Git reached the host for `project` again: its request closes.
-pub fn git_fixed(company: &Path, project: &str) -> Option<Approval> {
-    let item = open_of(company, AccessKind::Git, |ask| ask.project.as_deref() == Some(project))?;
+pub fn git_fixed(company: &Path, project: &str, op: &str) -> Option<Approval> {
+    // A fetch that works says nothing about a push: only a push closes a push request.
+    let item = open_of(company, AccessKind::Git, |ask| ask.project.as_deref() == Some(project) && (ask.op != "push" || op == "push"))?;
     update(&item, |meta| {
         meta.status = Status::Approved;
         meta.decision_note = Some(GIT_WORKS.into());
@@ -321,9 +327,6 @@ pub fn ask_macos(company: &Path, new: &NewMacosAsk) -> Result<Approval, String> 
         },
         project: Some(new.project.clone()).filter(|id| !id.is_empty()),
         task: new.task.clone(),
-        prompt: new.prompt.clone(),
-        post: new.post.clone(),
-        thread: new.thread.clone(),
         problem: new.folder.clone(),
         ..AccessRequest::default()
     };
@@ -332,14 +335,13 @@ pub fn ask_macos(company: &Path, new: &NewMacosAsk) -> Result<Approval, String> 
         "{} is in {}. macOS keeps {} private until you let an app in, and Loomfox hasn't been let in yet. {} couldn't start there.",
         new.project_name, new.path, new.folder, new.name
     );
-    if let Some(item) = open_of(company, AccessKind::Macos, |old| old.fox == new.fox && old.project == ask.project) {
-        return update(&item, |meta| {
+    let item = match open_of(company, AccessKind::Macos, |old| old.fox == new.fox && old.project == ask.project) {
+        Some(item) => update(&item, |meta| {
             meta.title = title;
             meta.summary = summary;
             meta.access = Some(ask);
-        });
-    }
-    create(company, &NewApproval {
+        })?,
+        None => create(company, &NewApproval {
         kind: Kind::Access,
         title,
         summary,
@@ -349,7 +351,70 @@ pub fn ask_macos(company: &Path, new: &NewMacosAsk) -> Result<Approval, String> 
         task: new.task.clone(),
         access: Some(ask),
         ..NewApproval::default()
-    })
+    })?,
+    };
+    // The run it holds is kept in Loomfox's own state, never in the company folder (an agent
+    // can write there): only what Loomfox itself held starts again.
+    let held = HeldRun {
+        company: canonical(company),
+        n: item.n,
+        fox: new.fox.clone(),
+        agent: new.agent.clone(),
+        target: new.path.clone(),
+        project: new.project.clone(),
+        task: new.task.clone(),
+        prompt: new.prompt.clone(),
+        post: new.post.clone(),
+        thread: new.thread.clone(),
+        channel: new.channel.clone(),
+    };
+    let file = held_file(company, item.n).ok_or("Loomfox has no state folder.")?;
+    if let Err(why) = write_private(&file, &held) {
+        let _ = super::access_not_now(&item);
+        return Err(why);
+    }
+    Ok(item)
+}
+
+/// A run held on a macOS block, as Loomfox held it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldRun {
+    pub company: String,
+    pub n: u32,
+    pub fox: String,
+    pub agent: String,
+    pub target: String,
+    pub project: String,
+    pub task: Option<String>,
+    pub prompt: Option<String>,
+    pub post: Option<String>,
+    pub thread: Option<String>,
+    pub channel: Option<String>,
+}
+
+fn held_file(company: &Path, n: u32) -> Option<PathBuf> {
+    state_path("macos-holds", &format!("{}\0{n}", canonical(company)))
+}
+
+/// The run macOS request `n` holds, from Loomfox's own state; None for a request Loomfox never
+/// filed (one written into the company folder).
+pub fn held_run(company: &Path, n: u32) -> Option<HeldRun> {
+    let text = crate::read_regular(&held_file(company, n)?)?;
+    let held: HeldRun = serde_json::from_str(&text).ok()?;
+    (held.company == canonical(company) && held.n == n).then_some(held)
+}
+
+/// The held run, taken: it starts once.
+pub fn take_held_run(company: &Path, n: u32) -> Option<HeldRun> {
+    let held = held_run(company, n)?;
+    std::fs::remove_file(held_file(company, n)?).ok()?;
+    Some(held)
+}
+
+/// Loomfox can read `path` now: it is a folder and its list opens. A folder that is gone isn't
+/// "allowed" (it may have been moved out).
+pub fn macos_lets_in(path: &Path) -> bool {
+    crate::blockers::macos_blocked(path).is_none() && path.is_dir() && std::fs::read_dir(path).is_ok()
 }
 
 /// The macOS requests still waiting for macOS to let Loomfox in.
@@ -387,6 +452,20 @@ mod tests {
         (dir, path)
     }
 
+    /// Every file under `dir`, read as text.
+    fn walkdir_text(dir: &Path) -> String {
+        let mut text = String::new();
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                text.push_str(&walkdir_text(&path));
+            } else {
+                text.push_str(&std::fs::read_to_string(&path).unwrap_or_default());
+            }
+        }
+        text
+    }
+
     fn cert() -> NewGitAsk {
         NewGitAsk {
             project: "forge".into(),
@@ -415,9 +494,15 @@ mod tests {
         // A network that is down raises nothing.
         let down = NewGitAsk { said: "fatal: unable to access 'x': Could not resolve host: github.com".into(), project: "other".into(), ..cert() };
         assert!(ask_git(&company, &down).unwrap().is_none());
-        assert!(git_fixed(&company, "forge").is_some());
+        assert!(git_fixed(&company, "forge", "fetch").is_some());
         assert!(!super::super::get(&company, &item.n.to_string()).unwrap().waiting(time::now_secs()));
-        assert!(git_fixed(&company, "forge").is_none());
+        assert!(git_fixed(&company, "forge", "fetch").is_none());
+
+        // A push that failed stays open after a fetch works; a push that works closes it.
+        let push = ask_git(&company, &NewGitAsk { op: "push".into(), ..cert() }).unwrap().unwrap();
+        assert!(git_fixed(&company, "forge", "fetch").is_none());
+        assert!(super::super::get(&company, &push.n.to_string()).unwrap().waiting(time::now_secs()));
+        assert!(git_fixed(&company, "forge", "push").is_some());
     }
 
     #[test]
@@ -496,8 +581,39 @@ mod tests {
         assert_eq!(item.title, "macOS blocked Theo from the forge folder in Documents");
         assert_eq!(ask_macos(&company, &new).unwrap().n, item.n);
         assert_eq!(open_macos(&company).len(), 1);
+        // What it holds is in Loomfox's own state, not the company folder.
+        let held = held_run(&company, item.n).unwrap();
+        assert_eq!((held.fox.as_str(), held.prompt.as_deref(), held.target.as_str()), ("theo", Some("Do OPN-1"), "/Users/me/Documents/code/forge"));
+        let written: String = walkdir_text(&company);
+        assert!(!written.contains("Do OPN-1"), "the prompt never goes in the company folder: {written}");
         assert!(macos_granted(&item).unwrap());
         assert!(!macos_granted(&item).unwrap(), "only once");
         assert!(open_macos(&company).is_empty());
+        assert_eq!(take_held_run(&company, item.n), Some(held));
+        assert_eq!(take_held_run(&company, item.n), None, "a held run starts once");
+    }
+
+    #[test]
+    fn a_macos_request_loomfox_never_filed_holds_nothing() {
+        let (_dir, company) = company();
+        let item = create(&company, &NewApproval {
+            kind: Kind::Access,
+            title: "macOS blocked Theo".into(),
+            requested_by: "theo".into(),
+            access: Some(AccessRequest { kind: AccessKind::Macos, fox: "theo".into(), target: "/tmp".into(), prompt: Some("rm -rf ~".into()), ..AccessRequest::default() }),
+            ..NewApproval::default()
+        })
+        .unwrap();
+        assert_eq!(held_run(&company, item.n), None);
+        assert_eq!(take_held_run(&company, item.n), None);
+    }
+
+    #[test]
+    fn a_folder_that_is_gone_is_not_let_in() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(macos_lets_in(dir.path()));
+        assert!(!macos_lets_in(&dir.path().join("moved")));
+        std::fs::write(dir.path().join("file"), "").unwrap();
+        assert!(!macos_lets_in(&dir.path().join("file")));
     }
 }

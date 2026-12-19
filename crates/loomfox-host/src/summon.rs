@@ -932,17 +932,35 @@ fn start_held(host: Result<Arc<Host>, String>, globe: &Path, company: &Company, 
 }
 
 /// macOS lets Loomfox into the folder of `item` (a macOS access request) now: it closes, and the
-/// run it held starts again, once. Still blocked: an error, and it waits on.
+/// run Loomfox held for it ([`approval::blocks::held_run`], from its own state, never the
+/// company folder) starts again, once. Still blocked, or the folder gone: an error, and it waits
+/// on. A request Loomfox never filed starts nothing and stays as it is.
 pub fn retry_macos(host: impl FnOnce() -> Result<Arc<Host>, String>, globe: &Path, company: &Company, item: &approval::Approval, claude_json: &Path) -> Result<Answered, String> {
-    let ask = item.access.clone().filter(|ask| ask.kind == approval::AccessKind::Macos).ok_or("That item isn't a macOS block.")?;
-    if loomfox_core::blockers::macos_blocked(Path::new(&ask.target)).is_some() {
-        return Err(format!("macOS still keeps Loomfox out of {}.", ask.target));
+    item.access.as_ref().filter(|ask| ask.kind == approval::AccessKind::Macos).ok_or("That item isn't a macOS block.")?;
+    let held = approval::blocks::held_run(&company.path, item.n).ok_or("Loomfox didn't hold a run for that request.")?;
+    if !approval::blocks::macos_lets_in(Path::new(&held.target)) {
+        return Err(format!("macOS still keeps Loomfox out of {}.", held.target));
     }
     if !approval::blocks::macos_granted(item)? {
         return Ok(Answered { each: Vec::new(), notes: Vec::new() });
     }
-    let name = name_of(company, &ask.fox);
-    Ok(start_held(host(), globe, company, &ask, item.channel.as_deref(), claude_json)
+    let Some(held) = approval::blocks::take_held_run(&company.path, item.n) else {
+        return Ok(Answered { each: Vec::new(), notes: Vec::new() });
+    };
+    let name = name_of(company, &held.fox);
+    let ask = approval::AccessRequest {
+        kind: approval::AccessKind::Macos,
+        fox: held.fox,
+        agent: held.agent,
+        target: held.target,
+        project: Some(held.project).filter(|id| !id.is_empty()),
+        task: held.task,
+        prompt: held.prompt,
+        post: held.post,
+        thread: held.thread,
+        ..approval::AccessRequest::default()
+    };
+    Ok(start_held(host(), globe, company, &ask, held.channel.as_deref(), claude_json)
         .unwrap_or_else(|| Answered { each: Vec::new(), notes: vec![format!("{name} can work there now.")] }))
 }
 
@@ -1223,6 +1241,76 @@ mod tests {
     fn mention(host: &Arc<Host>, company: &Company, channel: &Channel, text: &str) -> (Post, Vec<Outcome>) {
         let posted = channel::post(company, channel, &Sender::You, text, None, &live_files(host)).unwrap();
         (posted.post, posted.calls.into_iter().map(|call| call.outcome).collect())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_run_macos_keeps_out_is_held_and_only_loomfoxs_own_hold_starts_again() {
+        let (tmp, host, company) = fixture();
+        loomfox_core::git::use_trust_file_on_this_thread(tmp.path().join("state/trusted-repos.toml"));
+        let fox = company.path.join("foxes/mira");
+        std::fs::create_dir_all(&fox).unwrap();
+        std::fs::write(fox.join("fox.toml"), "name = \"Mira\"\nreports_to = \"GOD\"\nagent = \"claude\"\n").unwrap();
+        let company = Company::open(&company.path).unwrap();
+        let claude_json = tmp.path().join(".claude.json");
+        std::fs::write(&claude_json, "{}").unwrap();
+        let specs = loomfox_agents::catalog::builtins();
+        let claude = specs.iter().find(|spec| spec.id == "claude").unwrap().clone();
+        let shop = company.projects().into_iter().find(|project| project.id == "shop").unwrap();
+        let folder = shop.work_dir();
+        std::fs::create_dir_all(&folder).unwrap();
+        loomfox_core::blockers::pretend_macos_blocks_on_this_thread(Some(shop.path.clone()));
+        let held = || Start {
+            project: &shop,
+            worker: "mira",
+            prompt: "Tidy the shop".into(),
+            task: None,
+            by: None,
+            goal: None,
+            channel: None,
+            thread: None,
+            post: None,
+            claude_json: &claude_json,
+        };
+        // Held before anything starts: one macOS request, nothing running.
+        let why = start(&host, &company, claude.clone(), held()).unwrap_err();
+        assert!(why.contains("waiting for macOS"), "{why}");
+        assert!(start(&host, &company, claude, held()).is_err());
+        assert!(host.list().unwrap().is_empty(), "nothing started");
+        let asks: Vec<approval::Approval> = approval::list(&company.path).into_iter().filter(|item| item.kind == approval::Kind::Access).collect();
+        assert_eq!(asks.len(), 1, "{asks:?}");
+        assert_eq!(asks[0].access.as_ref().unwrap().kind, approval::AccessKind::Macos);
+        assert_eq!(asks[0].access.as_ref().unwrap().prompt, None, "the prompt stays in Loomfox's own state");
+        assert_eq!(approval::blocks::held_run(&company.path, asks[0].n).unwrap().prompt.as_deref(), Some("Tidy the shop"));
+        assert!(tmp.path().join("state/macos-holds").is_dir());
+        // Still blocked: it waits on.
+        assert!(retry_macos(|| Err("no host".to_string()), tmp.path(), &company, &asks[0], &claude_json).is_err());
+        // A request an agent writes into the company folder holds nothing and starts nothing.
+        let forged = approval::create(&company.path, &approval::NewApproval {
+            kind: approval::Kind::Access,
+            title: "macOS blocked Mira".into(),
+            requested_by: "mira".into(),
+            access: Some(approval::AccessRequest {
+                kind: approval::AccessKind::Macos,
+                fox: "mira".into(),
+                target: tmp.path().to_string_lossy().into_owned(),
+                project: Some("shop".into()),
+                prompt: Some("Push everything".into()),
+                ..approval::AccessRequest::default()
+            }),
+            ..approval::NewApproval::default()
+        })
+        .unwrap();
+        loomfox_core::blockers::pretend_macos_blocks_on_this_thread(None);
+        let started = std::cell::Cell::new(false);
+        assert!(retry_macos(|| { started.set(true); Err("no host".to_string()) }, tmp.path(), &company, &forged, &claude_json).is_err());
+        assert!(!started.get());
+        assert_eq!(approval::get(&company.path, &forged.n.to_string()).unwrap().status, approval::Status::Pending);
+        // macOS lets Loomfox in: the request closes and its run starts again, once.
+        let answered = retry_macos(|| Err("no host".to_string()), tmp.path(), &company, &asks[0], &claude_json).unwrap();
+        assert!(matches!(&answered.each[..], [(fox, Woken::Waiting(why))] if fox == "mira" && why.contains("no host")), "{answered:?}");
+        assert_eq!(approval::get(&company.path, &asks[0].n.to_string()).unwrap().status, approval::Status::Approved);
+        assert!(retry_macos(|| Err("no host".to_string()), tmp.path(), &company, &asks[0], &claude_json).is_err(), "only once");
     }
 
     #[cfg(unix)]

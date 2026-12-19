@@ -48,13 +48,13 @@ impl Shell {
         let row = div().flex().flex_wrap().items_center().gap(px(8.0));
         let (row, line) = match ask.kind {
             AccessKind::Git => {
-                let op = if ask.op.is_empty() { "fetch".to_string() } else { ask.op.clone() };
+                let push = ask.op == "push";
                 let shell = self.current_company().and_then(|company| company.projects.iter().find(|project| Some(&project.id) == ask.project.as_ref()).map(|project| project.path.clone()));
                 let uses_shell = shell.as_deref().is_some_and(loomfox_core::blockers::uses_shell_setup);
                 let row = row
                     .child(probed(
                         "card-approve",
-                        Button::new("card-approve", if busy { t!("appr.git_retrying").into_owned() } else { t!("appr.git_retry", op = op).into_owned() })
+                        Button::new("card-approve", if busy { t!("appr.git_retrying").into_owned() } else if push { t!("appr.git_check").into_owned() } else { t!("appr.git_retry").into_owned() })
                             .leading(icon(CHECK).size(px(14.0)).text_color(brand::ink()))
                             .trailing(Kbd::new("⌘↵"))
                             .disabled(busy)
@@ -76,7 +76,11 @@ impl Shell {
                             .on_click(cx.listener(move |this, _, _, cx| this.open_terminal_here(n, cx))),
                     ))
                     .child(not_now);
-                let line = if uses_shell { t!("appr.git_uses_shell").into_owned() } else { t!("appr.git_footnote").into_owned() };
+                let line = match (push, uses_shell) {
+                    (true, _) => t!("appr.git_push_footnote").into_owned(),
+                    (false, true) => t!("appr.git_uses_shell").into_owned(),
+                    (false, false) => t!("appr.git_footnote").into_owned(),
+                };
                 (row, line)
             },
             _ => {
@@ -132,7 +136,8 @@ impl Shell {
             let result = job.await;
             let _ = this.update(cx, |this, cx| {
                 match result {
-                    Ok(()) => this.flash(t!("appr.git_works").into_owned(), cx),
+                    Ok(true) => this.flash(t!("appr.git_works").into_owned(), cx),
+                    Ok(false) => this.flash(t!("appr.git_push_next").into_owned(), cx),
                     Err(error) => this.co.error = Some(error),
                 }
                 this.reload(cx);
@@ -146,7 +151,14 @@ impl Shell {
     /// Opens Terminal at the git request's repository, where you sign in or check the key.
     fn open_terminal_here(&mut self, n: u32, cx: &mut Context<Self>) {
         let Some((company, item)) = self.blocker_item(n) else { return };
-        let result = loomfox_core::approval::blocks::git_place(&company, &item).and_then(|(_, repo)| open_with(&["-a", "Terminal"], &repo.to_string_lossy()));
+        // Terminal runs a `.command` file it is handed: only a folder is opened.
+        let result = loomfox_core::approval::blocks::git_place(&company, &item).and_then(|(_, repo)| {
+            let repo = repo.canonicalize().map_err(|error| error.to_string())?;
+            if !repo.is_dir() || !repo.is_absolute() {
+                return Err(t!("appr.git_no_repo").into_owned());
+            }
+            open_with(&["-a", "Terminal"], &repo.to_string_lossy())
+        });
         self.co.error = result.err();
         cx.notify();
     }
@@ -161,7 +173,13 @@ impl Shell {
     fn reveal_blocked(&mut self, n: u32, cx: &mut Context<Self>) {
         let Some((_, item)) = self.blocker_item(n) else { return };
         let Some(ask) = item.access.as_ref() else { return };
-        self.co.error = open_with(&["-R"], &ask.target).err();
+        // The target is read from the company folder: only an absolute folder is shown.
+        let target = Path::new(&ask.target);
+        self.co.error = if target.is_absolute() && ask.target.starts_with('/') && target.is_dir() {
+            open_with(&["-R"], &ask.target).err()
+        } else {
+            Some(t!("appr.macos_no_folder").into_owned())
+        };
         cx.notify();
     }
 
@@ -180,7 +198,8 @@ impl Shell {
                     .map(|item| (company.path.clone(), item.clone()))
             })
             .collect();
-        if waiting.is_empty() || self.co.watching_macos {
+        // A screenshot's fixtures never start a run.
+        if waiting.is_empty() || self.co.watching_macos || cfg!(feature = "screenshot") {
             return;
         }
         self.co.watching_macos = true;
@@ -188,7 +207,9 @@ impl Shell {
             let mut said = Vec::new();
             for (company, item) in waiting {
                 let Some(ask) = item.access.as_ref() else { continue };
-                if loomfox_core::blockers::macos_blocked(Path::new(&ask.target)).is_some() {
+                // Only a run Loomfox held itself, whose folder it can read now.
+                let Some(held) = loomfox_core::approval::blocks::held_run(&company, item.n) else { continue };
+                if !loomfox_core::approval::blocks::macos_lets_in(Path::new(&held.target)) {
                     continue;
                 }
                 let Some(view) = loomfox_core::Company::open(&company) else { continue };

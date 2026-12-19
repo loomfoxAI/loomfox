@@ -301,8 +301,21 @@ pub fn blocked_by(error: &std::io::Error, path: &Path, home: &Path) -> Option<&'
     (cfg!(target_os = "macos") && error.raw_os_error() == Some(EPERM)).then(|| protected_folder(path, home)).flatten()
 }
 
+thread_local! {
+    static PRETEND_BLOCKED_HERE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// For other crates' tests: macOS keeps Loomfox out of `folder` (and what is in it) on this
+/// thread, as Documents. None lifts it.
+pub fn pretend_macos_blocks_on_this_thread(folder: Option<PathBuf>) {
+    PRETEND_BLOCKED_HERE.with(|here| *here.borrow_mut() = folder);
+}
+
 /// Whether macOS keeps Loomfox out of `path` now: the protected folder's name, when it does.
 pub fn macos_blocked(path: &Path) -> Option<&'static str> {
+    if PRETEND_BLOCKED_HERE.with(|here| here.borrow().as_ref().is_some_and(|folder| path.starts_with(folder))) {
+        return Some("Documents");
+    }
     let home = crate::platform::home().map(PathBuf::from)?;
     let error = std::fs::read_dir(path).err()?;
     blocked_by(&error, path, &home)

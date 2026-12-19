@@ -2454,6 +2454,29 @@ mod tests {
     }
 
     #[test]
+    fn a_git_or_macos_block_has_no_allow_and_opens_its_page() {
+        use crate::shell::pages::access_blockers::blocker_ask;
+        use loomfox_core::approval::{AccessKind, AccessRequest, Kind, NewApproval, Status, create};
+        let dir = tempfile::tempdir().unwrap();
+        let company = dir.path().join("co");
+        std::fs::create_dir_all(company.join("projects")).unwrap();
+        std::fs::write(company.join("company.toml"), "name = \"Co\"\n").unwrap();
+        let item = |kind: AccessKind, _status: Status| {
+            let access = Some(AccessRequest { kind, fox: "nadia".into(), target: "/work/forge".into(), ..Default::default() });
+            create(&company, &NewApproval { kind: Kind::Access, title: "Blocked".into(), requested_by: "nadia".into(), access, ..Default::default() }).unwrap()
+        };
+        // Allow on a git or macOS block never decides it: decide_once opens its page, where its
+        // own buttons are, and the row's button reads Fix.
+        assert!(blocker_ask(&item(AccessKind::Git, Status::Pending)).is_some());
+        assert!(blocker_ask(&item(AccessKind::Macos, Status::Pending)).is_some());
+        assert!(blocker_ask(&item(AccessKind::FolderTrust, Status::Pending)).is_none());
+        assert!(blocker_ask(&item(AccessKind::Command, Status::Pending)).is_none());
+        let mut decision = item(AccessKind::Git, Status::Pending);
+        decision.kind = Kind::Decision;
+        assert!(blocker_ask(&decision).is_none());
+    }
+
+    #[test]
     fn one_click_allow_lets_in_only_the_bots_waiting_and_the_detail_page_offers_every_bot() {
         use crate::host::summon::Scope;
         let waiter = |fox: &str| loomfox_core::approval::Waiter { fox: fox.into(), ..Default::default() };
