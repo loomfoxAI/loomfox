@@ -50,7 +50,8 @@ impl Shell {
     /// The answer on its way, shaped as the answer will be (the bot's face and name over its
     /// words) so the answer takes its place without a jump: "Thinking · 12s" ("Drafting" for
     /// the lead) with its live line. While its run waits for your OK to work in its DM folder,
-    /// it says so instead, with the request in Needs you a click away.
+    /// it says so instead, with the request in Needs you a click away. A bot's answer (not the
+    /// lead's draft, a call with no session) has Stop, and Esc beside it.
     pub(in crate::shell) fn dm_busy_row(&self, bot: &FoxView, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let dm = &self.direct;
         let held = self
@@ -67,15 +68,56 @@ impl Shell {
         let name = self.bot_link("dm-busy-name", &bot.id, LinkLook::Name, bot.name.clone(), cx);
         let role = bot.role.as_deref().map(crate::shell::organisms::workflow_chat::role_label);
         let head = ai::message_head_by(face, name, role, None, None);
+        let stop = (!self.direct_drafting()).then(|| {
+            self.co.esc_dm.set(true);
+            crate::shell::molecules::chat::stop_with_esc(probed(
+                "dm-stop",
+                ai::pill("dm-stop".into(), t!("ch.stop").to_string(), false, true).on_click(cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.stop_dm(cx);
+                })),
+            ))
+        });
         let line = div()
             .min_h(px(22.75))
             .flex()
             .items_center()
+            .gap(px(10.0))
             .text_size(px(14.0))
             .font_features(crate::tokens::fonts::numeric())
             .child(crate::shell::molecules::chat::live_line(&format!("dm-busy-{}", bot.id), words, theme, cx))
+            .children(stop)
             .into_any_element();
         probed("dm-busy", self.bot_message("dm-busy-row", head, vec![line]))
+    }
+
+    /// For screenshots: the open DM's answer on its way, for 12s (nothing runs).
+    #[cfg(feature = "screenshot")]
+    pub(crate) fn screenshot_dm_busy(&mut self, cx: &mut Context<Self>) {
+        let who = self.current_company().and_then(|company| company.profile(&self.direct.fox)).map(|bot| bot.name.clone()).unwrap_or_default();
+        self.direct.busy = Some(t!("dm.writing_who", who = who).into_owned());
+        self.direct.busy_since = Some(loomfox_core::time::now_secs() - 12);
+        self.tick_while_live(cx);
+        cx.notify();
+    }
+
+    /// Stop on a DM's answer on its way: ends the bot's live DM run, and the conversation
+    /// stops waiting for its reply. False when no run of it is live (not started yet, or held
+    /// in Needs you): nothing is stopped.
+    pub(in crate::shell) fn stop_dm(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.direct.busy.is_none() || self.direct_drafting() {
+            return false;
+        }
+        let Some(open) = self.current_company().and_then(|company| loomfox_core::Company::open(&company.path)) else { return false };
+        let live = loomfox_core::workflow_chat::dm_runs(&open, &self.direct.fox).into_iter().rev().find(|run| run.ended.is_none());
+        let Some(run) = live else { return false };
+        self.stop_session(run.session_file, cx);
+        // Its reply, if one still comes, is read with the conversation; nothing waits on it.
+        self.direct.busy = None;
+        self.direct.busy_since = None;
+        self.direct.run += 1;
+        cx.notify();
+        true
     }
 
     /// [`Self::dm_busy_row`] while the run waits on request `n` in Needs you: "Waiting for your

@@ -1389,6 +1389,8 @@ The screenshot run also understands these variables:
   thread (starting up, or thinking for 12s; `reed:6` reads dispatch run 6 and its live session,
   for Working with Stop) and `LOOMFOX_SCREENSHOT_PENDING=<text>` your post
   sending there (`!<text>`: not sent); neither runs or posts anything.
+  `LOOMFOX_SCREENSHOT_DM_BUSY=1` shows the open DM's answer on its way (12s), with Stop and
+  its Esc hint; nothing runs.
   `LOOMFOX_SCREENSHOT_TASK_SENT=<sending|queued|woken|typed|held>:<epoch>` shows the shown task's chat as
   after Send to its bot at that time; the row under your message follows its session's own
   signals (`typed`) and writes nothing.
