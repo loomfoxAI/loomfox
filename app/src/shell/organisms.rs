@@ -21,6 +21,7 @@ pub(super) mod company_search;
 pub(super) mod fox_menu;
 pub(crate) mod diff_view;
 pub(crate) mod files_panel;
+pub(super) mod fire_sheet;
 pub(super) mod globes;
 pub(super) mod home_work;
 pub(crate) mod markdown;

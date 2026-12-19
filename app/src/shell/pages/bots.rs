@@ -479,7 +479,9 @@ impl Shell {
             .gap_4()
             .max_w(px(1160.0))
             .child(header)
-            .when_some(self.co.error.clone(), |this, error| this.child(error_line(error, theme)));
+            .when_some(self.co.error.clone(), |this, error| this.child(error_line(error, theme)))
+            // Fired bots still in the Trash, each with Bring back.
+            .children(self.fired_rows(company, theme, cx));
 
         // No bots: the guided empty state, Hire a bot in it.
         if company.profiles.is_empty() {
@@ -910,6 +912,7 @@ impl Shell {
         let id = fox.id.clone();
         let paused = fox.paused_reason.is_some();
         let hired = !fox.pending;
+        let leads = company.lead(None).is_some_and(|lead| lead.id == fox.id);
         let close = |this: &mut Shell| this.co.org_menu = None;
         let mut menu = DropdownMenu::new(("bots-more-menu", ix), open)
             .side(Side::Bottom)
@@ -952,6 +955,15 @@ impl Shell {
                         this.hire_under(&id, window, cx);
                     }
                 })))
+                .when(!leads, |menu| {
+                    menu.item(MenuItem::new(t!("lead.make_name", name = name).to_string()).on_select(cx.listener({
+                        let id = id.clone();
+                        move |this, _, _, cx| {
+                            close(this);
+                            this.open_make_lead(Some(id.clone()), cx);
+                        }
+                    })))
+                })
                 .separator()
                 .item(MenuItem::new(if paused { t!("bots.resume", name = name) } else { t!("bots.pause", name = name) }.to_string()).on_select(
                     cx.listener({
@@ -965,12 +977,10 @@ impl Shell {
                 .item(MenuItem::new(t!("bots.remove", name = name).to_string()).destructive(true).on_select(cx.listener(
                     move |this, _, _, cx| {
                         close(this);
-                        this.co.org_remove = Some((id.clone(), true));
-                        cx.notify();
+                        this.open_fire(&id, None, cx);
                     },
                 )));
         }
-        let _ = company;
         div().child(menu).into_any_element()
     }
 

@@ -21,8 +21,6 @@ use crate::data::{CompanyView, FoxView};
 use crate::tokens::icons::{ELLIPSIS, PLUS, icon};
 use crate::tokens::theme::Theme;
 use crate::ui::button::{Button, ButtonSize, ButtonVariant};
-use crate::ui::checkbox::Checkbox;
-use crate::ui::dialog::Dialog;
 use crate::ui::dropdown_menu::{DropdownMenu, MenuItem, Submenu};
 use crate::ui::popover::{Align, Side};
 use crate::ui::tooltip::Tooltip;
@@ -392,12 +390,22 @@ impl Shell {
             .on_drag_move::<OrgDrag>(cx.listener(|this, event: &gpui::DragMoveEvent<OrgDrag>, _, cx| this.drag_over(event, GOD, cx)))
             .on_drop(cx.listener(|this, drag: &OrgDrag, window, cx| this.drop_on(&drag.id, GOD, window, cx)));
 
+        let lead_id = company.lead(None).map(|fox| fox.id.clone());
         let mut nodes: Vec<AnyElement> = Vec::new();
         let mut hanging: Vec<AnyElement> = Vec::new();
         for (ix, fox) in company.profiles.iter().enumerate() {
             let (x, y) = tree.at[ix];
             let state = worker_state(fox, &company.home);
             let role = fox.role.as_deref().filter(|role| !role.is_empty()).map(crate::shell::organisms::workflow_chat::role_label);
+            // The lead is marked after its role: "CEO · Lead".
+            let role = if lead_id.as_deref() == Some(fox.id.as_str()) {
+                Some(match role {
+                    Some(role) => format!("{role} · {}", t!("lead.tag")),
+                    None => t!("lead.tag").into_owned(),
+                })
+            } else {
+                role
+            };
             let line = org_side::node_line(fox, company);
             let color = match line.glyph {
                 Some(glyph) if glyph.quiet() => theme.muted_foreground,
@@ -750,6 +758,19 @@ impl Shell {
             )
             // The summary gives way (truncates) before the actions do.
             .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).text_color(theme.muted_foreground).child(summary))
+            .when(bots > 0, |this| {
+                let leads = match company.lead(None) {
+                    Some(lead) => t!("lead.leads", name = lead.name).into_owned(),
+                    None => t!("lead.leads_none").into_owned(),
+                };
+                this.child(div().flex_none().text_size(px(12.5)).text_color(cream()).child(leads)).child(probed(
+                    "org-lead-change",
+                    Button::new("org-lead-change", t!("lead.change").to_string())
+                        .variant(ButtonVariant::Ghost)
+                        .size(ButtonSize::Sm)
+                        .on_click(cx.listener(|this, _, _, cx| this.open_make_lead(None, cx))),
+                ))
+            })
             .child(probed(
                 "org-new-workflow",
                 Button::new("org-new-workflow", t!("org.new_workflow").to_string())
@@ -899,6 +920,8 @@ impl Shell {
             })));
         }
         let paused = fox.paused_reason.is_some();
+        let hired = !fox.pending;
+        let leads = company.lead(None).is_some_and(|lead| lead.id == fox.id);
         let menu = DropdownMenu::new(("org-menu", ix.unwrap_or(usize::MAX)), open)
             .side(Side::Bottom)
             .align(if ix.is_some() { Align::Start } else { Align::End })
@@ -941,11 +964,19 @@ impl Shell {
                     }
                 }),
             ))
+            .when(hired && !leads, |menu| {
+                menu.item(MenuItem::new(t!("lead.make_name", name = name).to_string()).on_select(cx.listener({
+                    let id = id.clone();
+                    move |this, _, _, cx| {
+                        this.co.org_menu = None;
+                        this.open_make_lead(Some(id.clone()), cx);
+                    }
+                })))
+            })
             .item(MenuItem::new(t!("bots.remove", name = name).to_string()).destructive(true).on_select(cx.listener(
-                move |this, _, _, cx| {
+                move |this, _, window, cx| {
                     this.co.org_menu = None;
-                    this.co.org_remove = Some((id.clone(), true));
-                    cx.notify();
+                    this.open_fire_sheet(&id, None, window, cx);
                 },
             )));
         // The card opens the worker's page on a click; the menu keeps its clicks.
@@ -1022,99 +1053,6 @@ impl Shell {
         self.reload(cx);
         cx.notify();
     }
-
-    /// Takes worker `id` out of the company: its reports move up to its manager, its open tasks
-    /// go back to that manager with their branches kept, its sessions end, and its folder goes to
-    /// the company archive (`keep`) or the Trash.
-    fn remove_worker(&mut self, id: &str, keep: bool, cx: &mut Context<Self>) {
-        let Some(company) = self.current_company() else { return };
-        let sessions: Vec<String> = company
-            .home
-            .runs
-            .iter()
-            .filter(|run| run.fox.as_deref() == Some(id))
-            .map(|run| run.file.to_string_lossy().into_owned())
-            .collect();
-        let core = loomfox_core::Company {
-            id: company.path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default(),
-            name: company.name.clone(),
-            path: company.path.clone(),
-        };
-        let trash = loomfox_core::project::trash_dir();
-        match loomfox_core::org::remove(&core, id, keep, trash.as_deref()) {
-            Ok(_) => {
-                self.co.error = None;
-                self.workers.paused.remove(id);
-                end_sessions(sessions, cx);
-            },
-            Err(error) => self.co.error = Some(error),
-        }
-        self.reload(cx);
-        cx.notify();
-    }
-
-    /// The org chart's confirmation: Remove {name} from the company?
-    pub(in crate::shell) fn org_dialogs(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        div().child(self.remove_dialog(theme, cx)).into_any_element()
-    }
-
-    fn remove_dialog(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let company = self.current_company();
-        let target = self.co.org_remove.clone();
-        let fox = target.as_ref().and_then(|(id, _)| company.and_then(|company| company.profile(id)));
-        let keep = target.as_ref().is_some_and(|(_, keep)| *keep);
-        let (name, body) = match (company, fox) {
-            (Some(company), Some(fox)) => (fox.name.clone(), remove_words(company, fox)),
-            _ => (String::new(), String::new()),
-        };
-        let footer = div()
-            .flex()
-            .gap_2()
-            .on_children_prepainted(|bounds, _, _| crate::probe::record_all("org-remove-footer-", &bounds))
-            .child(Button::new("org-remove-cancel", t!("common.cancel").to_string()).variant(ButtonVariant::Ghost).on_click(cx.listener(
-                |this, _, _, cx| {
-                    this.co.org_remove = None;
-                    cx.notify();
-                },
-            )))
-            .child(Button::new("org-remove-confirm", t!("org.remove_button", name = name).to_string()).variant(ButtonVariant::Destructive).on_click(
-                cx.listener(|this, _, _, cx| {
-                    if let Some((id, keep)) = this.co.org_remove.take() {
-                        this.remove_worker(&id, keep, cx);
-                    }
-                }),
-            ));
-        Dialog::new("org-remove", fox.is_some())
-            .width(px(420.0))
-            .title(t!("org.remove_title", name = name).to_string())
-            .on_open_change(cx.listener(|this, open: &bool, _, cx| {
-                if !*open {
-                    this.co.org_remove = None;
-                    cx.notify();
-                }
-            }))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(div().text_sm().line_height(gpui::relative(1.5)).text_color(theme.muted_foreground).child(body))
-                    .child(probed(
-                        "org-remove-keep",
-                        Checkbox::new("org-remove-keep", keep)
-                            .label(t!("org.keep_archive", name = name).to_string())
-                            .on_toggle(cx.listener(|this, on: &bool, _, cx| {
-                                if let Some((_, keep)) = this.co.org_remove.as_mut() {
-                                    *keep = *on;
-                                }
-                                cx.notify();
-                            })),
-                    )),
-            )
-            .footer(footer)
-            .into_any_element()
-    }
-
 }
 
 /// Why `id` can't report to `to`, when `to` already reports (up the chart) to `id`.
@@ -1130,37 +1068,9 @@ pub(in crate::shell) fn loop_refusal(company: &CompanyView, id: &str, to: &str) 
     })
 }
 
-/// What removing `fox` does, in a few sentences: where its tasks and reports go.
-fn remove_words(company: &CompanyView, fox: &FoxView) -> String {
-    let manager = crate::shell::templates::companies::manager_name(company, fox);
-    let manager = if manager == "You" { t!("tasks.you_lower").into_owned() } else { manager };
-    let name = &fox.name;
-    let tasks = company
-        .task_rows()
-        .filter(|row| {
-            row.fox.as_deref() == Some(fox.id.as_str())
-                && row.task.as_ref().is_some_and(|task| {
-                    !matches!(task.status, loomfox_core::task::TaskStatus::Done | loomfox_core::task::TaskStatus::Discarded)
-                })
-        })
-        .count();
-    let mut words = t!("org.remove_stops", name = name).into_owned();
-    match tasks {
-        0 => {},
-        1 => words.push_str(&t!("org.remove_task_one", name = name, manager = manager)),
-        n => words.push_str(&t!("org.remove_task_other", name = name, count = n, manager = manager)),
-    }
-    let reports: Vec<String> =
-        company.profiles.iter().filter(|other| other.reports_to == fox.id).map(|other| other.name.clone()).collect();
-    if !reports.is_empty() {
-        words.push_str(&t!("org.remove_reports", names = crate::shell::templates::companies::and_list(&reports), manager = manager));
-    }
-    words
-}
-
 /// Ends the session host's sessions for these session files, off the UI thread. A session that
 /// already ended is fine.
-fn end_sessions(files: Vec<String>, cx: &mut Context<Shell>) {
+pub(in crate::shell) fn end_sessions(files: Vec<String>, cx: &mut Context<Shell>) {
     let Some(host) = crate::host::shared() else { return };
     if files.is_empty() {
         return;

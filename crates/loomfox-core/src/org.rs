@@ -119,6 +119,38 @@ pub fn would_loop(foxes: &[Fox], id: &str, to: &str) -> bool {
     false
 }
 
+/// The company's chosen lead: `lead` in `company.toml` (Make lead), if one is set. Whether it
+/// still names a hired bot is [`crate::channel::pick_lead`]'s to check.
+pub fn company_lead(company: &Path) -> Option<String> {
+    crate::read_toml_str(&company.join("company.toml"), "lead").map(|lead| lead.trim().to_string()).filter(|lead| !lead.is_empty())
+}
+
+/// Sets who leads the company (`lead` in `company.toml`), or clears it (None: the top bot, a
+/// CEO first, leads). Only who answers and plans changes: nobody's role or manager does.
+pub fn set_company_lead(company: &Path, lead: Option<&str>) -> Result<(), String> {
+    let file = company.join("company.toml");
+    match lead.map(str::trim).filter(|lead| !lead.is_empty()) {
+        Some(lead) => {
+            let dir = crate::fox::fox_dir(company, lead).map_err(|_| format!("There is no bot {lead}."))?;
+            if crate::read_toml_str(&dir.join("fox.toml"), "status").as_deref() == Some("pending") {
+                return Err(format!("{lead} is waiting for your approval to be hired, so can't lead yet."));
+            }
+            crate::fox::set_top_level(&file, "lead", lead)
+        },
+        None => crate::fox::remove_top_level(&file, "lead"),
+    }
+}
+
+/// The bot leading `company` now: its chosen lead, else its top bot, a CEO first (see
+/// [`crate::channel::pick_lead`], with no project).
+pub fn lead_of(company: &Company, foxes: &[Fox]) -> Option<String> {
+    let bots: Vec<crate::channel::LeadBot> = foxes
+        .iter()
+        .map(|fox| crate::channel::LeadBot { id: &fox.id, role: fox.role.as_deref(), reports_to: &fox.reports_to, pending: fox.pending })
+        .collect();
+    crate::channel::pick_lead(None, company_lead(&company.path).as_deref(), &bots).map(str::to_string)
+}
+
 /// What [`remove`] did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Removed {

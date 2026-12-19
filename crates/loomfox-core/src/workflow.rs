@@ -368,6 +368,18 @@ pub fn set_paused(company: &Path, id: &str, paused: bool) -> Result<Workflow, St
     Ok(workflow)
 }
 
+/// Sets who does step `ix` (from 0) of workflow `id`. Like [`set_paused`] it isn't checked
+/// against the company, so firing a bot can hand its steps on while another step still names
+/// someone who has left.
+pub fn set_step_who(company: &Path, id: &str, ix: usize, who: Who) -> Result<Workflow, String> {
+    let mut workflow = load(company, id)?;
+    let step = workflow.steps.get_mut(ix).ok_or_else(|| format!("{} has no step {}.", workflow.name, ix + 1))?;
+    step.who = who;
+    workflow.updated = crate::time::now();
+    write(company, &workflow)?;
+    Ok(workflow)
+}
+
 /// Moves workflow `id`'s folder (and its runs) to `trash`.
 pub fn delete(company: &Path, id: &str, trash: &Path) -> Result<(), String> {
     let workflow = load(company, id)?;

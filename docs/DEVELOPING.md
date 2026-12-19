@@ -72,6 +72,23 @@ Reads the `~/loomfox` folder described in `~/loomfox/README.md`:
     `git worktree add -b {fox} worktrees/{fox} {current branch}`. If the branch `{fox}` already
     exists, it checks that branch out without `-b`. Git's message is returned on failure. One
     case where git refuses is a branch `{fox}/…`, which blocks a branch named `{fox}`.
+- **Firing a bot** (`fire::fire(company, id, &Plan, trash)`): `fire::holdings` lists what it has
+  (open To do/Doing/Review tasks, direct reports, workflow steps naming it, whether it leads the
+  company or projects). Firing hands its open tasks, its workflow steps (`workflow::set_step_who`,
+  not validated, so other dangling steps don't block it; a "by where" step drops it or swaps in
+  the successor) and the projects it leads to the successor (a bot, or you); its reports go to
+  the new lead when it led the company, else to the successor, and one that would close a circle
+  goes to its manager. Firing the company's lead needs a new lead (`Plan::new_lead`, written as
+  `lead` in `company.toml`) unless it is the last hired bot; then no lead is left. You can't
+  take workflow steps while another bot could. A pending hire is declined, not fired. Its
+  folder moves to the Trash (`project::trash_dir()`, as workflows do) as `fox-{id}`; a record
+  of each change is kept in `fired/fox-{id}.toml`, and `fire::bring_back` (the toast's Undo,
+  and Bring back on the Bots page) moves it back and reverses each change that is still as
+  firing left it. Bring back only accepts a folder directly in the Trash named `fox-…`. The app
+  stops its sessions and refuses while a decision on one of its approvals is in flight. The
+  Fire sheet opens from the bot page header, its Profile card, its Bots row ⋯ and the org chart
+  ⋯ (`Shell::open_fire_sheet`, which chat actions use too); Make lead from the bot page header,
+  the same menus, and the org chart header's "Leads: …  Change" (`Shell::open_make_lead`).
 - `fox::create_fox(company, &NewFox)` writes `foxes/{name}/`:
   - `fox.toml`, with the same fields and order Loomfox uses: name, role, reports_to (`GOD` or a
     fox), model, connectors, and `[portrait] file`;
@@ -190,8 +207,10 @@ Reads the `~/loomfox` folder described in `~/loomfox/README.md`:
     `"everyone"`: older apps wrote them for channels where nobody answered an untagged post, and
     an untagged post always reaches the bots now.
     The lead is `channel::pick_lead`, the one rule core, the composer and workflow chat share:
-    the channel's project's `lead` when that is a hired bot, else your top bot (reporting to
-    you, or to a bot that isn't there), a CEO first. Your reply in a thread that @-mentions
+    the channel's project's `lead` when that is a hired bot, else the company's `lead` in
+    `company.toml` (set by Make lead, `org::set_company_lead`) when that is one, else your top
+    bot (reporting to you, or to a bot that isn't there), a CEO first. Changing the lead fires
+    nobody and moves nobody; it only changes who `pick_lead` names. Your reply in a thread that @-mentions
     no one goes to the bots in that thread (`channel::thread_bots`: those who posted in it,
     else those called in it), whatever `unmentioned` says. The composer says who will answer
     before you send ("Morgan answers"; in a thread, under the box), and in orange when no one
