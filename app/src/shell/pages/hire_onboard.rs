@@ -74,6 +74,10 @@ pub(in crate::shell) struct OnboardUi {
     pub describe: bool,
     /// Make it yours shows the rest of the form ("Customize everything") instead of the faces.
     pub more: bool,
+    /// You have touched the dialog (a key or a click) since it opened. A plain Return hires
+    /// only then: a dialog a chat opened under your typing must not take the Return you meant
+    /// for the chat.
+    pub armed: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -111,6 +115,7 @@ impl OnboardUi {
             tint: 0,
             describe: false,
             more: false,
+            armed: false,
             _subscriptions: subscriptions,
         }
     }
@@ -428,6 +433,7 @@ impl Shell {
         ui.step = Some(Step::Goal);
         ui.describe = false;
         ui.more = false;
+        ui.armed = true;
         ui.search.update(cx, |input, cx| input.set_text("", window, cx));
         if ui.pick.as_deref().and_then(bots::template).is_none() {
             ui.pick = bots::templates().first().map(|t| t.id.clone());
@@ -559,6 +565,9 @@ impl Shell {
         hire.onboard.tab = FaceTab::Foxes;
         hire.onboard.tint = 0;
         self.onboard_to_face(window, cx);
+        // The agent picked its connectors and the rest: the whole form shows, so you see what
+        // it chose before Hire.
+        self.hire.onboard.more = true;
     }
 
     /// Opens Hire on Make it yours, filled in as a chat asked ("hire a designer who reports to
@@ -581,6 +590,10 @@ impl Shell {
         // No template: what the chat asked for is the bot.
         self.hire.onboard.pick = None;
         self.onboard_to_face(window, cx);
+        // Opened by an answer, maybe while you were typing: it takes no focus and no Return
+        // until you touch it. A click on Hire (or ⌘↵ once you're in it) still hires.
+        self.hire.onboard.armed = false;
+        window.blur(cx);
     }
 
     /// Back to What's your goal?, keeping the face and name picked.
@@ -681,6 +694,10 @@ impl Shell {
             return;
         }
         let keys = &event.keystroke.modifiers;
+        let armed = self.hire.onboard.armed;
+        if event.keystroke.key != "enter" {
+            self.hire.onboard.armed = true;
+        }
         let in_lines = self.onboard_inputs().iter().any(|(input, lines)| *lines && input.read(cx).is_focused(window));
         let menu = self.new_fox.reports_open || self.hire.model_open;
         let describe = self.hire.onboard.describe;
@@ -692,6 +709,7 @@ impl Shell {
             ("enter", _) if menu => return,
             ("enter", _) if in_lines && !keys.platform => return,
             ("enter", Step::Goal) => self.onboard_continue(window, cx),
+            ("enter", Step::Face) if !face_enter_hires(armed, keys.platform) => return,
             ("enter", Step::Face) => self.onboard_hire(window, cx),
             ("escape", _) if menu => {
                 self.new_fox.reports_open = false;
@@ -727,6 +745,7 @@ impl Shell {
             .bg(gpui::rgb(0x121214))
             .shadow_lg()
             .on_click(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, _, _| this.hire.onboard.armed = true))
             .child(
                 div()
                     .relative()
@@ -1150,6 +1169,10 @@ impl Shell {
                             })),
                     )),
             )
+            // What it may reach, always shown: a draft picks these, and you see them before Hire.
+            .children(self.hire_connector_line().map(|line| {
+                probed("onboard-connectors", div().text_xs().text_color(theme.muted_foreground).text_center().child(line))
+            }))
             .into_any_element()
     }
 
@@ -1402,17 +1425,29 @@ impl Shell {
                 |this, spec| {
                     this.child(div().px_1().child(super::hire_page::trust_toggle(
                         "onboard-trust-folders",
-                        self.hire.trust_folders,
+                        self.hire.grants.trust_folders,
                         &name,
                         &spec.name,
                         theme,
                         cx.listener(|this, on: &bool, _, cx| {
-                            this.hire.trust_folders = *on;
+                            this.hire.grants.trust_folders = *on;
                             cx.notify();
                         }),
                     )))
                 },
             )
+            // On while the full form is hidden: said here, with its switch, so it's never on unseen.
+            .when(!more && self.hire.grants.use_user_setup, |this| {
+                this.child(div().px_1().child(super::hire_page::user_setup_toggle(
+                    "onboard-user-setup",
+                    true,
+                    theme,
+                    cx.listener(|this, on: &bool, _, cx| {
+                        this.hire.grants.use_user_setup = *on;
+                        cx.notify();
+                    }),
+                )))
+            })
             .when_some(self.new_fox.error.clone(), |this, error| {
                 this.child(probed("onboard-error", div().text_xs().text_color(theme.destructive).child(error)))
             })
@@ -1452,6 +1487,12 @@ impl Shell {
             )
             .into_any_element()
     }
+}
+
+/// Whether Return on Make it yours hires: ⌘↵ always, a plain Return only once you've touched
+/// the dialog.
+fn face_enter_hires(armed: bool, platform: bool) -> bool {
+    armed || platform
 }
 
 /// A tint's name key ("Apricot" → `hire.tint_apricot`).
@@ -1540,6 +1581,13 @@ mod tests {
                 .count();
             assert!(inked > 100, "style {style}: {inked} inked pixels");
         }
+    }
+
+    #[test]
+    fn a_plain_return_hires_only_after_you_touch_the_dialog() {
+        assert!(!face_enter_hires(false, false), "opened by a chat: Return you meant for the chat");
+        assert!(face_enter_hires(false, true), "⌘↵ is a deliberate hire");
+        assert!(face_enter_hires(true, false));
     }
 
     #[test]
