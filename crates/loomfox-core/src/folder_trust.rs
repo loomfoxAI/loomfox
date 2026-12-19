@@ -416,23 +416,28 @@ fn sweep(company: &Path, claude_json: &Path) -> Result<Vec<(String, Vec<String>)
     Ok(undone)
 }
 
-/// Bot `bot` is gone (fired): it comes off the project-folder entries Loomfox wrote, and an
-/// entry that stood on it alone is taken back from Claude Code's file. The record stays, standing
-/// on no bot, as [`sweep`] keeps it. Returns the folders taken back.
-pub fn drop_from_projects(company: &Path, bot: &str, claude_json: &Path) -> Result<Vec<String>, String> {
+/// Bot `bot` is gone (fired): it comes off the project-folder entries Loomfox wrote, and each
+/// entry that stands on no bot now is taken back from Claude Code's file (an earlier try that
+/// failed is tried again). The records stay, standing on no bot, as [`sweep`] keeps them, and are
+/// always written. Returns the folders taken back, or every folder that couldn't be.
+pub fn drop_from_projects(company: &Path, bot: &str, claude_json: &Path) -> Result<Vec<String>, Vec<String>> {
     let mut entries = read_ledger(company);
-    let before = entries.clone();
     let mut undone = Vec::new();
-    for entry in entries.iter_mut().filter(|entry| entry.scope.starts_with("project:") && entry.bots.iter().any(|id| id == bot)) {
+    let mut failed = Vec::new();
+    for entry in entries.iter_mut().filter(|entry| entry.scope.starts_with("project:")) {
         entry.bots.retain(|id| id != bot);
-        if entry.bots.is_empty() && untrust_claude(claude_json, Path::new(&entry.folder))? {
-            undone.push(entry.folder.clone());
+        if entry.bots.is_empty() {
+            match untrust_claude(claude_json, Path::new(&entry.folder)) {
+                Ok(true) => undone.push(entry.folder.clone()),
+                Ok(false) => {},
+                Err(error) => failed.push(format!("{}: {error}", entry.folder)),
+            }
         }
     }
-    if entries != before {
-        write_ledger(company, &entries)?;
+    if let Err(error) = write_ledger(company, &entries) {
+        failed.push(error);
     }
-    Ok(undone)
+    if failed.is_empty() { Ok(undone) } else { Err(failed) }
 }
 
 /// A channel was made: when any hired bot of the company has the grant, Claude Code's trust is

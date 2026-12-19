@@ -189,6 +189,9 @@ impl Shell {
                 self.co.error = None;
                 self.workers.paused.remove(&sheet.id);
                 crate::shell::pages::org_chart::end_sessions(sessions, cx);
+                if !fired.revoke_failed.is_empty() {
+                    self.co.error = Some(t!("fire.revoke_failed", name = fired.name, why = fired.revoke_failed.join("; ")).into_owned());
+                }
                 if self.co.page == Page::Worker(sheet.id.clone()) {
                     self.go(Page::Workers, cx);
                 }
@@ -238,10 +241,11 @@ impl Shell {
         // Only from the company it was fired from, and only while it is the one shown.
         let here = self.current_company().is_some_and(|company| company.path == fired.company);
         let core = loomfox_core::Company::open(&fired.company).filter(|_| here);
+        let claude_json = loomfox_core::folder_trust::user_claude_json().unwrap_or_default();
         self.co.error = match (core, loomfox_core::project::trash_dir()) {
             (None, _) => Some(t!("fire.not_here", name = fired.name).into_owned()),
             (_, None) => Some(t!("fire.no_trash").into_owned()),
-            (Some(core), Some(trash)) => match loomfox_core::fire::bring_back(&core, fired, &trash) {
+            (Some(core), Some(trash)) => match loomfox_core::fire::bring_back(&core, fired, &trash, &claude_json) {
                 Ok(back) => {
                     let mut said: Vec<String> = Vec::new();
                     if !back.steps_left.is_empty() {

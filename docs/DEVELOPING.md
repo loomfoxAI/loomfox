@@ -88,7 +88,10 @@ Reads the `~/loomfox` folder described in `~/loomfox/README.md`:
   in the company it was fired from with its record unchanged. Firing takes back the bot's
   folder grants (`folder-grants.json`) and sweeps the Claude Code trust nothing else stands
   behind, and takes it off project-folder entries (one that stood on it alone is taken back);
-  Bring back clears `trust_folders` and `trust_projects` and gives no grant or trust back (the bot asks
+  revocation fails closed: what couldn't be taken back is said and kept in the record, and
+  Bring back takes it all back again first, then clears `trust_folders` and `trust_projects` in
+  the Trash copy (checked by re-reading it) before the folder moves back; any failure leaves the
+  bot in the Trash. It gives no grant or trust back (the bot asks
   again through the Allow card; the notice says how many it had), and restores a workflow
   step only while the workflow's `updated` and the step's title, rule and assignee are as
   firing left them (the others are named in a notice). A new bot can't take a fired bot's id
