@@ -1987,12 +1987,15 @@ impl Shell {
         let composing = boxes.iter().any(|input| input.read(cx).is_composing());
         let typing = boxes.iter().find(|input| input.read(cx).is_focused(window));
         let typed = typing.is_some_and(|input| !input.read(cx).text().is_empty());
-        let elsewhere = typing.is_none() && window.focused(cx).is_some_and(|focus| focus != self.root_focus && focus != self.tp.focus);
+        // The page, or its text clicked to select, has the keys: still the chat's.
+        let elsewhere = typing.is_none() && window.focused(cx).is_some_and(|focus| focus != self.root_focus && focus != self.tp.focus && !self.ch.select.owns(&focus));
         let open = self.overlay_open(cx) || self.chat_menu_open();
         let live: Vec<PathBuf> = {
             let shown = self.co.esc_stops.borrow();
             let runs = self.current_company().map(|company| company.home.runs.as_slice()).unwrap_or_default();
             let mut live: Vec<PathBuf> = shown.iter().filter(|file| runs.iter().any(|run| run.file == **file)).cloned().collect();
+            // A bot reading a thread shows its Stop in the stream and the thread: stopped once.
+            live.sort();
             live.dedup();
             live
         };
@@ -2000,7 +2003,9 @@ impl Shell {
         match esc_chat(open, composing, elsewhere, typed, !live.is_empty() || dm) {
             EscChat::Pass => false,
             EscChat::Leave => {
-                window.focus(&self.root_focus, cx);
+                // The page keeps the keys (a task page's own keys work on).
+                let page = if self.co.page == Page::Task { self.tp.focus.clone() } else { self.root_focus.clone() };
+                window.focus(&page, cx);
                 cx.notify();
                 true
             },
@@ -3169,6 +3174,22 @@ mod esc_stop_tests {
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();
         assert_eq!(stopped(&shell, cx), [file], "the second Esc stops");
+    }
+
+    /// Text clicked to select it in the chat keeps Esc the chat's.
+    #[gpui::test]
+    fn esc_stops_after_a_click_on_the_chats_text(cx: &mut TestAppContext) {
+        let (_dir, root, file) = root();
+        let company = root.join("globes/demo/companies/opn");
+        loomfox_core::workflow_chat::say(&company, "reed", "Morning, Reed: how is the signup page?", &[]).unwrap();
+        let (shell, cx) = open(cx, root);
+        let text = cx.debug_bounds("dm-turn-0").expect("your message");
+        cx.simulate_click(text.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert!(shell.update_in(cx, |shell, window, cx| window.focused(cx).is_some_and(|focus| shell.ch.select.owns(&focus))), "the text has the keys");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert_eq!(stopped(&shell, cx), [file]);
     }
 
     #[gpui::test]
