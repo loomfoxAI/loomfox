@@ -3826,7 +3826,7 @@ checksum = "b3bd0dd2cd90571056fdb71f6275fada10131182f84899f4b2a916e565d81d86"
 
 [[package]]
 name = "loomfox"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "assert_cmd",
  "clap",
@@ -3842,7 +3842,7 @@ dependencies = [
 
 [[package]]
 name = "loomfox-agents"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "loomfox-core",
  "serde",
@@ -3852,7 +3852,7 @@ dependencies = [
 
 [[package]]
 name = "loomfox-app"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "async-channel",
  "block2 0.6.2",
@@ -3892,7 +3892,7 @@ dependencies = [
 
 [[package]]
 name = "loomfox-core"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "chrono",
  "getrandom 0.3.4",
@@ -3911,7 +3911,7 @@ dependencies = [
 
 [[package]]
 name = "loomfox-host"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "libc",
  "loomfox-agents",
@@ -3925,7 +3925,7 @@ dependencies = [
 
 [[package]]
 name = "loomfox-term"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "alacritty_terminal",
  "async-channel",
