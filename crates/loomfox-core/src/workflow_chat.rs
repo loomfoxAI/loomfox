@@ -58,6 +58,10 @@ pub struct Turn {
     /// What the answer's action block came to ([`crate::chat_actions`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acted: Option<crate::chat_actions::Acted>,
+    /// The bot's run that sent it, when it worked with its tools and replied with
+    /// `loomfox dm reply` ([`reply_from_run`]); its action block is read by the app.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<u32>,
 }
 
 /// Which agent and model wrote an answer, as a [`Turn`] keeps them.
@@ -76,6 +80,28 @@ impl Turn {
 /// The folder of your conversation with `fox`.
 pub fn dir(company: &Path, fox: &str) -> PathBuf {
     company.join("direct").join(fox)
+}
+
+/// Bot `fox`'s DM folder as the place its run works in when you message it: like a channel's
+/// own folder (no id, no repository).
+pub fn folder(company: &Path, fox: &str) -> crate::Project {
+    crate::Project {
+        id: String::new(),
+        name: format!("direct · {fox}"),
+        kind: crate::project::ProjectKind::Folder,
+        lead: None,
+        path: dir(company, fox),
+        external: None,
+        hidden: true,
+        removed: false,
+        icon: None,
+        editor: None,
+    }
+}
+
+/// Every bot's DM folder in `company`, for the runs kept there.
+pub fn folders(company: &Path) -> Vec<crate::Project> {
+    crate::list_dir(&company.join("direct")).into_iter().filter(|entry| entry.is_dir).map(|entry| folder(company, &entry.name)).collect()
 }
 
 /// Where files sent in the conversation are kept.
@@ -422,6 +448,41 @@ pub fn reads_like_a_workflow(text: &str) -> bool {
     })
 }
 
+/// What a bot's run is told when you message it directly: the conversation, to do the work
+/// itself with its own tools, and to send the result back with `loomfox dm reply`. `actions`
+/// is what it may do from the chat ([`crate::chat_actions::section`]), per role.
+pub fn work_prompt(company: &str, name: &str, turns: &[Turn], actions: &str) -> String {
+    let skip = turns.len().saturating_sub(PROMPT_TURNS);
+    let mut talk: Vec<String> = Vec::new();
+    if skip > 0 {
+        talk.push(format!("(Earlier, {skip} messages left out.)"));
+    }
+    talk.extend(turns.iter().skip(skip).map(|turn| format!("{}: {}", if turn.yours() { "User" } else { name }, said(turn))));
+    format!(
+        "You are {name}, a bot in the company {company}, in a direct conversation with the user (who runs the company).\n\n\
+         {actions}\n\n\
+         Use your tools: look things up, read and change files, run what you need. Code changes in a code project go on \
+         a branch or worktree, never straight onto main.\n\n\
+         The conversation:\n<conversation>\n{}\n</conversation>\n\n\
+         When you are done, send your reply to the user's last message once, briefly, with the block at its end if you act:\n\
+         loomfox dm reply --body \"…\"\n\
+         (or --body-file for a long one). The user sees only what you send that way.",
+        talk.join("\n"),
+    )
+}
+
+/// Writes down the reply bot `fox`'s run `run` sent (`loomfox dm reply`): as written, block
+/// and all, never acted on here. The app reads the block, against your message it kept.
+pub fn reply_from_run(company: &Path, fox: &str, run: u32, text: &str) -> Result<Turn, String> {
+    let text: String = text.trim().chars().take(MAX_MESSAGE).collect();
+    if text.is_empty() {
+        return Err("The reply is empty.".into());
+    }
+    let turn = Turn { ts: crate::time::now(), by: fox.to_string(), text, run: Some(run), ..Turn::default() };
+    append(company, fox, &turn)?;
+    Ok(turn)
+}
+
 /// What a bot (not the lead drafting a workflow) is asked after each of your messages: the
 /// conversation, and to answer the last one in plain text. Who it is comes in the system prompt;
 /// `actions` is what it may do from the chat ([`crate::chat_actions::section`]).
@@ -492,6 +553,7 @@ pub fn answer(company: &Path, fox: &str, reply: &Reply, by: Option<&WrittenBy>, 
         agent: by.map(|by| by.agent.clone()),
         model: by.map(|by| by.model.clone()),
         acted: crate::chat_actions::act(company, fox, reply.actions.as_deref(), asked),
+        run: None,
     };
     append(company, fox, &turn)?;
     Ok(turn)
@@ -690,6 +752,23 @@ mod tests {
     }
 
     /// The lead is told that a one-off ask is a task, and to draft only what repeats.
+    /// A direct message runs the bot with its tools: the prompt says so, says how to reply,
+    /// and never says it has no tools.
+    #[test]
+    fn a_direct_message_is_worked_on_with_tools_and_replied_to() {
+        let tmp = tempfile::tempdir().unwrap();
+        let company = tmp.path();
+        say(company, "mira", "Find out why the login fails", &[]).unwrap();
+        let prompt = work_prompt("Kitsune Studio", "Mira", &turns(company, "mira"), "ACTIONS-SECTION");
+        assert!(prompt.contains("User: Find out why the login fails") && prompt.contains("ACTIONS-SECTION"), "{prompt}");
+        assert!(prompt.contains("loomfox dm reply --body") && prompt.contains("Use your tools") && prompt.contains("never straight onto main"), "{prompt}");
+        assert!(!prompt.contains("no tools") && !prompt.contains("don't run commands"), "{prompt}");
+        let turn = reply_from_run(company, "mira", 7, " The session cookie expires early. ").unwrap();
+        assert_eq!((turn.by.as_str(), turn.text.as_str(), turn.run, turn.acted.as_ref()), ("mira", "The session cookie expires early.", Some(7), None));
+        assert_eq!(turns(company, "mira").last(), Some(&turn));
+        assert!(reply_from_run(company, "mira", 7, "  ").is_err());
+    }
+
     #[test]
     fn the_lead_is_told_one_off_work_is_a_task() {
         let text = prompt(&offer(), "Reed", &[], None, "ACTIONS-SECTION");

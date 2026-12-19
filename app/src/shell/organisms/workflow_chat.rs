@@ -168,6 +168,10 @@ pub(in crate::shell) fn asks_for_a_workflow(company: &CompanyView, post: &loomfo
     post.by == loomfox_core::fox::GOD && post.mentions.contains(&lead.id) && workflow_chat::reads_like_a_workflow(&post.text)
 }
 
+/// How long a DM waits for the bot's run to reply, and how often it looks.
+const DM_WAIT_SECS: u64 = 60 * 60;
+const DM_POLL_MS: u64 = 700;
+
 impl Shell {
     /// Loads the conversation with `fox` (when it isn't the one shown).
     pub(in crate::shell) fn direct_load(&mut self, fox: &str) {
@@ -188,6 +192,10 @@ impl Shell {
         self.direct.draft = workflow_chat::draft(&path, fox);
         self.direct.drafting = workflow_chat::drafting(&path, fox);
         self.direct.ledger = crate::shell::organisms::chat_actions::Place::dm(path.clone(), fox).ledger();
+        // A run's reply carries what the app made of its block, kept in the ledger.
+        for turn in self.direct.turns.iter_mut().filter(|turn| turn.run.is_some() && turn.acted.is_none()) {
+            turn.acted = self.direct.ledger.acted.get(&turn.ts).cloned();
+        }
         self.direct.fox = fox.to_string();
         self.direct.company = path;
     }
@@ -480,29 +488,17 @@ impl Shell {
         let Some(company) = self.current_company() else { return };
         let (path, name) = (company.path.clone(), company.name.clone());
         let fox = self.direct.fox.clone();
-        let mut refused = None;
-        let mut written = None;
-        let started = company
-            .profile(&fox)
-            .ok_or_else(|| t!("dm.not_here").to_string())
-            .and_then(|worker| self.dm_writer(&path, worker))
-            .and_then(|(writer, by)| {
-                written = Some(by);
-                let (turns, reading, line) = Self::dm_files(&path, &fox, &self.direct.turns, &writer.who);
-                refused = line;
-                let actions = loomfox_core::chat_actions::section_for(&path, &fox);
-                let prompt = workflow_chat::chat_prompt(&name, &writer.who, &turns, &actions);
-                Self::ask_as_reading(writer, prompt, reading, cx)
-            });
-        let (who, task) = match started {
-            Ok(started) => started,
-            Err(error) => {
-                self.direct.error = Some(error);
-                cx.notify();
-                return;
-            },
+        let Some(who) = company.profile(&fox).map(|bot| bot.name.clone()) else {
+            self.direct.error = Some(t!("dm.not_here").to_string());
+            cx.notify();
+            return;
         };
-        // Your message the answer is to: its actions are checked against it ("start it").
+        // The bot works with its own tools, in its own run: the same gates (paused, budget,
+        // hired, folder trust) and launch as a channel wake.
+        let actions = loomfox_core::chat_actions::section_for(&path, &fox);
+        let prompt = workflow_chat::work_prompt(&name, &who, &self.direct.turns, &actions);
+        // Your message the answer is to, kept here: its actions are checked against it ("start
+        // it"), never against what a run could write into the conversation.
         let asked = workflow_chat::last_asked(&self.direct.turns);
         self.direct.run += 1;
         let run = self.direct.run;
@@ -510,19 +506,52 @@ impl Shell {
         crate::platform::play_sent_sound();
         self.direct.busy_since = Some(loomfox_core::time::now_secs());
         self.tick_while_live(cx);
-        self.direct.error = refused;
+        self.direct.error = None;
         cx.notify();
+        let (launch_path, launch_fox) = (path.clone(), fox.clone());
+        let job = cx.background_executor().spawn(async move {
+            let open = loomfox_core::Company::open(&launch_path).ok_or_else(|| t!("chat.gone").into_owned())?;
+            let host = crate::host::shared().ok_or_else(|| t!("co.no_host").into_owned())?;
+            let globe = loomfox_core::worker::globe_of(&open.path).unwrap_or_default();
+            let claude_json = loomfox_core::folder_trust::user_claude_json().unwrap_or_default();
+            let spec = crate::host::summon::agent_for(&globe, &open, &launch_fox)?;
+            let n = crate::host::summon::dm_wake(&host, &open, &launch_fox, prompt, spec, &claude_json)?;
+            // Its reply comes with `loomfox dm reply`, marked with this run; or the run ends
+            // without one.
+            let since = loomfox_core::time::now_secs();
+            loop {
+                if let Some(turn) = workflow_chat::turns(&launch_path, &launch_fox).into_iter().rev().find(|turn| turn.run == Some(n)) {
+                    return Ok(turn);
+                }
+                let ended = loomfox_core::dispatch::get(&open, n).is_none_or(|run| run.ended.is_some());
+                if ended || loomfox_core::time::now_secs().saturating_sub(since) > DM_WAIT_SECS {
+                    // A reply sent just before it ended.
+                    return workflow_chat::turns(&launch_path, &launch_fox)
+                        .into_iter()
+                        .rev()
+                        .find(|turn| turn.run == Some(n))
+                        .ok_or_else(|| t!("dm.no_reply").into_owned());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(DM_POLL_MS));
+            }
+        });
         cx.spawn_in(window, async move |this, cx| {
-            let reply = task.await;
+            let reply = job.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                // You moved to another company while it answered: the answer is kept in its own
-                // company and its tasks made there (data only: nothing starts, nothing opens).
+                let place = crate::shell::organisms::chat_actions::Place::dm(path.clone(), &fox);
+                // The app acts on the reply's block, against your message as kept above.
+                let acted = reply.as_ref().ok().and_then(|turn| {
+                    let acted = loomfox_core::chat_actions::act(&path, &fox, loomfox_core::chat_actions::split(&turn.text).1.as_deref(), &asked)?;
+                    if let Some(dir) = place.ledger_dir() {
+                        let _ = loomfox_core::chat_actions::record_acted(&dir, &turn.ts, &acted);
+                    }
+                    Some(acted)
+                });
+                // You moved to another company while it worked: its tasks are made there only.
                 if this.direct.left == Some(run) {
                     this.direct.left = None;
-                    let place = crate::shell::organisms::chat_actions::Place::dm(path.clone(), &fox);
-                    let kept = reply.ok().and_then(|reply| workflow_chat::answer_text(&path, &fox, &reply, written.as_ref(), &asked).ok());
-                    if let Some(acted) = kept.and_then(|turn| turn.acted) {
-                        this.chat_elsewhere(&place, &acted, cx);
+                    if let Some(acted) = &acted {
+                        this.chat_elsewhere(&place, acted, cx);
                     }
                     return;
                 }
@@ -530,14 +559,12 @@ impl Shell {
                     return;
                 }
                 this.direct.busy = None;
-                let read = reply
-                    .map_err(|error| error.lines().next().unwrap_or_default().chars().take(160).collect::<String>())
-                    .and_then(|reply| workflow_chat::answer_text(&path, &fox, &reply, written.as_ref(), &asked));
-                match read {
-                    Ok(turn) => {
-                        let acted = turn.acted.clone();
+                match reply {
+                    Ok(mut turn) => {
+                        turn.acted = acted.clone();
+                        this.direct.ledger = place.ledger();
                         this.direct.turns.push(turn);
-                        this.chat_after_answer(crate::shell::organisms::chat_actions::Place::dm(path.clone(), &fox), acted.as_ref(), window, cx);
+                        this.chat_after_answer(place, acted.as_ref(), window, cx);
                     },
                     Err(why) => this.direct.error = Some(dm_error(&who, &why)),
                 }
