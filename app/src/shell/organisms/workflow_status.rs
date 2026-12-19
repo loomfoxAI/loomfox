@@ -33,6 +33,8 @@ use crate::ui::switch::Switch;
 const NAME_W: f32 = 172.0;
 const STATUS_W: f32 = 112.0;
 const PROGRESS_W: f32 = 92.0;
+/// The ⋯ at the end of a row.
+const MENU_W: f32 = 28.0;
 
 /// Seconds since the Unix epoch of an RFC 3339 stamp.
 /// How many past runs a workflow's page lists before All.
@@ -252,6 +254,16 @@ pub(in crate::shell) fn delete_workflow(company: &std::path::Path, id: &str, run
     loomfox_core::workflow::delete(company, id, trash)
 }
 
+/// After workflow `deleted` is gone: the status panel lets go of it, and whether it was the one
+/// open on its own page (`open`), which then closes. Deleting another, from a row of the list,
+/// leaves the open workflow alone.
+pub(in crate::shell) fn after_delete(status: &mut Option<String>, open: &str, deleted: &str) -> bool {
+    if status.as_deref() == Some(deleted) {
+        *status = None;
+    }
+    open == deleted
+}
+
 /// The workflow the run panel shows until you pick one: the one whose latest run needs you
 /// most (asks you, then failed or cut off, then working), else the first.
 fn most_urgent(company: &CompanyView) -> Option<&Workflow> {
@@ -359,7 +371,7 @@ impl Shell {
                         .size(ButtonSize::Sm)
                         .rounded_full()
                         .leading(crate::shell::molecules::foxes::fox_badge(&name, portrait.as_ref(), 16.0))
-                        .on_click(cx.listener(move |this, _, _, cx| this.open_direct(id.clone(), cx))),
+                        .on_click(cx.listener(move |this, _, _, cx| this.open_direct_drafting(id.clone(), cx))),
                 )
             });
             let empty = probed(
@@ -407,9 +419,13 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .child(self.wf_header(summary, theme, cx))
+                    .children(self.wf.error.clone().map(|error| {
+                        probed("wf-list-error", div().px(px(22.0)).pt_2().text_sm().text_color(theme.destructive).child(error))
+                    }))
                     .child(div().id("workflows-scroll").flex_1().min_h_0().overflow_y_scroll().child(table)),
             )
             .children(open.map(|open| self.wf_run_panel(company, open, theme, window, cx)))
+            .child(self.wf_delete_dialog(company, theme, cx))
             .into_any_element()
     }
 
@@ -452,7 +468,8 @@ impl Shell {
             .child(div().w(px(NAME_W)).flex_none().child(t!("wf.col_workflow").to_string()))
             .child(div().flex_1().min_w_0().child(t!("wf.col_steps").to_string()))
             .child(div().w(px(STATUS_W)).flex_none().child(t!("wf.col_status").to_string()))
-            .child(div().w(px(PROGRESS_W)).flex_none().child(t!("wf.col_progress").to_string()));
+            .child(div().w(px(PROGRESS_W)).flex_none().child(t!("wf.col_progress").to_string()))
+            .child(div().w(px(MENU_W)).flex_none());
         let mut rows: Vec<AnyElement> = vec![head.into_any_element()];
         let last = company.workflows.len().saturating_sub(1);
         for (ix, item) in company.workflows.iter().enumerate() {
@@ -507,6 +524,7 @@ impl Shell {
                     .child(div().flex_1().min_w_0().overflow_hidden().child(self.wf_pips(company, item, run, &cells, ix, theme, cx)))
                     .child(div().w(px(STATUS_W)).flex_none().flex().child(status))
                     .child(div().w(px(PROGRESS_W)).flex_none().text_size(px(12.5)).text_color(theme.muted_foreground).truncate().child(progress))
+                    .child(div().w(px(MENU_W)).flex_none().flex().justify_end().child(self.wf_row_menu(ix, &item.id, cx)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.wf.status = Some(id.clone());
                         cx.notify();
@@ -917,9 +935,10 @@ impl Shell {
         }
     }
 
-    /// A saved workflow's header actions while it is read: On, Edit steps, Run now.
+    /// A saved workflow's header actions while it is read: On, Edit steps, Run now, Delete.
     pub(in crate::shell) fn wf_view_actions(&self, cx: &mut Context<Self>) -> AnyElement {
         let id = self.wf.draft.id.clone();
+        let delete_id = id.clone();
         div()
             .flex()
             .items_center()
@@ -944,35 +963,60 @@ impl Shell {
                 "wf-run-now",
                 Button::new("wf-run-now", t!("wf.run_now").to_string()).size(ButtonSize::Sm).rounded_full().on_click(cx.listener(|this, _, window, cx| this.wf_run_now(window, cx))),
             ))
-            .child(self.wf_more_menu(cx))
+            .child(probed(
+                "wf-delete-open",
+                // Nova's destructive is the quiet one: red text on a faint red tint.
+                Button::new("wf-delete-open", t!("wf.delete").to_string())
+                    .variant(ButtonVariant::Destructive)
+                    .size(ButtonSize::Sm)
+                    .rounded_full()
+                    .on_click(cx.listener(move |this, _, _, cx| this.wf_ask_delete(delete_id.clone(), cx))),
+            ))
             .into_any_element()
     }
 
-    /// ⋯ on a saved workflow: Delete (with a confirm).
-    fn wf_more_menu(&self, cx: &mut Context<Self>) -> AnyElement {
-        let trigger = Button::new("wf-more", "⋯").variant(ButtonVariant::Outline).size(ButtonSize::Sm).rounded_full();
-        DropdownMenu::new("wf-more-menu", self.wf.menu == Some("wf-more"))
-            .side(Side::Bottom)
-            .align(Align::End)
-            .width(px(200.0))
-            .trigger(probed("wf-more", trigger))
-            .on_open_change(cx.listener(|this, open: &bool, _, cx| {
-                this.wf.menu = open.then_some("wf-more");
-                cx.notify();
-            }))
-            .item(MenuItem::new(t!("wf.delete_menu").to_string()).destructive(true).on_select(cx.listener(|this, _, _, cx| {
-                this.wf.menu = None;
-                this.wf.delete = true;
-                this.wf.error = None;
-                cx.notify();
-            })))
+    /// Opens Delete's confirm for workflow `id`.
+    fn wf_ask_delete(&mut self, id: String, cx: &mut Context<Self>) {
+        self.wf.menu = None;
+        self.wf.row_menu = None;
+        self.wf.delete = Some(id);
+        self.wf.error = None;
+        cx.notify();
+    }
+
+    /// ⋯ at the end of a status table row: Delete workflow… (with the same confirm).
+    fn wf_row_menu(&self, ix: usize, id: &str, cx: &mut Context<Self>) -> AnyElement {
+        let open = self.wf.row_menu.as_deref() == Some(id);
+        let trigger = Button::new(("wf-row-more", ix), "⋯").variant(ButtonVariant::Ghost).size(ButtonSize::Xs).rounded_full();
+        let (toggle, delete) = (id.to_string(), id.to_string());
+        div()
+            .id(("wf-row-more-box", ix))
+            // A click on the menu never selects the row under it.
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(
+                DropdownMenu::new(("wf-row-menu", ix), open)
+                    .side(Side::Bottom)
+                    .align(Align::End)
+                    .width(px(200.0))
+                    .trigger(probed(format!("wf-row-more-{ix}"), trigger))
+                    .on_open_change(cx.listener(move |this, open: &bool, _, cx| {
+                        this.wf.row_menu = open.then(|| toggle.clone());
+                        cx.notify();
+                    }))
+                    .item(
+                        MenuItem::new(t!("wf.delete_menu").to_string())
+                            .destructive(true)
+                            .on_select(cx.listener(move |this, _, _, cx| this.wf_ask_delete(delete.clone(), cx))),
+                    ),
+            )
             .into_any_element()
     }
 
     /// Delete's confirm: the workflow and its runs go to the Trash. Refused while a run is under
-    /// way (it would lose where its steps are).
+    /// way (it would lose where its steps are). Opened from the workflow's page or a row's ⋯.
     pub(in crate::shell) fn wf_delete_dialog(&self, company: &CompanyView, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let id = self.wf.draft.id.clone();
+        let id = self.wf.delete.clone().unwrap_or_default();
+        let name = company.workflows.iter().find(|workflow| workflow.id == id).map(|workflow| workflow.name.clone()).unwrap_or_else(|| self.wf.draft.name.clone());
         let live = live_run(company, &id);
         let line = if live {
             t!("wf.delete_under_way").to_string()
@@ -985,7 +1029,7 @@ impl Shell {
             .child(probed(
                 "wf-delete-cancel",
                 Button::new("wf-delete-cancel", t!("common.cancel").to_string()).variant(ButtonVariant::Ghost).on_click(cx.listener(|this, _, _, cx| {
-                    this.wf.delete = false;
+                    this.wf.delete = None;
                     cx.notify();
                 })),
             ))
@@ -995,12 +1039,12 @@ impl Shell {
                     Button::new("wf-delete-confirm", t!("wf.delete").to_string()).variant(ButtonVariant::Destructive).on_click(cx.listener(move |this, _, _, cx| this.wf_delete(&id, cx))),
                 ))
             });
-        Dialog::new("wf-delete", self.wf.delete)
+        Dialog::new("wf-delete", self.wf.delete.is_some())
             .width(px(420.0))
-            .title(t!("wf.delete_title", name = self.wf.draft.name).into_owned())
+            .title(t!("wf.delete_title", name = name).into_owned())
             .on_open_change(cx.listener(|this, open: &bool, _, cx| {
                 if !*open {
-                    this.wf.delete = false;
+                    this.wf.delete = None;
                     cx.notify();
                 }
             }))
@@ -1009,21 +1053,22 @@ impl Shell {
             .into_any_element()
     }
 
-    /// Moves workflow `id` to the Trash, then back to Workflows.
+    /// Moves workflow `id` to the Trash. From its own page, back to Workflows; from a row of the
+    /// list, the list stays (see [`after_delete`]).
     fn wf_delete(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.wf.delete = false;
+        self.wf.delete = None;
         let Some(company) = self.current_company() else { return };
         let runs = company.workflow_runs.get(id).map(Vec::as_slice).unwrap_or_default();
         let trash = loomfox_core::project::trash_dir();
         match delete_workflow(&company.path, id, runs, trash.as_deref()) {
             Ok(()) => {
-                if self.wf.status.as_deref() == Some(id) {
-                    self.wf.status = None;
-                }
-                self.wf.draft = Workflow::default();
+                let reading = after_delete(&mut self.wf.status, &self.wf.draft.id, id);
                 self.wf.error = None;
                 self.reload(cx);
-                self.go(Page::Workflows, cx);
+                if reading {
+                    self.wf.draft = Workflow::default();
+                    self.go(Page::Workflows, cx);
+                }
             },
             Err(error) => self.wf.error = Some(error),
         }
@@ -1312,6 +1357,34 @@ mod tests {
         delete_workflow(&company, "weekly-review", &[run(Status::Done, 0)], Some(&trash)).unwrap();
         assert!(loomfox_core::workflow::list(&company).is_empty());
         assert!(trash.join("workflow-weekly-review/workflow.toml").is_file());
+    }
+
+    /// A row's ⋯ › Delete removes that workflow only: the one open on its page stays open, and
+    /// the status panel lets go of the deleted one.
+    #[test]
+    fn deleting_from_a_row_leaves_the_open_workflow_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let company = dir.path().join("kitsune");
+        let trash = dir.path().join("Trash");
+        for id in ["weekly-review", "nightly-backup"] {
+            let workflow = Workflow { id: id.into(), name: id.into(), steps: vec![Step { title: "Approve".into(), rule: String::new(), who: Who::You }], ..Workflow::default() };
+            let folder = workflow.dir(&company);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("workflow.toml"), loomfox_core::workflow::to_toml(&workflow).unwrap()).unwrap();
+        }
+        // The row's workflow has a run under way: refused, as on its page.
+        assert!(delete_workflow(&company, "nightly-backup", &[run(Status::WaitingYou, 0)], Some(&trash)).is_err());
+        delete_workflow(&company, "nightly-backup", &[run(Status::Failed, 0)], Some(&trash)).unwrap();
+        let left: Vec<String> = loomfox_core::workflow::list(&company).into_iter().map(|workflow| workflow.id).collect();
+        assert_eq!(left, ["weekly-review"]);
+
+        let mut status = Some("nightly-backup".to_string());
+        assert!(!after_delete(&mut status, "weekly-review", "nightly-backup"), "the open workflow stays open");
+        assert_eq!(status, None);
+        let mut status = Some("weekly-review".to_string());
+        assert!(!after_delete(&mut status, "", "nightly-backup"), "from the list, nothing was open");
+        assert_eq!(status.as_deref(), Some("weekly-review"));
+        assert!(after_delete(&mut None, "weekly-review", "weekly-review"), "its own page closes");
     }
 
     #[test]
