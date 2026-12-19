@@ -1,0 +1,14 @@
+{
+  "name": "loomfox-bench-echo-flood",
+  "private": true,
+  "description": "Typing echo under an eight-program flood through node-pty and @xterm/headless on one Node thread. See ../README.md.",
+  "license": "MIT OR Apache-2.0",
+  "main": "echo-flood.js",
+  "scripts": {
+    "postinstall": "chmod +x node_modules/node-pty/prebuilds/darwin-*/spawn-helper 2>/dev/null || true"
+  },
+  "dependencies": {
+    "@xterm/headless": "6.1.0-beta.338",
+    "node-pty": "1.1.0"
+  }
+}
