@@ -232,8 +232,8 @@ impl TextInput {
         self.style
     }
 
-    /// Text larger or smaller than the default 14px, such as a big amount field. Pair with
-    /// `bare()`: the framed field keeps its 32px height.
+    /// Text larger or smaller than the default 14px, such as a big amount field. The line, and
+    /// the framed field around it, grow to fit larger text.
     pub fn font_size(mut self, size: Pixels) -> Self {
         self.font_size = Some(size);
         self
@@ -965,17 +965,22 @@ impl Render for TextInput {
         let foreground = theme.foreground;
         let (height, pad_x) = if new_york { (px(36.), px(12.)) } else { (px(32.), px(10.)) };
         let chrome = !self.bare;
+        // new-york's and rhea's `text-base md:text-sm`: 16px text in windows narrower than 768px.
+        let narrow = (new_york || rhea) && window.viewport_size().width < px(768.);
+        let font_size = self.font_size.unwrap_or(px(if narrow { 16. } else { 14. }));
+        // The text is clipped to its line, so a line shorter than the font cuts off the tails of
+        // g, p and y. 14px text has shadcn's 20px line; larger text keeps that proportion.
+        let line_height = (font_size * 1.4).round().max(px(20.));
+        // The border and 4px above and below the text, with 2px to spare.
+        let height = height.max(line_height + px(12.));
 
         div()
             .key_context("TextInput")
             .track_focus(&self.focus_handle)
             .relative()
             .w_full()
-            .text_sm()
-            .line_height(px(20.))
-            // new-york's and rhea's `text-base md:text-sm`: 16px text in windows narrower than 768px.
-            .when((new_york || rhea) && window.viewport_size().width < px(768.), |this| this.text_size(px(16.)))
-            .when_some(self.font_size, |this, size| this.text_size(size))
+            .text_size(font_size)
+            .line_height(line_height)
             .text_color(foreground)
             // `textarea`: `min-h-16`, 8px above and below the text.
             .when(self.multi_line, |this| {
@@ -1464,5 +1469,36 @@ mod tests {
         // Korean IME composing: Return commits the syllable, never sends.
         assert!(!sends_message(&key("enter"), true));
         assert!(!sends_message(&key("cmd-enter"), true));
+    }
+
+    /// The text is clipped to its line, so the line has to be taller than the font's g and y.
+    #[gpui::test]
+    fn the_field_grows_to_fit_its_font_size(cx: &mut gpui::TestAppContext) {
+        use super::*;
+
+        struct Fields(Vec<(&'static str, gpui::Entity<TextInput>)>);
+        impl Render for Fields {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().children(
+                    self.0.iter().map(|(name, input)| div().debug_selector(|| name.to_string()).child(input.clone())),
+                )
+            }
+        }
+
+        cx.update(|cx| cx.set_global(crate::theme::Theme::light()));
+        let (_, cx) = cx.add_window_view(|_, cx| {
+            Fields(vec![
+                ("framed-14", cx.new(TextInput::new)),
+                ("framed-20", cx.new(|cx| TextInput::new(cx).font_size(px(20.0)))),
+                ("bare-24", cx.new(|cx| TextInput::new(cx).font_size(px(24.0)).bare())),
+            ])
+        });
+        cx.run_until_parked();
+        let mut height = |name: &'static str| f32::from(cx.debug_bounds(name).unwrap().size.height);
+
+        assert_eq!(height("framed-14"), 32.0);
+        // Text needs about 1.3 times its size; a frame adds 4px of padding and 1px of border each side.
+        assert!(height("framed-20") >= 20.0 * 1.3 + 10.0);
+        assert!(height("bare-24") >= 24.0 * 1.3);
     }
 }
