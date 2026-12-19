@@ -2081,9 +2081,32 @@ mod tests {
         // A question of its own is an item; waiting on its command request is not a second one.
         company.home.runs = vec![run("Which port?".into())];
         assert_eq!(crate::shell::templates::companies::needs(&company, NOW * 2).len(), before + 1);
+        // Its detail alone proves nothing (the session file is the bot's): with no pending request
+        // of that bot from that session, it stays a question.
         company.home.runs = vec![run(loomfox_core::approval::command::waiting_detail("date -u"))];
+        assert_eq!(crate::shell::templates::companies::needs(&company, NOW * 2).len(), before + 1);
+        let model = company.home.approvals.iter().find(|item| item.waiting(NOW * 2)).unwrap().clone();
+        let request = |session: &str| loomfox_core::approval::Approval {
+            n: 900,
+            kind: loomfox_core::approval::Kind::Access,
+            status: loomfox_core::approval::Status::Pending,
+            requested_by: "theo".into(),
+            access: Some(loomfox_core::approval::AccessRequest {
+                kind: loomfox_core::approval::AccessKind::Command,
+                fox: "theo".into(),
+                target: "date -u".into(),
+                session: Some(session.into()),
+                ..Default::default()
+            }),
+            ..model.clone()
+        };
+        company.home.approvals.push(request("/nowhere/other.jsonl"));
+        assert_eq!(crate::shell::templates::companies::needs(&company, NOW * 2).len(), before + 2, "another session's request: still a question");
+        company.home.approvals.pop();
+        company.home.approvals.push(request("/nowhere/s1.jsonl"));
         let needs = crate::shell::templates::companies::needs(&company, NOW * 2);
-        assert_eq!(needs.len(), before, "the request is the item, not its session too");
+        assert_eq!(needs.len(), before + 1, "the request is the item, not its session too");
+        assert!(!needs.iter().any(|need| matches!(need, Need::Question(_))));
     }
 
     #[test]

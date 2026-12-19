@@ -336,9 +336,15 @@ pub fn run(args: &[String], stdin: impl Read) -> Result<HookOutput, String> {
                 let what = loomfox_core::approval::command::target_of(tool, input);
                 let waiting = SessionEvent::Status { status, detail: Some(loomfox_core::approval::command::waiting_detail(&what)) };
                 session::append(Path::new(&session), waiting).map_err(|error| format!("{session}: {error}"))?;
-                if let Some(print) = bridge_permission(Path::new(&session), &payload, PERMISSION_WAIT, Duration::from_millis(500)) {
-                    let _ = session::append(Path::new(&session), SessionEvent::Status { status: SessionStatus::Working, detail: Some("Answered in Needs you".into()) });
-                    output.print = Some(print);
+                match bridge_permission(Path::new(&session), &payload, PERMISSION_WAIT, Duration::from_millis(500)) {
+                    Some(print) => {
+                        let _ = session::append(Path::new(&session), SessionEvent::Status { status: SessionStatus::Working, detail: Some("Answered in Needs you".into()) });
+                        output.print = Some(print);
+                    },
+                    // Nothing filed or answered: the agent asks in its terminal, as itself.
+                    None => {
+                        let _ = session::append(Path::new(&session), asked);
+                    },
                 }
                 return Ok(output);
             }

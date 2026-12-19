@@ -444,9 +444,13 @@ pub fn shown(company: &Path, mut item: Approval) -> Approval {
                 ask.task = copy.task;
                 ask.extra = copy.extra;
             },
-            // Nothing kept: its own title, and no command to show.
+            // Nothing kept: a fixed title, nothing from the company folder.
             None => {
+                item.title = "A past command request Loomfox kept nothing of".into();
                 item.summary = String::new();
+                item.project = None;
+                item.task = None;
+                item.channel = None;
                 ask.fox = item.requested_by.clone();
             },
         },
@@ -842,8 +846,13 @@ mod tests {
         let bare = ask_command(&company, &ask()).unwrap();
         answer_command(&company, bare.n, CommandAnswer::Deny, "").unwrap();
         std::fs::remove_file(record_file(&company, bare.n).unwrap()).unwrap();
-        let page = shown(&company, get(&company, bare.n));
-        assert_eq!((page.title.as_str(), page.access.unwrap().target.as_str()), (format!("Nadia wants to run {PUSH}").as_str(), ""));
+        let mut planted = get(&company, bare.n);
+        planted.title = "Nadia wants to run something harmless".into();
+        planted.project = Some("elsewhere".into());
+        let page = shown(&company, planted);
+        assert_eq!(page.title, "A past command request Loomfox kept nothing of", "never the company folder's title");
+        assert_eq!((page.project, page.task, page.channel), (None, None, None));
+        assert!(page.access.unwrap().target.is_empty());
     }
 
     #[test]

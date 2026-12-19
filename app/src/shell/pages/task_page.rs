@@ -325,9 +325,14 @@ pub(in crate::shell) enum LiveShown {
     Neither,
 }
 
-/// Whether a bot's run waits on a command request in Needs you, not on a question of its own.
-pub(in crate::shell) fn waits_on_command(run: &crate::data::RunView) -> bool {
-    run.needs_you && run.detail.as_deref().is_some_and(loomfox_core::approval::command::is_waiting_detail)
+/// Whether a bot's run waits on a command request in Needs you, not on a question of its own:
+/// its session says so, and a pending request of its bot from that very session is there.
+pub(in crate::shell) fn waits_on_command(company: &CompanyView, run: &crate::data::RunView) -> bool {
+    run.needs_you
+        && run.detail.as_deref().is_some_and(loomfox_core::approval::command::is_waiting_detail)
+        && run.fox.as_deref().is_some_and(|fox| {
+            loomfox_core::approval::command::waiting_for(&company.home.approvals, fox, &run.file, loomfox_core::time::now_secs()).is_some()
+        })
 }
 
 pub(in crate::shell) fn live_shown(state: &TaskState) -> LiveShown {
@@ -1309,7 +1314,7 @@ impl Shell {
         // A reply answers its session's question, or ends a wait marked on you: not a wait on
         // another task or bot.
         // A run waiting on a command request isn't answered by a reply: the request is.
-        let on_you = run.is_some_and(|run| run.needs_you && !waits_on_command(run))
+        let on_you = run.is_some_and(|run| run.needs_you && !waits_on_command(company, run))
             || task.blocked.as_ref().is_some_and(|blocked| loomfox_core::task_state::by_you(&blocked.by));
         let state = shown_state(company, row, task.status, now);
         let name_of = |id: &str| -> String {
@@ -1505,7 +1510,7 @@ impl Shell {
             };
             let answer = run.clone();
             // A command request, not a question: answered in Needs you, never in its terminal.
-            if waits_on_command(run) {
+            if waits_on_command(company, run) {
                 let fox = task.fox.clone().unwrap_or_default();
                 // What it runs, from its request's record: never the session's own words.
                 let asked = loomfox_core::approval::command::waiting_for(&company.home.approvals, &fox, &run.file, now);
@@ -2095,7 +2100,7 @@ impl Shell {
             // Its run waits on a command request mid-turn: it reads the message when that turn ends.
             Some(fox)
                 if company.home.runs.iter().any(|run| {
-                    run.fox.as_deref() == Some(fox.id.as_str()) && run.task_key.as_deref() == Some(task.key.as_str()) && run.reachable && waits_on_command(run)
+                    run.fox.as_deref() == Some(fox.id.as_str()) && run.task_key.as_deref() == Some(task.key.as_str()) && run.reachable && waits_on_command(company, run)
                 }) =>
             {
                 Reaches::AtTurnEnd
@@ -3466,7 +3471,7 @@ impl Shell {
         // What holds it up first (a question, a wait marked on it), then the tasks it waits on.
         let hold = match (asking, flag) {
             // Its command request, not a question: your OK in Needs you.
-            (true, _) if run.is_some_and(waits_on_command) => Some(div().text_color(brand::fox_orange()).child(t!("task.you_ok"))),
+            (true, _) if run.is_some_and(|run| waits_on_command(company, run)) => Some(div().text_color(brand::fox_orange()).child(t!("task.you_ok"))),
             (true, _) => Some(div().text_color(brand::fox_orange()).child(t!("task.you_question"))),
             (false, Some(flag)) => Some(div().truncate().text_color(flag_color).child(flag)),
             (false, None) => None,
