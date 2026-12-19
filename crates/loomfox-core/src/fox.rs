@@ -589,7 +589,14 @@ pub fn create_fox(company: &Path, fox: &NewFox) -> Result<PathBuf, String> {
         .map(|id| crate::read_toml_str(&foxes.join(id).join("fox.toml"), "name").unwrap_or_else(|| id.clone()))
         .collect();
     let name = validate_display_name(&fox.name, &names)?;
-    let id = if fox.id.is_empty() { unique_id(&slug(&name), &existing) } else { fox.id.clone() };
+    // A fired bot's id stays taken while its record is kept, so Bring back can't meet a new bot
+    // of the same id (and hand it the fired one's grants).
+    let fired = crate::fire::fired_ids(company);
+    let taken: Vec<String> = existing.iter().chain(fired.iter()).cloned().collect();
+    let id = if fox.id.is_empty() { unique_id(&slug(&name), &taken) } else { fox.id.clone() };
+    if fired.contains(&id) {
+        return Err(format!("A fired bot had the id {id}. Bring them back from the Bots page, or choose another name."));
+    }
     validate_name(&id, &existing)?;
     let fox = &NewFox { id: id.clone(), name, ..fox.clone() };
     let write = |path: PathBuf, text: String| {

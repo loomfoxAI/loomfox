@@ -84,7 +84,14 @@ Reads the `~/loomfox` folder described in `~/loomfox/README.md`:
   folder moves to the Trash (`project::trash_dir()`, as workflows do) as `fox-{id}`; a record
   of each change is kept in `fired/fox-{id}.toml`, and `fire::bring_back` (the toast's Undo,
   and Bring back on the Bots page) moves it back and reverses each change that is still as
-  firing left it. Bring back only accepts a folder directly in the Trash named `fox-…`. The app
+  firing left it. Bring back only accepts a folder directly in the Trash named `fox-…`, and only
+  in the company it was fired from with its record unchanged. Firing takes back the bot's
+  folder grants (`folder-grants.json`) and sweeps the Claude Code trust nothing else stands
+  behind; Bring back clears `trust_folders`, gives back the grants it had (its all-channels
+  grant only when that didn't come from "every bot" taken back since), and restores a workflow
+  step only while the workflow's `updated` and the step's title, rule and assignee are as
+  firing left them (the others are named in a notice). A new bot can't take a fired bot's id
+  while its record is kept. The sheets and Undo close on a switch of company or globe. The app
   stops its sessions and refuses while a decision on one of its approvals is in flight. The
   Fire sheet opens from the bot page header, its Profile card, its Bots row ⋯ and the org chart
   ⋯ (`Shell::open_fire_sheet`, which chat actions use too); Make lead from the bot page header,

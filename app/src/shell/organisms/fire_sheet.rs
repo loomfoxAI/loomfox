@@ -27,6 +27,8 @@ const UNDO_SECS: u64 = 10;
 /// The open Fire sheet.
 #[derive(Clone, Debug, Default)]
 pub(in crate::shell) struct FireSheet {
+    /// The company it was opened in: it acts only there.
+    pub company: std::path::PathBuf,
     pub id: String,
     /// What it has, read when the sheet opened.
     pub held: Holdings,
@@ -38,6 +40,8 @@ pub(in crate::shell) struct FireSheet {
 /// The last firing, while Undo shows.
 #[derive(Clone, Debug)]
 pub(in crate::shell) struct FireUndo {
+    /// The company it was fired from (also in `fired`): Undo works only there.
+    pub company: std::path::PathBuf,
     pub fired: Fired,
     pub left: u64,
     pub generation: u64,
@@ -46,6 +50,8 @@ pub(in crate::shell) struct FireUndo {
 /// The open Make lead sheet.
 #[derive(Clone, Debug, Default)]
 pub(in crate::shell) struct LeadSheet {
+    /// The company it was opened in.
+    pub company: std::path::PathBuf,
     /// The bot picked to lead.
     pub pick: Option<String>,
     /// Also make it CEO (offered when its role isn't).
@@ -127,7 +133,7 @@ impl Shell {
             Ok(held) => {
                 let successor = default_successor(&held, suggested, &company.profiles);
                 let error = deciding(self, company, id);
-                self.co.fire = Some(FireSheet { id: id.to_string(), held, successor, error });
+                self.co.fire = Some(FireSheet { company: company.path.clone(), id: id.to_string(), held, successor, error });
             },
             Err(error) => self.co.error = Some(error),
         }
@@ -138,15 +144,20 @@ impl Shell {
     /// call this for "make Mira the lead"; the lead changes only when you press Make lead.
     /// Changing the lead fires nobody and moves nobody.
     pub(in crate::shell) fn open_make_lead(&mut self, id: Option<String>, cx: &mut Context<Self>) {
-        let pick = id.or_else(|| self.current_company().and_then(|company| company.lead(None)).map(|fox| fox.id.clone()));
-        self.co.make_lead = Some(LeadSheet { pick, make_ceo: false });
+        let Some(company) = self.current_company() else { return };
+        let pick = id.or_else(|| company.lead(None).map(|fox| fox.id.clone()));
+        self.co.make_lead = Some(LeadSheet { company: company.path.clone(), pick, make_ceo: false });
         cx.notify();
     }
 
     /// The Fire sheet's button: fires the bot, stops its sessions, and shows Undo.
     fn confirm_fire(&mut self, cx: &mut Context<Self>) {
         let Some(sheet) = self.co.fire.clone() else { return };
-        let Some(company) = self.current_company() else { return };
+        let Some(company) = self.current_company().filter(|company| company.path == sheet.company) else {
+            self.co.fire = None;
+            cx.notify();
+            return;
+        };
         if let Some(busy) = deciding(self, company, &sheet.id) {
             if let Some(open) = self.co.fire.as_mut() {
                 open.error = Some(busy);
@@ -171,7 +182,8 @@ impl Shell {
         let core = core_company(company);
         let new_lead = sheet.held.needs_new_lead().then(|| sheet.successor.clone());
         let plan = Plan { successor: sheet.successor.clone(), new_lead };
-        match loomfox_core::fire::fire(&core, &sheet.id, &plan, &trash) {
+        let claude_json = loomfox_core::folder_trust::user_claude_json().unwrap_or_default();
+        match loomfox_core::fire::fire(&core, &sheet.id, &plan, &trash, &claude_json) {
             Ok(fired) => {
                 self.co.fire = None;
                 self.co.error = None;
@@ -195,7 +207,7 @@ impl Shell {
     fn show_fire_undo(&mut self, fired: Fired, cx: &mut Context<Self>) {
         self.co.fire_undo_gen += 1;
         let generation = self.co.fire_undo_gen;
-        self.co.fire_undo = Some(FireUndo { fired, left: UNDO_SECS, generation });
+        self.co.fire_undo = Some(FireUndo { company: fired.company.clone(), fired, left: UNDO_SECS, generation });
         cx.spawn(async move |this, cx| {
             for _ in 0..UNDO_SECS {
                 cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
@@ -223,11 +235,18 @@ impl Shell {
     /// Brings a fired bot back from the Trash with what it handed on (Undo, or Bring back on
     /// the Bots page).
     pub(in crate::shell) fn bring_back(&mut self, fired: &Fired, cx: &mut Context<Self>) {
-        let Some(company) = self.current_company() else { return };
-        let core = core_company(company);
-        self.co.error = match loomfox_core::project::trash_dir() {
-            Some(trash) => loomfox_core::fire::bring_back(&core, fired, &trash).err(),
-            None => Some(t!("fire.no_trash").into_owned()),
+        // Only from the company it was fired from, and only while it is the one shown.
+        let here = self.current_company().is_some_and(|company| company.path == fired.company);
+        let core = loomfox_core::Company::open(&fired.company).filter(|_| here);
+        let claude_json = loomfox_core::folder_trust::user_claude_json().unwrap_or_default();
+        self.co.error = match (core, loomfox_core::project::trash_dir()) {
+            (None, _) => Some(t!("fire.not_here", name = fired.name).into_owned()),
+            (_, None) => Some(t!("fire.no_trash").into_owned()),
+            (Some(core), Some(trash)) => match loomfox_core::fire::bring_back(&core, fired, &trash, &claude_json) {
+                Ok(back) if back.steps_left.is_empty() => None,
+                Ok(back) => Some(t!("fire.steps_left", name = fired.name, steps = and_list(&back.steps_left)).into_owned()),
+                Err(error) => Some(error),
+            },
         };
         if self.co.fire_undo.as_ref().is_some_and(|undo| undo.fired.moved_to == fired.moved_to) {
             self.co.fire_undo = None;
@@ -236,11 +255,23 @@ impl Shell {
         cx.notify();
     }
 
+    /// Closes the Fire and Make lead sheets and drops Undo: on a switch of company or globe,
+    /// nothing opened for one company acts on another.
+    pub(in crate::shell) fn clear_fire_state(&mut self) {
+        self.co.fire = None;
+        self.co.fire_undo = None;
+        self.co.make_lead = None;
+    }
+
     /// The Make lead sheet's button.
     fn confirm_make_lead(&mut self, cx: &mut Context<Self>) {
         let Some(sheet) = self.co.make_lead.clone() else { return };
         let Some(pick) = sheet.pick else { return };
-        let Some(path) = self.current_company().map(|company| company.path.clone()) else { return };
+        let Some(path) = self.current_company().map(|company| company.path.clone()).filter(|path| *path == sheet.company) else {
+            self.co.make_lead = None;
+            cx.notify();
+            return;
+        };
         let mut result = loomfox_core::org::set_company_lead(&path, Some(&pick));
         if result.is_ok() && sheet.make_ceo {
             result = loomfox_core::fox::set_role(&path, &pick, "CEO");
@@ -263,7 +294,7 @@ impl Shell {
 
     fn fire_dialog(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let company = self.current_company();
-        let sheet = self.co.fire.as_ref();
+        let sheet = self.co.fire.as_ref().filter(|sheet| company.is_some_and(|company| company.path == sheet.company));
         let fox = sheet.and_then(|sheet| company.and_then(|company| company.profile(&sheet.id)));
         let (Some(company), Some(sheet), Some(fox)) = (company, sheet, fox) else {
             return Dialog::new("fire", false).into_any_element();
@@ -420,7 +451,9 @@ impl Shell {
     }
 
     fn make_lead_dialog(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let (Some(company), Some(sheet)) = (self.current_company(), self.co.make_lead.as_ref()) else {
+        let company = self.current_company();
+        let sheet = self.co.make_lead.as_ref().filter(|sheet| company.is_some_and(|company| company.path == sheet.company));
+        let (Some(company), Some(sheet)) = (company, sheet) else {
             return Dialog::new("make-lead", false).into_any_element();
         };
         let now = company.lead(None).map(|fox| fox.id.clone());
@@ -515,7 +548,8 @@ impl Shell {
 
     /// "Reed was fired. Work went to Mira. · Undo · 10 s", over the bottom of the page.
     pub(in crate::shell) fn fire_toast(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let Some(undo) = self.co.fire_undo.as_ref() else { return div().into_any_element() };
+        let here = self.current_company().map(|company| company.path.clone());
+        let Some(undo) = self.co.fire_undo.as_ref().filter(|undo| here.as_ref() == Some(&undo.company)) else { return div().into_any_element() };
         let fired = &undo.fired;
         let text = if fired.successor == GOD {
             t!("fire.toast_you", name = fired.name).into_owned()

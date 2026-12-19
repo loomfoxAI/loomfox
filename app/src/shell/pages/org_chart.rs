@@ -973,12 +973,14 @@ impl Shell {
                     }
                 })))
             })
-            .item(MenuItem::new(t!("bots.remove", name = name).to_string()).destructive(true).on_select(cx.listener(
-                move |this, _, window, cx| {
-                    this.co.org_menu = None;
-                    this.open_fire_sheet(&id, None, window, cx);
-                },
-            )));
+            .when(hired, |menu| {
+                menu.item(MenuItem::new(t!("bots.remove", name = name).to_string()).destructive(true).on_select(cx.listener(
+                    move |this, _, window, cx| {
+                        this.co.org_menu = None;
+                        this.open_fire_sheet(&id, None, window, cx);
+                    },
+                )))
+            });
         // The card opens the worker's page on a click; the menu keeps its clicks.
         div()
             .when(ix.is_some(), |this| this.ml_auto())
