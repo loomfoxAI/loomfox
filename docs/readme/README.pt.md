@@ -38,7 +38,7 @@
 3. **Eles trabalham em paralelo.** Cada um na sua própria worktree e terminal, com sua própria memória e skills.
 4. **Só as decisões chegam até você.** Aprovações, perguntas e merges caem em Needs you; todo o resto segue rodando.
 
-Rápido sob carga porque é Rust: 1,1 ms de eco de digitação com oito agentes inundando a saída, contra 323 ms num orquestrador em JavaScript.
+Leve porque é Rust: um sétimo da memória do Orca (101 MB contra 763 MB) e três vezes mais rápido para abrir (0,57 s contra 1,76 s), [medido no mesmo Mac](https://github.com/loomfoxAI/loomfox/tree/main/bench).
 
 Todo mundo está correndo para construir o melhor agente individual. Cada um vive no seu próprio app, com a sua própria fatura e memória, e nenhum trabalha com a sua equipe nem com os outros. Ninguém construiu o lugar onde eles trabalham juntos, nem onde quem os cria pode vendê-los.
 

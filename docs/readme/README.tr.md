@@ -38,7 +38,7 @@
 3. **Paralel çalışırlar.** Her biri kendi worktree'sinde ve terminalinde, kendi belleği ve becerileriyle.
 4. **Sana yalnızca kararlar gelir.** Onaylar, sorular ve merge'ler Needs you'da toplanır; geri kalan her şey kendi kendine yürür.
 
-Rust ile yazıldığı için yük altında da hızlı: sekiz ajan çıktıya boğarken bile yazma yankısı 1,1 ms; JavaScript ile yazılmış bir orkestratörde 323 ms.
+Rust ile yazıldığı için hafif: Orca'nın belleğinin yedide biri (101 MB'a karşı 763 MB) ve üç kat daha hızlı açılır (0,57 sn'ye karşı 1,76 sn), [aynı Mac'te ölçüldü](https://github.com/loomfoxAI/loomfox/tree/main/bench).
 
 Herkes en iyi tek ajanı yapmak için yarışıyor. Her biri kendi uygulamasında, kendi faturası ve belleğiyle yaşıyor; hiçbiri ne ekibinle ne de birbiriyle çalışıyor. Birlikte çalışacakları, yapımcılarının onları satabileceği yeri henüz kimse kurmadı.
 
