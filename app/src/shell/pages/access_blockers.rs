@@ -1,12 +1,13 @@
 //! Git and macOS blocks on an approval's page: git couldn't reach a host for a project on a
 //! certificate or a sign-in (Retry, Use my shell's setup, Open in Terminal), or macOS keeps a
 //! bot out of a protected folder (Open System Settings, Move it out). Not now sets either
-//! aside. A macOS block is watched ([`Shell::watch_macos`]): its run starts again by itself once
-//! macOS lets Loomfox in.
+//! aside. A macOS block is watched ([`Shell::watch_macos`]): once macOS lets Loomfox in, its
+//! button is Start again, which closes it and opens the task to start it the usual way. Nothing
+//! starts by itself.
 
 use std::path::{Path, PathBuf};
 
-use gpui::{Context, Div, div, prelude::*, px};
+use gpui::{Context, Div, Window, div, prelude::*, px};
 use loomfox_core::approval::{AccessKind, AccessRequest, Approval, Kind, Status};
 
 use crate::shell::Shell;
@@ -85,14 +86,14 @@ impl Shell {
             },
             _ => {
                 let folder = ask.problem.clone();
+                let allowed = self.macos_allows(n);
+                let primary = if allowed {
+                    Button::new("card-approve", t!("appr.macos_start_again")).on_click(cx.listener(move |this, _, window, cx| this.start_again_here(n, window, cx)))
+                } else {
+                    Button::new("card-approve", t!("appr.macos_settings")).on_click(cx.listener(|this, _, _, cx| this.open_macos_settings(cx)))
+                };
                 let row = row
-                    .child(probed(
-                        "card-approve",
-                        Button::new("card-approve", t!("appr.macos_settings"))
-                            .leading(icon(CHECK).size(px(14.0)).text_color(brand::ink()))
-                            .trailing(Kbd::new("⌘↵"))
-                            .on_click(cx.listener(|this, _, _, cx| this.open_macos_settings(cx))),
-                    ))
+                    .child(probed("card-approve", primary.leading(icon(CHECK).size(px(14.0)).text_color(brand::ink())).trailing(Kbd::new("⌘↵"))))
                     .child(probed(
                         "card-move",
                         Button::new("card-move", t!("appr.macos_move", place = place, folder = folder))
@@ -101,7 +102,8 @@ impl Shell {
                     ))
                     .child(not_now);
                 let who = self.current_company().and_then(|company| company.profile(&ask.fox)).map(|fox| fox.name.clone()).unwrap_or_else(|| ask.fox.clone());
-                (row, t!("appr.macos_footnote", who = who).into_owned())
+                let line = if allowed { t!("appr.macos_now_allowed", who = who) } else { t!("appr.macos_footnote", who = who) };
+                (row, line.into_owned())
             },
         };
         div().flex().flex_col().gap(px(10.0)).child(row).child(div().text_size(px(12.5)).text_color(theme.muted_foreground).child(line))
@@ -183,10 +185,41 @@ impl Shell {
         cx.notify();
     }
 
-    /// Each refresh: a macOS block whose folder Loomfox can read now closes, and the run it held
-    /// starts again ([`crate::host::summon::retry_macos`]). Off the UI thread.
+    /// Whether macOS lets Loomfox into the folder of macOS request `n` of the company shown, as
+    /// the last check found ([`Shell::watch_macos`]).
+    pub(in crate::shell) fn macos_allows(&self, n: u32) -> bool {
+        self.current_company().is_some_and(|company| self.co.macos_ok.contains(&(company.path.clone(), n)))
+    }
+
+    /// Start again on a macOS request macOS lets Loomfox into now: it closes, and its task (else
+    /// its project) opens, to start it the usual way. Nothing starts here.
+    pub(in crate::shell) fn start_again_here(&mut self, n: u32, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((_, item)) = self.blocker_item(n) else { return };
+        let Some(ask) = item.access.clone() else { return };
+        if !loomfox_core::approval::blocks::macos_lets_in(Path::new(&ask.target)) {
+            self.co.error = Some(t!("appr.macos_still_blocked").into_owned());
+            cx.notify();
+            return;
+        }
+        if let Err(error) = loomfox_core::approval::blocks::macos_granted(&item) {
+            self.co.error = Some(error);
+            cx.notify();
+            return;
+        }
+        self.reload(cx);
+        match (ask.task.as_deref(), ask.project.as_deref()) {
+            (Some(task), _) => self.open_task_id(task, window, cx),
+            (None, Some(project)) => self.open_project_page(project, cx),
+            (None, None) => {},
+        }
+        self.flash(t!("appr.macos_start_here").into_owned(), cx);
+        cx.notify();
+    }
+
+    /// Each refresh, off the UI thread: which waiting macOS requests' folders Loomfox can read
+    /// now. It only changes their button; nothing closes or starts by itself.
     pub(in crate::shell) fn watch_macos(&mut self, cx: &mut Context<Self>) {
-        let waiting: Vec<(PathBuf, Approval)> = self
+        let waiting: Vec<(PathBuf, u32, PathBuf)> = self
             .companies
             .iter()
             .flat_map(|company| {
@@ -194,46 +227,36 @@ impl Shell {
                     .home
                     .approvals
                     .iter()
-                    .filter(|item| item.status == Status::Pending && blocker_ask(item).is_some_and(|ask| ask.kind == AccessKind::Macos))
-                    .map(|item| (company.path.clone(), item.clone()))
+                    .filter(|item| item.status == Status::Pending)
+                    .filter_map(|item| blocker_ask(item).filter(|ask| ask.kind == AccessKind::Macos).map(|ask| (company.path.clone(), item.n, PathBuf::from(&ask.target))))
             })
             .collect();
-        // A screenshot's fixtures never start a run.
-        if waiting.is_empty() || self.co.watching_macos || cfg!(feature = "screenshot") {
+        if waiting.is_empty() {
+            if !self.co.macos_ok.is_empty() {
+                self.co.macos_ok.clear();
+                cx.notify();
+            }
+            return;
+        }
+        if self.co.watching_macos || cfg!(feature = "screenshot") {
             return;
         }
         self.co.watching_macos = true;
         let job = cx.background_executor().spawn(async move {
-            let mut said = Vec::new();
-            for (company, item) in waiting {
-                let Some(ask) = item.access.as_ref() else { continue };
-                // Only a run Loomfox held itself, whose folder it can read now.
-                let Some(held) = loomfox_core::approval::blocks::held_run(&company, item.n) else { continue };
-                if !loomfox_core::approval::blocks::macos_lets_in(Path::new(&held.target)) {
-                    continue;
-                }
-                let Some(view) = loomfox_core::Company::open(&company) else { continue };
-                let globe = loomfox_core::worker::globe_of(&company).unwrap_or_default();
-                let claude_json = loomfox_core::folder_trust::user_claude_json().unwrap_or_default();
-                let host = || crate::host::shared().ok_or_else(|| t!("co.no_host").into_owned());
-                if let Ok(answered) = crate::host::summon::retry_macos(host, &globe, &view, &item, &claude_json) {
-                    said.extend(answered.notes);
-                    if answered.each.iter().any(|(_, woken)| matches!(woken, crate::host::summon::Woken::Started(_))) {
-                        said.push(t!("appr.macos_started", place = ask.place).into_owned());
-                    }
-                }
-            }
-            said
+            waiting
+                .into_iter()
+                .filter(|(_, _, target)| target.is_absolute() && loomfox_core::approval::blocks::macos_lets_in(target))
+                .map(|(company, n, _)| (company, n))
+                .collect::<std::collections::HashSet<_>>()
         });
         cx.spawn(async move |this, cx| {
-            let said = job.await;
+            let ok = job.await;
             let _ = this.update(cx, |this, cx| {
                 this.co.watching_macos = false;
-                if !said.is_empty() {
-                    this.flash(said.join(" "), cx);
-                    this.reload(cx);
+                if this.co.macos_ok != ok {
+                    this.co.macos_ok = ok;
+                    cx.notify();
                 }
-                cx.notify();
             });
         })
         .detach();

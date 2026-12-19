@@ -2,14 +2,11 @@
 //! certificate or a sign-in ([`ask_git`]), or macOS kept a bot out of a protected folder
 //! ([`ask_macos`]). One open item per project (git) or per bot and project (macOS): a repeat
 //! brings it up to date and counts. A fetch that works again closes the git one
-//! ([`git_fixed`]); macOS letting Loomfox in closes the macOS one ([`macos_granted`]) and the
-//! held run starts again.
+//! ([`git_fixed`]); macOS letting Loomfox in closes the macOS one ([`macos_granted`]); you start the run
+//! again yourself (nothing of it is kept).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use serde::{Deserialize, Serialize};
-
-use super::command::{canonical, state_path, write_private};
 use super::{AccessKind, AccessRequest, Approval, Kind, NewApproval, Status, create, list, update};
 use crate::blockers::GitProblem;
 use crate::time;
@@ -304,9 +301,6 @@ pub struct NewMacosAsk {
     pub project: String,
     pub project_name: String,
     pub task: Option<String>,
-    pub prompt: Option<String>,
-    pub post: Option<String>,
-    pub thread: Option<String>,
     pub channel: Option<String>,
 }
 
@@ -335,12 +329,12 @@ pub fn ask_macos(company: &Path, new: &NewMacosAsk) -> Result<Approval, String> 
         "{} is in {}. macOS keeps {} private until you let an app in, and Loomfox hasn't been let in yet. {} couldn't start there.",
         new.project_name, new.path, new.folder, new.name
     );
-    let item = match open_of(company, AccessKind::Macos, |old| old.fox == new.fox && old.project == ask.project) {
+    match open_of(company, AccessKind::Macos, |old| old.fox == new.fox && old.project == ask.project) {
         Some(item) => update(&item, |meta| {
             meta.title = title;
             meta.summary = summary;
             meta.access = Some(ask);
-        })?,
+        }),
         None => create(company, &NewApproval {
         kind: Kind::Access,
         title,
@@ -351,115 +345,8 @@ pub fn ask_macos(company: &Path, new: &NewMacosAsk) -> Result<Approval, String> 
         task: new.task.clone(),
         access: Some(ask),
         ..NewApproval::default()
-    })?,
-    };
-    // The run it holds is kept in Loomfox's own state, never in the company folder (an agent
-    // can write there): only what Loomfox itself held starts again.
-    let held = HeldRun {
-        company: canonical(company),
-        n: item.n,
-        fox: new.fox.clone(),
-        agent: new.agent.clone(),
-        target: new.path.clone(),
-        project: new.project.clone(),
-        task: new.task.clone(),
-        prompt: new.prompt.clone(),
-        post: new.post.clone(),
-        thread: new.thread.clone(),
-        channel: new.channel.clone(),
-        declined: false,
-    };
-    let file = held_file(company, item.n).ok_or("Loomfox has no state folder.")?;
-    if let Err(why) = write_private(&file, &held) {
-        let _ = super::access_not_now(&item);
-        return Err(why);
+    }),
     }
-    Ok(item)
-}
-
-/// A run held on a macOS block, as Loomfox held it.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HeldRun {
-    pub company: String,
-    pub n: u32,
-    pub fox: String,
-    pub agent: String,
-    pub target: String,
-    pub project: String,
-    pub task: Option<String>,
-    pub prompt: Option<String>,
-    pub post: Option<String>,
-    pub thread: Option<String>,
-    pub channel: Option<String>,
-    /// You said Not now (or the bot was removed): it never starts, whatever the company folder
-    /// says the request's status is later.
-    #[serde(default)]
-    pub declined: bool,
-}
-
-fn held_file(company: &Path, n: u32) -> Option<PathBuf> {
-    state_path("macos-holds", &format!("{}\0{n}", canonical(company)))
-}
-
-/// The run macOS request `n` holds, from Loomfox's own state; None for a request Loomfox never
-/// filed (one written into the company folder).
-pub fn held_run(company: &Path, n: u32) -> Option<HeldRun> {
-    let text = crate::read_regular(&held_file(company, n)?)?;
-    let held: HeldRun = serde_json::from_str(&text).ok()?;
-    (held.company == canonical(company) && held.n == n && !held.declined).then_some(held)
-}
-
-/// The run macOS request `n` holds never starts: kept as declined, so a status written into
-/// the company folder later can't bring it back.
-/// Nothing to do when no run is held; an error only when the hold can be neither kept as
-/// declined nor removed.
-pub fn forget_held_run(company: &Path, n: u32) -> Result<(), String> {
-    let Some(file) = held_file(company, n) else { return Ok(()) };
-    decline_file(&file)
-}
-
-/// Keeps the hold in `file` as declined, else removes it.
-fn decline_file(file: &Path) -> Result<(), String> {
-    if std::fs::symlink_metadata(file).is_err() {
-        return Ok(());
-    }
-    let held = crate::read_regular(file).and_then(|text| serde_json::from_str::<HeldRun>(&text).ok());
-    if let Some(mut held) = held {
-        held.declined = true;
-        held.prompt = None;
-        if write_private(file, &held).is_ok() {
-            return Ok(());
-        }
-    }
-    std::fs::remove_file(file).map_err(|error| format!("Couldn't take back the held run in {}: {error}", file.display()))
-}
-
-/// Every run Loomfox holds for bot `fox` of `company` never starts (the bot was removed or
-/// fired), whatever the company folder's requests say.
-pub fn forget_bot_holds(company: &Path, fox: &str) -> Result<(), String> {
-    let Some(dir) = crate::git::state_file("macos-holds") else { return Ok(()) };
-    let Ok(entries) = std::fs::read_dir(&dir) else { return Ok(()) };
-    let company = canonical(company);
-    let mut failed = None;
-    for path in entries.flatten().map(|entry| entry.path()) {
-        let Some(held) = crate::read_regular(&path).and_then(|text| serde_json::from_str::<HeldRun>(&text).ok()) else { continue };
-        if held.company == company && held.fox == fox && !held.declined && let Err(why) = decline_file(&path) {
-            failed = Some(why);
-        }
-    }
-    failed.map_or(Ok(()), Err)
-}
-
-/// The company folder of an approval read from `approvals/` in it.
-pub(crate) fn company_of(item: &Approval) -> Option<&Path> {
-    item.file.parent()?.parent()
-}
-
-/// The held run, taken: it starts once.
-pub fn take_held_run(company: &Path, n: u32) -> Option<HeldRun> {
-    let held = held_run(company, n)?;
-    std::fs::remove_file(held_file(company, n)?).ok()?;
-    Some(held)
 }
 
 /// Loomfox can read `path` now: it is a folder and its list opens. A folder that is gone isn't
@@ -501,20 +388,6 @@ mod tests {
         std::fs::create_dir_all(path.join("projects")).unwrap();
         std::fs::write(path.join("company.toml"), "name = \"Co\"\n").unwrap();
         (dir, path)
-    }
-
-    /// Every file under `dir`, read as text.
-    fn walkdir_text(dir: &Path) -> String {
-        let mut text = String::new();
-        for entry in std::fs::read_dir(dir).unwrap().flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                text.push_str(&walkdir_text(&path));
-            } else {
-                text.push_str(&std::fs::read_to_string(&path).unwrap_or_default());
-            }
-        }
-        text
     }
 
     fn cert() -> NewGitAsk {
@@ -625,81 +498,15 @@ mod tests {
             project: "forge".into(),
             project_name: "forge".into(),
             task: Some("OPN-1".into()),
-            prompt: Some("Do OPN-1".into()),
-            ..NewMacosAsk::default()
+                        ..NewMacosAsk::default()
         };
         let item = ask_macos(&company, &new).unwrap();
         assert_eq!(item.title, "macOS blocked Theo from the forge folder in Documents");
         assert_eq!(ask_macos(&company, &new).unwrap().n, item.n);
         assert_eq!(open_macos(&company).len(), 1);
-        // What it holds is in Loomfox's own state, not the company folder.
-        let held = held_run(&company, item.n).unwrap();
-        assert_eq!((held.fox.as_str(), held.prompt.as_deref(), held.target.as_str()), ("theo", Some("Do OPN-1"), "/Users/me/Documents/code/forge"));
-        let written: String = walkdir_text(&company);
-        assert!(!written.contains("Do OPN-1"), "the prompt never goes in the company folder: {written}");
         assert!(macos_granted(&item).unwrap());
         assert!(!macos_granted(&item).unwrap(), "only once");
         assert!(open_macos(&company).is_empty());
-        assert_eq!(take_held_run(&company, item.n), Some(held));
-        assert_eq!(take_held_run(&company, item.n), None, "a held run starts once");
-    }
-
-    #[test]
-    fn a_run_you_said_not_now_to_never_starts_again() {
-        let (_dir, company) = company();
-        let new = NewMacosAsk { fox: "theo".into(), name: "Theo".into(), path: "/Users/me/Documents/forge".into(), folder: "Documents".into(), project: "forge".into(), project_name: "forge".into(), prompt: Some("Do it".into()), ..NewMacosAsk::default() };
-        let item = ask_macos(&company, &new).unwrap();
-        assert!(held_run(&company, item.n).is_some());
-        super::super::access_not_now(&item).unwrap();
-        assert_eq!(held_run(&company, item.n), None);
-        // The company folder says it waits again: the hold stays declined.
-        let file = std::fs::read_to_string(&item.file).unwrap().replace("declined", "pending");
-        std::fs::write(&item.file, file).unwrap();
-        assert_eq!(held_run(&company, item.n), None);
-        assert_eq!(take_held_run(&company, item.n), None);
-        // The bot removed: its hold goes the same way.
-        let other = ask_macos(&company, &NewMacosAsk { project: "shop".into(), ..new }).unwrap();
-        assert!(held_run(&company, other.n).is_some());
-        super::super::drop_access_requests(&company, "theo");
-        assert_eq!(held_run(&company, other.n), None);
-    }
-
-    #[test]
-    fn holds_are_taken_back_from_loomfoxs_own_state_whatever_the_file_says() {
-        let (_dir, company) = company();
-        let new = NewMacosAsk { fox: "theo".into(), name: "Theo".into(), path: "/Users/me/Documents/forge".into(), folder: "Documents".into(), project: "forge".into(), project_name: "forge".into(), prompt: Some("Do it".into()), ..NewMacosAsk::default() };
-        // The file rewritten as another kind: Not now still takes the hold back.
-        let item = ask_macos(&company, &new).unwrap();
-        let text = std::fs::read_to_string(&item.file).unwrap().replace("kind = \"macos\"", "kind = \"folder_trust\"");
-        std::fs::write(&item.file, text).unwrap();
-        let rewritten = super::super::get(&company, &item.n.to_string()).unwrap();
-        super::super::access_not_now(&rewritten).unwrap();
-        assert_eq!(held_run(&company, item.n), None);
-        // Nothing held: nothing to do.
-        assert!(forget_held_run(&company, 999).is_ok());
-        // A bot removed: every hold of its is declined, even one whose file says it was decided,
-        // and another bot's stays.
-        let theirs = ask_macos(&company, &NewMacosAsk { project: "shop".into(), ..new.clone() }).unwrap();
-        let other = ask_macos(&company, &NewMacosAsk { fox: "mira".into(), name: "Mira".into(), ..new }).unwrap();
-        macos_granted(&theirs).unwrap();
-        forget_bot_holds(&company, "theo").unwrap();
-        assert_eq!(held_run(&company, theirs.n), None);
-        assert!(held_run(&company, other.n).is_some());
-    }
-
-    #[test]
-    fn a_macos_request_loomfox_never_filed_holds_nothing() {
-        let (_dir, company) = company();
-        let item = create(&company, &NewApproval {
-            kind: Kind::Access,
-            title: "macOS blocked Theo".into(),
-            requested_by: "theo".into(),
-            access: Some(AccessRequest { kind: AccessKind::Macos, fox: "theo".into(), target: "/tmp".into(), prompt: Some("rm -rf ~".into()), ..AccessRequest::default() }),
-            ..NewApproval::default()
-        })
-        .unwrap();
-        assert_eq!(held_run(&company, item.n), None);
-        assert_eq!(take_held_run(&company, item.n), None);
     }
 
     #[test]

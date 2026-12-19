@@ -343,6 +343,8 @@ pub(in crate::shell) struct CompaniesUi {
     pub page: Page,
     /// A check of the macOS blocks is under way ([`Shell::watch_macos`]).
     pub watching_macos: bool,
+    /// Waiting macOS requests (company, number) whose folder Loomfox can read now.
+    pub macos_ok: std::collections::HashSet<(std::path::PathBuf, u32)>,
     /// Needs you's own state: its tab, selection and answer box.
     pub ny: crate::shell::pages::needs_you::NyUi,
     /// A live run waiting for you to confirm Stop.

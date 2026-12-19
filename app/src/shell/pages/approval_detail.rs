@@ -588,6 +588,7 @@ impl Shell {
         if keys.key == "enter" && !composing && (keys.modifiers.platform || !self.note_focused(window, cx)) {
             match blocker {
                 Some(loomfox_core::approval::AccessKind::Git) => return self.retry_git_here(n, false, cx),
+                Some(_) if self.macos_allows(n) => return self.start_again_here(n, window, cx),
                 Some(_) => return self.open_macos_settings(cx),
                 None => {},
             }
