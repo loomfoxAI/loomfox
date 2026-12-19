@@ -35,6 +35,8 @@ mod tabs;
 mod tokens;
 mod host;
 mod i18n;
+#[cfg(feature = "hot-reload")]
+mod hot_reload_log;
 mod update;
 mod ui_state;
 // rust-i18n's `t!` is wrapped by the app's own (top of this file).
@@ -60,6 +62,8 @@ rust_i18n::i18n!("locales", fallback = "en");
 use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, point, prelude::*, px, size};
 
 fn main() {
+    #[cfg(feature = "hot-reload")]
+    hot_reload_log::init();
     // `loomfox hook ...`: an agent reporting its state into a session file (see loomfox-agents).
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("hook") {

@@ -45,6 +45,8 @@ async-channel = "2"
 rust-i18n = "4.2.4"
 # Which language macOS (or Windows, Linux) prefers, for Settings › General › Language › Automatic.
 sys-locale = "0.3"
+# Only with `hot-reload`: prints GPUI's hot reload log lines (see hot_reload_log.rs).
+log = { version = "0.4", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -54,6 +56,9 @@ libc = "0.2"
 # `LOOMFOX_SCREENSHOT=out.png cargo run -p loomfox-app --features screenshot` draws the window
 # offscreen through GPUI's test-support `render_to_image`, saves the PNG and quits.
 screenshot = ["gpui/test-support", "gpui_platform/test-support"]
+# Dev only: live code patching through `dx serve --hot-patch` (scripts/dev-hot.sh). GPUI turns it
+# on in debug builds only, so a release build with this feature still has no hot reloading.
+hot-reload = ["gpui/hot-reload", "dep:log"]
 
 [dev-dependencies]
 tempfile = "3"
