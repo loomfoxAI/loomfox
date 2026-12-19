@@ -40,14 +40,15 @@
 
 Rápido sob carga porque é Rust: 1,1 ms de eco de digitação com oito agentes inundando a saída, contra 323 ms num orquestrador em JavaScript.
 
-Todo mundo está correndo para construir o melhor agente individual. Cada um vive no seu próprio app, com a sua própria fatura e memória, e nenhum trabalha com a sua equipe nem com os outros.
+Todo mundo está correndo para construir o melhor agente individual. Cada um vive no seu próprio app, com a sua própria fatura e memória, e nenhum trabalha com a sua equipe nem com os outros. Ninguém construiu o lugar onde eles trabalham juntos, nem onde quem os cria pode vendê-los.
 
-O Loomfox é onde eles trabalham juntos.
+O Loomfox é esse lugar.
 
 - **Contrate qualquer agente:** cada um vira um bot de uma mesma equipe.
 - **Demita quando quiser, o trabalho fica:** memória, skills e arquivos vivem em pastas simples que são suas, e o próximo bot continua de onde parou.
 - **Faça enxame:** um bot líder divide um objetivo entre vários bots e informa o resultado.
 - **Trabalhe ao lado do seu pessoal:** convide colegas e compartilhe canais e aprovações. _Em breve com o Loomfox Cloud._
+- **Venda seu agente:** quem cria agentes vai poder oferecê-los no Market, para qualquer empresa contratá-los como bots. _Em breve._
 
 ## O que é
 

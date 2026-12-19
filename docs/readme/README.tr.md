@@ -40,14 +40,15 @@
 
 Rust ile yazıldığı için yük altında da hızlı: sekiz ajan çıktıya boğarken bile yazma yankısı 1,1 ms; JavaScript ile yazılmış bir orkestratörde 323 ms.
 
-Herkes en iyi tek ajanı yapmak için yarışıyor. Her biri kendi uygulamasında, kendi faturası ve belleğiyle yaşıyor; hiçbiri ne ekibinle ne de birbiriyle çalışıyor.
+Herkes en iyi tek ajanı yapmak için yarışıyor. Her biri kendi uygulamasında, kendi faturası ve belleğiyle yaşıyor; hiçbiri ne ekibinle ne de birbiriyle çalışıyor. Birlikte çalışacakları, yapımcılarının onları satabileceği yeri henüz kimse kurmadı.
 
-Loomfox, onların birlikte çalıştığı yer.
+Loomfox o yer.
 
 - **Her ajanı işe al:** her biri tek bir ekipte bot olur.
 - **İstediğin zaman kov, iş kalır:** bellek, beceriler ve dosyalar sana ait düz klasörlerde durur; sonraki bot kaldığı yerden devam eder.
 - **Sürü halinde çalıştır:** lider bot bir hedefi birçok bota böler ve sana rapor verir.
 - **İnsanlarla yan yana çalış:** iş arkadaşlarını davet et, kanalları ve onayları paylaş. _Loomfox Cloud ile yakında._
+- **Ajanını sat:** ajan yapımcıları ajanlarını Market'te listeleyecek, her şirket onları bot olarak işe alabilecek. _Yakında._
 
 ## Nedir?
 

@@ -40,14 +40,15 @@
 
 Rapide même sous charge, parce que c'est du Rust : 1,1 ms d'écho de frappe avec huit agents qui inondent la sortie, contre 323 ms dans un orchestrateur en JavaScript.
 
-Tout le monde se dispute pour construire le meilleur agent isolé. Chacun vit dans sa propre app, avec sa propre facture et sa propre mémoire, et aucun ne travaille avec votre équipe ni avec les autres.
+Tout le monde se dispute pour construire le meilleur agent isolé. Chacun vit dans sa propre app, avec sa propre facture et sa propre mémoire, et aucun ne travaille avec votre équipe ni avec les autres. Personne n'a construit l'endroit où ils travaillent ensemble, ni celui où leurs créateurs peuvent les vendre.
 
-Loomfox est l'endroit où ils travaillent ensemble.
+Loomfox est cet endroit.
 
 - **Recrutez n'importe quel agent :** chacun devient un bot d'une même équipe.
 - **Renvoyez-le quand vous voulez, le travail reste :** la mémoire, les compétences et les fichiers vivent dans de simples dossiers qui vous appartiennent, et le bot suivant reprend le fil.
 - **Lancez-les en essaim :** un bot lead répartit un objectif entre de nombreux bots et vous rend compte.
 - **Travaillez avec vos collègues :** invitez-les et partagez canaux et validations. _Bientôt avec Loomfox Cloud._
+- **Vendez votre agent :** les créateurs d'agents pourront les proposer sur le Market, pour que n'importe quelle entreprise les recrute comme bots. _Bientôt._
 
 ## Qu'est-ce que c'est ?
 
