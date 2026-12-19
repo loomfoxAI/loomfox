@@ -99,6 +99,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::time;
 
+pub mod command;
+pub use command::{ALLOWED_ONCE, ALWAYS_ALLOW, CommandAnswer, NewCommandAsk, answer_command, ask_command};
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
@@ -206,10 +209,10 @@ pub struct ConnectorAsk {
     pub access: String,
 }
 
-/// What an access request is about. Only [`AccessKind::FolderTrust`] is raised today; the others
-/// are the same item with their own actions, for what comes next:
-/// - `Command`: an agent's tool-permission question the host sees through its permission hook
-///   ("Nadia wants to run `git push origin task/2`"): Allow once, Open, Deny.
+/// What an access request is about. Each is the same item with its own actions:
+/// - `Command`: an agent's tool-permission question its permission hook files and waits on
+///   ([`command::ask_command`], "Nadia wants to run `git push origin task/2`"): Allow once,
+///   Always allow for this bot, Deny.
 /// - `Git`: git couldn't sign in or reach a host for a project ("certificate not trusted"):
 ///   Open in Terminal, Retry. The bot goes on from what it last fetched.
 /// - `Macos`: macOS kept a bot out of a folder under Desktop, Documents, Downloads or iCloud
@@ -272,6 +275,19 @@ pub struct AccessRequest {
     /// item asks for the folder, not one per bot.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub also: Vec<Waiter>,
+    /// A command request's tool, as its agent names it: "Bash", "WebFetch".
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tool: String,
+    /// The rule "Always allow" adds to the bot's own settings: "Bash(git push:*)". Empty when the
+    /// request is too wide to allow always (a compound shell line).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub rule: String,
+    /// A command request's [`command::target_hash`] of `target`, as its hook read the call.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hash: String,
+    /// When a command request nobody answers is denied ([`command::ask_command`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires: Option<String>,
 }
 
 /// A bot that waits on a folder-trust request besides the first one: what the first one's own
@@ -557,6 +573,11 @@ pub struct Approval {
 impl Approval {
     /// Waiting on you now: pending, or snoozed until a time that has passed.
     pub fn waiting(&self, now: u64) -> bool {
+        // A command request past its time was denied by its hook, even if the hook couldn't
+        // say so (it was stopped): nothing waits on it any more.
+        if command::expired(self, now) {
+            return false;
+        }
         match self.status {
             Status::Pending => true,
             Status::Snoozed => !self.snoozed(now),
@@ -761,8 +782,8 @@ pub fn create(company: &Path, new: &NewApproval) -> Result<Approval, String> {
     if new.kind == Kind::Simulator && new.simulator.as_ref().is_none_or(|ask| ask.fox.is_empty()) {
         return Err("A simulator approval needs the bot that asks.".into());
     }
-    if new.kind == Kind::Access && new.access.as_ref().is_none_or(|ask| ask.fox.is_empty() || ask.target.is_empty() || ask.kind != AccessKind::FolderTrust) {
-        return Err("An access request needs the bot and the folder it asks about.".into());
+    if new.kind == Kind::Access && new.access.as_ref().is_none_or(|ask| ask.fox.is_empty() || ask.target.is_empty()) {
+        return Err("An access request needs the bot and what it asks about.".into());
     }
     match (new.kind, &new.connector) {
         (Kind::Connector, None) => return Err("A connector approval needs the connector it asks for.".into()),
@@ -1610,8 +1631,8 @@ mod tests {
         drop_access_requests(company, "nadia");
         assert!(list(company).iter().filter(|item| item.access.as_ref().is_some_and(|ask| ask.fox == "nadia")).all(|item| !item.waiting(time::now_secs())));
         assert!(create(company, &NewApproval { kind: Kind::Access, title: "x".into(), ..NewApproval::default() }).is_err());
-        // The other kinds are model only for now: not raised.
-        let command = AccessRequest { kind: AccessKind::Command, fox: "mira".into(), target: "git push".into(), ..AccessRequest::default() };
+        // Any kind needs the bot and what it is about.
+        let command = AccessRequest { kind: AccessKind::Command, fox: "mira".into(), ..AccessRequest::default() };
         assert!(create(company, &NewApproval { kind: Kind::Access, title: "x".into(), access: Some(command), ..NewApproval::default() }).is_err());
     }
 

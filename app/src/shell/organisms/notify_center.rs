@@ -321,6 +321,8 @@ impl Shell {
                         Kind::Publish | Kind::Hire | Kind::Connector | Kind::Browser | Kind::Simulator => t!("notify.wants_to", what = lower_first(&approval.title)).into_owned(),
                         // "Mira needs your OK to work in #contribution", with what it waits on.
                         Kind::Access => match &approval.access {
+                            // "Nadia wants to run git push origin task/2".
+                            Some(ask) if ask.kind == loomfox_core::approval::AccessKind::Command => approval.title.clone(),
                             Some(ask) if ask.also.is_empty() => t!("notify.needs_ok_one", place = ask.place).into_owned(),
                             Some(ask) => t!("notify.needs_ok_many", place = ask.place).into_owned(),
                             None => approval.title.clone(),
@@ -351,6 +353,7 @@ impl Shell {
                     // An access request: under it, what waits on your answer.
                     if let Some(ask) = approval.access.as_ref().filter(|_| approval.kind == Kind::Access) {
                         place = vec![match (ask.also.is_empty(), ask.post.is_some()) {
+                            _ if ask.kind == loomfox_core::approval::AccessKind::Command => t!("notify.cmd_paused", agent = ask.agent, place = ask.place, why = ask.why).into_owned(),
                             (true, true) => t!("notify.asks_once_message", agent = ask.agent).into_owned(),
                             (true, false) => t!("notify.asks_once_run", agent = ask.agent).into_owned(),
                             (false, _) => t!("notify.one_answer_all").into_owned(),

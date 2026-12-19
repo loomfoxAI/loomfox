@@ -1053,6 +1053,8 @@ impl Shell {
                     Kind::Browser if item.browser.as_ref().is_some_and(|step| step.action == "signin") => t!("needs.signed_in"),
                     Kind::Browser => t!("needs.allow_once"),
                     Kind::Connector => t!("needs.connect"),
+                    Kind::Access if command_to_read(item) => t!("needs.read_first"),
+                    Kind::Access if item.access.as_ref().is_some_and(|ask| ask.kind == loomfox_core::approval::AccessKind::Command) => t!("needs.allow_once"),
                     Kind::Access => t!("needs.allow"),
                     Kind::Simulator => t!("needs.allow_task"),
                     _ => t!("needs.approve"),
@@ -1138,6 +1140,7 @@ impl Shell {
         };
         // What the row and its button do.
         let (open, act): (Page, NeedAction) = match need {
+            Need::Approval(item) if command_to_read(item) => (Page::Approval(item.n), NeedAction::ReadFirst(item.n)),
             Need::Approval(item) => (Page::Approval(item.n), NeedAction::Approve(item.n)),
             Need::Question(run) => (
                 Page::Home,
@@ -1336,6 +1339,10 @@ impl Shell {
                 }
             },
             NeedAction::MarkDone(run) => self.mark_run_done(&run, cx),
+            NeedAction::ReadFirst(n) => {
+                self.go(Page::Approval(n), cx);
+                self.open_approval_detail(n, cx);
+            },
             NeedAction::OpenTab(path, pane, ix) => {
                 if self.mode != CODE_MODE {
                     // The tab is in Code. Companies shows the task or project it belongs to.
@@ -1561,6 +1568,33 @@ impl Shell {
         // A repeat of what it already is (a double click on a row that was just decided): nothing
         // to do, and no "already decided" error for it.
         if loomfox_core::approval::get(&company, &n.to_string()).is_ok_and(|item| item.status == status) {
+            cx.notify();
+            return false;
+        }
+        // A command a bot's agent asks to run: its hook waits on this answer and hands it over.
+        // Allow is Allow once unless the press said Always allow (its note); anything else denies.
+        if let Ok(item) = loomfox_core::approval::get(&company, &n.to_string())
+            && item.kind == Kind::Access
+            && item.access.as_ref().is_some_and(|ask| ask.kind == loomfox_core::approval::AccessKind::Command)
+        {
+            use loomfox_core::approval::CommandAnswer;
+            // A command that a row shows only the start of is allowed on its page, read whole.
+            if status == Status::Approved && command_to_read(&item) && !self.co.nyd.deciding_here {
+                self.co.error = Some(t!("needs.read_first_why").into_owned());
+                cx.notify();
+                return false;
+            }
+            let answer = match status {
+                Status::Approved if note == Some(loomfox_core::approval::ALWAYS_ALLOW) => CommandAnswer::Always,
+                Status::Approved => CommandAnswer::Once,
+                _ => CommandAnswer::Deny,
+            };
+            let result = loomfox_core::approval::answer_command(&company, &item, answer);
+            if let Ok(decided) = &result {
+                self.mark_decided(&company, n, decided.status);
+            }
+            self.co.error = result.err();
+            self.reload(cx);
             cx.notify();
             return false;
         }
@@ -1993,6 +2027,14 @@ pub(in crate::shell) enum NeedAction {
     Review(RunView),
     /// Finish the session's task as `loomfox done` would.
     MarkDone(RunView),
+    /// Open an approval's page first: a command too long or of several lines to allow from a
+    /// one-line row.
+    ReadFirst(u32),
+}
+
+/// A command request a row can't show whole (several lines, or long): read on its page first.
+pub(in crate::shell) fn command_to_read(item: &loomfox_core::approval::Approval) -> bool {
+    crate::shell::pages::approval_detail::command_ask(item).is_some_and(|ask| loomfox_core::approval::command::needs_review(&ask.target))
 }
 
 /// What a session in Needs you is about, in a line: "Sam asks: …", "bright-heron stopped

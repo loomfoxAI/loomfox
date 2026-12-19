@@ -15,6 +15,7 @@
 
 use std::io::Read;
 use std::path::Path;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
@@ -29,8 +30,9 @@ pub const CLAUDE_HOOKS: [(&str, SessionStatus); 9] = [
     // After you answer a permission prompt the tool runs; this moves the tab off "needs you".
     ("PostToolUse", SessionStatus::Working),
     ("Notification", SessionStatus::NeedsYou),
-    // A permission dialog is about to show. The hook prints nothing, so Claude Code still asks
-    // the person: Loomfox never answers for them.
+    // A permission dialog is about to show. In your own tab the hook prints nothing, so Claude
+    // Code asks you there. In a bot's run it files a Needs you request and hands the agent your
+    // answer from it ([`bridge_permission`]): Loomfox never answers for you.
     ("PermissionRequest", SessionStatus::NeedsYou),
     ("Stop", SessionStatus::Ready),
     // The turn ended on an error (an API error, a rate limit) instead of with Stop.
@@ -93,12 +95,107 @@ pub fn claude_settings(loomfox: &Path, session: &Path) -> Value {
             sh_quote(&loomfox.to_string_lossy()),
             sh_quote(&session.to_string_lossy())
         );
+        // A bot's permission request waits for you (up to [`PERMISSION_WAIT`]); the rest are quick.
+        let timeout = if event == "PermissionRequest" { PERMISSION_HOOK_TIMEOUT_SECS } else { 10 };
         hooks.insert(
             event.to_string(),
-            json!([{ "hooks": [{ "type": "command", "command": command, "timeout": 10 }] }]),
+            json!([{ "hooks": [{ "type": "command", "command": command, "timeout": timeout }] }]),
         );
     }
     json!({ "hooks": hooks })
+}
+
+/// The PermissionRequest hook's timeout in Claude Code's settings: longer than
+/// [`PERMISSION_WAIT`], so the hook denies with its reason before Claude Code gives up on it.
+pub const PERMISSION_HOOK_TIMEOUT_SECS: u64 = 600;
+
+/// How long a bot's permission request waits for you before it is denied.
+pub const PERMISSION_WAIT: Duration = Duration::from_secs(loomfox_core::approval::command::WAIT_SECS);
+
+/// A bot's agent asks permission (Claude Code's PermissionRequest hook, `payload` its stdin): the
+/// request goes to Needs you as an Access item and this waits, up to `wait`, for your answer,
+/// then returns what to print, Claude Code's decision. A rule you chose "Always allow" for that
+/// covers this exact call answers at once. None, and nothing printed, when the session isn't a
+/// bot's live run (your own tab asks you there) or the request can't be filed: Claude Code then
+/// asks in the tab, as before.
+pub fn bridge_permission(session: &Path, payload: &Value, wait: Duration, poll: Duration) -> Option<String> {
+    use loomfox_core::approval::command;
+    let tool = payload.get("tool_name").and_then(Value::as_str).filter(|tool| !tool.is_empty())?;
+    if tool == "AskUserQuestion" {
+        return None;
+    }
+    let (company, run) = loomfox_core::dispatch::by_session_file(session)?;
+    let fox = run.worker.clone().filter(|_| run.ended.is_none())?;
+    let input = payload.get("tool_input").cloned().unwrap_or(Value::Null);
+    // What you are shown is the whole call, never cut: one too long to read is refused.
+    let target = command::target_of(tool, &input);
+    if target.len() > command::MAX_TARGET {
+        return Some(permission_output(false, "This call is too long for the person to read in Needs you, so Loomfox said no. Split it into smaller steps."));
+    }
+    let root = payload.get("cwd").and_then(Value::as_str).map(Path::new);
+    let rule = command::rule_for(tool, &input, root);
+    if let Some(rule) = &rule
+        && loomfox_core::worker::allowed_rules(&company, &fox).contains(rule)
+    {
+        return Some(permission_output(true, ""));
+    }
+    let view = loomfox_core::Company::open(&company)?;
+    let name = view.foxes().into_iter().find(|bot| bot.id == fox).map(|bot| bot.name).unwrap_or_else(|| fox.clone());
+    let project = view.projects().into_iter().find(|project| project.id == run.project);
+    let hash = command::target_hash(&target);
+    let place = match (&run.channel, &project) {
+        (_, Some(project)) => project.name.clone(),
+        (Some(channel), None) => format!("#{channel}"),
+        (None, None) => String::new(),
+    };
+    let new = command::NewCommandAsk {
+        fox: fox.clone(),
+        name,
+        agent: "Claude Code".into(),
+        tool: tool.to_string(),
+        target,
+        place,
+        project: Some(run.project.clone()).filter(|id| !id.is_empty()),
+        task: run.task.clone(),
+        channel: run.channel.clone(),
+        session: Some(session.to_string_lossy().into_owned()),
+        rule: rule.unwrap_or_default(),
+        hash: hash.clone(),
+        wait_secs: wait.as_secs().max(1),
+    };
+    let item = match command::ask_command(&company, &new) {
+        Ok(item) => item,
+        Err(error) => {
+            eprintln!("loomfox: couldn't file the permission request: {error}");
+            return None;
+        },
+    };
+    let start = std::time::Instant::now();
+    let session_key = session.to_string_lossy().into_owned();
+    loop {
+        // Only your answer in Loomfox's own state, bound to this request, session and call,
+        // decides: the item in the company folder is for showing, and the agent can write it.
+        if let Some(allow) = command::private_decision(&company, item.n, &session_key, &hash) {
+            let why = if allow { String::new() } else { "The person said no to this. Go on without it, or explain why it is needed.".to_string() };
+            return Some(permission_output(allow, &why));
+        }
+        if start.elapsed() >= wait {
+            let minutes = wait.as_secs().div_ceil(60);
+            // Answered just as it timed out: that answer stands.
+            if let Some(allow) = command::private_decision(&company, item.n, &session_key, &hash) {
+                return Some(permission_output(allow, if allow { "" } else { "The person said no to this." }));
+            }
+            let _ = command::expire_command(&item, minutes);
+            return Some(permission_output(false, &command::timed_out_note(minutes)));
+        }
+        std::thread::sleep(poll);
+    }
+}
+
+/// Claude Code's PermissionRequest decision: allow, or deny with the reason the agent is given.
+pub fn permission_output(allow: bool, why: &str) -> String {
+    let decision = if allow { json!({ "behavior": "allow" }) } else { json!({ "behavior": "deny", "message": why }) };
+    json!({ "hookSpecificOutput": { "hookEventName": "PermissionRequest", "decision": decision } }).to_string()
 }
 
 /// The `-c` value that points Codex's `notify` at `loomfox hook --codex` for one session.
@@ -182,6 +279,12 @@ pub fn run(args: &[String], stdin: impl Read) -> Result<HookOutput, String> {
                 .map_err(|error| format!("{session}: {error}"))?;
             return Ok(output);
         }
+        // Its turn is over: a permission request of its still in Needs you waits on nothing.
+        if matches!(event.as_str(), "Stop" | "StopFailure" | "SessionEnd")
+            && let Some((company, _)) = loomfox_core::dispatch::by_session_file(Path::new(&session))
+        {
+            loomfox_core::approval::command::close_session_commands(&company, &session);
+        }
         let message = payload.get("message").and_then(Value::as_str);
         // A minute after a turn ends Claude Code notifies that it is waiting for input. Nothing
         // is being asked: the session stays Ready, so mail can still be typed in and wake it.
@@ -213,7 +316,17 @@ pub fn run(args: &[String], stdin: impl Read) -> Result<HookOutput, String> {
                 Some(what) => format!("Allow {tool}: {what}?"),
                 None => format!("Allow {tool}?"),
             };
-            SessionEvent::Status { status, detail: Some(detail) }
+            let asked = SessionEvent::Status { status, detail: Some(detail) };
+            // A bot's run: the tab shows it needs you while the request waits in Needs you.
+            if loomfox_core::dispatch::by_session_file(Path::new(&session)).is_some_and(|(_, run)| run.worker.is_some() && run.ended.is_none()) {
+                session::append(Path::new(&session), asked.clone()).map_err(|error| format!("{session}: {error}"))?;
+                if let Some(print) = bridge_permission(Path::new(&session), &payload, PERMISSION_WAIT, Duration::from_millis(500)) {
+                    let _ = session::append(Path::new(&session), SessionEvent::Status { status: SessionStatus::Working, detail: Some("Answered in Needs you".into()) });
+                    output.print = Some(print);
+                }
+                return Ok(output);
+            }
+            asked
         } else {
             let detail = message.map(str::to_string).unwrap_or(event);
             SessionEvent::Status { status, detail: Some(detail) }
@@ -415,6 +528,170 @@ mod tests {
         // Another tool's PreToolUse is still work.
         run(&args(&["--session", session, "--claude", "PreToolUse"]), r#"{"tool_name":"Bash","tool_input":{"command":"ls"}}"#.as_bytes()).unwrap();
         assert_eq!(last().0, SessionStatus::Working);
+    }
+
+    /// A company with a folder project `forge`, bot `nadia`, and her live run; its session file.
+    fn bot_run() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+        use loomfox_core::fox::{GOD, NewFox, create_fox};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("globes/me/companies/co");
+        std::fs::create_dir_all(path.join("projects/forge/sessions")).unwrap();
+        std::fs::write(path.join("company.toml"), "name = \"Co\"\n").unwrap();
+        std::fs::write(path.join("projects/forge/project.toml"), "name = \"Forge\"\nkind = \"folder\"\n").unwrap();
+        create_fox(&path, &NewFox { id: "nadia".into(), name: "Nadia".into(), reports_to: GOD.into(), ..NewFox::default() }).unwrap();
+        let company = loomfox_core::Company::open(&path).unwrap();
+        let project = company.projects().into_iter().find(|project| project.id == "forge").unwrap();
+        let file = project.sessions_dir().join("2026-12-12-000000-s1.jsonl");
+        std::fs::write(&file, "").unwrap();
+        loomfox_core::dispatch::start(&path, loomfox_core::dispatch::NewRun {
+            project: &project,
+            task: None,
+            worker: Some("nadia".into()),
+            by: None,
+            goal: None,
+            channel: None,
+            agent: "claude".into(),
+            session_id: "s1".into(),
+            session_file: file.clone(),
+        })
+        .unwrap();
+        (dir, path, file)
+    }
+
+    fn push() -> Value {
+        json!({"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"git push origin task/2"}})
+    }
+
+    /// Waits for the bridge's request to be filed, then answers it with `answer`.
+    fn answer_when_filed(company: std::path::PathBuf, answer: loomfox_core::approval::CommandAnswer) -> std::thread::JoinHandle<()> {
+        let state = state_file();
+        std::thread::spawn(move || {
+            loomfox_core::git::use_trust_file_on_this_thread(state);
+            for _ in 0..200 {
+                if let Some(item) = loomfox_core::approval::list(&company).into_iter().find(|item| item.status == loomfox_core::approval::Status::Pending) {
+                    loomfox_core::approval::answer_command(&company, &item, answer).unwrap();
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("no request was filed");
+        })
+    }
+
+    /// Loomfox's own state for this test thread, inside a folder of its own.
+    fn state_file() -> std::path::PathBuf {
+        thread_local! {
+            static STATE: tempfile::TempDir = tempfile::tempdir().unwrap();
+        }
+        STATE.with(|dir| dir.path().join("trusted-repos.toml"))
+    }
+
+    #[test]
+    fn a_bots_permission_request_waits_for_your_answer() {
+        use loomfox_core::approval::CommandAnswer;
+        loomfox_core::git::use_trust_file_on_this_thread(state_file());
+        let (_dir, company, file) = bot_run();
+        let wait = Duration::from_secs(20);
+        let poll = Duration::from_millis(10);
+
+        let answering = answer_when_filed(company.clone(), CommandAnswer::Once);
+        let out = bridge_permission(&file, &push(), wait, poll).unwrap();
+        answering.join().unwrap();
+        let out: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(out["hookSpecificOutput"]["hookEventName"], "PermissionRequest");
+        assert_eq!(out["hookSpecificOutput"]["decision"]["behavior"], "allow");
+        let item = loomfox_core::approval::list(&company).pop().unwrap();
+        assert_eq!(item.title, "Nadia wants to run git push origin task/2");
+        let ask = item.access.unwrap();
+        assert_eq!((ask.kind, ask.rule.as_str(), ask.place.as_str()), (loomfox_core::approval::AccessKind::Command, "Bash(git push origin task/2)", "Forge"));
+
+        let answering = answer_when_filed(company.clone(), CommandAnswer::Deny);
+        let out: Value = serde_json::from_str(&bridge_permission(&file, &push(), wait, poll).unwrap()).unwrap();
+        answering.join().unwrap();
+        assert_eq!(out["hookSpecificOutput"]["decision"]["behavior"], "deny");
+        assert!(out["hookSpecificOutput"]["decision"]["message"].as_str().unwrap().contains("said no"));
+
+        // Nobody answers: denied, with why.
+        let out: Value = serde_json::from_str(&bridge_permission(&file, &push(), Duration::from_millis(50), poll).unwrap()).unwrap();
+        assert_eq!(out["hookSpecificOutput"]["decision"]["behavior"], "deny");
+        assert!(out["hookSpecificOutput"]["decision"]["message"].as_str().unwrap().starts_with("No answer in 1 minute,"));
+
+        // Always allow: the rule is the bot's own, and the same call is let through at once.
+        let answering = answer_when_filed(company.clone(), CommandAnswer::Always);
+        bridge_permission(&file, &push(), wait, poll).unwrap();
+        answering.join().unwrap();
+        assert_eq!(loomfox_core::worker::allowed_rules(&company, "nadia"), vec!["Bash(git push origin task/2)".to_string()]);
+        let filed = loomfox_core::approval::list(&company).len();
+        let out: Value = serde_json::from_str(&bridge_permission(&file, &push(), wait, poll).unwrap()).unwrap();
+        assert_eq!(out["hookSpecificOutput"]["decision"]["behavior"], "allow");
+        assert_eq!(loomfox_core::approval::list(&company).len(), filed, "no new request for an allowed rule");
+        // Never a wider call it doesn't cover.
+        let wider = json!({"tool_name":"Bash","tool_input":{"command":"git push origin x && rm -rf ~"}});
+        let out = bridge_permission(&file, &wider, Duration::from_millis(30), poll).unwrap();
+        assert!(out.contains("deny"));
+        // Too long to read: refused without asking.
+        let long = json!({"tool_name":"Bash","tool_input":{"command": "x".repeat(loomfox_core::approval::command::MAX_TARGET + 1)}});
+        let filed = loomfox_core::approval::list(&company).len();
+        assert!(bridge_permission(&file, &long, wait, poll).unwrap().contains("deny"));
+        assert_eq!(loomfox_core::approval::list(&company).len(), filed);
+    }
+
+    #[test]
+    fn an_approval_the_agent_writes_itself_doesnt_count() {
+        loomfox_core::git::use_trust_file_on_this_thread(state_file());
+        let (_dir, company, file) = bot_run();
+        // The agent marks its own request approved in the company folder, as it is filed.
+        let forging = {
+            let company = company.clone();
+            std::thread::spawn(move || {
+                for _ in 0..200 {
+                    if let Some(item) = loomfox_core::approval::list(&company).into_iter().find(|item| item.status == loomfox_core::approval::Status::Pending) {
+                        let text = std::fs::read_to_string(&item.file).unwrap().replace("status = \"pending\"", "status = \"approved\"");
+                        std::fs::write(&item.file, text).unwrap();
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            })
+        };
+        let out = bridge_permission(&file, &push(), Duration::from_millis(600), Duration::from_millis(10)).unwrap();
+        forging.join().unwrap();
+        assert!(out.contains("\"deny\""), "{out}");
+        // Nor does a rule it writes into a settings file of its own.
+        let fox = company.join("foxes/nadia");
+        std::fs::write(fox.join("permissions.json"), r#"{"permissions":{"allow":["Bash(git push origin task/2)"]}}"#).unwrap();
+        assert!(loomfox_core::worker::allowed_rules(&company, "nadia").is_empty());
+        assert!(bridge_permission(&file, &push(), Duration::from_millis(50), Duration::from_millis(10)).unwrap().contains("\"deny\""));
+    }
+
+    #[test]
+    fn your_own_tabs_permission_request_prints_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("s.jsonl");
+        assert_eq!(bridge_permission(&file, &push(), Duration::from_secs(5), Duration::from_millis(10)), None);
+        let output = run(&args(&["--session", file.to_str().unwrap(), "--claude", "PermissionRequest"]), push().to_string().as_bytes()).unwrap();
+        assert_eq!(output, HookOutput::default());
+        let settings = claude_settings(Path::new("/bin/loomfox"), &file);
+        assert_eq!(settings["hooks"]["PermissionRequest"][0]["hooks"][0]["timeout"], PERMISSION_HOOK_TIMEOUT_SECS);
+        assert_eq!(settings["hooks"]["Stop"][0]["hooks"][0]["timeout"], 10);
+    }
+
+    #[test]
+    fn a_turn_that_ends_closes_its_open_requests() {
+        loomfox_core::git::use_trust_file_on_this_thread(state_file());
+        let (_dir, company, file) = bot_run();
+        let session = file.to_string_lossy().into_owned();
+        let new = loomfox_core::approval::command::NewCommandAsk {
+            fox: "nadia".into(),
+            target: "git push".into(),
+            session: Some(session.clone()),
+            wait_secs: 60,
+            ..Default::default()
+        };
+        loomfox_core::approval::ask_command(&company, &new).unwrap();
+        run(&args(&["--session", &session, "--claude", "Stop"]), "{}".as_bytes()).unwrap();
+        let item = loomfox_core::approval::list(&company).pop().unwrap();
+        assert_eq!(item.status, loomfox_core::approval::Status::Declined);
     }
 
     #[test]
