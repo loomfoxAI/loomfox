@@ -286,12 +286,12 @@ pub fn checklist(body: &str) -> Vec<(bool, String)> {
         .collect()
 }
 
-fn tasks_dir(project: &Project) -> PathBuf {
+pub(crate) fn tasks_dir(project: &Project) -> PathBuf {
     project.path.join("tasks")
 }
 
 /// `{n}-{slug}.md` → (n, stem).
-fn parse_name(name: &str) -> Option<(u32, String)> {
+pub(crate) fn parse_name(name: &str) -> Option<(u32, String)> {
     let stem = name.strip_suffix(".md")?;
     let (n, slug) = stem.split_once('-')?;
     let n: u32 = n.parse().ok()?;
@@ -566,7 +566,7 @@ fn update_with_body(project: &Project, task: &Task, change: impl FnOnce(&mut Met
 }
 
 /// `companies/{co}/` of a project in it.
-fn company_of(project: &Project) -> Option<PathBuf> {
+pub(crate) fn company_of(project: &Project) -> Option<PathBuf> {
     let projects = project.path.parent()?;
     (projects.file_name()? == "projects").then(|| projects.parent().map(Path::to_path_buf)).flatten()
 }
@@ -1138,7 +1138,7 @@ pub fn merge(project: &Project, task: &Task, commit_all: bool) -> Result<Task, T
 
 /// The commits on the task's branch that its base doesn't have; empty when merged, or when
 /// GitHub merged its pull request.
-fn unmerged(repo: &Path, task: &Task) -> Vec<String> {
+pub(crate) fn unmerged(repo: &Path, task: &Task) -> Vec<String> {
     let Some(branch) = task.branch.as_deref().filter(|branch| git::has_branch(repo, branch)) else { return Vec::new() };
     if task.pr.is_some() && task.merged_commit.is_some() {
         return Vec::new();

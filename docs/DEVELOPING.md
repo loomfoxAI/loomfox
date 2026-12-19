@@ -1494,6 +1494,10 @@ notice (`dx self-update` would break the match).
 
 ## Stubbed and known gaps
 
+- **Delete task, after Undo:** there is no in-app way to bring a task back from the Trash once
+  the toast is gone (the bundle and its `deleted/` record stay; put it back by hand). The kept
+  `trash/<id>` branch stays until deleted by hand.
+
 - **Needs you page** (`shell/pages/needs_you.rs`): Open lists what holds work under "Waiting on
   you" (approvals, access, questions; oldest first) and replies under "Replies to read"; the
   sidebar badge counts only the first group (the bell, menu bar, fox menu and Home still count
@@ -2162,6 +2166,40 @@ loomfox browser click N | fill N --text T | send N | pay N | download N
   Unarchive (`task::archive` / `task::unarchive`; a live run is refused, a dirty worktree asks
   Archive anyway). An archived task leaves the lists; the project page's Tasks tab has
   **Archived N** to list them, and its page says how to bring it back.
+- **Delete task.** Every task's ⋯ has a destructive Delete task…: the task page header, each
+  row and card on the Tasks page (⋯ on hover, or right-click), a sub-task's row, and Delete (⌫)
+  or the bulk bar's Delete for the picked rows (else the focused row). It works from any status,
+  Done and archived included. The sheet (`organisms/task_delete_sheet.rs`, from
+  `task_delete::preview`) says what goes: the task, its chat and its sessions' links; its
+  folder, naming uncommitted files; its branch, "has commits not merged into <base>" when it
+  does; its sub-tasks, with Delete them too or Keep them as top-level tasks; and the tasks that
+  wait for it (they stop waiting). One destructive button, "Delete FRG-12". While a session
+  runs on a task it takes, the button is Stop sessions and delete (kills them through the host,
+  waits up to 6 s, then deletes with what the host still lists). While one of its approvals is
+  being decided the button is off and the sheet says why. Without the host the app refuses
+  ("Couldn't check for running sessions"); the CLI (`loomfox task delete <task>
+  [--keep-subtasks]`, the same `task_delete::delete`) refuses unless the host is provably
+  absent (no socket, or nothing listening: `NotFound`/`ConnectionRefused`); any other error
+  (timeout, version, permission, no welcome) refuses.
+  `task_delete::delete` moves the task file and its sidecars (`.chat.jsonl`, `.edits.jsonl`,
+  `.files/`, `.report.md`) and its `work/{stem}` folder (`git worktree move`, so it stays a
+  linked worktree with its index and untracked files) to the globe's Trash
+  (`project::trash_dir()`, as fired bots and workflows) under `task-{id}/{n}-{project}-{stem}/`,
+  and records it in `deleted/task-{id}.json`. A folder project's folder and a legacy
+  `worktrees/{fox}` never move. Its branch is renamed to `trash/<id>`, merged or not: a delete
+  never deletes a branch, and renames one only when it is provably the task's own: named
+  `task/{stem}` (the name Loomfox makes) and none of `main`, `master`, the default branch
+  (`origin/HEAD`), the one checked out in the repository, a base of this or any other task, or a
+  branch another task names. Anything git can't answer (detached HEAD is told apart from an
+  error, `git::head_branch`) leaves it alone, and the sheet says "Kept branch X: it isn't only
+  this task's". Other tasks drop it from `deps`, `blocked`, `parent` and their `subtasks` order;
+  each linked session gets a `{"event":"relinked","task":null}` line (the session itself is
+  untouched; the host's wake and turn clocks don't count it as activity, recovery honours it);
+  its approvals lose their task. The Undo toast shows for 10 s and restores from the snapshot
+  the delete returned (`task_delete::undo`): only in the company it was deleted from, with the
+  record in `deleted/` unchanged, the bundle directly in the Trash, the task number and short
+  id not taken again, no folder at its place and its branch name free. After the toast the task
+  stays in the Trash. `loomfox task discard` and `archive` are unchanged.
 - **Workflow delete.** The workflow page's ⋯ beside Pause has Delete workflow…, a confirm dialog
   that moves it and its runs to the Trash (`workflow::delete`). While a run is under way the
   dialog says to stop it first and has no Delete.

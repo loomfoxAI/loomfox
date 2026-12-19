@@ -266,7 +266,7 @@ can reply, and the user sees only what you send this way.
 - `loomfox company` (list, show, skill add, skill remove): the companies; one's projects and bots; its skill library.
 - `loomfox project` (list, show, create, rename, hide, unhide, trust, remove) and `loomfox import`: projects, one at a time or many at once (see above).
 - `loomfox worker` (list, show, create, rename, set, soul, skill add, skill remove): bots; `set` changes who one reports to or its monthly budget.
-- `loomfox task` (list, show, ready, create, start, move, assign, block, unblock, parent, order, say, edit, diff, merge, pr, archive, unarchive, discard): a task's whole life; `ready` lists the ones whose waits are done, `pr` opens or shows its pull request, `archive` keeps the branch, `discard` drops it.
+- `loomfox task` (list, show, ready, create, start, move, assign, block, unblock, parent, order, say, edit, diff, merge, pr, archive, unarchive, delete, discard): a task's whole life; `ready` lists the ones whose waits are done, `pr` opens or shows its pull request, `archive` keeps the branch, `discard` drops it, `delete` moves it to the Trash (its own branch kept as `trash/<id>`; `--keep-subtasks` keeps its sub-tasks as top-level tasks; refused while a session runs on it).
 - `loomfox approval` (request, list, show, answer, approve, decline, request-changes, snooze, folder-access, revoke-folders): bots request and answer; approve, decline, request-changes, snooze and revoke-folders are the user's alone. `folder-access` shows what bots may do in folders unasked.
 - `loomfox connector` (list, request): connectors a bot can ask for.
 - `loomfox channel` (list, read, post, allow): channels; `allow` is the user's OK for bots to work in channel folders.

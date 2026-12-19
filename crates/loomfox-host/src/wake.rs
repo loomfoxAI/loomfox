@@ -177,7 +177,12 @@ pub fn agent_back(records: &[session::Record], now: u64) -> bool {
     let restarted = |record: &session::Record| matches!(record.event, session::SessionEvent::Resumed { .. } | session::SessionEvent::Restarted { .. });
     let Some(at) = records.iter().rposition(restarted) else { return true };
     let since = &records[at + 1..];
-    let ours = |record: &session::Record| matches!(&record.event, session::SessionEvent::Status { detail, .. } if detail.as_deref() == Some(crate::recover::RECOVERED));
+    // Loomfox's own lines: the resume's status, and a task link changed (a task deleted or
+    // brought back), which the agent never wrote.
+    let ours = |record: &session::Record| {
+        matches!(&record.event, session::SessionEvent::Status { detail, .. } if detail.as_deref() == Some(crate::recover::RECOVERED))
+            || matches!(record.event, session::SessionEvent::Relinked { .. })
+    };
     let starting = |record: &session::Record| match &record.event {
         session::SessionEvent::Conversation { .. } | session::SessionEvent::Transcript { .. } => true,
         session::SessionEvent::Status { detail, .. } => detail.as_deref() == Some("SessionStart"),
