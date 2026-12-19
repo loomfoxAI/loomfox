@@ -1420,18 +1420,22 @@ scripts/dev-hot.sh                    # --real-data to use your real Loomfox fol
 ```
 
 This runs `dx serve --hot-patch` on a debug build with the `hot-reload` feature (GPUI's
-Subsecond hot patching). Save a file and the running window redraws with the change within
-seconds, keeping its state; the log shows "GPUI hot reload applied". The script calls
-`~/.cargo/bin/dx`, since Homebrew's `dx` is Deno's. dx must be 0.7.10, the version of the
-`subsecond` crate GPUI pins.
+Subsecond hot patching). The first build takes about two minutes. After that, save a file and
+the running window redraws with the change in about 10 s, keeping its state; the log shows
+"GPUI hot reload applied". The script calls `~/.cargo/bin/dx`, since Homebrew's `dx` is Deno's.
+dx must be 0.7.10, the version of the `subsecond` crate GPUI pins: ignore its "new dx version"
+notice (`dx self-update` would break the match).
 
 - **Patched**: a view's `render` (`Render`, `RenderOnce`) and everything it calls.
 - **Not patched**: custom `Element` code (`request_layout`, `prepaint`, `paint`), `main` and
   setup that already ran, struct layouts and new fields, and `locales/*.yml` (compiled in by a
-  macro). Changes in the other workspace crates (`loomfox-core` and the rest) are not
-  patched: Subsecond patches only the app crate. Statics such as a `OnceLock` read from patched code can come back empty: the headline
+  macro). Statics such as a `OnceLock` read from patched code can come back empty: the headline
   font, picked once at start, falls back from Georgia to Inter until a restart. Press `r` in dx
   (or rerun the script) for a full rebuild.
+- **Only the app crate**: hyuskui's atoms (`app/src/ui`) patch, as they live in it. Saving a
+  change in another workspace crate (seen with `loomfox-core`) makes dx fail with
+  "Build failed: Missing rustc args for replay: 'loomfox'", and every later patch fails the same
+  way, even after you undo it. Restart the script after editing those crates.
 - **Debug only**: GPUI turns hot reloading on only with debug assertions, so a release build
   never has it, even with the feature on. Default builds don't link `subsecond` at all.
 - **Dev data**: by default the app uses `~/.loomfox-dev` (`LOOMFOX_DEV_DIR`) for
