@@ -272,6 +272,7 @@ impl Shell {
         self.co.fire = None;
         self.co.fire_undo = None;
         self.co.make_lead = None;
+        self.clear_delete_state();
     }
 
     /// The Make lead sheet's button.

@@ -982,6 +982,17 @@ pub enum TaskCommand {
         #[arg(long)]
         project: Option<String>,
     },
+    /// Delete the task, from any status: its record, chat and folder go to the Trash, its
+    /// branch is kept as `trash/<id>` unless fully merged, its sessions are unlinked, and tasks
+    /// waiting for it stop waiting. Refused while a session runs on it.
+    Delete {
+        task: String,
+        /// Keep its sub-tasks, as top-level tasks; without it they are deleted too.
+        #[arg(long)]
+        keep_subtasks: bool,
+        #[arg(long)]
+        project: Option<String>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]

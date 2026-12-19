@@ -68,6 +68,7 @@ pub mod simulator;
 pub mod skill_library;
 pub mod skills;
 pub mod task;
+pub mod task_delete;
 pub mod task_state;
 pub mod test_output;
 pub mod time;

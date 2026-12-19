@@ -115,6 +115,25 @@ pub fn host_live_files() -> Option<Vec<std::path::PathBuf>> {
     Some(loomfox_host::settle::live_files(&sessions.ok()?))
 }
 
+/// The session files of running sessions, for what must not act while one runs (a delete).
+/// None unless that is known: "none" only when the host is provably absent (no socket, or
+/// nothing listening on it: no session can run then). A host folder that can't be found, a
+/// timeout, another version, no welcome, a permission error or a failed list all give None.
+pub fn running_session_files() -> Option<Vec<std::path::PathBuf>> {
+    let host = match Host::connect(&loomfox_host::dir()?) {
+        Ok(host) => host,
+        Err(error) => return host_absent(&error).then(Vec::new),
+    };
+    let sessions = host.list();
+    host.close();
+    Some(loomfox_host::settle::live_files(&sessions.ok()?))
+}
+
+/// Whether connecting failed because no host is there at all.
+fn host_absent(error: &std::io::Error) -> bool {
+    matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused)
+}
+
 /// Waits until the terminal's output has been quiet for `quiet` (at most `limit`).
 fn settle(terminal: &mut Terminal, quiet: Duration, limit: Duration) {
     let start = Instant::now();
@@ -649,5 +668,20 @@ fn wait(session: u64, until: UntilArg, timeout: Duration) -> Result<Out> {
             return Err(Fail { message: format!("Timed out waiting for session {session}."), code: 2 });
         }
         std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+#[cfg(test)]
+mod delete_tests {
+    /// A delete may go ahead without asking the host only when no host is there.
+    #[test]
+    fn only_a_missing_host_means_no_session_runs() {
+        use std::io::{Error, ErrorKind};
+        assert!(super::host_absent(&Error::from(ErrorKind::NotFound)));
+        assert!(super::host_absent(&Error::from(ErrorKind::ConnectionRefused)));
+        for kind in [ErrorKind::TimedOut, ErrorKind::WouldBlock, ErrorKind::PermissionDenied, ErrorKind::Other, ErrorKind::UnexpectedEof] {
+            assert!(!super::host_absent(&Error::from(kind)), "{kind:?}");
+        }
+        assert!(!super::host_absent(&Error::other("session host speaks version 9")));
     }
 }

@@ -768,7 +768,8 @@ impl Shell {
         let last = ix + 1 == rows.len();
         let parent_id = self.tp.data.as_ref().and_then(|data| data.task.id.clone()).unwrap_or_default();
         let menu_open = self.tp.subs.menu.as_deref() == Some(row.id.as_str());
-        let (open_id, up_id, down_id, unlink_row, delete_path) = (id.clone(), id.clone(), id.clone(), row.clone(), row.path.clone());
+        let delete_target = self.current_company().and_then(|company| company.projects.get(row.project)).map(|project| (project.id.clone(), row.key.clone()));
+        let (open_id, up_id, down_id, unlink_row) = (id.clone(), id.clone(), id.clone(), row.clone());
         let menu = DropdownMenu::new(SharedString::from(format!("tp-sub-menu-{ix}")), menu_open)
             .side(Side::Bottom)
             .align(Align::End)
@@ -792,10 +793,12 @@ impl Shell {
                 this.tp.subs.menu = None;
                 this.change_subtask(&unlink_row, cx, |project, child| task::set_parent(project, child, None));
             })))
-            .item(MenuItem::new(t!("sub.delete")).icon_svg(TRASH).destructive(true).on_select(cx.listener(move |this, _, _, cx| {
+            .item(MenuItem::new(t!("sub.delete")).icon_svg(TRASH).destructive(true).disabled(delete_target.is_none()).on_select(cx.listener(move |this, _, _, cx| {
                 this.tp.subs.menu = None;
-                // The task store's own delete (discard), after its confirm.
-                this.open_discard(delete_path.clone(), cx);
+                // Delete task…'s sheet: what goes, then Undo.
+                if let Some(target) = delete_target.clone() {
+                    this.open_delete_tasks(vec![target], cx);
+                }
             })));
 
         let (toggle_row, open_id, drop_id, hover_id, menu_id) = (row.clone(), id.clone(), id.clone(), id.clone(), id.clone());

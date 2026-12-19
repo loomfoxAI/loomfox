@@ -12,6 +12,9 @@
 //! {"ts":"2026-12-03T14:09:02Z","event":"exit","code":0}
 //! ```
 //!
+//! `{"event":"relinked","task":null}` changes the task the session belongs to (Loomfox writes it
+//! when a task is deleted, and again on its Undo); it says nothing about the session itself.
+//!
 //! `status` is `working`, `needs_you`, `ready` or `idle`; `detail` is optional. `code` is null
 //! when a signal ended the process. The exit line may say `how` it ended (`"how":"closed"`):
 //! it is written by [`loomfox_core::run_end`], which also ends the session's dispatch: once, but
@@ -93,6 +96,12 @@ pub enum SessionEvent {
     Transcript {
         path: String,
     },
+    /// The task the session belongs to from here on, instead of its start's (None: none).
+    /// Loomfox writes it, never the agent: deleting a task unlinks its sessions, and Undo links
+    /// them again. Not something the session did.
+    Relinked {
+        task: Option<String>,
+    },
 }
 
 /// One line of a session file.
@@ -121,6 +130,19 @@ pub fn append(path: &Path, event: SessionEvent) -> io::Result<()> {
 pub fn read(path: &Path) -> io::Result<Vec<Record>> {
     let file = File::open(path)?;
     Ok(BufReader::new(file).lines().map_while(Result::ok).filter_map(|line| serde_json::from_str(&line).ok()).collect())
+}
+
+/// The task a session belongs to now: the last [`SessionEvent::Relinked`]'s, else its start's.
+pub fn task_of(records: &[Record]) -> Option<String> {
+    records
+        .iter()
+        .rev()
+        .find_map(|record| match &record.event {
+            SessionEvent::Relinked { task } => Some(task.clone()),
+            SessionEvent::Start { task, .. } => Some(task.clone()),
+            _ => None,
+        })
+        .flatten()
 }
 
 /// The last status a session reported, if any.
@@ -268,7 +290,8 @@ impl TurnClock {
             | SessionEvent::Closed
             | SessionEvent::Conversation { .. }
             | SessionEvent::Resumed { .. }
-            | SessionEvent::Restarted { .. } => {},
+            | SessionEvent::Restarted { .. }
+            | SessionEvent::Relinked { .. } => {},
         }
     }
 

@@ -343,6 +343,8 @@ pub(in crate::shell) fn event_words(event: &Event, name_of: &dyn Fn(&str) -> Str
         verb::REVIEW => around("review", task, ""),
         verb::DONE => around("done", task, ""),
         verb::DISCARDED => around("discarded", task, ""),
+        verb::DELETED => around("deleted", task, ""),
+        verb::UNDELETED => around("undeleted", task, ""),
         verb::TODO => around("todo", task, ""),
         verb::ASSIGNED => match &fox {
             Some(fox) => around("assigned", task, fox),
