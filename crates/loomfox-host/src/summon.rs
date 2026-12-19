@@ -949,7 +949,7 @@ pub fn retry_macos(host: impl FnOnce() -> Result<Arc<Host>, String>, globe: &Pat
     let held = approval::blocks::held_run(&company.path, item.n).ok_or("Loomfox didn't hold a run for that request.")?;
     // The bot is gone: nothing starts, and the request closes.
     if !company.foxes().iter().any(|fox| fox.id == held.fox) {
-        approval::blocks::forget_held_run(&company.path, item.n);
+        approval::blocks::forget_held_run(&company.path, item.n)?;
         approval::access_not_now(item)?;
         return Err(format!("{} is no longer in the company.", name_of(company, &held.fox)));
     }

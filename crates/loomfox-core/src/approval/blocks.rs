@@ -411,14 +411,43 @@ pub fn held_run(company: &Path, n: u32) -> Option<HeldRun> {
 
 /// The run macOS request `n` holds never starts: kept as declined, so a status written into
 /// the company folder later can't bring it back.
-pub fn forget_held_run(company: &Path, n: u32) {
-    let Some(file) = held_file(company, n) else { return };
-    let Some(mut held) = crate::read_regular(&file).and_then(|text| serde_json::from_str::<HeldRun>(&text).ok()) else { return };
-    held.declined = true;
-    held.prompt = None;
-    if write_private(&file, &held).is_err() {
-        let _ = std::fs::remove_file(&file);
+/// Nothing to do when no run is held; an error only when the hold can be neither kept as
+/// declined nor removed.
+pub fn forget_held_run(company: &Path, n: u32) -> Result<(), String> {
+    let Some(file) = held_file(company, n) else { return Ok(()) };
+    decline_file(&file)
+}
+
+/// Keeps the hold in `file` as declined, else removes it.
+fn decline_file(file: &Path) -> Result<(), String> {
+    if std::fs::symlink_metadata(file).is_err() {
+        return Ok(());
     }
+    let held = crate::read_regular(file).and_then(|text| serde_json::from_str::<HeldRun>(&text).ok());
+    if let Some(mut held) = held {
+        held.declined = true;
+        held.prompt = None;
+        if write_private(file, &held).is_ok() {
+            return Ok(());
+        }
+    }
+    std::fs::remove_file(file).map_err(|error| format!("Couldn't take back the held run in {}: {error}", file.display()))
+}
+
+/// Every run Loomfox holds for bot `fox` of `company` never starts (the bot was removed or
+/// fired), whatever the company folder's requests say.
+pub fn forget_bot_holds(company: &Path, fox: &str) -> Result<(), String> {
+    let Some(dir) = crate::git::state_file("macos-holds") else { return Ok(()) };
+    let Ok(entries) = std::fs::read_dir(&dir) else { return Ok(()) };
+    let company = canonical(company);
+    let mut failed = None;
+    for path in entries.flatten().map(|entry| entry.path()) {
+        let Some(held) = crate::read_regular(&path).and_then(|text| serde_json::from_str::<HeldRun>(&text).ok()) else { continue };
+        if held.company == company && held.fox == fox && !held.declined && let Err(why) = decline_file(&path) {
+            failed = Some(why);
+        }
+    }
+    failed.map_or(Ok(()), Err)
 }
 
 /// The company folder of an approval read from `approvals/` in it.
@@ -633,6 +662,29 @@ mod tests {
         assert!(held_run(&company, other.n).is_some());
         super::super::drop_access_requests(&company, "theo");
         assert_eq!(held_run(&company, other.n), None);
+    }
+
+    #[test]
+    fn holds_are_taken_back_from_loomfoxs_own_state_whatever_the_file_says() {
+        let (_dir, company) = company();
+        let new = NewMacosAsk { fox: "theo".into(), name: "Theo".into(), path: "/Users/me/Documents/forge".into(), folder: "Documents".into(), project: "forge".into(), project_name: "forge".into(), prompt: Some("Do it".into()), ..NewMacosAsk::default() };
+        // The file rewritten as another kind: Not now still takes the hold back.
+        let item = ask_macos(&company, &new).unwrap();
+        let text = std::fs::read_to_string(&item.file).unwrap().replace("kind = \"macos\"", "kind = \"folder_trust\"");
+        std::fs::write(&item.file, text).unwrap();
+        let rewritten = super::super::get(&company, &item.n.to_string()).unwrap();
+        super::super::access_not_now(&rewritten).unwrap();
+        assert_eq!(held_run(&company, item.n), None);
+        // Nothing held: nothing to do.
+        assert!(forget_held_run(&company, 999).is_ok());
+        // A bot removed: every hold of its is declined, even one whose file says it was decided,
+        // and another bot's stays.
+        let theirs = ask_macos(&company, &NewMacosAsk { project: "shop".into(), ..new.clone() }).unwrap();
+        let other = ask_macos(&company, &NewMacosAsk { fox: "mira".into(), name: "Mira".into(), ..new }).unwrap();
+        macos_granted(&theirs).unwrap();
+        forget_bot_holds(&company, "theo").unwrap();
+        assert_eq!(held_run(&company, theirs.n), None);
+        assert!(held_run(&company, other.n).is_some());
     }
 
     #[test]

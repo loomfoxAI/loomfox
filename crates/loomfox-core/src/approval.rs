@@ -1365,11 +1365,9 @@ pub fn access_not_now(approval: &Approval) -> Result<Approval, String> {
     if approval.kind != Kind::Access {
         return Err("Only an access request is set aside with Not now.".into());
     }
-    // A run macOS held never starts after Not now.
-    if approval.access.as_ref().is_some_and(|ask| ask.kind == AccessKind::Macos)
-        && let Some(company) = blocks::company_of(approval)
-    {
-        blocks::forget_held_run(company, approval.n);
+    // A run Loomfox held for it never starts after Not now, whatever the file says it is.
+    if let Some(company) = blocks::company_of(approval) {
+        blocks::forget_held_run(company, approval.n)?;
     }
     update(approval, |meta| {
         if meta.status != Status::Approved {
@@ -1386,6 +1384,9 @@ pub const NOT_NOW: &str = "Not now";
 /// Bot `fox` was removed: it stops waiting on access requests, and the ones nobody else waits
 /// on are closed.
 pub fn drop_access_requests(company: &Path, fox: &str) {
+    if let Err(why) = blocks::forget_bot_holds(company, fox) {
+        eprintln!("loomfox: {why}");
+    }
     for item in list(company).into_iter().filter(|item| item.kind == Kind::Access && item.status != Status::Approved) {
         let Some(ask) = &item.access else { continue };
         let mut waiters = ask.waiters();
@@ -1393,9 +1394,6 @@ pub fn drop_access_requests(company: &Path, fox: &str) {
             continue;
         }
         waiters.retain(|waiter| waiter.fox != fox);
-        if ask.kind == AccessKind::Macos {
-            blocks::forget_held_run(company, item.n);
-        }
         if waiters.is_empty() || ask.project.is_some() {
             let _ = update(&item, |meta| {
                 meta.status = Status::Declined;
