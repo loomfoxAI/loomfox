@@ -1072,7 +1072,7 @@ pub fn task(global: &Global, command: TaskCommand) -> Result<Out> {
         TaskCommand::Delete { task, keep_subtasks, project } => {
             let (project, item) = find_task(&here, project.as_deref(), &task)?;
             // What runs is the host's to say; a host that doesn't answer can't say nothing does.
-            let running = crate::agent::running_session_files().ok_or("The session host didn't answer, so Loomfox can't tell whether a session runs on the task. Nothing was deleted.")?;
+            let running = crate::agent::running_session_files().ok_or("Couldn’t check for running sessions: the session host didn’t answer. Nothing was deleted.")?;
             let trash = loomfox_core::project::trash_dir().ok_or("No Trash folder: set HOME.")?;
             let options = loomfox_core::task_delete::Options { keep_subtasks, running };
             let gone = loomfox_core::task_delete::delete(&here.company, &project, &item.key, &options, &trash)?;

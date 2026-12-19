@@ -66,9 +66,9 @@ pub struct Preview {
     /// What the branch is renamed to (`trash/FRG-12`), merged or not: a delete never deletes a
     /// branch. None when it has none, or it isn't only this task's ([`Preview::left_branch`]).
     pub kept_as: Option<String>,
-    /// Its branch, left as it is: it isn't provably only this task's (it is the base or the
-    /// default branch, checked out in the repository, named by another task, or not the one
-    /// Loomfox made for it), or git couldn't say.
+    /// Its branch, left as it is: it isn't provably only this task's (not the `task/{stem}`
+    /// Loomfox made for it, or a base, the default branch, checked out in the repository, or
+    /// named by another task), or git couldn't say.
     pub left_branch: Option<String>,
     /// Its sub-tasks.
     pub subtasks: Vec<TaskRef>,
@@ -282,30 +282,33 @@ enum TaskBranch {
     Shared(String),
 }
 
-/// What [`TaskBranch`] the task has. Its own only when every check says so; a git error on
-/// the way leaves it alone. Never the base it merges into, the repository's default branch or
-/// the one checked out in it, nor a branch another task names; and it is either checked out in
-/// the task's own worktree or the `task/{stem}` Loomfox made for it (the task file, which an
-/// agent can write, isn't trusted alone).
+/// What [`TaskBranch`] the task has. Its own only when every check says so, and anything git
+/// can't answer leaves it alone: it is named `task/{stem}`, the name Loomfox makes for it (the
+/// task file's `branch`, which an agent can write, isn't trusted alone, nor is what its folder
+/// has checked out); and it is none of `main`, `master`, the repository's default branch
+/// (`origin/HEAD`'s), the branch checked out in it, this task's base, or a branch another task
+/// names as its own or as its base.
 fn task_branch(repo: &Path, project: &Project, task: &Task, all: &[(Project, Task)]) -> TaskBranch {
     let Some(name) = task.branch.clone().filter(|branch| !branch.trim().is_empty()) else { return TaskBranch::None };
     if !git::has_branch(repo, &name) {
         return TaskBranch::None;
     }
-    if git::check_plain_branch(repo, &name).is_err() {
+    if name != format!("task/{}", task.stem) || git::check_plain_branch(repo, &name).is_err() {
         return TaskBranch::Shared(name);
     }
-    let base = task::base_branch(repo, task).map(|base| task::merge_target(&base).to_string());
-    let default = git::default_base(repo).map(|base| task::merge_target(&base).to_string());
-    let protected = [base, default, git::current_branch(repo)].into_iter().any(|other| other.as_deref() == Some(name.as_str()));
-    let others = all.iter().any(|(p, other)| {
-        !(p.path == project.path && other.key == task.key) && other.branch.as_deref() == Some(name.as_str())
-    });
-    let in_folder = own_folder(project, task).is_some_and(|dir| {
-        git::top_level(&dir).is_some_and(|top| canonical(&top) == canonical(&dir)) && git::current_branch(&dir).as_deref() == Some(name.as_str())
-    });
-    let made = name == format!("task/{}", task.stem);
-    if protected || others || !(in_folder || made) {
+    let (Some(default), Ok(head), Some(base)) = (git::default_base(repo), git::head_branch(repo), task::base_branch(repo, task)) else {
+        return TaskBranch::Shared(name);
+    };
+    let mut protected: Vec<String> = vec!["main".into(), "master".into(), task::merge_target(&default).into(), task::merge_target(&base).into()];
+    protected.extend(head);
+    for (p, other) in all {
+        if p.path == project.path && other.key == task.key {
+            continue;
+        }
+        protected.extend(other.branch.clone());
+        protected.extend(other.base.as_deref().map(|base| task::merge_target(base).to_string()));
+    }
+    if protected.iter().any(|other| other.trim() == name) {
         return TaskBranch::Shared(name);
     }
     TaskBranch::Own(name.clone(), task::unmerged(repo, task).len())

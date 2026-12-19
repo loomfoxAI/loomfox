@@ -985,6 +985,18 @@ pub fn current_branch(repo: &Path) -> Option<String> {
     (!branch.is_empty() && branch != "HEAD").then_some(branch)
 }
 
+/// The branch checked out at `repo`: None on a detached HEAD, an error when git couldn't say
+/// (unlike [`current_branch`], which reads both as None).
+pub fn head_branch(repo: &Path) -> Result<Option<String>, String> {
+    let (ok, stdout, stderr) = git_output(repo, &["symbolic-ref", "-q", "--short", "HEAD"])?;
+    match (ok, stdout.trim()) {
+        (true, name) if !name.is_empty() => Ok(Some(name.to_string())),
+        // `-q` on a detached HEAD: exit 1 and nothing said.
+        (false, _) if stderr.is_empty() && has_ref(repo, "HEAD") => Ok(None),
+        _ => Err(if stderr.is_empty() { "git couldn't read HEAD".into() } else { stderr }),
+    }
+}
+
 /// HEAD's short commit id, for a checkout on a detached HEAD (no branch).
 pub fn head_short(repo: &Path) -> Option<String> {
     let sha = git(repo, &["rev-parse", "--short", "HEAD"]).ok()?.trim().to_string();

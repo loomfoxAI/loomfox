@@ -171,12 +171,26 @@ fn a_task_naming_main_or_a_shared_branch_leaves_it_alone() {
     assert!(deleted.gone[0].branch.is_none() && git::has_branch(&s.repo, "main"), "main is never touched");
     assert_eq!(git::current_branch(&s.repo).as_deref(), Some("main"));
 
-    run(&s.repo, &["branch", "feature/shared"]);
-    let one = task::create(&s.project, &NewTask { title: "One".into(), branch: Some("feature/shared".into()), ..NewTask::default() }).unwrap();
-    task::create(&s.project, &NewTask { title: "Two".into(), branch: Some("feature/shared".into()), ..NewTask::default() }).unwrap();
-    assert_eq!(preview(&s.company, &s.project, &one.key).unwrap().left_branch.as_deref(), Some("feature/shared"));
+    // Named by another task too.
+    let one = task::start(&s.project, &s.make("One")).unwrap();
+    let mine = one.branch.clone().unwrap();
+    task::create(&s.project, &NewTask { title: "Two".into(), branch: Some(mine.clone()), ..NewTask::default() }).unwrap();
+    assert_eq!(preview(&s.company, &s.project, &one.key).unwrap().left_branch.as_deref(), Some(mine.as_str()));
     let deleted = s.delete(&one, false).unwrap();
-    assert!(deleted.gone[0].branch.is_none() && git::has_branch(&s.repo, "feature/shared"), "another task names it");
+    assert!(deleted.gone[0].branch.is_none() && git::has_branch(&s.repo, &mine), "another task names it");
+    s.undo(&deleted).unwrap();
+
+    // Another task's base.
+    let three = task::start(&s.project, &s.make("Three")).unwrap();
+    let three_branch = three.branch.clone().unwrap();
+    task::create(&s.project, &NewTask { title: "On top".into(), base: Some(three_branch.clone()), ..NewTask::default() }).unwrap();
+    assert_eq!(preview(&s.company, &s.project, &three.key).unwrap().left_branch.as_deref(), Some(three_branch.as_str()));
+
+    // Checked out in its own folder, but not the name Loomfox made: not proof it is its own.
+    let custom = task::start(&s.project, &task::create(&s.project, &NewTask { title: "Custom".into(), branch: Some("feature/custom".into()), ..NewTask::default() }).unwrap()).unwrap();
+    assert_eq!(git::current_branch(&custom.dir).as_deref(), Some("feature/custom"));
+    let deleted = s.delete(&custom, false).unwrap();
+    assert!(deleted.gone[0].branch.is_none() && git::has_branch(&s.repo, "feature/custom"));
     assert!(!git::local_branches(&s.repo).iter().any(|name| name.starts_with("trash/")));
 }
 

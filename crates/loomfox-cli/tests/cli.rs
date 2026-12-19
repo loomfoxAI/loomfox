@@ -838,6 +838,17 @@ fn task_delete_moves_it_to_the_trash_keeps_unmerged_work_and_frees_its_dependent
     std::fs::write(folder.join("draft.txt"), "not yet\n").unwrap();
     let repo = env.company().join("projects/booking/repo");
 
+    // A host folder that can't be read: whether a session runs can't be said, so nothing goes.
+    #[cfg(unix)]
+    {
+        std::fs::create_dir_all(&env.host).unwrap();
+        loomfox_core::platform::set_mode(&env.host, 0o000).unwrap();
+        let refused = env.fails(&["task", "delete", "1"], 1);
+        loomfox_core::platform::set_mode(&env.host, 0o700).unwrap();
+        assert!(refused.contains("Couldn’t check for running sessions") && refused.contains("Nothing was deleted"), "{refused}");
+        assert!(folder.is_dir() && env.ok(&["task", "list"]).contains("Try a new header"));
+    }
+
     let gone = env.json(&["task", "delete", "1", "--keep-subtasks"]);
     let kept = format!("trash/{id}");
     assert_eq!(gone["kept_branch"], kept.as_str());
