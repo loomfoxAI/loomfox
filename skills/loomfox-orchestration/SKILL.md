@@ -40,6 +40,8 @@ loomfox task start KTS-12 --project website --agent claude
   Start a Codex bot's task with `--agent codex`.
 - `--deps` takes task numbers or ids, comma separated. A task is ready when every task it
   waits for is Done, whatever its report says: read the report before you start the next one.
+  `task start` refuses a task whose dependencies aren't Done; `--anyway` is only for the user's
+  explicit "start it anyway".
 - `loomfox dispatch list` shows running dispatches and the mail waiting for them; their
   handles are `dispatch:<n>`.
 - More for a running bot: `loomfox send --to dispatch:7 --body "…"`. It arrives at the end

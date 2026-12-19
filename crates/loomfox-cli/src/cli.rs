@@ -848,6 +848,9 @@ pub enum TaskCommand {
         /// The first prompt. Default: the task's title and description.
         #[arg(long)]
         prompt: Option<String>,
+        /// Start it even though tasks it waits for aren't done (refused without this).
+        #[arg(long)]
+        anyway: bool,
     },
     /// Move the task to another status.
     Move {
