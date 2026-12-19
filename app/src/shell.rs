@@ -2238,6 +2238,13 @@ impl Render for Shell {
         root.size_full()
             .flex()
             .flex_col()
+            // Esc closes an open sheet before any box behind it takes the key (it would leave
+            // the box, and the next thing typed would go nowhere).
+            .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() && this.close_sheet_on_escape(cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .when(code, |this| {
                 this.on_action(cx.listener(|this, _: &NewTerminal, window, cx| this.new_tab(Launch::Shell, window, cx)))
                     .on_action(cx.listener(|this, _: &StartLastAgent, window, cx| this.start_last_agent(window, cx)))

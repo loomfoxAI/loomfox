@@ -846,6 +846,9 @@ impl Shell {
             self.tp.back = self.co.page.clone();
         }
         let same = self.tp.target.as_ref().is_some_and(|(p, k)| p == project && k == key);
+        // The task on screen opened again while you type in it (its reply box, an add row):
+        // the keys stay there, never on the page, whose single-key shortcuts would take them.
+        let typing_here = same && self.co.page == Page::Task && !self.tp.focus.is_focused(window) && self.tp.focus.contains_focused(window, cx);
         self.tp.target = Some((project.to_string(), key.to_string()));
         if !same {
             // Another task opens on its assignee's chat; the session's draft stays with it.
@@ -863,7 +866,9 @@ impl Shell {
         }
         self.co.page = Page::Task;
         self.co.error = None;
-        window.focus(&self.tp.focus, cx);
+        if !typing_here {
+            window.focus(&self.tp.focus, cx);
+        }
         self.load_task_page(cx);
         cx.notify();
     }
@@ -1714,11 +1719,12 @@ impl Shell {
             .flex_col()
             .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 // `]` shows or hides the panel, unless a text box is taking the keys.
-                if event.keystroke.key == "]" && !event.keystroke.modifiers.modified() && this.tp.focus.is_focused(window) {
+                let page_keys = this.tp.focus.is_focused(window) && !crate::shell::molecules::attachments::typing(window);
+                if event.keystroke.key == "]" && !event.keystroke.modifiers.modified() && page_keys {
                     let shown = this.tp_panel_shown();
                     this.set_task_panel(!shown, cx);
                     cx.stop_propagation();
-                } else if this.tp.focus.is_focused(window) && this.subtasks_key(event, window, cx) {
+                } else if page_keys && this.subtasks_key(event, window, cx) {
                     cx.stop_propagation();
                 }
             }))
@@ -4296,6 +4302,89 @@ mod tests {
             });
             cx.run_until_parked();
             (shell, cx)
+        }
+
+        fn reply_text(shell: &gpui::Entity<Shell>, cx: &mut VisualTestContext) -> String {
+            shell.read_with(cx, |shell, cx| shell.tp.reply.read(cx).text().to_string())
+        }
+
+        /// The bug: "Please do this task now." typed in the reply box opened Add sub-task at its
+        /// "s" and made a sub-task of the rest. Typed in the box, every key stays in the box.
+        #[gpui::test]
+        fn typing_in_the_reply_box_never_opens_add_subtask(cx: &mut TestAppContext) {
+            let (_dir, root, _project, made) = root();
+            let (shell, cx) = open(cx, &root, &made.key);
+            shell.update_in(cx, |shell, window, cx| {
+                let handle = shell.tp.reply.read(cx).focus_handle(cx);
+                window.focus(&handle, cx);
+            });
+            cx.run_until_parked();
+            cx.simulate_input("Please do this task now.");
+            cx.run_until_parked();
+            assert_eq!(reply_text(&shell, cx), "Please do this task now.");
+            assert!(shell.read_with(cx, |shell, _| shell.tp.subs.add.is_none()), "no Add sub-task row");
+        }
+
+        /// The same task opened again while you type (a notification, a card's link, a run
+        /// following its task) leaves the keys where you type them.
+        #[gpui::test]
+        fn opening_the_shown_task_again_keeps_the_reply_box_focused(cx: &mut TestAppContext) {
+            let (_dir, root, _project, made) = root();
+            let (shell, cx) = open(cx, &root, &made.key);
+            shell.update_in(cx, |shell, window, cx| {
+                let handle = shell.tp.reply.read(cx).focus_handle(cx);
+                window.focus(&handle, cx);
+            });
+            cx.run_until_parked();
+            cx.simulate_input("Plea");
+            let key = made.key.clone();
+            shell.update_in(cx, |shell, window, cx| shell.open_task_page("forge", &key, window, cx));
+            cx.run_until_parked();
+            cx.simulate_input("se do this task now.");
+            cx.run_until_parked();
+            assert_eq!(reply_text(&shell, cx), "Please do this task now.");
+            assert!(shell.read_with(cx, |shell, _| shell.tp.subs.add.is_none()), "no Add sub-task row");
+        }
+
+        /// The bug: with the Fire sheet open over a chat whose box had the keys, Esc only left
+        /// the box, the sheet stayed, and the next message typed went nowhere. Esc closes the
+        /// sheet first and the box keeps what you type.
+        #[gpui::test]
+        fn escape_closes_a_sheet_before_it_leaves_the_box(cx: &mut TestAppContext) {
+            let (_dir, root, _project, made) = root();
+            let company = root.join("globes/demo/companies/opn");
+            std::fs::create_dir_all(company.join("foxes/mira")).unwrap();
+            std::fs::write(company.join("foxes/mira/fox.toml"), "name = \"Mira\"\nagent = \"claude\"\n").unwrap();
+            let (shell, cx) = open(cx, &root, &made.key);
+            shell.update_in(cx, |shell, window, cx| {
+                shell.refresh(cx);
+                let handle = shell.tp.reply.read(cx).focus_handle(cx);
+                window.focus(&handle, cx);
+            });
+            cx.run_until_parked();
+            shell.update_in(cx, |shell, window, cx| {
+                shell.open_fire_sheet("mira", None, window, cx);
+                let handle = shell.tp.reply.read(cx).focus_handle(cx);
+                window.focus(&handle, cx);
+            });
+            cx.run_until_parked();
+            assert!(shell.read_with(cx, |shell, _| shell.co.fire.is_some()), "the sheet is open");
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+            assert!(shell.read_with(cx, |shell, _| shell.co.fire.is_none()), "Esc closed the sheet");
+            cx.simulate_input("Do it now");
+            cx.run_until_parked();
+            assert_eq!(reply_text(&shell, cx), "Do it now");
+        }
+
+        /// With the page itself focused (nothing typed in), S still opens Add sub-task.
+        #[gpui::test]
+        fn s_on_the_page_opens_add_subtask(cx: &mut TestAppContext) {
+            let (_dir, root, _project, made) = root();
+            let (shell, cx) = open(cx, &root, &made.key);
+            cx.simulate_keystrokes("s");
+            cx.run_until_parked();
+            assert!(shell.read_with(cx, |shell, _| shell.tp.subs.add.is_some()));
         }
 
         /// A To do task's page has Start once a hired bot has the task; nobody's, or once it

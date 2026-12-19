@@ -97,9 +97,9 @@ pub(crate) fn trace_of_session(session: &loomfox_core::usage::Session, live: boo
     TRACES.lock().map(|mut cache| cache.read(&session.transcripts, &session.file, live, false)).unwrap_or_default()
 }
 
-/// What a session's agent wrote in its own words in its last turn
-/// ([`loomfox_core::run_trace::last_turn_said`]): its Claude Code transcripts, or its Codex rollout.
-pub(crate) fn last_turn_said(session: &loomfox_core::usage::Session) -> String {
+/// A session's agent's final message of the turn that replied at `replied`
+/// ([`loomfox_core::run_trace::final_said`]): from its Claude Code transcripts, or its Codex rollout.
+pub(crate) fn final_said(session: &loomfox_core::usage::Session, replied: u64) -> Option<String> {
     let files: Vec<std::path::PathBuf> =
         if session.agent == "codex" { session.conversation.as_deref().and_then(codex_rollout).into_iter().collect() } else { session.transcripts.clone() };
     let mut text = String::new();
@@ -111,7 +111,7 @@ pub(crate) fn last_turn_said(session: &loomfox_core::usage::Session) -> String {
             }
         }
     }
-    loomfox_core::run_trace::last_turn_said(&text)
+    loomfox_core::run_trace::final_said(&text, replied)
 }
 
 /// Codex's rollout for conversation `thread`, looked up at most every [`LOOK_AGAIN`] seconds

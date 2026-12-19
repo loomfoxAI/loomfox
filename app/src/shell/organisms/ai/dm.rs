@@ -49,9 +49,16 @@ impl Shell {
 
     /// The answer on its way, shaped as the answer will be (the bot's face and name over its
     /// words) so the answer takes its place without a jump: "Thinking · 12s" ("Drafting" for
-    /// the lead) with its live line.
+    /// the lead) with its live line. While its run waits for your OK to work in its DM folder,
+    /// it says so instead, with the request in Needs you a click away.
     pub(in crate::shell) fn dm_busy_row(&self, bot: &FoxView, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let dm = &self.direct;
+        let held = self
+            .current_company()
+            .and_then(|company| loomfox_core::workflow_chat::held_by(&company.path, &dm.fox, &company.home.approvals).map(|item| item.n));
+        if let Some(n) = held {
+            return self.dm_held_row(bot, n, theme, cx);
+        }
         let now = loomfox_core::time::now_secs();
         let secs = now.saturating_sub(dm.busy_since.unwrap_or(now));
         let verb = if self.direct_drafting() { "dm.drafting" } else { "dm.thinking" };
@@ -67,6 +74,28 @@ impl Shell {
             .text_size(px(14.0))
             .font_features(crate::tokens::fonts::numeric())
             .child(crate::shell::molecules::chat::live_line(&format!("dm-busy-{}", bot.id), words, theme, cx))
+            .into_any_element();
+        probed("dm-busy", self.bot_message("dm-busy-row", head, vec![line]))
+    }
+
+    /// [`Self::dm_busy_row`] while the run waits on request `n` in Needs you: "Waiting for your
+    /// OK to work in its folder", and Open in Needs you.
+    fn dm_held_row(&self, bot: &FoxView, n: u32, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let face = self.bot_link("dm-busy-face", &bot.id, LinkLook::Face, crate::shell::molecules::foxes::fox_avatar(&bot.name, bot.portrait.as_ref(), 24.0), cx);
+        let name = self.bot_link("dm-busy-name", &bot.id, LinkLook::Name, bot.name.clone(), cx);
+        let role = bot.role.as_deref().map(crate::shell::organisms::workflow_chat::role_label);
+        let head = ai::message_head_by(face, name, role, None, None);
+        let open = crate::shell::pages::approval_detail::link_text("dm-held-open", t!("dm.held_open"))
+            .on_click(cx.listener(move |this, _, _, cx| this.go(crate::shell::templates::companies::Page::Approval(n), cx)));
+        let line = div()
+            .min_h(px(22.75))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(10.0))
+            .text_size(px(14.0))
+            .child(div().text_color(theme.muted_foreground).child(SharedString::from(t!("dm.held", who = bot.name.clone()).into_owned())))
+            .child(probed("dm-held-open", open))
             .into_any_element();
         probed("dm-busy", self.bot_message("dm-busy-row", head, vec![line]))
     }

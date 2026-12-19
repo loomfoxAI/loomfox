@@ -77,11 +77,19 @@ pub(in crate::shell) fn made_line(made: &Made, name: &str, start: Option<&Result
     };
     let state = match start {
         Some(Ok(_)) => t!("chat.started").into_owned(),
+        // Held at its folder: the task is Doing, as the task list says, and starts on Allow.
+        Some(Err(why)) if held(why) => t!("chat.held_doing", why = why.trim_end_matches('.')).into_owned(),
         Some(Err(why)) => t!("chat.not_started", why = why.trim_end_matches('.')).into_owned(),
         None if !made.waits_for.is_empty() => t!("chat.waits_for", ids = made.waits_for.join(", ")).into_owned(),
         None => t!("chat.to_do").into_owned(),
     };
     t!("chat.made", id = id, name = name, state = state).into_owned()
+}
+
+/// Whether a start was held for its folder's Allow in Needs you ([`crate::host::summon::HELD`]):
+/// the task moved to Doing and its run starts once you allow, so there is nothing to press again.
+pub(in crate::shell) fn held(why: &str) -> bool {
+    why.contains(crate::host::summon::HELD)
 }
 
 /// Why a start was refused.
@@ -356,6 +364,8 @@ impl Shell {
                                 .on_click(cx.listener(move |this, _, _, cx| this.chat_stop(&place, run, task.clone(), cx))),
                         ));
                     },
+                    // Held at its folder: it starts on Allow; another press would only hold it again.
+                    Some(Err(why)) if held(why) => {},
                     // Not started (you didn't ask, or it was refused): Start, unless it waits for another.
                     _ if item.waits_for.is_empty() && !(item.to_start && start.is_none()) => {
                         // What the card shows now is what this press approves.
@@ -521,6 +531,9 @@ mod tests {
         assert_eq!(made_line(&made, "Mira", Some(&Ok(3))), "Made KTS-12 for Mira · started");
         assert_eq!(made_line(&made, "Mira", None), "Made KTS-12 for Mira · to do");
         assert_eq!(made_line(&made, "Mira", Some(&Err("Mira is paused.".into()))), "Made KTS-12 for Mira · didn't start: Mira is paused");
+        // Held at its folder: Doing, as the task list says, and waiting on your Allow.
+        let held = format!("Mira {}.", crate::host::summon::HELD);
+        assert_eq!(made_line(&made, "Mira", Some(&Err(held))), "Made KTS-12 for Mira · doing, Mira waits for you to allow its folder in Needs you");
         let waiting = Made { id: Some("KTS-13".into()), waits_for: vec!["KTS-12".into()], ..made.clone() };
         assert_eq!(made_line(&waiting, "Reed", None), "Made KTS-13 for Reed · waits for KTS-12");
         let failed = Made { id: None, error: Some("no such project".into()), ..made };
