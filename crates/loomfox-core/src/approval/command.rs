@@ -4,7 +4,9 @@
 //! the answer ([`private_decision`]) and hands it to the agent. Nobody answers in time: the hook
 //! denies it and says why ([`expire_command`]).
 //!
-//! Loomfox never answers for you, and only ever lets one call through: Allow once or Deny.
+//! Loomfox never answers for you: Allow once lets one call through, Deny says no, and Always
+//! allow keeps a rule for that bot and that exact command ([`super::command_rules`]), which the
+//! hook then answers from without asking again.
 //!
 //! The agent can write the company folder, so nothing there is trusted. When the hook files a
 //! request it also writes the whole call (tool, input, folder, bot, session, number and a hash
@@ -23,6 +25,8 @@ use crate::time;
 
 /// The note on a command request you allowed once.
 pub const ALLOWED_ONCE: &str = "Allowed once";
+/// The note on a command request you always allowed.
+pub const ALWAYS_ALLOWED: &str = "Always allowed";
 /// The note on a command request you denied.
 pub const DENIED: &str = "Denied";
 /// The start of the note on a command request nobody answered in time.
@@ -41,6 +45,8 @@ pub const WAIT_SECS: u64 = 9 * 60;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommandAnswer {
     Once,
+    /// Once, and a rule for this bot and this exact command from now on.
+    Always,
     Deny,
 }
 
@@ -61,6 +67,9 @@ pub struct NewCommandAsk {
     pub cwd: String,
     /// Whether `cwd` is inside the run's own project folder.
     pub cwd_usual: bool,
+    /// Whether `fox` comes from Loomfox's own launch record of the session, not only the run
+    /// record in the company folder: only then can it be always allowed.
+    pub bound: bool,
     /// The project's name, or the channel ("#contribution").
     pub place: String,
     pub project: Option<String>,
@@ -105,12 +114,21 @@ pub struct CommandRecord {
     /// Whether `cwd` is inside the run's own project folder, as the hook found it.
     #[serde(default)]
     pub cwd_usual: bool,
+    /// Whether `fox` comes from Loomfox's own launch record ([`NewCommandAsk::bound`]).
+    #[serde(default)]
+    pub bound: bool,
 }
 
 impl CommandRecord {
     /// "Nadia wants to run git push origin task/2".
     pub fn title(&self) -> String {
         format!("{} wants to run {}", self.name, first_line(&self.target))
+    }
+
+    /// Whether Always allow can be offered for it: one plain shell command, run in the bot's own
+    /// folder, by a bot Loomfox's own launch record names.
+    pub fn can_always(&self) -> bool {
+        self.bound && self.cwd_usual && super::command_rules::can_always(&self.tool, &self.target)
     }
 }
 
@@ -274,6 +292,7 @@ pub fn ask_command(company: &Path, new: &NewCommandAsk) -> Result<Approval, Stri
         summary,
         why,
         cwd_usual: new.cwd_usual,
+        bound: new.bound,
     };
     let file = record_file(company, item.n).ok_or("No folder for Loomfox's own settings: set HOME.")?;
     if let Err(error) = write_private(&file, &record) {
@@ -318,6 +337,7 @@ pub fn shown(company: &Path, mut item: Approval) -> Approval {
     let mut ask = AccessRequest { kind: AccessKind::Command, expires, ..AccessRequest::default() };
     match record {
         Some(record) => {
+            ask.always = record.can_always();
             item.title = record.title();
             item.summary = record.summary.clone();
             item.requested_by = record.fox.clone();
@@ -358,8 +378,10 @@ pub fn expired(item: &Approval, now: u64) -> bool {
 
 /// Records your answer to request `n`, pressed on a screen that showed the call hashing to
 /// `shown_hash`. The bot, the session and the call come from its record, never the company
-/// folder; Allow once is refused unless the record matches what you were shown. A request
-/// already answered, timed out or gone can't be answered again.
+/// folder; Allow once is refused unless the record matches what you were shown. Always allow
+/// is refused too unless the record's call can have a rule ([`CommandRecord::can_always`]), and
+/// stores the rule before it lets the call through. A request already answered, timed out or
+/// gone can't be answered again.
 pub fn answer_command(company: &Path, n: u32, answer: CommandAnswer, shown_hash: &str) -> Result<Approval, String> {
     let current = super::get(company, &n.to_string())?;
     command_of(&current).ok_or("This isn't a request to run a command.")?;
@@ -374,12 +396,20 @@ pub fn answer_command(company: &Path, n: u32, answer: CommandAnswer, shown_hash:
     }
     let record = record(company, n);
     let (status, note) = match answer {
-        CommandAnswer::Once => {
+        CommandAnswer::Once | CommandAnswer::Always => {
             let Some(record) = &record else { return Err("Loomfox can't check this request, so it can't be allowed. Deny it.".into()) };
             if shown_hash.is_empty() || record.hash != shown_hash {
                 return Err("This request changed since it was shown, so it wasn't allowed. Open it again.".into());
             }
-            (Status::Approved, ALLOWED_ONCE)
+            if answer == CommandAnswer::Always {
+                if !record.can_always() {
+                    return Err("Always allow is only for one plain command run in the bot's own folder. Allow it once or deny it.".into());
+                }
+                super::command_rules::add_rule(company, &record.fox, &record.target)?;
+                (Status::Approved, ALWAYS_ALLOWED)
+            } else {
+                (Status::Approved, ALLOWED_ONCE)
+            }
         },
         CommandAnswer::Deny => (Status::Declined, DENIED),
     };
@@ -626,6 +656,37 @@ mod tests {
         answer_command(&company, item.n, CommandAnswer::Once, &hash).unwrap();
         assert_eq!(private_decision(&company, item.n, "/s/other.jsonl", &hash), None, "another session");
         assert_eq!(private_decision(&company, item.n, "/s/a.jsonl", &h("git push --force")), Some(false), "another call");
+    }
+
+    #[test]
+    fn always_allow_keeps_a_rule_only_for_one_plain_command_of_a_bound_bot() {
+        use super::super::command_rules::{covers, rules};
+        let (_dir, company) = company();
+        let date = |command: &str, bound: bool, cwd_usual: bool| NewCommandAsk {
+            target: command.into(),
+            input: json!({"command": command}),
+            bound,
+            cwd_usual,
+            ..ask()
+        };
+        let item = ask_command(&company, &date("date -u", true, true)).unwrap();
+        assert!(shown(&company, item.clone()).access.unwrap().always, "offered");
+        let decided = answer_command(&company, item.n, CommandAnswer::Always, &h("date -u")).unwrap();
+        assert_eq!((decided.status, decided.decision_note.as_deref()), (Status::Approved, Some(ALWAYS_ALLOWED)));
+        assert_eq!(private_decision(&company, item.n, "/s/a.jsonl", &h("date -u")), Some(true), "and this call runs");
+        assert!(covers(&company, "nadia", "Bash", &json!({"command": "date -u"})));
+        // Chaining, a bot only the company folder names, or another folder: never offered, and a
+        // press is refused with nothing stored.
+        for (command, bound, cwd_usual) in [("date -u; id", true, true), ("date | sh", true, true), ("uname -a", false, true), ("uname -a", true, false)] {
+            let item = ask_command(&company, &date(command, bound, cwd_usual)).unwrap();
+            assert!(!shown(&company, item.clone()).access.unwrap().always, "{command}");
+            assert!(answer_command(&company, item.n, CommandAnswer::Always, &h(command)).is_err(), "{command}");
+            assert_eq!(get(&company, item.n).status, Status::Pending, "still waits for Once or Deny");
+        }
+        // A press for a call other than the one shown is refused too.
+        let item = ask_command(&company, &date("uname -a", true, true)).unwrap();
+        assert!(answer_command(&company, item.n, CommandAnswer::Always, &h("date -u")).is_err());
+        assert_eq!(rules(&company).len(), 1);
     }
 
     #[test]

@@ -630,6 +630,10 @@ pub fn start(host: &Arc<Host>, company: &Company, spec: AgentSpec, start: Start)
     if let Err(error) = dispatch::record_launch_dir(&file.path, &folder) {
         eprintln!("loomfox: {error}");
     }
+    // And whose run it is: what an Always allow rule is checked against.
+    if let Err(error) = dispatch::record_launch_bot(&file.path, &company.path, worker) {
+        eprintln!("loomfox: {error}");
+    }
     let mut env = HashMap::new();
     env.insert("LOOMFOX_DISPATCH".to_string(), run.n.to_string());
     if let Some(memory) = &run.memory {

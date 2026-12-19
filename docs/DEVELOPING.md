@@ -640,6 +640,17 @@ loomfox hook --session <file> --status needs_you [--detail <text>]
   `PostToolUse` is not in the original mapping. It moves a tab off "needs you" once you answer a
   permission prompt and the tool runs. The `PermissionRequest` hook prints nothing, so Claude
   Code still asks you; Loomfox never answers it.
+- **A bot's command requests** (`hook::bridge_permission`, `approval::command`): in a bot's run
+  the `PermissionRequest` hook files the call to Needs you and waits for Allow once (⌘↵),
+  Always allow (A) or Deny (D). Always allow (`approval::command_rules`) keeps a rule for that
+  bot, its company and that exact command text (spaces at the ends trimmed, nothing else) in
+  Loomfox's state folder (`command-rules.json`), never in Claude Code's `--settings`. It is
+  offered only for one plain Bash command (an allowlist of characters: no quotes, `$`, `;`, `&`,
+  `|`, redirects, globs or line breaks; no `NAME=` prefix, no program by path, no shell,
+  interpreter or launcher), run in the folder Loomfox launched the run in, for a run whose bot
+  Loomfox recorded at launch (`dispatch::record_launch_bot`, not the run record in the company
+  folder). The hook answers a covered call without filing it. Rules are listed in Settings ›
+  Access with Remove. The bot's page has no list of them yet.
 - **Codex** starts as `codex -c 'notify=["<loomfox>","hook","--session","<file>","--codex"]'`.
   Codex runs that program with one JSON argument. Its only event, `agent-turn-complete`, maps to
   ready. Otherwise a running Codex tab shows working.

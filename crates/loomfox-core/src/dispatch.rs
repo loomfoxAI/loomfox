@@ -187,6 +187,41 @@ pub fn launch_dir(session: &Path) -> Option<PathBuf> {
     read_launch_dirs().get(session.to_string_lossy().as_ref())?.as_str().map(PathBuf::from)
 }
 
+/// Which bot of which company Loomfox launched each session for, in its own state: the run
+/// record in the company folder says so too, but the agent can rewrite that one.
+const LAUNCH_BOTS: &str = "launch-bots.json";
+
+fn read_launch_bots() -> serde_json::Map<String, serde_json::Value> {
+    crate::git::state_file(LAUNCH_BOTS)
+        .and_then(|file| crate::read_regular(&file))
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default()
+}
+
+/// Keeps, in Loomfox's own state, that session `session` is bot `fox`'s run in `company`.
+pub fn record_launch_bot(session: &Path, company: &Path, fox: &str) -> Result<(), String> {
+    let file = crate::git::state_file(LAUNCH_BOTS).ok_or("No folder for Loomfox's own settings: set HOME.")?;
+    let mut all = read_launch_bots();
+    while all.len() >= 500 {
+        let Some(first) = all.keys().next().cloned() else { break };
+        all.remove(&first);
+    }
+    let company = crate::approval::command::canonical(company);
+    all.insert(session.to_string_lossy().into_owned(), serde_json::json!({ "company": company, "fox": fox }));
+    crate::approval::command::write_private(&file, &serde_json::Value::Object(all))
+}
+
+/// The bot Loomfox launched session `session` for, if it launched it for one in `company`
+/// ([`record_launch_bot`]).
+pub fn launch_bot(session: &Path, company: &Path) -> Option<String> {
+    let all = read_launch_bots();
+    let entry = all.get(session.to_string_lossy().as_ref())?;
+    (entry["company"].as_str() == Some(crate::approval::command::canonical(company).as_str()))
+        .then(|| entry["fox"].as_str().filter(|fox| !fox.is_empty()).map(str::to_string))
+        .flatten()
+}
+
 pub fn start(company: &Path, new: NewRun) -> Result<Run, String> {
     let n = claim(company)?;
     let dir = runs_dir(new.project);
