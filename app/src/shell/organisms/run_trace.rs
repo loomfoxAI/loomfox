@@ -97,6 +97,23 @@ pub(crate) fn trace_of_session(session: &loomfox_core::usage::Session, live: boo
     TRACES.lock().map(|mut cache| cache.read(&session.transcripts, &session.file, live, false)).unwrap_or_default()
 }
 
+/// What a session's agent wrote in its own words in its last turn
+/// ([`loomfox_core::run_trace::last_turn_said`]): its Claude Code transcripts, or its Codex rollout.
+pub(crate) fn last_turn_said(session: &loomfox_core::usage::Session) -> String {
+    let files: Vec<std::path::PathBuf> =
+        if session.agent == "codex" { session.conversation.as_deref().and_then(codex_rollout).into_iter().collect() } else { session.transcripts.clone() };
+    let mut text = String::new();
+    for path in &files {
+        if let Some(more) = loomfox_core::read_regular(path) {
+            text.push_str(&more);
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+        }
+    }
+    loomfox_core::run_trace::last_turn_said(&text)
+}
+
 /// Codex's rollout for conversation `thread`, looked up at most every [`LOOK_AGAIN`] seconds
 /// while there is none.
 fn codex_rollout(thread: &str) -> Option<std::path::PathBuf> {
