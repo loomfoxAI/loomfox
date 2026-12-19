@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui::{
-    AnyElement, Context, Entity, ExternalPaths, FontWeight, Hsla, Image, ImageFormat, ObjectFit, Subscription,
+    AnyElement, Context, Entity, ExternalPaths, FocusHandle, FontWeight, Hsla, Image, ImageFormat, ObjectFit, Subscription,
     Window, div, img, prelude::*, px, rgb,
 };
 use loomfox_core::fox::GOD;
@@ -78,13 +78,18 @@ pub(in crate::shell) struct OnboardUi {
     /// only then: a dialog a chat opened under your typing must not take the Return you meant
     /// for the chat.
     pub armed: bool,
+    /// The dialog's own focus, not a field's: a dialog that came up by itself holds the keys
+    /// here, so Escape reaches it and typing goes nowhere.
+    focus: FocusHandle,
+    /// Where focus was when a chat opened Hire (the chat's composer); Escape closes back there.
+    return_focus: Option<FocusHandle>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl OnboardUi {
     pub fn new(cx: &mut Context<Shell>) -> Self {
         let search = cx.new(|cx| TextInput::new(cx).bare().font_size(px(15.0)).placeholder("Search templates"));
-        let name = cx.new(|cx| TextInput::new(cx).bare().font_size(px(24.0)).placeholder("Name"));
+        let name = cx.new(|cx| TextInput::new(cx).bare().centered().font_size(px(24.0)).placeholder("Name"));
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.subscribe(&search, |this: &mut Shell, _, event: &InputEvent, cx| {
             if let InputEvent::Change(_) = event {
@@ -116,6 +121,8 @@ impl OnboardUi {
             describe: false,
             more: false,
             armed: false,
+            focus: cx.focus_handle(),
+            return_focus: None,
             _subscriptions: subscriptions,
         }
     }
@@ -434,6 +441,7 @@ impl Shell {
         ui.describe = false;
         ui.more = false;
         ui.armed = true;
+        ui.return_focus = None;
         ui.search.update(cx, |input, cx| input.set_text("", window, cx));
         if ui.pick.as_deref().and_then(bots::template).is_none() {
             ui.pick = bots::templates().first().map(|t| t.id.clone());
@@ -454,10 +462,28 @@ impl Shell {
         window.focus(&handle, cx);
     }
 
-    /// Closes Hire, back where it was opened from.
-    fn close_hire(&mut self, cx: &mut Context<Self>) {
+    /// Closes Hire, back where it was opened from: a chat gets its composer back, with what you
+    /// were typing.
+    pub(in crate::shell) fn close_hire(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.hire.onboard.step = None;
-        self.close_settings(cx);
+        let back = self.hire.onboard.return_focus.take();
+        self.new_fox.open = false;
+        // A draft still being written is dropped.
+        self.hire.run += 1;
+        self.hire.busy = None;
+        self.refocus = true;
+        cx.notify();
+        if let Some(back) = back {
+            self.refocus = false;
+            window.focus(&back, cx);
+        }
+    }
+
+    /// Make it yours came up by itself (a chat answer, a finished draft), maybe while you were
+    /// typing: it takes no Return and no typing until you click it. Escape still reaches it.
+    fn onboard_hold(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hire.onboard.armed = false;
+        window.focus(&self.hire.onboard.focus, cx);
     }
 
     /// "Describe who you need instead" and back: the brief, or the templates. Leaving the brief
@@ -568,6 +594,7 @@ impl Shell {
         // The agent picked its connectors and the rest: the whole form shows, so you see what
         // it chose before Hire.
         self.hire.onboard.more = true;
+        self.onboard_hold(window, cx);
     }
 
     /// Opens Hire on Make it yours, filled in as a chat asked ("hire a designer who reports to
@@ -581,7 +608,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let back = window.focused(cx).unwrap_or_else(|| self.root_focus.clone());
         self.open_hire(reports_to, window, cx);
+        self.hire.onboard.return_focus = Some(back);
         for (input, value) in [(&self.new_fox.name, name), (&self.new_fox.role, role), (&self.hire.brief, brief)] {
             if !value.trim().is_empty() {
                 input.update(cx, |input, cx| input.set_text(value, window, cx));
@@ -590,10 +619,7 @@ impl Shell {
         // No template: what the chat asked for is the bot.
         self.hire.onboard.pick = None;
         self.onboard_to_face(window, cx);
-        // Opened by an answer, maybe while you were typing: it takes no focus and no Return
-        // until you touch it. A click on Hire (or ⌘↵ once you're in it) still hires.
-        self.hire.onboard.armed = false;
-        window.blur(cx);
+        self.onboard_hold(window, cx);
     }
 
     /// Back to What's your goal?, keeping the face and name picked.
@@ -695,7 +721,7 @@ impl Shell {
         }
         let keys = &event.keystroke.modifiers;
         let armed = self.hire.onboard.armed;
-        if event.keystroke.key != "enter" {
+        if key_arms(&event.keystroke.key, self.hire.onboard.focus.is_focused(window)) {
             self.hire.onboard.armed = true;
         }
         let in_lines = self.onboard_inputs().iter().any(|(input, lines)| *lines && input.read(cx).is_focused(window));
@@ -709,22 +735,25 @@ impl Shell {
             ("enter", _) if menu => return,
             ("enter", _) if in_lines && !keys.platform => return,
             ("enter", Step::Goal) => self.onboard_continue(window, cx),
-            ("enter", Step::Face) if !face_enter_hires(armed, keys.platform) => return,
+            // Swallowed, so Settings' ⌘↵ doesn't hire either.
+            ("enter", Step::Face) if !face_enter_hires(armed) => {},
             ("enter", Step::Face) => self.onboard_hire(window, cx),
             ("escape", _) if menu => {
                 self.new_fox.reports_open = false;
                 self.hire.model_open = false;
                 cx.notify();
             },
+            // A chat opened it on Make it yours: there is no first step to go back to.
+            ("escape", Step::Face) if self.hire.onboard.return_focus.is_some() => self.close_hire(window, cx),
             ("escape", Step::Face) => self.onboard_back(window, cx),
             ("escape", Step::Goal) if describe => self.onboard_describe(false, window, cx),
-            ("escape", Step::Goal) => self.close_hire(cx),
+            ("escape", Step::Goal) => self.close_hire(window, cx),
             _ => return,
         }
         cx.stop_propagation();
     }
 
-    /// The dialog: What's your goal? or Make it yours, over Settings while Hire is open.
+    /// The dialog: What's your goal? or Make it yours, over the page you're on while Hire is open.
     pub(in crate::shell) fn hire_onboard(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let step = self.hire.onboard.step?;
         let (left, right) = match (step, self.hire.onboard.describe) {
@@ -779,11 +808,14 @@ impl Shell {
                 .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| this.onboard_key(event, window, cx)))
                 // A click beside the card on the first step closes Hire; on Make it yours it
                 // would drop what was picked, so it does nothing there.
-                .on_click(cx.listener(|this, _, _, cx| {
+                .on_click(cx.listener(|this, _, window, cx| {
                     if this.hire.onboard.step == Some(Step::Goal) {
-                        this.close_hire(cx);
+                        this.close_hire(window, cx);
                     }
                 }))
+                // The dialog's own focus, on an element no click lands on: a click focuses
+                // what tracks focus under it, and this must never take focus from a field.
+                .child(div().absolute().size_0().track_focus(&self.hire.onboard.focus))
                 .child(card)
                 .into_any_element(),
         )
@@ -1489,10 +1521,15 @@ impl Shell {
     }
 }
 
-/// Whether Return on Make it yours hires: ⌘↵ always, a plain Return only once you've touched
-/// the dialog.
-fn face_enter_hires(armed: bool, platform: bool) -> bool {
-    armed || platform
+/// Whether Return (or ⌘↵) on Make it yours hires: only once you've touched the dialog.
+fn face_enter_hires(armed: bool) -> bool {
+    armed
+}
+
+/// Whether a key arms Make it yours: typing in its fields does; keys on the dialog's own focus
+/// (it came up by itself) and Return never do.
+fn key_arms(key: &str, on_dialog: bool) -> bool {
+    key != "enter" && !on_dialog
 }
 
 /// A tint's name key ("Apricot" → `hire.tint_apricot`).
@@ -1585,9 +1622,19 @@ mod tests {
 
     #[test]
     fn a_plain_return_hires_only_after_you_touch_the_dialog() {
-        assert!(!face_enter_hires(false, false), "opened by a chat: Return you meant for the chat");
-        assert!(face_enter_hires(false, true), "⌘↵ is a deliberate hire");
-        assert!(face_enter_hires(true, false));
+        assert!(!face_enter_hires(false), "opened by a chat: Return you meant for the chat");
+        assert!(face_enter_hires(true));
+    }
+
+    #[test]
+    fn a_dialog_that_came_up_by_itself_is_not_armed_by_typing() {
+        // A chat answer or a finished draft puts focus on the dialog itself: letters, Return
+        // and ⌘↵ typed for something else never arm it, so they never hire.
+        for key in ["a", "enter", "space", "tab"] {
+            assert!(!key_arms(key, true), "{key} on the held dialog");
+        }
+        assert!(key_arms("a", false), "typing in its fields arms it");
+        assert!(!key_arms("enter", false));
     }
 
     #[test]

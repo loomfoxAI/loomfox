@@ -643,14 +643,18 @@ loomfox hook --session <file> --status needs_you [--detail <text>]
 - **A bot's command requests** (`hook::bridge_permission`, `approval::command`): in a bot's run
   the `PermissionRequest` hook files the call to Needs you and waits for Allow once (⌘↵),
   Always allow (A) or Deny (D). Always allow (`approval::command_rules`) keeps a rule for that
-  bot, its company and that exact command text (spaces at the ends trimmed, nothing else) in
-  Loomfox's state folder (`command-rules.json`), never in Claude Code's `--settings`. It is
-  offered only for one plain Bash command (an allowlist of characters: no quotes, `$`, `;`, `&`,
-  `|`, redirects, globs or line breaks; no `NAME=` prefix, no program by path, no shell,
-  interpreter or launcher), run in the folder Loomfox launched the run in, for a run whose bot
-  Loomfox recorded at launch (`dispatch::record_launch_bot`, not the run record in the company
-  folder). The hook answers a covered call without filing it. Rules are listed in Settings ›
-  Access with Remove. The bot's page has no list of them yet.
+  bot, its company, the canonical folder it ran in and that exact command text (spaces at the
+  ends trimmed, nothing else) in Loomfox's state folder (`command-rules.json`), never in Claude
+  Code's `--settings`. It is offered only when the Bash input holds nothing but `command`,
+  `description` and `timeout` (`dangerouslyDisableSandbox` only as false; any other field is
+  shown on the request), the command uses an allowlist of characters (no quotes, `$`, `;`, `&`,
+  `|`, redirects, globs or line breaks), and its program is on `command_rules::PROGRAMS`
+  (read-only programs such as date, ls, cat; not git, whose repository config can run programs),
+  run in the folder Loomfox launched the run in, for a run whose bot Loomfox recorded at launch
+  (`dispatch::record_launch_bot`, not the run record in the company folder). The hook answers a
+  covered call, in exactly the rule's folder, without filing it. Rules are listed in Settings ›
+  Access with Remove; firing a bot drops its rules (`fire::revoke_all`) and Undo doesn't bring
+  them back. The bot's page has no list of them yet.
 - **Codex** starts as `codex -c 'notify=["<loomfox>","hook","--session","<file>","--codex"]'`.
   Codex runs that program with one JSON argument. Its only event, `agent-turn-complete`, maps to
   ready. Otherwise a running Codex tab shows working.
@@ -1385,6 +1389,8 @@ The screenshot run also understands these variables:
   thread (starting up, or thinking for 12s; `reed:6` reads dispatch run 6 and its live session,
   for Working with Stop) and `LOOMFOX_SCREENSHOT_PENDING=<text>` your post
   sending there (`!<text>`: not sent); neither runs or posts anything.
+  `LOOMFOX_SCREENSHOT_DM_BUSY=1` shows the open DM's answer on its way (12s), with Stop and
+  its Esc hint; nothing runs.
   `LOOMFOX_SCREENSHOT_TASK_SENT=<sending|queued|woken|typed|held>:<epoch>` shows the shown task's chat as
   after Send to its bot at that time; the row under your message follows its session's own
   signals (`typed`) and writes nothing.

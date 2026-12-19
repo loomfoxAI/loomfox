@@ -601,8 +601,6 @@ impl Shell {
             return;
         }
         if self.agent_settings.open && mode != self.mode {
-            // Leaving through the top bar, not back to where Settings was opened from.
-            self.hire.back = None;
             self.close_settings(cx);
         }
         self.mode = mode;
