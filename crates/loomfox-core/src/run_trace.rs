@@ -787,6 +787,14 @@ struct Settle {
     last_at: Option<u64>,
 }
 
+/// When the turn `trace` tells of began, while a step of it still runs ([`Trace::running`]: read
+/// live, after its agent last said its turn ended): what a session's own state reads
+/// ([`SessionFacts::turn_runs`](crate::task_state::SessionFacts::turn_runs)), so it works
+/// exactly when its chat says so. None while nothing runs.
+pub fn turn_runs(trace: &Trace) -> Option<u64> {
+    trace.running().then(|| trace.turns.last().copied().or(trace.first).unwrap_or(0))
+}
+
 /// Whether a step that began at `began` and has no end yet still runs: only while its program
 /// runs (`live`) and its agent hasn't said, since the step began, that its turn ended (`ended`).
 /// Not whether hooks spoke lately: a command can run quietly for an hour.
@@ -1842,6 +1850,61 @@ More text."#;
         text.pop();
         let thinking = read_codex_until(&lines(&text), true, ended).unwrap();
         assert!(matches!(thinking.items.last(), Some(Item::Thinking { state: State::Running, .. })), "{:?}", thinking.items);
+    }
+
+    /// A bot's Codex session, its first turn ended by its notify at 6 (`ready`): its state as
+    /// the Sessions panel, Code mode's rows and the bot page show it, from its rollout.
+    fn codex_session_state(rollout: &[String], ended: u32, now: u32) -> crate::task_state::TaskState {
+        use crate::task_state::{Liveness, SessionFacts, for_session};
+        let secs = |at_secs: u32| time::parse_rfc3339(&at(at_secs)).unwrap();
+        let session = crate::usage::Session {
+            id: "2026-12-08-100000-0e".into(),
+            agent: "codex".into(),
+            fox: Some("reed".into()),
+            task: Some("1-gift-cards".into()),
+            started: secs(0),
+            last: secs(ended),
+            status: Some("ready".into()),
+            detail: Some("agent-turn-complete".into()),
+            ..crate::usage::Session::default()
+        };
+        let trace = read_codex_until(&lines(rollout), true, Some(secs(ended))).unwrap();
+        let facts = SessionFacts { session: &session, liveness: Liveness::Alive, open_jobs: Vec::new(), turn_runs: turn_runs(&trace) };
+        for_session(&facts, false, secs(0), secs(now))
+    }
+
+    #[test]
+    fn a_codex_turn_begun_by_typed_mail_works_until_its_notify_ends_it() {
+        use crate::task_state::TaskState;
+        let mut text = codex_start();
+        text.extend([
+            codex_shell(2, "c1", "cargo test"),
+            codex_output(4, "c1", "ok", 0),
+            codex(5, "response_item", json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Done."}]})),
+        ]);
+        // At its prompt after its notify: Idle, however long nothing comes (the mail typed in
+        // was never picked up: nothing in its rollout says it works).
+        assert_eq!(codex_session_state(&text, 6, 7), TaskState::Idle);
+        assert_eq!(codex_session_state(&text, 6, 59 * 60), TaskState::Idle, "quiet for long, as before");
+        // Mail typed in at 8 began a turn with a command still open: Working, though its hooks
+        // still say Ready.
+        text.extend([
+            codex(8, "response_item", json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Mail from Mira: now the docs"}]})),
+            codex_shell(9, "c2", "sed -n 340,366p docs/cli.md"),
+        ]);
+        assert_eq!(codex_session_state(&text, 6, 12 * 60), TaskState::Working { detail: None });
+        let trace = read_codex_until(&lines(&text), true, time::parse_rfc3339(&at(6))).unwrap();
+        assert_eq!(turn_runs(&trace), time::parse_rfc3339(&at(8)), "its turn counts from the mail");
+        // Picked up but no step yet: it thinks, so it works.
+        text.pop();
+        assert_eq!(codex_session_state(&text, 6, 9), TaskState::Working { detail: None });
+        // Its notify said that turn ended (agent-turn-complete at 20): at its prompt again.
+        text.extend([
+            codex_shell(10, "c2", "sed -n 340,366p docs/cli.md"),
+            codex_output(12, "c2", "docs", 0),
+            codex(14, "response_item", json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Docs done."}]})),
+        ]);
+        assert_eq!(codex_session_state(&text, 20, 21), TaskState::Idle);
     }
 
     #[test]

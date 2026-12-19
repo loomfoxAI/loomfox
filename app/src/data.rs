@@ -1152,7 +1152,8 @@ fn home(
     let by_session = usage::spend_by_session(company, &month);
     let now = loomfox_core::time::now_secs();
     let app_started = app_started(now);
-    let every = usage::sessions(company);
+    let mut every = usage::sessions(company);
+    every.iter_mut().for_each(note_turn);
     let mut feed = loomfox_core::activity::recent(company, FEED_EVENTS);
     // An "interrupted" line its own run contradicts (written before the spawn grace) isn't told.
     feed.retain(|event| {
@@ -1474,8 +1475,9 @@ pub fn rederive(companies: &mut [CompanyView]) -> bool {
     for company in companies {
         let before = company.home.runs.len();
         company.home.runs.retain_mut(|run| {
+            note_turn(&mut run.session);
             let liveness = liveness(&run.session.file);
-            let facts = SessionFacts { session: &run.session, liveness, open_jobs: run.open_jobs.clone() };
+            let facts = SessionFacts { session: &run.session, liveness, open_jobs: run.open_jobs.clone(), turn_runs: turn_runs(&run.session) };
             let state = task_state::derive(run.status.unwrap_or(TaskStatus::Doing), &[facts], app_started, now);
             run.reachable = !run.session.exited && may_run(liveness);
             if state != run.state {
@@ -1490,9 +1492,11 @@ pub fn rederive(companies: &mut [CompanyView]) -> bool {
         changed |= company.home.runs.len() != before;
         // A bot's chat run: its turn as its session tells it now (Stop ends "Working").
         for run in &mut company.home.dispatches {
-            let Some(session) = run.session.as_ref() else { continue };
+            let Some(session) = run.session.as_mut() else { continue };
+            note_turn(session);
+            let session = &*session;
             let liveness = liveness(&session.file);
-            let facts = SessionFacts { session, liveness, open_jobs: run.open_jobs.clone() };
+            let facts = SessionFacts { session, liveness, open_jobs: run.open_jobs.clone(), turn_runs: turn_runs(session) };
             let state = Some(task_state::of_session(&facts, app_started, now));
             let live = run.live && !matches!(liveness, Liveness::Gone | Liveness::Unreachable);
             if state != run.state || live != run.live {
@@ -1502,8 +1506,9 @@ pub fn rederive(companies: &mut [CompanyView]) -> bool {
         }
         // One whose program is gone keeps its final state until you close it.
         for open in &mut company.home.sessions {
+            note_turn(&mut open.session);
             let liveness = liveness(&open.session.file);
-            let facts = SessionFacts { session: &open.session, liveness, open_jobs: open.open_jobs.clone() };
+            let facts = SessionFacts { session: &open.session, liveness, open_jobs: open.open_jobs.clone(), turn_runs: turn_runs(&open.session) };
             let state = task_state::for_session(&facts, open.reported, app_started, now);
             if state != open.state {
                 open.state = state;
@@ -1526,7 +1531,28 @@ fn facts(session: &usage::Session) -> SessionFacts<'_> {
     } else {
         Vec::new()
     };
-    SessionFacts { session, liveness, open_jobs }
+    SessionFacts { session, liveness, open_jobs, turn_runs: turn_runs(session) }
+}
+
+/// When the turn `session`'s transcript tells of began, while a step of it still runs after its
+/// agent last said its turn ended ([`run_trace::turn_runs`](loomfox_core::run_trace::turn_runs)):
+/// the trace its chat reads, so its state says Working exactly when its chat does. Read only
+/// at its prompt (Ready or Idle) with its program there; mid-turn its hooks say it.
+fn turn_runs(session: &usage::Session) -> Option<u64> {
+    let at_prompt = matches!(session.status.as_deref(), Some("ready") | Some("idle"));
+    if !at_prompt || !program_may_run(session) {
+        return None;
+    }
+    loomfox_core::run_trace::turn_runs(&crate::shell::organisms::run_trace::trace_of_session(session, true))
+}
+
+/// Its turn as its transcript tells it: one [`turn_runs`] sees begin after the one its hooks
+/// last began is its current turn, so "Working 10m" counts from the same prompt on every
+/// surface and in its chat.
+fn note_turn(session: &mut usage::Session) {
+    if let Some(at) = turn_runs(session).filter(|at| session.turn_started.is_none_or(|known| *at > known)) {
+        session.turn_started = Some(at);
+    }
 }
 
 /// Records new usage from the companies' agent transcripts into their month files, so spend and
@@ -2080,7 +2106,7 @@ mod rederive_tests {
         let now = loomfox_core::time::now_secs();
         let asking = usage::Session { agent: "claude".into(), started: now - 600, last: now - 600, status: Some("needs_you".into()), ..usage::Session::default() };
         for (liveness, listed) in [(Liveness::Alive, true), (Liveness::Unknown, true), (Liveness::Gone, false), (Liveness::Unreachable, false)] {
-            let facts = SessionFacts { session: &asking, liveness, open_jobs: Vec::new() };
+            let facts = SessionFacts { session: &asking, liveness, open_jobs: Vec::new(), turn_runs: None };
             let state = task_state::derive(TaskStatus::Doing, &[facts], 0, now);
             assert_eq!(state.face(now).needs_you && matches!(state, TaskState::NeedsYou { .. }), listed, "{liveness:?}: {state:?}");
             if !listed {
@@ -2321,6 +2347,65 @@ mod rederive_tests {
         let none = super::load(Some(root));
         assert!(linked(&none).is_empty());
         assert_eq!(status(&none), TaskStatus::Doing);
+    }
+
+    /// Mail typed into a bot's agent after its turn ended begins a turn its hooks don't tell of
+    /// yet: its transcript does, so the session's state (Sessions panel, Code mode's rows, the
+    /// bot page, Home's "running") says Working from that prompt, as its chat does, until its
+    /// agent says that turn ended too.
+    #[test]
+    fn a_turn_its_transcript_tells_of_works_everywhere_until_its_agent_ends_it() {
+        use loomfox_core::task::{self, NewTask};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("loomfox");
+        let company = root.join("globes/demo/companies/kitsune_studio");
+        let project_dir = company.join("projects/booking");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::write(project_dir.join("project.toml"), "name = \"Booking\"\n").unwrap();
+        let project = loomfox_core::Project::open(project_dir.clone());
+        let made = task::create(&project, &NewTask { title: "Captions".into(), ..NewTask::default() }).unwrap();
+        let made = task::start(&project, &made).unwrap();
+        let secs = |ago: u64| loomfox_core::time::now_secs() - ago;
+        let at = |ago: u64| loomfox_core::time::rfc3339(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs(ago)));
+        let sessions = project_dir.join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let file = sessions.join("2026-12-12-090000-aaa111.jsonl");
+        let transcript = dir.path().join("transcript.jsonl");
+        // Its first turn ended (Stop) 12 minutes ago.
+        let start = serde_json::json!({"ts": at(20 * 60), "event": "start", "agent": "claude", "fox": "ren", "project": "booking", "task": made.key});
+        let path = serde_json::json!({"ts": at(20 * 60), "event": "transcript", "path": transcript});
+        let ready = serde_json::json!({"ts": at(12 * 60), "event": "status", "status": "ready", "detail": "Stop"});
+        std::fs::write(&file, format!("{start}\n{path}\n{ready}\n")).unwrap();
+        let prompt = |ago: u64, text: &str| serde_json::json!({"type": "user", "timestamp": at(ago), "message": {"role": "user", "content": text}}).to_string();
+        let reply = serde_json::json!({"type": "assistant", "timestamp": at(13 * 60), "message": {"role": "assistant", "model": "claude-sonnet-4-5", "content": [
+            {"type": "text", "text": "Captions written."}
+        ]}});
+        let first = format!("{}\n{reply}\n", prompt(20 * 60, "Write the captions"));
+        std::fs::write(&transcript, &first).unwrap();
+        let states = |companies: &[super::CompanyView]| -> Vec<TaskState> {
+            let home = &companies[0].home;
+            home.sessions.iter().map(|open| open.state.clone()).chain(home.runs.iter().map(|run| run.state.clone())).collect()
+        };
+        assert!(states(&super::load(Some(root.clone()))).iter().all(|state| *state == TaskState::Idle), "at its prompt");
+
+        // Mail typed in 10 minutes ago began a turn with a command still running.
+        let bash = serde_json::json!({"type": "assistant", "timestamp": at(9 * 60), "message": {"role": "assistant", "model": "claude-sonnet-4-5", "content": [
+            {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "cargo test"}}
+        ]}});
+        std::fs::write(&transcript, format!("{first}{}\n{bash}\n", prompt(10 * 60, "Mail from Mira: the Korean captions too"))).unwrap();
+        let mut working = super::load(Some(root.clone()));
+        let want = vec![TaskState::Working { detail: None }; 2];
+        assert_eq!(states(&working), want, "the panel's session and Home's run both work");
+        assert!(working[0].home.runs[0].running(loomfox_core::time::now_secs()), "counted in N running");
+        assert_eq!(working[0].home.sessions[0].session.turn_started, Some(secs(10 * 60)), "Working 10m: from the mail, as its chat counts");
+        // Read again every second: it stays Working.
+        super::rederive(&mut working);
+        assert_eq!(states(&working), want);
+
+        // Its agent said that turn ended (Stop): at its prompt again.
+        let stop = serde_json::json!({"ts": at(60), "event": "status", "status": "ready", "detail": "Stop"});
+        std::fs::write(&file, format!("{start}\n{path}\n{ready}\n{stop}\n")).unwrap();
+        assert!(states(&super::load(Some(root))).iter().all(|state| *state == TaskState::Idle), "Stop ends it");
     }
 }
 
