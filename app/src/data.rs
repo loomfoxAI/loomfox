@@ -72,8 +72,6 @@ pub struct CompanyView {
     pub waitlist: Option<loomfox_core::waitlist::Joined>,
     /// `lead` in `company.toml`: the bot you chose to lead (Make lead), if one is set.
     pub lead: Option<String>,
-    /// Bots fired from it whose folders are still in the Trash, newest first (Bring back).
-    pub fired: Vec<loomfox_core::fire::Fired>,
 }
 
 /// Whose run a session is and what it is on.
@@ -1064,7 +1062,6 @@ fn company(globe: &Globe, company: loomfox_core::Company) -> CompanyView {
         workflows: loomfox_core::workflow::list(&company_path),
         waitlist,
         lead: loomfox_core::org::company_lead(&company_path),
-        fired: loomfox_core::project::trash_dir().map(|trash| loomfox_core::fire::list_fired(&company_path, &trash)).unwrap_or_default(),
     }
 }
 

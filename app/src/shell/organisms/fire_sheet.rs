@@ -5,7 +5,7 @@
 //! Both sheets only open from a press or a chat action; nothing fires without the press on the
 //! sheet's own button.
 
-use gpui::{AnyElement, Context, Div, FontWeight, SharedString, Window, div, prelude::*, px};
+use gpui::{AnyElement, Context, FontWeight, SharedString, Window, div, prelude::*, px};
 use loomfox_core::fire::{Fired, Holdings, Plan};
 use loomfox_core::fox::GOD;
 
@@ -182,15 +182,16 @@ impl Shell {
         let core = core_company(company);
         let new_lead = sheet.held.needs_new_lead().then(|| sheet.successor.clone());
         let plan = Plan { successor: sheet.successor.clone(), new_lead };
-        let claude_json = loomfox_core::folder_trust::user_claude_json().unwrap_or_default();
-        match loomfox_core::fire::fire(&core, &sheet.id, &plan, &trash, &claude_json) {
+        // No home folder: no Claude Code file to take trust back from, which fire() says.
+        let claude_json = loomfox_core::folder_trust::user_claude_json();
+        match loomfox_core::fire::fire(&core, &sheet.id, &plan, &trash, claude_json.as_deref()) {
             Ok(fired) => {
                 self.co.fire = None;
                 self.co.error = None;
                 self.workers.paused.remove(&sheet.id);
                 crate::shell::pages::org_chart::end_sessions(sessions, cx);
                 if !fired.revoke_failed.is_empty() {
-                    self.co.error = Some(t!("fire.revoke_failed", name = fired.name, why = fired.revoke_failed.join("; ")).into_owned());
+                    self.co.error = Some(t!("fire.revoke_failed", name = fired.name, folders = and_list(&fired.revoke_failed)).into_owned());
                 }
                 if self.co.page == Page::Worker(sheet.id.clone()) {
                     self.go(Page::Workers, cx);
@@ -235,17 +236,19 @@ impl Shell {
         .detach();
     }
 
-    /// Brings a fired bot back from the Trash with what it handed on (Undo, or Bring back on
-    /// the Bots page).
-    pub(in crate::shell) fn bring_back(&mut self, fired: &Fired, cx: &mut Context<Self>) {
-        // Only from the company it was fired from, and only while it is the one shown.
-        let here = self.current_company().is_some_and(|company| company.path == fired.company);
+    /// The toast's Undo: while it shows, puts the bot fired a moment ago back from the record
+    /// [`fire`](loomfox_core::fire::fire) returned, with no folder trust. Once it is gone, the
+    /// bot stays in the Trash.
+    pub(in crate::shell) fn undo_fire(&mut self, cx: &mut Context<Self>) {
+        let Some(undo) = self.co.fire_undo.take() else { return };
+        let fired = undo.fired;
+        // Only in the company it was fired from, and only while it is the one shown.
+        let here = self.current_company().is_some_and(|company| company.path == fired.company && undo.company == fired.company);
         let core = loomfox_core::Company::open(&fired.company).filter(|_| here);
-        let claude_json = loomfox_core::folder_trust::user_claude_json().unwrap_or_default();
         self.co.error = match (core, loomfox_core::project::trash_dir()) {
             (None, _) => Some(t!("fire.not_here", name = fired.name).into_owned()),
             (_, None) => Some(t!("fire.no_trash").into_owned()),
-            (Some(core), Some(trash)) => match loomfox_core::fire::bring_back(&core, fired, &trash, &claude_json) {
+            (Some(core), Some(trash)) => match loomfox_core::fire::undo(&core, &fired, &trash) {
                 Ok(back) => {
                     let mut said: Vec<String> = Vec::new();
                     if !back.steps_left.is_empty() {
@@ -259,9 +262,6 @@ impl Shell {
                 Err(error) => Some(error),
             },
         };
-        if self.co.fire_undo.as_ref().is_some_and(|undo| undo.fired.moved_to == fired.moved_to) {
-            self.co.fire_undo = None;
-        }
         self.reload(cx);
         cx.notify();
     }
@@ -568,7 +568,6 @@ impl Shell {
             let to = self.current_company().map(|company| company.fox_name(&fired.successor)).unwrap_or_else(|| fired.successor.clone());
             t!("fire.toast", name = fired.name, to = to).into_owned()
         };
-        let again = fired.clone();
         div()
             .absolute()
             .left_0()
@@ -597,37 +596,11 @@ impl Shell {
                     .child(SharedString::from(text))
                     .child(probed(
                         "fire-undo",
-                        action_pill("fire-undo", t!("fire.undo").to_string(), false).ml(px(6.0)).on_click(cx.listener(move |this, _, _, cx| {
-                            this.bring_back(&again, cx);
-                        })),
+                        action_pill("fire-undo", t!("fire.undo").to_string(), false).ml(px(6.0)).on_click(cx.listener(|this, _, _, cx| this.undo_fire(cx))),
                     ))
                     .child(div().text_size(px(12.0)).text_color(theme.muted_foreground).child(format!("{} s", undo.left))),
             ))
             .into_any_element()
-    }
-
-    /// The bots fired from `company` whose folders are still in the Trash, each with Bring back.
-    pub(in crate::shell) fn fired_rows(&self, company: &CompanyView, theme: &Theme, cx: &mut Context<Self>) -> Option<Div> {
-        if company.fired.is_empty() {
-            return None;
-        }
-        let now = loomfox_core::time::now_secs();
-        let rows = company.fired.iter().enumerate().map(|(ix, fired)| {
-            let when = loomfox_core::time::parse_rfc3339(&fired.at).map(|at| crate::i18n::ago(at, now)).unwrap_or_default();
-            let again = fired.clone();
-            div()
-                .flex()
-                .items_center()
-                .gap_3()
-                .text_sm()
-                .child(div().flex_1().min_w_0().truncate().text_color(theme.muted_foreground).child(t!("fire.fired_line", name = fired.name, when = when).to_string()))
-                .child(probed(
-                    format!("fire-bring-back-{ix}"),
-                    action_pill(("fire-bring-back", ix), t!("fire.bring_back").to_string(), false)
-                        .on_click(cx.listener(move |this, _, _, cx| this.bring_back(&again, cx))),
-                ))
-        });
-        Some(div().flex().flex_col().gap_2().children(rows))
     }
 }
 

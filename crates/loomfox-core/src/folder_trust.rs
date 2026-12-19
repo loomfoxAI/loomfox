@@ -96,7 +96,7 @@ pub fn trust_claude(file: &Path, dir: &Path) -> Result<Trusted, String> {
 
 /// What Loomfox wrote into Claude Code's file, kept in the company's folder so a revoke takes
 /// back exactly that and never an entry you made yourself.
-const LEDGER: &str = "folder-trust.json";
+pub const LEDGER: &str = "folder-trust.json";
 
 /// The scope of the entries written for the company's channel folders (the other scopes are
 /// project runs, which a revoke of channel folders leaves alone).
@@ -116,8 +116,18 @@ pub struct Written {
     pub at: String,
 }
 
-fn read_ledger(company: &Path) -> Vec<Written> {
-    crate::read_regular(&company.join(LEDGER)).and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
+/// The ledger: none yet is empty; one that can't be read or parsed is an error, so nothing that
+/// revokes from it goes on as if Loomfox had written nothing.
+fn read_ledger(company: &Path) -> Result<Vec<Written>, String> {
+    let path = company.join(LEDGER);
+    match std::fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("{}: {error}", path.display())),
+        Ok(meta) if !meta.is_file() => return Err(format!("{} isn't a file.", path.display())),
+        Ok(_) => {},
+    }
+    let text = crate::read_regular(&path).ok_or_else(|| format!("{} can't be read.", path.display()))?;
+    serde_json::from_str(&text).map_err(|error| format!("{}: {error}", path.display()))
 }
 
 fn write_ledger(company: &Path, entries: &[Written]) -> Result<(), String> {
@@ -132,16 +142,44 @@ fn write_ledger(company: &Path, entries: &[Written]) -> Result<(), String> {
     crate::write_atomic(&path, format!("{text}\n").as_bytes()).map_err(|error| format!("{}: {error}", path.display()))
 }
 
-/// What Loomfox has written into Claude Code's file for this company.
+/// What Loomfox has written into Claude Code's file for this company (none when its ledger
+/// can't be read; [`ledger`] says why).
 pub fn written(company: &Path) -> Vec<Written> {
+    read_ledger(company).unwrap_or_default()
+}
+
+/// [`written`], or why the ledger can't be read.
+pub fn ledger(company: &Path) -> Result<Vec<Written>, String> {
     read_ledger(company)
 }
 
-/// Whether Loomfox itself wrote Claude Code's trust of `dir`, as against you trusting it in
-/// Claude Code yourself.
+/// The companies whose ledgers count for `company`: Claude Code's file is one per user, so every
+/// company of every globe beside it (`…/globes/{account}/companies/{id}`), else its siblings.
+fn neighbours(company: &Path) -> Vec<PathBuf> {
+    let Some(companies) = company.parent() else { return vec![company.to_path_buf()] };
+    let globes = companies.parent().and_then(Path::parent).filter(|globes| {
+        companies.file_name().is_some_and(|name| name == "companies") && globes.file_name().is_some_and(|name| name == "globes")
+    });
+    let dirs: Vec<PathBuf> = match globes {
+        Some(globes) => crate::list_dir(globes).into_iter().filter(|globe| globe.is_dir).map(|globe| globe.path.join("companies")).collect(),
+        None => vec![companies.to_path_buf()],
+    };
+    let mut out: Vec<PathBuf> = dirs.iter().flat_map(|dir| crate::list_dir(dir)).filter(|entry| entry.is_dir).map(|entry| entry.path).collect();
+    if !out.iter().any(|path| path == company) {
+        out.push(company.to_path_buf());
+    }
+    out
+}
+
+/// Whether Loomfox itself wrote Claude Code's trust of `dir`, for this company or any other
+/// (Claude Code's file is the user's, shared by all), as against you trusting it in Claude Code
+/// yourself. A ledger that can't be read counts as Loomfox's: it may have.
 pub fn loomfox_wrote(company: &Path, dir: &Path) -> bool {
     let key = key_of(dir);
-    read_ledger(company).iter().any(|entry| entry.folder == key)
+    neighbours(company).iter().any(|company| match read_ledger(company) {
+        Ok(entries) => entries.iter().any(|entry| entry.folder == key),
+        Err(_) => true,
+    })
 }
 
 /// [`trust_claude`] for `bots`, which is kept: an entry Loomfox adds is recorded (agent, folder,
@@ -153,7 +191,7 @@ pub fn trust_claude_for(company: &Path, bots: &[String], scope: &str, file: &Pat
         return Ok(done);
     }
     let key = key_of(dir);
-    let mut entries = read_ledger(company);
+    let mut entries = read_ledger(company)?;
     let at = entries.iter().position(|entry| entry.folder == key && entry.scope == scope);
     if at.is_none() && done == Trusted::Already {
         return Ok(done);
@@ -176,14 +214,24 @@ pub fn trust_claude_for(company: &Path, bots: &[String], scope: &str, file: &Pat
 
 /// Takes back Claude Code's trust of `dir` in `file`: `hasTrustDialogAccepted` goes back to
 /// false (Claude Code's own state for a folder it has not been allowed in), every other byte
-/// stays, and the new file replaces the old one in one rename. False when it wasn't true.
+/// stays, and the new file replaces the old one in one rename. False only when there is no such
+/// file, or it reads and doesn't trust `dir`; anything else (no path, unreadable, not JSON) is
+/// an error, so a revoke never passes for done.
 pub fn untrust_claude(file: &Path, dir: &Path) -> Result<bool, String> {
-    let Ok(file) = file.real_path() else { return Ok(false) };
-    let Some(text) = crate::read_regular(&file) else { return Ok(false) };
-    if !claude_trusted(&file, dir) {
+    if file.as_os_str().is_empty() {
+        return Err("There is no Claude Code settings file to change (no home folder).".into());
+    }
+    let file = match file.real_path() {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(format!("{}: {error}", file.display())),
+    };
+    let text = crate::read_regular(&file).ok_or_else(|| format!("{} can't be read.", file.display()))?;
+    let parsed: serde_json::Value = serde_json::from_str(&text).map_err(|error| format!("{}: {error}", file.display()))?;
+    let key = key_of(dir);
+    if parsed.get("projects").and_then(|projects| projects.get(&key)).and_then(|entry| entry.get(ACCEPTED)).and_then(|v| v.as_bool()) != Some(true) {
         return Ok(false);
     }
-    let key = key_of(dir);
     let bytes = text.as_bytes();
     let unsafe_file = || format!("{} isn't a settings file Loomfox can change safely.", file.display());
     let root = skip_ws(bytes, 0);
@@ -397,7 +445,7 @@ fn sweep(company: &Path, claude_json: &Path) -> Result<Vec<(String, Vec<String>)
     let grants = folder_grants(company);
     let mut left = Vec::new();
     let mut undone = Vec::new();
-    for mut entry in read_ledger(company) {
+    for mut entry in read_ledger(company)? {
         if entry.scope.starts_with("project:") {
             left.push(entry);
             continue;
@@ -417,11 +465,12 @@ fn sweep(company: &Path, claude_json: &Path) -> Result<Vec<(String, Vec<String>)
 }
 
 /// Bot `bot` is gone (fired): it comes off the project-folder entries Loomfox wrote, and each
-/// entry that stands on no bot now is taken back from Claude Code's file (an earlier try that
-/// failed is tried again). The records stay, standing on no bot, as [`sweep`] keeps them, and are
-/// always written. Returns the folders taken back, or every folder that couldn't be.
+/// entry that stands on no bot now is taken back from Claude Code's file. The records stay,
+/// standing on no bot, as [`sweep`] keeps them. Returns the folders taken back; or the folders
+/// that couldn't be (the rest are still done), or the ledger itself when it can't be read, in
+/// which case nothing is written.
 pub fn drop_from_projects(company: &Path, bot: &str, claude_json: &Path) -> Result<Vec<String>, Vec<String>> {
-    let mut entries = read_ledger(company);
+    let mut entries = read_ledger(company).map_err(|error| vec![error])?;
     let mut undone = Vec::new();
     let mut failed = Vec::new();
     for entry in entries.iter_mut().filter(|entry| entry.scope.starts_with("project:")) {
@@ -430,7 +479,7 @@ pub fn drop_from_projects(company: &Path, bot: &str, claude_json: &Path) -> Resu
             match untrust_claude(claude_json, Path::new(&entry.folder)) {
                 Ok(true) => undone.push(entry.folder.clone()),
                 Ok(false) => {},
-                Err(error) => failed.push(format!("{}: {error}", entry.folder)),
+                Err(_) => failed.push(entry.folder.clone()),
             }
         }
     }
@@ -652,6 +701,57 @@ mod tests {
             assert!(std::fs::symlink_metadata(&file).unwrap().file_type().is_symlink());
             assert!(claude_trusted(&real, &dir));
         }
+    }
+
+    #[test]
+    fn a_ledger_that_cant_be_read_fails_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let company = tmp.path().join("globes/me/companies/co");
+        let folder = tmp.path().join("work");
+        std::fs::create_dir_all(&company).unwrap();
+        std::fs::create_dir_all(&folder).unwrap();
+        let claude = tmp.path().join(".claude.json");
+        std::fs::write(&claude, format!("{{\"projects\": {{{}: {{\"{ACCEPTED}\": true}}}}}}", serde_json::to_string(&key_of(&folder)).unwrap())).unwrap();
+        assert!(!loomfox_wrote(&company, &folder));
+        std::fs::write(company.join(LEDGER), "not json").unwrap();
+        assert!(ledger(&company).is_err());
+        assert!(loomfox_wrote(&company, &folder), "unreadable: Loomfox may have written it");
+        assert!(drop_from_projects(&company, "fern", &claude).is_err());
+        assert_eq!(std::fs::read_to_string(company.join(LEDGER)).unwrap(), "not json", "left as it was");
+        assert!(revoke_bot(&company, "fern", &claude).is_err(), "the sweep stops too");
+        assert!(claude_trusted(&claude, &folder));
+    }
+
+    #[test]
+    fn untrusting_is_false_only_when_there_is_nothing_to_take_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("work");
+        std::fs::create_dir_all(&folder).unwrap();
+        let claude = tmp.path().join(".claude.json");
+        assert_eq!(untrust_claude(&claude, &folder), Ok(false), "no file");
+        std::fs::write(&claude, "{\"projects\": {}}").unwrap();
+        assert_eq!(untrust_claude(&claude, &folder), Ok(false), "not trusted");
+        std::fs::write(&claude, "{\"projects\": ").unwrap();
+        assert!(untrust_claude(&claude, &folder).is_err(), "not JSON");
+        assert!(untrust_claude(Path::new(""), &folder).is_err(), "no path");
+    }
+
+    /// Two companies share one repository outside both: an entry the other company wrote isn't
+    /// one of yours.
+    #[test]
+    fn an_entry_another_company_wrote_isnt_yours() {
+        let tmp = tempfile::tempdir().unwrap();
+        let first = tmp.path().join("globes/me/companies/one");
+        let second = tmp.path().join("globes/work/companies/two");
+        let repo = tmp.path().join("repo");
+        for dir in [&first, &second, &repo] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let claude = tmp.path().join(".claude.json");
+        std::fs::write(&claude, "{\"projects\": {}}").unwrap();
+        trust_claude_for(&second, &["nadia".to_string()], "project:shop", &claude, &repo).unwrap();
+        assert!(claude_trusted(&claude, &repo));
+        assert!(loomfox_wrote(&first, &repo), "written by the other company");
     }
 
     #[test]

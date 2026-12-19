@@ -479,9 +479,7 @@ impl Shell {
             .gap_4()
             .max_w(px(1160.0))
             .child(header)
-            .when_some(self.co.error.clone(), |this, error| this.child(error_line(error, theme)))
-            // Fired bots still in the Trash, each with Bring back.
-            .children(self.fired_rows(company, theme, cx));
+            .when_some(self.co.error.clone(), |this, error| this.child(error_line(error, theme)));
 
         // No bots: the guided empty state, Hire a bot in it.
         if company.profiles.is_empty() {

@@ -577,7 +577,6 @@ mod tests {
             dispatch_usd: Default::default(),
             waitlist: None,
             lead: None,
-            fired: Vec::new(),
         };
         let mut ui = CompanyUi::default();
         assert_eq!(ordered(&projects, &company, &ui), [0, 1, 2]);

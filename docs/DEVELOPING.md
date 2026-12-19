@@ -82,17 +82,19 @@ Reads the `~/loomfox` folder described in `~/loomfox/README.md`:
   `lead` in `company.toml`) unless it is the last hired bot; then no lead is left. You can't
   take workflow steps while another bot could. A pending hire is declined, not fired. Its
   folder moves to the Trash (`project::trash_dir()`, as workflows do) as `fox-{id}`; a record
-  of each change is kept in `fired/fox-{id}.toml`, and `fire::bring_back` (the toast's Undo,
-  and Bring back on the Bots page) moves it back and reverses each change that is still as
-  firing left it. Bring back only accepts a folder directly in the Trash named `fox-…`, and only
-  in the company it was fired from with its record unchanged. Firing takes back the bot's
-  folder grants (`folder-grants.json`) and sweeps the Claude Code trust nothing else stands
-  behind, and takes it off project-folder entries (one that stood on it alone is taken back);
-  revocation fails closed: what couldn't be taken back is said and kept in the record, and
-  Bring back takes it all back again first, then clears `trust_folders` and `trust_projects` in
-  the Trash copy (checked by re-reading it) before the folder moves back; any failure leaves the
-  bot in the Trash. It gives no grant or trust back (the bot asks
-  again through the Allow card; the notice says how many it had), and restores a workflow
+  of each change is kept in `fired/fox-{id}.toml`. Only the toast's Undo (`fire::undo`, from
+  the record `fire` returned, in the company it was fired from with its record unchanged and its
+  folder directly in the Trash) brings it back; after that it stays in the Trash and you hire
+  again. Firing takes back the bot's folder grants (`folder-grants.json`), sweeps the Claude
+  Code trust nothing else stands behind, and takes it off project-folder entries (one that
+  stood on it alone is taken back). Revocation fails closed: an unreadable ledger
+  (`folder-trust.json`) or Claude Code file is an error and nothing is written; a missing home
+  folder counts as failed; the firing still completes and names the folders to remove in
+  Settings › Access. `loomfox_wrote` reads every company's ledger (Claude Code's file is the
+  user's), and an unreadable one counts as Loomfox's. Undo clears `trust_folders` and
+  `trust_projects` in the Trash copy, checked by re-reading it, before the folder moves back,
+  and gives no grant or trust back (the bot asks again through Allow; the notice says how many
+  it had). It restores a workflow
   step only while the workflow's `updated` and the step's title, rule and assignee are as
   firing left them (the others are named in a notice). A new bot can't take a fired bot's id
   while its record is kept. The sheets and Undo close on a switch of company or globe. The app

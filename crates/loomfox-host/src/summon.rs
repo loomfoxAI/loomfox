@@ -1236,11 +1236,11 @@ mod tests {
         assert!(codex.join(" ").contains("trust_level"), "{codex:?}");
     }
 
-    /// Mira's project folder is trusted for her and Nadia. Fired and brought back, Mira asks
-    /// again: Nadia's entry in Claude Code's file doesn't count for her.
+    /// Mira's project folder is trusted for her and Nadia. Fired and undone, Mira asks again:
+    /// Nadia's entry in Claude Code's file doesn't count for her.
     #[cfg(unix)]
     #[test]
-    fn a_bot_brought_back_asks_again_for_a_folder_trusted_for_another_bot() {
+    fn a_bot_fired_and_undone_asks_again_for_a_folder_trusted_for_another_bot() {
         let (tmp, _host, company) = fixture();
         for id in ["mira", "nadia"] {
             let fox = company.path.join("foxes").join(id);
@@ -1267,9 +1267,10 @@ mod tests {
 
         let trash = tmp.path().join("Trash");
         let plan = loomfox_core::fire::Plan { successor: "nadia".into(), new_lead: Some("nadia".into()) };
-        let fired = loomfox_core::fire::fire(&company, "mira", &plan, &trash, &claude_json).unwrap();
+        let fired = loomfox_core::fire::fire(&company, "mira", &plan, &trash, Some(&claude_json)).unwrap();
+        assert!(fired.revoke_failed.is_empty(), "{:?}", fired.revoke_failed);
         assert!(folder_trust::claude_trusted(&claude_json, &folder), "Nadia's entry stands");
-        loomfox_core::fire::bring_back(&company, &fired, &trash, &claude_json).unwrap();
+        loomfox_core::fire::undo(&company, &fired, &trash).unwrap();
         let company = Company::open(&company.path).unwrap();
         assert_eq!(project_trust(&claude_json, &company, &shop, &folder, "mira", &claude), Err(Why::NeedsOk));
         assert_eq!(project_trust(&claude_json, &company, &shop, &folder, "nadia", &claude), Ok(Vec::new()));
