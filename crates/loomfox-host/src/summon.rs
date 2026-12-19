@@ -315,17 +315,17 @@ pub fn dm_wake(
             if let Some(text) = follow_up.clone()
                 && let Some(run) = open_dm_run(host, company, worker, &spec, skip)
             {
+                // Handed to its open session: nothing kept for an Allow to start again.
+                loomfox_core::workflow_chat::drop_held(&company.path, worker);
                 let from = wake_sender(company, Some(loomfox_core::fox::GOD), None, None);
                 return crate::recover::mail_run(host, company, &run, from, "Direct message".to_string(), text).map(DmStart::Run);
             }
-            // A fresh run may still stop at its agent's question: Allow then starts it again with
-            // this, kept where no bot writes.
-            loomfox_core::workflow_chat::keep_held(&company.path, worker, &loomfox_core::workflow_chat::HeldDm { prompt: prompt.clone(), follow_up })?;
+            // A fresh run may still stop at its agent's question: Allow on the request that files
+            // ([`trust_prompt_seen`]) then starts it again with this, kept where no bot writes.
+            loomfox_core::workflow_chat::keep_held(&company.path, worker, &loomfox_core::workflow_chat::HeldDm { prompt: prompt.clone(), follow_up, request: None })?;
             spec.args.splice(0..0, first);
         },
         Err(Why::NeedsOk) => {
-            // What Allow starts the run with: your message as sent, kept where no bot writes.
-            loomfox_core::workflow_chat::keep_held(&company.path, worker, &loomfox_core::workflow_chat::HeldDm { prompt, follow_up })?;
             let name = name_of(company, worker);
             let ask = approval::AccessRequest {
                 fox: worker.to_string(),
@@ -335,6 +335,12 @@ pub fn dm_wake(
                 ..approval::AccessRequest::default()
             };
             let item = approval::ask_folder(&company.path, &approval::NewAccessRequest { ask, name, channel: None })?;
+            // What Allow on this request starts the run with: your message as sent, kept where no
+            // bot writes.
+            if let Err(error) = loomfox_core::workflow_chat::keep_held(&company.path, worker, &loomfox_core::workflow_chat::HeldDm { prompt, follow_up, request: Some(item.n) }) {
+                loomfox_core::workflow_chat::drop_held(&company.path, worker);
+                return Err(error);
+            }
             // Set aside before (Not now): your new message waits on it, so it asks again.
             approval::ask_again(&item)?;
             return Ok(DmStart::Held);
@@ -354,6 +360,10 @@ pub fn dm_wake(
         claude_json,
     })
     .map(DmStart::Run)
+    .inspect_err(|_| {
+        // It didn't start: nothing kept for an Allow to start later.
+        loomfox_core::workflow_chat::drop_held(&company.path, worker);
+    })
 }
 
 /// The bot's DM run whose session the host runs now, past its agent's trust prompt and not
@@ -1164,7 +1174,7 @@ fn allow_folder_for_bots(
             let (dms, rest): (Vec<String>, Vec<String>) = foxes.into_iter().partition(|fox| is_dm_folder(&company, fox, path));
             for fox in dms {
                 let stuck = bots.iter().find(|waiter| waiter.fox == fox).and_then(|waiter| waiter.session.as_deref());
-                let (each, note) = rerun_dm(&host, globe, &company, &fox, claude_json, stuck);
+                let (each, note) = rerun_dm(&host, globe, &company, &fox, item.n, claude_json, stuck);
                 answered.each.push((fox, each));
                 answered.notes.extend(note);
             }
@@ -1203,12 +1213,13 @@ fn is_dm_folder(company: &Company, fox: &str, path: &Path) -> bool {
 
 /// You allowed bot `fox`'s DM folder: its answer to your message starts now, with that message
 /// exactly as you sent it ([`loomfox_core::workflow_chat::keep_held`], kept in Loomfox's own
-/// state), never with what the conversation's file says, which a bot's run can write. None kept:
-/// nothing starts, and you send it again. `stuck` is the session that stopped at the question,
-/// being ended, never reused.
-fn rerun_dm(host: &Result<Arc<Host>, String>, globe: &Path, company: &Company, fox: &str, claude_json: &Path, stuck: Option<&str>) -> (Woken, Option<String>) {
+/// state), never with what the conversation's file says, which a bot's run can write. Only the
+/// message bound to `request`, the one you allowed: none kept for it, nothing starts, and you
+/// send it again. `stuck` is the session that stopped at the question, being ended, never reused.
+#[allow(clippy::too_many_arguments)]
+fn rerun_dm(host: &Result<Arc<Host>, String>, globe: &Path, company: &Company, fox: &str, request: u32, claude_json: &Path, stuck: Option<&str>) -> (Woken, Option<String>) {
     let name = name_of(company, fox);
-    let Some(held) = loomfox_core::workflow_chat::take_held(&company.path, fox) else {
+    let Some(held) = loomfox_core::workflow_chat::take_held(&company.path, fox, request) else {
         let line = format!("{name} can work there now. Send your message again.");
         return (Woken::Waiting(line.clone()), Some(line));
     };
@@ -1260,8 +1271,15 @@ pub fn trust_prompt_seen(session_file: &Path, meta: &serde_json::Value, agent: &
         ..approval::AccessRequest::default()
     };
     let new = approval::NewAccessRequest { ask, name: name_of(&company, fox), channel: text("channel") };
-    if let Err(error) = approval::ask_folder(&company.path, &new) {
-        eprintln!("loomfox host: could not ask for folder access for {fox}: {error}");
+    match approval::ask_folder(&company.path, &new) {
+        // Your message, kept as sent when its run started, waits on this request now.
+        Ok(item) if dm => {
+            if let Err(error) = loomfox_core::workflow_chat::bind_held(&company.path, fox, item.n) {
+                eprintln!("loomfox host: {error}");
+            }
+        },
+        Ok(_) => {},
+        Err(error) => eprintln!("loomfox host: could not ask for folder access for {fox}: {error}"),
     }
 }
 
@@ -1615,6 +1633,9 @@ mod tests {
         let DmStart::Run(n) = dm_wake(&host, &company, "fern", prompt.clone(), Some("first".into()), stub(), &claude_json, None).unwrap() else { panic!("held") };
         let again = dm_wake(&host, &company, "fern", prompt.clone(), Some("And the title?".into()), stub(), &claude_json, None).unwrap();
         assert_eq!(again, DmStart::Run(n), "the same run answers");
+        assert_eq!(loomfox_core::workflow_chat::take_held(&company.path, "fern", 0), None);
+        loomfox_core::workflow_chat::bind_held(&company.path, "fern", 5).unwrap();
+        assert_eq!(loomfox_core::workflow_chat::take_held(&company.path, "fern", 5), None, "mailed to its session: nothing kept");
         assert_eq!(loomfox_core::workflow_chat::dm_runs(&company, "fern").len(), 1, "no second session");
         assert_eq!(live_files(&host).len(), 1);
         // That session being ended: a fresh one.
@@ -1649,6 +1670,9 @@ mod tests {
         // Not now, then another message: it waits on the same request, back in Needs you.
         approval::access_not_now(&held).unwrap();
         assert!(loomfox_core::workflow_chat::held_by(&company.path, "fern", &approval::list(&company.path)).is_some(), "set aside still holds it");
+        // Not now dropped the kept message: an Allow on the old request now replays nothing.
+        let (woken, _) = rerun_dm(&Err("no host".into()), tmp.path(), &company, "fern", held.n, &claude_json, None);
+        assert!(matches!(woken, Woken::Waiting(line) if line.ends_with("Send your message again.")));
         assert_eq!(dm_wake(&host, &company, "fern", prompt.clone(), None, trusting.clone(), &claude_json, None), Ok(DmStart::Held));
         let held = approval::get(&company.path, &held.n.to_string()).unwrap();
         assert_eq!(held.status, approval::Status::Pending, "asked again");
@@ -1674,8 +1698,8 @@ mod tests {
         }
         assert!(!std::fs::read_to_string(&heard).unwrap().contains("FORGED"));
         // Answered (the app takes what was kept): Allow again starts nothing, you send it again.
-        assert!(loomfox_core::workflow_chat::take_held(&company.path, "fern").is_some_and(|held| held.prompt == "KEPT-PROMPT"));
-        let (woken, note) = rerun_dm(&Ok(host.clone()), tmp.path(), &company, "fern", &claude_json, None);
+        // (Its fresh run keeps it again, bound to no request yet: Allow on this one never replays it.)
+        let (woken, note) = rerun_dm(&Ok(host.clone()), tmp.path(), &company, "fern", held.n, &claude_json, None);
         assert!(matches!(woken, Woken::Waiting(_)) && note.is_some_and(|note| note.ends_with("Send your message again.")));
 
         // Reed, let in at hire: no question, and Claude Code's record of its DM folder written.

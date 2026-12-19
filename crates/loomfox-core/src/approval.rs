@@ -1380,13 +1380,23 @@ pub fn access_not_now(approval: &Approval) -> Result<Approval, String> {
     if approval.kind != Kind::Access {
         return Err("Only an access request is set aside with Not now.".into());
     }
-    update(approval, |meta| {
+    let set = update(approval, |meta| {
         if meta.status != Status::Approved {
             meta.status = Status::Declined;
             meta.decision_note = Some(NOT_NOW.into());
             meta.decided_at = Some(time::now());
         }
-    })
+    })?;
+    // A direct message waiting on it is dropped: it never starts by itself later.
+    if let (Some(ask), Some(company)) = (&set.access, set.file.ancestors().find(|dir| dir.join("company.toml").is_file())) {
+        for waiter in ask.waiters() {
+            let dm = crate::workflow_chat::dir(company, &waiter.fox);
+            if ask.project.is_none() && (ask.target == dm.to_string_lossy() || crate::folder_trust::folder_key(Path::new(&ask.target)) == crate::folder_trust::folder_key(&dm)) {
+                crate::workflow_chat::drop_held(company, &waiter.fox);
+            }
+        }
+    }
+    Ok(set)
 }
 
 /// The note on an access request set aside with Not now.
