@@ -257,8 +257,9 @@ fn decide(here: &Here, key: &str, status: Status, note: Option<String>, level: L
     let decided = approval::decide(&here.company.path, &item, status, note.as_deref(), trash.as_deref())?;
     let mut text = format!("You {} #{} {}.", decided_word(status), decided.n, decided.title);
     // A held message to everyone goes out once you approve it.
+    // The one decided on, as read before deciding.
     if status == Status::Approved
-        && let Some(held) = &decided.mail
+        && let Some(held) = &item.mail
     {
         let n = loomfox_core::orchestrate::send_held(&here.company, held, &crate::agent::live_session_files())?;
         if let Some(dir) = loomfox_host::dir() {

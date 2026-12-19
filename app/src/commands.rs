@@ -85,29 +85,12 @@ pub fn clean(text: &str) -> String {
     out
 }
 
-/// Unicode format characters (category Cf) that draw nothing but change what is shown: bidi
-/// overrides and isolates, zero-width spaces and joiners, the BOM, tag characters.
-pub(crate) fn invisible(c: char) -> bool {
-    matches!(c as u32,
-        0xAD | 0x600..=0x605 | 0x61C | 0x6DD | 0x70F | 0x890..=0x891 | 0x8E2 | 0x180E | 0x200B..=0x200F
-        | 0x202A..=0x202E | 0x2060..=0x2064 | 0x2066..=0x206F | 0xFEFF | 0xFFF9..=0xFFFB | 0x110BD | 0x110CD
-        | 0x13430..=0x1343F | 0x1BCA0..=0x1BCA3 | 0x1D173..=0x1D17A | 0xE0001 | 0xE0020..=0xE007F)
-}
+pub(crate) use loomfox_core::visible::invisible;
 
 /// `text` with every character that doesn't print as itself (controls, invisible format
 /// characters) shown as an escape (`\u{202e}`), so what is shown is what runs.
 pub fn shown(text: &str) -> String {
-    text.chars()
-        .map(
-            |c| {
-                if (c.is_control() && c != '\n') || invisible(c) {
-                    c.escape_unicode().to_string()
-                } else {
-                    c.to_string()
-                }
-            },
-        )
-        .collect()
+    loomfox_core::visible::escaped(text)
 }
 
 /// The characters in `text` outside ASCII, each once, for flagging lookalikes (a Cyrillic

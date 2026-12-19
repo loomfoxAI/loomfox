@@ -1319,7 +1319,8 @@ fn home(
         spend_report,
         spend_months: usage::months(company),
         budget: usage::budget_settings(&company.join("company.toml")),
-        approvals: approval::list(company).into_iter().rev().collect(),
+        // A bot's command request shows what its hook recorded, not what the company folder says.
+        approvals: approval::list(company).into_iter().rev().map(|item| approval::command::shown(company, item)).collect(),
         spend_by_fox,
         spend_by_project: usage::spend_by_project(company, &month),
         spend_by_task: usage::spend_by_task(company),

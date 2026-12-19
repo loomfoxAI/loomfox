@@ -465,6 +465,10 @@ pub fn start(host: &Arc<Host>, company: &Company, spec: AgentSpec, start: Start)
             session_file: file.path.clone(),
         },
     )?;
+    // Where it runs, kept in Loomfox's own state: what a command request is checked against.
+    if let Err(error) = dispatch::record_launch_dir(&file.path, &folder) {
+        eprintln!("loomfox: {error}");
+    }
     let mut env = HashMap::new();
     env.insert("LOOMFOX_DISPATCH".to_string(), run.n.to_string());
     if let Some(memory) = &run.memory {

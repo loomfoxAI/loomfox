@@ -71,6 +71,7 @@ pub mod test_output;
 pub mod time;
 pub mod unread;
 pub mod usage;
+pub mod visible;
 pub mod waitlist;
 pub mod worker;
 pub mod workflow;
