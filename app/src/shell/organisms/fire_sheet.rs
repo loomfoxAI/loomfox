@@ -238,13 +238,20 @@ impl Shell {
         // Only from the company it was fired from, and only while it is the one shown.
         let here = self.current_company().is_some_and(|company| company.path == fired.company);
         let core = loomfox_core::Company::open(&fired.company).filter(|_| here);
-        let claude_json = loomfox_core::folder_trust::user_claude_json().unwrap_or_default();
         self.co.error = match (core, loomfox_core::project::trash_dir()) {
             (None, _) => Some(t!("fire.not_here", name = fired.name).into_owned()),
             (_, None) => Some(t!("fire.no_trash").into_owned()),
-            (Some(core), Some(trash)) => match loomfox_core::fire::bring_back(&core, fired, &trash, &claude_json) {
-                Ok(back) if back.steps_left.is_empty() => None,
-                Ok(back) => Some(t!("fire.steps_left", name = fired.name, steps = and_list(&back.steps_left)).into_owned()),
+            (Some(core), Some(trash)) => match loomfox_core::fire::bring_back(&core, fired, &trash) {
+                Ok(back) => {
+                    let mut said: Vec<String> = Vec::new();
+                    if !back.steps_left.is_empty() {
+                        said.push(t!("fire.steps_left", name = fired.name, steps = and_list(&back.steps_left)).into_owned());
+                    }
+                    if back.grants_dropped > 0 {
+                        said.push(t!("fire.allow_again", name = fired.name, count = back.grants_dropped).into_owned());
+                    }
+                    (!said.is_empty()).then(|| said.join(" "))
+                },
                 Err(error) => Some(error),
             },
         };

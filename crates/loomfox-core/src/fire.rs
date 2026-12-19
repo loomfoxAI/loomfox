@@ -120,13 +120,11 @@ pub struct Fired {
     pub lead_was: Option<String>,
     /// Its folder, in the Trash.
     pub moved_to: PathBuf,
-    /// It had the grant of all channel folders (`trust_folders`) when fired, and whether that
-    /// came from "every bot" (taken back if "every bot" has been since).
+    /// It had the grant of all channel folders (`trust_folders`) when fired. Shown only:
+    /// [`bring_back`] never gives it back.
     #[serde(default)]
     pub trust_folders: bool,
-    #[serde(default)]
-    pub trust_via_everyone: bool,
-    /// The folders you let it work in one by one, taken back when it was fired.
+    /// The folders you let it work in one by one, taken back when it was fired. Shown only.
     #[serde(default)]
     pub grants: Vec<crate::folder_trust::FolderGrant>,
 }
@@ -136,6 +134,8 @@ pub struct Fired {
 pub struct BroughtBack {
     /// Workflow steps changed since the firing, left as they are, by title.
     pub steps_left: Vec<String>,
+    /// The folder grants it had (all channel folders counts as one): it asks for them again.
+    pub grants_dropped: usize,
 }
 
 /// The folder of the company's fired-bot records.
@@ -306,7 +306,6 @@ pub fn fire(company: &Company, id: &str, plan: &Plan, trash: &Path, claude_json:
     }
 
     fired.trust_folders = foxes.iter().any(|fox| fox.id == id && fox.trust_folders);
-    fired.trust_via_everyone = everyone_granted(&company.path).iter().any(|given| given == id);
     fired.grants = crate::folder_trust::folder_grants(&company.path).into_iter().filter(|grant| grant.bot == id).collect();
 
     let taken: Vec<String> = crate::list_dir(trash).into_iter().map(|entry| entry.name).collect();
@@ -355,17 +354,6 @@ fn hand_on(who: &Who, id: &str, successor: &str) -> Who {
     }
 }
 
-/// `trust_all_granted` in `company.toml`: the bots "every bot" gave the grant.
-fn everyone_granted(company: &Path) -> Vec<String> {
-    crate::read_regular(&company.join("company.toml"))
-        .and_then(|text| text.parse::<toml::Table>().ok())
-        .and_then(|table| table.get("trust_all_granted").and_then(|value| value.as_array().cloned()))
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|id| id.as_str().map(str::to_string))
-        .collect()
-}
-
 /// The ids of the bots fired from `company` with a record kept: a new bot can't take one while
 /// its record is there, so Bring back never meets a stranger with its grants' name.
 pub fn fired_ids(company: &Path) -> Vec<String> {
@@ -411,11 +399,10 @@ fn in_trash(fired: &Fired, trash: &Path) -> bool {
 
 /// Brings a fired bot back from `trash`, as it was: its folder returns, its reports report to it
 /// again, and the tasks, workflow steps, projects and lead it handed on come back (each one only
-/// while it is still where firing put it). Its folder grants come back, and its grant of all
-/// channel folders only when it had one and that wasn't taken back since; Claude Code's trust is
-/// written again for them through `claude_json`. Refused for another company than the one it
+/// while it is still where firing put it). No folder grant or trust comes back: it asks again
+/// through the Allow card, as a new hire does. Refused for another company than the one it
 /// was fired from, without its record in `fired/`, or when a bot has its id again.
-pub fn bring_back(company: &Company, fired: &Fired, trash: &Path, claude_json: &Path) -> Result<BroughtBack, String> {
+pub fn bring_back(company: &Company, fired: &Fired, trash: &Path) -> Result<BroughtBack, String> {
     let kept = record_path(&company.path, fired).and_then(|path| crate::read_regular(&path)).and_then(|text| toml::from_str::<Fired>(&text).ok());
     if fired.company != company.path || kept.as_ref() != Some(fired) {
         return Err(format!("{} wasn't fired from {}.", fired.name, company.name));
@@ -438,17 +425,8 @@ pub fn bring_back(company: &Company, fired: &Fired, trash: &Path, claude_json: &
     {
         let _ = crate::fox::set_reports_to(&company.path, &fired.id, GOD);
     }
-    let back = hand_back(company, fired);
-    if fired.trust_folders && (!fired.trust_via_everyone || crate::folder_trust::everyone_trusted(&company.path)) {
-        let _ = crate::folder_trust::grant(&company.path, &fired.id, claude_json);
-    }
-    let claude = foxes.iter().find(|fox| fox.id == fired.id).is_none_or(|fox| fox.agent.is_empty() || fox.agent.contains("claude"));
-    for grant in &fired.grants {
-        let dir = Path::new(&grant.folder);
-        if dir.is_dir() {
-            let _ = crate::folder_trust::grant_folder(&company.path, &fired.id, dir, claude_json, claude);
-        }
-    }
+    let mut back = hand_back(company, fired);
+    back.grants_dropped = fired.grants.len() + usize::from(fired.trust_folders);
     if let Some(path) = record_path(&company.path, fired) {
         let _ = std::fs::remove_file(path);
     }
@@ -665,7 +643,7 @@ mod tests {
         let flow = flow(&s);
         let plan = Plan { successor: "mira".into(), new_lead: Some("mira".into()) };
         let fired = fire(&s.company, "reed", &plan, &s.trash, &s.claude).unwrap();
-        bring_back(&s.company, &fired, &s.trash, &s.claude).unwrap();
+        bring_back(&s.company, &fired, &s.trash).unwrap();
         assert!(s.company.path.join("foxes/reed/fox.toml").is_file());
         assert_eq!(reports_to(&s.company, "mira"), "reed");
         assert_eq!(reports_to(&s.company, "fern"), "reed");
@@ -675,7 +653,7 @@ mod tests {
         assert_eq!(workflow::load(&s.company.path, &flow.id).unwrap().steps[0].who, Who::Worker { id: "fern".into() }, "untouched");
         assert!(list_fired(&s.company.path, &s.trash).is_empty(), "its record goes");
         // Twice: its folder is no longer in the Trash.
-        assert!(bring_back(&s.company, &fired, &s.trash, &s.claude).is_err());
+        assert!(bring_back(&s.company, &fired, &s.trash).is_err());
     }
 
     #[test]
@@ -698,7 +676,7 @@ mod tests {
     }
 
     #[test]
-    fn firing_takes_back_its_grants_and_bring_back_gives_back_only_good_ones() {
+    fn firing_takes_back_its_grants_and_a_bot_brought_back_has_none() {
         let s = setup(&[("reed", "CEO", GOD), ("fern", "Frontend", "reed"), ("ivy", "QA", "reed")]);
         let folder = s.company.path.join("projects").join(&s.project.id);
         std::fs::write(&s.claude, "{\"projects\": {}}\n").unwrap();
@@ -715,22 +693,13 @@ mod tests {
         let named = NewFox { name: "Fern".into(), reports_to: GOD.into(), ..NewFox::default() };
         assert!(create_fox(&s.company.path, &named).unwrap().ends_with("fern-2"), "a free id instead");
 
-        bring_back(&s.company, &fired, &s.trash, &s.claude).unwrap();
-        assert_eq!(crate::folder_trust::folder_grants(&s.company.path).len(), 1);
-        assert!(crate::folder_trust::claude_trusted(&s.claude, &folder));
-        assert!(s.company.foxes().iter().any(|fox| fox.id == "fern" && fox.trust_folders), "its own grant was good");
-    }
-
-    #[test]
-    fn a_grant_from_every_bot_taken_back_since_isnt_restored() {
-        let s = setup(&[("reed", "CEO", GOD), ("fern", "Frontend", "reed")]);
-        crate::fox::set_trust_folders(&s.company.path, "fern", true).unwrap();
-        crate::fox::set_top_level_value(&s.company.path.join("company.toml"), "trust_all_granted", toml::Value::Array(vec!["fern".into()])).unwrap();
-        let fired = fire(&s.company, "fern", &Plan { successor: "reed".into(), new_lead: None }, &s.trash, &s.claude).unwrap();
-        assert!(fired.trust_via_everyone);
-        // "Every bot" isn't on when it comes back.
-        bring_back(&s.company, &fired, &s.trash, &s.claude).unwrap();
-        assert!(s.company.foxes().iter().any(|fox| fox.id == "fern" && !fox.trust_folders), "it asks again");
+        // Back, it has no trust until you allow it again.
+        let back = bring_back(&s.company, &fired, &s.trash).unwrap();
+        assert_eq!(back.grants_dropped, 2);
+        assert!(crate::folder_trust::folder_grants(&s.company.path).is_empty());
+        assert!(!crate::folder_trust::claude_trusted(&s.claude, &folder));
+        assert!(s.company.foxes().iter().any(|fox| fox.id == "fern" && !fox.trust_folders), "its own fox.toml no longer says so");
+        assert!(!crate::folder_trust::granted(&s.company, "fern", &folder));
     }
 
     #[test]
@@ -744,7 +713,7 @@ mod tests {
         now.steps[2].who = Who::You;
         now.updated = "2099-01-01T00:00:00Z".into();
         std::fs::write(now.dir(&s.company.path).join("workflow.toml"), workflow::to_toml(&now).unwrap()).unwrap();
-        let back = bring_back(&s.company, &fired, &s.trash, &s.claude).unwrap();
+        let back = bring_back(&s.company, &fired, &s.trash).unwrap();
         assert_eq!(back.steps_left, vec!["Read feedback".to_string(), "Fix it".to_string()]);
         let after = workflow::load(&s.company.path, &flow.id).unwrap();
         assert_eq!(after.steps[2].who, Who::You);
@@ -757,11 +726,11 @@ mod tests {
         let fired = fire(&s.company, "fern", &Plan { successor: "reed".into(), new_lead: None }, &s.trash, &s.claude).unwrap();
         let other = crate::project::create_company(s.company.path.parent().unwrap().parent().unwrap(), "Other").unwrap();
         let other = Company::open(&other).unwrap();
-        assert!(bring_back(&other, &fired, &s.trash, &s.claude).unwrap_err().contains("wasn't fired from"));
+        assert!(bring_back(&other, &fired, &s.trash).unwrap_err().contains("wasn't fired from"));
         // A record changed by hand isn't the one kept.
         let mut forged = fired.clone();
         forged.successor = GOD.into();
-        assert!(bring_back(&s.company, &forged, &s.trash, &s.claude).is_err());
+        assert!(bring_back(&s.company, &forged, &s.trash).is_err());
         assert!(!other.path.join("foxes/fern").exists() && fired.moved_to.is_dir());
     }
 
@@ -770,7 +739,7 @@ mod tests {
         let s = setup(&[("reed", "CEO", GOD), ("fern", "Frontend", "reed")]);
         let mut fired = fire(&s.company, "fern", &Plan { successor: "reed".into(), new_lead: None }, &s.trash, &s.claude).unwrap();
         fired.moved_to = s.company.path.join("projects");
-        assert!(bring_back(&s.company, &fired, &s.trash, &s.claude).is_err());
+        assert!(bring_back(&s.company, &fired, &s.trash).is_err());
         assert!(s.company.path.join("projects").is_dir());
     }
 
