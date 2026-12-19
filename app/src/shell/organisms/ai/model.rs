@@ -208,7 +208,7 @@ pub(in crate::shell) fn turn_copy(trace: &Trace, turn: Option<usize>, answer: &s
             State::Running => "still running",
             State::Done => "done",
             State::Failed => "failed",
-            State::Stopped => "did not finish",
+            State::Stopped => "stopped",
         };
         match item {
             Item::Thinking { secs, text, .. } => {
@@ -220,11 +220,12 @@ pub(in crate::shell) fn turn_copy(trace: &Trace, turn: Option<usize>, answer: &s
                 }
             },
             Item::Call { id, tool, target, description, secs, output, state, ask, log, exit, .. } => {
-                head.push(if tool == "Bash" { "Ran".to_string() } else { tool.clone() });
+                let unrun = matches!(ask, Some(Ask::Denied | Ask::Unanswered));
+                head.push(if unrun { "Asked to run".to_string() } else if tool == "Bash" { "Ran".to_string() } else { tool.clone() });
                 head.extend(meta.and_then(|meta| meta.at).map(at));
                 head.push(match ask {
-                    Some(Ask::Denied) => "not run: denied by you".to_string(),
-                    Some(Ask::Unanswered) => "not run: nobody answered".to_string(),
+                    Some(Ask::Denied) => "denied by you".to_string(),
+                    Some(Ask::Unanswered) => "not answered".to_string(),
                     _ => ended(*state).to_string(),
                 });
                 let text = log.as_deref().or(output.as_deref()).map(str::trim_end).filter(|text| !text.trim().is_empty());
@@ -367,6 +368,30 @@ pub(in crate::shell) fn read_words(targets: &[String], running: bool) -> (String
 }
 
 /// The verb for a files row.
+/// A call's row words: what it does or did first, then the command or what it is about (`shown`;
+/// empty while the agent hasn't said, so "Running a command"), then how it ended, dim. Never
+/// a negative first: "Ran cargo test · stopped", "Asked to run rm -rf dist · denied by you".
+pub(in crate::shell) fn call_words(tool: &str, shown: &str, state: State, ask: Option<Ask>, took: Option<String>) -> (String, Option<String>, Option<String>) {
+    let shown = shown.trim();
+    let command = tool == "Bash";
+    // Nothing to name yet: the kind of step (its tool) stands for it.
+    let what = || if command { "a command".to_string() } else { tool.to_string() };
+    let (verb, dim) = match (state, ask) {
+        (_, Some(Ask::Denied)) => ("Asked to run", Some("denied by you".to_string())),
+        // Nobody answered before the run ended: it didn't run, and nobody said no.
+        (_, Some(Ask::Unanswered)) => ("Asked to run", Some("not answered".to_string())),
+        (State::Running, _) => ("Running", None),
+        (State::Failed, _) => ("Ran", Some("failed".to_string())),
+        (State::Stopped, _) => ("Ran", Some("stopped".to_string())),
+        (State::Done, Some(Ask::Approved)) => ("Ran", Some("approved by you".to_string())),
+        (State::Done, _) => ("Ran", took),
+    };
+    if shown.is_empty() || shown == tool {
+        return (format!("{verb} {}", what()), None, dim);
+    }
+    (verb.to_string(), Some(shown.to_string()), dim)
+}
+
 pub(in crate::shell) fn files_words(verb: FilesVerb, targets: &[String], lines: Option<(usize, usize)>, running: bool) -> (String, Option<String>, Option<String>) {
     match verb {
         FilesVerb::Read => {
@@ -572,6 +597,30 @@ pub(in crate::shell) fn actions(has_text: bool, running: bool, latest: bool, can
 mod tests {
     use super::*;
     use loomfox_core::run_trace::{Meta, PlanStep};
+
+    #[test]
+    fn a_call_row_says_what_it_does_or_did_first() {
+        let words = |state, ask, shown: &str| call_words("Bash", shown, state, ask, Some("3s".into()));
+        let some = |text: &str| Some(text.to_string());
+        let cmd = "sed -n 340,366p docs/cli.md";
+        assert_eq!(words(State::Running, None, cmd), ("Running".into(), some(cmd), None));
+        assert_eq!(words(State::Done, None, cmd), ("Ran".into(), some(cmd), some("3s")));
+        assert_eq!(words(State::Done, Some(Ask::Approved), cmd), ("Ran".into(), some(cmd), some("approved by you")));
+        assert_eq!(words(State::Failed, None, cmd), ("Ran".into(), some(cmd), some("failed")));
+        assert_eq!(words(State::Stopped, None, cmd), ("Ran".into(), some(cmd), some("stopped")));
+        assert_eq!(words(State::Done, Some(Ask::Denied), cmd), ("Asked to run".into(), some(cmd), some("denied by you")));
+        assert_eq!(words(State::Stopped, Some(Ask::Unanswered), cmd), ("Asked to run".into(), some(cmd), some("not answered")));
+        // No command known yet: never a bare "…".
+        assert_eq!(words(State::Running, None, ""), ("Running a command".into(), None, None));
+        assert_eq!(words(State::Running, None, "  "), ("Running a command".into(), None, None));
+        assert_eq!(call_words("write_stdin", "write_stdin", State::Running, None, None), ("Running write_stdin".into(), None, None));
+        for state in [State::Running, State::Done, State::Failed, State::Stopped] {
+            for ask in [None, Some(Ask::Approved), Some(Ask::Denied), Some(Ask::Unanswered)] {
+                let (bold, _, _) = words(state, ask, cmd);
+                assert!(!bold.starts_with("Didn") && !bold.starts_with("Failed") && !bold.starts_with("Not"), "{bold}");
+            }
+        }
+    }
 
     fn call(target: &str, state: State) -> Item {
         Item::Call {

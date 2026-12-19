@@ -176,11 +176,11 @@ impl Item {
                     out.push_str(&format!("\n[exit code {code}]"));
                 }
                 let how = match (state, ask) {
-                    (_, Some(Ask::Denied)) => "not run: denied by you",
-                    (_, Some(Ask::Unanswered)) => "not run: nobody answered",
+                    (_, Some(Ask::Denied)) => "asked to run, denied by you",
+                    (_, Some(Ask::Unanswered)) => "asked to run, not answered",
                     (State::Running, _) => "still running",
                     (State::Failed, _) => "failed",
-                    (State::Stopped, _) => "did not finish",
+                    (State::Stopped, _) => "stopped",
                     (State::Done, _) => "done",
                 };
                 match secs.filter(|secs| *secs > 0) {
@@ -379,6 +379,12 @@ impl Trace {
         self.items.is_empty()
     }
 
+    /// Whether a step of it still runs (a call, a files row or its thinking; a plan is only
+    /// what it wrote): read live, only while its turn goes on ([`read_until`]).
+    pub fn running(&self) -> bool {
+        self.items.iter().any(|item| item.state() == State::Running && !matches!(item, Item::Plan { .. }))
+    }
+
     /// The run's whole log as plain text for Copy log: when it started and ended, then each step
     /// in order ([`Item::log`]), blank lines between.
     pub fn log(&self) -> String {
@@ -436,10 +442,31 @@ const READS: [&str; 4] = ["Read", "Grep", "Glob", "LS"];
 /// Tools that change files, folded together.
 const EDITS: [&str; 4] = ["Edit", "MultiEdit", "Write", "NotebookEdit"];
 
+/// When a session's agent last said its turn ended, from its session file's text: the latest
+/// status when that is Ready (Claude Code's Stop, Codex's notify), Idle or Failed. None while
+/// its latest status says it works or asks (or it has none).
+pub fn turn_end(session_text: &str) -> Option<u64> {
+    let last = session_text
+        .lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|value| value.get("event").and_then(Value::as_str) == Some("status"))?;
+    let ended = matches!(last.get("status").and_then(Value::as_str), Some("ready" | "idle" | "failed"));
+    ended.then(|| last.get("ts").and_then(Value::as_str).and_then(time::parse_rfc3339)).flatten()
+}
+
 /// A Claude Code transcript (`text`) as a trace. `prompts`: the session's permission prompts
 /// ([`prompts`]); `live`: its program still runs, so steps without an end are running (else
 /// stopped).
 pub fn read(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool) -> Trace {
+    read_until(text, prompts, live, None)
+}
+
+/// [`read`], its agent having said its turn ended at `ended` ([`turn_end`]): a step without an
+/// end that began by then stopped with that turn, even while its program still runs. One that
+/// began after it (a turn its session file doesn't tell of yet, as Codex says only when a turn
+/// ends) still runs.
+pub fn read_until(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool, ended: Option<u64>) -> Trace {
     let mut trace = Trace::default();
     // Each call's row, by its id; and when it was asked for.
     let mut calls: HashMap<String, (usize, u64)> = HashMap::new();
@@ -742,36 +769,62 @@ pub fn read(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool) -> Trace 
     trace.items.retain(|_| kept.next().copied().unwrap_or(true));
     let mut kept = keep.iter();
     trace.meta.retain(|_| kept.next().copied().unwrap_or(true));
-    settle(&mut trace, live, waiting_on_agent, input_at);
+    settle(&mut trace, Settle { live, ended, waiting_on_agent, input_at, last_at: line_at });
     fill_meta(&mut trace, input_at.or(line_at), turn, step);
     trace
 }
 
-/// A trace's end: once the run is over what still ran stopped (and a prompt nobody answered
-/// didn't run); while it runs, with the agent's answer still to come, it thinks.
-fn settle(trace: &mut Trace, live: bool, waiting_on_agent: bool, input_at: Option<u64>) {
-    if !live {
-        for item in &mut trace.items {
-            match item {
-                // A prompt that waited when the run ended was never answered: it didn't run.
-                Item::Call { ask: Some(ask @ Ask::Waiting), state, .. } => {
-                    *ask = Ask::Unanswered;
-                    *state = State::Stopped;
-                },
-                Item::Call { state, .. } | Item::Files { state, .. } if *state == State::Running => *state = State::Stopped,
-                _ => {},
-            }
+/// How a trace ends ([`settle`]).
+struct Settle {
+    /// Its program still runs.
+    live: bool,
+    /// When its agent last said its turn ended ([`turn_end`]).
+    ended: Option<u64>,
+    /// The agent has said or done nothing since its last input, at `input_at`.
+    waiting_on_agent: bool,
+    input_at: Option<u64>,
+    /// When the last record was written: when the rows it added (with no [`Meta`] yet) began.
+    last_at: Option<u64>,
+}
+
+/// Whether a step that began at `began` and has no end yet still runs: only while its program
+/// runs (`live`) and its agent hasn't said, since the step began, that its turn ended (`ended`).
+/// Not whether hooks spoke lately: a command can run quietly for an hour.
+pub fn still_runs(live: bool, began: Option<u64>, ended: Option<u64>) -> bool {
+    live && ended.is_none_or(|ended| began.is_some_and(|began| began > ended))
+}
+
+/// A trace's end: once its turn or its run is over what still ran stopped (and a prompt nobody
+/// answered didn't run); while it runs, with the agent's answer still to come, it thinks.
+fn settle(trace: &mut Trace, end: Settle) {
+    let turns = trace.turns.len();
+    for (ix, item) in trace.items.iter_mut().enumerate() {
+        let began = trace.meta.get(ix).and_then(|meta| meta.at).or(end.last_at);
+        // A turn after its own began: whatever it left open stopped (an interrupted call).
+        let earlier_turn = trace.meta.get(ix).is_some_and(|meta| meta.turn + 1 < turns);
+        if !earlier_turn && still_runs(end.live, began, end.ended) {
+            continue;
+        }
+        match item {
+            // A prompt that waited when the run ended was never answered: it didn't run.
+            Item::Call { ask: Some(ask @ Ask::Waiting), state, .. } => {
+                *ask = Ask::Unanswered;
+                *state = State::Stopped;
+            },
+            Item::Call { state, .. } | Item::Files { state, .. } if *state == State::Running => *state = State::Stopped,
+            _ => {},
         }
     }
-    if live && waiting_on_agent && !trace.items.iter().any(|item| item.state() == State::Running && !matches!(item, Item::Plan { .. })) {
-        trace.items.push(Item::Thinking { secs: input_at.map(|since| time::now_secs().saturating_sub(since)), text: String::new(), state: State::Running });
+    if end.waiting_on_agent && still_runs(end.live, end.input_at.or(end.last_at), end.ended) && !trace.running() {
+        trace.items.push(Item::Thinking { secs: end.input_at.map(|since| time::now_secs().saturating_sub(since)), text: String::new(), state: State::Running });
     }
 }
 
 /// Reads a run's trace from its transcripts (in order) and its session file. Empty when it has
 /// no transcript Loomfox can read.
 pub fn read_run(transcripts: &[PathBuf], session_file: &Path, live: bool) -> Trace {
-    let prompts = crate::read_regular(session_file).map(|text| prompts(&text)).unwrap_or_default();
+    let session = crate::read_regular(session_file).unwrap_or_default();
+    let (prompts, ended) = (prompts(&session), turn_end(&session));
     let mut text = String::new();
     for path in transcripts {
         if let Some(more) = crate::read_regular(path) {
@@ -781,14 +834,15 @@ pub fn read_run(transcripts: &[PathBuf], session_file: &Path, live: bool) -> Tra
             }
         }
     }
-    read(&text, &prompts, live)
+    read_until(&text, &prompts, live, ended)
 }
 
 /// Re-reads a run's trace only when its files changed size (the app reads live runs every
 /// second).
 #[derive(Default)]
 pub struct Cache {
-    known: HashMap<PathBuf, (Vec<u64>, bool, Trace)>,
+    // Live and not are kept apart: some callers read a live run's trace only for its model.
+    known: HashMap<(PathBuf, bool), (Vec<u64>, Trace)>,
 }
 
 impl Cache {
@@ -800,20 +854,21 @@ impl Cache {
             .chain(transcripts.iter().map(PathBuf::as_path))
             .map(|path| std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0))
             .collect();
-        if let Some((known, was_live, trace)) = self.known.get(session_file)
+        let key = (session_file.to_path_buf(), live);
+        if let Some((known, trace)) = self.known.get(&key)
             && *known == sizes
-            && *was_live == live
             // A live trace's thinking clock moves without the files changing.
             && !trace.items.iter().any(|item| matches!(item, Item::Thinking { state: State::Running, .. }))
         {
             return trace.clone();
         }
         let trace = if codex {
-            transcripts.first().and_then(|rollout| crate::read_regular(rollout)).and_then(|text| read_codex(&text, live)).unwrap_or_default()
+            let ended = crate::read_regular(session_file).and_then(|session| turn_end(&session));
+            transcripts.first().and_then(|rollout| crate::read_regular(rollout)).and_then(|text| read_codex_until(&text, live, ended)).unwrap_or_default()
         } else {
             read_run(transcripts, session_file, live)
         };
-        self.known.insert(session_file.to_path_buf(), (sizes, live, trace.clone()));
+        self.known.insert(key, (sizes, trace.clone()));
         trace
     }
 }
@@ -905,6 +960,11 @@ fn patch_files(patch: &str) -> Vec<String> {
 /// its `update_plan` plan and its context use. Record types it doesn't know are skipped. None
 /// when nothing in it reads as a rollout, so the run shows only its status.
 pub fn read_codex(text: &str, live: bool) -> Option<Trace> {
+    read_codex_until(text, live, None)
+}
+
+/// [`read_codex`], its agent having said its turn ended at `ended` (as [`read_until`]).
+pub fn read_codex_until(text: &str, live: bool, ended: Option<u64>) -> Option<Trace> {
     let mut trace = Trace::default();
     let mut known = false;
     let mut model = String::new();
@@ -1104,7 +1164,7 @@ pub fn read_codex(text: &str, live: bool) -> Option<Trace> {
         return None;
     }
     fill_meta(&mut trace, line_at, turn, step);
-    settle(&mut trace, live, waiting_on_agent, input_at);
+    settle(&mut trace, Settle { live, ended, waiting_on_agent, input_at, last_at: line_at });
     fill_meta(&mut trace, input_at.or(line_at), turn, step);
     Some(trace)
 }
@@ -1713,5 +1773,84 @@ More text."#;
         assert_eq!(codex_rollout(&home, "../escape"), None);
         assert_eq!(codex_rollout(&home, ""), None);
         let _ = std::fs::remove_dir_all(&home);
+    }
+    #[test]
+    fn a_step_still_runs_while_its_program_runs_and_its_turn_has_not_ended() {
+        // Its program gone: whatever was open stopped.
+        assert!(!still_runs(false, Some(10), None));
+        // Mid-turn by its session file, however long its hooks were quiet.
+        assert!(still_runs(true, Some(10), None));
+        // Begun before its agent said its turn ended: it stopped with that turn.
+        assert!(!still_runs(true, Some(10), Some(10)));
+        assert!(!still_runs(true, Some(10), Some(20)));
+        // Begun after: a turn its session file doesn't tell of yet (Codex says only at its end).
+        assert!(still_runs(true, Some(30), Some(20)));
+        assert!(!still_runs(true, None, Some(20)), "a step of no known time ended with the turn");
+    }
+
+    #[test]
+    fn a_turn_ends_with_its_latest_status_only_when_that_says_so() {
+        let t = |secs| time::parse_rfc3339(&at(secs));
+        assert_eq!(turn_end(""), None);
+        assert_eq!(turn_end(&lines(&[status(1, "working", "PreToolUse")])), None);
+        assert_eq!(turn_end(&lines(&[status(1, "working", "PreToolUse"), status(5, "ready", "Stop")])), t(5));
+        assert_eq!(turn_end(&lines(&[status(5, "ready", "Stop"), status(9, "working", "UserPromptSubmit")])), None);
+        assert_eq!(turn_end(&lines(&[status(5, "needs_you", "Allow Bash: ls?")])), None);
+        assert_eq!(turn_end(&lines(&[status(5, "failed", "rate limited")])), t(5));
+    }
+
+    #[test]
+    fn an_open_command_runs_until_its_turn_or_its_program_ends() {
+        let text = lines(&[prompt(0, "look"), bash(2, "t1", "sed -n 340,366p docs/cli.md")]);
+        let ended = time::parse_rfc3339(&at(1));
+        // Its program runs, its turn not over by its session file: running, whatever its state.
+        assert_eq!(read_until(&text, &[], true, None).items[0].state(), State::Running);
+        assert!(read_until(&text, &[], true, None).running());
+        // An earlier turn's end says nothing of this one.
+        assert_eq!(read_until(&text, &[], true, ended).items[0].state(), State::Running);
+        // Its turn ended after it began (Stop): it stopped with it.
+        let after = time::parse_rfc3339(&at(4));
+        let stopped = read_until(&text, &[], true, after);
+        assert_eq!(stopped.items[0].state(), State::Stopped);
+        assert!(!stopped.running());
+        // Its program gone.
+        assert_eq!(read_until(&text, &[], false, None).items[0].state(), State::Stopped);
+        // A later turn began: what the first left open stopped, the new one runs.
+        let text = lines(&[prompt(0, "look"), bash(2, "t1", "sleep 999"), prompt(5, "go on"), bash(6, "t2", "cargo test")]);
+        let trace = read_until(&text, &[], true, None);
+        let states: Vec<State> = trace.items.iter().map(Item::state).collect();
+        assert_eq!(states, [State::Stopped, State::Running]);
+    }
+
+    #[test]
+    fn a_codex_turn_after_the_one_its_notify_ended_still_runs() {
+        let mut text = codex_start();
+        text.extend([
+            codex_shell(2, "c1", "cargo test"),
+            codex_output(4, "c1", "ok", 0),
+            codex(5, "response_item", json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Done."}]})),
+            // Its notify said Ready at 6; a message typed in at 8 began the next turn.
+            codex(8, "response_item", json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Now the docs"}]})),
+            codex_shell(9, "c2", "sed -n 340,366p docs/cli.md"),
+        ]);
+        let ended = time::parse_rfc3339(&at(6));
+        let trace = read_codex_until(&lines(&text), true, ended).unwrap();
+        let last = trace.items.last().unwrap();
+        assert!(matches!(last, Item::Call { target, state: State::Running, .. } if target == "sed -n 340,366p docs/cli.md"), "{last:?}");
+        assert!(trace.running());
+        // Waiting on its agent in the new turn, it thinks.
+        text.pop();
+        let thinking = read_codex_until(&lines(&text), true, ended).unwrap();
+        assert!(matches!(thinking.items.last(), Some(Item::Thinking { state: State::Running, .. })), "{:?}", thinking.items);
+    }
+
+    #[test]
+    fn a_steps_log_says_what_it_did_before_how_it_ended() {
+        let text = lines(&[bash(0, "t1", "cargo build")]);
+        assert_eq!(read(&text, &[], false).items[0].log(), "$ cargo build\n(no output)\n[stopped]");
+        let session = lines(&[status(1, "needs_you", "Allow Bash: rm -rf dist?")]);
+        let text = lines(&[prompt(0, "clean"), bash(1, "t1", "rm -rf dist")]);
+        let log = read(&text, &prompts(&session), false).items[0].log();
+        assert_eq!(log, "$ rm -rf dist\n[asked to run, not answered]");
     }
 }

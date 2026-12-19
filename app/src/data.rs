@@ -462,6 +462,12 @@ fn may_run(liveness: Liveness) -> bool {
     matches!(liveness, Liveness::Alive | Liveness::Unknown)
 }
 
+/// Whether `session`'s program may still run: no exit line, and the session host hasn't said
+/// it's gone (or can't be asked). What a run's trace counts as live, whatever its task's state.
+pub fn program_may_run(session: &usage::Session) -> bool {
+    !session.exited && may_run(liveness(&session.file))
+}
+
 
 
 /// A portrait file's size and change time (nanoseconds since the epoch): a new face saved

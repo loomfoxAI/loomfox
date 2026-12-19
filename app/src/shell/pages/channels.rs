@@ -3396,7 +3396,7 @@ impl Shell {
                 let dispatch = company.home.dispatches.iter().find(|run| run.n == item.n);
                 let trace = dispatch.map(crate::shell::organisms::run_trace::trace_of).unwrap_or_default();
                 // Its turn over: never "Thinking" or "Working" again, trace or not.
-                let worked = dispatch.is_some_and(|run| matches!(run.turn(), crate::data::Turn::Worked { .. }));
+                let worked = dispatch.is_some_and(|run| matches!(crate::shell::organisms::run_trace::turn_of(run), crate::data::Turn::Worked { .. }));
                 if let Some(dispatch) = dispatch.filter(|_| !trace.is_empty() || worked) {
                     let pill = self.context_pill(&trace, &key, theme);
                     let line = div()

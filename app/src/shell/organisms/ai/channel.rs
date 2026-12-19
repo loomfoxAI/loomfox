@@ -45,7 +45,7 @@ pub(in crate::shell) fn answer_line(run: &DispatchView, trace: &Trace, answered:
         None => trace.items.iter().collect(),
     };
     let last_turn = turn.is_none() || turn == last;
-    let working = last_turn && run.live && matches!(run.turn(), Turn::Working { .. });
+    let working = last_turn && run.live && matches!(crate::shell::organisms::run_trace::turn_of(run), Turn::Working { .. });
     // Its run's end tells of this turn only when nothing came after it.
     let end = (last_turn && !run.live).then(|| run.session.as_ref().and_then(|session| model::RunEnd::of(&session.outcome()))).flatten();
     let state = model::turn_state(items.iter().copied(), working, answered.is_some(), end);
@@ -111,7 +111,7 @@ impl Shell {
     /// `place` names the folder in Restore's question ("contribution's folder").
     #[allow(clippy::too_many_arguments)]
     pub(in crate::shell) fn answer_checkpoints(&self, company: &CompanyView, run: &DispatchView, trace: &Trace, channel: &str, place: &str, key: &str, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let working = run.live && matches!(run.turn(), Turn::Working { .. });
+        let working = run.live && matches!(crate::shell::organisms::run_trace::turn_of(run), Turn::Working { .. });
         let Some(worktree) = run.session.as_ref().and_then(|session| session.worktree.clone()).filter(|_| !working) else { return Vec::new() };
         let Some(fox) = run.worker.clone() else { return Vec::new() };
         let at = RestoreAt { events: self.ch.restores.clone(), task: None, title: format!("#{channel}"), folder: t!("ch.folder_of", place = place).into_owned() };
@@ -127,7 +127,7 @@ impl Shell {
     /// while no bot has finished one.
     pub(in crate::shell) fn answer_chips(&self, company: &CompanyView, channel: &str, root: &str, replies: &[&Post], cx: &mut Context<Self>) -> Option<AnyElement> {
         // Finished answers only: a run still working may say more.
-        let working = |post: &Post| post.run.is_some_and(|n| company.home.dispatches.iter().any(|run| run.n == n && run.live && matches!(run.turn(), Turn::Working { .. })));
+        let working = |post: &Post| post.run.is_some_and(|n| company.home.dispatches.iter().any(|run| run.n == n && run.live && matches!(crate::shell::organisms::run_trace::turn_of(run), Turn::Working { .. })));
         let answers: Vec<(&str, &str)> =
             replies.iter().filter(|post| company.profile(&post.by).is_some() && !working(post)).map(|post| (post.id.as_str(), post.text.as_str())).collect();
         let unstarted = |id: &str| {

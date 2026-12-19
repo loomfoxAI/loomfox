@@ -65,9 +65,26 @@ const LOOK_AGAIN: u64 = 10;
 /// the thread id its notify reported, under `CODEX_HOME`). Empty without either.
 pub(in crate::shell) fn trace_of(run: &DispatchView) -> Trace {
     let Some(session) = run.session.as_ref() else { return Trace::default() };
-    // Steps without an end run only mid-turn: an agent at its prompt after Stop runs nothing.
-    let live = matches!(run.turn(), Turn::Working { .. } | Turn::Asking);
-    trace_of_session(session, live)
+    // Steps without an end run while its program does, until its agent says its turn ended
+    // (Stop, Codex's notify): an agent at its prompt after Stop runs nothing. Never from its
+    // derived state alone, which a quiet hour of a long command, or a Codex turn its notify
+    // hasn't ended yet, would call over.
+    trace_of_session(session, run.live)
+}
+
+/// Run `run`'s turn as chat shows it: [`DispatchView::turn`], else Working while its trace has a
+/// step still running ([`Trace::running`]: its program runs and its turn hasn't ended). A Codex
+/// turn begun by a message typed in says nothing until it ends, and a long command's hooks are
+/// quiet; its transcript still tells that it works.
+pub(in crate::shell) fn turn_of(run: &DispatchView) -> Turn {
+    match run.turn() {
+        turn @ (Turn::Working { .. } | Turn::Asking) => turn,
+        turn if !run.live => turn,
+        turn => {
+            let trace = trace_of(run);
+            if trace.running() { Turn::Working { since: trace.turns.last().copied().unwrap_or(run.started) } } else { turn }
+        },
+    }
 }
 
 /// [`trace_of`] for a session read from its file: `live` while its agent is mid-turn (its steps
@@ -513,28 +530,20 @@ impl Shell {
                     out.extend(self.test_rows(key, target, *secs, tests, open, theme, cx));
                     return out;
                 }
-                let shown = if command { target.clone() } else { format!("{tool} {}", short_path(target, worktree)) };
+                let shown = if command { target.trim().to_string() } else { format!("{tool} {}", short_path(target, worktree)).trim_end().to_string() };
                 if *ask == Some(Ask::Waiting) && *state == State::Running {
                     out.push(self.confirmation(company, run, &shown, command, key, theme, cx));
                     return out;
                 }
-                let (label, dim, mark_icon) = match (state, ask) {
-                    (_, Some(Ask::Denied)) => ("Didn’t run", Some("denied by you".to_string()), CIRCLE_X),
-                    // Nobody answered before the run ended: it didn't run, and nobody said no.
-                    (_, Some(Ask::Unanswered)) => ("Didn’t run", None, CIRCLE_X),
-                    (State::Running, _) => ("Running", None, SQUARE_TERMINAL),
-                    (State::Failed, _) => ("Failed to run", None, CIRCLE_X),
-                    (State::Stopped, _) => ("Didn’t finish", None, SQUARE_TERMINAL),
-                    (State::Done, Some(Ask::Approved)) => ("Ran", Some("approved by you".to_string()), SQUARE_TERMINAL),
-                    (State::Done, _) => ("Ran", took(*secs), SQUARE_TERMINAL),
-                };
+                let (label, shown, dim) = crate::shell::organisms::ai::model::call_words(tool, &shown, *state, *ask, took(*secs));
+                let mark_icon = if *state == State::Failed { CIRCLE_X } else { SQUARE_TERMINAL };
                 let mark = match (state, ask) {
                     (_, Some(Ask::Denied | Ask::Unanswered)) => icon(CIRCLE_X).size(px(14.0)).text_color(theme.muted_foreground).into_any_element(),
                     _ => self.trace_mark(key, *state, mark_icon, theme, cx),
                 };
                 let unrun = matches!(ask, Some(Ask::Denied | Ask::Unanswered));
                 let more = more && !unrun;
-                out.push(self.trace_row(key, more, open, mark, if unrun { State::Done } else { *state }, words(label, Some(shown), dim), theme, cx));
+                out.push(self.trace_row(key, more, open, mark, if unrun { State::Done } else { *state }, words(label, shown, dim), theme, cx));
                 if open && more {
                     let failed = *state == State::Failed;
                     let mut nest = Vec::new();
@@ -609,7 +618,7 @@ impl Shell {
                 let mark = icon(ROUTE).size(px(14.0)).text_color(theme.muted_foreground).into_any_element();
                 out.push(self.trace_row(key, more, open, mark, State::Done, words(label, None, Some(format!("{done} of {} done", steps.len()))), theme, cx));
                 if open {
-                    let live = matches!(run.turn(), Turn::Working { .. });
+                    let live = matches!(turn_of(run), Turn::Working { .. });
                     let rows = steps
                         .iter()
                         .enumerate()
@@ -770,7 +779,7 @@ impl Shell {
                 let id = row.and_then(|row| row.task.as_ref().and_then(|task| task.id.clone())).or_else(|| other.task.clone()).unwrap_or_default();
                 let trace = trace_of(other);
                 // Working only mid-turn: at its prompt after its turn it has finished.
-                let turn = other.turn();
+                let turn = turn_of(other);
                 let working = matches!(turn, Turn::Working { .. } | Turn::Asking);
                 let (label, dim, state) = if working {
                     (format!("{name} is working on it"), format!("{id} · from {from}"), State::Running)
@@ -891,7 +900,7 @@ impl Shell {
     /// (its agent at its prompt), and nothing while it asks (the trace's question says it) or
     /// once its run is over (its summary says how it went).
     pub(in crate::shell) fn turn_card(&self, trace: &Trace, run: &DispatchView, key: &str, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
-        match run.turn() {
+        match turn_of(run) {
             Turn::Working { since } => Some(self.working_card(trace, run, since, key, theme, cx)),
             Turn::Worked { secs } if run.live => Some(probed(
                 format!("{key}-worked"),

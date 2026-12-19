@@ -288,7 +288,7 @@ impl Shell {
         let label = div()
             .min_w_0()
             .flex()
-            .items_baseline()
+            .items_center()
             .gap(px(5.0))
             .overflow_hidden()
             .child(div().flex_none().whitespace_nowrap().child(piece("b", words.bold)))
