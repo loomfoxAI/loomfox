@@ -58,8 +58,8 @@ enum Revoke {
     Folder(String, String),
     /// Claude Code's trust of a folder Loomfox wrote that no bot stands behind any more.
     Left(String),
-    /// A bot's Always allow for one exact command (bot, command).
-    Command(String, String),
+    /// A bot's Always allow for one exact command in one folder (bot, folder, command).
+    Command(String, String, String),
 }
 
 impl Shell {
@@ -1258,8 +1258,8 @@ impl Shell {
             rows.push((
                 format!("command-{ix}"),
                 t!("access.cmd_title", who = name_of(&rule.fox), command = rule.command).into_owned(),
-                t!("access.cmd_line").into_owned(),
-                Revoke::Command(rule.fox, rule.command),
+                t!("access.cmd_line", folder = loomfox_core::visible::escaped(&rule.cwd)).into_owned(),
+                Revoke::Command(rule.fox, rule.cwd, rule.command),
             ));
         }
         if rows.is_empty() {
@@ -1306,9 +1306,9 @@ impl Shell {
             Revoke::Bot(bot) => revoke_bot(company, bot, &claude_json),
             Revoke::Folder(bot, folder) => revoke_folder(company, bot, folder, &claude_json),
             Revoke::Left(folder) => loomfox_core::folder_trust::remove_left(company, folder, &claude_json).map(|()| Default::default()),
-            Revoke::Command(bot, command) => {
+            Revoke::Command(bot, folder, command) => {
                 let who = self.current_company().and_then(|company| company.profile(bot)).map(|fox| fox.name.clone()).unwrap_or_else(|| bot.clone());
-                let line = match loomfox_core::approval::command_rules::remove_rule(company, bot, command) {
+                let line = match loomfox_core::approval::command_rules::remove_rule(company, bot, folder, command) {
                     Ok(_) => t!("access.cmd_removed", who = who, command = command).into_owned(),
                     Err(error) => error,
                 };

@@ -1,14 +1,23 @@
-//! Always allow: you let one bot run one exact shell command, from then on, without asking.
+//! Always allow: you let one bot run one exact, read-only shell command in one folder, from then
+//! on, without asking.
 //!
-//! A rule is the bot, its company and the command's exact text, nothing wider: no prefixes, no
-//! folders, no other tools. Rules live in Loomfox's own state folder (`command-rules.json`),
-//! never in a folder a bot can write, and never in the agent's own settings, so only Loomfox's
-//! permission hook decides what a rule covers ([`covers`]), with the one match below.
+//! A rule is the bot, its company, the canonical folder it was allowed in and the command's exact
+//! text, nothing wider: no prefixes, no other folders, no other tools. Rules live in Loomfox's
+//! own state folder (`command-rules.json`), never in a folder a bot can write, and never in the
+//! agent's own settings, so only Loomfox's permission hook decides what a rule covers
+//! ([`covers`]).
 //!
-//! Only a single plain command can have a rule ([`simple_command`]): a short allowlist of
-//! characters (no quotes, `$`, `;`, `&`, `|`, `<`, `>`, backticks, globs or line breaks), no
-//! `NAME=value` in front, no program named by a path, and no shell, interpreter or launcher that
-//! would run whatever its arguments say. The one normalization is trimming spaces at the ends.
+//! Only a plain call of a read-only program can have a rule ([`plain_input`]):
+//! - its input holds only `command`, `description` and `timeout` (and `dangerouslyDisableSandbox`
+//!   only when false);
+//! - the command uses a short allowlist of characters (no quotes, `$`, `;`, `&`, `|`, `<`, `>`,
+//!   backticks, globs or line breaks), so the shell runs it as the words it shows;
+//! - its program is on [`PROGRAMS`], compared lowercased and exactly: programs whose arguments
+//!   pin what they do and that run nothing else. git is not on it: a bot that can write its
+//!   repository's `.git/config` can make `git status` or `git diff` run a program of its own
+//!   (`core.fsmonitor`, `diff.external`, a textconv driver).
+//!
+//! The one normalization is trimming spaces at the ends.
 
 use std::path::{Path, PathBuf};
 
@@ -16,44 +25,59 @@ use serde::{Deserialize, Serialize};
 
 use super::command::{canonical, write_private};
 
-/// Programs that run whatever their arguments or another file say, so their exact text doesn't
-/// pin what runs: never given a rule.
-const RUNNERS: &[&str] = &[
-    "sh", "bash", "zsh", "dash", "fish", "ksh", "csh", "tcsh", "env", "sudo", "doas", "su", "xargs", "eval", "exec", "command", "builtin",
-    "nohup", "time", "timeout", "nice", "watch", "script", "osascript", "open", "python", "python2", "python3", "node", "deno", "bun",
-    "perl", "ruby", "php", "lua", "awk", "gawk", "sed", "tclsh", "expect", "find", "ssh", "source", ".",
-];
+/// Read-only programs whose arguments pin what they do and that start no other program. Anything
+/// else gets only Allow once or Deny.
+pub const PROGRAMS: &[&str] = &["date", "uname", "ls", "pwd", "whoami", "id", "cat", "head", "tail", "wc", "echo", "du", "df", "stat"];
 
-/// One rule: `fox` in `company` may run exactly `command`.
+/// The Bash input keys a rule may cover. `dangerouslyDisableSandbox` is allowed only as false.
+const INPUT_KEYS: &[&str] = &["command", "description", "timeout"];
+
+/// One rule: `fox` in `company` may run exactly `command` in `cwd`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandRule {
     /// The company folder, resolved.
     pub company: String,
     pub fox: String,
+    /// The folder it was allowed in, canonical. A rule without one covers nothing.
+    #[serde(default)]
+    pub cwd: String,
     pub command: String,
     /// When you allowed it (RFC 3339).
     #[serde(default)]
     pub added: String,
 }
 
+impl CommandRule {
+    /// Whether it can still cover anything: a folder, and a command that can still have a rule
+    /// (one written before the allowlist, `cargo test` say, no longer counts).
+    fn valid(&self) -> bool {
+        !self.cwd.is_empty() && !self.fox.is_empty() && simple_command(&self.command) == Some(self.command.as_str())
+    }
+}
+
 fn rules_file() -> Option<PathBuf> {
     crate::git::state_file("command-rules.json")
 }
 
+/// Every rule that can still cover something.
 fn read_all() -> Vec<CommandRule> {
     rules_file()
         .and_then(|file| crate::read_regular(&file))
         .and_then(|text| serde_json::from_str::<Vec<CommandRule>>(&text).ok())
         .unwrap_or_default()
+        .into_iter()
+        .filter(CommandRule::valid)
+        .collect()
 }
 
 fn write_all(rules: &[CommandRule]) -> Result<(), String> {
     let file = rules_file().ok_or("No folder for Loomfox's own settings: set HOME.")?;
+    let rules: Vec<&CommandRule> = rules.iter().filter(|rule| rule.valid()).collect();
     write_private(&file, &rules)
 }
 
-/// `text` as a rule would hold it, when it is one plain command that can have one: spaces at the
-/// ends trimmed, nothing else changed. None for anything else.
+/// `text` as a rule would hold it, when it is one plain call of a program on [`PROGRAMS`]:
+/// spaces at the ends trimmed, nothing else changed. None for anything else.
 pub fn simple_command(text: &str) -> Option<&str> {
     let command = text.trim_matches(' ');
     if command.is_empty() || command.len() > 200 {
@@ -63,20 +87,42 @@ pub fn simple_command(text: &str) -> Option<&str> {
     if !command.chars().all(allowed) {
         return None;
     }
-    let program = command.split(' ').next()?;
-    if program.contains('/') || program.contains('=') || program.starts_with('-') {
-        return None;
-    }
-    let base = program.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
-    if RUNNERS.contains(&program) || RUNNERS.contains(&base) {
-        return None;
-    }
-    Some(command)
+    let program = command.split(' ').next()?.to_ascii_lowercase();
+    PROGRAMS.contains(&program.as_str()).then_some(command)
 }
 
-/// Whether a call can have an Always allow rule: a Bash call of one plain command.
-pub fn can_always(tool: &str, target: &str) -> bool {
-    tool == "Bash" && simple_command(target).is_some()
+/// A Bash call's command as a rule would hold it, when the whole input can have one: only the
+/// keys in [`INPUT_KEYS`] (and `dangerouslyDisableSandbox: false`), and a [`simple_command`].
+pub fn plain_input(input: &serde_json::Value) -> Option<&str> {
+    let object = input.as_object()?;
+    let plain = object.iter().all(|(key, value)| INPUT_KEYS.contains(&key.as_str()) || (key == "dangerouslyDisableSandbox" && value == &serde_json::Value::Bool(false)));
+    if !plain {
+        return None;
+    }
+    object.get("command").and_then(serde_json::Value::as_str).and_then(simple_command)
+}
+
+/// What a Bash call asks besides its command and its description ("timeout", "run_in_background",
+/// "dangerouslyDisableSandbox"), as one line of JSON for the approval to show. Empty when nothing.
+pub fn extra_fields(input: &serde_json::Value) -> String {
+    let Some(object) = input.as_object() else { return String::new() };
+    let extra: serde_json::Map<String, serde_json::Value> =
+        object.iter().filter(|(key, _)| !matches!(key.as_str(), "command" | "description")).map(|(key, value)| (key.clone(), value.clone())).collect();
+    if extra.is_empty() { String::new() } else { serde_json::Value::Object(extra).to_string() }
+}
+
+/// Whether a call can have an Always allow rule: a Bash call whose whole input is plain.
+pub fn can_always(tool: &str, input: &serde_json::Value) -> bool {
+    tool == "Bash" && plain_input(input).is_some()
+}
+
+/// `cwd` resolved, as a rule holds it. None when it isn't a folder that exists.
+fn canonical_cwd(cwd: &str) -> Option<String> {
+    if cwd.is_empty() {
+        return None;
+    }
+    let path = Path::new(cwd).canonicalize().ok().filter(|path| path.is_dir())?;
+    Some(path.to_string_lossy().into_owned())
 }
 
 /// Every rule for `company`, in the order you added them.
@@ -85,26 +131,28 @@ pub fn rules(company: &Path) -> Vec<CommandRule> {
     read_all().into_iter().filter(|rule| rule.company == company).collect()
 }
 
-/// Lets `fox` in `company` run exactly `command` from now on. Refused unless it can have a rule.
-pub fn add_rule(company: &Path, fox: &str, command: &str) -> Result<(), String> {
-    let Some(command) = simple_command(command) else { return Err("Always allow is only for one plain command.".into()) };
+/// Lets `fox` in `company` run exactly `command` in folder `cwd` from now on. Refused unless it
+/// can have a rule.
+pub fn add_rule(company: &Path, fox: &str, cwd: &str, command: &str) -> Result<(), String> {
+    let Some(command) = simple_command(command) else { return Err("Always allow is only for one plain read-only command.".into()) };
     if fox.is_empty() {
         return Err("Always allow needs the bot.".into());
     }
+    let Some(cwd) = canonical_cwd(cwd) else { return Err("Always allow needs the folder the command runs in.".into()) };
     let company = canonical(company);
     let mut all = read_all();
-    if !all.iter().any(|rule| rule.company == company && rule.fox == fox && rule.command == command) {
-        all.push(CommandRule { company, fox: fox.to_string(), command: command.to_string(), added: crate::time::now() });
+    if !all.iter().any(|rule| rule.company == company && rule.fox == fox && rule.cwd == cwd && rule.command == command) {
+        all.push(CommandRule { company, fox: fox.to_string(), cwd, command: command.to_string(), added: crate::time::now() });
     }
     write_all(&all)
 }
 
-/// Takes back `fox`'s rule for `command` in `company`: it asks again next time. Whether there was one.
-pub fn remove_rule(company: &Path, fox: &str, command: &str) -> Result<bool, String> {
+/// Takes back `fox`'s rule for `command` in `cwd`: it asks again next time. Whether there was one.
+pub fn remove_rule(company: &Path, fox: &str, cwd: &str, command: &str) -> Result<bool, String> {
     let company = canonical(company);
     let mut all = read_all();
     let before = all.len();
-    all.retain(|rule| !(rule.company == company && rule.fox == fox && rule.command == command));
+    all.retain(|rule| !(rule.company == company && rule.fox == fox && rule.cwd == cwd && rule.command == command));
     if all.len() == before {
         return Ok(false);
     }
@@ -112,15 +160,28 @@ pub fn remove_rule(company: &Path, fox: &str, command: &str) -> Result<bool, Str
     Ok(true)
 }
 
-/// Whether a rule lets `fox` in `company` make this call unasked: a Bash call whose command,
-/// trimmed of spaces at its ends, is still one plain command and is exactly a rule's text.
-pub fn covers(company: &Path, fox: &str, tool: &str, input: &serde_json::Value) -> bool {
+/// Takes back every rule of `fox` in `company` (it was fired).
+pub fn drop_rules(company: &Path, fox: &str) -> Result<(), String> {
+    let company = canonical(company);
+    let mut all = read_all();
+    let before = all.len();
+    all.retain(|rule| !(rule.company == company && rule.fox == fox));
+    if all.len() == before {
+        return Ok(());
+    }
+    write_all(&all)
+}
+
+/// Whether a rule lets `fox` in `company` make this call in folder `cwd` unasked: a plain Bash
+/// call ([`plain_input`]) whose command is exactly a rule's text, in exactly its folder.
+pub fn covers(company: &Path, fox: &str, cwd: &str, tool: &str, input: &serde_json::Value) -> bool {
     if tool != "Bash" || fox.is_empty() {
         return false;
     }
-    let Some(command) = input.get("command").and_then(serde_json::Value::as_str).and_then(simple_command) else { return false };
+    let Some(command) = plain_input(input) else { return false };
+    let Some(cwd) = canonical_cwd(cwd) else { return false };
     let company = canonical(company);
-    read_all().iter().any(|rule| rule.company == company && rule.fox == fox && rule.command == command)
+    read_all().iter().any(|rule| rule.company == company && rule.fox == fox && rule.cwd == cwd && rule.command == command)
 }
 
 #[cfg(test)]
@@ -133,16 +194,25 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("co");
         std::fs::create_dir_all(path.join("projects/forge")).unwrap();
+        std::fs::create_dir_all(path.join("projects/other")).unwrap();
         (dir, path)
+    }
+
+    fn isolate() {
+        crate::git::use_trust_file_on_this_thread(tempfile::tempdir().unwrap().keep().join("trusted-repos.toml"));
     }
 
     fn bash(command: &str) -> serde_json::Value {
         json!({ "command": command })
     }
 
+    fn forge(company: &Path) -> String {
+        company.join("projects/forge").to_string_lossy().into_owned()
+    }
+
     #[test]
-    fn only_one_plain_command_can_have_a_rule() {
-        for plain in ["date -u", "git status", "ls -la src/", "cargo build --release", "npm run build", "git push origin task/2", "  date -u  "] {
+    fn only_a_plain_read_only_program_can_have_a_rule() {
+        for plain in ["date -u", "ls -la src/", "cat README.md", "wc -l src/main.rs", "uname -a", "pwd", "  date -u  ", "DATE -u", "Ls"] {
             assert!(simple_command(plain).is_some(), "{plain:?}");
         }
         assert_eq!(simple_command("  date -u "), Some("date -u"));
@@ -157,108 +227,153 @@ mod tests {
             "date > /etc/x",
             "cat < /etc/passwd",
             "date\nrm -rf ~",
-            "date\rrm",
             "date\trm",
-            "date &",
             "ls *",
             "ls ~",
             "echo 'a'",
-            "echo \"a\"",
-            "echo a\\ b",
             "git log #x",
             "date\u{2028}rm",
             "dat\u{200b}e",
             "FOO=bar date",
-            "PATH=/tmp date",
-            "./run.sh",
+            "./date",
             "/bin/date",
-            "bin/date",
             "sh -c date",
-            "bash -c date",
             "env date",
-            "sudo date",
-            "xargs rm",
             "python3 x.py",
-            "python3.12 x.py",
-            "node x.js",
-            "perl -e 1",
-            "osascript -e 1",
             "find . -delete",
-            "-rf",
+            // Not on the list: they run project code or other programs.
+            "cargo test",
+            "cargo build --release",
+            "npm run build",
+            "make",
+            "git status",
+            "git log --oneline",
+            "git diff",
+            "sort -o out in",
+            "dates",
+            "date2",
             "",
-            "   ",
         ] {
             assert_eq!(simple_command(tricky), None, "{tricky:?}");
         }
-        assert!(!can_always("Edit", "date -u"), "only Bash");
-        assert!(can_always("Bash", "date -u"));
     }
 
     #[test]
-    fn an_exact_match_allows_and_any_other_text_asks() {
-        crate::git::use_trust_file_on_this_thread(tempfile::tempdir().unwrap().keep().join("trusted-repos.toml"));
-        let (_dir, company) = new_company();
-        add_rule(&company, "mira", "date -u").unwrap();
-        assert!(covers(&company, "mira", "Bash", &bash("date -u")));
-        assert!(covers(&company, "mira", "Bash", &bash(" date -u ")), "spaces at the ends are the one normalization");
-        for other in ["date", "date -u -R", "date  -u", "date -u\n", "date -u; rm -rf ~", "Date -u", "date -u\u{2028}"] {
-            assert!(!covers(&company, "mira", "Bash", &bash(other)), "{other:?}");
+    fn a_call_with_any_other_input_key_cant_have_a_rule() {
+        assert_eq!(plain_input(&json!({"command": "date -u", "description": "Show the date", "timeout": 5000})), Some("date -u"));
+        assert_eq!(plain_input(&json!({"command": "date -u", "dangerouslyDisableSandbox": false})), Some("date -u"));
+        for input in [
+            json!({"command": "date -u", "dangerouslyDisableSandbox": true}),
+            json!({"command": "date -u", "dangerouslyDisableSandbox": "false"}),
+            json!({"command": "date -u", "run_in_background": true}),
+            json!({"command": "date -u", "anything": 1}),
+            json!({"cmd": "date -u"}),
+            json!("date -u"),
+        ] {
+            assert_eq!(plain_input(&input), None, "{input}");
+            assert!(!can_always("Bash", &input), "{input}");
         }
-        assert!(!covers(&company, "mira", "Edit", &bash("date -u")), "another tool");
-        assert!(!covers(&company, "mira", "Bash", &json!({ "cmd": "date -u" })));
-        assert!(add_rule(&company, "mira", "date -u && rm -rf ~").is_err(), "never stored");
-        assert_eq!(rules(&company).len(), 1);
-        add_rule(&company, "mira", "date -u").unwrap();
+        assert!(!can_always("Edit", &bash("date -u")), "only Bash");
+        assert_eq!(extra_fields(&json!({"command": "date -u", "description": "d"})), "");
+        assert_eq!(extra_fields(&json!({"command": "date -u", "dangerouslyDisableSandbox": true})), r#"{"dangerouslyDisableSandbox":true}"#);
+    }
+
+    #[test]
+    fn an_exact_match_in_its_folder_allows_and_anything_else_asks() {
+        isolate();
+        let (_dir, company) = new_company();
+        let cwd = forge(&company);
+        add_rule(&company, "mira", &cwd, "date -u").unwrap();
+        assert!(covers(&company, "mira", &cwd, "Bash", &bash("date -u")));
+        assert!(covers(&company, "mira", &format!("{cwd}/../forge"), "Bash", &bash("date -u")), "the same folder, resolved");
+        assert!(covers(&company, "mira", &cwd, "Bash", &bash(" date -u ")), "spaces at the ends are the one normalization");
+        for other in ["date", "date -u -R", "date  -u", "date -u\n", "date -u; rm -rf ~", "Date -u"] {
+            assert!(!covers(&company, "mira", &cwd, "Bash", &bash(other)), "{other:?}");
+        }
+        assert!(!covers(&company, "mira", &cwd, "Bash", &json!({"command": "date -u", "dangerouslyDisableSandbox": true})));
+        assert!(!covers(&company, "mira", &cwd, "Edit", &bash("date -u")), "another tool");
+        // Another folder, a missing one, or none: asks.
+        for elsewhere in [company.join("projects/other").to_string_lossy().into_owned(), company.to_string_lossy().into_owned(), format!("{cwd}/gone"), String::new()] {
+            assert!(!covers(&company, "mira", &elsewhere, "Bash", &bash("date -u")), "{elsewhere}");
+        }
+        assert!(add_rule(&company, "mira", &cwd, "date -u && rm -rf ~").is_err(), "never stored");
+        assert!(add_rule(&company, "mira", &cwd, "cargo test").is_err(), "not read-only");
+        assert!(add_rule(&company, "mira", "", "date -u").is_err(), "needs its folder");
+        add_rule(&company, "mira", &cwd, "date -u").unwrap();
         assert_eq!(rules(&company).len(), 1, "no duplicate");
+        assert_eq!(rules(&company)[0].cwd, Path::new(&cwd).canonicalize().unwrap().to_string_lossy());
     }
 
     #[test]
     fn a_removed_rule_asks_again() {
-        crate::git::use_trust_file_on_this_thread(tempfile::tempdir().unwrap().keep().join("trusted-repos.toml"));
+        isolate();
         let (_dir, company) = new_company();
-        add_rule(&company, "mira", "date -u").unwrap();
-        assert!(remove_rule(&company, "mira", "date -u").unwrap());
-        assert!(!covers(&company, "mira", "Bash", &bash("date -u")));
-        assert!(!remove_rule(&company, "mira", "date -u").unwrap());
+        let cwd = forge(&company);
+        add_rule(&company, "mira", &cwd, "date -u").unwrap();
+        let stored = rules(&company).remove(0).cwd;
+        assert!(remove_rule(&company, "mira", &stored, "date -u").unwrap());
+        assert!(!covers(&company, "mira", &cwd, "Bash", &bash("date -u")));
+        assert!(!remove_rule(&company, "mira", &stored, "date -u").unwrap());
         assert!(rules(&company).is_empty());
     }
 
     #[test]
+    fn a_fired_bots_rules_go() {
+        isolate();
+        let (_dir, company) = new_company();
+        let cwd = forge(&company);
+        add_rule(&company, "mira", &cwd, "date -u").unwrap();
+        add_rule(&company, "mira", &cwd, "uname -a").unwrap();
+        add_rule(&company, "nadia", &cwd, "date -u").unwrap();
+        drop_rules(&company, "mira").unwrap();
+        assert!(!covers(&company, "mira", &cwd, "Bash", &bash("date -u")));
+        assert!(!covers(&company, "mira", &cwd, "Bash", &bash("uname -a")));
+        assert!(covers(&company, "nadia", &cwd, "Bash", &bash("date -u")), "another bot keeps its own");
+        drop_rules(&company, "mira").unwrap();
+    }
+
+    #[test]
     fn one_bots_rule_covers_no_other_bot_or_company() {
-        crate::git::use_trust_file_on_this_thread(tempfile::tempdir().unwrap().keep().join("trusted-repos.toml"));
+        isolate();
         let (_dir, company) = new_company();
         let (_other_dir, other) = new_company();
-        add_rule(&company, "mira", "date -u").unwrap();
-        assert!(!covers(&company, "nadia", "Bash", &bash("date -u")));
-        assert!(!covers(&company, "", "Bash", &bash("date -u")));
-        assert!(!covers(&other, "mira", "Bash", &bash("date -u")));
+        let cwd = forge(&company);
+        add_rule(&company, "mira", &cwd, "date -u").unwrap();
+        assert!(!covers(&company, "nadia", &cwd, "Bash", &bash("date -u")));
+        assert!(!covers(&company, "", &cwd, "Bash", &bash("date -u")));
+        assert!(!covers(&other, "mira", &cwd, "Bash", &bash("date -u")));
         assert!(rules(&other).is_empty());
     }
 
     #[test]
     fn a_rule_file_in_a_folder_a_bot_can_write_is_ignored() {
-        crate::git::use_trust_file_on_this_thread(tempfile::tempdir().unwrap().keep().join("trusted-repos.toml"));
+        isolate();
         let (_dir, company) = new_company();
-        let planted = serde_json::to_string(&[CommandRule { company: canonical(&company), fox: "mira".into(), command: "date -u".into(), added: String::new() }]).unwrap();
+        let cwd = Path::new(&forge(&company)).canonicalize().unwrap().to_string_lossy().into_owned();
+        let rule = |command: &str, cwd: &str| CommandRule { company: canonical(&company), fox: "mira".into(), cwd: cwd.into(), command: command.into(), added: String::new() };
+        let planted = serde_json::to_string(&[rule("date -u", &cwd)]).unwrap();
         for folder in [company.clone(), company.join("projects/forge"), company.join(".claude")] {
             std::fs::create_dir_all(&folder).unwrap();
             std::fs::write(folder.join("command-rules.json"), &planted).unwrap();
         }
-        assert!(!covers(&company, "mira", "Bash", &bash("date -u")));
+        assert!(!covers(&company, "mira", &cwd, "Bash", &bash("date -u")));
         assert!(rules(&company).is_empty());
         // Nor a link planted where Loomfox keeps its own: only a regular file is read.
+        let file = rules_file().unwrap();
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         #[cfg(unix)]
         {
-            let file = rules_file().unwrap();
-            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             std::os::unix::fs::symlink(company.join("command-rules.json"), &file).unwrap();
-            assert!(!covers(&company, "mira", "Bash", &bash("date -u")));
+            assert!(!covers(&company, "mira", &cwd, "Bash", &bash("date -u")));
+            std::fs::remove_file(&file).unwrap();
         }
-        // A rule someone wrote by hand for a command that can't have one never covers it.
-        let bad = serde_json::to_string(&[CommandRule { company: canonical(&company), fox: "mira".into(), command: "date; rm -rf ~".into(), added: String::new() }]).unwrap();
-        let file = rules_file().unwrap();
-        let _ = std::fs::remove_file(&file);
-        std::fs::write(&file, bad).unwrap();
-        assert!(!covers(&company, "mira", "Bash", &bash("date; rm -rf ~")));
+        // Rules from before (no folder, or a command no longer allowed) cover nothing and are
+        // not listed.
+        let old = serde_json::to_string(&[rule("date -u", ""), rule("cargo test", &cwd), rule("date; rm -rf ~", &cwd)]).unwrap();
+        std::fs::write(&file, old).unwrap();
+        for command in ["date -u", "cargo test", "date; rm -rf ~"] {
+            assert!(!covers(&company, "mira", &cwd, "Bash", &bash(command)), "{command}");
+        }
+        assert!(rules(&company).is_empty());
     }
 }
