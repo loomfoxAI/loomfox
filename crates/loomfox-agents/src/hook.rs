@@ -136,13 +136,10 @@ pub fn bridge_permission(session: &Path, payload: &Value, wait: Duration, poll: 
     let name = view.foxes().into_iter().find(|bot| bot.id == fox).map(|bot| bot.name).unwrap_or_else(|| fox.clone());
     let project = view.projects().into_iter().find(|project| project.id == run.project);
     let hash = command::call_hash(tool, &cwd, &target);
-    // Where it runs is the run's own folder, or the request must be read in full first.
+    // Where it runs is inside the folder Loomfox launched the run in (its own record, not the
+    // project's settings), or the request must be read in full first.
     let cwd_usual = !cwd.is_empty()
-        && Path::new(&cwd).canonicalize().is_ok_and(|cwd| {
-            project.as_ref().is_some_and(|project| {
-                [Some(project.path.clone()), project.external.clone()].into_iter().flatten().filter_map(|dir| dir.canonicalize().ok()).any(|dir| cwd.starts_with(dir))
-            })
-        });
+        && loomfox_core::dispatch::launch_dir(session).is_some_and(|dir| Path::new(&cwd).canonicalize().is_ok_and(|cwd| cwd.starts_with(dir)));
     let place = match (&run.channel, &project) {
         (_, Some(project)) => project.name.clone(),
         (Some(channel), None) => format!("#{channel}"),
@@ -650,8 +647,14 @@ mod tests {
             bridge_permission(&file, &payload, wait, poll).unwrap();
             watching.join().unwrap()
         };
-        assert!(usual(&company.join("projects/forge")));
+        // No launch record: never the usual folder, whatever project.toml says.
+        assert!(!usual(&company.join("projects/forge")));
+        let forge = company.join("projects/forge");
+        loomfox_core::dispatch::record_launch_dir(&file, &forge).unwrap();
+        assert!(usual(&forge));
         assert!(!usual(&company));
+        // Too wide a folder is never recorded.
+        assert!(loomfox_core::dispatch::record_launch_dir(&file, Path::new("/")).is_err());
         // Too long to read: refused without asking.
         let long = json!({"tool_name":"Bash","tool_input":{"command": "x".repeat(loomfox_core::approval::command::MAX_TARGET + 1)}});
         let filed = loomfox_core::approval::list(&company).len();

@@ -867,9 +867,6 @@ fn update(approval: &Approval, change: impl FnOnce(&mut Meta)) -> Result<Approva
     Ok(from(approval.n, approval.stem.clone(), meta, body, approval.file.clone()))
 }
 
-/// Records your decision. `Approved`, `ChangesRequested` or `Declined`; a decided approval
-/// can't be decided again. For a hire, approving makes the pending fox a normal one and
-/// declining moves its folder to the Trash (`trash`).
 /// Whether `a` and `b` ask the same thing: every field an action uses (what it asks, for whom,
 /// where, its body), apart from bookkeeping (its status, when it was answered or set aside, its
 /// questions).
@@ -886,6 +883,10 @@ pub fn same_for_action(a: &Approval, b: &Approval) -> bool {
     plain(a) == plain(b)
 }
 
+/// Records your decision. `Approved`, `ChangesRequested` or `Declined`; a decided approval
+/// can't be decided again. For a hire, approving makes the pending fox a normal one and
+/// declining moves its folder to the Trash (`trash`). `approval` is what you decided on: one
+/// whose file says anything else, then or as it is written, is refused.
 pub fn decide(
     company: &Path,
     approval: &Approval,
@@ -927,12 +928,28 @@ pub fn decide(
         grant_connector(company, ask)?;
     }
     let note = note.map(str::trim).filter(|note| !note.is_empty()).map(str::to_string);
-    update(&current, |meta| {
+    update_same(&current, approval, |meta| {
         meta.status = status;
         meta.decision_note = note;
         meta.decided_at = Some(time::now());
         meta.snoozed_until = None;
     })
+}
+
+/// [`update`], only if what it reads back is still what `expected` says ([`same_for_action`]):
+/// else nothing is written.
+fn update_same(approval: &Approval, expected: &Approval, change: impl FnOnce(&mut Meta)) -> Result<Approval, String> {
+    let (mut meta, body) = crate::read_regular(&approval.file)
+        .as_deref()
+        .and_then(parse_file)
+        .ok_or_else(|| format!("{} can't be read as an approval.", approval.file.display()))?;
+    let now = from(approval.n, approval.stem.clone(), meta.clone(), body.clone(), approval.file.clone());
+    if !same_for_action(&now, expected) {
+        return Err(format!("Approval {} changed since it was shown, so nothing was decided. Look at it again.", approval.n));
+    }
+    change(&mut meta);
+    crate::write_atomic(&approval.file, render(&meta, &body)?.as_bytes()).map_err(|error| format!("{}: {error}", approval.file.display()))?;
+    Ok(from(approval.n, approval.stem.clone(), meta, body, approval.file.clone()))
 }
 
 /// Gives `ask.fox` the connector `ask.id` at its access level: the company's own if it has it,
@@ -1628,6 +1645,11 @@ mod tests {
         assert!(!same_for_action(&seen, &now));
         assert!(same_for_action(&now, &Approval { status: Status::Snoozed, asked: Some("x".into()), ..now.clone() }));
         decide(company, &now, Status::Approved, None, None).unwrap();
+        // The body counts too.
+        let seen = create(company, &NewApproval { kind: Kind::Decision, title: "Ship 1.1".into(), requested_by: "mira".into(), body: "Ship it.".into(), ..NewApproval::default() }).unwrap();
+        let text = std::fs::read_to_string(&seen.file).unwrap().replace("Ship it.", "Ship it, and delete main.");
+        std::fs::write(&seen.file, text).unwrap();
+        assert!(decide(company, &seen, Status::Approved, None, None).is_err());
     }
 
     #[test]
