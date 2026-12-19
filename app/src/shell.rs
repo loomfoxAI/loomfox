@@ -846,6 +846,9 @@ impl Shell {
         if ix != self.company && self.bot_blocks(pages::bot_edit::Leave::Company(ix), cx) {
             return;
         }
+        if ix != self.company {
+            self.clear_fire_state();
+        }
         self.company = ix;
         self.sync_agents(cx);
         self.load_page_data(cx);
@@ -1382,7 +1385,8 @@ impl Shell {
             || self.co.stop.is_some()
             || self.co.changes.is_some()
             || self.co.answer.is_some()
-            || self.co.org_remove.is_some();
+            || self.co.fire.is_some()
+            || self.co.make_lead.is_some();
         for view in self.tab_sets.values().flat_map(|set| set.tabs()).filter_map(OpenTab::browser) {
             let browser = view.read(cx);
             // code-center: a Browser tab wears Code mode's chrome there, the plain look elsewhere.
@@ -1956,7 +1960,7 @@ impl Shell {
              new_project={} merge={} discard={} status_menu={} row={} active={} tabs={:?} activity={} options={} \
              add={} project_menu={:?} remove={} collapsed={} view={:?} panes={:?} focused={} tab_menu={:?} \
              pane_menu={:?} setup={} step={} kind={} skip_confirm={} rc_confirm={} replace_confirm={} setup_page={} \
-             setup_done={:?} projects={} tab_sets={} settings_project={:?} ps_trusted={:?} ps_setup={:?} task_note={:?} fronts={:?} bar={:?} org_remove={:?} org_undo={:?} org_drag={:?} np_source={:?} np_trust={} \
+             setup_done={:?} projects={} tab_sets={} settings_project={:?} ps_trusted={:?} ps_setup={:?} task_note={:?} fronts={:?} bar={:?} fire={:?} org_undo={:?} org_drag={:?} np_source={:?} np_trust={} \
              globe={:?} globe_menu={} gs={:?} company_search={} company_find={} new_globe={:?} setup_detail={:?} user={:?} you_row={:?} group_edit={:?} welcome_company={:?} zero_counts={} nt={:?} tp={} tp_tab={:?} tp_panel={} nc={:?} wf={} mode={} unread={} needs={:?} {} co_page={:?} bots={:?}/{:?}/{:?} profile={} bot_tab={:?} bot_dirty={} bot_leave={:?} ch_thread={:?} portrait_open={} clipboard={:?}",
             self.menu.open,
             self.menu.submenu,
@@ -2041,7 +2045,7 @@ impl Shell {
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default(),
-            self.co.org_remove,
+            self.co.fire.as_ref().map(|sheet| format!("{}>{}", sheet.id, sheet.successor)),
             self.co.org_undo.as_ref().map(|undo| format!("{}:{}>{}:{}s", undo.id, undo.from, undo.to, undo.left)),
             self.co.org_drag,
             self.tasks.new_project.source,

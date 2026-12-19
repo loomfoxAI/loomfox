@@ -477,6 +477,11 @@ pub fn trust_project(company: &Path, id: &str, project: &str) -> Result<(), Stri
     set_top_level_value(&path, "trust_projects", toml::Value::Array(projects))
 }
 
+/// Clears `trust_projects`: its agent asks again before working in any project's folders.
+pub fn clear_trust_projects(company: &Path, id: &str) -> Result<(), String> {
+    remove_top_level(&fox_dir(company, id)?.join("fox.toml"), "trust_projects")
+}
+
 /// Sets `[budget] monthly_usd`.
 pub fn set_monthly_budget(company: &Path, id: &str, usd: f64) -> Result<(), String> {
     if !(usd.is_finite() && usd > 0.0) {
@@ -506,19 +511,57 @@ pub fn set_permission(company: &Path, id: &str, key: &str, on: bool) -> Result<(
     set_table_value(&fox_dir(company, id)?.join("fox.toml"), "permissions", key, toml::Value::Boolean(on))
 }
 
-/// Removes the top-level `key` line (before the first table), if there is one.
+/// Removes the top-level `key` (before the first table), if there is one, with the lines of a
+/// value that runs on (a multi-line array). Fails closed: when the file read as TOML, the
+/// result must read too and no longer have `key`, else nothing is written and it errs.
 pub(crate) fn remove_top_level(path: &Path, key: &str) -> Result<(), String> {
     let text = crate::read_regular(path).unwrap_or_default();
-    let mut lines: Vec<&str> = text.lines().collect();
-    let end = lines.iter().position(|l| l.trim_start().starts_with('[')).unwrap_or(lines.len());
-    let Some(i) = lines[..end].iter().position(|l| l.contains('=') && l.split('=').next().unwrap_or("").trim() == key)
-    else {
+    let Some(out) = without_top_level(&text, key) else {
+        if text.parse::<toml::Table>().is_ok_and(|table| table.contains_key(key)) {
+            return Err(format!("Couldn't take {key} out of {}.", path.display()));
+        }
         return Ok(());
     };
-    lines.remove(i);
+    let was = text.parse::<toml::Table>().is_ok();
+    let now = out.parse::<toml::Table>();
+    if was && !now.is_ok_and(|table| !table.contains_key(key)) {
+        return Err(format!("Couldn't take {key} out of {}.", path.display()));
+    }
+    crate::write_atomic(path, out.as_bytes()).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+/// `text` without its top-level `key` line and the lines its value runs on to; None when it has
+/// no such line.
+fn without_top_level(text: &str, key: &str) -> Option<String> {
+    let mut lines: Vec<&str> = text.lines().collect();
+    let end = lines.iter().position(|l| l.trim_start().starts_with('[')).unwrap_or(lines.len());
+    let i = lines[..end].iter().position(|l| l.contains('=') && l.split('=').next().unwrap_or("").trim() == key)?;
+    // Brackets left open on the line (outside strings): the value goes on below.
+    let depth = |line: &str| {
+        let (mut open, mut quote) = (0i32, None::<char>);
+        for ch in line.chars() {
+            match (quote, ch) {
+                (Some(q), c) if c == q => quote = None,
+                (Some(_), _) => {},
+                (None, '"' | '\'') => quote = Some(ch),
+                (None, '#') => break,
+                (None, '[') => open += 1,
+                (None, ']') => open -= 1,
+                _ => {},
+            }
+        }
+        open
+    };
+    let mut open = depth(lines[i]);
+    let mut last = i;
+    while open > 0 && last + 1 < lines.len() {
+        last += 1;
+        open += depth(lines[last]);
+    }
+    lines.drain(i..=last);
     let mut out = lines.join("\n");
     out.push('\n');
-    crate::write_atomic(path, out.as_bytes()).map_err(|error| format!("{}: {error}", path.display()))
+    Some(out)
 }
 
 /// Writes `key = value` inside `[table]` of a TOML file, adding the table at the end if it is
@@ -589,7 +632,14 @@ pub fn create_fox(company: &Path, fox: &NewFox) -> Result<PathBuf, String> {
         .map(|id| crate::read_toml_str(&foxes.join(id).join("fox.toml"), "name").unwrap_or_else(|| id.clone()))
         .collect();
     let name = validate_display_name(&fox.name, &names)?;
-    let id = if fox.id.is_empty() { unique_id(&slug(&name), &existing) } else { fox.id.clone() };
+    // A fired bot's id stays taken while its record is kept, so Bring back can't meet a new bot
+    // of the same id (and hand it the fired one's grants).
+    let fired = crate::fire::fired_ids(company);
+    let taken: Vec<String> = existing.iter().chain(fired.iter()).cloned().collect();
+    let id = if fox.id.is_empty() { unique_id(&slug(&name), &taken) } else { fox.id.clone() };
+    if fired.contains(&id) {
+        return Err(format!("A fired bot had the id {id}. Bring them back from the Bots page, or choose another name."));
+    }
     validate_name(&id, &existing)?;
     let fox = &NewFox { id: id.clone(), name, ..fox.clone() };
     let write = |path: PathBuf, text: String| {
@@ -756,6 +806,23 @@ mod profile_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_key_comes_out_whole_or_not_at_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fox.toml");
+        std::fs::write(&path, "name = \"Fern\"\ntrust_projects = [\n  \"shop\",\n  \"blog\",\n]\ntrust_folders = true\n\n[budget]\nmonthly_usd = 5\n").unwrap();
+        super::remove_top_level(&path, "trust_projects").unwrap();
+        super::remove_top_level(&path, "trust_folders").unwrap();
+        let table: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+        assert!(!table.contains_key("trust_projects") && !table.contains_key("trust_folders"));
+        assert_eq!(table["name"].as_str(), Some("Fern"));
+        assert!(table.contains_key("budget"));
+        // A key the line edit can't take out cleanly is refused, and the file is left.
+        std::fs::write(&path, "\"trust_folders\" = true\n").unwrap();
+        assert!(super::remove_top_level(&path, "trust_folders").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "\"trust_folders\" = true\n");
+    }
+
     use super::*;
     use crate::fixture;
     use crate::{Loomfox, Scope};

@@ -83,6 +83,7 @@ impl Shell {
         // Whatever was being read is the other globe's: dropped when it lands.
         self.loads.fence();
         self.companies.clear();
+        self.clear_fire_state();
         self.company = 0;
         self.selected = None;
         self.co.page = Page::Home;

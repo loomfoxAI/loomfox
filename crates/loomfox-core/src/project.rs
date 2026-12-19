@@ -305,6 +305,17 @@ pub fn set_editor(company: &Path, id: &str, editor: &str) -> Result<Project, Str
     Ok(Project::open(project.path))
 }
 
+/// Sets project `id`'s lead (a bot id), or clears it (None: the company's lead answers).
+pub fn set_lead(company: &Path, id: &str, lead: Option<&str>) -> Result<Project, String> {
+    let project = listed_project(company, id)?;
+    let file = project.path.join("project.toml");
+    match lead.map(str::trim).filter(|lead| !lead.is_empty()) {
+        Some(lead) => fox::set_top_level(&file, "lead", lead)?,
+        None => fox::remove_top_level(&file, "lead")?,
+    }
+    Ok(Project::open(project.path))
+}
+
 /// Hides project `id` from the sidebar, or shows it again.
 pub fn set_hidden(company: &Path, id: &str, hidden: bool) -> Result<Project, String> {
     let project = listed_project(company, id)?;

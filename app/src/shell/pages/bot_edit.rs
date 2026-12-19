@@ -923,8 +923,7 @@ impl Shell {
                         .variant(ButtonVariant::Destructive)
                         .size(ButtonSize::Sm)
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.co.org_remove = Some((remove_id.clone(), false));
-                            cx.notify();
+                            this.open_fire(&remove_id, None, cx);
                         })),
                 )),
             theme,

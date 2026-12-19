@@ -36,6 +36,7 @@ pub mod cleanup;
 pub mod devin_cloud;
 pub mod dispatch;
 pub mod finance;
+pub mod fire;
 pub mod mail;
 pub mod orchestrate;
 pub mod platform;
