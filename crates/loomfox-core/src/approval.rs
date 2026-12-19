@@ -279,6 +279,10 @@ pub struct AccessRequest {
     /// ([`command::shown`]), never written to the company folder.
     #[serde(default, skip)]
     pub cwd: String,
+    /// Whether `cwd` is inside the run's own project folder, as the hook found it: only from the
+    /// record. When it isn't, the request is opened in full before it can be allowed.
+    #[serde(default, skip)]
+    pub cwd_usual: bool,
     /// A command request's tool, as its agent names it: "Bash", "WebFetch".
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub tool: String,
@@ -866,6 +870,22 @@ fn update(approval: &Approval, change: impl FnOnce(&mut Meta)) -> Result<Approva
 /// Records your decision. `Approved`, `ChangesRequested` or `Declined`; a decided approval
 /// can't be decided again. For a hire, approving makes the pending fox a normal one and
 /// declining moves its folder to the Trash (`trash`).
+/// Whether `a` and `b` ask the same thing: every field an action uses (what it asks, for whom,
+/// where, its body), apart from bookkeeping (its status, when it was answered or set aside, its
+/// questions).
+pub fn same_for_action(a: &Approval, b: &Approval) -> bool {
+    let plain = |item: &Approval| Approval {
+        status: Status::Pending,
+        questions: Vec::new(),
+        snoozed_until: None,
+        asked: None,
+        decision_note: None,
+        decided_at: None,
+        ..item.clone()
+    };
+    plain(a) == plain(b)
+}
+
 pub fn decide(
     company: &Path,
     approval: &Approval,
@@ -877,6 +897,10 @@ pub fn decide(
         return Err("Decide with approve, request-changes or decline.".into());
     }
     let current = get(company, &approval.n.to_string())?;
+    // What you decided on is what is decided: a file changed since then is refused.
+    if !same_for_action(approval, &current) {
+        return Err(format!("Approval {} changed since it was shown, so nothing was decided. Look at it again.", current.n));
+    }
     // Allow grants the folder and wakes the bot again; Not now sets it aside (`access_not_now`).
     if current.kind == Kind::Access {
         return Err("An access request is answered with Allow or Not now, in Needs you or the channel.".into());
@@ -1590,6 +1614,20 @@ mod tests {
             name: "Mira".into(),
             channel: Some("contribution".into()),
         }
+    }
+
+    #[test]
+    fn a_decision_on_what_you_saw_is_refused_once_the_file_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let company = dir.path();
+        let seen = create(company, &NewApproval { kind: Kind::Decision, title: "Ship 1.0".into(), requested_by: "mira".into(), ..NewApproval::default() }).unwrap();
+        update(&seen, |meta| meta.title = "Delete the repository".into()).unwrap();
+        assert!(decide(company, &seen, Status::Approved, None, None).is_err());
+        assert_eq!(get(company, &seen.n.to_string()).unwrap().status, Status::Pending);
+        let now = get(company, &seen.n.to_string()).unwrap();
+        assert!(!same_for_action(&seen, &now));
+        assert!(same_for_action(&now, &Approval { status: Status::Snoozed, asked: Some("x".into()), ..now.clone() }));
+        decide(company, &now, Status::Approved, None, None).unwrap();
     }
 
     #[test]

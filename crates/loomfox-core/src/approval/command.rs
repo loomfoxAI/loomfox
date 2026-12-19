@@ -59,6 +59,8 @@ pub struct NewCommandAsk {
     pub target: String,
     /// The folder the agent runs in.
     pub cwd: String,
+    /// Whether `cwd` is inside the run's own project folder.
+    pub cwd_usual: bool,
     /// The project's name, or the channel ("#contribution").
     pub place: String,
     pub project: Option<String>,
@@ -100,6 +102,9 @@ pub struct CommandRecord {
     pub summary: String,
     #[serde(default)]
     pub why: String,
+    /// Whether `cwd` is inside the run's own project folder, as the hook found it.
+    #[serde(default)]
+    pub cwd_usual: bool,
 }
 
 impl CommandRecord {
@@ -268,6 +273,7 @@ pub fn ask_command(company: &Path, new: &NewCommandAsk) -> Result<Approval, Stri
         channel: new.channel.clone(),
         summary,
         why,
+        cwd_usual: new.cwd_usual,
     };
     let file = record_file(company, item.n).ok_or("No folder for Loomfox's own settings: set HOME.")?;
     if let Err(error) = write_private(&file, &record) {
@@ -292,6 +298,11 @@ pub fn is_command(item: &Approval) -> bool {
 /// request Loomfox can't check, with no command and no hash, so it can only be denied.
 pub fn shown(company: &Path, mut item: Approval) -> Approval {
     if !is_command(&item) {
+        // Only a command request carries a hash or a tool to answer with.
+        if let Some(ask) = item.access.as_mut() {
+            ask.hash = String::new();
+            ask.tool = String::new();
+        }
         return item;
     }
     let record = record(company, item.n);
@@ -318,6 +329,7 @@ pub fn shown(company: &Path, mut item: Approval) -> Approval {
             ask.tool = record.tool;
             ask.target = record.target;
             ask.cwd = record.cwd;
+            ask.cwd_usual = record.cwd_usual;
             ask.hash = record.hash;
             ask.place = record.place;
             ask.why = record.why;
