@@ -3,7 +3,7 @@
 //! A bot woken in a channel with no project works in `channels/<name>/` (a folder with no code,
 //! made by Loomfox). Claude Code and Codex ask once before working in a folder they haven't
 //! trusted, and Loomfox never answers that prompt. So the user grants it in Loomfox instead:
-//! when hiring the bot ("Let its agent work in this company's channel folders"), or with Allow
+//! when hiring the bot ("Let its agent work in this company's channel folders and in your DMs"), or with Allow
 //! on the thread's note for a bot hired before. The grant is kept in `fox.toml`
 //! (`trust_folders = true`) and only ever covers the company's channel folders and the bot's own DM
 //! folder (`direct/<bot>`, where it works when you message it):

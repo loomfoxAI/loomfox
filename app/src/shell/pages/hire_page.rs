@@ -1135,7 +1135,7 @@ pub(in crate::shell) fn user_setup_toggle(
         .into_any_element()
 }
 
-/// "Let Mira's agent (Claude Code) work in this company's channel folders": your OK, given at
+/// "Let Mira's agent (Claude Code) work in this company's channel folders and in your DMs with Mira": your OK, given at
 /// hire, for what its agent would otherwise ask in a prompt nobody answers.
 pub(in crate::shell) fn trust_toggle(
     probe: &'static str,
@@ -1156,14 +1156,14 @@ pub(in crate::shell) fn trust_toggle(
                 .items_center()
                 .gap_2()
                 .child(probed(probe, Switch::new(probe, on).on_toggle(toggle)))
-                .child(div().text_sm().child(format!("Let {whose} agent ({agent}) work in this company's channel folders"))),
+                .child(div().text_sm().child(format!("Let {whose} agent ({agent}) work in this company's channel folders and in your DMs with {}", if bot.is_empty() { "it" } else { bot }))),
         )
         .child(
             div()
                 .pl(px(40.0))
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child(format!("Off: {agent} asks to trust a channel's folder the first time, and the bot waits for your OK in the thread.")),
+                .child(format!("Off: {agent} asks to trust a channel's folder, or its DM folder, the first time, and the bot waits for your OK.")),
         )
         .into_any_element()
 }

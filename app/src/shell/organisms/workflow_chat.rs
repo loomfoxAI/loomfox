@@ -186,8 +186,10 @@ pub(in crate::shell) fn asks_for_a_workflow(company: &CompanyView, post: &loomfo
 /// How long a DM waits for the bot's run to reply, and how often it looks.
 const DM_WAIT_SECS: u64 = 60 * 60;
 const DM_POLL_MS: u64 = 700;
-/// How long no run answers your DM before it counts as stopped without replying.
+/// How long no run answers your DM before it counts as stopped without replying; once you
+/// allowed its folder, longer, as the run Allow starts gets going.
 const DM_GONE_SECS: u64 = 3;
+const DM_ALLOWED_SECS: u64 = 60;
 /// How long after a reply without a block the app waits for the bot's turn to end, to read the
 /// block it may have ended its turn with instead ([`said_after_reply`]).
 const DM_SAID_WAIT_SECS: u64 = 30;
@@ -655,14 +657,22 @@ impl Shell {
             };
             let mut since = loomfox_core::time::now_secs();
             let mut gone: Option<u64> = None;
+            let mut was_held = false;
             loop {
                 if let Some(turn) = workflow_chat::reply_after(workflow_chat::turns(&launch_path, &launch_fox), before) {
                     let said = said_after_reply(&open, turn.run.unwrap_or_default(), &turn);
                     return Ok::<(Turn, String), String>((turn, said));
                 }
                 // Waiting on your OK (held, or stopped at the agent's question): no time runs out.
-                if workflow_chat::held_by(&launch_path, &launch_fox, &loomfox_core::approval::list(&launch_path)).is_some() {
+                // Not now ends the wait, so the conversation isn't stuck on it.
+                let items = loomfox_core::approval::list(&launch_path);
+                let held = workflow_chat::held_by(&launch_path, &launch_fox, &items);
+                if held.is_some_and(|item| item.status == loomfox_core::approval::Status::Declined) {
+                    return Err(t!("dm.set_aside").into_owned());
+                }
+                if held.is_some() {
                     since = loomfox_core::time::now_secs();
+                    was_held = true;
                     std::thread::sleep(std::time::Duration::from_millis(DM_POLL_MS));
                     continue;
                 }
@@ -675,7 +685,8 @@ impl Shell {
                 // Gone a moment (between your Allow and the run it starts), or for good.
                 let now = loomfox_core::time::now_secs();
                 gone = if watch.is_some_and(live) { None } else { gone.or(Some(now)) };
-                if gone.is_some_and(|at| now.saturating_sub(at) >= DM_GONE_SECS) || now.saturating_sub(since) > DM_WAIT_SECS {
+                let grace = if was_held { DM_ALLOWED_SECS } else { DM_GONE_SECS };
+                if gone.is_some_and(|at| now.saturating_sub(at) >= grace) || now.saturating_sub(since) > DM_WAIT_SECS {
                     // A reply sent just before it ended.
                     let turn = workflow_chat::reply_after(workflow_chat::turns(&launch_path, &launch_fox), before).ok_or_else(|| t!("dm.no_reply").into_owned())?;
                     let said = said_after_reply(&open, turn.run.unwrap_or_default(), &turn);

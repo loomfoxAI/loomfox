@@ -519,12 +519,13 @@ pub fn dm_runs(company: &crate::Company, fox: &str) -> Vec<crate::dispatch::Run>
 }
 
 /// The request in Needs you your message to `fox` waits on: its agent asks to trust the bot's DM
-/// folder, and you haven't answered (still pending). Read from `items`, the company's approvals.
+/// folder, and you haven't allowed it ([`crate::approval::is_open_folder_ask`]). Read from
+/// `items`, the company's approvals.
 pub fn held_by<'a>(company: &Path, fox: &str, items: impl IntoIterator<Item = &'a crate::approval::Approval>) -> Option<&'a crate::approval::Approval> {
     let folder = dir(company, fox);
     let key = crate::folder_trust::folder_key(&folder);
     items.into_iter().find(|item| {
-        item.status == crate::approval::Status::Pending
+        crate::approval::is_open_folder_ask(item)
             && item.access.as_ref().is_some_and(|ask| {
                 ask.kind == crate::approval::AccessKind::FolderTrust
                     && ask.project.is_none()

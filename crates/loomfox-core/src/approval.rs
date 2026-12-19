@@ -1005,7 +1005,9 @@ pub fn folder_ask(company: &Path, fox: &str, path: &str) -> Option<Approval> {
 /// Closed by [`merge_folder_asks`]: its bots wait on another item now.
 const MERGED: &str = "Merged into ";
 
-fn is_open_folder_ask(item: &Approval) -> bool {
+/// Whether `item` is a folder-trust request not yet allowed (pending, set aside or snoozed), and
+/// not merged into another.
+pub fn is_open_folder_ask(item: &Approval) -> bool {
     item.kind == Kind::Access
         && item.status != Status::Approved
         && !item.decision_note.as_deref().is_some_and(|note| note.starts_with(MERGED))
@@ -1041,6 +1043,19 @@ fn bot_name(company: &Path, fox: &str) -> String {
             let mut chars = fox.chars();
             chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
         })
+}
+
+/// A folder request you set aside (Not now) that something new waits on again (your next direct
+/// message to its bot): it is back in Needs you. Any other is left as it is.
+pub fn ask_again(item: &Approval) -> Result<Approval, String> {
+    if item.status != Status::Declined {
+        return Ok(item.clone());
+    }
+    update(item, |meta| {
+        meta.status = Status::Pending;
+        meta.decision_note = None;
+        meta.decided_at = None;
+    })
 }
 
 /// The words of a card that asks you to let `names` work in `place`'s folder: "Let Nadia and

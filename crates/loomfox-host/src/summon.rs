@@ -308,15 +308,18 @@ pub fn dm_wake(
     }
     let project = loomfox_core::workflow_chat::folder(&company.path, worker);
     std::fs::create_dir_all(project.sessions_dir()).map_err(|error| format!("{}: {error}", project.path.display()))?;
-    if let Some(text) = follow_up
-        && let Some(run) = open_dm_run(host, company, worker, skip)
-    {
-        let from = wake_sender(company, Some(loomfox_core::fox::GOD), None, None);
-        return crate::recover::mail_run(host, company, &run, from, "Direct message".to_string(), text).map(DmStart::Run);
-    }
+    // The folder's trust first, for an open session too: a grant taken back holds it.
     let mut spec = spec;
     match trust_for(claude_json, company, &project, worker, &spec) {
-        Ok(first) => spec.args.splice(0..0, first),
+        Ok(first) => {
+            if let Some(text) = follow_up
+                && let Some(run) = open_dm_run(host, company, worker, &spec, skip)
+            {
+                let from = wake_sender(company, Some(loomfox_core::fox::GOD), None, None);
+                return crate::recover::mail_run(host, company, &run, from, "Direct message".to_string(), text).map(DmStart::Run);
+            }
+            spec.args.splice(0..0, first);
+        },
         Err(Why::NeedsOk) => {
             let name = name_of(company, worker);
             let ask = approval::AccessRequest {
@@ -326,7 +329,9 @@ pub fn dm_wake(
                 why: format!("Your message to {name} is waiting"),
                 ..approval::AccessRequest::default()
             };
-            approval::ask_folder(&company.path, &approval::NewAccessRequest { ask, name, channel: None })?;
+            let item = approval::ask_folder(&company.path, &approval::NewAccessRequest { ask, name, channel: None })?;
+            // Set aside before (Not now): your new message waits on it, so it asks again.
+            approval::ask_again(&item)?;
             return Ok(DmStart::Held);
         },
         Err(why) => return Err(Refusal { name: name_of(company, worker), why }.line()),
@@ -347,8 +352,9 @@ pub fn dm_wake(
 }
 
 /// The bot's DM run whose session the host runs now, past its agent's trust prompt and not
-/// `skip`: the latest, if any.
-fn open_dm_run(host: &Host, company: &Company, worker: &str, skip: Option<&str>) -> Option<dispatch::Run> {
+/// `skip`, on the agent and model the bot has now (`spec`, its `fox.toml`): the latest, if any.
+/// A switch in the DM's agent or model menu starts a fresh one.
+fn open_dm_run(host: &Host, company: &Company, worker: &str, spec: &AgentSpec, skip: Option<&str>) -> Option<dispatch::Run> {
     let listed = host.list().ok()?;
     let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let skip = skip.map(|file| canonical(Path::new(file)));
@@ -361,7 +367,28 @@ fn open_dm_run(host: &Host, company: &Company, worker: &str, skip: Option<&str>)
     loomfox_core::workflow_chat::dm_runs(company, worker)
         .into_iter()
         .filter(|run| run.ended.is_none() && open.contains(&canonical(&run.session_file)))
+        .filter(|run| run.agent == spec.id && same_model(company, worker, spec, &run.session_file))
         .max_by_key(|run| run.n)
+}
+
+/// Whether the session in `file` was started on the model bot `worker` has now: the value of its
+/// agent's model flag in the session's first arguments against the bot's `model`. With none of
+/// its own, a session started on the agent's default (or the one Loomfox picks for it) counts.
+fn same_model(company: &Company, worker: &str, spec: &AgentSpec, file: &Path) -> bool {
+    let Some(flag) = spec.caps.model_flag else { return true };
+    let records = loomfox_agents::session::read(file).unwrap_or_default();
+    let Some(args) = records.iter().find_map(|record| match &record.event {
+        loomfox_agents::session::SessionEvent::Start { args, .. } => Some(args.clone()),
+        _ => None,
+    }) else {
+        return false;
+    };
+    let started = args.iter().position(|arg| arg == flag).and_then(|at| args.get(at + 1)).cloned();
+    let now = company.foxes().into_iter().find(|fox| fox.id == worker).map(|fox| fox.model.trim().to_string()).filter(|model| !model.is_empty());
+    match now {
+        Some(model) => started.as_deref() == Some(model.as_str()),
+        None => started.is_none() || spec.caps.globe_model,
+    }
 }
 
 /// What a worker's run is started on: a project (and a task in it), with a first prompt.
@@ -528,7 +555,9 @@ pub fn start(host: &Arc<Host>, company: &Company, spec: AgentSpec, start: Start)
     // session in the task's folder; anything else, its latest. Only after the same gates as a
     // fresh run: a paused, over-budget or unhired bot isn't resumed, and one whose folder trust
     // was taken back is held above.
-    let same_folder = task.map(|_| folder.as_path());
+    // A run for your direct message likewise only its bot's DM session: `loomfox dm reply`
+    // answers from there only.
+    let same_folder = (task.is_some() || (project.id.is_empty() && channel.is_none())).then_some(folder.as_path());
     if let Ok(listed) = host.list()
         && let Some(run) = crate::recover::waiting_run(company, worker, same_folder, &listed)
     {
@@ -1579,8 +1608,12 @@ mod tests {
         assert_eq!(live_files(&host).len(), 1);
         // That session being ended: a fresh one.
         let file = dispatch::get(&company, n).unwrap().session_file.to_string_lossy().into_owned();
-        let DmStart::Run(m) = dm_wake(&host, &company, "fern", prompt, Some("again".into()), stub(), &claude_json, Some(&file)).unwrap() else { panic!("held") };
+        let DmStart::Run(m) = dm_wake(&host, &company, "fern", prompt.clone(), Some("again".into()), stub(), &claude_json, Some(&file)).unwrap() else { panic!("held") };
         assert_ne!(m, n);
+        // Another agent picked for the bot since: a fresh session on it, never the old one.
+        let other = AgentSpec { id: "other".into(), ..stub() };
+        let DmStart::Run(k) = dm_wake(&host, &company, "fern", prompt, Some("and now?".into()), other, &claude_json, None).unwrap() else { panic!("held") };
+        assert!(k != n && k != m, "{k}");
     }
 
     /// The grant at hire (`trust_folders`) covers the bot's DM folder: its DM starts with
@@ -1602,6 +1635,12 @@ mod tests {
         let items = approval::list(&company.path);
         let held = loomfox_core::workflow_chat::held_by(&company.path, "fern", &items).expect("asked in Needs you").clone();
         assert_eq!(held.access.as_ref().unwrap().why, "Your message to Fern is waiting");
+        // Not now, then another message: it waits on the same request, back in Needs you.
+        approval::access_not_now(&held).unwrap();
+        assert!(loomfox_core::workflow_chat::held_by(&company.path, "fern", &approval::list(&company.path)).is_some(), "set aside still holds it");
+        assert_eq!(dm_wake(&host, &company, "fern", prompt.clone(), None, trusting.clone(), &claude_json, None), Ok(DmStart::Held));
+        let held = approval::get(&company.path, &held.n.to_string()).unwrap();
+        assert_eq!(held.status, approval::Status::Pending, "asked again");
         // Allow: the bot's own agent (a stand-in here) answers it.
         std::fs::write(tmp.path().join("agents.toml"), "[[agent]]\nid = \"stub\"\ncommand = \"/bin/sh\"\nargs = [\"-c\", \"read line; sleep 30\"]\n").unwrap();
         std::fs::write(company.path.join("foxes/fern/fox.toml"), "name = \"Fern\"\nreports_to = \"GOD\"\nagent = \"stub\"\n").unwrap();

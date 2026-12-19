@@ -427,8 +427,8 @@ pub enum FoxCommand {
         /// channel whose post woke this run, if one did.
         #[arg(long)]
         channel: Option<String>,
-        /// Let its agent (Claude Code, Codex) work in this company's channel folders without
-        /// asking to trust them. Only you can give this; a bot's hire request can't.
+        /// Let its agent (Claude Code, Codex) work in this company's channel folders, and in its
+        /// own DM folder, without asking to trust them. Only you can give this; a bot's hire request can't.
         #[arg(long)]
         trust_folders: bool,
     },
