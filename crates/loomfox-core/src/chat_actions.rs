@@ -69,7 +69,7 @@ impl Roster {
         let foxes = company.foxes();
         let leads: Vec<crate::channel::LeadBot> =
             foxes.iter().map(|fox| crate::channel::LeadBot { id: &fox.id, role: fox.role.as_deref(), reports_to: &fox.reports_to, pending: fox.pending }).collect();
-        let lead = crate::channel::pick_lead(None, &leads) == Some(me);
+        let lead = crate::channel::pick_lead(None, crate::org::company_lead(&company.path).as_deref(), &leads) == Some(me);
         Roster { company: company.name.clone(), me: me.to_string(), bots, projects: projects.into_iter().map(|project| project.id).collect(), lead }
     }
 

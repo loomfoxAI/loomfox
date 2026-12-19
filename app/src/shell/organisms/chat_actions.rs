@@ -127,8 +127,8 @@ pub(in crate::shell) fn check_start(open: &loomfox_core::Company, made: &Made, s
 
 impl Shell {
     /// After an answer in a DM asked in company `place.company`: starts the tasks you asked to
-    /// start (through the guarded path) and opens the Hire page a hire asks for. Fire and Make
-    /// lead only show their card. If you have moved to another company since, nothing starts or
+    /// start (through the guarded path) and opens the Hire page, the Fire confirm or Make lead an
+    /// action asks for. If you have moved to another company since, nothing starts or
     /// opens: the tasks stay made there, and a line says so.
     pub(in crate::shell) fn chat_after_answer(&mut self, place: Place, acted: Option<&Acted>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(acted) = acted else { return };
@@ -141,10 +141,11 @@ impl Shell {
             let shown = (made.title.clone(), made.brief.clone());
             self.chat_start(place.clone(), made.clone(), shown, cx);
         }
-        // Only while you are still in the conversation; Fire and Make lead never open by themselves.
+        // Only while you are still in the conversation. Fire and Make lead open their confirm
+        // sheet over it; nothing changes until you confirm there.
         let shown = matches!(&self.co.page, crate::shell::templates::companies::Page::Direct(open) if *open == place.bot) || self.direct.side.is_some();
-        if let Some(hire) = acted.opens.iter().filter_map(Action::opens).find(|opens| matches!(opens, Opens::Hire { .. })).filter(|_| shown) {
-            self.chat_open(&place, hire, window, cx);
+        if let Some(opens) = acted.opens.iter().find_map(Action::opens).filter(|_| shown) {
+            self.chat_open(&place, opens, window, cx);
         }
     }
 
@@ -178,19 +179,10 @@ impl Shell {
                 }
                 cx.notify();
             },
-            Opens::Fire { bot, successor } => self.open_fire(&bot, successor.as_deref(), window, cx),
-            Opens::Lead { bot } => self.open_lead(&bot, window, cx),
+            // The Fire confirm and Make lead sheets: the user decides there.
+            Opens::Fire { bot, successor } => self.open_fire_sheet(&bot, successor, window, cx),
+            Opens::Lead { bot } => self.open_make_lead(Some(bot), cx),
         }
-    }
-
-    /// Fire: the bot's page, where Fire and its confirm live.
-    fn open_fire(&mut self, bot: &str, _successor: Option<&str>, _window: &mut Window, cx: &mut Context<Self>) {
-        self.open_bot_page(bot, cx);
-    }
-
-    /// Make lead: the bot's page, where its role and who it reports to are set.
-    fn open_lead(&mut self, bot: &str, _window: &mut Window, cx: &mut Context<Self>) {
-        self.open_bot_page(bot, cx);
     }
 
     /// Makes a proposal's tasks (not started; each row then has Start), from the bot that

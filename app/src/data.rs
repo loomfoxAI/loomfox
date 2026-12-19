@@ -70,6 +70,8 @@ pub struct CompanyView {
     pub arrivals: std::collections::BTreeMap<String, Vec<u64>>,
     /// The globe joined the Market waitlist (Storefront's paywall).
     pub waitlist: Option<loomfox_core::waitlist::Joined>,
+    /// `lead` in `company.toml`: the bot you chose to lead (Make lead), if one is set.
+    pub lead: Option<String>,
 }
 
 /// Whose run a session is and what it is on.
@@ -622,7 +624,8 @@ impl CompanyView {
     }
 
     /// Who answers a post that @-mentions nobody in a channel of `project` (or the company's
-    /// lead, with none): `channel::pick_lead`, the one rule core and the app share.
+    /// lead, with none): `channel::pick_lead`, the one rule core and the app share. The lead you
+    /// chose (`lead`) comes after a project's own and before the top bot.
     pub fn lead(&self, project: Option<&str>) -> Option<&FoxView> {
         let project_lead = project.and_then(|id| self.projects.iter().find(|p| p.id == id)).and_then(|p| p.lead.as_deref());
         let bots: Vec<loomfox_core::channel::LeadBot> = self
@@ -630,7 +633,7 @@ impl CompanyView {
             .iter()
             .map(|fox| loomfox_core::channel::LeadBot { id: &fox.id, role: fox.role.as_deref(), reports_to: &fox.reports_to, pending: fox.pending })
             .collect();
-        let id = loomfox_core::channel::pick_lead(project_lead, &bots)?;
+        let id = loomfox_core::channel::pick_lead(project_lead, self.lead.as_deref(), &bots)?;
         self.profile(id)
     }
 
@@ -1058,6 +1061,7 @@ fn company(globe: &Globe, company: loomfox_core::Company) -> CompanyView {
         dispatch_usd,
         workflows: loomfox_core::workflow::list(&company_path),
         waitlist,
+        lead: loomfox_core::org::company_lead(&company_path),
     }
 }
 
@@ -1315,7 +1319,8 @@ fn home(
         spend_report,
         spend_months: usage::months(company),
         budget: usage::budget_settings(&company.join("company.toml")),
-        approvals: approval::list(company).into_iter().rev().collect(),
+        // A bot's command request shows what its hook recorded, not what the company folder says.
+        approvals: approval::list(company).into_iter().rev().map(|item| approval::command::shown(company, item)).collect(),
         spend_by_fox,
         spend_by_project: usage::spend_by_project(company, &month),
         spend_by_task: usage::spend_by_task(company),
@@ -1642,6 +1647,10 @@ mod tests {
         assert_eq!(company.lead(None).map(|fox| fox.id.as_str()), Some("reed"));
         // A pending hire leads no one.
         company.profiles[1].pending = true;
+        assert_eq!(company.lead(None).map(|fox| fox.id.as_str()), Some("fern"));
+        // The lead you chose wins over the top bot.
+        company.profiles[1].pending = false;
+        company.lead = Some("fern".into());
         assert_eq!(company.lead(None).map(|fox| fox.id.as_str()), Some("fern"));
     }
 

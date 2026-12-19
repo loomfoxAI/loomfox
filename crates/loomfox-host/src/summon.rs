@@ -112,8 +112,12 @@ pub fn project_trust(claude_json: &Path, company: &Company, project: &Project, f
     let allowed = company.foxes().iter().any(|fox| fox.id == worker && fox.trust_projects.contains(&project.id));
     let switched = project.repo().is_some_and(|repo| loomfox_core::git::trusted(&repo));
     match spec.caps.folder_trust {
-        FolderTrust::ClaudeJson if folder_trust::claude_trusted(claude_json, folder) => Ok(Vec::new()),
+        // This bot may work here: the record is written, or (written already) this bot is added
+        // to Loomfox's entry for it, so taking another bot's grant back doesn't take back its.
         FolderTrust::ClaudeJson if allowed || switched => folder_trust::trust_claude_for(&company.path, &[worker.to_string()], &format!("project:{}", project.id), claude_json, folder).map(|_| Vec::new()).map_err(Why::Other),
+        // Claude Code's record of the folder counts when you made it yourself; one Loomfox wrote
+        // (for another bot, or before a revoke) never stands for a bot not allowed here.
+        FolderTrust::ClaudeJson if folder_trust::claude_trusted(claude_json, folder) && !folder_trust::loomfox_wrote(&company.path, folder) => Ok(Vec::new()),
         FolderTrust::ClaudeJson => Err(Why::NeedsOk),
         FolderTrust::CodexConfig => {
             let args = loomfox_core::worker::codex_trust_args(project, folder);
@@ -492,6 +496,10 @@ pub fn start(host: &Arc<Host>, company: &Company, spec: AgentSpec, start: Start)
             session_file: file.path.clone(),
         },
     )?;
+    // Where it runs, kept in Loomfox's own state: what a command request is checked against.
+    if let Err(error) = dispatch::record_launch_dir(&file.path, &folder) {
+        eprintln!("loomfox: {error}");
+    }
     let mut env = HashMap::new();
     env.insert("LOOMFOX_DISPATCH".to_string(), run.n.to_string());
     if let Some(memory) = &run.memory {
@@ -1261,6 +1269,46 @@ mod tests {
         let company = Company::open(&company.path).unwrap();
         let codex = project_trust(&claude_json, &company, &shop, &folder, "nadia", &spec("codex")).unwrap();
         assert!(codex.join(" ").contains("trust_level"), "{codex:?}");
+    }
+
+    /// Mira's project folder is trusted for her and Nadia. Fired and undone, Mira asks again:
+    /// Nadia's entry in Claude Code's file doesn't count for her.
+    #[cfg(unix)]
+    #[test]
+    fn a_bot_fired_and_undone_asks_again_for_a_folder_trusted_for_another_bot() {
+        let (tmp, _host, company) = fixture();
+        for id in ["mira", "nadia"] {
+            let fox = company.path.join("foxes").join(id);
+            std::fs::create_dir_all(&fox).unwrap();
+            std::fs::write(fox.join("fox.toml"), format!("name = \"{id}\"\nreports_to = \"GOD\"\nagent = \"claude\"\n")).unwrap();
+        }
+        let company = Company::open(&company.path).unwrap();
+        let claude_json = tmp.path().join(".claude.json");
+        std::fs::write(&claude_json, "{\"projects\": {}}").unwrap();
+        let specs = loomfox_agents::catalog::builtins();
+        let claude = specs.iter().find(|spec| spec.id == "claude").unwrap().clone();
+        let shop = company.projects().into_iter().find(|project| project.id == "shop").unwrap();
+        let folder = shop.work_dir();
+        std::fs::create_dir_all(&folder).unwrap();
+        for id in ["mira", "nadia"] {
+            loomfox_core::fox::trust_project(&company.path, id, "shop").unwrap();
+            let company = Company::open(&company.path).unwrap();
+            assert_eq!(project_trust(&claude_json, &company, &shop, &folder, id, &claude), Ok(Vec::new()));
+        }
+        // A bot never allowed here doesn't ride on the others' entry.
+        std::fs::create_dir_all(company.path.join("foxes/ivy")).unwrap();
+        std::fs::write(company.path.join("foxes/ivy/fox.toml"), "name = \"ivy\"\nreports_to = \"GOD\"\n").unwrap();
+        assert_eq!(project_trust(&claude_json, &company, &shop, &folder, "ivy", &claude), Err(Why::NeedsOk));
+
+        let trash = tmp.path().join("Trash");
+        let plan = loomfox_core::fire::Plan { successor: "nadia".into(), new_lead: Some("nadia".into()) };
+        let fired = loomfox_core::fire::fire(&company, "mira", &plan, &trash, Some(&claude_json)).unwrap();
+        assert!(fired.revoke_failed.is_empty(), "{:?}", fired.revoke_failed);
+        assert!(folder_trust::claude_trusted(&claude_json, &folder), "Nadia's entry stands");
+        loomfox_core::fire::undo(&company, &fired, &trash).unwrap();
+        let company = Company::open(&company.path).unwrap();
+        assert_eq!(project_trust(&claude_json, &company, &shop, &folder, "mira", &claude), Err(Why::NeedsOk));
+        assert_eq!(project_trust(&claude_json, &company, &shop, &folder, "nadia", &claude), Ok(Vec::new()));
     }
 
     #[cfg(unix)]

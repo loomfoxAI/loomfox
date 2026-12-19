@@ -271,14 +271,17 @@ pub struct LeadBot<'a> {
 }
 
 /// Who answers a post that @-mentions nobody: the project's lead (`lead` in `project.toml`)
-/// when that is a hired bot; else your top bot (one reporting to you, or to a bot that isn't
+/// when that is a hired bot; else the company's lead (`lead` in `company.toml`, chosen with Make
+/// lead) when that is one; else your top bot (one reporting to you, or to a bot that isn't
 /// there), a CEO first, then the first in order. The app's composer and [`post`] both use it.
-pub fn pick_lead<'a>(project_lead: Option<&str>, bots: &[LeadBot<'a>]) -> Option<&'a str> {
+pub fn pick_lead<'a>(project_lead: Option<&str>, company_lead: Option<&str>, bots: &[LeadBot<'a>]) -> Option<&'a str> {
     let hired: Vec<&LeadBot<'a>> = bots.iter().filter(|bot| !bot.pending).collect();
-    if let Some(lead) = project_lead.map(str::trim).filter(|lead| !lead.is_empty())
-        && let Some(bot) = hired.iter().find(|bot| bot.id == lead)
-    {
-        return Some(bot.id);
+    for lead in [project_lead, company_lead] {
+        if let Some(lead) = lead.map(str::trim).filter(|lead| !lead.is_empty())
+            && let Some(bot) = hired.iter().find(|bot| bot.id == lead)
+        {
+            return Some(bot.id);
+        }
     }
     let top: Vec<&&LeadBot<'a>> = hired
         .iter()
@@ -300,7 +303,8 @@ pub fn lead(company: &Company, channel: &Channel) -> Option<crate::Fox> {
         .iter()
         .map(|fox| LeadBot { id: &fox.id, role: fox.role.as_deref(), reports_to: &fox.reports_to, pending: fox.pending })
         .collect();
-    let id = pick_lead(project_lead.as_deref(), &bots)?.to_string();
+    let company_lead = crate::org::company_lead(&company.path);
+    let id = pick_lead(project_lead.as_deref(), company_lead.as_deref(), &bots)?.to_string();
     foxes.into_iter().find(|fox| fox.id == id)
 }
 
@@ -1449,7 +1453,8 @@ mod tests {
         assert!(pick_everyone(&[], &[]).is_empty());
     }
 
-    /// The lead: the project's lead when that is a hired bot, else your top bot, a CEO first.
+    /// The lead: the project's lead when that is a hired bot, else the company's, else your top
+    /// bot, a CEO first.
     #[test]
     fn the_lead_is_the_projects_lead_else_your_top_bot_ceo_first() {
         let bot = |id, role, reports_to, pending| LeadBot { id, role, reports_to, pending };
@@ -1460,14 +1465,19 @@ mod tests {
             bot("ned", None, "gone", false),
             bot("pia", Some("CEO"), GOD, true),
         ];
-        assert_eq!(pick_lead(None, &team), Some("max"), "a top CEO; one reporting to a bot isn't top");
-        assert_eq!(pick_lead(Some("ivy"), &team), Some("ivy"), "the project's lead first");
-        assert_eq!(pick_lead(Some("pia"), &team), Some("max"), "a pending hire leads nothing");
-        assert_eq!(pick_lead(Some("nobody"), &team), Some("max"));
+        assert_eq!(pick_lead(None, None, &team), Some("max"), "a top CEO; one reporting to a bot isn't top");
+        assert_eq!(pick_lead(Some("ivy"), None, &team), Some("ivy"), "the project's lead first");
+        assert_eq!(pick_lead(Some("pia"), None, &team), Some("max"), "a pending hire leads nothing");
+        assert_eq!(pick_lead(Some("nobody"), None, &team), Some("max"));
         let no_ceo = [bot("ada", Some("Founder"), GOD, false), bot("ned", None, "gone", false)];
-        assert_eq!(pick_lead(None, &no_ceo), Some("ada"), "no CEO: the first top bot");
-        assert_eq!(pick_lead(None, &[bot("pia", Some("CEO"), GOD, true)]), None);
-        assert_eq!(pick_lead(None, &[]), None);
+        assert_eq!(pick_lead(None, None, &no_ceo), Some("ada"), "no CEO: the first top bot");
+        assert_eq!(pick_lead(None, None, &[bot("pia", Some("CEO"), GOD, true)]), None);
+        assert_eq!(pick_lead(None, None, &[]), None);
+        // The company's lead (Make lead) wins over the CEO rule; a project's lead wins over it.
+        assert_eq!(pick_lead(None, Some("ivy"), &team), Some("ivy"));
+        assert_eq!(pick_lead(Some("ada"), Some("ivy"), &team), Some("ada"));
+        assert_eq!(pick_lead(None, Some("pia"), &team), Some("max"), "a pending hire leads nothing");
+        assert_eq!(pick_lead(None, Some("gone"), &team), Some("max"), "a fired lead falls back");
     }
 
     /// A reply naming nobody goes to the bots who posted in the thread, else the ones called.

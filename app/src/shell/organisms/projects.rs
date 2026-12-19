@@ -576,6 +576,7 @@ mod tests {
             workflow_runs: Default::default(),
             dispatch_usd: Default::default(),
             waitlist: None,
+            lead: None,
         };
         let mut ui = CompanyUi::default();
         assert_eq!(ordered(&projects, &company, &ui), [0, 1, 2]);
