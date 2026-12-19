@@ -1,6 +1,7 @@
 //! Pages: whole screens a mode shows in its main area (a company's home, a task, a channel,
 //! settings, onboarding), built from organisms.
 
+pub(super) mod access_blockers;
 pub(super) mod approval_detail;
 pub(super) mod bot_draft;
 pub(super) mod bot_edit;
