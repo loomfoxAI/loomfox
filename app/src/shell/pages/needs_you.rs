@@ -87,6 +87,47 @@ pub(in crate::shell) struct NyUi {
     pub focus_input: Cell<bool>,
     /// What happened to the last answer sent from here.
     pub notice: Option<String>,
+    /// Open's chip: which kind of item the list shows.
+    pub filter: NyFilter,
+}
+
+/// Open's filter chips: everything, or only access requests, decisions or replies.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::shell) enum NyFilter {
+    #[default]
+    All,
+    Access,
+    Decisions,
+    Replies,
+}
+
+impl NyFilter {
+    const ALL: [NyFilter; 4] = [Self::All, Self::Access, Self::Decisions, Self::Replies];
+
+    /// Which chip `row` counts under (besides All).
+    fn of(row: &Row) -> NyFilter {
+        if row.approval == Some(Kind::Access) {
+            Self::Access
+        } else if row.group == Group::Replies {
+            Self::Replies
+        } else {
+            Self::Decisions
+        }
+    }
+
+    fn keeps(self, row: &Row) -> bool {
+        self == Self::All || Self::of(row) == self
+    }
+
+    fn label(self) -> String {
+        match self {
+            Self::All => t!("needs.chip_all"),
+            Self::Access => t!("needs.chip_access"),
+            Self::Decisions => t!("needs.chip_decisions"),
+            Self::Replies => t!("needs.chip_replies"),
+        }
+        .into_owned()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -248,7 +289,7 @@ pub(in crate::shell) fn plain_ask(company: &CompanyView, item: &Approval) -> Str
                 t!("needs.folder_many", who = waiting_names(company, ask), place = place).into_owned()
             },
             loomfox_core::approval::AccessKind::FolderTrust => t!("needs.folder_one", who = who, place = place).into_owned(),
-            loomfox_core::approval::AccessKind::Command => t!("needs.ok_run", who = who, target = ask.target).into_owned(),
+            loomfox_core::approval::AccessKind::Command => t!("needs.ok_run", who = who, target = loomfox_core::approval::command::first_line(&ask.target)).into_owned(),
             loomfox_core::approval::AccessKind::Git => t!("needs.sign_in_git", who = who).into_owned(),
             loomfox_core::approval::AccessKind::Macos => t!("needs.ok_use", who = who, target = ask.target).into_owned(),
         };
@@ -386,7 +427,10 @@ fn approval_row(company: &CompanyView, item: &Approval, parts: NeedParts, now: u
     };
     let task_id = task.and_then(|task| task.id.clone().or_else(|| Some(task.key.clone())));
     let wait = asked_at.map(|at| crate::i18n::age(now.saturating_sub(at))).unwrap_or_default();
-    let (primary, secondary) = if item.kind == Kind::Access {
+    let command = access.is_some_and(|ask| ask.kind == loomfox_core::approval::AccessKind::Command);
+    let (primary, secondary) = if command {
+        (btn(t!("needs.allow_once"), Act::Decide(item.n, Status::Approved)), Some(btn(t!("needs.deny"), Act::Decide(item.n, Status::Declined))))
+    } else if item.kind == Kind::Access {
         (btn(t!("needs.allow"), Act::Decide(item.n, Status::Approved)), Some(btn(t!("needs.not_now"), Act::Decide(item.n, Status::Declined))))
     } else {
         (btn(parts.action, Act::Decide(item.n, Status::Approved)), Some(btn(t!("needs.decline"), Act::Decide(item.n, Status::Declined))))
@@ -510,7 +554,7 @@ fn access_verb(ask: &loomfox_core::approval::AccessRequest) -> String {
     use loomfox_core::approval::AccessKind;
     match ask.kind {
         AccessKind::FolderTrust => t!("needs.verb_folder").into_owned(),
-        AccessKind::Command => t!("needs.verb_run", target = ask.target).into_owned(),
+        AccessKind::Command => t!("needs.verb_run", target = loomfox_core::approval::command::first_line(&ask.target)).into_owned(),
         AccessKind::Git => t!("needs.verb_git").into_owned(),
         AccessKind::Macos => t!("needs.verb_use", target = ask.target).into_owned(),
     }
@@ -521,7 +565,7 @@ fn access_title(ask: &loomfox_core::approval::AccessRequest) -> String {
     let place = if ask.place.is_empty() { ask.target.clone() } else { ask.place.clone() };
     match ask.kind {
         AccessKind::FolderTrust => t!("needs.title_folder", place = place).into_owned(),
-        AccessKind::Command => t!("needs.title_run", target = ask.target).into_owned(),
+        AccessKind::Command => t!("needs.title_run", target = loomfox_core::approval::command::first_line(&ask.target)).into_owned(),
         AccessKind::Git => t!("needs.title_git", target = ask.target).into_owned(),
         AccessKind::Macos => t!("needs.title_use", target = ask.target).into_owned(),
     }
@@ -805,7 +849,8 @@ impl Shell {
         let Some(company) = self.current_company() else { return Vec::new() };
         let now = loomfox_core::time::now_secs();
         let needs = self.all_needs(company, now, cx);
-        rows(company, &needs, now, &|need| self.need_parts(company, need, now))
+        let filter = self.co.ny.filter;
+        rows(company, &needs, now, &|need| self.need_parts(company, need, now)).into_iter().filter(|row| filter.keeps(row)).collect()
     }
 
     fn ny_selected_ix(&self, rows: &[Row]) -> Option<usize> {
@@ -1028,11 +1073,13 @@ impl Shell {
     pub(in crate::shell) fn needs_you_page(&self, company: &CompanyView, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let now = loomfox_core::time::now_secs();
         let needs = self.all_needs(company, now, cx);
-        let rows = rows(company, &needs, now, &|need| self.need_parts(company, need, now));
+        let all = rows(company, &needs, now, &|need| self.need_parts(company, need, now));
+        let filter = self.co.ny.filter;
+        let rows: Vec<Row> = all.iter().filter(|row| filter.keeps(row)).cloned().collect();
         let wide = shows_preview(f32::from(window.viewport_size().width));
         let tab = self.co.ny.tab;
         let tabs = Tabs::new("ny-tabs", if tab == NyTab::Open { 0 } else { 1 })
-            .tab(if rows.is_empty() { t!("needs.tab_open").into_owned() } else { t!("needs.tab_open_n", count = rows.len()).into_owned() })
+            .tab(if all.is_empty() { t!("needs.tab_open").into_owned() } else { t!("needs.tab_open_n", count = all.len()).into_owned() })
             .tab(t!("needs.tab_history").into_owned())
             .on_select(cx.listener(|this, ix: &usize, _, cx| {
                 this.co.ny.tab = if *ix == 0 { NyTab::Open } else { NyTab::History };
@@ -1052,8 +1099,19 @@ impl Shell {
             .child(probed("ny-tabs", tabs));
         let body = match tab {
             NyTab::History => self.ny_history(company, theme, cx),
-            NyTab::Open if rows.is_empty() => self.ny_empty(company, now, theme, cx),
-            NyTab::Open => self.ny_open(company, &needs, &rows, wide, now, theme, window, cx),
+            NyTab::Open if all.is_empty() => self.ny_empty(company, now, theme, cx),
+            NyTab::Open => div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(self.ny_chips(&all, theme, cx))
+                .child(if rows.is_empty() {
+                    div().px(px(24.0)).py(px(20.0)).child(quiet(&t!("needs.chip_none"), theme)).into_any_element()
+                } else {
+                    self.ny_open(company, &needs, &rows, wide, now, theme, window, cx)
+                })
+                .into_any_element(),
         };
         div()
             .id("ny-page")
@@ -1111,6 +1169,44 @@ impl Shell {
             .child(div().flex_1().min_h_0().flex().child(list).children(preview))
             .child(footer)
             .into_any_element()
+    }
+
+    /// "6 things are waiting for you · 4 are access, 2 are decisions", then the chips All /
+    /// Access / Decisions / Replies with their counts.
+    fn ny_chips(&self, all: &[Row], theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let count = |filter: NyFilter| all.iter().filter(|row| filter.keeps(row)).count();
+        let (access, decisions) = (count(NyFilter::Access), count(NyFilter::Decisions));
+        let summary = t!("needs.chip_summary", count = all.len(), access = access, decisions = decisions).into_owned();
+        let chosen = self.co.ny.filter;
+        probed(
+            "ny-chips",
+            div()
+                .flex_none()
+                .px(px(24.0))
+                .py(px(12.0))
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .children(NyFilter::ALL.into_iter().map(|filter| {
+                    let id = format!("ny-chip-{filter:?}").to_lowercase();
+                    probed(
+                        id.clone(),
+                        Button::new(gpui::SharedString::from(id), format!("{} {}", filter.label(), count(filter)))
+                            .size(ButtonSize::Compact)
+                            .rounded_full()
+                            .variant(if filter == chosen { ButtonVariant::Secondary } else { ButtonVariant::Ghost })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.co.ny.filter = filter;
+                                this.co.ny.selected = None;
+                                this.co.ny.at = 0;
+                                cx.notify();
+                            })),
+                    )
+                }))
+                .child(div().flex_1())
+                .child(div().text_size(px(12.5)).text_color(theme.muted_foreground).child(summary)),
+        )
+        .into_any_element()
     }
 
     fn ny_group_head(&self, name: SharedString, count: usize, hint: SharedString, glyph: Glyph, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {

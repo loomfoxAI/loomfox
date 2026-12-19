@@ -310,6 +310,51 @@ fn table(path: &Path) -> toml::Table {
     crate::read_regular(path).and_then(|text| text.parse().ok()).unwrap_or_default()
 }
 
+/// The file in a bot's own folder with the rules you chose "Always allow" for: Claude Code's
+/// settings JSON, `{"permissions":{"allow":[…]}}`, joined into its runs' `--settings`
+/// ([`session_args`]). Never your own settings, and never another bot's.
+pub const PERMISSIONS_FILE: &str = "permissions.json";
+
+/// The rules bot `id` may run without asking ([`allow_rule`]); only well-formed ones
+/// ([`crate::approval::command::valid_rule`]) count, whatever the file says.
+pub fn allowed_rules(company: &Path, id: &str) -> Vec<String> {
+    let Ok(dir) = fox_dir(company, id) else { return Vec::new() };
+    crate::read_regular(&dir.join(PERMISSIONS_FILE))
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|value| value.pointer("/permissions/allow").and_then(|list| list.as_array()).cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|rule| rule.as_str())
+        .filter(|rule| crate::approval::command::valid_rule(rule))
+        .map(str::to_string)
+        .collect()
+}
+
+fn write_rules(company: &Path, id: &str, rules: &[String]) -> Result<(), String> {
+    let path = fox_dir(company, id)?.join(PERMISSIONS_FILE);
+    let text = serde_json::to_string_pretty(&json!({ "permissions": { "allow": rules } })).map_err(|error| error.to_string())?;
+    crate::write_atomic(&path, format!("{text}\n").as_bytes()).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+/// Adds `rule` to bot `id`'s own allow list: what you chose with "Always allow".
+pub fn allow_rule(company: &Path, id: &str, rule: &str) -> Result<(), String> {
+    if !crate::approval::command::valid_rule(rule) {
+        return Err(format!("{rule} isn't a rule Loomfox can allow always."));
+    }
+    let mut rules = allowed_rules(company, id);
+    if !rules.iter().any(|have| have == rule) {
+        rules.push(rule.to_string());
+    }
+    write_rules(company, id, &rules)
+}
+
+/// Takes `rule` off bot `id`'s allow list: it asks again.
+pub fn remove_rule(company: &Path, id: &str, rule: &str) -> Result<(), String> {
+    let mut rules = allowed_rules(company, id);
+    rules.retain(|have| have != rule);
+    write_rules(company, id, &rules)
+}
+
 /// Reads worker `id`'s settings.
 pub fn settings(company: &Path, id: &str) -> Result<Settings, String> {
     let dir = fox_dir(company, id)?;
@@ -466,6 +511,26 @@ pub fn carried(home: &Path) -> Carried {
         settings.insert("autoMode".into(), auto.clone());
     }
     Carried { settings: serde_json::Value::Object(settings), mode, unreadable: false }
+}
+
+/// `settings` with `rules` added to its `permissions.allow`, unless its `deny` names them.
+fn with_bot_rules(mut settings: serde_json::Value, rules: &[String]) -> serde_json::Value {
+    if rules.is_empty() || !settings.is_object() {
+        return settings;
+    }
+    let permissions = settings.as_object_mut().map(|map| map.entry("permissions").or_insert_with(|| json!({})));
+    let Some(permissions) = permissions.and_then(|value| value.as_object_mut()) else { return settings };
+    let deny: Vec<serde_json::Value> = permissions.get("deny").and_then(|list| list.as_array()).cloned().unwrap_or_default();
+    let allow = permissions.entry("allow").or_insert_with(|| json!([]));
+    if let Some(list) = allow.as_array_mut() {
+        for rule in rules {
+            let rule = json!(rule);
+            if !list.contains(&rule) && !deny.contains(&rule) {
+                list.push(rule);
+            }
+        }
+    }
+    settings
 }
 
 /// The model its sessions start with (empty: the agent's default).
@@ -933,8 +998,16 @@ pub fn session_args(
             unreadable: false,
         });
         args.extend(["--permission-mode".to_string(), carried.mode]);
+        // The bot's own "Always allow" rules join yours; a deny of yours still wins.
+        let settings = with_bot_rules(carried.settings, &allowed_rules(company, id));
         // The host merges Loomfox's hooks into this one --settings (deny wins).
-        args.extend(["--settings".to_string(), carried.settings.to_string()]);
+        args.extend(["--settings".to_string(), settings.to_string()]);
+    } else if caps.clean_settings {
+        // Your own setup loads as it is; the bot's rules come on top.
+        let rules = allowed_rules(company, id);
+        if !rules.is_empty() {
+            args.extend(["--settings".to_string(), with_bot_rules(json!({}), &rules).to_string()]);
+        }
     }
     // An agent that loads the skills as a plugin (below) needs no index in its prompt.
     let index = if caps.skills_plugin { String::new() } else { crate::session_skills::index(&skills) };

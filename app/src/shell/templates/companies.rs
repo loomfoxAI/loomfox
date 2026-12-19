@@ -1053,6 +1053,7 @@ impl Shell {
                     Kind::Browser if item.browser.as_ref().is_some_and(|step| step.action == "signin") => t!("needs.signed_in"),
                     Kind::Browser => t!("needs.allow_once"),
                     Kind::Connector => t!("needs.connect"),
+                    Kind::Access if item.access.as_ref().is_some_and(|ask| ask.kind == loomfox_core::approval::AccessKind::Command) => t!("needs.allow_once"),
                     Kind::Access => t!("needs.allow"),
                     Kind::Simulator => t!("needs.allow_task"),
                     _ => t!("needs.approve"),
@@ -1561,6 +1562,27 @@ impl Shell {
         // A repeat of what it already is (a double click on a row that was just decided): nothing
         // to do, and no "already decided" error for it.
         if loomfox_core::approval::get(&company, &n.to_string()).is_ok_and(|item| item.status == status) {
+            cx.notify();
+            return false;
+        }
+        // A command a bot's agent asks to run: its hook waits on this answer and hands it over.
+        // Allow is Allow once unless the press said Always allow (its note); anything else denies.
+        if let Ok(item) = loomfox_core::approval::get(&company, &n.to_string())
+            && item.kind == Kind::Access
+            && item.access.as_ref().is_some_and(|ask| ask.kind == loomfox_core::approval::AccessKind::Command)
+        {
+            use loomfox_core::approval::CommandAnswer;
+            let answer = match status {
+                Status::Approved if note == Some(loomfox_core::approval::ALWAYS_ALLOW) => CommandAnswer::Always,
+                Status::Approved => CommandAnswer::Once,
+                _ => CommandAnswer::Deny,
+            };
+            let result = loomfox_core::approval::answer_command(&company, &item, answer);
+            if let Ok(decided) = &result {
+                self.mark_decided(&company, n, decided.status);
+            }
+            self.co.error = result.err();
+            self.reload(cx);
             cx.notify();
             return false;
         }
