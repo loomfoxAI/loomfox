@@ -609,7 +609,7 @@ mod tests {
         for run in &stale {
             let session = crate::usage::read_session(&run.session_file, "shop").unwrap();
             assert!(session.exited);
-            let facts = crate::task_state::SessionFacts { session: &session, liveness: crate::task_state::Liveness::Unknown, open_jobs: Vec::new() };
+            let facts = crate::task_state::SessionFacts { session: &session, liveness: crate::task_state::Liveness::Unknown, open_jobs: Vec::new(), turn_runs: None };
             let state = crate::task_state::derive(crate::task::TaskStatus::Doing, &[facts], 0, crate::time::now_secs());
             assert!(!state.face(crate::time::now_secs()).running, "{state:?}");
         }

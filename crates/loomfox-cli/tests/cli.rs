@@ -2536,7 +2536,7 @@ fn when_the_host_is_killed_the_app_reconnects_and_its_runs_end() {
     let session = loomfox_core::usage::read_session(&file, "booking").unwrap();
     let now = loomfox_core::time::now_secs();
     for liveness in [Liveness::Gone, Liveness::Unknown, Liveness::Alive] {
-        let facts = SessionFacts { session: &session, liveness, open_jobs: Vec::new() };
+        let facts = SessionFacts { session: &session, liveness, open_jobs: Vec::new(), turn_runs: None };
         let state = task_state::derive(loomfox_core::task::TaskStatus::Doing, &[facts], 0, now);
         assert!(!state.face(now).running, "{liveness:?}: {state:?}");
         assert_ne!(state.kind(), task_state::Kind::Working);
@@ -2625,7 +2625,7 @@ sleep 60"#
     assert_eq!(found.trim(), state_dir.join("shims/claude").to_string_lossy(), "the wrapper comes first, after the user's .zshrc");
     let now = || loomfox_core::time::now_secs();
     let state_of = |session: &loomfox_core::usage::Session| {
-        task_state::for_session(&SessionFacts { session, liveness: Liveness::Alive, open_jobs: Vec::new() }, false, 0, now())
+        task_state::for_session(&SessionFacts { session, liveness: Liveness::Alive, open_jobs: Vec::new(), turn_runs: None }, false, 0, now())
     };
     assert!(matches!(state_of(&read()), TaskState::NeedsYou { .. }));
     // The first key answers it.
@@ -3410,7 +3410,7 @@ while [ ! -f '{stubs}/finish' ]; do sleep 0.1; done"#
     assert_eq!((read().status.as_deref(), read().detail.as_deref()), (Some("idle"), Some("Recovered")));
     assert!(!read().exited);
     assert_eq!(loomfox_core::run_end::exit_line(&file), None);
-    let state = task_state::for_session(&SessionFacts { session: &read(), liveness: Liveness::Alive, open_jobs: Vec::new() }, false, 0, loomfox_core::time::now_secs());
+    let state = task_state::for_session(&SessionFacts { session: &read(), liveness: Liveness::Alive, open_jobs: Vec::new(), turn_runs: None }, false, 0, loomfox_core::time::now_secs());
     assert_eq!(state, TaskState::Idle);
     assert!(!loomfox_host::recover::to_recover(&file, &host.list().unwrap()), "one the host runs is never started twice");
     let runs = run_of();

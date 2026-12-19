@@ -48,6 +48,11 @@ pub struct SessionFacts<'a> {
     pub liveness: Liveness,
     /// Background commands its agent left running (Claude Code's `run_in_background` jobs).
     pub open_jobs: Vec<String>,
+    /// When the turn its transcript tells of began, while a step of it still runs after its
+    /// agent last said its turn ended ([`run_trace::turn_runs`](crate::run_trace::turn_runs)):
+    /// a message typed in began it, and its agent (Codex says only when a turn ends) hasn't told
+    /// its hooks. None while nothing there runs.
+    pub turn_runs: Option<u64>,
 }
 
 impl SessionFacts<'_> {
@@ -571,6 +576,9 @@ fn session_state(facts: &SessionFacts, app_started: u64, now: u64) -> TaskState 
     let age = now.saturating_sub(since);
     match status {
         Some("needs_you") => TaskState::NeedsYou { question: detail.unwrap_or_default(), since },
+        // Its turn ended, then its transcript began another that still runs: it works, as its
+        // chat says, until its agent says that turn ended too.
+        Some("ready") | Some("idle") if facts.turn_runs.is_some() => TaskState::Working { detail: None },
         Some("ready") | Some("idle") if !facts.open_jobs.is_empty() => TaskState::Monitoring { commands: facts.open_jobs.clone() },
         // Started (SessionStart), at its prompt before any turn: waiting for input.
         Some("idle") => TaskState::Idle,
@@ -612,7 +620,7 @@ mod tests {
     }
 
     fn facts(session: &Session, liveness: Liveness) -> SessionFacts<'_> {
-        SessionFacts { session, liveness, open_jobs: Vec::new() }
+        SessionFacts { session, liveness, open_jobs: Vec::new(), turn_runs: None }
     }
 
     /// What one session says of itself (a task's roll-up leaves out those that ended).
@@ -703,7 +711,7 @@ mod tests {
             std::fs::write(&file, text.join("\n")).unwrap();
             let session = crate::usage::read_session(&file, "booking").unwrap();
             assert_eq!(worker_run(&session), worker, "{what}");
-            let facts = SessionFacts { session: &session, liveness, open_jobs: jobs.iter().map(|job| job.to_string()).collect() };
+            let facts = SessionFacts { session: &session, liveness, open_jobs: jobs.iter().map(|job| job.to_string()).collect(), turn_runs: None };
             assert_eq!(for_session(&facts, reported, NOW - 3 * HOUR, NOW), want, "{what} (worker run: {worker})");
         };
         let fresh = || vec![status("idle", "SessionStart", 4 * 60)];
@@ -980,7 +988,7 @@ mod tests {
         assert_eq!(at(&clean, Liveness::Gone, false), TaskState::Done, "a clean exit is done");
         assert_eq!(at(&session(Some("ready"), 60), Liveness::Alive, true), TaskState::Done, "`loomfox done` ran");
         let quiet = session(Some("ready"), HOUR);
-        let jobs = SessionFacts { session: &quiet, liveness: Liveness::Alive, open_jobs: vec!["npm run dev".into()] };
+        let jobs = SessionFacts { session: &quiet, liveness: Liveness::Alive, open_jobs: vec!["npm run dev".into()], turn_runs: None };
         assert_eq!(for_session(&jobs, false, 0, NOW).face(NOW).label, "Monitoring: npm run dev");
         assert_eq!(at(&session(Some("working"), HOUR), Liveness::Alive, false).kind(), Kind::Unverified);
         let mut cut = session(Some("working"), 60);
@@ -1003,7 +1011,7 @@ mod tests {
     #[test]
     fn background_jobs_after_the_turn_are_monitoring() {
         let quiet = session(Some("ready"), HOUR);
-        let facts = SessionFacts { session: &quiet, liveness: Liveness::Alive, open_jobs: vec!["npm run dev".into()] };
+        let facts = SessionFacts { session: &quiet, liveness: Liveness::Alive, open_jobs: vec!["npm run dev".into()], turn_runs: None };
         let state = derive(TaskStatus::Doing, &[facts], NOW - 3 * HOUR, NOW);
         let face = state.face(NOW);
         assert_eq!(face.label, "Monitoring: npm run dev");
