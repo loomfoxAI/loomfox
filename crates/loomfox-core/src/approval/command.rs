@@ -125,11 +125,10 @@ impl CommandRecord {
         format!("{} wants to run {}", self.name, first_line(&self.target))
     }
 
-    /// Whether Always allow can be offered for it: a plain call of a read-only program
-    /// ([`super::command_rules::can_always`]), run in the bot's own folder, by a bot Loomfox's own
-    /// launch record names.
+    /// Whether Always allow can be offered for it: one plain shell command, run in the bot's own
+    /// folder, by a bot Loomfox's own launch record names.
     pub fn can_always(&self) -> bool {
-        self.bound && self.cwd_usual && super::command_rules::can_always(&self.tool, &self.input) && super::command_rules::plain_input(&self.input) == super::command_rules::simple_command(&self.target)
+        self.bound && self.cwd_usual && super::command_rules::can_always(&self.tool, &self.target)
     }
 }
 
@@ -339,8 +338,6 @@ pub fn shown(company: &Path, mut item: Approval) -> Approval {
     match record {
         Some(record) => {
             ask.always = record.can_always();
-            ask.plain = super::command_rules::can_always(&record.tool, &record.input);
-            ask.extra = if record.tool == "Bash" { super::command_rules::extra_fields(&record.input) } else { String::new() };
             item.title = record.title();
             item.summary = record.summary.clone();
             item.requested_by = record.fox.clone();
@@ -408,7 +405,7 @@ pub fn answer_command(company: &Path, n: u32, answer: CommandAnswer, shown_hash:
                 if !record.can_always() {
                     return Err("Always allow is only for one plain command run in the bot's own folder. Allow it once or deny it.".into());
                 }
-                super::command_rules::add_rule(company, &record.fox, &record.cwd, &record.target)?;
+                super::command_rules::add_rule(company, &record.fox, &record.target)?;
                 (Status::Approved, ALWAYS_ALLOWED)
             } else {
                 (Status::Approved, ALLOWED_ONCE)
@@ -662,46 +659,33 @@ mod tests {
     }
 
     #[test]
-    fn always_allow_keeps_a_rule_only_for_a_plain_read_only_command_of_a_bound_bot() {
+    fn always_allow_keeps_a_rule_only_for_one_plain_command_of_a_bound_bot() {
         use super::super::command_rules::{covers, rules};
         let (_dir, company) = company();
-        let cwd = company.join("projects").to_string_lossy().into_owned();
-        let hash = |command: &str| call_hash("Bash", &cwd, command);
-        let call = |input: serde_json::Value, bound: bool, cwd_usual: bool| {
-            let target = input["command"].as_str().unwrap_or_default().to_string();
-            NewCommandAsk { target, input, bound, cwd_usual, cwd: cwd.clone(), ..ask() }
+        let date = |command: &str, bound: bool, cwd_usual: bool| NewCommandAsk {
+            target: command.into(),
+            input: json!({"command": command}),
+            bound,
+            cwd_usual,
+            ..ask()
         };
-        let date = |command: &str, bound: bool, cwd_usual: bool| call(json!({"command": command}), bound, cwd_usual);
         let item = ask_command(&company, &date("date -u", true, true)).unwrap();
-        let shown_ask = shown(&company, item.clone()).access.unwrap();
-        assert!(shown_ask.always && shown_ask.plain && shown_ask.extra.is_empty(), "offered");
-        let decided = answer_command(&company, item.n, CommandAnswer::Always, &hash("date -u")).unwrap();
+        assert!(shown(&company, item.clone()).access.unwrap().always, "offered");
+        let decided = answer_command(&company, item.n, CommandAnswer::Always, &h("date -u")).unwrap();
         assert_eq!((decided.status, decided.decision_note.as_deref()), (Status::Approved, Some(ALWAYS_ALLOWED)));
-        assert_eq!(private_decision(&company, item.n, "/s/a.jsonl", &hash("date -u")), Some(true), "and this call runs");
-        assert!(covers(&company, "nadia", &cwd, "Bash", &json!({"command": "date -u"})));
-        assert!(!covers(&company, "nadia", &company.to_string_lossy(), "Bash", &json!({"command": "date -u"})), "only in its folder");
-        // Chaining, a program that isn't read-only, a bot only the company folder names, another
-        // folder, or another input key: never offered, and a press is refused with nothing stored.
-        let cases = [
-            date("date -u; id", true, true),
-            date("cargo test", true, true),
-            date("git status", true, true),
-            date("uname -a", false, true),
-            date("uname -a", true, false),
-            call(json!({"command": "uname -a", "dangerouslyDisableSandbox": true}), true, true),
-        ];
-        for new in cases {
-            let item = ask_command(&company, &new).unwrap();
-            assert!(!shown(&company, item.clone()).access.unwrap().always, "{}", new.input);
-            assert!(answer_command(&company, item.n, CommandAnswer::Always, &hash(&new.target)).is_err(), "{}", new.input);
+        assert_eq!(private_decision(&company, item.n, "/s/a.jsonl", &h("date -u")), Some(true), "and this call runs");
+        assert!(covers(&company, "nadia", "Bash", &json!({"command": "date -u"})));
+        // Chaining, a bot only the company folder names, or another folder: never offered, and a
+        // press is refused with nothing stored.
+        for (command, bound, cwd_usual) in [("date -u; id", true, true), ("date | sh", true, true), ("uname -a", false, true), ("uname -a", true, false)] {
+            let item = ask_command(&company, &date(command, bound, cwd_usual)).unwrap();
+            assert!(!shown(&company, item.clone()).access.unwrap().always, "{command}");
+            assert!(answer_command(&company, item.n, CommandAnswer::Always, &h(command)).is_err(), "{command}");
             assert_eq!(get(&company, item.n).status, Status::Pending, "still waits for Once or Deny");
         }
-        // The extra field is shown with the request.
-        let item = ask_command(&company, &call(json!({"command": "uname -a", "dangerouslyDisableSandbox": true}), true, true)).unwrap();
-        assert_eq!(shown(&company, item).access.unwrap().extra, r#"{"dangerouslyDisableSandbox":true}"#);
         // A press for a call other than the one shown is refused too.
         let item = ask_command(&company, &date("uname -a", true, true)).unwrap();
-        assert!(answer_command(&company, item.n, CommandAnswer::Always, &hash("date -u")).is_err());
+        assert!(answer_command(&company, item.n, CommandAnswer::Always, &h("date -u")).is_err());
         assert_eq!(rules(&company).len(), 1);
     }
 

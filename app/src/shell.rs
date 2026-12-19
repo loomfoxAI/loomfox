@@ -1344,10 +1344,17 @@ impl Shell {
         }
     }
 
-    /// A menu, dialog or sheet of the app's own is open over whatever is shown, or a tab is
-    /// being dragged.
-    pub(in crate::shell) fn overlay_open(&self, cx: &App) -> bool {
-        self.menu.open
+    /// Web pages are native views over the window, so GPUI can't draw over them: every page but
+    /// the showing one is hidden, and that one too while a menu or dialog is open.
+    fn place_browsers(&self, cx: &App) {
+        // Every pane's active page shows; none while a tab is dragged (nothing draws over them).
+        let showing: Vec<_> = self
+            .layout()
+            .into_iter()
+            .flat_map(|layout| layout.panes.values())
+            .filter_map(|pane| pane.active_tab().and_then(OpenTab::browser).map(|view| view.entity_id()))
+            .collect();
+        let overlay = self.menu.open
             || self.agent_settings.open
             || self.new_fox.open
             || self.profile.open
@@ -1371,20 +1378,7 @@ impl Shell {
             || self.bar.pause_all.is_some()
             || self.plans.open
             || self.budgets.open
-            || cx.has_active_drag()
-    }
-
-    /// Web pages are native views over the window, so GPUI can't draw over them: every page but
-    /// the showing one is hidden, and that one too while a menu or dialog is open.
-    fn place_browsers(&self, cx: &App) {
-        // Every pane's active page shows; none while a tab is dragged (nothing draws over them).
-        let showing: Vec<_> = self
-            .layout()
-            .into_iter()
-            .flat_map(|layout| layout.panes.values())
-            .filter_map(|pane| pane.active_tab().and_then(OpenTab::browser).map(|view| view.entity_id()))
-            .collect();
-        let overlay = self.overlay_open(cx);
+            || cx.has_active_drag();
         let code = self.mode == CODE_MODE;
         // A task page's Browser tab shows its worker's page in Companies.
         let task_page = (self.mode == COMPANIES_MODE).then(|| self.task_browser(cx)).flatten().map(|view| view.entity_id());
@@ -1396,6 +1390,7 @@ impl Shell {
             || self.tp.reply_to_menu
             || self.new_globe.is_some()
             || self.ch.new.is_some()
+            || self.co.stop.is_some()
             || self.co.changes.is_some()
             || self.co.answer.is_some()
             || self.co.fire.is_some()
@@ -2187,9 +2182,6 @@ impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         atoms::arrive::next_render();
-        // The chat drawn below says again which Stops it shows (what Esc stops).
-        self.co.esc_stops.get_mut().clear();
-        self.co.esc_dm.set(false);
         if self.onboarding.open && std::mem::take(&mut self.onboarding.needs_focus) {
             window.focus(&self.onboarding.focus, cx);
         }
@@ -2265,8 +2257,8 @@ impl Render for Shell {
             .flex_col()
             // Esc closes an open sheet before any box behind it takes the key (it would leave
             // the box, and the next thing typed would go nowhere).
-            .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() && (this.close_sheet_on_escape(cx) || this.escape_stops(window, cx)) {
+            .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() && this.close_sheet_on_escape(cx) {
                     cx.stop_propagation();
                 }
             }))

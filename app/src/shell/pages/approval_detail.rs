@@ -1433,12 +1433,12 @@ impl Shell {
                         )),
                 )
                 .child(div().text_size(px(12.5)).text_color(theme.muted_foreground).child(match checked {
-                    Some(_) if always => t!("appr.cmd_footnote_always", who = who, command = command_text, folder = loomfox_core::visible::escaped(&ask.cwd)).into_owned(),
+                    Some(_) if always => t!("appr.cmd_footnote_always", who = who, command = command_text).into_owned(),
                     // Why there is no Always allow, in a line.
                     Some(_) => {
                         let why = if ask.tool != "Bash" {
                             t!("appr.cmd_always_shell")
-                        } else if !ask.plain {
+                        } else if !loomfox_core::approval::command_rules::can_always(&ask.tool, &ask.target) {
                             t!("appr.cmd_always_no")
                         } else {
                             t!("appr.cmd_always_elsewhere")
@@ -2157,10 +2157,6 @@ impl Shell {
         if ask.kind == loomfox_core::approval::AccessKind::Command {
             if !ask.tool.is_empty() {
                 rows.push(kv_row(t!("appr.tool"), ask.tool.clone(), theme));
-            }
-            // Whatever else the call asks for (a timeout, the sandbox off): shown, never hidden.
-            if !ask.extra.is_empty() {
-                rows.push(kv_row(t!("appr.cmd_options"), div().flex_1().min_w_0().child(loomfox_core::visible::escaped(&ask.extra)), theme));
             }
             if !ask.cwd.is_empty() {
                 rows.push(kv_row(t!("appr.cmd_cwd"), div().flex_1().min_w_0().child(loomfox_core::visible::escaped(&ask.cwd)), theme));

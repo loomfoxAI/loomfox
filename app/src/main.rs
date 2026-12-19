@@ -730,7 +730,6 @@ mod screenshot {
     /// - `LOOMFOX_SCREENSHOT_WAKING=piper,wren:thinking` shows those bots woken in the open
     ///   channel (or its open thread), starting up or thinking for 12s; no run is started.
     ///   `reed:6` reads dispatch run 6 and its live session instead (Working with Stop).
-    /// - `LOOMFOX_SCREENSHOT_DM_BUSY=1` shows the open DM's answer on its way, with Stop.
     /// - `LOOMFOX_SCREENSHOT_LOAD_DELAY=ms` holds a channel's read back that long (loading rows).
     /// - `LOOMFOX_SCREENSHOT_CHAT_BOTTOM=1` closes the channel's side panel and scrolls its
     ///   stream to the bottom, before the clicks (`=after`: after them, once the page settled).
@@ -1043,9 +1042,6 @@ mod screenshot {
             }
             if let Some(spec) = env("LOOMFOX_SCREENSHOT_TASK_SENT") {
                 let _ = window.update(cx, |shell, _, cx| shell.screenshot_task_sent(&spec, cx));
-            }
-            if env("LOOMFOX_SCREENSHOT_DM_BUSY").is_some() {
-                let _ = window.update(cx, |shell, _, cx| shell.screenshot_dm_busy(cx));
             }
             let (waking, pending) = (env("LOOMFOX_SCREENSHOT_WAKING"), env("LOOMFOX_SCREENSHOT_PENDING"));
             if waking.is_some() || pending.is_some() {
