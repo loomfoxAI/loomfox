@@ -119,24 +119,9 @@ impl DecideGuard {
 }
 
 /// A command request a bot's agent filed through its permission hook: its own buttons (Allow
-/// once, Always allow, Deny), no folder choices.
+/// once, Deny), no folder choices.
 pub(in crate::shell) fn command_ask(item: &Approval) -> Option<&loomfox_core::approval::AccessRequest> {
     item.access.as_ref().filter(|ask| item.kind == Kind::Access && ask.kind == loomfox_core::approval::AccessKind::Command)
-}
-
-/// "git push" for the rule `Bash(git push:*)`; the tool's name for a bare one.
-pub(in crate::shell) fn rule_words(rule: &str) -> String {
-    let Some((tool, rest)) = rule.split_once('(') else { return rule.to_string() };
-    let inner = rest.strip_suffix(')').unwrap_or(rest);
-    match tool {
-        "WebFetch" => t!("appr.rule_fetch", host = inner.trim_start_matches("domain:")).into_owned(),
-        "Edit" => {
-            let folder = inner.trim_start_matches('/').trim_end_matches("/**");
-            let name = Path::new("/").join(folder).file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-            t!("appr.rule_edit", folder = name).into_owned()
-        },
-        _ => inner.trim_end_matches(":*").to_string(),
-    }
 }
 
 /// Now, in milliseconds, for [`DecideGuard`].
@@ -496,15 +481,6 @@ impl Shell {
         }
     }
 
-    /// Always allow on a command request: allowed, and its rule added to the bot's own settings.
-    pub(in crate::shell) fn always_allow_here(&mut self, n: u32, cx: &mut Context<Self>) {
-        let Some(company) = self.current_company().map(|company| company.path.clone()) else { return };
-        // Pressed on the page, where the whole command shows.
-        self.co.nyd.deciding_here = true;
-        self.press_decide_in(company, n, Status::Approved, Some(loomfox_core::approval::ALWAYS_ALLOW), cx);
-        self.co.nyd.deciding_here = false;
-    }
-
     /// Approves every step of `n`'s plan still waiting on you, each with the note.
     fn approve_plan(&mut self, n: u32, cx: &mut Context<Self>) {
         if !self.co.nyd.decisions.ready(now_ms()) {
@@ -609,16 +585,9 @@ impl Shell {
         let folder_open = item.kind == Kind::Access && item.status != Status::Approved && !command;
         let command_open = command && item.waiting(loomfox_core::time::now_secs());
         match keys.key.as_str() {
-            // A command: ⌘↵ (or ↵ outside the note) is Allow once; A is Always allow, D is Deny.
+            // A command: ⌘↵ (or ↵ outside the note) is Allow once; D is Deny.
             "enter" if command_open && !composing && (keys.modifiers.platform || !self.note_focused(window, cx)) => {
                 self.decide_here(n, Status::Approved, cx);
-            },
-            "a" if command_open && plain && !keys.modifiers.shift && !self.note_focused(window, cx) => {
-                if command_ask(&item).is_some_and(|ask| !ask.rule.is_empty()) {
-                    self.always_allow_here(n, cx);
-                } else {
-                    return;
-                }
             },
             "d" if command_open && plain && !keys.modifiers.shift && !self.note_focused(window, cx) => self.decide_here(n, Status::Declined, cx),
             "enter" if folder_open && !composing && (keys.modifiers.platform || !self.note_focused(window, cx)) => {
@@ -1383,7 +1352,7 @@ impl Shell {
                         .on_click(cx.listener(|this, _, window, cx| this.close_detail_changes(window, cx))),
                 ))
         } else if let Some(ask) = command_ask(item) {
-            let always = (!ask.rule.is_empty()).then(|| t!("appr.always_allow", what = rule_words(&ask.rule), who = who).into_owned());
+            let checked = Some(&ask.hash).filter(|hash| !hash.is_empty());
             div()
                 .flex()
                 .flex_col()
@@ -1398,22 +1367,14 @@ impl Shell {
                             if deciding {
                                 Button::new("card-approve", t!("needs.allowing")).leading(crate::shell::glyph_mark(Glyph::Working, 14.0, "card-approve-busy", theme, cx)).disabled(true)
                             } else {
+                                // One Loomfox can't check (no record of its call) can only be denied.
                                 Button::new("card-approve", t!("needs.allow_once"))
                                     .leading(icon(CHECK).size(px(14.0)).text_color(brand::ink()))
                                     .trailing(Kbd::new("⌘↵"))
+                                    .disabled(checked.is_none())
                                     .on_click(cx.listener(move |this, _, _, cx| this.decide_here(n, Status::Approved, cx)))
                             },
                         ))
-                        .children(always.map(|label| {
-                            probed(
-                                "card-always",
-                                Button::new("card-always", label)
-                                    .variant(ButtonVariant::Outline)
-                                    .disabled(deciding)
-                                    .trailing(Kbd::new("A"))
-                                    .on_click(cx.listener(move |this, _, _, cx| this.always_allow_here(n, cx))),
-                            )
-                        }))
                         .child(probed(
                             "card-decline",
                             Button::new("card-decline", t!("needs.deny"))
@@ -1423,7 +1384,10 @@ impl Shell {
                                 .on_click(cx.listener(move |this, _, _, cx| this.decide_here(n, Status::Declined, cx))),
                         )),
                 )
-                .child(div().text_size(px(12.5)).text_color(theme.muted_foreground).child(t!("appr.cmd_footnote", who = who).into_owned()))
+                .child(div().text_size(px(12.5)).text_color(theme.muted_foreground).child(match checked {
+                    Some(_) => t!("appr.cmd_footnote", who = who).into_owned(),
+                    None => t!("appr.cmd_unchecked").into_owned(),
+                }))
         } else if item.kind == Kind::Access {
             div()
                 .flex()
@@ -1694,15 +1658,13 @@ impl Shell {
     /// on, and its spend this month with the meter.
     /// A folder-access item you answered: allowed (the bot can work there), or set aside with Not
     /// now, which still has Allow.
-    /// What came of a command request: allowed once or always (with its rule), denied, timed out
+    /// What came of a command request: allowed once, denied, timed out
     /// or let go when the agent stopped waiting.
     fn command_outcome(&self, company: &CompanyView, item: &Approval, now: u64, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let who = self.asker_name(company, item);
         let at = item.decided_at.as_deref().and_then(loomfox_core::time::parse_rfc3339).map(|at| clock(at, now)).unwrap_or_default();
-        let rule = item.access.as_ref().map(|ask| rule_words(&ask.rule)).unwrap_or_default();
         let note = item.decision_note.clone().unwrap_or_default();
         let text = match (item.status, note.as_str()) {
-            (Status::Approved, loomfox_core::approval::ALWAYS_ALLOW) => t!("appr.cmd_always", at = at, who = who, what = rule).into_owned(),
             (Status::Approved, _) => t!("appr.cmd_once", at = at, who = who).into_owned(),
             (_, loomfox_core::approval::command::DENIED) => t!("appr.cmd_denied", at = at, who = who).into_owned(),
             (_, note) if note.starts_with(loomfox_core::approval::command::TIMED_OUT) => t!("appr.cmd_timed_out", why = note).into_owned(),
@@ -2135,9 +2097,6 @@ impl Shell {
         if ask.kind == loomfox_core::approval::AccessKind::Command {
             if !ask.tool.is_empty() {
                 rows.push(kv_row(t!("appr.tool"), ask.tool.clone(), theme));
-            }
-            if !ask.rule.is_empty() {
-                rows.push(kv_row(t!("appr.always_rule"), div().flex_1().min_w_0().child(ask.rule.clone()), theme));
             }
             let now = loomfox_core::time::now_secs();
             if item.waiting(now)

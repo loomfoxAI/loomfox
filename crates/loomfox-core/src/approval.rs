@@ -100,7 +100,7 @@ use serde::{Deserialize, Serialize};
 use crate::time;
 
 pub mod command;
-pub use command::{ALLOWED_ONCE, ALWAYS_ALLOW, CommandAnswer, NewCommandAsk, answer_command, ask_command};
+pub use command::{ALLOWED_ONCE, CommandAnswer, NewCommandAsk, answer_command, ask_command};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -278,11 +278,8 @@ pub struct AccessRequest {
     /// A command request's tool, as its agent names it: "Bash", "WebFetch".
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub tool: String,
-    /// The rule "Always allow" adds to the bot's own settings: "Bash(git push:*)". Empty when the
-    /// request is too wide to allow always (a compound shell line).
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub rule: String,
-    /// A command request's [`command::target_hash`] of `target`, as its hook read the call.
+    /// A command request's [`command::target_hash`] of `target`: in the company folder only as
+    /// filed; the screens take it from the request's record ([`command::shown`]).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub hash: String,
     /// When a command request nobody answers is denied ([`command::ask_command`]).

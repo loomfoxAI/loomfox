@@ -310,68 +310,6 @@ fn table(path: &Path) -> toml::Table {
     crate::read_regular(path).and_then(|text| text.parse().ok()).unwrap_or_default()
 }
 
-/// Where the rules you chose "Always allow" for are kept: Loomfox's own state folder, by
-/// company folder and bot, written only by your answer in the app ([`allow_rule`]). Never the
-/// bot's folder, which its agent can write: nothing there grants anything.
-const RULES_FILE: &str = "bot-rules.json";
-
-fn rules_key(company: &Path, id: &str) -> String {
-    let company = company.canonicalize().unwrap_or_else(|_| company.to_path_buf());
-    format!("{}\n{id}", company.display())
-}
-
-fn read_all_rules() -> serde_json::Map<String, serde_json::Value> {
-    crate::git::state_file(RULES_FILE)
-        .and_then(|file| crate::read_regular(&file))
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .and_then(|value| value.as_object().cloned())
-        .unwrap_or_default()
-}
-
-/// The rules bot `id` of `company` may run without asking ([`allow_rule`]); only well-formed
-/// ones ([`crate::approval::command::valid_rule`]) count, whatever the file says.
-pub fn allowed_rules(company: &Path, id: &str) -> Vec<String> {
-    read_all_rules()
-        .get(&rules_key(company, id))
-        .and_then(|list| list.as_array())
-        .map(|list| list.iter().filter_map(|rule| rule.as_str()).filter(|rule| crate::approval::command::valid_rule(rule)).map(str::to_string).collect())
-        .unwrap_or_default()
-}
-
-fn write_rules(company: &Path, id: &str, rules: &[String]) -> Result<(), String> {
-    let file = crate::git::state_file(RULES_FILE).ok_or("No folder for Loomfox's own settings: set HOME.")?;
-    let mut all = read_all_rules();
-    if rules.is_empty() {
-        all.remove(&rules_key(company, id));
-    } else {
-        all.insert(rules_key(company, id), json!(rules));
-    }
-    if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
-    }
-    let text = serde_json::to_string_pretty(&serde_json::Value::Object(all)).map_err(|error| error.to_string())?;
-    crate::write_atomic(&file, format!("{text}\n").as_bytes()).map_err(|error| format!("{}: {error}", file.display()))
-}
-
-/// Adds `rule` to bot `id`'s allow list: what you chose with "Always allow".
-pub fn allow_rule(company: &Path, id: &str, rule: &str) -> Result<(), String> {
-    if !crate::approval::command::valid_rule(rule) {
-        return Err(format!("{rule} isn't a rule Loomfox can allow always."));
-    }
-    let mut rules = allowed_rules(company, id);
-    if !rules.iter().any(|have| have == rule) {
-        rules.push(rule.to_string());
-    }
-    write_rules(company, id, &rules)
-}
-
-/// Takes `rule` off bot `id`'s allow list: it asks again.
-pub fn remove_rule(company: &Path, id: &str, rule: &str) -> Result<(), String> {
-    let mut rules = allowed_rules(company, id);
-    rules.retain(|have| have != rule);
-    write_rules(company, id, &rules)
-}
-
 /// Reads worker `id`'s settings.
 pub fn settings(company: &Path, id: &str) -> Result<Settings, String> {
     let dir = fox_dir(company, id)?;
@@ -528,26 +466,6 @@ pub fn carried(home: &Path) -> Carried {
         settings.insert("autoMode".into(), auto.clone());
     }
     Carried { settings: serde_json::Value::Object(settings), mode, unreadable: false }
-}
-
-/// `settings` with `rules` added to its `permissions.allow`, unless its `deny` names them.
-fn with_bot_rules(mut settings: serde_json::Value, rules: &[String]) -> serde_json::Value {
-    if rules.is_empty() || !settings.is_object() {
-        return settings;
-    }
-    let permissions = settings.as_object_mut().map(|map| map.entry("permissions").or_insert_with(|| json!({})));
-    let Some(permissions) = permissions.and_then(|value| value.as_object_mut()) else { return settings };
-    let deny: Vec<serde_json::Value> = permissions.get("deny").and_then(|list| list.as_array()).cloned().unwrap_or_default();
-    let allow = permissions.entry("allow").or_insert_with(|| json!([]));
-    if let Some(list) = allow.as_array_mut() {
-        for rule in rules {
-            let rule = json!(rule);
-            if !list.contains(&rule) && !deny.contains(&rule) {
-                list.push(rule);
-            }
-        }
-    }
-    settings
 }
 
 /// The model its sessions start with (empty: the agent's default).
@@ -1015,16 +933,8 @@ pub fn session_args(
             unreadable: false,
         });
         args.extend(["--permission-mode".to_string(), carried.mode]);
-        // The bot's own "Always allow" rules join yours; a deny of yours still wins.
-        let settings = with_bot_rules(carried.settings, &allowed_rules(company, id));
         // The host merges Loomfox's hooks into this one --settings (deny wins).
-        args.extend(["--settings".to_string(), settings.to_string()]);
-    } else if caps.clean_settings {
-        // Your own setup loads as it is; the bot's rules come on top.
-        let rules = allowed_rules(company, id);
-        if !rules.is_empty() {
-            args.extend(["--settings".to_string(), with_bot_rules(json!({}), &rules).to_string()]);
-        }
+        args.extend(["--settings".to_string(), carried.settings.to_string()]);
     }
     // An agent that loads the skills as a plugin (below) needs no index in its prompt.
     let index = if caps.skills_plugin { String::new() } else { crate::session_skills::index(&skills) };
