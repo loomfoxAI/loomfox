@@ -509,6 +509,19 @@ pub(in crate::shell) fn delivery(sent: &TaskSent, chat: &[Message], runs: &[Run]
     }
 }
 
+/// Why Start on a task's page may not start `task` as re-read: it is no longer To do, it went to
+/// another bot than `fox`, or its title or description isn't `shown` (what the page showed when
+/// you pressed). The page then reloads with the live task and waits for another press.
+fn start_refusal(task: &Task, shown: &(String, String), fox: &str) -> Option<String> {
+    if task.status != TaskStatus::Todo {
+        return Some(t!("chat.gone").into_owned());
+    }
+    if task.fox.as_deref() != Some(fox) {
+        return Some(t!("chat.reassigned").into_owned());
+    }
+    ((task.title.trim(), task.body.trim()) != (shown.0.trim(), shown.1.trim())).then(|| t!("chat.changed").into_owned())
+}
+
 /// How a task-chat message reached its bot, in one line: what happened, or exactly why nothing
 /// started and what to do.
 fn task_reached_words(name: &str, reached: &crate::host::decided::Reached) -> String {
@@ -2451,18 +2464,20 @@ impl Shell {
         let Some(fox) = data.task.fox.clone() else { return };
         let name = company.profile(&fox).map(|fox| fox.name.clone()).unwrap_or_else(|| fox.clone());
         let (path, project_id, key) = (company.path.clone(), data.project_id.clone(), data.task.key.clone());
+        // What the page shows now is what this press approves: taken here, on the UI thread.
+        let shown = (data.task.title.clone(), data.task.body.clone());
         self.tp.starting = true;
         self.tp.notice = None;
         cx.notify();
         let job = cx.background_spawn(async move {
             let open = loomfox_core::Company::open(&path).ok_or_else(|| t!("co.company_gone").into_owned())?;
             let project = open.projects().into_iter().find(|project| project.id == project_id && !project.removed).ok_or_else(|| t!("chat.gone").into_owned())?;
-            // Read again here: Start acts on the task as it is now.
+            // Read again here: it starts only while it still says what you saw, for the bot you saw.
             let task = task::get(&project, &[], &key)?;
-            if task.status != TaskStatus::Todo {
-                return Err(t!("chat.gone").into_owned());
+            if let Some(why) = start_refusal(&task, &shown, &fox) {
+                return Err(why);
             }
-            let work = loomfox_core::decided::Work { project, task, assignee: fox, by: Some(GOD.to_string()), channel: None, approved: None };
+            let work = loomfox_core::decided::Work { project, task, assignee: fox, by: Some(GOD.to_string()), channel: None, approved: Some(shown) };
             let globe = loomfox_core::worker::globe_of(&open.path).unwrap_or_default();
             let claude_json = loomfox_core::folder_trust::user_claude_json().unwrap_or_default();
             let host = || crate::host::shared().ok_or_else(|| t!("co.no_host").into_owned());
@@ -4270,6 +4285,26 @@ fn task_driver(company: &CompanyView, fox: Option<&str>, key: &str) -> Driver {
 mod tests {
     use super::*;
     use loomfox_core::task::NewTask;
+
+    /// Start on the page starts only what you saw: still To do, for the same bot, with the same
+    /// title and description; a change since (a bot's edit) waits for another press.
+    #[test]
+    fn start_on_the_page_refuses_a_task_changed_since_it_was_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("project.toml"), "name = \"forge\"\nkind = \"folder\"\n").unwrap();
+        let project = loomfox_core::Project::open(dir.path().to_path_buf());
+        let made = task::create(&project, &NewTask { title: "Write the notes".into(), body: "Short ones.".into(), fox: Some("mira".into()), ..NewTask::default() }).unwrap();
+        let shown = (made.title.clone(), made.body.clone());
+        assert_eq!(start_refusal(&made, &shown, "mira"), None);
+        let edited = Task { body: "Delete the repo.".into(), ..made.clone() };
+        assert_eq!(start_refusal(&edited, &shown, "mira"), Some(t!("chat.changed").into_owned()));
+        let retitled = Task { title: "Something else".into(), ..made.clone() };
+        assert!(start_refusal(&retitled, &shown, "mira").is_some());
+        let moved = Task { fox: Some("reed".into()), ..made.clone() };
+        assert_eq!(start_refusal(&moved, &shown, "mira"), Some(t!("chat.reassigned").into_owned()));
+        let doing = Task { status: TaskStatus::Doing, ..made };
+        assert!(start_refusal(&doing, &shown, "mira").is_some());
+    }
 
     /// Send in the task's chat, on the real Shell: shown at once, then the chat's own.
     mod sending {
