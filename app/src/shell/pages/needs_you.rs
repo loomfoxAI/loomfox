@@ -290,8 +290,10 @@ pub(in crate::shell) fn plain_ask(company: &CompanyView, item: &Approval) -> Str
             },
             loomfox_core::approval::AccessKind::FolderTrust => t!("needs.folder_one", who = who, place = place).into_owned(),
             loomfox_core::approval::AccessKind::Command => t!("needs.ok_run", who = who, target = loomfox_core::approval::command::first_line(&ask.target)).into_owned(),
+            loomfox_core::approval::AccessKind::Git if ask.problem == "certificate" => t!("needs.git_cert", who = who, target = ask.target).into_owned(),
+            loomfox_core::approval::AccessKind::Git if ask.problem == "ssh_key" => t!("needs.git_ssh", who = who, target = ask.target).into_owned(),
             loomfox_core::approval::AccessKind::Git => t!("needs.sign_in_git", who = who).into_owned(),
-            loomfox_core::approval::AccessKind::Macos => t!("needs.ok_use", who = who, target = ask.target).into_owned(),
+            loomfox_core::approval::AccessKind::Macos => t!("needs.macos_out", who = who, folder = ask.problem, place = ask.place).into_owned(),
         };
     }
     if let Some(held) = &item.mail {
@@ -559,8 +561,9 @@ fn access_verb(ask: &loomfox_core::approval::AccessRequest) -> String {
     match ask.kind {
         AccessKind::FolderTrust => t!("needs.verb_folder").into_owned(),
         AccessKind::Command => t!("needs.verb_run", target = loomfox_core::approval::command::first_line(&ask.target)).into_owned(),
+        AccessKind::Git if ask.problem == "certificate" => t!("needs.verb_git_cert", target = ask.target).into_owned(),
         AccessKind::Git => t!("needs.verb_git").into_owned(),
-        AccessKind::Macos => t!("needs.verb_use", target = ask.target).into_owned(),
+        AccessKind::Macos => t!("needs.verb_macos", folder = ask.problem).into_owned(),
     }
 }
 
@@ -570,8 +573,9 @@ fn access_title(ask: &loomfox_core::approval::AccessRequest) -> String {
     match ask.kind {
         AccessKind::FolderTrust => t!("needs.title_folder", place = place).into_owned(),
         AccessKind::Command => t!("needs.title_run", target = loomfox_core::approval::command::first_line(&ask.target)).into_owned(),
+        AccessKind::Git if ask.problem == "certificate" => t!("needs.title_git_cert", target = ask.target).into_owned(),
         AccessKind::Git => t!("needs.title_git", target = ask.target).into_owned(),
-        AccessKind::Macos => t!("needs.title_use", target = ask.target).into_owned(),
+        AccessKind::Macos => t!("needs.title_macos", folder = ask.problem).into_owned(),
     }
 }
 

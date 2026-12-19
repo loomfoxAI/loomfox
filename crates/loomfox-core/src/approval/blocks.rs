@@ -367,6 +367,7 @@ pub fn ask_macos(company: &Path, new: &NewMacosAsk) -> Result<Approval, String> 
         post: new.post.clone(),
         thread: new.thread.clone(),
         channel: new.channel.clone(),
+        declined: false,
     };
     let file = held_file(company, item.n).ok_or("Loomfox has no state folder.")?;
     if let Err(why) = write_private(&file, &held) {
@@ -390,6 +391,10 @@ pub struct HeldRun {
     pub post: Option<String>,
     pub thread: Option<String>,
     pub channel: Option<String>,
+    /// You said Not now (or the bot was removed): it never starts, whatever the company folder
+    /// says the request's status is later.
+    #[serde(default)]
+    pub declined: bool,
 }
 
 fn held_file(company: &Path, n: u32) -> Option<PathBuf> {
@@ -401,7 +406,24 @@ fn held_file(company: &Path, n: u32) -> Option<PathBuf> {
 pub fn held_run(company: &Path, n: u32) -> Option<HeldRun> {
     let text = crate::read_regular(&held_file(company, n)?)?;
     let held: HeldRun = serde_json::from_str(&text).ok()?;
-    (held.company == canonical(company) && held.n == n).then_some(held)
+    (held.company == canonical(company) && held.n == n && !held.declined).then_some(held)
+}
+
+/// The run macOS request `n` holds never starts: kept as declined, so a status written into
+/// the company folder later can't bring it back.
+pub fn forget_held_run(company: &Path, n: u32) {
+    let Some(file) = held_file(company, n) else { return };
+    let Some(mut held) = crate::read_regular(&file).and_then(|text| serde_json::from_str::<HeldRun>(&text).ok()) else { return };
+    held.declined = true;
+    held.prompt = None;
+    if write_private(&file, &held).is_err() {
+        let _ = std::fs::remove_file(&file);
+    }
+}
+
+/// The company folder of an approval read from `approvals/` in it.
+pub(crate) fn company_of(item: &Approval) -> Option<&Path> {
+    item.file.parent()?.parent()
 }
 
 /// The held run, taken: it starts once.
@@ -591,6 +613,26 @@ mod tests {
         assert!(open_macos(&company).is_empty());
         assert_eq!(take_held_run(&company, item.n), Some(held));
         assert_eq!(take_held_run(&company, item.n), None, "a held run starts once");
+    }
+
+    #[test]
+    fn a_run_you_said_not_now_to_never_starts_again() {
+        let (_dir, company) = company();
+        let new = NewMacosAsk { fox: "theo".into(), name: "Theo".into(), path: "/Users/me/Documents/forge".into(), folder: "Documents".into(), project: "forge".into(), project_name: "forge".into(), prompt: Some("Do it".into()), ..NewMacosAsk::default() };
+        let item = ask_macos(&company, &new).unwrap();
+        assert!(held_run(&company, item.n).is_some());
+        super::super::access_not_now(&item).unwrap();
+        assert_eq!(held_run(&company, item.n), None);
+        // The company folder says it waits again: the hold stays declined.
+        let file = std::fs::read_to_string(&item.file).unwrap().replace("declined", "pending");
+        std::fs::write(&item.file, file).unwrap();
+        assert_eq!(held_run(&company, item.n), None);
+        assert_eq!(take_held_run(&company, item.n), None);
+        // The bot removed: its hold goes the same way.
+        let other = ask_macos(&company, &NewMacosAsk { project: "shop".into(), ..new }).unwrap();
+        assert!(held_run(&company, other.n).is_some());
+        super::super::drop_access_requests(&company, "theo");
+        assert_eq!(held_run(&company, other.n), None);
     }
 
     #[test]
