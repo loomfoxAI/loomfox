@@ -35,8 +35,6 @@ pub(in crate::shell) enum SettingsSection {
     Setup,
     /// A project, by its index in the company.
     Project(usize),
-    /// Hire a worker.
-    Hire,
     You,
     /// The company itself: its name.
     Company,
@@ -80,7 +78,6 @@ impl Shell {
         self.ws.page = match section {
             SettingsSection::General
             | SettingsSection::Globes
-            | SettingsSection::Hire
             | SettingsSection::You
             | SettingsSection::Company
             | SettingsSection::Connectors
@@ -90,12 +87,6 @@ impl Shell {
             | SettingsSection::Access => Some(section),
             _ => None,
         };
-        // Leaving the Hire page drops a draft still being written.
-        if section != SettingsSection::Hire {
-            self.new_fox.open = false;
-            self.hire.run += 1;
-            self.hire.busy = None;
-        }
         self.ws.error = None;
         self.ws.notice = None;
         self.agent_settings.open = true;
@@ -145,7 +136,6 @@ impl Shell {
             },
             SettingsSection::General
             | SettingsSection::Agents
-            | SettingsSection::Hire
             | SettingsSection::Connectors
             | SettingsSection::Library
             | SettingsSection::Notifications => {},
@@ -235,9 +225,6 @@ impl Shell {
     /// Back to the app from Settings.
     pub(in crate::shell) fn close_settings(&mut self, cx: &mut Context<Self>) {
         self.ws.page = None;
-        self.new_fox.open = false;
-        self.hire.run += 1;
-        self.hire.busy = None;
         self.agent_settings.open = false;
         self.projects.settings_project = None;
         self.refocus = true;
@@ -277,7 +264,6 @@ impl Shell {
             ),
             SettingsSection::Project(ix) => self.project_page(ix, theme, cx),
             // Hire is its two steps, a dialog over this page ([`Shell::hire_onboard`]).
-            SettingsSection::Hire => div().into_any_element(),
             SettingsSection::You => self.page_frame("You", None, self.you_page(theme, cx), theme),
             SettingsSection::Company => self.page_frame(
                 "Company",
@@ -349,9 +335,6 @@ impl Shell {
                                 div()
                                     .w_full()
                                     .max_w(px(if section == SettingsSection::Globes { 960.0 } else { 720.0 }))
-                                    // Hire's column sits in the middle, over its footer's row,
-                                    // rather than leaving a dead column on its right.
-                                    .when(section == SettingsSection::Hire, |this| this.mx_auto())
                                     .px_8()
                                     .py_6()
                                     .child(page),
@@ -590,7 +573,6 @@ impl Shell {
                         .text_color(brand::apricot())
                         .cursor_pointer()
                         .hover(|style| style.bg(brand::panel_raised()))
-                        .when(section == SettingsSection::Hire, |this| this.bg(brand::panel_raised()))
                         .child("+ Hire a bot")
                         .on_click(cx.listener(|this, _, window, cx| this.open_hire(None, window, cx))),
                 ));
