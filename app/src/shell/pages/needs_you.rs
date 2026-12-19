@@ -432,6 +432,8 @@ fn approval_row(company: &CompanyView, item: &Approval, parts: NeedParts, now: u
         (btn(t!("needs.read_first"), Act::Do(NeedAction::ReadFirst(item.n))), Some(btn(t!("needs.deny"), Act::Decide(item.n, Status::Declined))))
     } else if command {
         (btn(t!("needs.allow_once"), Act::Decide(item.n, Status::Approved)), Some(btn(t!("needs.deny"), Act::Decide(item.n, Status::Declined))))
+    } else if crate::shell::pages::access_blockers::blocker_ask(item).is_some() {
+        (btn(t!("needs.fix"), Act::Do(NeedAction::ReadFirst(item.n))), Some(btn(t!("needs.not_now"), Act::Decide(item.n, Status::Declined))))
     } else if item.kind == Kind::Access {
         (btn(t!("needs.allow"), Act::Decide(item.n, Status::Approved)), Some(btn(t!("needs.not_now"), Act::Decide(item.n, Status::Declined))))
     } else {

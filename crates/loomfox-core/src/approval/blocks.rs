@@ -247,6 +247,33 @@ pub fn note_git(project: &crate::Project, repo: &std::path::Path, op: &str, resu
     }
 }
 
+/// How long a Retry waits on the remote.
+const RETRY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// The project folder a git request is about, and its repository.
+pub fn git_place(company: &Path, item: &Approval) -> Result<(crate::Project, std::path::PathBuf), String> {
+    let ask = item.access.as_ref().filter(|ask| ask.kind == AccessKind::Git).ok_or("That item isn't a git request.")?;
+    let id = ask.project.as_deref().ok_or("That git request names no project.")?;
+    let view = crate::Company::open(company).ok_or("The company's folder is gone.")?;
+    let project = view.projects().into_iter().find(|project| project.id == id && !project.removed).ok_or("That project is gone.")?;
+    let repo = project.repo().ok_or_else(|| format!("{} has no repository.", project.name))?;
+    Ok((project, repo))
+}
+
+/// Retry on a git request: fetches the project's default branch again. Ok once it works (the
+/// request closes); else why, in the request's own words, never git's.
+pub fn retry_git(company: &Path, item: &Approval) -> Result<(), String> {
+    let (project, repo) = git_place(company, item)?;
+    let base = crate::git::default_base(&repo).unwrap_or_else(|| "origin/main".into());
+    let branch = base.strip_prefix("origin/").unwrap_or(&base).to_string();
+    let fetched = crate::git::fetch_branch(&repo, &branch, RETRY_TIMEOUT);
+    note_git(&project, &repo, "fetch", &fetched, item.task.as_deref());
+    fetched.map_err(|said| match crate::blockers::git_problem(&said) {
+        Some(problem) => git_words(problem, item.access.as_ref().map_or("", |ask| ask.target.as_str()), &project.name).0,
+        None => format!("Git still couldn't reach origin for {}.", project.name),
+    })
+}
+
 /// Git reached the host for `project` again: its request closes.
 pub fn git_fixed(company: &Path, project: &str) -> Option<Approval> {
     let item = open_of(company, AccessKind::Git, |ask| ask.project.as_deref() == Some(project))?;

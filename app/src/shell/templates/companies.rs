@@ -341,6 +341,8 @@ impl Page {
 #[derive(Default)]
 pub(in crate::shell) struct CompaniesUi {
     pub page: Page,
+    /// A check of the macOS blocks is under way ([`Shell::watch_macos`]).
+    pub watching_macos: bool,
     /// Needs you's own state: its tab, selection and answer box.
     pub ny: crate::shell::pages::needs_you::NyUi,
     /// A live run waiting for you to confirm Stop.
@@ -1053,6 +1055,7 @@ impl Shell {
                     Kind::Browser if item.browser.as_ref().is_some_and(|step| step.action == "signin") => t!("needs.signed_in"),
                     Kind::Browser => t!("needs.allow_once"),
                     Kind::Connector => t!("needs.connect"),
+                    Kind::Access if crate::shell::pages::access_blockers::blocker_ask(item).is_some() => t!("needs.fix"),
                     Kind::Access if command_to_read(item) => t!("needs.read_first"),
                     Kind::Access if item.access.as_ref().is_some_and(|ask| ask.kind == loomfox_core::approval::AccessKind::Command) => t!("needs.allow_once"),
                     Kind::Access => t!("needs.allow"),
@@ -1140,7 +1143,7 @@ impl Shell {
         };
         // What the row and its button do.
         let (open, act): (Page, NeedAction) = match need {
-            Need::Approval(item) if command_to_read(item) => (Page::Approval(item.n), NeedAction::ReadFirst(item.n)),
+            Need::Approval(item) if command_to_read(item) || crate::shell::pages::access_blockers::blocker_ask(item).is_some() => (Page::Approval(item.n), NeedAction::ReadFirst(item.n)),
             Need::Approval(item) => (Page::Approval(item.n), NeedAction::Approve(item.n)),
             Need::Question(run) => (
                 Page::Home,
@@ -1620,6 +1623,12 @@ impl Shell {
             cx.notify();
             return false;
         };
+        // A git or macOS block has no Allow: its own buttons are on its page.
+        if status == Status::Approved && crate::shell::pages::access_blockers::blocker_ask(&snapshot).is_some() {
+            self.go(Page::Approval(n), cx);
+            self.open_approval_detail(n, cx);
+            return false;
+        }
         // Folder access: Allow grants it and wakes the bot again; Not now sets it aside.
         if snapshot.kind == Kind::Access {
             let item = snapshot;

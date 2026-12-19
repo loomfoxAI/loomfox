@@ -371,6 +371,29 @@ pub fn start(host: &Arc<Host>, company: &Company, spec: AgentSpec, start: Start)
         None if project.kind == ProjectKind::Code => project.repo().ok_or_else(|| format!("{} has no repository.", project.name))?,
         None => project.work_dir(),
     };
+    // A folder macOS keeps private (Documents, Desktop, Downloads) that Loomfox hasn't been let
+    // into: the run is held as an access request in Needs you, and starts by itself once macOS
+    // lets Loomfox in ([`retry_macos`]).
+    if company.foxes().iter().any(|fox| fox.id == worker)
+        && let Some(protected) = loomfox_core::blockers::macos_blocked(&folder)
+    {
+        let new = approval::blocks::NewMacosAsk {
+            fox: worker.to_string(),
+            name: name_of(company, worker),
+            agent: spec.name.clone(),
+            path: folder.to_string_lossy().into_owned(),
+            folder: protected.to_string(),
+            project: project.id.clone(),
+            project_name: project.name.clone(),
+            task: task.map(|task| task.key.clone()),
+            prompt: Some(prompt.clone()),
+            post: post.clone(),
+            thread: thread.clone(),
+            channel: channel.map(str::to_string),
+        };
+        approval::blocks::ask_macos(&company.path, &new)?;
+        return Err(format!("{} is waiting for macOS to let Loomfox into {}.", name_of(company, worker), protected));
+    }
     // A bot's run in a project folder its agent hasn't been told to trust is held here, before
     // anything starts: it would only stop at the agent's question. You answer in Needs you.
     let trusted = if project.id.is_empty() || !company.foxes().iter().any(|fox| fox.id == worker) {
@@ -851,18 +874,34 @@ pub fn allow_folder(
         return Ok(answer_all(|| host, globe, &company, &channel, &post, std::slice::from_ref(&ask.fox), claude_json));
     }
     // A project run held before it started: it starts now, as it would have.
+    if let Some(answered) = start_held(host, globe, &company, &ask, item.channel.as_deref(), claude_json) {
+        return Ok(answered);
+    }
+    // Nothing held to start again (a run that got to the question on its own has ended).
+    let note = match &ask.session {
+        Some(_) => format!("{name} can work there now. The run stopped at the question has ended: start it again from its task."),
+        None => format!("{name} can work there now."),
+    };
+    Ok(Answered { each: Vec::new(), notes: vec![note] })
+}
+
+/// A project run held before it started (`ask`, its access request: folder trust or a macOS
+/// block), started now as it would have been. None when nothing was held.
+fn start_held(host: Result<Arc<Host>, String>, globe: &Path, company: &Company, ask: &approval::AccessRequest, channel: Option<&str>, claude_json: &Path) -> Option<Answered> {
+    let name = name_of(company, &ask.fox);
     let held = ask.project.as_ref().zip(ask.prompt.as_ref()).and_then(|(id, prompt)| {
         let project = company.projects().into_iter().find(|project| project.id == *id && !project.removed)?;
         Some((project, prompt))
     });
-    if let Some((project, prompt)) = held {
+    let (project, prompt) = held?;
+    {
         let started = (|| {
             // The agent it was held with ("Codex"), else the bot's own.
             let file = AgentsFile::load(&AgentsFile::path(globe)).unwrap_or_default();
             let named = catalog::agents(&file).into_iter().find(|spec| spec.name == ask.agent);
             let spec = match named {
                 Some(spec) => spec,
-                None => agent_of(globe, &company, &ask.fox).map_err(|why| Refusal { name: name.clone(), why }.line())?,
+                None => agent_of(globe, company, &ask.fox).map_err(|why| Refusal { name: name.clone(), why }.line())?,
             };
             let task = match &ask.task {
                 Some(key) => {
@@ -872,30 +911,39 @@ pub fn allow_folder(
                 None => None,
             };
             let host = host.clone()?;
-            start(&host, &company, spec, Start {
+            start(&host, company, spec, Start {
                 project: &project,
                 worker: &ask.fox,
                 prompt: prompt.clone(),
                 task: task.as_ref(),
                 by: Some(loomfox_core::fox::GOD.to_string()),
                 goal: task.as_ref().and_then(|task| task.goal),
-                channel: item.channel.as_deref(),
+                channel,
                 thread: ask.thread.clone(),
                 post: None,
                 claude_json,
             })
         })();
-        return Ok(match started {
+        Some(match started {
             Ok(n) => Answered { each: vec![(ask.fox.clone(), Woken::Started(n))], notes: Vec::new() },
             Err(why) => Answered { each: vec![(ask.fox.clone(), Woken::Waiting(why.clone()))], notes: vec![why] },
-        });
+        })
     }
-    // Nothing held to start again (a run that got to the question on its own has ended).
-    let note = match &ask.session {
-        Some(_) => format!("{name} can work there now. The run stopped at the question has ended: start it again from its task."),
-        None => format!("{name} can work there now."),
-    };
-    Ok(Answered { each: Vec::new(), notes: vec![note] })
+}
+
+/// macOS lets Loomfox into the folder of `item` (a macOS access request) now: it closes, and the
+/// run it held starts again, once. Still blocked: an error, and it waits on.
+pub fn retry_macos(host: impl FnOnce() -> Result<Arc<Host>, String>, globe: &Path, company: &Company, item: &approval::Approval, claude_json: &Path) -> Result<Answered, String> {
+    let ask = item.access.clone().filter(|ask| ask.kind == approval::AccessKind::Macos).ok_or("That item isn't a macOS block.")?;
+    if loomfox_core::blockers::macos_blocked(Path::new(&ask.target)).is_some() {
+        return Err(format!("macOS still keeps Loomfox out of {}.", ask.target));
+    }
+    if !approval::blocks::macos_granted(item)? {
+        return Ok(Answered { each: Vec::new(), notes: Vec::new() });
+    }
+    let name = name_of(company, &ask.fox);
+    Ok(start_held(host(), globe, company, &ask, item.channel.as_deref(), claude_json)
+        .unwrap_or_else(|| Answered { each: Vec::new(), notes: vec![format!("{name} can work there now.")] }))
 }
 
 /// Who an Allow on a folder request lets work where, from narrowest to widest: the bots with

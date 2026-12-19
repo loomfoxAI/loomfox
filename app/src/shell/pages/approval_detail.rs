@@ -582,7 +582,16 @@ impl Shell {
         let open = item.waiting(loomfox_core::time::now_secs()) || item.status == Status::Snoozed;
         // Folder access: Enter (or ⌘↵) is Allow, also once set aside with Not now.
         let command = command_ask(&item).is_some();
-        let folder_open = item.kind == Kind::Access && item.status != Status::Approved && !command;
+        // A git or macOS block: ⌘↵ (or ↵ outside the note) is its first button.
+        let blocker = crate::shell::pages::access_blockers::blocker_ask(&item).filter(|_| item.status == Status::Pending).map(|ask| ask.kind);
+        if keys.key == "enter" && !composing && (keys.modifiers.platform || !self.note_focused(window, cx)) {
+            match blocker {
+                Some(loomfox_core::approval::AccessKind::Git) => return self.retry_git_here(n, false, cx),
+                Some(_) => return self.open_macos_settings(cx),
+                None => {},
+            }
+        }
+        let folder_open = item.kind == Kind::Access && item.status != Status::Approved && !command && blocker.is_none();
         let command_open = command && item.waiting(loomfox_core::time::now_secs());
         match keys.key.as_str() {
             // A command: ⌘↵ (or ↵ outside the note) is Allow once; D is Deny.
@@ -1358,6 +1367,8 @@ impl Shell {
                         .trailing(Kbd::new("esc"))
                         .on_click(cx.listener(|this, _, window, cx| this.close_detail_changes(window, cx))),
                 ))
+        } else if let Some(ask) = crate::shell::pages::access_blockers::blocker_ask(item).filter(|_| item.status == Status::Pending) {
+            self.blocker_buttons(item, ask, theme, cx)
         } else if let Some(ask) = command_ask(item) {
             let checked = Some(&ask.hash).filter(|hash| !hash.is_empty());
             div()
