@@ -51,18 +51,10 @@ fn guide() -> Hsla {
 
 /// How long a chevron takes to turn, on `cubic-bezier(0.4, 0, 0.2, 1)`.
 const TURN: Duration = Duration::from_millis(150);
-/// Your message rises this far while it fades in, over [`RISE`].
-const RISE_BY: f32 = 10.0;
-const RISE: Duration = Duration::from_millis(260);
-
-/// A list's messages drawn so far, and when the new ones began rising.
-type Risen = (Vec<String>, HashMap<String, Instant>);
 
 thread_local! {
     /// When each chevron was last turned, while its turn plays.
     static TURNED: RefCell<HashMap<String, Instant>> = RefCell::default();
-    /// Each list's messages drawn so far, and when the new ones began rising (see [`rising`]).
-    static RISEN: RefCell<HashMap<String, Risen>> = RefCell::default();
 }
 
 /// A trace line's words: the bold part, a command or path in mono after it, then the dim part.
@@ -166,6 +158,11 @@ fn relative_width(share: f32) -> gpui::DefiniteLength {
 
 /// The line under your message: a mark, then words, in its tone's colour.
 pub(in crate::shell) fn delivery_line(mark: AnyElement, words: String, color: Hsla) -> AnyElement {
+    delivery_line_of(mark, words, color)
+}
+
+/// [`delivery_line`] with words drawn their own way (a live line's shimmer).
+pub(in crate::shell) fn delivery_line_of(mark: AnyElement, words: impl IntoElement, color: Hsla) -> AnyElement {
     div()
         .flex()
         .items_center()
@@ -207,48 +204,6 @@ pub(in crate::shell) fn message_head_by(face: AnyElement, name: AnyElement, role
 /// A paragraph of a bot's answer: 14 on a 22.75 line.
 pub(in crate::shell) fn answer(body: AnyElement) -> AnyElement {
     div().w_full().min_w_0().max_w(px(640.0)).text_size(px(14.0)).line_height(px(22.75)).text_color(ink()).child(body).into_any_element()
-}
-
-/// Which of `keys` (a list's messages, as drawn this frame) rise in now, and since when: one
-/// that was not there last time starts rising, and keeps rising for [`RISE`]. The first draw of
-/// a list rises nothing.
-pub(in crate::shell) fn rising(list: &str, keys: &[String]) -> HashMap<String, Instant> {
-    RISEN.with(|risen| {
-        let mut risen = risen.borrow_mut();
-        let Some(seen) = risen.get_mut(list) else {
-            risen.insert(list.to_string(), (keys.to_vec(), HashMap::new()));
-            return HashMap::new();
-        };
-        let (known, started) = seen;
-        for key in keys {
-            if !known.contains(key) {
-                known.push(key.clone());
-                started.insert(key.clone(), Instant::now());
-            }
-        }
-        started.retain(|_, at| at.elapsed() < RISE);
-        started.clone()
-    })
-}
-
-/// Rises `element` 10px while it fades in over 260ms from `since` (see [`rising`]); under Reduce
-/// Motion it only fades, briefly.
-pub(in crate::shell) fn rise_in(key: &str, since: Option<Instant>, element: AnyElement, cx: &App) -> AnyElement {
-    let Some(since) = since else { return element };
-    let reduced = motion::reduced(cx);
-    let length = if reduced { motion::REDUCED } else { RISE };
-    if since.elapsed() >= length {
-        return element;
-    }
-    div()
-        .relative()
-        .child(element)
-        .with_animation(
-            SharedString::from(format!("rise-{key}-{since:?}")),
-            Animation::new(length).with_easing(|t| cubic_bezier(0.16, 1.0, 0.3, 1.0, t)),
-            move |this, t| this.top(px(motion::slide(RISE_BY, t, reduced))).opacity(t),
-        )
-        .into_any_element()
 }
 
 /// A 28px round ghost button with a 16px icon (wrap it in [`tip`] for its tooltip).
@@ -430,8 +385,7 @@ impl Shell {
                         .text_size(px(13.0))
                         .font_weight(FontWeight::MEDIUM)
                         .font_features(crate::tokens::fonts::numeric())
-                        .text_color(brand::working())
-                        .child(format!("Working {}", super::model::elapsed(secs))),
+                        .child(crate::shell::molecules::chat::live_words(key, format!("Working {}", super::model::elapsed(secs)), brand::working(), false, cx)),
                 )
                 .children(step.map(|step| div().min_w_0().truncate().text_size(px(13.0)).text_color(dim()).font_features(crate::tokens::fonts::numeric()).child(format!("· {step}"))))
                 .child(div().flex_1())

@@ -1,6 +1,7 @@
 //! Atoms: Loomfox's own smallest pieces beside hyuskui's in `ui/` (status lights, illustrations,
 //! agent logos).
 
+pub(crate) mod arrive;
 pub(crate) mod changes;
 pub(crate) mod glyphs;
 pub(super) mod illustrations;

@@ -117,38 +117,107 @@ pub(in crate::shell) fn waking_words(state: &Waking, place: &str) -> String {
     }
 }
 
-/// Three dots that brighten in turn (still under Reduce Motion): something is on its way.
-pub(in crate::shell) fn dots(key: &str, theme: &Theme, cx: &App) -> AnyElement {
-    let reduced = motion::reduced(cx);
-    let color = theme.muted_foreground;
-    div()
-        .flex_none()
-        .flex()
-        .items_center()
-        .gap(px(3.0))
-        .children((0..3).map(|n| {
-            let dot = div().size(px(5.0)).rounded_full().bg(color);
-            if reduced {
-                return dot.opacity(0.6).into_any_element();
-            }
-            dot.with_animation(
-                SharedString::from(format!("dots-{key}-{n}")),
-                Animation::new(std::time::Duration::from_millis(1200)).repeat(),
-                move |dot, t| {
-                    // Each dot a little later than the one before, bright at 40% of its turn.
-                    let t = (t - n as f32 * 0.125).rem_euclid(1.0);
-                    let lit = if t < 0.4 { t / 0.4 } else if t < 0.8 { 1.0 - (t - 0.4) / 0.4 } else { 0.0 };
-                    dot.opacity(0.25 + 0.75 * lit)
-                },
-            )
-            .into_any_element()
-        }))
-        .into_any_element()
+/// One loop of a live line: its dots go round twice and the light crosses its words once.
+const LIVE_LOOP: std::time::Duration = std::time::Duration::from_millis(2000);
+/// Under Reduce Motion a live line breathes, this slowly, instead.
+const BREATH: std::time::Duration = std::time::Duration::from_millis(2400);
+
+/// The animation id of live line `key`: the key alone, so the elapsed time ticking, the words
+/// changing ("Thinking" to "Working") and every redraw keep the one loop going.
+pub(in crate::shell) fn live_id(key: &str) -> SharedString {
+    SharedString::from(format!("live-{key}"))
 }
 
-/// The spinner of the Working state, for a live line.
+/// Dot `n` of three, `t` into a loop: its opacity and how far it lifts (px). Each bumps up in
+/// turn and rests between, never out of sight.
+fn wave(n: usize, t: f32) -> (f32, f32) {
+    let phase = (t * 2.0 - n as f32 * 0.14).rem_euclid(1.0);
+    let lit = if phase < 0.6 { (std::f32::consts::PI * phase / 0.6).sin().powi(2) } else { 0.0 };
+    (0.3 + 0.65 * lit, 2.0 * lit)
+}
+
+/// How lit the character at `at` (0 first, 1 last) is, `t` into a loop: a soft band of light
+/// crosses the words from left to right, from just off one end to just off the other.
+fn sweep(at: f32, t: f32) -> f32 {
+    const BAND: f32 = 0.28;
+    let middle = -BAND + t * (1.0 + 2.0 * BAND);
+    let near = 1.0 - ((at - middle).abs() / BAND).min(1.0);
+    near * near * (3.0 - 2.0 * near)
+}
+
+/// A live line's opacity under Reduce Motion, `t` into a breath: slow, and never out.
+fn breath(t: f32) -> f32 {
+    0.55 + 0.45 * (0.5 - 0.5 * (std::f32::consts::TAU * t).cos())
+}
+
+/// `base` lit up by `lit` (0 → 1) toward white: the shimmer's light on the words.
+fn lighten(base: Hsla, lit: f32) -> Hsla {
+    let top = (base.l + 0.32).min(0.97);
+    Hsla { l: base.l + (top - base.l) * lit, s: base.s * (1.0 - 0.3 * lit), ..base }
+}
+
+/// `words` in `base` with the light `t` into its sweep (see [`sweep`]).
+fn swept(words: &str, base: Hsla, t: f32) -> gpui::StyledText {
+    let count = words.chars().count().max(1) as f32;
+    let runs: Vec<(std::ops::Range<usize>, gpui::HighlightStyle)> = words
+        .char_indices()
+        .enumerate()
+        .map(|(n, (at, ch))| {
+            let lit = sweep((n as f32 + 0.5) / count, t);
+            (at..at + ch.len_utf8(), gpui::HighlightStyle { color: Some(lighten(base, lit)), ..Default::default() })
+        })
+        .collect();
+    gpui::StyledText::new(SharedString::from(words.to_string())).with_highlights(runs)
+}
+
+/// What a bot is doing as it works on its answer ("Thinking · 12s", "Drafting · 8s", "Working
+/// for 2m"), in `base`, with a light that crosses the words, and before them, with `dots`,
+/// three dots that rise in a wave. One loop under [`live_id`]`(key)` that nothing restarts;
+/// under Reduce Motion the line breathes slowly instead.
+pub(in crate::shell) fn live_words(key: &str, words: String, base: Hsla, dots: bool, cx: &App) -> AnyElement {
+    let dot_color = lighten(base, 1.0);
+    let row = div().flex().items_center().gap_2().min_w_0();
+    if motion::reduced(cx) {
+        return row
+            .with_animation(live_id(key), Animation::new(crate::shell::atoms::changes::paced(BREATH)).repeat(), move |row, t| {
+                row.opacity(breath(t))
+                    .when(dots, |row| row.child(dot_row(|_| (0.7, 0.0), dot_color)))
+                    .child(div().min_w_0().truncate().text_color(base).child(words.clone()))
+            })
+            .into_any_element();
+    }
+    row.with_animation(live_id(key), Animation::new(crate::shell::atoms::changes::paced(LIVE_LOOP)).repeat(), move |row, t| {
+        row.when(dots, |row| row.child(dot_row(|n| wave(n, t), dot_color))).child(div().min_w_0().truncate().child(swept(&words, base, t)))
+    })
+    .into_any_element()
+}
+
+/// Three 5px dots, each at `at(n)`'s opacity and lift.
+fn dot_row(at: impl Fn(usize) -> (f32, f32), color: Hsla) -> Div {
+    div().flex_none().flex().items_center().gap(px(3.0)).h(px(12.0)).children((0..3).map(|n| {
+        let (opacity, lift) = at(n);
+        div().relative().top(px(-lift)).size(px(5.0)).rounded_full().bg(color).opacity(opacity)
+    }))
+}
+
+/// [`live_words`] in the muted ink, after its dots: the line of a bot that thinks.
+pub(in crate::shell) fn live_line(key: &str, words: String, theme: &Theme, cx: &App) -> AnyElement {
+    live_words(key, words, theme.muted_foreground, true, cx)
+}
+
+/// The spinner of the Working state, for a live line. Under Reduce Motion, where the ring holds
+/// still, it breathes instead, so a live line is never frozen.
 pub(in crate::shell) fn spin(id: impl Into<SharedString>, theme: &Theme, cx: &App) -> AnyElement {
-    crate::shell::glyph_mark(Glyph::Working, 10.0, id, theme, cx)
+    let id: SharedString = id.into();
+    let ring = crate::shell::glyph_mark(Glyph::Working, 10.0, id.clone(), theme, cx);
+    if !motion::reduced(cx) {
+        return ring;
+    }
+    div()
+        .flex_none()
+        .child(ring)
+        .with_animation(live_id(&format!("{id}-breath")), Animation::new(crate::shell::atoms::changes::paced(BREATH)).repeat(), |ring, t| ring.opacity(breath(t)))
+        .into_any_element()
 }
 
 /// A bot's row with no post yet: its face, its name and the AI tag, and `line` under them.
@@ -231,5 +300,48 @@ mod tests {
         assert_eq!(waking_words(&Waking::Starting, "#shop-launch"), "Starting up · reading #shop-launch");
         assert_eq!(waking_words(&Waking::Thinking(12), "#x"), "Thinking · 12s");
         assert_eq!(waking_words(&Waking::Working(120, "x".into()), "#x"), "Working for 2m");
+    }
+
+    #[test]
+    fn the_live_lines_id_is_its_key_alone() {
+        // The elapsed time and the words are not in it: a tick never restarts the loop.
+        assert_eq!(live_id("dm-busy-mira"), live_id("dm-busy-mira"));
+        assert_eq!(live_id("dm-busy-mira").as_ref(), "live-dm-busy-mira");
+        let thinking = waking_words(&Waking::Thinking(12), "#x");
+        let later = waking_words(&Waking::Thinking(13), "#x");
+        assert_ne!(thinking, later);
+        assert!(!live_id("dm-busy-mira").contains("12") && !live_id("dm-busy-mira").contains("13"));
+    }
+
+    #[test]
+    fn the_dot_wave_stays_in_sight_and_moves() {
+        let samples: Vec<(f32, f32)> = (0..=100).map(|i| wave(0, i as f32 / 100.0)).collect();
+        assert!(samples.iter().all(|(opacity, _)| *opacity >= 0.3 - 1e-6 && *opacity <= 0.95 + 1e-6));
+        let (low, high) = samples.iter().fold((1.0f32, 0.0f32), |(low, high), (opacity, _)| (low.min(*opacity), high.max(*opacity)));
+        assert!(high - low > 0.6, "a swing you can see: {low}..{high}");
+        assert!(samples.iter().any(|(_, lift)| *lift > 1.5));
+        // The dots go in turn, and the loop joins up with itself.
+        assert!(wave(0, 0.15).0 > wave(2, 0.15).0);
+        assert!((wave(1, 0.0).0 - wave(1, 1.0).0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn the_light_crosses_the_words_once_a_loop() {
+        // Off the words at both ends of the loop, so it joins up without a jump.
+        assert!(sweep(0.0, 0.0) < 0.05 && sweep(1.0, 1.0) < 0.05);
+        assert!(sweep(0.0, 0.2) > 0.5);
+        assert!(sweep(1.0, 0.8) > 0.5);
+        assert!(sweep(0.5, 0.5) > 0.99);
+        // The words stay readable: the light only brightens them.
+        let base = Hsla { h: 0.0, s: 0.0, l: 0.6, a: 1.0 };
+        assert!(lighten(base, 0.0) == base && lighten(base, 1.0).l > base.l + 0.25);
+    }
+
+    #[test]
+    fn under_reduce_motion_the_line_breathes_and_never_goes_out() {
+        let samples: Vec<f32> = (0..=40).map(|i| breath(i as f32 / 40.0)).collect();
+        assert!(samples.iter().all(|opacity| *opacity >= 0.55 - 1e-6));
+        let (low, high) = samples.iter().fold((1.0f32, 0.0f32), |(low, high), opacity| (low.min(*opacity), high.max(*opacity)));
+        assert!(high - low > 0.4, "never frozen: {low}..{high}");
     }
 }
