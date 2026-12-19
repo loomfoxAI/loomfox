@@ -341,6 +341,8 @@ impl Page {
 #[derive(Default)]
 pub(in crate::shell) struct CompaniesUi {
     pub page: Page,
+    /// Settings › Access's checkup, as last read.
+    pub checkup: crate::shell::pages::access_checkup::CheckupRead,
     /// A check of the macOS blocks is under way ([`Shell::watch_macos`]).
     pub watching_macos: bool,
     /// Waiting macOS requests (company, number) whose folder Loomfox can read now.

@@ -1926,6 +1926,14 @@ impl Shell {
         self.open_settings_section(crate::shell::pages::settings_page::SettingsSection::General, window, cx);
     }
 
+    /// Settings › Access (`LOOMFOX_SCREENSHOT_SETUP=access`) or Notifications (`notifications`).
+    pub fn show_settings_named(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::shell::pages::settings_page::SettingsSection;
+        let section = if name == "notifications" { SettingsSection::Notifications } else { SettingsSection::Access };
+        self.open_agent_settings(cx);
+        self.open_settings_section(section, window, cx);
+    }
+
     /// Settings › Setup.
     pub fn show_setup_settings(&mut self, cx: &mut Context<Self>) {
         self.open_agent_settings(cx);

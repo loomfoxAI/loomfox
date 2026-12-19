@@ -987,6 +987,11 @@ mod screenshot {
                 Some("general") => {
                     let _ = window.update(cx, |shell, window, cx| shell.show_general_settings(window, cx));
                 },
+                Some(name @ ("access" | "notifications")) => {
+                    let _ = window.update(cx, |shell, window, cx| shell.show_settings_named(name, window, cx));
+                    // The checkup reads off the UI thread first.
+                    cx.background_executor().timer(Duration::from_millis(800)).await;
+                },
                 Some(step) if step.parse::<usize>().is_ok() => {
                     let step = step.parse().unwrap_or(0);
                     let _ = window.update(cx, |shell, window, cx| shell.show_setup(step, window, cx));
