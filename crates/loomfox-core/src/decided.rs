@@ -16,7 +16,7 @@ use crate::fox::GOD;
 use crate::mail::{self, Mailbox};
 use crate::orchestrate::{self, Live, Message, Sender, Sent};
 use crate::platform::RealPath;
-use crate::task::{self, NewTask, Task};
+use crate::task::{self, NewTask, Task, TaskStatus};
 use crate::{Company, Project};
 
 /// The title a kickoff gives a step: "Start: {task}".
@@ -69,8 +69,10 @@ pub struct Wake {
     pub prompt: String,
     pub channel: Option<String>,
     pub goal: Option<u32>,
-    /// The task it is woken about, started (the run works in its folder and is one of its
-    /// sessions). Waking never moves the task.
+    /// The task it is woken about (the run works in its folder and is one of its sessions).
+    /// Started, or To do: only your message in a To do task's chat wakes it about one, and the
+    /// task is started (Doing, its folder made) once the bot may run, so the turn is the task's
+    /// run. Waking never moves a task otherwise.
     pub task: Option<Task>,
     /// The agent conversation to go on with (its resume flag), when the bot's last session on the
     /// task has ended: it picks up where it stopped instead of starting cold.
@@ -399,7 +401,9 @@ fn message_in_task(company: &Company, project: &Project, task: &Task, text: &str
         prompt: format!("{body}\n\nThe same message is in your mail."),
         channel: None,
         goal: task.goal,
-        task: task.started().then(|| task.clone()),
+        // A To do task's chat runs in the task too: started when its run starts, never in the
+        // project's own folder beside it.
+        task: (task.started() || task.status == TaskStatus::Todo).then(|| task.clone()),
         resume,
     });
     Ok(out)

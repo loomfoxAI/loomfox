@@ -249,6 +249,23 @@ impl Shell {
                     .leading(icon(CHECK).size(px(14.0)))
                     .on_click(cx.listener(|this, _, _, cx| this.approve_review(cx))),
             )),
+            // To do, for a hired bot: Start, as the chat card's.
+            TaskStatus::Todo => {
+                let company = self.current_company()?;
+                let fox = self.tp.data.as_ref()?.task.fox.clone()?;
+                company.profile(&fox).filter(|fox| !fox.pending)?;
+                let starting = self.tp.starting;
+                Some(probed(
+                    "tp-start",
+                    Button::new("tp-start", t!("chat.start"))
+                        .size(ButtonSize::Sm)
+                        .rounded_full()
+                        .height(px(30.0))
+                        .padding_x(px(14.0))
+                        .disabled(starting)
+                        .on_click(cx.listener(|this, _, _, cx| this.start_shown_task(cx))),
+                ))
+            },
             TaskStatus::Done => Some(probed(
                 "tp-reopen",
                 Button::new("tp-reopen", t!("brief.reopen"))
