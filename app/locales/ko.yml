@@ -2359,6 +2359,8 @@ dm.lead_empty: "%{name}에게 무엇을 언제 하면 될지 말하세요. 필�
 dm.worker_empty: "%{name}에게 하는 일에 대해 무엇이든 물어보세요. 메시지마다 답은 하나예요. 첨부한 파일만 읽을 수 있고, 여기서는 아무것도 실행되지 않아요."
 dm.drafting: "초안 쓰는 중 · %{time}"
 dm.thinking: "생각하는 중 · %{time}"
+dm.held: "%{who}의 폴더에서 일해도 될지 확인을 기다리는 중"
+dm.held_open: "확인 필요에서 열기"
 dm.try_again: "다시 시도"
 dm.applies_next: "%{name}의 다음 차례부터 적용돼요"
 dm.answers: "%{name}이(가) 답해요"

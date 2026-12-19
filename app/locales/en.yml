@@ -2354,6 +2354,8 @@ dm.lead_empty: "Tell %{name} what should happen, and when. It asks what it needs
 dm.worker_empty: "Ask %{name} anything about their work. Each message gets one answer, it can read files you attach and nothing else: nothing runs here."
 dm.drafting: "Drafting · %{time}"
 dm.thinking: "Thinking · %{time}"
+dm.held: "Waiting for your OK to work in %{who}'s folder"
+dm.held_open: "Open in Needs you"
 dm.try_again: "Try again"
 dm.applies_next: "Applies from %{name}’s next turn"
 dm.answers: "%{name} answers"

@@ -482,6 +482,54 @@ pub fn work_prompt(company: &str, name: &str, turns: &[Turn], actions: &str) -> 
     )
 }
 
+/// What the bot's DM session, still open from an earlier message, is handed (as mail) for your
+/// newest message in `turns`: only that message, as it already has the rest, and how to reply.
+/// None when the conversation doesn't end with one of yours.
+pub fn follow_up(turns: &[Turn]) -> Option<String> {
+    let last = turns.last().filter(|turn| turn.yours())?;
+    Some(format!(
+        "The user wrote again in your direct conversation:\n\n{}\n\nWork on it with your tools as before, then send your reply to it once, the same way as before (loomfox dm reply, with the block inside that reply if you act).",
+        said(last)
+    ))
+}
+
+/// The bot's run's reply to your message, in `turns` (the conversation now) after the first
+/// `before` (as it was when you sent it): one run's earlier replies, when its session answers
+/// again, are never taken for this one.
+pub fn reply_after(turns: Vec<Turn>, before: usize) -> Option<Turn> {
+    turns.into_iter().skip(before).find(|turn| !turn.yours() && turn.run.is_some())
+}
+
+/// Whether `run` is a bot's run for your direct messages: no task, no channel, no project, and
+/// its session kept in that bot's DM folder.
+pub fn is_dm_run(company: &Path, run: &crate::dispatch::Run) -> bool {
+    let Some(fox) = run.worker.as_deref().filter(|fox| !fox.is_empty()) else { return false };
+    let sessions = dir(company, fox).join("sessions");
+    let real = |path: &Path| crate::platform::real_path(path).unwrap_or_else(|_| path.to_path_buf());
+    run.task.is_none() && run.channel.is_none() && run.project.is_empty() && run.session_file.parent().is_some_and(|parent| parent == sessions || real(parent) == real(&sessions))
+}
+
+/// The runs for your direct messages to `fox`, oldest first ([`is_dm_run`]).
+pub fn dm_runs(company: &crate::Company, fox: &str) -> Vec<crate::dispatch::Run> {
+    crate::dispatch::list(company).into_iter().filter(|run| run.worker.as_deref() == Some(fox) && is_dm_run(&company.path, run)).collect()
+}
+
+/// The request in Needs you your message to `fox` waits on: its agent asks to trust the bot's DM
+/// folder, and you haven't answered (still pending). Read from `items`, the company's approvals.
+pub fn held_by<'a>(company: &Path, fox: &str, items: impl IntoIterator<Item = &'a crate::approval::Approval>) -> Option<&'a crate::approval::Approval> {
+    let folder = dir(company, fox);
+    let key = crate::folder_trust::folder_key(&folder);
+    items.into_iter().find(|item| {
+        item.status == crate::approval::Status::Pending
+            && item.access.as_ref().is_some_and(|ask| {
+                ask.kind == crate::approval::AccessKind::FolderTrust
+                    && ask.project.is_none()
+                    && ask.waiters().iter().any(|waiter| waiter.fox == fox)
+                    && (ask.target == folder.to_string_lossy() || crate::folder_trust::folder_key(Path::new(&ask.target)) == key)
+            })
+    })
+}
+
 /// Writes down the reply bot `fox`'s run `run` sent (`loomfox dm reply`): as written, block
 /// and all, never acted on here. The app reads the block, against your message it kept.
 pub fn reply_from_run(company: &Path, fox: &str, run: u32, text: &str) -> Result<Turn, String> {
@@ -778,6 +826,24 @@ mod tests {
         assert_eq!((turn.by.as_str(), turn.text.as_str(), turn.run, turn.acted.as_ref()), ("mira", "The session cookie expires early.", Some(7), None));
         assert_eq!(turns(company, "mira").last(), Some(&turn));
         assert!(reply_from_run(company, "mira", 7, "  ").is_err());
+    }
+
+    /// A DM session answers message after message: only a reply after the one you sent counts,
+    /// never that run's reply to an earlier one. Your next message is handed over alone.
+    #[test]
+    fn a_reply_is_one_after_your_message_and_a_follow_up_is_that_message() {
+        let tmp = tempfile::tempdir().unwrap();
+        let company = tmp.path();
+        say(company, "mira", "Why does login fail?", &[]).unwrap();
+        reply_from_run(company, "mira", 7, "The cookie expires early.").unwrap();
+        say(company, "mira", "Can you fix it?", &[]).unwrap();
+        let before = turns(company, "mira").len();
+        assert_eq!(reply_after(turns(company, "mira"), before), None, "the earlier reply of run 7 isn't this one's");
+        let follow = follow_up(&turns(company, "mira")).unwrap();
+        assert!(follow.contains("Can you fix it?") && !follow.contains("Why does login fail?") && follow.contains("loomfox dm reply"), "{follow}");
+        reply_from_run(company, "mira", 7, "Fixed on a branch.").unwrap();
+        assert_eq!(reply_after(turns(company, "mira"), before).map(|turn| turn.text), Some("Fixed on a branch.".to_string()));
+        assert_eq!(follow_up(&turns(company, "mira")), None, "nothing of yours to answer");
     }
 
     #[test]
