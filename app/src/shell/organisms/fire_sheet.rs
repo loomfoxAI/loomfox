@@ -272,7 +272,8 @@ impl Shell {
     /// changes, Answer) closes it first, wherever the keys are: a chat box behind it keeps its
     /// focus and what you type next. False when no sheet is open, or its box's IME composes.
     pub(in crate::shell) fn close_sheet_on_escape(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.mode != crate::shell::COMPANIES_MODE {
+        // Hire is drawn over them and takes its own Escape.
+        if self.mode != crate::shell::COMPANIES_MODE || self.hire.onboard.step.is_some() {
             return false;
         }
         let composing = |input: &gpui::Entity<crate::ui::input::TextInput>| input.read(cx).is_composing();
