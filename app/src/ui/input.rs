@@ -65,6 +65,8 @@ pub struct TextInput {
     disabled: bool,
     invalid: bool,
     bare: bool,
+    /// Single-line text sits in the middle of the field while it fits.
+    centered: bool,
     style: InputStyle,
     font_size: Option<Pixels>,
     password: bool,
@@ -101,6 +103,7 @@ impl TextInput {
             disabled: false,
             invalid: false,
             bare: false,
+            centered: false,
             style: InputStyle::Nova,
             font_size: None,
             password: false,
@@ -208,6 +211,13 @@ impl TextInput {
     /// Drops the border, padding and focus ring so a wrapper (like `InputGroup`) can draw them.
     pub fn bare(mut self) -> Self {
         self.bare = true;
+        self
+    }
+
+    /// Centers single-line text in the field (a name under a portrait); text wider than the
+    /// field scrolls as usual.
+    pub fn centered(mut self) -> Self {
+        self.centered = true;
         self
     }
 
@@ -1366,7 +1376,12 @@ impl Element for TextElement {
                 .min((layout.width() - visible).max(px(0.)))
                 .max(px(0.));
         }
-        layout.origin = point(bounds.origin.x - layout.scroll_x, bounds.origin.y);
+        let inset = if input.centered && !input.multi_line {
+            ((bounds.size.width - CURSOR_WIDTH - layout.width()) / 2.).max(px(0.))
+        } else {
+            px(0.)
+        };
+        layout.origin = point(bounds.origin.x + inset - layout.scroll_x, bounds.origin.y);
 
         let theme = cx.theme();
         let focused = input.focus_handle.is_focused(window);
