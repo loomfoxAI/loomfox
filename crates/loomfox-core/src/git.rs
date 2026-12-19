@@ -1015,6 +1015,18 @@ pub fn current_branch(repo: &Path) -> Option<String> {
     (!branch.is_empty() && branch != "HEAD").then_some(branch)
 }
 
+/// The branch checked out at `repo`: None on a detached HEAD, an error when git couldn't say
+/// (unlike [`current_branch`], which reads both as None).
+pub fn head_branch(repo: &Path) -> Result<Option<String>, String> {
+    let (ok, stdout, stderr) = git_output(repo, &["symbolic-ref", "-q", "--short", "HEAD"])?;
+    match (ok, stdout.trim()) {
+        (true, name) if !name.is_empty() => Ok(Some(name.to_string())),
+        // `-q` on a detached HEAD: exit 1 and nothing said.
+        (false, _) if stderr.is_empty() && has_ref(repo, "HEAD") => Ok(None),
+        _ => Err(if stderr.is_empty() { "git couldn't read HEAD".into() } else { stderr }),
+    }
+}
+
 /// HEAD's short commit id, for a checkout on a detached HEAD (no branch).
 pub fn head_short(repo: &Path) -> Option<String> {
     let sha = git(repo, &["rev-parse", "--short", "HEAD"]).ok()?.trim().to_string();
@@ -1572,6 +1584,22 @@ pub fn delete_branch(repo: &Path, branch: &str) -> Result<(), String> {
 pub fn delete_merged_branch(repo: &Path, branch: &str) -> Result<(), String> {
     git(repo, &["branch", "-q", "-d", branch]).map(|_| ())
 }
+
+/// Renames local branch `from` to `to` (`git branch -m`, refused when `to` exists). A worktree
+/// that has `from` checked out follows it to `to`.
+pub fn rename_branch(repo: &Path, from: &str, to: &str) -> Result<(), String> {
+    check_plain_branch(repo, from)?;
+    check_plain_branch(repo, to)?;
+    git(repo, &["branch", "-m", "--", from, to]).map(|_| ())
+}
+
+/// Moves the linked worktree at `from` to `to` (`git worktree move`): git keeps it linked, with
+/// its index, uncommitted and untracked files.
+pub fn move_worktree(repo: &Path, from: &Path, to: &Path) -> Result<(), String> {
+    let (from, to) = (from.to_string_lossy().to_string(), to.to_string_lossy().to_string());
+    git(repo, &["worktree", "move", &from, &to]).map(|_| ())
+}
+
 
 /// One file's changes.
 #[derive(Clone, Debug, PartialEq, Eq)]

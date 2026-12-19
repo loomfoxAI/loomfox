@@ -458,8 +458,14 @@ pub fn read_session(file: &Path, project: &str) -> Option<Session> {
     for line in text.lines() {
         let Ok(value) = serde_json::from_str::<Value>(line) else { continue };
         let at = value.get("ts").and_then(Value::as_str).and_then(time::parse_rfc3339).unwrap_or(0);
-        session.last = session.last.max(at);
         let str_of = |key: &str| value.get(key).and_then(Value::as_str).map(str::to_string);
+        // Loomfox changed the task it belongs to (a task deleted, or brought back): not news from
+        // the session, so it doesn't count as its last word.
+        if value.get("event").and_then(Value::as_str) == Some("relinked") {
+            session.task = str_of("task");
+            continue;
+        }
+        session.last = session.last.max(at);
         match value.get("event").and_then(Value::as_str) {
             Some("start") => {
                 started = true;

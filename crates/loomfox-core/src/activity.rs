@@ -62,6 +62,10 @@ pub mod verb {
     pub const RETRIED: &str = "retried";
     /// You took a restore back (`task`, `detail`: the same as its `restored` line's).
     pub const UNRESTORED: &str = "unrestored";
+    /// You deleted a task: it is in the Trash (`task`, `title`).
+    pub const DELETED: &str = "deleted";
+    /// You brought a deleted task back with Undo (`task`, `title`).
+    pub const UNDELETED: &str = "undeleted";
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
