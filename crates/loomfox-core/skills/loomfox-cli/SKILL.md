@@ -231,6 +231,18 @@ loomfox channel post shop-launch --thread p18f2c… --body "API is up: POST /gif
   It reaches them as a question (no `@you` needed) and shows the answers as buttons; their
   answer comes back to you as a reply and appears in the thread.
 
+## Direct messages
+
+When the user messages you directly, your run does the work with your tools, then sends the
+result back once with `loomfox dm reply`, with the action block at its end if you act:
+
+```
+loomfox dm reply --body "The session cookie expires after 5 minutes; fixed on fix/session-ttl."
+```
+
+Use `--body-file FILE` (or `-` for stdin) for a long reply. Only the run their message started
+can reply, and the user sees only what you send this way.
+
 ## Rules
 
 - Merge only after reading `task diff`. If merge reports conflicts, say which files and stop;

@@ -326,7 +326,7 @@ mod tests {
         assert!(args.contains(&format!("--add-dir={}", dir.display())));
         assert!(args.contains(&format!("--allowedTools=Read({}/**)", crate::platform::claude_rule_root(dir).unwrap())));
         assert!(!args.iter().any(|arg| arg.contains(shared.to_str().unwrap())));
-        let prompt = workflow_chat::chat_prompt("Acme", "Mira", &prepared.turns);
+        let prompt = workflow_chat::chat_prompt("Acme", "Mira", &prepared.turns, "");
         assert!(prompt.contains(dir.to_str().unwrap()) && !prompt.contains(shared.to_str().unwrap()), "{prompt}");
     }
 }

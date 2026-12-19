@@ -316,7 +316,9 @@ pub fn read(file: &Path) -> Option<Run> {
 /// Every run in `company`, oldest first: those of its projects, and those woken in a channel
 /// with no project ([`crate::channel::Channel::folder`]).
 pub fn list(company: &crate::Company) -> Vec<Run> {
-    let channels = crate::channel::list(&company.path).iter().map(crate::channel::Channel::folder).collect::<Vec<_>>();
+    // Runs in a channel's own folder, and a bot's run for your direct message in its DM folder.
+    let mut channels = crate::channel::list(&company.path).iter().map(crate::channel::Channel::folder).collect::<Vec<_>>();
+    channels.extend(crate::workflow_chat::folders(&company.path));
     let mut runs: Vec<Run> = company
         .projects()
         .iter()

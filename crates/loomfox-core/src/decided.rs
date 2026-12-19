@@ -47,6 +47,17 @@ pub struct Work {
     /// The one who asked: the run's `by`, whom its `done` report goes to.
     pub by: Option<String>,
     pub channel: Option<String>,
+    /// The title and brief you approved it with (a Start press on a chat card): it starts only
+    /// while the task still says exactly that.
+    pub approved: Option<(String, String)>,
+}
+
+impl Work {
+    /// Why `task` may not start as approved: its title or brief isn't what you approved.
+    pub fn changed(&self, task: &Task) -> Option<String> {
+        let (title, brief) = self.approved.as_ref()?;
+        ((task.title.trim(), task.body.trim()) != (title.trim(), brief.trim())).then(|| "The task changed after you approved it; read it again and press Start.".to_string())
+    }
 }
 
 /// The one who asked, to wake with your decision: none of its runs is live, so the mail waits
@@ -99,7 +110,7 @@ pub fn follow_up(company: &Company, item: &Approval, live: Live) -> Result<Follo
                     .any(|run| run.task.as_deref().is_some_and(|run_task| run_task == id || run_task == task.key) && orchestrate::is_live(&run, live));
                 if !running {
                     let by = company.foxes().iter().any(|fox| fox.id == item.requested_by).then(|| item.requested_by.clone());
-                    work = Some(Work { project, task, assignee, by, channel: item.channel.clone() });
+                    work = Some(Work { project, task, assignee, by, channel: item.channel.clone(), approved: None });
                 }
             },
             Err(why) => tell = Some(cant_hand_off(&item, &why)),
