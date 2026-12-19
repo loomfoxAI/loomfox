@@ -600,8 +600,8 @@ pub fn start(host: &Arc<Host>, company: &Company, spec: AgentSpec, start: Start)
     let file = SessionFile::new(&project.sessions_dir()).map_err(|error| format!("Could not make a session file: {error}"))?;
     let skills = crate::dir().map(|dir| loomfox_core::session_skills::scratch(&dir));
     let session = skills.as_deref().map(|scratch| (scratch, file.id.as_str()));
-    let setup = loomfox_core::worker::session_args(&company.path, worker, &spec.id, spec.caps, &project.sessions_dir(), session)?;
-    spec.args.splice(0..0, setup.args.iter().cloned());
+    let mut setup = loomfox_core::worker::session_args(&company.path, worker, &spec.id, spec.caps, &project.sessions_dir(), session)?;
+    setup.put_on(&mut spec.args, &mut spec.env);
     // An agent with no flag for the worker's instructions is told them before the prompt.
     let prompt = setup.prompt(Some(prompt)).unwrap_or_default();
     spec.args.splice(0..0, trusted);

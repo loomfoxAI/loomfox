@@ -137,7 +137,8 @@ impl Shell {
         values.soul = text(&self.ws.soul);
         values.monthly = text(&self.ws.monthly);
         values.per_task = text(&self.ws.per_task);
-        if model_typed(self.agents.spec(&self.agents.worker_agent(&values.agent))) {
+        // On Ollama the model is a tag, typed in, whatever the agent's own list.
+        if values.runs_on == loomfox_core::ollama::RunsOn::Ollama || model_typed(self.agents.spec(&self.agents.worker_agent(&values.agent))) {
             values.model = text(&self.ws.model);
         }
         values
@@ -766,6 +767,10 @@ impl Shell {
                         // A model of another agent's would not start.
                         draft.model = String::new();
                         this.ws.model.update(cx, |input, cx| input.prefill("", cx));
+                        // An agent with no Ollama option runs on its own cloud.
+                        if this.agents.spec(&id).is_none_or(|spec| spec.caps.ollama == loomfox_core::agents::Ollama::None) {
+                            this.co.bot.draft.edit.runs_on = loomfox_core::ollama::RunsOn::Cloud;
+                        }
                     }
                     cx.notify();
                 }))
@@ -791,7 +796,10 @@ impl Shell {
                 cx.notify();
             })));
         }
-        let model_field = if !listed.is_empty() {
+        let on_ollama = edit.runs_on == loomfox_core::ollama::RunsOn::Ollama;
+        let model_field = if on_ollama {
+            probed("worker-model", self.ws.model.clone()).into_any_element()
+        } else if !listed.is_empty() {
             menu.into_any_element()
         } else if model_typed(spec.as_ref()) {
             probed("worker-model", self.ws.model.clone()).into_any_element()
@@ -823,6 +831,7 @@ impl Shell {
         // An agent whose interactive CLI reads your own config (Codex): with no model from
         // Loomfox, whatever model is set there runs.
         let globe_default = spec.as_ref().is_some_and(|spec| spec.caps.globe_model)
+            && !on_ollama
             && model.is_empty()
             && self.current_company().is_none_or(|c| loomfox_core::worker::globe_model(&c.path, &agent).is_none());
         let codex_note = globe_default.then(|| {
@@ -877,7 +886,9 @@ impl Shell {
                         .on_children_prepainted(|bounds, _, _| crate::probe::record_all("worker-agent-", &bounds))
                         .children(chips),
                 )
+                .children(self.bot_runs_on(spec.as_ref(), theme, cx))
                 .child(line().child(label(t!("bot.model").to_string())).child(div().flex_1().min_w_0().child(model_field)))
+                .children(self.bot_ollama_notes(on_ollama, &model, theme))
                 .children(codex_note)
                 .child(
                     line()
@@ -887,6 +898,70 @@ impl Shell {
                 )
                 .children(setup),
             theme,
+        )
+    }
+
+    /// The Agent card's Runs on line: the agent's own cloud or Ollama. Only an agent that can
+    /// run on Ollama (Claude Code, Codex) has it.
+    fn bot_runs_on(&self, spec: Option<&loomfox_agents::catalog::AgentSpec>, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use loomfox_core::ollama::RunsOn;
+        let spec = spec.filter(|spec| spec.caps.ollama != loomfox_core::agents::Ollama::None)?;
+        let now = self.co.bot.draft.edit.runs_on;
+        let cloud = t!("bot.runs_on_cloud", name = spec.name).to_string();
+        let shown = match now {
+            RunsOn::Cloud => cloud.clone(),
+            RunsOn::Ollama => t!("bot.runs_on_ollama").to_string(),
+        };
+        let mut menu = DropdownMenu::new("worker-runs-on-menu", self.ws.runs_on_open)
+            .full_width(true)
+            .side(Side::Bottom)
+            .width(px(200.0))
+            .trigger(probed("worker-runs-on", select_trigger("worker-runs-on", shown, theme)))
+            .on_open_change(cx.listener(|this, open: &bool, _, cx| {
+                this.ws.runs_on_open = *open;
+                cx.notify();
+            }));
+        for (choice, words) in [(RunsOn::Cloud, cloud), (RunsOn::Ollama, t!("bot.runs_on_ollama").to_string())] {
+            menu = menu.item(MenuItem::new(words).checked(now == choice).on_select(cx.listener(move |this, _, _, cx| {
+                this.ws.runs_on_open = false;
+                let draft = &mut this.co.bot.draft.edit;
+                if draft.runs_on != choice {
+                    draft.runs_on = choice;
+                    // A cloud model means nothing to Ollama, and a tag nothing to the cloud.
+                    draft.model = String::new();
+                    this.ws.model.update(cx, |input, cx| input.prefill("", cx));
+                }
+                cx.notify();
+            })));
+        }
+        let label = div().w(px(96.0)).flex_none().text_sm().text_color(theme.muted_foreground).child(t!("bot.runs_on").to_string());
+        Some(div().flex().items_center().gap_3().px_4().py_1p5().child(label).child(div().flex_1().min_w_0().child(menu)).into_any_element())
+    }
+
+    /// Under the model of a bot on Ollama: what to type, where it runs (this computer, another
+    /// one, or Ollama's cloud for a `:cloud` tag), and the context length its agent needs.
+    fn bot_ollama_notes(&self, on_ollama: bool, model: &str, theme: &Theme) -> Option<AnyElement> {
+        if !on_ollama {
+            return None;
+        }
+        let company = self.current_company()?;
+        let model = model.trim();
+        let note = |id: &'static str, text: String| probed(id, div().px_4().text_xs().text_color(theme.muted_foreground).child(text));
+        let place = match loomfox_core::ollama::host_for(&company.path) {
+            _ if model.is_empty() => t!("bot.ollama_tag").to_string(),
+            _ if loomfox_core::ollama::on_ollama_cloud(model) => t!("bot.ollama_cloud", model = model).to_string(),
+            Ok(host) if loomfox_core::ollama::is_loopback(&host) => t!("bot.ollama_here", host = host).to_string(),
+            Ok(host) => t!("bot.ollama_there", host = host).to_string(),
+            Err(error) => error,
+        };
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(note("worker-ollama-place", place))
+                .child(note("worker-ollama-context", t!("bot.ollama_context").to_string()))
+                .into_any_element(),
         )
     }
 

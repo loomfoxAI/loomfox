@@ -82,6 +82,8 @@ pub(in crate::shell) struct WorkerSettingsUi {
     pub picker: Picker,
     pub reports_open: bool,
     pub model_open: bool,
+    /// The Agent card's Runs on menu.
+    pub runs_on_open: bool,
     pub max_open: bool,
     /// Settings › You's Browser rules (yours).
     pub browser: Browser,
@@ -130,6 +132,7 @@ impl WorkerSettingsUi {
             picker: Picker::new(None, None),
             reports_open: false,
             model_open: false,
+            runs_on_open: false,
             max_open: false,
             browser: Browser::default(),
             site: cx.new(|cx| TextInput::new(cx).placeholder(t!("ws.ph_site").to_string())),

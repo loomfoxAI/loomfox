@@ -541,6 +541,11 @@ impl Shell {
                     None => crate::host::summon::agent_for(&globe, &company, worker),
                 };
                 spec.map(|mut spec| {
+                    // A bot on Ollama runs its own tag: a model left in the box isn't added.
+                    let mut pick = pick.clone();
+                    if loomfox_core::ollama::runs_on(&company.path, worker) == loomfox_core::ollama::RunsOn::Ollama {
+                        pick.model = None;
+                    }
                     crate::shell::organisms::dm_model::apply_pick(&mut spec, &pick);
                     spec
                 })

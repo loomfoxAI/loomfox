@@ -474,6 +474,12 @@ pub fn set_model(company: &Path, id: &str, model: &str) -> Result<(), String> {
     set_top_level_value(&fox_dir(company, id)?.join("fox.toml"), "model", toml::Value::String(model.trim().into()))
 }
 
+/// Where its agent runs: its own cloud (no line), or Ollama (`runs_on = "ollama"`, with its
+/// model an Ollama tag; see [`crate::ollama`]).
+pub fn set_runs_on(company: &Path, id: &str, runs_on: crate::ollama::RunsOn) -> Result<(), String> {
+    set_top_level_value(&fox_dir(company, id)?.join("fox.toml"), "runs_on", toml::Value::String(runs_on.word().into()))
+}
+
 /// The agent its tasks start with (an agent id).
 pub fn set_agent(company: &Path, id: &str, agent: &str) -> Result<(), String> {
     set_top_level_value(&fox_dir(company, id)?.join("fox.toml"), "agent", toml::Value::String(agent.trim().into()))
@@ -854,12 +860,22 @@ pub fn bundled_skills(home: Option<&Path>, agent: &str, dir: &Path, have: &[crat
 pub struct SessionSetup {
     /// Arguments before the agent's own.
     pub args: Vec<String>,
+    /// Environment the agent starts with, over the launch's own: a bot on Ollama's
+    /// ([`crate::ollama::env`]).
+    pub env: Vec<(String, String)>,
     /// The worker's instructions, for an agent with no flag for them
     /// ([`crate::agents::Instructions::FirstPrompt`]): said first, before its first prompt.
     pub preface: Option<String>,
 }
 
 impl SessionSetup {
+    /// Puts [`Self::args`] before `args` (the agent's own) and [`Self::env`] into `env` (the
+    /// agent's), as every launch does: a tab, `loomfox agent launch`, a wake and a resume.
+    pub fn put_on(&mut self, args: &mut Vec<String>, env: &mut Vec<(String, String)>) {
+        args.splice(0..0, std::mem::take(&mut self.args));
+        env.extend(std::mem::take(&mut self.env));
+    }
+
     /// The first prompt with [`Self::preface`] before it; the preface alone when there is none.
     pub fn prompt(&self, prompt: Option<String>) -> Option<String> {
         let prompt = prompt.filter(|prompt| !prompt.trim().is_empty());
@@ -915,12 +931,27 @@ pub fn session_args(
         // One that could read as a flag (hand-edited fox.toml) is left out: the agent's default.
         .filter(|model| crate::hire::check_model(model).is_ok());
     let mut args = Vec::new();
-    // Codex's interactive CLI reads the user's ~/.codex/config.toml, whose model may not start
-    // for this account: a model of Loomfox's choosing when there is one.
-    let model = model.or_else(|| caps.globe_model.then(|| globe_model(company, agent)).flatten());
-    if let (Some(flag), Some(model)) = (caps.model_flag, &model) {
-        args.extend([flag.to_string(), model.clone()]);
+    // On Ollama: its tag and the provider, never the cloud's default model (a bot set to Ollama
+    // whose run can't be made is not started at all).
+    let ollama = crate::ollama::run_for(company, id, caps)?;
+    let mut env = Vec::new();
+    match &ollama {
+        Some(run) => {
+            args.extend(crate::ollama::args(caps, run));
+            env = crate::ollama::env(caps, run);
+        },
+        None => {
+            // Codex's interactive CLI reads the user's ~/.codex/config.toml, whose model may not
+            // start for this account: a model of Loomfox's choosing when there is one.
+            let model = model.or_else(|| caps.globe_model.then(|| globe_model(company, agent)).flatten());
+            if let (Some(flag), Some(model)) = (caps.model_flag, &model) {
+                args.extend([flag.to_string(), model.clone()]);
+            }
+        },
     }
+    // Claude Code on Ollama also gets its environment as `--settings`' `env`, which wins over
+    // the shell's and the project's ([`crate::ollama::settings_env`]).
+    let ollama_env = ollama.as_ref().and_then(|run| crate::ollama::settings_env(caps, run));
     // Clean (the default): none of your user-level setup (plugins, hooks, statusline, MCP
     // servers); the project's and Loomfox's own (skills, connectors, hooks) still load.
     if caps.clean_settings && !settings.use_user_setup {
@@ -933,8 +964,15 @@ pub fn session_args(
             unreadable: false,
         });
         args.extend(["--permission-mode".to_string(), carried.mode]);
+        let mut settings = carried.settings;
+        if let (Some(map), Some(env)) = (settings.as_object_mut(), &ollama_env) {
+            map.insert("env".into(), env.clone());
+        }
         // The host merges Loomfox's hooks into this one --settings (deny wins).
-        args.extend(["--settings".to_string(), carried.settings.to_string()]);
+        args.extend(["--settings".to_string(), settings.to_string()]);
+    } else if let Some(env) = &ollama_env {
+        // Your own setup: still the one --settings, with only the environment in it.
+        args.extend(["--settings".to_string(), json!({ "env": env }).to_string()]);
     }
     // An agent that loads the skills as a plugin (below) needs no index in its prompt.
     let index = if caps.skills_plugin { String::new() } else { crate::session_skills::index(&skills) };
@@ -1031,7 +1069,7 @@ pub fn session_args(
         args.push("--plugin-dir".into());
         args.push(plugin.to_string_lossy().into_owned());
     }
-    Ok(SessionSetup { args, preface })
+    Ok(SessionSetup { args, env, preface })
 }
 
 
@@ -1179,6 +1217,86 @@ mod tests {
         file.set_worker_model("codex", "");
         file.save(&crate::agents::AgentsFile::path(&globe)).unwrap();
         assert_eq!(globe_model(&co, "codex"), None);
+    }
+
+    /// A bot on Ollama: its tag and Ollama's environment (Claude Code also in its one
+    /// `--settings`), never the cloud's model or Settings › Agents' Codex default; back on the
+    /// cloud, nothing of it.
+    #[test]
+    fn a_bot_on_ollama_starts_on_its_tag_and_ollamas_environment() {
+        use crate::ollama::{DEFAULT_HOST, RunsOn};
+        let (_dir, co) = company();
+        let out = co.join("out");
+        set_model(&co, "fern", "qwen3-coder").unwrap();
+        let setup = |agent: &str| session_args(&co, "fern", agent, &caps(agent), &out, None).unwrap();
+        let env_of = |setup: &SessionSetup| setup.env.iter().cloned().collect::<std::collections::HashMap<String, String>>();
+        let settings_of = |args: &[String]| -> serde_json::Value {
+            assert_eq!(args.iter().filter(|arg| *arg == "--settings").count(), 1, "{args:?}");
+            let at = args.iter().position(|arg| arg == "--settings").unwrap();
+            serde_json::from_str(&args[at + 1]).unwrap()
+        };
+        // Unset: the cloud, as before.
+        let cloud = setup("claude");
+        assert_eq!(&cloud.args[..2], ["--model", "qwen3-coder"]);
+        assert!(cloud.env.is_empty() && settings_of(&cloud.args).get("env").is_none());
+        assert!(setup("codex").args.iter().all(|arg| arg != "--oss"));
+
+        set_runs_on(&co, "fern", RunsOn::Ollama).unwrap();
+        for agent in ["claude", "claude-teams"] {
+            let got = setup(agent);
+            assert_eq!(&got.args[..2], ["--model", "qwen3-coder"], "{agent}");
+            let env = env_of(&got);
+            assert_eq!(env["ANTHROPIC_BASE_URL"], DEFAULT_HOST);
+            assert_eq!(env["ANTHROPIC_AUTH_TOKEN"], "ollama");
+            assert_eq!(env["ANTHROPIC_API_KEY"], "");
+            assert_eq!(env["ANTHROPIC_DEFAULT_HAIKU_MODEL"], "qwen3-coder");
+            // Still clean, with the environment in the same --settings as your permissions.
+            assert!(got.args.windows(2).any(|w| w == ["--setting-sources", "project,local"]));
+            let settings = settings_of(&got.args);
+            assert_eq!(settings["env"]["ANTHROPIC_BASE_URL"], DEFAULT_HOST);
+            assert_eq!(settings["env"]["ANTHROPIC_AUTH_TOKEN"], "ollama");
+        }
+        // Your own setup: no clean flags, but the environment still comes as --settings.
+        set_use_user_setup(&co, "fern", true).unwrap();
+        let yours = setup("claude");
+        assert!(!yours.args.iter().any(|arg| arg == "--setting-sources"));
+        assert_eq!(settings_of(&yours.args)["env"]["ANTHROPIC_MODEL"], "qwen3-coder");
+        set_use_user_setup(&co, "fern", false).unwrap();
+
+        // Codex: --oss on Ollama's own provider and the tag; Settings › Agents' Codex model
+        // doesn't win over it.
+        let codex = setup("codex");
+        assert_eq!(&codex.args[..5], ["--oss", "--local-provider", "ollama", "-m", "qwen3-coder"]);
+        assert_eq!(codex.args.iter().filter(|arg| *arg == "-m").count(), 1);
+        assert!(codex.env.is_empty());
+        // Another agent has no such option: the cloud, its model flag as ever.
+        assert_eq!(setup("gemini").args[..2], ["-m", "qwen3-coder"]);
+        assert!(setup("gemini").env.is_empty());
+        // Set to Ollama with no tag: nothing starts.
+        set_model(&co, "fern", "").unwrap();
+        assert!(session_args(&co, "fern", "claude", &caps("claude"), &out, None).is_err());
+        assert!(session_args(&co, "fern", "codex", &caps("codex"), &out, None).is_err());
+    }
+
+    /// Settings › Agents' model for Codex bots is for the cloud: a Codex bot on Ollama runs its tag.
+    #[test]
+    fn the_globes_codex_model_never_overrides_an_ollama_tag() {
+        let dir = tempfile::tempdir().unwrap();
+        let globe = dir.path().join("globes/g");
+        let co = globe.join("companies/acme");
+        std::fs::create_dir_all(co.join("foxes")).unwrap();
+        create_fox(&co, &NewFox { name: "fern".into(), role: "backend".into(), model: "gpt-oss:20b".into(), ..NewFox::default() }).unwrap();
+        let mut file = crate::agents::AgentsFile::default();
+        file.set_worker_model("codex", "gpt-5-codex");
+        file.set_ollama_host("http://192.168.1.4:11434").unwrap();
+        file.save(&crate::agents::AgentsFile::path(&globe)).unwrap();
+        set_runs_on(&co, "fern", crate::ollama::RunsOn::Ollama).unwrap();
+        set_model(&co, "fern", "gpt-oss:20b").unwrap();
+        let args = session_args(&co, "fern", "codex", &caps("codex"), &co.join("out"), None).unwrap().args;
+        assert!(!args.iter().any(|arg| arg == "gpt-5-codex"), "{args:?}");
+        assert!(args.windows(2).any(|w| w == ["-m", "gpt-oss:20b"]));
+        assert!(args.iter().any(|arg| arg.contains("base_url=\"http://192.168.1.4:11434/v1\"")), "{args:?}");
+        assert!(!args.iter().any(|arg| arg == "--oss"), "another host is a provider of Loomfox's own: {args:?}");
     }
 
     #[test]
@@ -1666,7 +1784,7 @@ reading needs no asking: YouTube."
         let none = SessionSetup::default();
         assert_eq!(none.prompt(Some("Fix it".into())).as_deref(), Some("Fix it"));
         assert_eq!(none.prompt(Some("  ".into())), None);
-        let with = SessionSetup { args: Vec::new(), preface: Some("You are Fern.".into()) };
+        let with = SessionSetup { args: Vec::new(), env: Vec::new(), preface: Some("You are Fern.".into()) };
         assert_eq!(with.prompt(Some("Fix it".into())).as_deref(), Some("You are Fern.\n\nFix it"));
         assert_eq!(with.prompt(None).as_deref(), Some("You are Fern."));
     }

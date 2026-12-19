@@ -333,6 +333,7 @@ impl Shell {
         let agent_args = cx.new(|cx| TextInput::new(cx).placeholder("--flag"));
         let codex_model = cx.new(|cx| TextInput::new(cx).placeholder("A model your Codex account can run"));
         let devin_key = cx.new(|cx| TextInput::new(cx).placeholder("cog_…").password());
+        let ollama_host = cx.new(|cx| TextInput::new(cx).placeholder(loomfox_core::ollama::DEFAULT_HOST));
         let mut shell = Self {
             root,
             companies,
@@ -394,6 +395,7 @@ impl Shell {
                 command: agent_command,
                 args: agent_args,
                 codex_model,
+                ollama_host,
                 devin_key,
                 devin_note: None,
                 editing: None,
@@ -970,6 +972,15 @@ impl Shell {
             cx.notify();
             return;
         }
+        // A bot set to Ollama whose run can't be made (no tag, a broken host) isn't started.
+        if let (Launch::Agent(spec), Some(fox), Some(company)) = (&launch, &fox, &company)
+            && let Err(error) = loomfox_core::ollama::run_for(company, fox, spec.caps)
+        {
+            eprintln!("loomfox: {error}");
+            self.co.launch_refused = Some(error);
+            cx.notify();
+            return;
+        }
         if matches!(launch, Launch::Agent(_)) {
             self.co.launch_refused = None;
         }
@@ -1043,8 +1054,15 @@ impl Shell {
             let session = skills.as_deref().zip(record.as_ref().map(|record| record.file.id.as_str()));
             match loomfox_core::worker::session_args(&company.path, fox, &spec.id, spec.caps, &project.path.join("sessions"), session) {
                 Ok(mut got) => {
-                    spec.args.splice(0..0, std::mem::take(&mut got.args));
+                    got.put_on(&mut spec.args, &mut spec.env);
                     setup = got;
+                },
+                // A bot on Ollama never starts without its provider: that would be the cloud.
+                Err(error) if loomfox_core::ollama::runs_on(&company.path, fox) == loomfox_core::ollama::RunsOn::Ollama => {
+                    eprintln!("loomfox: {error}");
+                    self.co.launch_refused = Some(error);
+                    cx.notify();
+                    return;
                 },
                 Err(error) => eprintln!("loomfox: {fox}'s settings weren't applied: {error}"),
             }

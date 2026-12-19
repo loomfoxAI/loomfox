@@ -162,6 +162,8 @@ pub(in crate::shell) struct Writer {
     /// The effort or reasoning level to ask for (`""`: the agent's own).
     pub effort: String,
     pub system: String,
+    /// A bot that runs on Ollama, on its own agent: the call goes there, on its tag.
+    pub ollama: Option<loomfox_core::ollama::Run>,
 }
 
 impl Shell {
@@ -250,6 +252,7 @@ impl Shell {
             model: String::new(),
             effort: String::new(),
             system: String::new(),
+            ollama: None,
         })
     }
 
@@ -297,6 +300,8 @@ impl Shell {
             return Err(hire::cant_write_as(&fox.name, &spec.name, &self.one_shot_agents()));
         }
         let own = self.agents.worker_agent(&fox.agent) == agent;
+        // On its own agent a bot on Ollama writes there; one whose run can't be made writes nothing.
+        let ollama = if own { loomfox_core::ollama::run_for(company, &fox.id, spec.caps)? } else { None };
         Ok(Writer {
             who: fox.name.clone(),
             caps: spec.caps,
@@ -307,6 +312,7 @@ impl Shell {
             system: worker::settings(company, &fox.id)
                 .map(|s| worker::system_prompt(&s.soul, &s.instructions, &[], &[], ""))
                 .unwrap_or_default(),
+            ollama,
         })
     }
 
@@ -340,7 +346,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Result<(String, gpui::Task<Result<String, String>>), String> {
         let scratch = hire::scratch_dir(&crate::ui_state::state_dir().unwrap_or_else(std::env::temp_dir));
-        let call = hire::one_shot_call(writer.caps, &writer.model, &writer.effort, &writer.system, &prompt, reading.as_ref().map(|read| read.dir()), &scratch)?;
+        let call = hire::one_shot_call_on(writer.caps, writer.ollama.as_ref(), &writer.model, &writer.effort, &writer.system, &prompt, reading.as_ref().map(|read| read.dir()), &scratch)?;
         let command = writer.command.clone();
         let task = cx.background_executor().spawn(async move {
             // Held until the call ends, even when it is dropped: then the copies go.

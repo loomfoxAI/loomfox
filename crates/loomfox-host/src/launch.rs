@@ -481,7 +481,7 @@ pub fn meta(plan: &Plan, context: &Context) -> Value {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 
     #[test]
     fn carried_settings_and_loomfox_hooks_go_in_as_one_settings_where_deny_wins() {
@@ -684,5 +684,61 @@ mod tests {
         assert_eq!(meta["launch"], "claude");
         assert_eq!(meta["task"], "3");
         assert_eq!(meta["session"], "/tmp/s.jsonl");
+    }
+
+    /// `spec` with nothing that makes [`loomfox_core::worker::session_args`] read the real home
+    /// (outside its own crate's tests it reads your Claude Code settings and skills): another
+    /// id (no bundled skills are looked up), and Claude Code's capabilities but `clean_settings`
+    /// (none of your settings carried). Its hooks, and everything else it is given, stay.
+    pub(crate) fn never_home(mut spec: AgentSpec) -> AgentSpec {
+        static CLAUDE: Caps = Caps { clean_settings: false, ..loomfox_core::agents::CLAUDE };
+        if spec.caps.clean_settings {
+            spec.caps = &CLAUDE;
+        }
+        spec.id = format!("test-{}", spec.id);
+        spec
+    }
+
+    /// A bot whose tab opens (the app) or whose run starts (`loomfox agent launch`, a wake)
+    /// gets its setup as they put it on ([`loomfox_core::worker::SessionSetup::put_on`]), then
+    /// [`plan`]: on Ollama, Claude Code has Ollama's environment in the process and in its one
+    /// `--settings` (with Loomfox's hooks), Codex `--oss` and the tag; on the cloud, neither.
+    #[test]
+    fn a_bot_launched_on_ollama_starts_with_its_provider() {
+        use loomfox_core::ollama::{DEFAULT_HOST, RunsOn};
+        let dir = tempfile::tempdir().unwrap();
+        let company = dir.path().join("globes/g/companies/acme");
+        std::fs::create_dir_all(company.join("foxes")).unwrap();
+        let new = loomfox_core::fox::NewFox { name: "fern".into(), role: "dev".into(), model: "qwen3:8b".into(), ..Default::default() };
+        loomfox_core::fox::create_fox(&company, &new).unwrap();
+        let session = dir.path().join("s.jsonl");
+        let launched = |agent: &str| {
+            let mut spec = never_home(loomfox_agents::catalog::builtins().into_iter().find(|spec| spec.id == agent).unwrap());
+            let mut setup = loomfox_core::worker::session_args(&company, "fern", &spec.id, spec.caps, &dir.path().join("sessions"), None).unwrap();
+            setup.put_on(&mut spec.args, &mut spec.env);
+            let argv = agent_argv(&spec, Some(&session));
+            (plan(Some(&spec), dir.path().to_path_buf(), HashMap::new(), Some(&session)), argv)
+        };
+        let (cloud, argv) = launched("claude");
+        assert!(!cloud.spec.env.contains_key("ANTHROPIC_BASE_URL") && !argv.iter().any(|arg| arg.contains("ANTHROPIC")), "{argv:?}");
+
+        loomfox_core::worker::set_runs_on(&company, "fern", RunsOn::Ollama).unwrap();
+        for agent in ["claude", "claude-teams"] {
+            let (ollama, argv) = launched(agent);
+            assert_eq!(ollama.spec.env["ANTHROPIC_BASE_URL"], DEFAULT_HOST);
+            assert_eq!(ollama.spec.env["ANTHROPIC_AUTH_TOKEN"], "ollama");
+            assert_eq!(ollama.spec.env["ANTHROPIC_API_KEY"], "");
+            assert_eq!(ollama.spec.env["CLAUDE_CODE_SUBAGENT_MODEL"], "qwen3:8b");
+            assert!(argv.windows(2).any(|w| w == ["--model", "qwen3:8b"]), "{argv:?}");
+            assert_eq!(argv.iter().filter(|arg| *arg == "--settings").count(), 1, "{argv:?}");
+            let at = argv.iter().position(|arg| arg == "--settings").unwrap();
+            let settings: Value = serde_json::from_str(&argv[at + 1]).unwrap();
+            assert_eq!(settings["env"]["ANTHROPIC_BASE_URL"], DEFAULT_HOST, "{settings}");
+            assert_eq!(settings["env"]["ANTHROPIC_API_KEY"], "");
+            assert!(settings["hooks"].is_object(), "Loomfox's hooks are in the same --settings: {settings}");
+        }
+        let (codex, argv) = launched("codex");
+        assert!(!codex.spec.env.contains_key("ANTHROPIC_BASE_URL"));
+        assert_eq!(&argv[1..6], ["--oss", "--local-provider", "ollama", "-m", "qwen3:8b"], "{argv:?}");
     }
 }

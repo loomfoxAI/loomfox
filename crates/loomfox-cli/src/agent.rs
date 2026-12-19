@@ -496,7 +496,7 @@ pub fn launch_agent(
         let skills = loomfox_host::dir().map(|dir| loomfox_core::session_skills::scratch(&dir));
         let session = skills.as_deref().map(|scratch| (scratch, file.id.as_str()));
         setup = loomfox_core::worker::session_args(&here.company.path, fox, &spec.id, spec.caps, &project.sessions_dir(), session)?;
-        spec.args.splice(0..0, std::mem::take(&mut setup.args));
+        setup.put_on(&mut spec.args, &mut spec.env);
     }
     spec.args.splice(0..0, trusted);
     // An agent that takes the first prompt as an argument gets it there; others get it typed in.

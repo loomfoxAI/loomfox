@@ -150,12 +150,14 @@ pub fn agent_glyph(id: &str, name: &str, size: f32) -> gpui::AnyElement {
 
 /// Who makes a model, for its mark beside its name: Claude Code's are Anthropic's, Codex's
 /// OpenAI's, Gemini CLI's Google's, Grok's xAI's; an agent that runs several makers' models
-/// (Cursor Agent) is read from the model's name. None: no maker known (its agent's mark is used).
+/// (Cursor Agent) is read from the model's name, and so is a Claude Code or Codex model that
+/// isn't its own maker's (an Ollama tag: `qwen3-coder` is nobody's here, `gpt-oss:20b` is
+/// OpenAI's). None: no maker known (its agent's mark is used).
 pub fn model_maker(agent: &str, model: &str) -> Option<&'static str> {
     let agent = loomfox_agents::catalog::variant_of(agent).unwrap_or(agent);
     let by_name = |model: &str| {
         let model = model.to_ascii_lowercase();
-        if ["claude", "sonnet", "opus", "haiku"].iter().any(|name| model.contains(name)) {
+        if ["claude", "sonnet", "opus", "haiku", "fable"].iter().any(|name| model.contains(name)) {
             Some("anthropic")
         } else if model.starts_with("gpt") || model.starts_with("o1") || model.starts_with("o3") || model.starts_with("o4") || model.contains("codex") {
             Some("openai")
@@ -168,8 +170,9 @@ pub fn model_maker(agent: &str, model: &str) -> Option<&'static str> {
         }
     };
     match agent {
-        "claude" => Some("anthropic"),
-        "codex" => Some("openai"),
+        "claude" if matches!(model.trim(), "" | "default" | "opusplan") => Some("anthropic"),
+        "codex" if model.trim().is_empty() => Some("openai"),
+        "claude" | "codex" => by_name(model),
         "gemini" => Some("google"),
         "grok" => Some("xai"),
         _ => by_name(model),
@@ -289,6 +292,11 @@ mod tests {
         assert_eq!(model_maker("cursor-agent", "sonnet-4-thinking"), Some("anthropic"));
         assert_eq!(model_maker("cursor-agent", "gpt-5"), Some("openai"));
         assert_eq!(model_maker("cursor-agent", ""), None);
+        // An Ollama tag on Claude Code or Codex isn't Anthropic's or OpenAI's because of the agent.
+        assert_eq!(model_maker("claude", "qwen3-coder"), None);
+        assert_eq!(model_maker("codex", "hf.co/a/b:Q4_K_M"), None);
+        assert_eq!(model_maker("claude", "gpt-oss:20b"), Some("openai"));
+        assert_eq!(model_maker("claude", "claude-opus-5-5"), Some("anthropic"));
         for maker in ["anthropic", "openai", "google", "xai"] {
             assert!(maker_mark(maker, 14.0, gpui::black()).is_some(), "{maker}");
         }

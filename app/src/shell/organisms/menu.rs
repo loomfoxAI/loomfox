@@ -167,6 +167,8 @@ pub(in crate::shell) struct AgentSettings {
     pub args: Entity<TextInput>,
     /// "Model for Codex workers": typed, then Save.
     pub codex_model: Entity<TextInput>,
+    /// "Ollama for bots": the server's address, typed, then Save.
+    pub ollama_host: Entity<TextInput>,
     /// "Devin cloud": the API key, typed (shown as dots), then Save.
     pub devin_key: Entity<TextInput>,
     /// What the last Save, Check or Forget said.
@@ -1501,6 +1503,67 @@ impl Shell {
                         ))
                     }),
             );
+        // Where bots that run on Ollama send their work: set only here, never by a bot or a
+        // template. Another computer gets a plain warning.
+        let host = self.agents.file.ollama_host();
+        let shown = host.clone().unwrap_or_else(|| loomfox_core::ollama::DEFAULT_HOST.to_string());
+        let remote = !loomfox_core::ollama::is_loopback(&shown);
+        let ollama = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .pt_3()
+            .pb_3()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(div().font_weight(FontWeight::MEDIUM).child(t!("settings.ollama_title").to_string()))
+            .child(div().text_xs().text_color(theme.muted_foreground).child(match &host {
+                Some(host) => t!("settings.ollama_set", host = host).to_string(),
+                None => t!("settings.ollama_default", host = shown).to_string(),
+            }))
+            .when(remote, |this| {
+                this.child(crate::shell::pages::onboarding::probed(
+                    "settings-ollama-remote",
+                    div().text_xs().text_color(brand::apricot()).child(t!("settings.ollama_remote", host = shown).to_string()),
+                ))
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().w(px(280.0)).child(crate::shell::pages::onboarding::probed("settings-ollama-host", settings.ollama_host.clone())))
+                    .child(crate::shell::pages::onboarding::probed(
+                        "settings-ollama-host-save",
+                        Button::new("settings-ollama-host-save", t!("settings.ollama_save").to_string()).size(ButtonSize::Sm).on_click(cx.listener(|this, _, window, cx| {
+                            let host = this.agent_settings.ollama_host.read(cx).text().trim().to_string();
+                            if host.is_empty() {
+                                return;
+                            }
+                            match this.agents.file.set_ollama_host(&host) {
+                                Ok(()) => {
+                                    this.agent_settings.ollama_host.update(cx, |input, cx| input.set_text(String::new(), window, cx));
+                                    this.save_agents(cx);
+                                },
+                                Err(error) => {
+                                    this.agents.error = Some(error);
+                                    cx.notify();
+                                },
+                            }
+                        })),
+                    ))
+                    .when(host.is_some(), |this| {
+                        this.child(crate::shell::pages::onboarding::probed(
+                            "settings-ollama-host-clear",
+                            Button::new("settings-ollama-host-clear", t!("settings.ollama_clear").to_string()).variant(ButtonVariant::Ghost).size(ButtonSize::Sm).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    let _ = this.agents.file.set_ollama_host("");
+                                    this.save_agents(cx);
+                                }),
+                            ),
+                        ))
+                    }),
+            );
         div()
             .flex()
             .flex_col()
@@ -1512,6 +1575,7 @@ impl Shell {
                     .children(rows),
             )
             .child(codex)
+            .child(ollama)
             .child(self.devin_cloud_settings(theme, cx))
             .child(form)
             .into_any_element()

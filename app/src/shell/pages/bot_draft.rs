@@ -23,6 +23,8 @@ pub(in crate::shell) struct Values {
     pub soul: String,
     pub agent: String,
     pub model: String,
+    /// Its agent's own cloud, or Ollama (with [`Self::model`] an Ollama tag).
+    pub runs_on: loomfox_core::ollama::RunsOn,
     pub max_tasks: u32,
     pub use_user_setup: bool,
     pub may_propose_foxes: bool,
@@ -67,6 +69,7 @@ impl Values {
             soul: settings.soul.trim().to_string(),
             agent: found.agent.clone(),
             model: worker::model(company, id),
+            runs_on: loomfox_core::ollama::runs_on(company, id),
             max_tasks: settings.max_tasks.unwrap_or(1),
             use_user_setup: settings.use_user_setup,
             may_propose_foxes: found.may_propose_foxes,
@@ -146,7 +149,7 @@ impl BotDraft {
             )*};
         }
         follow!(
-            name, role, reports_to, instructions, soul, agent, model, max_tasks, use_user_setup, may_propose_foxes,
+            name, role, reports_to, instructions, soul, agent, model, runs_on, max_tasks, use_user_setup, may_propose_foxes,
             may_publish_without_asking, ask_before, connectors, access, monthly, per_task, alert, on_limit
         );
         // Skills and sites are added and removed at once; the draft keeps only its own
@@ -225,6 +228,10 @@ pub(in crate::shell) fn apply(company: &Path, id: &str, saved: &Values, edit: &V
     }
     if new.model != old.model || (new.agent != old.agent && !new.model.is_empty()) {
         worker::set_model(company, id, &new.model)?;
+    }
+    // After the model, so a bot is never on Ollama with the cloud's model name.
+    if new.runs_on != old.runs_on {
+        worker::set_runs_on(company, id, new.runs_on)?;
     }
     if new.max_tasks != old.max_tasks {
         worker::set_max_tasks(company, id, new.max_tasks)?;
@@ -443,5 +450,31 @@ mod tests {
         apply(co, "wren", &saved, &edit, true).unwrap();
         let now = Values::read(co, "wren").unwrap();
         assert_eq!((now.agent.as_str(), now.model.as_str()), ("codex", ""));
+    }
+
+    /// Runs on Ollama saves with its tag, and back on the cloud with the agent's model.
+    #[test]
+    fn runs_on_is_saved_with_its_model() {
+        use loomfox_core::ollama::RunsOn;
+        let tmp = company();
+        let co = tmp.path();
+        let saved = Values::read(co, "wren").unwrap();
+        assert_eq!(saved.runs_on, RunsOn::Cloud);
+        let mut edit = saved.clone();
+        edit.runs_on = RunsOn::Ollama;
+        edit.model = "hf.co/a/b:Q4_K_M".into();
+        apply(co, "wren", &saved, &edit, true).unwrap();
+        let now = Values::read(co, "wren").unwrap();
+        assert_eq!((now.runs_on, now.model.as_str()), (RunsOn::Ollama, "hf.co/a/b:Q4_K_M"));
+        // A tag that could read as a flag is refused, and nothing changes.
+        let mut bad = now.clone();
+        bad.model = "-x".into();
+        assert!(apply(co, "wren", &now, &bad, true).is_err());
+        let mut back = now.clone();
+        back.runs_on = RunsOn::Cloud;
+        back.model = "opus".into();
+        apply(co, "wren", &now, &back, true).unwrap();
+        let now = Values::read(co, "wren").unwrap();
+        assert_eq!((now.runs_on, now.model.as_str()), (RunsOn::Cloud, "opus"));
     }
 }

@@ -1227,6 +1227,45 @@ enabled = true       # optional, defaults to true
 
 The format is defined in `crates/loomfox-core/src/agents.rs`.
 
+### Bots on Ollama
+
+A Claude Code or Codex bot can run on a local Ollama model instead of the agent's cloud. Only
+agents whose `Caps::ollama` isn't `Ollama::None` get the option: Claude Code (and its Agent Teams
+variant) and Codex. The bot page's Agent card has a Runs on line ("Claude Code's cloud" or
+"Ollama"); on Ollama the model is a typed tag (`qwen3-coder`, `gpt-oss:20b`,
+`hf.co/user/repo:Q4_K_M`), checked like any model (`hire::check_model`: no leading `-`, no
+whitespace or `=`). The bot's `fox.toml` gets `runs_on = "ollama"` next to `model`. Under it the
+page says where it runs (this computer, another one, or Ollama's cloud for a `:cloud` / `-cloud`
+tag) and asks for a context length of 64k or more.
+
+The server's address is the globe's, set only in Settings › Agents ("Ollama for bots"), stored as
+`[ollama] host = "…"` in the globe's `agents.toml`; unset means `http://127.0.0.1:11434`. Only an
+`http(s)` address with a host and nothing else (no user, query or fragment) is taken; one that
+isn't this computer gets a plain warning. A bot, its template or a file in its folder can't set
+it: `ollama::host_for` reads only the globe's `agents.toml`.
+
+`worker::session_args` puts it on for every launch path (the app's tab, `loomfox agent launch`,
+the wake loop and a task's start through `summon::start`, and `recover::build` for resumes and
+restores), as `SessionSetup { args, env }` applied with `put_on`; one-shot calls (Hire's
+Generate, the new company's drafts, a DM's answer) go through `hire::one_shot_call_on`:
+
+- Claude Code: `--model <tag>` and, in the process and in its one `--settings` `env` (so a login
+  shell's exports can't win), `ANTHROPIC_BASE_URL=<host>`, `ANTHROPIC_AUTH_TOKEN=ollama`,
+  `ANTHROPIC_API_KEY=` (empty), `CLAUDE_CODE_USE_BEDROCK/VERTEX/FOUNDRY=` (empty), and the tag
+  for `ANTHROPIC_MODEL`, `ANTHROPIC_DEFAULT_{OPUS,SONNET,HAIKU,FABLE}_MODEL`,
+  `ANTHROPIC_SMALL_FAST_MODEL`, `CLAUDE_CODE_SUBAGENT_MODEL`, `CLAUDE_CODE_AUTO_MODE_MODEL` and
+  `CLAUDE_CODE_WEB_SEARCH_MODEL`, so no side call goes to Anthropic or uses your login.
+- Codex on the default address: `--oss --local-provider ollama -m <tag>` (Codex's own `ollama`
+  provider). On another address: `-c model_providers.loomfox_ollama={name="Ollama",
+  base_url="<host>/v1",wire_api="responses"} -c model_provider="loomfox_ollama" -m <tag>`
+  (Codex's built-in providers can't be overridden). Never `ollama launch codex` or a profile
+  file; the globe's Codex model never replaces the tag.
+
+A bot set to Ollama with no usable tag doesn't start (the tab says why, the CLI and wake loop
+return the error); it never falls back to the cloud. The DM pills of a bot on Ollama offer only
+its tag, and its model's mark is read from the tag, not "Anthropic" or "OpenAI" because of the
+agent. Plan usage reads the vendors' own plan endpoints, so runs on Ollama never count there.
+
 ### Devin cloud
 
 "Devin (cloud)" (`devin-cloud`) is a built-in agent that runs a task as a session in Devin's
@@ -1515,6 +1554,14 @@ notice (`dx self-update` would break the match).
   version with the dark palette edited.
 
 ## Stubbed and known gaps
+
+- **Bots on Ollama**: never run against a live Ollama server or a real Claude Code or Codex;
+  tests check the built args and environment, and a stub agent's view of them. The model is
+  typed: there is no list from Ollama's `/api/tags` (the app has no HTTP client to ask it with).
+  A session recorded on Ollama and resumed after the bot is set back to the cloud may be refused
+  as changed (its `--oss` isn't Loomfox's now), and a wake may reuse a live Ollama session of a
+  Codex bot whose model was left unchanged. A subagent file naming a full Claude model id still
+  asks Ollama for that id. A DM model picked before the bot moved to Ollama is dropped, not kept.
 
 - **Delete task, after Undo:** there is no in-app way to bring a task back from the Trash once
   the toast is gone (the bundle and its `deleted/` record stay; put it back by hand). The kept

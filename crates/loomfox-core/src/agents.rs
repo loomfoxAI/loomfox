@@ -25,6 +25,18 @@ use serde::{Deserialize, Serialize};
 pub struct AgentsFile {
     #[serde(default, rename = "agent", skip_serializing_if = "Vec::is_empty")]
     pub agents: Vec<AgentEntry>,
+    /// `[ollama]`: where bots that run on Ollama send their work (Settings › Agents). Only this
+    /// file, which only your own Settings writes, names it: never a bot's folder or a template.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ollama: Option<OllamaSettings>,
+}
+
+/// `[ollama]` in `agents.toml`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OllamaSettings {
+    /// The server's address (`http://127.0.0.1:11434` when absent): http or https only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,6 +126,22 @@ impl AgentsFile {
         }
     }
 
+    /// The Ollama host set in Settings › Agents, as written (None: the default).
+    pub fn ollama_host(&self) -> Option<String> {
+        self.ollama.as_ref().and_then(|ollama| ollama.host.clone()).map(|host| host.trim().to_string()).filter(|host| !host.is_empty())
+    }
+
+    /// Sets (or with an empty `host`, clears) [`Self::ollama_host`]. A host that isn't a plain
+    /// http(s) address is refused ([`crate::ollama::check_host`]).
+    pub fn set_ollama_host(&mut self, host: &str) -> Result<(), String> {
+        let host = match host.trim() {
+            "" => None,
+            host => Some(crate::ollama::check_host(host)?),
+        };
+        self.ollama = host.map(|host| OllamaSettings { host: Some(host) });
+        Ok(())
+    }
+
     /// Adds or replaces the entry with the same id.
     pub fn upsert(&mut self, entry: AgentEntry) {
         match self.agents.iter_mut().find(|existing| existing.id == entry.id) {
@@ -172,6 +200,23 @@ pub struct Caps {
     /// <uuid>`), so it is known before it is needed. None: the id is the one the agent reports
     /// (Codex's `thread-id`), if it reports one.
     pub session_id_flag: Option<&'static str>,
+    /// Whether its bots may run on a local Ollama model instead of the agent's own cloud, and
+    /// how it is pointed there ([`crate::ollama`]). Every other agent hides the option.
+    pub ollama: Ollama,
+}
+
+/// How an agent is pointed at an Ollama server.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Ollama {
+    /// Claude Code: Ollama's Anthropic-compatible API, through `ANTHROPIC_BASE_URL` and the
+    /// model variables ([`crate::ollama::env`]).
+    AnthropicEnv,
+    /// Codex: `--oss` with its built-in `ollama` provider, or a provider of Loomfox's own
+    /// (`-c model_providers.…`) for another host.
+    CodexOss,
+    /// It can't be.
+    #[default]
+    None,
 }
 
 /// How an agent takes its effort level.
@@ -349,6 +394,7 @@ pub const CLAUDE: Caps = Caps {
     // "--session-id <uuid>  Use a specific session ID for the conversation".
     resume: Resume::Flag("--resume"),
     session_id_flag: Some("--session-id"),
+    ollama: Ollama::AnthropicEnv,
 };
 
 /// Codex: `-m`, `-c developer_instructions`, `-c mcp_servers.…`, `codex exec`. Its read-only
@@ -373,6 +419,7 @@ pub const CODEX: Caps = Caps {
     // `thread-id` its notify payload carries (no flag sets it at launch).
     resume: Resume::Subcommand("resume"),
     session_id_flag: None,
+    ollama: Ollama::CodexOss,
 };
 
 /// Gemini CLI (`gemini --help`, 0.72.0): `-m, --model`. No system-prompt or MCP flag (servers
@@ -428,6 +475,7 @@ pub const NONE: Caps = Caps {
     folder_trust: FolderTrust::None,
     resume: Resume::None,
     session_id_flag: None,
+    ollama: Ollama::None,
 };
 
 /// Devin cloud (`loomfox devin run "<task>"`): Loomfox's own command, which takes the task as

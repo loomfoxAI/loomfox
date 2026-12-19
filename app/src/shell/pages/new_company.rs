@@ -450,7 +450,7 @@ impl Shell {
         let taken: Vec<String> = view.profiles.iter().map(|fox| fox.name.clone()).collect();
         let scratch = loomfox_core::hire::scratch_dir(&crate::ui_state::state_dir().unwrap_or_else(std::env::temp_dir));
         let prompt = company_new::kickoff_prompt(&name, &goal, &taken);
-        let call = match loomfox_core::hire::one_shot_call(writer.caps, &writer.model, "", &writer.system, &prompt, None, &scratch) {
+        let call = match loomfox_core::hire::one_shot_call_on(writer.caps, writer.ollama.as_ref(), &writer.model, "", &writer.system, &prompt, None, &scratch) {
             Ok(call) => call,
             Err(error) => return fail(self, error, cx),
         };

@@ -339,17 +339,18 @@ fn session_id_of(file: &Path) -> String {
 /// an argument of its own ([`launch::resume_args`]), or a fresh start in its place, said so.
 #[allow(clippy::too_many_arguments)]
 fn build(host_dir: &Path, file: &Path, spec: AgentSpec, cwd: PathBuf, env: HashMap<String, String>, context: Context, bot: Option<(&Path, &str)>, trust: Vec<String>, conversation: Option<&str>) -> Result<Recovery, String> {
-    let mut args = trust;
+    let mut started = spec.clone();
     if let Some((company, worker)) = bot {
         let scratch = loomfox_core::session_skills::scratch(host_dir);
         let sessions = file.parent().unwrap_or(&cwd);
         let id = session_id_of(file);
-        let setup = loomfox_core::worker::session_args(company, worker, &spec.id, spec.caps, sessions, Some((&scratch, id.as_str())))?;
-        args.extend(setup.args);
+        let mut setup = loomfox_core::worker::session_args(company, worker, &spec.id, spec.caps, sessions, Some((&scratch, id.as_str())))?;
+        // The bot's settings and environment (a bot on Ollama's), as a fresh launch has them.
+        setup.put_on(&mut started.args, &mut started.env);
     }
-    args.extend(spec.args.iter().cloned());
+    let mut args = trust;
+    args.extend(std::mem::take(&mut started.args));
     let (resumed, restored) = launch::resume_args(spec.caps, &args, conversation);
-    let mut started = spec.clone();
     started.args = resumed;
     let mut plan = launch::plan(Some(&started), cwd, env, Some(file));
     if !restored {
@@ -844,5 +845,41 @@ mod tests {
         let chosen = restart.plan.conversation.clone().expect("a new id of Loomfox's choosing");
         assert_eq!(restart.plan.args[..2], ["--session-id".to_string(), chosen]);
         assert!(!restart.plan.args.iter().any(|arg| arg == "--resume"));
+    }
+
+    /// A bot's session cut off with the host comes back on Ollama when the bot runs there: the
+    /// resume flag and id first, then its tag and Ollama's environment, as a fresh launch has.
+    #[test]
+    fn a_bot_on_ollama_resumes_on_ollama() {
+        use loomfox_core::ollama::{DEFAULT_HOST, RunsOn};
+        let dir = tempfile::tempdir().unwrap();
+        let company = dir.path().join("globes/g/companies/acme");
+        std::fs::create_dir_all(company.join("foxes")).unwrap();
+        let new = loomfox_core::fox::NewFox { name: "fern".into(), role: "dev".into(), model: "gpt-oss:20b".into(), ..Default::default() };
+        loomfox_core::fox::create_fox(&company, &new).unwrap();
+        loomfox_core::worker::set_runs_on(&company, "fern", RunsOn::Ollama).unwrap();
+        let file = session_file(dir.path(), &[start("'claude'")]);
+        let id = "47ce54bd-0000-4000-8000-000000000001";
+        let never_home = crate::launch::tests::never_home;
+        let resumed = |agent: &str| {
+            let spec = never_home(catalog::builtins().into_iter().find(|spec| spec.id == agent).unwrap());
+            let context = Context { session_id: session_id_of(&file), session_path: Some(file.clone()), fox: Some("fern".into()), company: None, project: None, task: None, prompt_arg: false };
+            build(dir.path(), &file, spec, dir.path().to_path_buf(), HashMap::new(), context, Some((&company, "fern")), Vec::new(), Some(id)).unwrap()
+        };
+        let claude = resumed("claude");
+        assert!(claude.restored);
+        assert_eq!(claude.plan.args[..2], ["--resume".to_string(), id.to_string()]);
+        assert!(claude.plan.args.windows(2).any(|w| w == ["--model", "gpt-oss:20b"]), "{:?}", claude.plan.args);
+        assert_eq!(claude.plan.spec.env["ANTHROPIC_BASE_URL"], DEFAULT_HOST);
+        assert_eq!(claude.plan.spec.env["ANTHROPIC_AUTH_TOKEN"], "ollama");
+        assert!(claude.plan.cmd.contains("ANTHROPIC_BASE_URL"), "in its --settings too: {}", claude.plan.cmd);
+        let codex = resumed("codex");
+        assert_eq!(codex.plan.args[..2], ["resume".to_string(), id.to_string()]);
+        assert!(codex.plan.args.windows(5).any(|w| w == ["--oss", "--local-provider", "ollama", "-m", "gpt-oss:20b"]), "{:?}", codex.plan.args);
+        // Set to Ollama with no tag: it isn't started again on the cloud.
+        loomfox_core::worker::set_model(&company, "fern", "").unwrap();
+        let spec = never_home(catalog::builtins().into_iter().find(|spec| spec.id == "claude").unwrap());
+        let context = Context { session_id: session_id_of(&file), session_path: Some(file.clone()), fox: Some("fern".into()), company: None, project: None, task: None, prompt_arg: false };
+        assert!(build(dir.path(), &file, spec, dir.path().to_path_buf(), HashMap::new(), context, Some((&company, "fern")), Vec::new(), Some(id)).is_err());
     }
 }
