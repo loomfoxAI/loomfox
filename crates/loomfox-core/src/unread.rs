@@ -106,7 +106,7 @@ mod tests {
         // Fern's Direct reply, and her run's mail to you about its task (OPN-4 is ready for
         // review): the mail is not a DM, so her Direct row counts only the reply.
         crate::workflow_chat::say(&path, "fern", "how's it going?", &[]).unwrap();
-        crate::workflow_chat::answer_text(&path, "fern", "fine", None).unwrap();
+        crate::workflow_chat::answer_text(&path, "fern", "fine", None, "").unwrap();
         let message = Message {
             to: GOD,
             kind: crate::mail::Kind::Message,

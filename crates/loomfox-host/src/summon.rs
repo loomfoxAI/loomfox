@@ -245,7 +245,7 @@ pub fn wake(host: &Arc<Host>, company: &Company, channel: &Channel, post: &Post,
     }
     let fox = company.foxes().into_iter().find(|fox| fox.id == worker).ok_or("The bot is gone.")?;
     let project = project_for(company, channel);
-    let mut prompt = channel::wake_prompt(channel, &channel::posts(channel), post, &fox.name);
+    let mut prompt = channel::wake_prompt_for(company, channel, &channel::posts(channel), post, worker, &fox.name);
     if project.id.is_empty() {
         prompt.push_str(&format!("\n\nYou're in #{}'s folder; no code project is linked.", channel.name));
     }
@@ -267,6 +267,33 @@ pub fn wake(host: &Arc<Host>, company: &Company, channel: &Channel, post: &Post,
         channel: Some(&channel.name),
         thread: Some(post.thread.clone().unwrap_or_else(|| post.id.clone())),
         post: Some(post.id.clone()),
+        claude_json,
+    })
+}
+
+/// Starts bot `worker`'s run for your direct message, with its own tools: the same gates as a
+/// channel wake ([`refusal`]: paused, over budget, not hired; then the folder trust in
+/// [`start`]), in its DM folder, with `prompt` ([`loomfox_core::workflow_chat::work_prompt`]).
+/// It replies with `loomfox dm reply`.
+pub fn dm_wake(host: &Arc<Host>, company: &Company, worker: &str, prompt: String, spec: AgentSpec, claude_json: &Path) -> Result<u32, String> {
+    if let Some(why) = refusal(company, worker) {
+        return Err(why);
+    }
+    if !company.foxes().iter().any(|fox| fox.id == worker) {
+        return Err("The bot is gone.".into());
+    }
+    let project = loomfox_core::workflow_chat::folder(&company.path, worker);
+    std::fs::create_dir_all(project.sessions_dir()).map_err(|error| format!("{}: {error}", project.path.display()))?;
+    start(host, company, spec, Start {
+        project: &project,
+        worker,
+        prompt,
+        task: None,
+        by: Some(loomfox_core::fox::GOD.to_string()),
+        goal: None,
+        channel: None,
+        thread: None,
+        post: None,
         claude_json,
     })
 }
@@ -314,7 +341,11 @@ pub fn may_resume(
     }
     let name = name_of(company, worker);
     let place = if run.project.is_empty() {
-        run.channel.as_deref().and_then(|channel| channel::get(&company.path, channel)).map(|channel| channel.folder())
+        match run.channel.as_deref() {
+            Some(channel) => channel::get(&company.path, channel).map(|channel| channel.folder()),
+            // A run for your direct message: the bot's DM folder.
+            None => Some(loomfox_core::workflow_chat::folder(&company.path, worker)),
+        }
     } else {
         company.projects().into_iter().find(|project| project.id == run.project && !project.removed)
     };
@@ -1390,6 +1421,23 @@ mod tests {
         assert!(matches!(again[0], Outcome::Sent(_)), "{again:?}");
         assert_eq!(dispatch::list(&company).iter().filter(|run| run.worker.as_deref() == Some("fern")).count(), 1);
         assert_eq!(loomfox_core::mail::waiting(&company.path, &loomfox_core::mail::Mailbox::Dispatch(n)).len(), 1);
+    }
+
+    /// A direct message starts the bot's own run, with its tools, in its DM folder: a run
+    /// with its worker and no task. A paused bot is refused before anything starts.
+    #[cfg(unix)]
+    #[test]
+    fn a_direct_message_starts_the_bots_run_through_the_same_gates() {
+        let (_tmp, host, company) = fixture();
+        let claude_json = _tmp.path().join("claude.json");
+        let prompt = loomfox_core::workflow_chat::work_prompt("Co", "Fern", &[], "");
+        let n = dm_wake(&host, &company, "fern", prompt.clone(), stub(), &claude_json).unwrap();
+        let run = dispatch::get(&company, n).unwrap();
+        assert_eq!((run.worker.as_deref(), run.task.as_deref(), run.channel.as_deref()), (Some("fern"), None, None));
+        assert!(live_files(&host).len() == 1, "Fern's agent runs");
+        assert_eq!(dm_wake(&host, &company, "wren", prompt.clone(), stub(), &claude_json).unwrap_err(), "Wren is paused · over budget");
+        assert!(dm_wake(&host, &company, "ghost", prompt, stub(), &claude_json).is_err());
+        assert_eq!(dispatch::list(&company).len(), 1, "only Fern's run");
     }
 
     #[test]

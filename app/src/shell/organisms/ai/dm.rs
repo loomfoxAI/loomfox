@@ -78,7 +78,9 @@ impl Shell {
         let now = loomfox_core::time::now_secs();
         let at = |turn: &Turn| loomfox_core::time::parse_rfc3339(&turn.ts);
         let files = crate::shell::molecules::composer::message_files(&format!("dm-turn-{ix}"), &turn.files, theme);
-        let text = self.chat_text(&format!("turn-{ix}"), &turn.text, self.current_company(), theme, cx);
+        // A run's reply shows without its action block (the card under it shows that).
+        let shown = if turn.run.is_some() { loomfox_core::chat_actions::split(&turn.text).0 } else { turn.text.clone() };
+        let text = self.chat_text(&format!("turn-{ix}"), &shown, self.current_company(), theme, cx);
         if turn.yours() {
             let body = div().flex().flex_col().gap_2().child(text).children(files).into_any_element();
             let ok: gpui::Hsla = gpui::rgb(0xAAA9AD).into();

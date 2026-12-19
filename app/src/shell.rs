@@ -784,9 +784,15 @@ impl Shell {
         }
         self.git = git;
         self.company = company_path
-            .and_then(|path| self.companies.iter().position(|company| company.path == path))
+            .as_ref()
+            .and_then(|path| self.companies.iter().position(|company| &company.path == path))
             .unwrap_or(0)
             .min(self.companies.len().saturating_sub(1));
+        // The company shown went away: its DM goes with it.
+        if self.current_company().map(|company| &company.path) != company_path.as_ref() {
+            self.direct_leave_company();
+            self.direct_after_company(cx);
+        }
         self.sync_agents(cx);
         self.note_reviews(&before);
         self.forget_missing_projects(&before, cx);
@@ -847,11 +853,13 @@ impl Shell {
             return;
         }
         if ix != self.company {
+            self.direct_leave_company();
             self.clear_fire_state();
         }
         self.company = ix;
         self.sync_agents(cx);
         self.load_page_data(cx);
+        self.direct_after_company(cx);
         let first = self.rows().first().map(|row| row.path.clone());
         self.select_worktree(first, window, cx);
         if self.company_find.open {

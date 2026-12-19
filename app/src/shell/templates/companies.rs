@@ -709,6 +709,13 @@ impl Shell {
         if let Page::Worker(id) = &page {
             self.open_bot_page(id, cx);
         }
+        // A DM opened from anywhere is the current company's conversation with that bot.
+        if let Page::Direct(id) = &page
+            && (self.direct.fox != *id || !self.direct_here())
+        {
+            self.direct_load(id);
+            self.direct_hint(cx);
+        }
         // What arrived while the page was open, and the page opened, are read. What you had
         // read of the page opened is kept first, for its New line and new-messages bar.
         let left = self.co.page.clone();
