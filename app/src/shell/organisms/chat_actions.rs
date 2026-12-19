@@ -1,40 +1,53 @@
 //! What a bot's chat answer asked for ([`loomfox_core::chat_actions`]), carried out and shown:
 //! a card under the answer, one row per task ("Made KTS-12 for Mira · started", "waits for
-//! KTS-12") with Open and Stop or Start, Make these tasks for a proposal, and the Hire page, the
-//! Fire confirm or Make lead to open. Hire, fire and lead always end with the user's press there.
+//! KTS-12") with Open and Stop or Start, Make these tasks for a proposal (its briefs, projects,
+//! assignees and what each waits for shown first, as the bot wrote them), and Hire, Fire or
+//! Make lead to open. Hire, fire and lead always end with the user's press there.
+//!
+//! Every action is tied to the company it was asked in ([`Place::company`]): an answer that
+//! lands after you switched company only makes its tasks there (data, no sessions, no pages)
+//! and says so. Presses are kept in a ledger in the app's own state folder
+//! ([`chat_actions::ledger_dir`]), never in a folder a bot can write.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use gpui::{AnyElement, Context, FontWeight, Window, div, prelude::*, px};
 use loomfox_core::chat_actions::{self, Acted, Action, Ledger, Made, Opens, TaskAsk};
 
-use crate::data::CompanyView;
 use crate::shell::Shell;
 use crate::shell::pages::onboarding::probed;
 use crate::tokens::theme::Theme;
 use crate::ui::button::{Button, ButtonSize, ButtonVariant};
 
-/// Where an answer was given: a DM with a bot, or a bot's post in a channel.
+/// Where an answer was given: the company it was asked in, the bot that gave it, and the
+/// channel (None: the bot's DM).
 #[derive(Clone, Debug, PartialEq)]
-pub(in crate::shell) enum Place {
-    Dm { fox: String },
-    Channel { name: String, post: String },
+pub(in crate::shell) struct Place {
+    pub company: PathBuf,
+    pub bot: String,
+    pub channel: Option<String>,
 }
 
 impl Place {
-    /// The folder the chat's ledger (`acted.jsonl`) is kept in.
-    fn ledger_dir(&self, company: &CompanyView) -> Option<PathBuf> {
-        match self {
-            Place::Dm { fox } => Some(loomfox_core::workflow_chat::dir(&company.path, fox)),
-            Place::Channel { name, .. } => company.channels.iter().find(|item| &item.name == name).map(|item| item.dir.clone()),
-        }
+    pub fn dm(company: PathBuf, bot: &str) -> Place {
+        Place { company, bot: bot.to_string(), channel: None }
     }
 
-    fn channel(&self) -> Option<String> {
-        match self {
-            Place::Channel { name, .. } => Some(name.clone()),
-            Place::Dm { .. } => None,
-        }
+    pub fn channel(company: PathBuf, bot: &str, channel: &str) -> Place {
+        Place { company, bot: bot.to_string(), channel: Some(channel.to_string()) }
+    }
+
+    /// The chat's ledger folder, in the app's state.
+    pub fn ledger_dir(&self) -> Option<PathBuf> {
+        let chat = match &self.channel {
+            Some(name) => format!("ch-{name}"),
+            None => format!("dm-{}", self.bot),
+        };
+        chat_actions::ledger_dir(&self.company, &chat)
+    }
+
+    pub fn ledger(&self) -> Ledger {
+        self.ledger_dir().map(|dir| Ledger::read(&dir)).unwrap_or_default()
     }
 }
 
@@ -71,24 +84,68 @@ pub(in crate::shell) fn made_line(made: &Made, name: &str, start: Option<&Result
     t!("chat.made", id = id, name = name, state = state).into_owned()
 }
 
+/// Whether task `made` may still start as the card says: the task is there, still for the same
+/// bot, in a project of this company, and that bot is hired and unpaused here now.
+pub(in crate::shell) fn check_start(open: &loomfox_core::Company, made: &Made) -> Result<(loomfox_core::Project, loomfox_core::task::Task), String> {
+    let id = made.id.as_deref().ok_or_else(|| t!("chat.gone").into_owned())?;
+    let roster = chat_actions::Roster::of(open, &made.assignee);
+    if !roster.projects.iter().any(|project| project == &made.project) {
+        return Err(t!("chat.gone").into_owned());
+    }
+    match roster.bots.iter().find(|bot| bot.id == made.assignee) {
+        Some(bot) if bot.available => {},
+        Some(bot) => return Err(t!("chat.paused", name = bot.name).into_owned()),
+        None => return Err(t!("chat.gone").into_owned()),
+    }
+    let project = open.projects().into_iter().find(|project| project.id == made.project).ok_or_else(|| t!("chat.gone").into_owned())?;
+    let task = loomfox_core::task::get(&project, &[], id)?;
+    if task.fox.as_deref() != Some(made.assignee.as_str()) {
+        return Err(t!("chat.reassigned").into_owned());
+    }
+    Ok((project, task))
+}
+
 impl Shell {
-    /// After an answer in a DM: starts the tasks you asked to start (through the guarded path)
-    /// and opens the page a hire, fire or lead asks for.
-    pub(in crate::shell) fn chat_after_answer(&mut self, fox: &str, acted: Option<&Acted>, window: &mut Window, cx: &mut Context<Self>) {
+    /// After an answer in a DM asked in company `place.company`: starts the tasks you asked to
+    /// start (through the guarded path) and opens the Hire page a hire asks for. Fire and Make
+    /// lead only show their card. If you have moved to another company since, nothing starts or
+    /// opens: the tasks stay made there, and a line says so.
+    pub(in crate::shell) fn chat_after_answer(&mut self, place: Place, acted: Option<&Acted>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(acted) = acted else { return };
-        let place = Place::Dm { fox: fox.to_string() };
+        if self.current_company().is_none_or(|company| company.path != place.company) {
+            self.chat_elsewhere(&place, acted, cx);
+            return;
+        }
         for made in acted.made.iter().filter(|made| made.to_start) {
             self.chat_start(place.clone(), made.clone(), cx);
         }
-        // Only while you are still in the conversation: an answer that lands later waits on its card.
-        let shown = matches!(&self.co.page, crate::shell::templates::companies::Page::Direct(open) if open == fox) || self.direct.side.is_some();
-        if let Some(opens) = acted.opens.iter().find_map(Action::opens).filter(|_| shown) {
-            self.chat_open(opens, window, cx);
+        // Only while you are still in the conversation; Fire and Make lead never open by themselves.
+        let shown = matches!(&self.co.page, crate::shell::templates::companies::Page::Direct(open) if *open == place.bot) || self.direct.side.is_some();
+        if let Some(hire) = acted.opens.iter().filter_map(Action::opens).find(|opens| matches!(opens, Opens::Hire { .. })).filter(|_| shown) {
+            self.chat_open(&place, hire, window, cx);
         }
     }
 
+    /// An answer that landed in another company than the one on screen: its tasks are made
+    /// there, nothing started, and this says so ("Reed made 2 tasks in Forge").
+    pub(in crate::shell) fn chat_elsewhere(&mut self, place: &Place, acted: &Acted, cx: &mut Context<Self>) {
+        let made = acted.made.iter().filter(|made| made.id.is_some()).count();
+        if made == 0 {
+            return;
+        }
+        let company = self.companies.iter().find(|company| company.path == place.company);
+        let name = company.and_then(|company| company.profile(&place.bot)).map(|fox| fox.name.clone()).unwrap_or_else(|| place.bot.clone());
+        let where_ = company.map(|company| company.name.clone()).unwrap_or_default();
+        let line = if made == 1 { t!("chat.made_elsewhere_one", name = name, company = where_) } else { t!("chat.made_elsewhere", name = name, count = made, company = where_) };
+        self.flash(line.into_owned(), cx);
+    }
+
     /// Opens what an action asks for: the Hire page filled in, the Fire confirm, Make lead.
-    pub(in crate::shell) fn chat_open(&mut self, opens: Opens, window: &mut Window, cx: &mut Context<Self>) {
+    /// Only in the company it was asked in.
+    pub(in crate::shell) fn chat_open(&mut self, place: &Place, opens: Opens, window: &mut Window, cx: &mut Context<Self>) {
+        if self.current_company().is_none_or(|company| company.path != place.company) {
+            return;
+        }
         match opens {
             Opens::Hire { name, role, reports_to, brief } => {
                 self.open_hire(reports_to, window, cx);
@@ -114,39 +171,43 @@ impl Shell {
         self.open_bot_page(bot, cx);
     }
 
-    /// Makes a proposal's tasks (not started; each row then has Start), kept in the ledger.
+    /// Makes a proposal's tasks (not started; each row then has Start), from the bot that
+    /// proposed them, kept in the ledger.
     fn chat_make(&mut self, place: Place, turn: String, asks: Vec<TaskAsk>, cx: &mut Context<Self>) {
-        let Some(company) = self.current_company() else { return };
-        let Some(dir) = place.ledger_dir(company) else { return };
-        let path = company.path.clone();
+        let Some(dir) = place.ledger_dir() else { return };
         let job = cx.background_executor().spawn(async move {
-            let open = loomfox_core::Company::open(&path).ok_or_else(|| "The company is gone.".to_string())?;
-            let made = chat_actions::make_tasks(&open, &asks, false);
+            let open = loomfox_core::Company::open(&place.company).ok_or_else(|| t!("chat.gone").into_owned())?;
+            // Checked again against the company as it is now.
+            let json = serde_json::json!({ "tasks": asks.iter().map(|ask| serde_json::json!({
+                "title": ask.title, "brief": ask.brief, "assignee": ask.assignee, "project": ask.project, "waits_for": ask.waits_for,
+            })).collect::<Vec<_>>() });
+            let Some(Action::Tasks { tasks }) = chat_actions::parse(&json.to_string(), &chat_actions::Roster::of(&open, &place.bot))?.into_iter().next() else {
+                return Err(t!("chat.gone").into_owned());
+            };
+            let made = chat_actions::make_tasks(&open, &place.bot, &tasks, false);
             chat_actions::record_made(&dir, &turn, &made)
         });
         cx.spawn(async move |this, cx| {
             let result = job.await;
-            let _ = this.update(cx, |this, cx| {
-                this.chat_done(result.err(), cx);
-            });
+            let _ = this.update(cx, |this, cx| this.chat_done(result.err(), cx));
         })
         .detach();
     }
 
     /// Starts task `made` through the guarded path ([`loomfox_host::decided::start_task`]), off
-    /// the UI thread, and keeps how it went in the ledger.
+    /// the UI thread, after [`check_start`], and keeps how it went in the ledger.
     pub(in crate::shell) fn chat_start(&mut self, place: Place, made: Made, cx: &mut Context<Self>) {
-        let Some(company) = self.current_company() else { return };
-        let Some(dir) = place.ledger_dir(company) else { return };
+        if self.current_company().is_none_or(|company| company.path != place.company) {
+            return;
+        }
+        let Some(dir) = place.ledger_dir() else { return };
         let Some(id) = made.id.clone() else { return };
-        let path = company.path.clone();
-        let channel = place.channel();
         let job = cx.background_executor().spawn(async move {
             let started = (|| {
-                let open = loomfox_core::Company::open(&path).ok_or_else(|| "The company is gone.".to_string())?;
-                let project = open.projects().into_iter().find(|project| project.id == made.project).ok_or_else(|| format!("There is no project {}.", made.project))?;
-                let task = loomfox_core::task::get(&project, &[], &id)?;
-                let work = loomfox_core::decided::Work { project, task, assignee: made.assignee.clone(), by: Some(loomfox_core::fox::GOD.to_string()), channel };
+                let open = loomfox_core::Company::open(&place.company).ok_or_else(|| t!("chat.gone").into_owned())?;
+                let (project, task) = check_start(&open, &made)?;
+                // You asked for it: you are who started it; the task's origin stays the bot.
+                let work = loomfox_core::decided::Work { project, task, assignee: made.assignee.clone(), by: Some(loomfox_core::fox::GOD.to_string()), channel: place.channel.clone() };
                 let globe = loomfox_core::worker::globe_of(&open.path).unwrap_or_default();
                 let claude_json = loomfox_core::folder_trust::user_claude_json().unwrap_or_default();
                 let host = || crate::host::shared().ok_or_else(|| t!("co.no_host").into_owned());
@@ -161,25 +222,31 @@ impl Shell {
         .detach();
     }
 
-    /// Stop on a started task: ends its run's session.
-    fn chat_stop(&mut self, run: u32, cx: &mut Context<Self>) {
-        let Some(company) = self.current_company() else { return };
-        let path = company.path.clone();
+    /// Stop on a started task: ends its run's session, once the run is checked to be that task's.
+    fn chat_stop(&mut self, place: &Place, run: u32, task: String, cx: &mut Context<Self>) {
+        if self.current_company().is_none_or(|company| company.path != place.company) {
+            return;
+        }
+        let path = place.company.clone();
         let Some(host) = crate::host::shared() else {
             self.co.error = Some(t!("co.no_host_stop").into());
             cx.notify();
             return;
         };
         let job = cx.background_executor().spawn(async move {
-            let open = loomfox_core::Company::open(&path).ok_or_else(|| "The company is gone.".to_string())?;
-            let file = loomfox_core::dispatch::get(&open, run).ok_or_else(|| t!("co.session_ended").into_owned())?.session_file.to_string_lossy().into_owned();
+            let open = loomfox_core::Company::open(&path).ok_or_else(|| t!("chat.gone").into_owned())?;
+            let found = loomfox_core::dispatch::get(&open, run).ok_or_else(|| t!("co.session_ended").into_owned())?;
+            if found.task.as_deref() != Some(task.as_str()) {
+                return Err(t!("chat.not_that_run").into_owned());
+            }
+            let file = found.session_file.to_string_lossy().into_owned();
             let sessions = host.list().map_err(|error| error.to_string())?;
-            let found: Vec<u64> =
+            let ids: Vec<u64> =
                 sessions.iter().filter(|info| info.exited.is_none() && info.meta.get("session").and_then(|v| v.as_str()) == Some(file.as_str())).map(|info| info.id).collect();
-            if found.is_empty() {
+            if ids.is_empty() {
                 return Err(t!("co.session_ended").into_owned());
             }
-            for id in found {
+            for id in ids {
                 host.kill_session(id).map_err(|error| error.to_string())?;
             }
             Ok(())
@@ -191,10 +258,13 @@ impl Shell {
         .detach();
     }
 
-    /// After a make, start or stop: the ledger read again, and what went wrong shown.
+    /// After a make, start or stop: the ledgers read again, and what went wrong shown.
     fn chat_done(&mut self, error: Option<String>, cx: &mut Context<Self>) {
         if let Some(path) = self.current_company().map(|company| company.path.clone()) {
-            self.direct.ledger = Ledger::read(&loomfox_core::workflow_chat::dir(&path, &self.direct.fox));
+            self.direct.ledger = Place::dm(path.clone(), &self.direct.fox).ledger();
+            if let Some(data) = self.ch.data.as_mut() {
+                data.ledger = Place::channel(path, "", &data.name).ledger();
+            }
         }
         if let Some(error) = error {
             self.co.error = Some(error);
@@ -213,6 +283,10 @@ impl Shell {
             rows.push(probed(format!("{key}-refused"), div().text_sm().text_color(theme.destructive).child(t!("chat.refused", why = why).into_owned())));
         }
         let made = ledger.made_for(turn, acted);
+        let bot = name_of(&place.bot);
+        if !made.is_empty() {
+            rows.push(div().text_xs().text_color(theme.muted_foreground).child(t!("chat.made_by", name = bot).into_owned()).into_any_element());
+        }
         for (n, item) in made.iter().enumerate() {
             let start = item.id.as_ref().and_then(|id| ledger.starts.get(id));
             let line = made_line(item, &name_of(&item.assignee), start);
@@ -227,13 +301,13 @@ impl Shell {
                 ));
                 match start {
                     Some(Ok(run)) => {
-                        let run = *run;
+                        let (run, task, place) = (*run, item.id.clone().unwrap_or_default(), place.clone());
                         row = row.child(probed(
                             format!("{key}-stop-{n}"),
                             Button::new(gpui::SharedString::from(format!("{key}-stop-{n}")), t!("chat.stop").to_string())
                                 .variant(ButtonVariant::Outline)
                                 .size(ButtonSize::Xs)
-                                .on_click(cx.listener(move |this, _, _, cx| this.chat_stop(run, cx))),
+                                .on_click(cx.listener(move |this, _, _, cx| this.chat_stop(&place, run, task.clone(), cx))),
                         ));
                     },
                     // Not started (you didn't ask, or it was refused): Start, unless it waits for another.
@@ -253,9 +327,63 @@ impl Shell {
             rows.push(row.into_any_element());
         }
         if made.is_empty() && !acted.proposed.is_empty() {
+            rows.push(div().text_xs().text_color(theme.muted_foreground).child(t!("chat.suggests", name = bot).into_owned()).into_any_element());
             for ask in &acted.proposed {
                 rows.push(div().text_sm().child(t!("chat.proposed", title = ask.title, name = name_of(&ask.assignee)).into_owned()).into_any_element());
             }
+        }
+        // What you would make or start, in full, as the bot wrote it: open until you close it.
+        let details: Vec<(String, String, String, String, Vec<String>)> = if made.is_empty() {
+            acted
+                .proposed
+                .iter()
+                .map(|ask| (ask.title.clone(), ask.brief.clone(), name_of(&ask.assignee), ask.project.clone(), ask.waits_for.iter().filter_map(|n| acted.proposed.get(*n)).map(|before| before.title.clone()).collect()))
+                .collect()
+        } else {
+            made.iter().filter(|item| item.id.is_some()).map(|item| (item.title.clone(), item.brief.clone(), name_of(&item.assignee), item.project.clone(), item.waits_for.clone())).collect()
+        };
+        if !details.is_empty() {
+            let shut = self.direct.shut.contains(key);
+            let toggle = key.to_string();
+            rows.push(probed(
+                format!("{key}-details"),
+                div()
+                    .id(gpui::SharedString::from(format!("{key}-details")))
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .cursor_pointer()
+                    .hover(|this| this.text_color(theme.foreground))
+                    .child(if shut { t!("chat.details_show", name = bot) } else { t!("chat.details_hide", name = bot) }.into_owned())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.direct.shut.remove(&toggle) {
+                            this.direct.shut.insert(toggle.clone());
+                        }
+                        cx.notify();
+                    })),
+            ));
+            if !shut {
+                for (title, brief, who, project, waits) in details {
+                    let mut facts = vec![t!("chat.for", name = who).into_owned(), t!("chat.in_project", project = project).into_owned()];
+                    if !waits.is_empty() {
+                        facts.push(t!("chat.waits_for", ids = waits.join(", ")).into_owned());
+                    }
+                    rows.push(
+                        div()
+                            .pl_3()
+                            .border_l_1()
+                            .border_color(theme.border)
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(title))
+                            .child(div().text_xs().text_color(theme.muted_foreground).child(facts.join(" · ")))
+                            .children((!brief.is_empty()).then(|| div().text_sm().child(brief)))
+                            .into_any_element(),
+                    );
+                }
+            }
+        }
+        if made.is_empty() && !acted.proposed.is_empty() {
             let (asks, turn, place) = (acted.proposed.clone(), turn.to_string(), place.clone());
             rows.push(
                 div()
@@ -273,6 +401,7 @@ impl Shell {
         }
         for (n, action) in acted.opens.iter().enumerate() {
             let Some(opens) = action.opens() else { continue };
+            let page_place = place.clone();
             let (line, button) = match &opens {
                 Opens::Hire { name, .. } => (t!("chat.hire_line", name = name).into_owned(), t!("chat.hire_open").into_owned()),
                 Opens::Fire { bot, .. } => (t!("chat.fire_line", name = name_of(bot)).into_owned(), t!("chat.fire_open").into_owned()),
@@ -289,7 +418,7 @@ impl Shell {
                         Button::new(gpui::SharedString::from(format!("{key}-page-{n}")), button)
                             .variant(ButtonVariant::Outline)
                             .size(ButtonSize::Xs)
-                            .on_click(cx.listener(move |this, _, window, cx| this.chat_open(opens.clone(), window, cx))),
+                            .on_click(cx.listener(move |this, _, window, cx| this.chat_open(&page_place, opens.clone(), window, cx))),
                     ))
                     .into_any_element(),
             );
@@ -316,14 +445,21 @@ impl Shell {
     }
 }
 
-/// The ledger of a channel's actions, in its folder.
-pub(in crate::shell) fn channel_ledger(dir: &Path) -> Ledger {
-    Ledger::read(dir)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn kitsune(root: &std::path::Path) -> PathBuf {
+        let company = root.join("kitsune");
+        std::fs::create_dir_all(company.join("projects/website")).unwrap();
+        std::fs::write(company.join("company.toml"), "name = \"Kitsune\"\n").unwrap();
+        std::fs::write(company.join("projects/website/project.toml"), "name = \"website\"\nkind = \"folder\"\n").unwrap();
+        for (id, extra) in [("reed", ""), ("mira", ""), ("wren", "paused_reason = \"budget\"\n")] {
+            std::fs::create_dir_all(company.join("foxes").join(id)).unwrap();
+            std::fs::write(company.join("foxes").join(id).join("fox.toml"), format!("name = \"{id}\"\nreports_to = \"GOD\"\n{extra}")).unwrap();
+        }
+        company
+    }
 
     #[test]
     fn a_task_row_says_who_and_where_it_stands() {
@@ -341,19 +477,43 @@ mod tests {
     #[test]
     fn a_channel_block_only_proposes() {
         let tmp = tempfile::tempdir().unwrap();
-        let company = tmp.path().join("kitsune");
-        std::fs::create_dir_all(company.join("projects/website")).unwrap();
-        std::fs::write(company.join("company.toml"), "name = \"Kitsune\"\n").unwrap();
-        std::fs::write(company.join("projects/website/project.toml"), "name = \"website\"\nkind = \"folder\"\n").unwrap();
-        for id in ["reed", "mira"] {
-            std::fs::create_dir_all(company.join("foxes").join(id)).unwrap();
-            std::fs::write(company.join("foxes").join(id).join("fox.toml"), format!("name = \"{id}\"\nreports_to = \"GOD\"\n")).unwrap();
-        }
+        let company = kitsune(tmp.path());
         let acted = channel_acted(&company, "mira", r#"{"tasks": [{"title": "Hero", "assignee": "mira", "start": true}], "lead": {"bot": "reed"}}"#);
         assert!(acted.made.is_empty());
         assert_eq!(acted.proposed.len(), 1);
         assert_eq!(acted.opens, vec![Action::Lead { bot: "reed".into() }]);
         assert!(channel_acted(&company, "mira", r#"{"lead": {"bot": "ghost"}}"#).error.is_some());
         assert!(loomfox_core::task::list(&loomfox_core::Project::open(company.join("projects/website")), &[], &|id: &str| id.to_string()).is_empty());
+    }
+
+    /// A start is checked against the company as it is now: the task must still be for the same
+    /// bot, in one of its projects, and that bot hired and unpaused.
+    #[test]
+    fn a_start_is_checked_against_the_company_now() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = kitsune(tmp.path());
+        let open = loomfox_core::Company::open(&path).unwrap();
+        let ask = |who: &str| TaskAsk { title: "Hero".into(), assignee: who.into(), project: "website".into(), ..TaskAsk::default() };
+        let made = chat_actions::make_tasks(&open, "reed", &[ask("mira"), ask("wren")], false);
+        assert!(check_start(&open, &made[0]).is_ok());
+        assert!(check_start(&open, &made[1]).unwrap_err().contains("paused"));
+        // Someone else's now: the row's assignee no longer matches.
+        let moved = Made { assignee: "reed".into(), ..made[0].clone() };
+        assert!(check_start(&open, &moved).is_err());
+        // Another project, or a task that isn't there.
+        assert!(check_start(&open, &Made { project: "secret".into(), ..made[0].clone() }).is_err());
+        assert!(check_start(&open, &Made { id: Some("KTS-99".into()), ..made[0].clone() }).is_err());
+    }
+
+    /// The ledger is per company and chat, in the app's state, not in the company's folders.
+    #[test]
+    fn each_chat_keeps_its_own_ledger_outside_the_company() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = kitsune(tmp.path());
+        let dm = Place::dm(path.clone(), "reed").ledger_dir().unwrap();
+        let channel = Place::channel(path.clone(), "mira", "general").ledger_dir().unwrap();
+        assert_ne!(dm, channel);
+        assert!(!dm.starts_with(&path) && !channel.starts_with(&path));
+        assert_ne!(dm, Place::dm(tmp.path().join("forge"), "reed").ledger_dir().unwrap());
     }
 }

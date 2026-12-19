@@ -373,7 +373,7 @@ mod tests {
         let (_tmp, dir, host, company) = fixture();
         let json = r#"{"tasks": [{"title": "Write the guide", "assignee": "theo", "start": true}, {"title": "Review it", "assignee": "mira", "waits_for": [0], "start": true}, {"title": "Budget", "assignee": "reed", "start": true}]}"#;
         let Action::Tasks { tasks: asks } = chat_actions::parse(json, &Roster::of(&company, "reed")).unwrap().remove(0) else { panic!() };
-        let made = chat_actions::make_tasks(&company, &asks, true);
+        let made = chat_actions::make_tasks(&company, "reed", &asks, true);
         assert_eq!(made.iter().map(|made| made.to_start).collect::<Vec<_>>(), [true, false, true]);
         let project = company.projects().remove(0);
         let work = |made: &chat_actions::Made| Work {
@@ -389,7 +389,7 @@ mod tests {
         assert_eq!(task::get(&project, &[], made[0].id.as_deref().unwrap()).unwrap().status, task::TaskStatus::Doing);
 
         // Wren is paused: refused before the host is asked; the task stays To do.
-        let paused = chat_actions::make_tasks(&company, &[chat_actions::TaskAsk { title: "Ship".into(), assignee: "wren".into(), project: project.id.clone(), ..Default::default() }], true);
+        let paused = chat_actions::make_tasks(&company, "reed", &[chat_actions::TaskAsk { title: "Ship".into(), assignee: "wren".into(), project: project.id.clone(), ..Default::default() }], true);
         let refused = start_task(|| panic!("the host isn't asked"), &dir.join("claude.json"), &company, &work(&paused[0]), |_| Ok(stub()));
         assert_eq!(refused.unwrap_err(), "Wren is paused · over budget");
         assert_eq!(task::get(&project, &[], paused[0].id.as_deref().unwrap()).unwrap().status, task::TaskStatus::Todo);

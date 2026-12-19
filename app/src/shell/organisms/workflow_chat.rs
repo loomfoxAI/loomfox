@@ -79,6 +79,10 @@ pub(in crate::shell) struct DirectUi {
     pub drafting: bool,
     /// What followed the answers' actions: tasks made from a proposal, and starts.
     pub ledger: loomfox_core::chat_actions::Ledger,
+    /// Action cards whose details you closed, by card key.
+    pub shut: std::collections::HashSet<String>,
+    /// The ask that was on its way when you moved to another company: its answer is kept there.
+    pub left: Option<u64>,
 }
 
 impl DirectUi {
@@ -132,6 +136,8 @@ impl DirectUi {
             making: false,
             drafting: false,
             ledger: Default::default(),
+            shut: Default::default(),
+            left: None,
         }
     }
 }
@@ -174,7 +180,7 @@ impl Shell {
         self.direct.events = crate::shell::organisms::ai::dm::dm_events(&path, fox);
         self.direct.draft = workflow_chat::draft(&path, fox);
         self.direct.drafting = workflow_chat::drafting(&path, fox);
-        self.direct.ledger = loomfox_core::chat_actions::Ledger::read(&workflow_chat::dir(&path, fox));
+        self.direct.ledger = crate::shell::organisms::chat_actions::Place::dm(path.clone(), fox).ledger();
         self.direct.fox = fox.to_string();
     }
 
@@ -383,6 +389,17 @@ impl Shell {
         cx.spawn_in(window, async move |this, cx| {
             let reply = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
+                // You moved to another company while it answered: the answer is kept in its own
+                // company and its tasks made there (data only: nothing starts, nothing opens).
+                if this.direct.left == Some(run) {
+                    this.direct.left = None;
+                    let place = crate::shell::organisms::chat_actions::Place::dm(path.clone(), &fox);
+                    let kept = reply.ok().and_then(|reply| workflow_chat::parse_reply(&reply, &offer).ok()).and_then(|reply| workflow_chat::answer(&path, &fox, &reply, written.as_ref(), &asked).ok());
+                    if let Some(acted) = kept.and_then(|turn| turn.acted) {
+                        this.chat_elsewhere(&place, &acted, cx);
+                    }
+                    return;
+                }
                 if this.direct.run != run || this.direct.fox != fox {
                     return;
                 }
@@ -396,7 +413,7 @@ impl Shell {
                     Ok(turn) => {
                         let acted = turn.acted.clone();
                         this.direct.turns.push(turn);
-                        this.chat_after_answer(&fox, acted.as_ref(), window, cx);
+                        this.chat_after_answer(crate::shell::organisms::chat_actions::Place::dm(path.clone(), &fox), acted.as_ref(), window, cx);
                         this.direct.draft = workflow_chat::draft(&path, &fox);
                         if let Some(after) = &this.direct.draft
                             && before.as_ref() != Some(after)
@@ -473,6 +490,17 @@ impl Shell {
         cx.spawn_in(window, async move |this, cx| {
             let reply = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
+                // You moved to another company while it answered: the answer is kept in its own
+                // company and its tasks made there (data only: nothing starts, nothing opens).
+                if this.direct.left == Some(run) {
+                    this.direct.left = None;
+                    let place = crate::shell::organisms::chat_actions::Place::dm(path.clone(), &fox);
+                    let kept = reply.ok().and_then(|reply| workflow_chat::answer_text(&path, &fox, &reply, written.as_ref(), &asked).ok());
+                    if let Some(acted) = kept.and_then(|turn| turn.acted) {
+                        this.chat_elsewhere(&place, &acted, cx);
+                    }
+                    return;
+                }
                 if this.direct.run != run || this.direct.fox != fox {
                     return;
                 }
@@ -484,7 +512,7 @@ impl Shell {
                     Ok(turn) => {
                         let acted = turn.acted.clone();
                         this.direct.turns.push(turn);
-                        this.chat_after_answer(&fox, acted.as_ref(), window, cx);
+                        this.chat_after_answer(crate::shell::organisms::chat_actions::Place::dm(path.clone(), &fox), acted.as_ref(), window, cx);
                     },
                     Err(why) => this.direct.error = Some(dm_error(&who, &why)),
                 }
@@ -492,6 +520,15 @@ impl Shell {
             });
         })
         .detach();
+    }
+
+    /// Before the company on screen changes: a DM answer on its way belongs to the company it
+    /// was asked in, never shown, started or opened in the next (see `chat_elsewhere`).
+    pub(in crate::shell) fn direct_leave_company(&mut self) {
+        if self.direct.busy.take().is_some() {
+            self.direct.left = Some(self.direct.run);
+        }
+        self.direct.run += 1;
     }
 
     /// Drops the draft (the conversation stays). A reply on its way is dropped too, so the draft
@@ -703,7 +740,7 @@ impl Shell {
                     extra.push(div().text_xs().text_color(brand::apricot()).child(t!("dm.updated_draft").to_string()).into_any_element());
                 }
                 if let Some(acted) = turn.acted.as_ref().filter(|_| !turn.yours()) {
-                    let place = crate::shell::organisms::chat_actions::Place::Dm { fox: dm.fox.clone() };
+                    let place = crate::shell::organisms::chat_actions::Place::dm(self.current_company().map(|company| company.path.clone()).unwrap_or_default(), &dm.fox);
                     extra.extend(self.acted_card(&format!("dm-acted-{ix}"), place, &turn.ts, acted, &dm.ledger, theme, cx));
                 }
                 if !turn.yours() && ix == last && dm.busy.is_none() && !turn.questions.is_empty() {

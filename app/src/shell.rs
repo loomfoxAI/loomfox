@@ -844,6 +844,9 @@ impl Shell {
         if ix != self.company && self.bot_blocks(pages::bot_edit::Leave::Company(ix), cx) {
             return;
         }
+        if ix != self.company {
+            self.direct_leave_company();
+        }
         self.company = ix;
         self.sync_agents(cx);
         self.load_page_data(cx);

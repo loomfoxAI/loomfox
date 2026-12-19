@@ -302,12 +302,49 @@ pub fn split(text: &str) -> (String, Option<String>) {
 /// Whether your message asks to start the work now, not only to plan it: "start", "begin",
 /// "kick off", "go ahead", "get going", "do it now", "run it".
 pub fn asks_to_start(text: &str) -> bool {
-    let lower = text.to_lowercase();
-    let words: Vec<&str> = lower.split(|ch: char| !ch.is_alphanumeric()).filter(|word| !word.is_empty()).collect();
+    // Quoted text and code are someone else's words, not yours.
+    let own = unquoted(text);
+    // A question ("should we start?") only asks.
+    if own.contains('?') {
+        return false;
+    }
+    let lower = own.to_lowercase();
+    let words: Vec<&str> = lower.split(|ch: char| !(ch.is_alphanumeric() || ch == '\'')).filter(|word| !word.is_empty()).collect();
+    // Any negation or condition ("don't", "if", "once", "after", "unless") fails closed: you
+    // get the Start button instead.
+    const HOLD: &[&str] = &[
+        "not", "no", "don't", "dont", "do't", "never", "without", "wait", "later", "hold", "if", "once", "after", "unless", "until", "when", "whenever", "before",
+        "maybe", "perhaps", "can", "will", "shall", "could", "would", "should", "might", "can't", "cannot", "won't", "shouldn't", "isn't", "haven't",
+    ];
+    if words.iter().any(|word| HOLD.contains(word) || word.ends_with("n't")) {
+        return false;
+    }
     let line = format!(" {} ", words.join(" "));
-    let starts = ["start", "starts", "begin", "kick off", "go ahead", "get going", "do it now", "run it", "get started", "get to work"];
-    let refused = ["don t start", "dont start", "do not start", "not start", "without starting", "before you start", "don t begin"];
-    starts.iter().any(|word| line.contains(&format!(" {word} "))) && !refused.iter().any(|word| line.contains(&format!(" {word} ")))
+    let starts = ["start", "start it", "start them", "begin", "kick off", "kick it off", "go ahead", "get going", "run it", "get started", "get to work"];
+    starts.iter().any(|word| line.contains(&format!(" {word} ")))
+}
+
+/// `text` without what is quoted ("…", “…”, '…' after a space) or in code (`…`, ```…```).
+fn unquoted(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut close: Option<char> = None;
+    let mut before = ' ';
+    for ch in text.chars() {
+        match close {
+            Some(end) if ch == end => close = None,
+            Some(_) => {},
+            None => match ch {
+                '"' => close = Some('"'),
+                '`' => close = Some('`'),
+                '\u{201C}' => close = Some('\u{201D}'),
+                '\u{2018}' => close = Some('\u{2019}'),
+                '\'' if before.is_whitespace() => close = Some('\''),
+                _ => out.push(ch),
+            },
+        }
+        before = ch;
+    }
+    out
 }
 
 /// Whether your message asks for tasks to be made (so the bot's tasks are made at once, not
@@ -321,6 +358,9 @@ pub fn asks_for_tasks(text: &str) -> bool {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Made {
     pub title: String,
+    /// Its brief, as the bot wrote it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub brief: String,
     pub assignee: String,
     pub project: String,
     /// Its id (KTS-12), once made.
@@ -344,11 +384,11 @@ pub struct Made {
 /// that fails leaves the ones after it that wait for it unmade. `start` says you asked to start:
 /// then a task marked start with nothing to wait for is left `to_start`, for the app to start
 /// through the guarded path.
-pub fn make_tasks(company: &Company, asks: &[TaskAsk], start: bool) -> Vec<Made> {
+pub fn make_tasks(company: &Company, by: &str, asks: &[TaskAsk], start: bool) -> Vec<Made> {
     let projects = company.projects();
     let mut made: Vec<Made> = Vec::new();
     for ask in asks {
-        let mut out = Made { title: ask.title.clone(), assignee: ask.assignee.clone(), project: ask.project.clone(), ..Made::default() };
+        let mut out = Made { title: ask.title.clone(), brief: ask.brief.clone(), assignee: ask.assignee.clone(), project: ask.project.clone(), ..Made::default() };
         let deps: Option<Vec<String>> = ask.waits_for.iter().map(|n| made.get(*n).and_then(|before| before.id.clone())).collect();
         let Some(deps) = deps else {
             out.error = Some("a task it waits for wasn't made".into());
@@ -365,7 +405,8 @@ pub fn make_tasks(company: &Company, asks: &[TaskAsk], start: bool) -> Vec<Made>
             body: ask.brief.clone(),
             fox: Some(ask.assignee.clone()),
             deps: deps.clone(),
-            by: Some(crate::fox::GOD.to_string()),
+            // The bot that proposed it is its origin; you are who asked (the start's `by`).
+            by: Some(by.to_string()),
             ..crate::task::NewTask::default()
         };
         match crate::task::create(project, &new) {
@@ -410,7 +451,7 @@ pub fn act(company: &Path, me: &str, json: Option<&str>, asked: &str) -> Option<
     let mut acted = Acted::default();
     for action in actions {
         match action {
-            Action::Tasks { tasks } if asks_for_tasks(asked) => acted.made = make_tasks(&open, &tasks, asks_to_start(asked)),
+            Action::Tasks { tasks } if asks_for_tasks(asked) => acted.made = make_tasks(&open, me, &tasks, asks_to_start(asked)),
             Action::Tasks { tasks } => acted.proposed = tasks,
             other => acted.opens.push(other),
         }
@@ -439,6 +480,16 @@ struct Entry {
 pub struct Ledger {
     pub made: std::collections::HashMap<String, Vec<Made>>,
     pub starts: std::collections::HashMap<String, Result<u32, String>>,
+}
+
+/// Where a chat's ledger is kept: the app's own state folder (`LOOMFOX_STATE_DIR`), keyed by
+/// the company's folder and the chat (`dm-reed`, `ch-general`), never a folder a bot works in,
+/// so nothing a bot writes can mark a task started or made.
+pub fn ledger_dir(company: &Path, chat: &str) -> Option<std::path::PathBuf> {
+    // FNV-1a: stable across runs, unlike the std hasher.
+    let hash = company.to_string_lossy().bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3));
+    let chat: String = chat.chars().map(|ch| if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' { ch } else { '_' }).collect();
+    Some(crate::git::state_file("chat-actions")?.join(format!("{hash:016x}")).join(chat))
 }
 
 impl Ledger {
@@ -563,7 +614,7 @@ mod tests {
         assert!(parse(r#"{"tasks": [{"title": "A", "assignee": "mira", "waits_for": [1]}, {"title": "B", "assignee": "mira"}]}"#, &roster).is_err());
         let json = r#"{"tasks": [{"title": "Design", "assignee": "mira", "start": true}, {"title": "Build", "brief": "After the design.", "assignee": "reed", "waits_for": [0], "start": true}]}"#;
         let Action::Tasks { tasks } = parse(json, &roster).unwrap().remove(0) else { panic!() };
-        let made = make_tasks(&company, &tasks, true);
+        let made = make_tasks(&company, "reed", &tasks, true);
         assert_eq!(made.len(), 2);
         let first = made[0].id.clone().unwrap();
         assert!(made[0].to_start, "asked to start, waits for nothing");
@@ -574,7 +625,7 @@ mod tests {
         assert_eq!(build.deps, vec![first]);
         assert_eq!(build.fox.as_deref(), Some("reed"));
         // Not asked to start: made, not started.
-        let made = make_tasks(&company, &tasks[..1], false);
+        let made = make_tasks(&company, "reed", &tasks[..1], false);
         assert!(!made[0].to_start && made[0].id.is_some());
     }
 
@@ -625,6 +676,60 @@ mod tests {
         assert!(!asks_to_start("startup ideas"));
         assert!(asks_for_tasks("make a task for Mira"));
         assert!(!asks_for_tasks("what do you think of the logo?"));
+        // Plain imperatives start.
+        for text in ["make a task for Mira and start it", "Kick it off.", "make 2 tasks and get started"] {
+            assert!(asks_to_start(text), "{text}");
+        }
+        // Negations, questions and conditions don't: you get the Start button.
+        for text in [
+            "don't start it yet",
+            "make it, do not start",
+            "never start before Monday",
+            "should we start?",
+            "can you start it",
+            "start it?",
+            "if the build is green, start it",
+            "once Ana replies, start it",
+            "start it after the review",
+            "start it unless Mira is busy",
+            "start it when the designs land",
+            "make the task but wait to start",
+        ] {
+            assert!(!asks_to_start(text), "{text}");
+        }
+        // Start words in quotes or code are someone else's.
+        for text in ["make a task titled \"start the migration\"", "add a task: run `start.sh`", "make a task called 'kick off the launch'", "a task “start here”"] {
+            assert!(!asks_to_start(text), "{text}");
+        }
+        // The message the user sent while Reed was drafting: drops the draft, makes, starts.
+        let said = "make a task, and start the task";
+        assert!(crate::workflow_chat::says_no_workflow(said) && asks_for_tasks(said) && asks_to_start(said));
+    }
+
+    #[test]
+    fn a_made_task_comes_from_the_bot_that_proposed_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let company = kitsune(tmp.path());
+        let json = r#"{"tasks": [{"title": "Hero", "assignee": "mira", "start": true}]}"#;
+        let acted = act(&company.path, "reed", Some(json), "make a task, and start the task").unwrap();
+        assert!(acted.made[0].to_start);
+        let project = &company.projects()[0];
+        let task = crate::task::get(project, &[], acted.made[0].id.as_deref().unwrap()).unwrap();
+        assert_eq!((task.by.as_deref(), task.fox.as_deref()), (Some("reed"), Some("mira")));
+        // A condition keeps it from starting on its own.
+        assert!(!act(&company.path, "reed", Some(json), "make a task, start it once Ana replies").unwrap().made[0].to_start);
+    }
+
+    #[test]
+    fn the_ledger_lives_in_app_state_not_a_bot_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let company = kitsune(tmp.path());
+        let dir = ledger_dir(&company.path, "dm-reed").unwrap();
+        assert!(!dir.starts_with(&company.path), "{}", dir.display());
+        assert_eq!(dir, ledger_dir(&company.path, "dm-reed").unwrap());
+        assert_ne!(dir, ledger_dir(&company.path, "ch-general").unwrap());
+        assert_ne!(dir, ledger_dir(&tmp.path().join("other"), "dm-reed").unwrap());
+        assert!(ledger_dir(&company.path, "../../x").unwrap().ends_with("______x"));
     }
 
     #[test]

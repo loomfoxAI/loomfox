@@ -56,6 +56,10 @@ pub(in crate::shell) struct ChannelData {
     pub files: std::collections::HashMap<String, Vec<std::path::PathBuf>>,
     /// When each task the posts name last moved to in progress (Unix seconds), by short id.
     pub started: std::collections::HashMap<String, u64>,
+    /// What each bot post's action block asks for, checked against the company, by post id.
+    pub acted: std::collections::HashMap<String, loomfox_core::chat_actions::Acted>,
+    /// The channel's ledger of presses on those cards (in the app's state).
+    pub ledger: loomfox_core::chat_actions::Ledger,
 }
 
 impl ChannelData {
@@ -709,7 +713,13 @@ impl Shell {
                 .collect();
             let started_tasks = started_at(&loomfox_core::activity::recent(&company_path, usize::MAX), &named);
             let runs = started;
-            (ChannelData { name: key, posts, stamp: now, finished, done: finished_ids, sessions, files, started: started_tasks }, done, runs)
+            let acted = posts
+                .iter()
+                .filter(|post| post.by != GOD)
+                .filter_map(|post| Some((post.id.clone(), crate::shell::organisms::chat_actions::channel_acted(&company_path, &post.by, &loomfox_core::chat_actions::split(&post.text).1?))))
+                .collect();
+            let ledger = crate::shell::organisms::chat_actions::Place::channel(company_path.clone(), "", &key).ledger();
+            (ChannelData { name: key, posts, stamp: now, finished, done: finished_ids, sessions, files, started: started_tasks, acted, ledger }, done, runs)
         });
         cx.spawn(async move |this, cx| {
             let (data, done, runs) = job.await;
@@ -3695,11 +3705,10 @@ impl Shell {
         // A bot's action block: shown as a card to press, never run from the post.
         let (shown_text, block) = if post.by == GOD { (post.text.clone(), None) } else { loomfox_core::chat_actions::split(&post.text) };
         let channel_name = self.ch.data.as_ref().map(|data| data.name.clone()).unwrap_or_default();
-        if let (Some(json), Some(item)) = (block, company.channels.iter().find(|item| item.name == channel_name)) {
-            let acted = crate::shell::organisms::chat_actions::channel_acted(&company.path, &post.by, &json);
-            let ledger = crate::shell::organisms::chat_actions::channel_ledger(&item.dir);
-            let place = crate::shell::organisms::chat_actions::Place::Channel { name: channel_name.clone(), post: post.id.clone() };
-            cards.extend(self.acted_card(&format!("ch-acted-{ix}"), place, &post.id, &acted, &ledger, theme, cx));
+        // Read with the posts (`ChannelData::acted`), never while drawing.
+        if let (Some(_), Some(data)) = (block, self.ch.data.as_ref()) && let Some(acted) = data.acted.get(&post.id) {
+            let place = crate::shell::organisms::chat_actions::Place::channel(company.path.clone(), &post.by, &channel_name);
+            cards.extend(self.acted_card(&format!("ch-acted-{ix}"), place, &post.id, acted, &data.ledger, theme, cx));
         }
         let data = self.ch.data.as_ref();
         let session = post.run.and_then(|run| data.and_then(|data| data.session(run)));
