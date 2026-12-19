@@ -155,10 +155,10 @@ impl Shell {
                 },
                 Action::Retry => {
                     let Some(before) = before else { continue };
-                    let (text, files, fox) = (dm.turns[before].text.clone(), dm.turns[before].files.clone(), bot.id.clone());
+                    let (turn, fox) = (dm.turns[before].clone(), bot.id.clone());
                     let button = ai::icon_button(name.clone(), REFRESH_CCW, false).on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
-                        if !this.direct_say(text.clone(), &files, window, cx) {
+                        if !this.direct_retry(&turn, window, cx) {
                             return;
                         }
                         // The message it sent reads "Retried", by its time.
