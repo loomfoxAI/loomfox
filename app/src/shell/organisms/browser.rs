@@ -141,14 +141,44 @@ struct Guard {
     pass_host: Option<String>,
     /// The last address the page was kept from going to.
     blocked: Option<String>,
+    /// You have the tab (you took it over, or the bot waits for you to sign in) until the bot's
+    /// next step that goes ahead: what you do isn't held to its rules, so a sign-in may go
+    /// through other sites (Google, Apple, the site's own login host).
+    taken: bool,
+    /// The sign-in approval that handed you the tab: when it's answered, the tab is the bot's again.
+    signin: Option<u32>,
 }
 
 impl Guard {
+    /// Whether the bot's rules block `url`'s site outright (Never): kept out even while you have
+    /// the tab, and out of the page's frames.
+    /// A web address whose site can't be read, or whose rules can't be, counts as blocked.
+    fn never(&self, url: &str) -> bool {
+        let Some(driver) = &self.driver else { return false };
+        let lower = url.trim().to_ascii_lowercase();
+        if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+            return false;
+        }
+        let Ok(host) = loomfox_core::browser::host_of(url) else { return true };
+        match loomfox_core::browser::browser(&driver.company, driver.id()) {
+            Ok(rules) => host.is_empty() || rules.site(&host) == loomfox_core::browser::Policy::Never,
+            Err(_) => true,
+        }
+    }
+
+    /// A load inside one of the page's frames: any web page but the sites the rules block.
+    pub(super) fn frame_allows(&self, url: &str) -> bool {
+        web_allowed(url) && !self.never(url)
+    }
+
     fn allows(&mut self, url: &str) -> bool {
         if !web_allowed(url) {
             return false;
         }
         let Some(driver) = &self.driver else { return true };
+        if self.taken {
+            return !self.never(url);
+        }
         let passed = self
             .pass_host
             .as_deref()
@@ -280,6 +310,20 @@ impl BrowserView {
     }
 
     pub fn set_asking(&mut self, asking: Vec<Asking>, cx: &mut Context<Self>) {
+        // A new sign-in the bot waits for hands you the tab. Only a new one: the bot's next step
+        // takes the tab back even while the sign-in still waits, and so does its answer.
+        {
+            let mut guard = self.guard.borrow_mut();
+            if let Some(ask) = asking.iter().find(|ask| ask.signs_in && !self.asking.iter().any(|old| old.n == ask.n)) {
+                guard.taken = true;
+                guard.signin = Some(ask.n);
+            } else if let Some(n) = guard.signin
+                && !asking.iter().any(|ask| ask.n == n)
+            {
+                guard.taken = false;
+                guard.signin = None;
+            }
+        }
         if self.asking != asking {
             self.asking = asking;
             cx.notify();
@@ -307,9 +351,45 @@ impl BrowserView {
         self.guard.borrow_mut().pass_host = host;
     }
 
+    /// Take over: you drive the tab (`true`) until the bot's next step takes it back (`false`).
+    pub fn set_taken(&self, taken: bool, cx: &mut Context<Self>) {
+        let mut guard = self.guard.borrow_mut();
+        // Taking the tab back ends any sign-in hand-off; taking it over keeps one, so answering
+        // that sign-in still gives the tab back.
+        if !taken {
+            guard.signin = None;
+        }
+        if guard.taken != taken {
+            guard.taken = taken;
+            cx.notify();
+        }
+    }
+
+    /// Whether the bot's rules let its tab be on `url` now: the site its step passed, or one it
+    /// may read on its own.
+    pub fn may_be_on(&self, url: &str) -> bool {
+        let guard = self.guard.borrow();
+        let Some(driver) = &guard.driver else { return true };
+        let passed = guard
+            .pass_host
+            .as_deref()
+            .is_some_and(|pass| loomfox_core::browser::host_of(url).is_ok_and(|host| host == pass));
+        web_allowed(url) && (passed || loomfox_core::browser::may_go(&driver.company, driver.id(), url))
+    }
+
     /// The address the page was last kept from going to, cleared.
     pub fn take_blocked(&self) -> Option<String> {
         self.guard.borrow_mut().blocked.take()
+    }
+
+    /// The page's address for your own browser: a web page only. A site that won't let an
+    /// embedded browser sign in (Google's sign-in) works there, but the sign-in stays in your
+    /// browser, not in this tab.
+    fn external_url(&self) -> Option<String> {
+        self.page_url().filter(|url| {
+            let lower = url.to_ascii_lowercase();
+            lower.starts_with("https://") || lower.starts_with("http://")
+        })
     }
 
     pub fn page_url(&self) -> Option<String> {
@@ -442,11 +522,11 @@ impl BrowserView {
         }
         let title_page = page.clone();
         let load_page = page.clone();
-        let guard = guard.clone();
+        let nav_guard = guard.clone();
         let built = wry::WebViewBuilder::new()
             .with_url(url)
             .with_bounds(rect)
-            .with_navigation_handler(move |url| guard.borrow_mut().allows(&url))
+            .with_navigation_handler(move |url| nav_guard.borrow_mut().allows(&url))
             .with_document_title_changed_handler(move |title| {
                 let mut page = title_page.borrow_mut();
                 page.title = Some(title);
@@ -461,6 +541,11 @@ impl BrowserView {
             .build_as_child(window);
         match built {
             Ok(webview) => {
+                #[cfg(target_os = "macos")]
+                {
+                    let guard = guard.clone();
+                    super::browser_frames::install(&webview, Box::new(move |url| guard.borrow().frame_allows(url)));
+                }
                 if std::env::var_os("LOOMFOX_LOG_PAGES").is_some() {
                     eprintln!("loomfox: web view embedded at {bounds:?}, frame {:?}", webview.bounds().ok());
                 }
@@ -599,6 +684,8 @@ impl BrowserView {
             format!("Waiting for you · {} paused", driver.who())
         } else if let Some(ask) = self.asking.first() {
             format!("{} asks: {}", driver.who(), ask.title)
+        } else if self.guard.borrow().taken {
+            format!("You have the tab · {}'s next step takes it back", driver.who())
         } else {
             format!("{} browser · links and redirects follow its browser rules", driver.whose())
         };
@@ -708,7 +795,7 @@ impl BrowserView {
     /// Code mode's Browser tab: the address bar with who drives, a sign-in hand-off banner,
     /// the page, and a status line.
     fn render_code(&mut self, company: &str, theme: &crate::tokens::theme::Theme, loading: bool, cx: &mut Context<Self>) -> gpui::Div {
-        use crate::tokens::icons::{CHEVRON_LEFT, CHEVRON_RIGHT, ROTATE_CW, X, icon};
+        use crate::tokens::icons::{CHEVRON_LEFT, CHEVRON_RIGHT, EXTERNAL_LINK, ROTATE_CW, X, icon};
         let nav = |id: &'static str, glyph: &'static [u8]| {
             div()
                 .id(id)
@@ -725,9 +812,10 @@ impl BrowserView {
         let driver = self.guard.borrow().driver.clone();
         let first = self.asking.first().cloned();
         let signs_in = first.as_ref().is_some_and(|ask| ask.signs_in);
-        // While a bot waits on a sign-in you drive; else the bot does.
+        // While you have the tab (a take over, a sign-in the bot waits for) you drive; else the bot does.
+        let yours = signs_in || self.guard.borrow().taken;
         let chip = driver.as_ref().map(|driver| {
-            let who = if signs_in { "You".to_string() } else { driver.name.clone() };
+            let who = if yours { "You".to_string() } else { driver.name.clone() };
             div()
                 .flex_none()
                 .h(px(28.0))
@@ -740,7 +828,7 @@ impl BrowserView {
                 .border_color(theme.border)
                 .text_xs()
                 .text_color(theme.foreground)
-                .child(div().size(px(6.0)).rounded_full().bg(if signs_in { theme.foreground } else { brand::fox_orange() }))
+                .child(div().size(px(6.0)).rounded_full().bg(if yours { theme.foreground } else { brand::fox_orange() }))
                 .child(format!("{who} · driving"))
         });
         let take = first.filter(|ask| !ask.signs_in).map(|ask| {
@@ -769,6 +857,10 @@ impl BrowserView {
                 }
             })))
             .child(div().flex_1().min_w_0().mx_1().child(self.url_bar.clone()))
+            .children(self.external_url().map(|url| {
+                crate::ui::tooltip::Tooltip::new("web-external-tip", "Open in your browser")
+                    .trigger(nav("web-external", EXTERNAL_LINK).on_click(move |_, _, cx| cx.open_url(&url)))
+            }))
             .children(chip)
             .children(take);
         let banner = driver
@@ -836,7 +928,10 @@ impl Render for BrowserView {
                     this.reload();
                 }
             })))
-            .child(div().flex_1().min_w_0().child(self.url_bar.clone()));
+            .child(div().flex_1().min_w_0().child(self.url_bar.clone()))
+            .children(self.external_url().map(|url| {
+                nav("web-external", "Open in your browser").on_click(move |_, _, cx| cx.open_url(&url))
+            }));
         let body = self.page_body(&theme, cx);
         let strip = self.guard.borrow().driver.clone().map(|driver| self.strip(&driver, &theme, cx));
         div()
@@ -892,6 +987,21 @@ mod tests {
         bots.pass_host = Some("other.example.org".into());
         assert!(bots.allows("https://other.example.org/next"), "a step the rules let through keeps its redirects");
         assert!(!bots.allows("file:///etc/passwd"));
+
+        bots.pass_host = None;
+        bots.taken = true;
+        assert!(bots.allows("https://accounts.google.com/o/oauth2"), "a tab you have isn't held to the bot's rules");
+        assert!(!bots.allows("file:///etc/passwd"));
+        bots.taken = false;
+        assert!(!bots.allows("https://accounts.google.com/o/oauth2"), "the bot's step takes the tab back");
+
+        loomfox_core::browser::set_site(&bots.driver.as_ref().unwrap().company, "rae", "tracker.example.net", loomfox_core::browser::Policy::Never).unwrap();
+        bots.taken = true;
+        assert!(!bots.allows("https://tracker.example.net/"), "a site the rules block stays blocked while you have the tab");
+        assert!(bots.frame_allows("https://newassets.hcaptcha.com/captcha/v1/static/hcaptcha.html"), "a page's frames load");
+        assert!(!bots.frame_allows("https://ads.tracker.example.net/frame"), "but not from a site the rules block");
+        assert!(!bots.frame_allows("file:///etc/passwd"));
+        assert!(!bots.frame_allows("https://bad_host!.example.net/"), "an address whose site can't be read stays out");
     }
 
     #[test]

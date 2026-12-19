@@ -13,6 +13,8 @@ pub(super) mod project_forms;
 pub(super) mod code_sidebar;
 pub(crate) mod browser;
 pub(crate) mod browser_bridge;
+#[cfg(target_os = "macos")]
+mod browser_frames;
 pub(super) mod budgets;
 pub(super) mod commands_menu;
 pub(super) mod company_find;
