@@ -406,6 +406,26 @@ pub fn start(host: &Arc<Host>, company: &Company, spec: AgentSpec, start: Start)
         None if project.kind == ProjectKind::Code => project.repo().ok_or_else(|| format!("{} has no repository.", project.name))?,
         None => project.work_dir(),
     };
+    // A folder macOS keeps private (Documents, Desktop, Downloads) that Loomfox hasn't been let
+    // into: nothing starts, and an access request waits in Needs you. Once macOS lets Loomfox
+    // in, you start the run again yourself; nothing of this one is kept.
+    if company.foxes().iter().any(|fox| fox.id == worker)
+        && let Some(protected) = loomfox_core::blockers::macos_blocked(&folder)
+    {
+        let new = approval::blocks::NewMacosAsk {
+            fox: worker.to_string(),
+            name: name_of(company, worker),
+            agent: spec.name.clone(),
+            path: folder.to_string_lossy().into_owned(),
+            folder: protected.to_string(),
+            project: project.id.clone(),
+            project_name: project.name.clone(),
+            task: task.map(|task| task.key.clone()),
+            channel: channel.map(str::to_string),
+        };
+        approval::blocks::ask_macos(&company.path, &new)?;
+        return Err(format!("{} is waiting for macOS to let Loomfox into {}.", name_of(company, worker), protected));
+    }
     // A bot's run in a project folder its agent hasn't been told to trust is held here, before
     // anything starts: it would only stop at the agent's question. You answer in Needs you.
     let trusted = if project.id.is_empty() || !company.foxes().iter().any(|fox| fox.id == worker) {
@@ -886,18 +906,39 @@ pub fn allow_folder(
         return Ok(answer_all(|| host, globe, &company, &channel, &post, std::slice::from_ref(&ask.fox), claude_json));
     }
     // A project run held before it started: it starts now, as it would have.
-    let held = ask.project.as_ref().zip(ask.prompt.as_ref()).and_then(|(id, prompt)| {
+    if let Some(answered) = start_held(host, globe, &company, &ask, item.channel.as_deref(), claude_json) {
+        return Ok(answered);
+    }
+    // Nothing held to start again (a run that got to the question on its own has ended).
+    let note = match &ask.session {
+        Some(_) => format!("{name} can work there now. The run stopped at the question has ended: start it again from its task."),
+        None => format!("{name} can work there now."),
+    };
+    Ok(Answered { each: Vec::new(), notes: vec![note] })
+}
+
+/// A project run held before it started (`ask`, its access request: folder trust or a macOS
+/// block), started now as it would have been. None when nothing was held.
+fn start_held(host: Result<Arc<Host>, String>, globe: &Path, company: &Company, ask: &approval::AccessRequest, channel: Option<&str>, claude_json: &Path) -> Option<Answered> {
+    let name = name_of(company, &ask.fox);
+    let held = ask.project.as_ref().zip(ask.prompt.as_ref())?;
+    // A bot paused or over budget since it was held doesn't start now.
+    if let Some(why) = refusal(company, &ask.fox) {
+        return Some(Answered { each: vec![(ask.fox.clone(), Woken::Waiting(why.clone()))], notes: vec![why] });
+    }
+    let held = Some(held).and_then(|(id, prompt)| {
         let project = company.projects().into_iter().find(|project| project.id == *id && !project.removed)?;
         Some((project, prompt))
     });
-    if let Some((project, prompt)) = held {
+    let (project, prompt) = held?;
+    {
         let started = (|| {
             // The agent it was held with ("Codex"), else the bot's own.
             let file = AgentsFile::load(&AgentsFile::path(globe)).unwrap_or_default();
             let named = catalog::agents(&file).into_iter().find(|spec| spec.name == ask.agent);
             let spec = match named {
                 Some(spec) => spec,
-                None => agent_of(globe, &company, &ask.fox).map_err(|why| Refusal { name: name.clone(), why }.line())?,
+                None => agent_of(globe, company, &ask.fox).map_err(|why| Refusal { name: name.clone(), why }.line())?,
             };
             let task = match &ask.task {
                 Some(key) => {
@@ -907,30 +948,24 @@ pub fn allow_folder(
                 None => None,
             };
             let host = host.clone()?;
-            start(&host, &company, spec, Start {
+            start(&host, company, spec, Start {
                 project: &project,
                 worker: &ask.fox,
                 prompt: prompt.clone(),
                 task: task.as_ref(),
                 by: Some(loomfox_core::fox::GOD.to_string()),
                 goal: task.as_ref().and_then(|task| task.goal),
-                channel: item.channel.as_deref(),
+                channel,
                 thread: ask.thread.clone(),
                 post: None,
                 claude_json,
             })
         })();
-        return Ok(match started {
+        Some(match started {
             Ok(n) => Answered { each: vec![(ask.fox.clone(), Woken::Started(n))], notes: Vec::new() },
             Err(why) => Answered { each: vec![(ask.fox.clone(), Woken::Waiting(why.clone()))], notes: vec![why] },
-        });
+        })
     }
-    // Nothing held to start again (a run that got to the question on its own has ended).
-    let note = match &ask.session {
-        Some(_) => format!("{name} can work there now. The run stopped at the question has ended: start it again from its task."),
-        None => format!("{name} can work there now."),
-    };
-    Ok(Answered { each: Vec::new(), notes: vec![note] })
 }
 
 /// Who an Allow on a folder request lets work where, from narrowest to widest: the bots with
@@ -1210,6 +1245,62 @@ mod tests {
     fn mention(host: &Arc<Host>, company: &Company, channel: &Channel, text: &str) -> (Post, Vec<Outcome>) {
         let posted = channel::post(company, channel, &Sender::You, text, None, &live_files(host)).unwrap();
         (posted.post, posted.calls.into_iter().map(|call| call.outcome).collect())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_held_run_of_a_bot_paused_since_waits_on() {
+        let (tmp, _host, company) = fixture();
+        let ask = approval::AccessRequest { fox: "wren".into(), project: Some("shop".into()), prompt: Some("Tidy the shop".into()), ..approval::AccessRequest::default() };
+        let answered = start_held(Err("no host".into()), tmp.path(), &company, &ask, None, &tmp.path().join(".claude.json")).unwrap();
+        let why = refusal(&company, "wren").unwrap();
+        assert!(matches!(&answered.each[..], [(fox, Woken::Waiting(said))] if fox == "wren" && *said == why), "{answered:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_run_macos_keeps_out_starts_nothing_and_waits_in_needs_you() {
+        let (tmp, host, company) = fixture();
+        loomfox_core::git::use_trust_file_on_this_thread(tmp.path().join("state/trusted-repos.toml"));
+        let fox = company.path.join("foxes/mira");
+        std::fs::create_dir_all(&fox).unwrap();
+        std::fs::write(fox.join("fox.toml"), "name = \"Mira\"\nreports_to = \"GOD\"\nagent = \"claude\"\n").unwrap();
+        let company = Company::open(&company.path).unwrap();
+        let claude_json = tmp.path().join(".claude.json");
+        std::fs::write(&claude_json, "{}").unwrap();
+        let specs = loomfox_agents::catalog::builtins();
+        let claude = specs.iter().find(|spec| spec.id == "claude").unwrap().clone();
+        let shop = company.projects().into_iter().find(|project| project.id == "shop").unwrap();
+        let folder = shop.work_dir();
+        std::fs::create_dir_all(&folder).unwrap();
+        loomfox_core::blockers::pretend_macos_blocks_on_this_thread(Some(shop.path.clone()));
+        let held = || Start {
+            project: &shop,
+            worker: "mira",
+            prompt: "Tidy the shop".into(),
+            task: None,
+            by: None,
+            goal: None,
+            channel: None,
+            thread: None,
+            post: None,
+            claude_json: &claude_json,
+        };
+        // Held before anything starts: one macOS request, nothing running.
+        let why = start(&host, &company, claude.clone(), held()).unwrap_err();
+        assert!(why.contains("waiting for macOS"), "{why}");
+        assert!(start(&host, &company, claude, held()).is_err());
+        assert!(host.list().unwrap().is_empty(), "nothing started");
+        let asks: Vec<approval::Approval> = approval::list(&company.path).into_iter().filter(|item| item.kind == approval::Kind::Access).collect();
+        assert_eq!(asks.len(), 1, "{asks:?}");
+        assert_eq!(asks[0].access.as_ref().unwrap().kind, approval::AccessKind::Macos);
+        assert_eq!(asks[0].access.as_ref().unwrap().prompt, None, "nothing of the run is kept");
+        // macOS lets Loomfox in: the next start goes ahead past the check (here to the trust
+        // question), and nothing started by itself meanwhile.
+        loomfox_core::blockers::pretend_macos_blocks_on_this_thread(None);
+        let claude = specs.iter().find(|spec| spec.id == "claude").unwrap().clone();
+        assert!(!start(&host, &company, claude, held()).unwrap_err().contains("macOS"));
+        assert!(host.list().unwrap().is_empty());
     }
 
     #[cfg(unix)]

@@ -166,12 +166,12 @@ pub fn call_hash(tool: &str, cwd: &str, target: &str) -> String {
     hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn canonical(company: &Path) -> String {
+pub(crate) fn canonical(company: &Path) -> String {
     company.canonicalize().unwrap_or_else(|_| company.to_path_buf()).to_string_lossy().into_owned()
 }
 
 /// A file in Loomfox's own state folder `dir`, named for `key`.
-fn state_path(dir: &str, key: &str) -> Option<PathBuf> {
+pub(crate) fn state_path(dir: &str, key: &str) -> Option<PathBuf> {
     use sha2::Digest;
     let name: String = sha2::Sha256::digest(key.as_bytes()).iter().take(16).map(|byte| format!("{byte:02x}")).collect();
     crate::git::state_file(dir).map(|dir| dir.join(format!("{name}.json")))

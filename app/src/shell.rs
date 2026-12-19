@@ -618,6 +618,8 @@ impl Shell {
     fn refresh(&mut self, cx: &mut Context<Self>) {
         // Plan usage is asked at most every 5 minutes (refresh_plans keeps to that).
         self.refresh_plans(false, cx);
+        // A run macOS held starts again once macOS lets Loomfox in.
+        self.watch_macos(cx);
         if self.refreshing {
             self.refresh_again = true;
             return;
