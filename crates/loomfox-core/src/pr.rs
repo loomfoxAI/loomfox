@@ -241,7 +241,9 @@ pub fn open(project: &Project, task: &Task) -> Result<(Task, Pr), String> {
         return Err(format!("Commit the task's changes first ({files} not committed): a pull request has only commits."));
     }
     let gh = ready()?;
-    git::push_branch(&dir, &branch)?;
+    let pushed = git::push_branch(&dir, &branch);
+    crate::approval::blocks::note_git(project, &repo, "push", &pushed, task.id.as_deref().or(Some(task.key.as_str())));
+    pushed?;
     let body = if task.body.trim().is_empty() { task.id.clone().map(|id| format!("Task {id}")).unwrap_or_default() } else { task.body.clone() };
     // A task from origin/main asks to land on main.
     let base = task::merge_target(&base);
