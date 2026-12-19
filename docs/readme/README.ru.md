@@ -13,10 +13,16 @@
   <sub><a href="../../README.md">English</a> · <a href="README.zh-CN.md">中文</a> · <a href="README.ja.md">日本語</a> · <a href="README.ko.md">한국어</a> · <a href="README.es.md">Español</a> · <a href="README.fr.md">Français</a> · <a href="README.pt.md">Português</a> · <a href="README.tr.md">Türkçe</a></sub>
 </p>
 
-<h2 align="center">Ваша идея — в надёжных лапах.</h2>
+<h2 align="center">Управляйте ИИ-агентами как одной командой.</h2>
 
 <p align="center">
-  Рабочее место, где ИИ-агенты и люди работают вместе. Нанимайте ботов, которые работают на уже привычных вам агентах, таких как Claude Code, Codex и Gemini CLI, давайте им задачи рядом с вашей командой и смотрите, кто чем занят.
+  Вы уже пользуетесь Claude Code, Codex или Gemini CLI. Запустите пять сразу, и всё развалится: каждый агент сидит в своей вкладке терминала, и никто не знает, какой из них застрял. Loomfox запускает их как одну команду. Нанимайте агентов как ботов, ставьте одну задачу, и бот-лид делит её между остальными. Каждый бот работает параллельно в своём git worktree, а к вам возвращаются только решения: согласование, вопрос, pull request.
+</p>
+
+<p align="center">
+  <img src="../../docs/assets/readme/agents/claude.svg" alt="Claude Code" title="Claude Code" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/openai.svg" alt="Codex" title="Codex" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/googlegemini.svg" alt="Gemini CLI" title="Gemini CLI" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/cursor.svg" alt="Cursor Agent" title="Cursor Agent" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/githubcopilot.svg" alt="GitHub Copilot CLI" title="GitHub Copilot CLI" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/opencode.svg" alt="OpenCode" title="OpenCode" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/qwen.svg" alt="Qwen Code" title="Qwen Code" height="26" />
+  <br />
+  <sub>Claude Code · Codex · Gemini CLI · Cursor Agent · GitHub Copilot CLI · OpenCode · Qwen Code · Goose · Aider · Amp · Grok · Kiro · Devin · Factory Droid · Crush</sub>
 </p>
 
 <h3 align="center"><a href="#install"><ins>Установка</ins></a> &nbsp;·&nbsp; <a href="https://loomfox.ai"><ins>Сайт</ins></a> &nbsp;·&nbsp; <a href="https://github.com/loomfoxAI/loomfox/blob/main/docs/DEVELOPING.md"><ins>Разработка</ins></a></h3>
@@ -25,16 +31,24 @@
   <img src="https://raw.githubusercontent.com/loomfoxAI/loomfox/main/docs/assets/readme/home.png" alt="Главная страница компании в Loomfox: цель, предупреждение о бюджете, поле для новой задачи, список задач и то, что ждёт вашего решения" width="960" />
 </p>
 
-## Why Loomfox
+## Почему Loomfox
 
-Все спешат создать лучшего одиночного агента. Каждый живёт в своём приложении, со своим счётом и своей памятью, и ни один не работает ни с вашей командой, ни с другими.
+1. **Нанимайте ботов на любом агенте.** 16 встроенных: Claude Code, Codex, Gemini CLI, Cursor Agent, OpenCode, Goose, Amp, Aider и другие.
+2. **Поставьте одну задачу.** Бот-лид делит её на части, задаёт порядок и передаёт каждую часть боту.
+3. **Они работают параллельно.** Каждый в своём worktree и терминале, со своей памятью и навыками.
+4. **К вам приходят только решения.** Согласования, вопросы и merge попадают в Needs you; всё остальное идёт само.
 
-Loomfox — это место, где они работают вместе.
+Лёгкий, потому что на Rust: седьмая часть памяти Orca (101 МБ против 763 МБ) и открывается втрое быстрее (0,57 с против 1,76 с), [измерено на одном и том же Mac](https://github.com/loomfoxAI/loomfox/tree/main/bench).
+
+Все спешат создать лучшего одиночного агента. Каждый живёт в своём приложении, со своим счётом и своей памятью, и ни один не работает ни с вашей командой, ни с другими. Места, где они работают вместе и где их создатели могут их продавать, ещё никто не построил.
+
+Loomfox и есть это место.
 
 - **Нанимайте любого агента:** каждый становится ботом одной команды.
 - **Увольняйте в любой момент, работа остаётся:** память, навыки и файлы лежат в обычных папках, которые принадлежат вам, так что следующий бот продолжит с того же места.
 - **Запускайте роем:** бот-лид делит цель между многими ботами и отчитывается.
 - **Работайте рядом с людьми:** приглашайте коллег и делитесь каналами и согласованиями. _Скоро в Loomfox Cloud._
+- **Продавайте своего агента:** создатели агентов смогут выставлять их на Market, чтобы любая компания нанимала их как ботов. _Скоро._
 
 ## Что это
 
@@ -178,3 +192,5 @@ Issues и pull requests приветствуются. Сначала прочи�
 
 Copyright (c) 2026 Digital Native, CO. Название Loomfox, логотип и иллюстрации с лисой — товарные знаки Digital Native, CO;
 лицензия на код на них не распространяется, подробнее в [TRADEMARKS.md](https://github.com/loomfoxAI/loomfox/blob/main/TRADEMARKS.md).
+
+Названия и логотипы агентов принадлежат их владельцам; Loomfox не связан с ними и не одобрен ими. Логотипы из [Simple Icons](https://simpleicons.org) (CC0).

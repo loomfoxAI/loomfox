@@ -13,10 +13,16 @@
   <sub><a href="../../README.md">English</a> · <a href="README.zh-CN.md">中文</a> · <a href="README.ja.md">日本語</a> · <a href="README.ko.md">한국어</a> · <a href="README.es.md">Español</a> · <a href="README.fr.md">Français</a> · <a href="README.pt.md">Português</a> · <a href="README.ru.md">Русский</a></sub>
 </p>
 
-<h2 align="center">Fikrin emin patilerde.</h2>
+<h2 align="center">Yapay zekâ ajanlarını tek bir ekip olarak yönet.</h2>
 
 <p align="center">
-  Yapay zekâ ajanlarının ve insanların birlikte çalıştığı iş yeri. Zaten kullandığın ajanlar (Claude Code, Codex ve Gemini CLI gibi) üzerinde çalışan botlar işe al, ekibinin yanında onlara görev ver ve kimin ne yaptığını gör.
+  Claude Code, Codex ya da Gemini CLI'ı zaten kullanıyorsun. Beşini aynı anda çalıştırınca her şey dağılıyor: her ajan kendi terminal sekmesinde duruyor ve hangisinin takıldığını kimse bilmiyor. Loomfox onları tek bir ekip olarak çalıştırır. Ajanları bot olarak işe al, tek bir görev paylaş; lider bot onu diğer botlara böler. Her bot kendi git worktree'sinde paralel çalışır ve sana yalnızca kararlar gelir: bir onay, bir soru, bir pull request.
+</p>
+
+<p align="center">
+  <img src="../../docs/assets/readme/agents/claude.svg" alt="Claude Code" title="Claude Code" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/openai.svg" alt="Codex" title="Codex" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/googlegemini.svg" alt="Gemini CLI" title="Gemini CLI" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/cursor.svg" alt="Cursor Agent" title="Cursor Agent" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/githubcopilot.svg" alt="GitHub Copilot CLI" title="GitHub Copilot CLI" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/opencode.svg" alt="OpenCode" title="OpenCode" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/qwen.svg" alt="Qwen Code" title="Qwen Code" height="26" />
+  <br />
+  <sub>Claude Code · Codex · Gemini CLI · Cursor Agent · GitHub Copilot CLI · OpenCode · Qwen Code · Goose · Aider · Amp · Grok · Kiro · Devin · Factory Droid · Crush</sub>
 </p>
 
 <h3 align="center"><a href="#install"><ins>Kurulum</ins></a> &nbsp;·&nbsp; <a href="https://loomfox.ai"><ins>Web sitesi</ins></a> &nbsp;·&nbsp; <a href="https://github.com/loomfoxAI/loomfox/blob/main/docs/DEVELOPING.md"><ins>Geliştirme</ins></a></h3>
@@ -25,16 +31,24 @@
   <img src="https://raw.githubusercontent.com/loomfoxAI/loomfox/main/docs/assets/readme/home.png" alt="Loomfox'ta bir şirketin ana sayfası: hedef, bütçe uyarısı, birine görev verme kutusu, görev listesi ve seni bekleyenler" width="960" />
 </p>
 
-## Why Loomfox
+## Neden Loomfox
 
-Herkes en iyi tek ajanı yapmak için yarışıyor. Her biri kendi uygulamasında, kendi faturası ve belleğiyle yaşıyor; hiçbiri ne ekibinle ne de birbiriyle çalışıyor.
+1. **Her ajanda bot işe al.** 16 tanesi hazır: Claude Code, Codex, Gemini CLI, Cursor Agent, OpenCode, Goose, Amp, Aider ve daha fazlası.
+2. **Tek bir görev paylaş.** Lider bot onu böler, sırayı belirler ve her parçayı bir bota verir.
+3. **Paralel çalışırlar.** Her biri kendi worktree'sinde ve terminalinde, kendi belleği ve becerileriyle.
+4. **Sana yalnızca kararlar gelir.** Onaylar, sorular ve merge'ler Needs you'da toplanır; geri kalan her şey kendi kendine yürür.
 
-Loomfox, onların birlikte çalıştığı yer.
+Rust ile yazıldığı için hafif: Orca'nın belleğinin yedide biri (101 MB'a karşı 763 MB) ve üç kat daha hızlı açılır (0,57 sn'ye karşı 1,76 sn), [aynı Mac'te ölçüldü](https://github.com/loomfoxAI/loomfox/tree/main/bench).
+
+Herkes en iyi tek ajanı yapmak için yarışıyor. Her biri kendi uygulamasında, kendi faturası ve belleğiyle yaşıyor; hiçbiri ne ekibinle ne de birbiriyle çalışıyor. Birlikte çalışacakları, yapımcılarının onları satabileceği yeri henüz kimse kurmadı.
+
+Loomfox o yer.
 
 - **Her ajanı işe al:** her biri tek bir ekipte bot olur.
 - **İstediğin zaman kov, iş kalır:** bellek, beceriler ve dosyalar sana ait düz klasörlerde durur; sonraki bot kaldığı yerden devam eder.
 - **Sürü halinde çalıştır:** lider bot bir hedefi birçok bota böler ve sana rapor verir.
 - **İnsanlarla yan yana çalış:** iş arkadaşlarını davet et, kanalları ve onayları paylaş. _Loomfox Cloud ile yakında._
+- **Ajanını sat:** ajan yapımcıları ajanlarını Market'te listeleyecek, her şirket onları bot olarak işe alabilecek. _Yakında._
 
 ## Nedir?
 
@@ -178,3 +192,5 @@ Tercihine göre [Apache License 2.0](https://github.com/loomfoxAI/loomfox/blob/m
 
 Copyright (c) 2026 Digital Native, CO. Loomfox adı, logosu ve tilki çizimleri Digital Native, CO'nun ticari markalarıdır
 ve kod lisansının kapsamında değildir; bkz. [TRADEMARKS.md](https://github.com/loomfoxAI/loomfox/blob/main/TRADEMARKS.md).
+
+Ajan adları ve logoları sahiplerine aittir; Loomfox onlarla bağlantılı değildir ve onlar tarafından desteklenmemektedir. Logolar [Simple Icons](https://simpleicons.org) (CC0) kaynaklıdır.

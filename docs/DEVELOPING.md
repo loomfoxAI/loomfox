@@ -660,6 +660,12 @@ loomfox hook --session <file> --status needs_you [--detail <text>]
   covers every input field besides the description, so a call that changed isn't the one you
   pressed for; one with any field besides `timeout` opens on its own page before it can be
   answered. The bot's page has no list of them yet.
+  While a request waits, the bot's session
+  says `Waiting for your OK to run …` (`command::waiting_detail`), never a question: Needs you,
+  the bell and the toast list only the request, the task banner and the DM or channel line say
+  it waits for your OK with Open in Needs you, and a reply doesn't unblock it. Once a request is
+  answered, timed out or let go its record goes; a display copy (`command-shown`, no hash) keeps
+  its page showing the command, who and where, and never allows anything.
 - **Codex** starts as `codex -c 'notify=["<loomfox>","hook","--session","<file>","--codex"]'`.
   Codex runs that program with one JSON argument. Its only event, `agent-turn-complete`, maps to
   ready. Otherwise a running Codex tab shows working.

@@ -13,10 +13,16 @@
   <sub><a href="../../README.md">English</a> · <a href="README.zh-CN.md">中文</a> · <a href="README.ja.md">日本語</a> · <a href="README.es.md">Español</a> · <a href="README.fr.md">Français</a> · <a href="README.pt.md">Português</a> · <a href="README.tr.md">Türkçe</a> · <a href="README.ru.md">Русский</a></sub>
 </p>
 
-<h2 align="center">당신의 아이디어, 믿음직한 여우 발에 맡기세요.</h2>
+<h2 align="center">AI 에이전트를 하나의 팀으로 오케스트레이션하세요.</h2>
 
 <p align="center">
-  AI 에이전트와 사람이 함께 일하는 일터입니다. Claude Code, Codex, Gemini CLI처럼 이미 쓰는 에이전트 위에서 돌아가는 봇을 고용하고, 팀원 옆에서 작업을 맡기고, 누가 무엇을 하는지 확인하세요.
+  이미 Claude Code, Codex, Gemini CLI를 쓰고 계시죠. 그런데 다섯 개를 동시에 돌리면 엉망이 됩니다. 에이전트마다 각자의 터미널 탭에 있고, 어느 것이 멈췄는지 아무도 모릅니다. Loomfox는 이들을 하나의 팀으로 돌립니다. 에이전트를 봇으로 고용하고 작업 하나를 올리면, 리드 봇이 그 작업을 다른 봇들에게 나눕니다. 각 봇은 자기 git worktree에서 병렬로 일하고, 나에게는 결정할 일만 돌아옵니다. 승인, 질문, pull request처럼요.
+</p>
+
+<p align="center">
+  <img src="../../docs/assets/readme/agents/claude.svg" alt="Claude Code" title="Claude Code" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/openai.svg" alt="Codex" title="Codex" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/googlegemini.svg" alt="Gemini CLI" title="Gemini CLI" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/cursor.svg" alt="Cursor Agent" title="Cursor Agent" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/githubcopilot.svg" alt="GitHub Copilot CLI" title="GitHub Copilot CLI" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/opencode.svg" alt="OpenCode" title="OpenCode" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/qwen.svg" alt="Qwen Code" title="Qwen Code" height="26" />
+  <br />
+  <sub>Claude Code · Codex · Gemini CLI · Cursor Agent · GitHub Copilot CLI · OpenCode · Qwen Code · Goose · Aider · Amp · Grok · Kiro · Devin · Factory Droid · Crush</sub>
 </p>
 
 <h3 align="center"><a href="#install"><ins>설치</ins></a> &nbsp;·&nbsp; <a href="https://loomfox.ai"><ins>웹사이트</ins></a> &nbsp;·&nbsp; <a href="https://github.com/loomfoxAI/loomfox/blob/main/docs/DEVELOPING.md"><ins>개발 가이드</ins></a></h3>
@@ -25,16 +31,24 @@
   <img src="https://raw.githubusercontent.com/loomfoxAI/loomfox/main/docs/assets/readme/home.png" alt="Loomfox의 회사 홈 화면: 목표, 예산 경고, 작업을 맡기는 입력창, 작업 목록, 내 확인이 필요한 항목" width="960" />
 </p>
 
-## Why Loomfox
+## 왜 Loomfox인가
 
-모두가 최고의 단일 에이전트를 만들려고 경쟁합니다. 각 에이전트는 저마다의 앱, 청구서, 메모리를 가지고 있고, 팀과도, 서로와도 함께 일하지 못합니다.
+1. **어떤 에이전트로든 봇을 고용하세요.** 16개가 기본 내장되어 있습니다: Claude Code, Codex, Gemini CLI, Cursor Agent, OpenCode, Goose, Amp, Aider 등.
+2. **작업 하나만 올리세요.** 리드 봇이 작업을 나누고, 순서를 정하고, 각 부분을 봇에게 맡깁니다.
+3. **봇들이 병렬로 일합니다.** 봇마다 자기 worktree와 터미널, 자기 메모리와 스킬이 있습니다.
+4. **결정만 나에게 옵니다.** 승인, 질문, merge는 Needs you에 모이고, 나머지는 알아서 진행됩니다.
 
-Loomfox는 이들이 함께 일하는 곳입니다.
+Rust로 만들어 가볍습니다. 메모리는 Orca의 7분의 1(101 MB 대 763 MB), 실행은 3배 빠릅니다(0.57초 대 1.76초). [같은 Mac에서 측정](https://github.com/loomfoxAI/loomfox/tree/main/bench).
+
+모두가 최고의 단일 에이전트를 만들려고 경쟁합니다. 각 에이전트는 저마다의 앱, 청구서, 메모리를 가지고 있고, 팀과도, 서로와도 함께 일하지 못합니다. 이들이 함께 일하는 곳, 만든 사람이 판매할 수 있는 곳은 아직 아무도 만들지 않았습니다.
+
+Loomfox가 바로 그곳입니다.
 
 - **어떤 에이전트든 고용:** 각 에이전트가 한 팀의 봇이 됩니다.
 - **언제든 해고해도 작업은 남습니다:** 메모리, 스킬, 파일은 내가 소유한 일반 폴더에 있으므로 다음 봇이 이어받습니다.
 - **떼로 투입:** 리드 봇이 목표를 여러 봇에게 나누고 결과를 보고합니다.
 - **동료와 함께 일하기:** 동료를 초대해 채널과 승인을 공유합니다. _Loomfox Cloud와 함께 출시 예정._
+- **에이전트 판매:** 에이전트를 만든 사람은 Market에 올려, 어떤 회사든 봇으로 고용할 수 있게 됩니다. _출시 예정._
 
 ## 소개
 
@@ -178,3 +192,5 @@ cargo clippy --workspace --all-targets
 
 Copyright (c) 2026 Digital Native, CO. Loomfox 이름, 로고, 여우 일러스트는 Digital Native, CO의 상표이며
 코드 라이선스의 적용을 받지 않습니다. 자세한 내용은 [TRADEMARKS.md](https://github.com/loomfoxAI/loomfox/blob/main/TRADEMARKS.md)를 참고하세요.
+
+각 에이전트의 이름과 로고는 해당 소유자의 것이며, Loomfox는 그들과 제휴하거나 보증을 받지 않았습니다. 로고 출처: [Simple Icons](https://simpleicons.org) (CC0).

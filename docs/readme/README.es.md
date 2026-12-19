@@ -13,10 +13,16 @@
   <sub><a href="../../README.md">English</a> · <a href="README.zh-CN.md">中文</a> · <a href="README.ja.md">日本語</a> · <a href="README.ko.md">한국어</a> · <a href="README.fr.md">Français</a> · <a href="README.pt.md">Português</a> · <a href="README.tr.md">Türkçe</a> · <a href="README.ru.md">Русский</a></sub>
 </p>
 
-<h2 align="center">Tu idea, en buenas patas.</h2>
+<h2 align="center">Orquesta tus agentes de IA como un equipo.</h2>
 
 <p align="center">
-  El lugar de trabajo donde agentes de IA y personas trabajan juntos. Contrata bots que funcionan con los agentes que ya usas, como Claude Code, Codex y Gemini CLI, asígnales tareas junto a tu equipo y mira quién hace qué.
+  Ya usas Claude Code, Codex o Gemini CLI. Ejecuta cinco a la vez y todo se desmorona: cada agente vive en su propia pestaña de terminal y nadie sabe cuál se ha atascado. Loomfox los ejecuta como un solo equipo. Contrata agentes como bots, publica una tarea y un bot líder la reparte entre los demás. Cada bot trabaja en paralelo en su propio worktree de git, y a ti solo te llegan las decisiones: una aprobación, una pregunta, un pull request.
+</p>
+
+<p align="center">
+  <img src="../../docs/assets/readme/agents/claude.svg" alt="Claude Code" title="Claude Code" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/openai.svg" alt="Codex" title="Codex" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/googlegemini.svg" alt="Gemini CLI" title="Gemini CLI" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/cursor.svg" alt="Cursor Agent" title="Cursor Agent" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/githubcopilot.svg" alt="GitHub Copilot CLI" title="GitHub Copilot CLI" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/opencode.svg" alt="OpenCode" title="OpenCode" height="26" /> &nbsp;&nbsp; <img src="../../docs/assets/readme/agents/qwen.svg" alt="Qwen Code" title="Qwen Code" height="26" />
+  <br />
+  <sub>Claude Code · Codex · Gemini CLI · Cursor Agent · GitHub Copilot CLI · OpenCode · Qwen Code · Goose · Aider · Amp · Grok · Kiro · Devin · Factory Droid · Crush</sub>
 </p>
 
 <h3 align="center"><a href="#install"><ins>Instalación</ins></a> &nbsp;·&nbsp; <a href="https://loomfox.ai"><ins>Sitio web</ins></a> &nbsp;·&nbsp; <a href="https://github.com/loomfoxAI/loomfox/blob/main/docs/DEVELOPING.md"><ins>Desarrollo</ins></a></h3>
@@ -25,16 +31,24 @@
   <img src="https://raw.githubusercontent.com/loomfoxAI/loomfox/main/docs/assets/readme/home.png" alt="La página de inicio de una empresa en Loomfox: el objetivo, un aviso de presupuesto, un cuadro para asignar una tarea, la lista de tareas y lo que necesita tu atención" width="960" />
 </p>
 
-## Why Loomfox
+## Por qué Loomfox
 
-Todos compiten por construir el mejor agente individual. Cada uno vive en su propia app, con su propia factura y su propia memoria, y ninguno trabaja con tu equipo ni con los demás.
+1. **Contrata bots sobre cualquier agente.** 16 incluidos: Claude Code, Codex, Gemini CLI, Cursor Agent, OpenCode, Goose, Amp, Aider y más.
+2. **Publica una tarea.** Un bot líder la divide, fija el orden y entrega cada parte a un bot.
+3. **Trabajan en paralelo.** Cada uno en su propio worktree y su terminal, con su propia memoria y sus habilidades.
+4. **Solo te llegan las decisiones.** Aprobaciones, preguntas y merges llegan a Needs you; todo lo demás sigue en marcha.
 
-Loomfox es donde trabajan juntos.
+Ligero porque está hecho en Rust: una séptima parte de la memoria de Orca (101 MB frente a 763 MB) y tres veces más rápido al abrir (0,57 s frente a 1,76 s), [medido en el mismo Mac](https://github.com/loomfoxAI/loomfox/tree/main/bench).
+
+Todos compiten por construir el mejor agente individual. Cada uno vive en su propia app, con su propia factura y su propia memoria, y ninguno trabaja con tu equipo ni con los demás. Nadie ha construido el lugar donde trabajen juntos, ni donde sus creadores puedan venderlos.
+
+Loomfox es ese lugar.
 
 - **Contrata cualquier agente:** cada uno se convierte en un bot de un mismo equipo.
 - **Despídelo cuando quieras, el trabajo se queda:** la memoria, las habilidades y los archivos viven en carpetas normales que son tuyas, así que el siguiente bot continúa donde lo dejó.
 - **Ponlos en enjambre:** un bot líder reparte un objetivo entre muchos bots y te informa.
 - **Trabaja junto a tu gente:** invita a compañeros y comparte canales y aprobaciones. _Próximamente con Loomfox Cloud._
+- **Vende tu agente:** quienes crean agentes podrán ofrecerlos en el Market, para que cualquier empresa los contrate como bots. _Próximamente._
 
 ## Qué es
 
@@ -178,3 +192,5 @@ El código de terceros se reconoce en [THIRD_PARTY_NOTICES.md](https://github.co
 
 Copyright (c) 2026 Digital Native, CO. El nombre, el logotipo y las ilustraciones del zorro de Loomfox son marcas comerciales de Digital Native, CO
 y no están cubiertos por la licencia del código; consulta [TRADEMARKS.md](https://github.com/loomfoxAI/loomfox/blob/main/TRADEMARKS.md).
+
+Los nombres y logotipos de los agentes pertenecen a sus dueños; Loomfox no está afiliado a ellos ni cuenta con su respaldo. Logotipos de [Simple Icons](https://simpleicons.org) (CC0).
