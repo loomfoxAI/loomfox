@@ -4059,7 +4059,8 @@ exec sleep 60
 fn a_task_chat_attachment_reaches_the_bot_as_a_saved_path() {
     let env = Env::new();
     env.booking();
-    let made = env.json(&["task", "create", "--project", "booking", "--title", "Slots cache", "--fox", "ren"]);
+    // Under way: a To do task's message starts nothing (it waits for Start).
+    let made = env.json(&["task", "create", "--project", "booking", "--title", "Slots cache", "--fox", "ren", "--start"]);
     let id = made["id"].as_str().unwrap().to_string();
     let company = loomfox_core::Company::open(&env.company()).unwrap();
     let project = loomfox_core::Project::open(env.company().join("projects/booking"));
@@ -4081,7 +4082,8 @@ fn a_task_chat_attachment_reaches_the_bot_as_a_saved_path() {
 fn a_session_message_resumes_the_picked_conversation_or_refuses() {
     let env = Env::new();
     env.booking();
-    let made = env.json(&["task", "create", "--project", "booking", "--title", "Slots cache", "--fox", "ren"]);
+    // Under way: a To do task's message starts nothing (it waits for Start).
+    let made = env.json(&["task", "create", "--project", "booking", "--title", "Slots cache", "--fox", "ren", "--start"]);
     let id = made["id"].as_str().unwrap().to_string();
     let company = loomfox_core::Company::open(&env.company()).unwrap();
     let project = loomfox_core::Project::open(env.company().join("projects/booking"));
