@@ -1010,9 +1010,67 @@ fn fetched_start(project: &Project, task: &Task, repo: &Path, base: &str) -> (St
     }
 }
 
+/// The tasks `task` waits for (its `deps`, by short id, in any project of its company) that
+/// aren't Done or Discarded, each with its status: `("KTS-1", "To do")`. One that can't be
+/// found counts as not done.
+pub fn open_deps(project: &Project, task: &Task) -> Vec<(String, String)> {
+    if task.deps.is_empty() {
+        return Vec::new();
+    }
+    let company = project.path.parent().and_then(Path::parent).and_then(crate::Company::open);
+    let all: Vec<Task> = match &company {
+        Some(company) => company.projects().iter().flat_map(|project| list(project, &[], &|id: &str| id.to_string())).collect(),
+        None => list(project, &[], &|id: &str| id.to_string()),
+    };
+    task.deps
+        .iter()
+        .filter_map(|dep| {
+            let found = all.iter().find(|other| other.id.as_deref().is_some_and(|id| id.eq_ignore_ascii_case(dep)) || other.key == *dep);
+            match found {
+                Some(other) if matches!(other.status, TaskStatus::Done | TaskStatus::Discarded) => None,
+                Some(other) => Some((dep.clone(), other.status.label().to_string())),
+                None => Some((dep.clone(), "not found".to_string())),
+            }
+        })
+        .collect()
+}
+
+/// Why a To do task may not start yet: tasks it waits for aren't done. Every start path (a chat
+/// card's Start, the task page, `loomfox task start`, a bot's dispatch, a workflow step) goes
+/// through [`start`], so none starts it early.
+pub fn waits_refusal(project: &Project, task: &Task) -> Option<String> {
+    if task.status != TaskStatus::Todo {
+        return None;
+    }
+    let open = open_deps(project, task);
+    if open.is_empty() {
+        return None;
+    }
+    let name = task.id.clone().unwrap_or_else(|| task.key.clone());
+    let list: Vec<String> = open.iter().map(|(id, status)| format!("{id} ({status})")).collect();
+    Some(format!("{name} waits on {}. It can start once that is done.", list.join(", ")))
+}
+
 /// [`start`], and a line to show when it started from an older copy because origin couldn't be
-/// reached.
+/// reached. A To do task whose dependencies aren't done is refused ([`waits_refusal`]).
 pub fn start_noting(project: &Project, task: &Task) -> Result<(Task, Option<String>), String> {
+    if let Some(why) = waits_refusal(project, task) {
+        return Err(why);
+    }
+    start_unchecked(project, task)
+}
+
+/// [`start`] even though tasks it waits for aren't done: only for an explicit "start anyway"
+/// (`loomfox task start --anyway`).
+pub fn start_anyway(project: &Project, task: &Task) -> Result<Task, String> {
+    let (task, note) = start_unchecked(project, task)?;
+    if let Some(note) = note {
+        eprintln!("loomfox: {note}");
+    }
+    Ok(task)
+}
+
+fn start_unchecked(project: &Project, task: &Task) -> Result<(Task, Option<String>), String> {
     let mut note = None;
     let mut base = task.base.clone();
     let mut branch = task.branch.clone();
@@ -1778,5 +1836,36 @@ pub(crate) mod tests {
         let task = start(&notes, &task).unwrap();
         assert_eq!(task.dir, notes.path);
         assert_eq!(merge(&notes, &task, false).unwrap().status, TaskStatus::Done);
+    }
+
+    /// The bug: CLC-2 waited on CLC-1 (To do), yet Start ran Theo on it. Starting a To do task
+    /// whose dependencies aren't done is refused on every path ([`start`]); once they are done
+    /// (or discarded) it starts.
+    #[test]
+    fn a_task_waiting_on_open_work_does_not_start() {
+        let (_dir, company) = crate::project::tests::company();
+        let notes = create_project(
+            &company,
+            &NewProject { name: "Notes".into(), kind: ProjectKind::Folder, source: Source::Empty, lead: None, trust_hooks: false },
+            &mut |_| {},
+        )
+        .unwrap();
+        let research = create(&notes, &NewTask { title: "Research".into(), ..NewTask::default() }).unwrap();
+        let first = research.id.clone().unwrap_or(research.key.clone());
+        let sketch = create(&notes, &NewTask { title: "Sketch".into(), deps: vec![first.clone()], ..NewTask::default() }).unwrap();
+        let why = start(&notes, &sketch).unwrap_err();
+        assert!(why.contains(&format!("waits on {first} (To do)")), "{why}");
+        assert_eq!(get(&notes, &[], &sketch.key).unwrap().status, TaskStatus::Todo, "nothing moved");
+        // Under way is still not done.
+        let research = start(&notes, &research).unwrap();
+        assert!(start(&notes, &sketch).unwrap_err().contains("(Doing)"));
+        // Only an explicit "start anyway" goes ahead.
+        let early = create(&notes, &NewTask { title: "Early".into(), deps: vec![first.clone()], ..NewTask::default() }).unwrap();
+        assert_eq!(start_anyway(&notes, &early).unwrap().status, TaskStatus::Doing);
+        set_status(&notes, &research, TaskStatus::Done).unwrap();
+        assert_eq!(start(&notes, &sketch).unwrap().status, TaskStatus::Doing);
+        // A dependency nobody can find holds it too.
+        let orphan = create(&notes, &NewTask { title: "Orphan".into(), deps: vec!["ZZZ-9".into()], ..NewTask::default() }).unwrap();
+        assert!(start(&notes, &orphan).is_err());
     }
 }
