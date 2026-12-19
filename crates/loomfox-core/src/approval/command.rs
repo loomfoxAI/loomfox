@@ -210,9 +210,18 @@ pub fn is_waiting_detail(detail: &str) -> bool {
     detail.starts_with(WAITING_PREFIX)
 }
 
-/// The command request bot `fox` waits on in Needs you, from `items` (the screens' approvals).
-pub fn waiting_for<'a>(items: impl IntoIterator<Item = &'a Approval>, fox: &str, now: u64) -> Option<&'a Approval> {
-    items.into_iter().filter(|item| is_command(item) && item.waiting(now) && item.requested_by == fox).min_by_key(|item| item.n)
+/// The command request bot `fox`'s session `session` waits on in Needs you, from `items` (the
+/// screens' approvals, as [`shown`] made them: what they say comes from their records).
+pub fn waiting_for<'a>(items: impl IntoIterator<Item = &'a Approval>, fox: &str, session: &Path, now: u64) -> Option<&'a Approval> {
+    items
+        .into_iter()
+        .filter(|item| {
+            is_command(item)
+                && item.waiting(now)
+                && item.requested_by == fox
+                && command_of(item).and_then(|ask| ask.session.as_deref()).is_some_and(|asked| Path::new(asked) == session)
+        })
+        .min_by_key(|item| item.n)
 }
 
 /// What an answered, timed-out or let-go request showed, kept for its page only: no hash, so it
@@ -846,9 +855,11 @@ mod tests {
         let (_dir, company) = company();
         let item = shown(&company, ask_command(&company, &ask()).unwrap());
         let items = [item.clone()];
-        assert_eq!(waiting_for(&items, "nadia", time::now_secs()).map(|item| item.n), Some(item.n));
-        assert!(waiting_for(&items, "mira", time::now_secs()).is_none());
-        assert!(waiting_for(&items, "nadia", time::now_secs() + WAIT_SECS + 5).is_none(), "timed out");
+        let session = Path::new(item.access.as_ref().unwrap().session.as_deref().unwrap());
+        assert_eq!(waiting_for(&items, "nadia", session, time::now_secs()).map(|item| item.n), Some(item.n));
+        assert!(waiting_for(&items, "mira", session, time::now_secs()).is_none());
+        assert!(waiting_for(&items, "nadia", Path::new("/elsewhere/other.jsonl"), time::now_secs()).is_none(), "another session of the bot");
+        assert!(waiting_for(&items, "nadia", session, time::now_secs() + WAIT_SECS + 5).is_none(), "timed out");
     }
 
     #[test]

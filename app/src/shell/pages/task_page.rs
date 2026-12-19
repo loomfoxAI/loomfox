@@ -590,6 +590,7 @@ fn may_type_answer(question: &str) -> bool {
     let lower = question.to_lowercase();
     !question.trim().is_empty()
         && !crate::host::wake::is_asking(question)
+        && !loomfox_core::approval::command::is_waiting_detail(question)
         && !["permission", "trust", "allow", "approve"].iter().any(|word| lower.contains(word))
 }
 
@@ -1506,8 +1507,13 @@ impl Shell {
             // A command request, not a question: answered in Needs you, never in its terminal.
             if waits_on_command(run) {
                 let fox = task.fox.clone().unwrap_or_default();
-                let n = loomfox_core::approval::command::waiting_for(&company.home.approvals, &fox, now).map(|item| item.n);
-                let what = run.detail.as_deref().and_then(|detail| detail.strip_prefix(loomfox_core::approval::command::WAITING_PREFIX)).unwrap_or_default().to_string();
+                // What it runs, from its request's record: never the session's own words.
+                let asked = loomfox_core::approval::command::waiting_for(&company.home.approvals, &fox, &run.file, now);
+                let n = asked.map(|item| item.n);
+                let what = match asked.and_then(|item| item.access.as_ref()).filter(|ask| !ask.target.is_empty()) {
+                    Some(ask) => t!("task.cmd_waiting", worker = worker, command = loomfox_core::approval::command::first_line(&ask.target)).into_owned(),
+                    None => t!("task.cmd_waiting_any", worker = worker).into_owned(),
+                };
                 return banner_line(div())
                     .px_4()
                     .py(px(10.0))
@@ -1519,7 +1525,7 @@ impl Shell {
                     .child(banner_words(
                         div()
                             .child(div().font_weight(FontWeight::SEMIBOLD).child(t!("task.cmd_waiting_title")))
-                            .child(div().text_sm().text_color(theme.muted_foreground).child(t!("task.cmd_waiting", worker = worker, command = what).into_owned())),
+                            .child(div().text_sm().text_color(theme.muted_foreground).child(what)),
                     ))
                     .child(probed(
                         "tp-answer",
@@ -3459,6 +3465,8 @@ impl Shell {
         let has_blocked_by = asking || flag.is_some() || !task.deps.is_empty();
         // What holds it up first (a question, a wait marked on it), then the tasks it waits on.
         let hold = match (asking, flag) {
+            // Its command request, not a question: your OK in Needs you.
+            (true, _) if run.is_some_and(waits_on_command) => Some(div().text_color(brand::fox_orange()).child(t!("task.you_ok"))),
             (true, _) => Some(div().text_color(brand::fox_orange()).child(t!("task.you_question"))),
             (false, Some(flag)) => Some(div().truncate().text_color(flag_color).child(flag)),
             (false, None) => None,

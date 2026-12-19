@@ -3392,8 +3392,8 @@ impl Shell {
                 let state = chat::waking(item.talking, item.since, run.and_then(|run| run.detail.as_deref()), now);
                 let words = chat::waking_words(&state, &place);
                 // Its agent waits on a command request: it says so, with the request a click away.
-                if run.is_some_and(crate::shell::pages::task_page::waits_on_command)
-                    && let Some(asked) = loomfox_core::approval::command::waiting_for(&company.home.approvals, &item.worker, now)
+                if let Some(run) = run.filter(|run| crate::shell::pages::task_page::waits_on_command(run))
+                    && let Some(asked) = loomfox_core::approval::command::waiting_for(&company.home.approvals, &item.worker, &run.file, now)
                 {
                     let n = asked.n;
                     let command = asked.access.as_ref().map(|ask| loomfox_core::approval::command::first_line(&ask.target)).unwrap_or_default();

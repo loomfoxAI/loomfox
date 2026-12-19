@@ -63,7 +63,9 @@ impl Shell {
         let now = loomfox_core::time::now_secs();
         // Its agent waits on a command request: it says so, never "Thinking".
         let asked = self.current_company().and_then(|company| {
-            loomfox_core::approval::command::waiting_for(&company.home.approvals, &dm.fox, now).map(|item| (item.n, item.access.as_ref().map(|ask| loomfox_core::approval::command::first_line(&ask.target)).unwrap_or_default()))
+            let open = loomfox_core::Company::open(&company.path)?;
+            let live = loomfox_core::workflow_chat::dm_runs(&open, &dm.fox).into_iter().rev().find(|run| run.ended.is_none())?;
+            loomfox_core::approval::command::waiting_for(&company.home.approvals, &dm.fox, &live.session_file, now).map(|item| (item.n, item.access.as_ref().map(|ask| loomfox_core::approval::command::first_line(&ask.target)).unwrap_or_default()))
         });
         if let Some((n, command)) = asked {
             return self.dm_held_row(bot, n, t!("dm.held_cmd", command = command).into_owned(), theme, cx);
