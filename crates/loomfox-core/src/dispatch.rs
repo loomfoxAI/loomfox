@@ -151,6 +151,42 @@ pub struct NewRun<'a> {
 }
 
 /// Records a run, with the worker's memory snapshot and private copy when it has a worker.
+/// Where Loomfox's own launch records are kept: its state folder, never the company's.
+const LAUNCH_DIRS: &str = "launch-dirs.json";
+
+fn read_launch_dirs() -> serde_json::Map<String, serde_json::Value> {
+    crate::git::state_file(LAUNCH_DIRS)
+        .and_then(|file| crate::read_regular(&file))
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default()
+}
+
+/// The folder a bot's run with session file `session` was started in, kept by Loomfox at launch
+/// in its own state ([`launch_dir`]). Never `/` or your home folder: too wide to say where a
+/// call runs.
+pub fn record_launch_dir(session: &Path, dir: &Path) -> Result<(), String> {
+    let dir = dir.canonicalize().map_err(|error| format!("{}: {error}", dir.display()))?;
+    let home = crate::platform::home().map(PathBuf::from).and_then(|home| home.canonicalize().ok());
+    if dir.parent().is_none() || home.as_deref() == Some(dir.as_path()) {
+        return Err(format!("{} is too wide a folder to launch in.", dir.display()));
+    }
+    let file = crate::git::state_file(LAUNCH_DIRS).ok_or("No folder for Loomfox's own settings: set HOME.")?;
+    let mut all = read_launch_dirs();
+    // Kept small: the latest few hundred launches.
+    while all.len() >= 500 {
+        let Some(first) = all.keys().next().cloned() else { break };
+        all.remove(&first);
+    }
+    all.insert(session.to_string_lossy().into_owned(), serde_json::Value::String(dir.to_string_lossy().into_owned()));
+    crate::approval::command::write_private(&file, &serde_json::Value::Object(all))
+}
+
+/// The folder Loomfox launched session `session` in ([`record_launch_dir`]), if it did.
+pub fn launch_dir(session: &Path) -> Option<PathBuf> {
+    read_launch_dirs().get(session.to_string_lossy().as_ref())?.as_str().map(PathBuf::from)
+}
+
 pub fn start(company: &Path, new: NewRun) -> Result<Run, String> {
     let n = claim(company)?;
     let dir = runs_dir(new.project);

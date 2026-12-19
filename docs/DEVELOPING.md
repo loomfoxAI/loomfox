@@ -72,6 +72,40 @@ Reads the `~/loomfox` folder described in `~/loomfox/README.md`:
     `git worktree add -b {fox} worktrees/{fox} {current branch}`. If the branch `{fox}` already
     exists, it checks that branch out without `-b`. Git's message is returned on failure. One
     case where git refuses is a branch `{fox}/…`, which blocks a branch named `{fox}`.
+- **Firing a bot** (`fire::fire(company, id, &Plan, trash)`): `fire::holdings` lists what it has
+  (open To do/Doing/Review tasks, direct reports, workflow steps naming it, whether it leads the
+  company or projects). Firing hands its open tasks, its workflow steps (`workflow::set_step_who`,
+  not validated, so other dangling steps don't block it; a "by where" step drops it or swaps in
+  the successor) and the projects it leads to the successor (a bot, or you); its reports go to
+  the new lead when it led the company, else to the successor, and one that would close a circle
+  goes to its manager. Firing the company's lead needs a new lead (`Plan::new_lead`, written as
+  `lead` in `company.toml`) unless it is the last hired bot; then no lead is left. You can't
+  take workflow steps while another bot could. A pending hire is declined, not fired. Its
+  folder moves to the Trash (`project::trash_dir()`, as workflows do) as `fox-{id}`; a record
+  of each change is kept in `fired/fox-{id}.toml`. Only the toast's Undo (`fire::undo`, from
+  the record `fire` returned, in the company it was fired from with its record unchanged and its
+  folder directly in the Trash) brings it back; after that it stays in the Trash and you hire
+  again. Firing takes back the bot's folder grants (`folder-grants.json`), sweeps the Claude
+  Code trust nothing else stands behind, and takes it off project-folder entries (one that
+  stood on it alone is taken back). Revocation fails closed: an unreadable ledger
+  (`folder-trust.json`) or Claude Code file is an error and nothing is written; a missing home
+  folder counts as failed; the firing still completes and names the folders to remove in
+  Settings › Access. Its grants and ledger entries are dropped even then; a ledger entry left
+  standing on no bot whose take-back failed is marked `pending_revoke`, retried by every sweep,
+  and listed in Settings › Access with Remove (`folder_trust::left_trusted`). `trust_claude_for`
+  reads the ledger before touching Claude Code's file, and takes the trust back if recording it
+  fails. Undo refuses while any grant or ledger entry for the id is left. `loomfox_wrote` reads every company's ledger (Claude Code's file is the
+  user's), and an unreadable one counts as Loomfox's. Undo clears `trust_folders` and
+  `trust_projects` in the Trash copy, checked by re-reading it, before the folder moves back,
+  and gives no grant or trust back (the bot asks again through Allow; the notice says how many
+  it had). It restores a workflow
+  step only while the workflow's `updated` and the step's title, rule and assignee are as
+  firing left them (the others are named in a notice). A new bot can't take a fired bot's id
+  while its record is kept. The sheets and Undo close on a switch of company or globe. The app
+  stops its sessions and refuses while a decision on one of its approvals is in flight. The
+  Fire sheet opens from the bot page header, its Profile card, its Bots row ⋯ and the org chart
+  ⋯ (`Shell::open_fire_sheet`, which chat actions use too); Make lead from the bot page header,
+  the same menus, and the org chart header's "Leads: …  Change" (`Shell::open_make_lead`).
 - `fox::create_fox(company, &NewFox)` writes `foxes/{name}/`:
   - `fox.toml`, with the same fields and order Loomfox uses: name, role, reports_to (`GOD` or a
     fox), model, connectors, and `[portrait] file`;
@@ -190,8 +224,10 @@ Reads the `~/loomfox` folder described in `~/loomfox/README.md`:
     `"everyone"`: older apps wrote them for channels where nobody answered an untagged post, and
     an untagged post always reaches the bots now.
     The lead is `channel::pick_lead`, the one rule core, the composer and workflow chat share:
-    the channel's project's `lead` when that is a hired bot, else your top bot (reporting to
-    you, or to a bot that isn't there), a CEO first. Your reply in a thread that @-mentions
+    the channel's project's `lead` when that is a hired bot, else the company's `lead` in
+    `company.toml` (set by Make lead, `org::set_company_lead`) when that is one, else your top
+    bot (reporting to you, or to a bot that isn't there), a CEO first. Changing the lead fires
+    nobody and moves nobody; it only changes who `pick_lead` names. Your reply in a thread that @-mentions
     no one goes to the bots in that thread (`channel::thread_bots`: those who posted in it,
     else those called in it), whatever `unmentioned` says. The composer says who will answer
     before you send ("Morgan answers"; in a thread, under the box), and in orange when no one

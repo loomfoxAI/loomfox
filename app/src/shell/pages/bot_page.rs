@@ -874,7 +874,10 @@ impl Shell {
         let sep = || div().text_color(theme.muted_foreground).child("·");
         let message_id = fox.id.clone();
         let assign_id = fox.id.clone();
+        let lead_id = fox.id.clone();
+        let fire_id = fox.id.clone();
         let pending = fox.pending;
+        let leads = company.lead(None).is_some_and(|lead| lead.id == fox.id);
         let status = mark_label(glyph, state.text_color(theme), &word, format!("profile-{}", fox.id), theme, cx);
         let status = match on {
             Some((project, key)) => div()
@@ -914,7 +917,21 @@ impl Shell {
                             .items_center()
                             .gap_3()
                             .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child(fox.name.clone()))
-                            .child(probed("worker-status", status)),
+                            .child(probed("worker-status", status))
+                            .when(leads, |this| {
+                                this.child(probed(
+                                    "worker-lead",
+                                    div()
+                                        .px(px(8.0))
+                                        .py(px(2.0))
+                                        .rounded_full()
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(t!("lead.leads_company").to_string()),
+                                ))
+                            }),
                     )
                     .child(
                         div()
@@ -931,6 +948,21 @@ impl Shell {
                             .child(tools),
                     ),
             )
+            .when(!leads && !pending, |this| {
+                this.child(probed(
+                    "worker-make-lead",
+                    Button::new("worker-make-lead", t!("lead.make").to_string()).variant(ButtonVariant::Ghost).size(ButtonSize::Sm).on_click(
+                        cx.listener(move |this, _, _, cx| this.open_make_lead(Some(lead_id.clone()), cx)),
+                    ),
+                ))
+            })
+            .when(!pending, |this| this.child(probed(
+                "worker-fire",
+                Button::new("worker-fire", t!("fire.fire").to_string())
+                    .variant(ButtonVariant::Ghost)
+                    .size(ButtonSize::Sm)
+                    .on_click(cx.listener(move |this, _, _, cx| this.open_fire(&fire_id, None, cx))),
+            )))
             .child(probed(
                 "worker-message",
                 Button::new("worker-message", t!("bots.message").to_string()).variant(ButtonVariant::Outline).size(ButtonSize::Sm).on_click(
