@@ -308,7 +308,8 @@ pub fn asks_to_start(text: &str) -> bool {
     if own.contains('?') {
         return false;
     }
-    let lower = own.to_lowercase();
+    // Every apostrophe is one ('’ʼ＇, and ‘ inside a word), so "don’t" is "don't".
+    let lower: String = own.to_lowercase().chars().map(|ch| if matches!(ch, '\u{2019}' | '\u{2018}' | '\u{02BC}' | '\u{FF07}' | '\u{0060}' | '\u{00B4}') { '\'' } else { ch }).collect();
     let words: Vec<&str> = lower.split(|ch: char| !(ch.is_alphanumeric() || ch == '\'')).filter(|word| !word.is_empty()).collect();
     // Any negation or condition ("don't", "if", "once", "after", "unless") fails closed: you
     // get the Start button instead.
@@ -316,7 +317,10 @@ pub fn asks_to_start(text: &str) -> bool {
         "not", "no", "don't", "dont", "do't", "never", "without", "wait", "later", "hold", "if", "once", "after", "unless", "until", "when", "whenever", "before",
         "maybe", "perhaps", "can", "will", "shall", "could", "would", "should", "might", "can't", "cannot", "won't", "shouldn't", "isn't", "haven't",
     ];
-    if words.iter().any(|word| HOLD.contains(word) || word.ends_with("n't")) {
+    // Split forms too ("don t", "shouldn t"): an apostrophe some keyboard made into a space.
+    const STEMS: &[&str] = &["don", "won", "can", "shouldn", "wouldn", "couldn", "isn", "aren", "wasn", "weren", "didn", "doesn", "hasn", "haven", "hadn", "mustn", "needn", "ain"];
+    let split = words.windows(2).any(|pair| pair[1] == "t" && STEMS.contains(&pair[0]));
+    if split || words.iter().any(|word| HOLD.contains(word) || word.ends_with("n't")) {
         return false;
     }
     let line = format!(" {} ", words.join(" "));
@@ -337,7 +341,8 @@ fn unquoted(text: &str) -> String {
                 '"' => close = Some('"'),
                 '`' => close = Some('`'),
                 '\u{201C}' => close = Some('\u{201D}'),
-                '\u{2018}' => close = Some('\u{2019}'),
+                // ‘ opens a quote only where a word starts; inside one it is an apostrophe.
+                '\u{2018}' if before.is_whitespace() => close = Some('\u{2019}'),
                 '\'' if before.is_whitespace() => close = Some('\''),
                 _ => out.push(ch),
             },
@@ -473,6 +478,19 @@ struct Entry {
     run: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    /// The task's text as you approved it to start ([`snapshot`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    approved: Option<String>,
+    /// The task's live title and brief, when they no longer matched the card: shown instead,
+    /// and Start pressed again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    live: Option<(String, String)>,
+}
+
+/// A task's title and brief as one hash (FNV-1a): what a Start press approved.
+pub fn snapshot(title: &str, brief: &str) -> String {
+    let hash = title.bytes().chain([0]).chain(brief.bytes()).fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3));
+    format!("{hash:016x}")
 }
 
 /// A chat's ledger, read: proposals made (by the answer they came from) and starts (by task id).
@@ -480,6 +498,10 @@ struct Entry {
 pub struct Ledger {
     pub made: std::collections::HashMap<String, Vec<Made>>,
     pub starts: std::collections::HashMap<String, Result<u32, String>>,
+    /// The snapshot each started task was approved with, by task id.
+    pub approved: std::collections::HashMap<String, String>,
+    /// A task's live title and brief, when they changed after the card showed them, by id.
+    pub live: std::collections::HashMap<String, (String, String)>,
 }
 
 /// Where a chat's ledger is kept: the app's own state folder (`LOOMFOX_STATE_DIR`), keyed by
@@ -500,10 +522,22 @@ impl Ledger {
             if let Some(turn) = entry.turn {
                 ledger.made.insert(turn, entry.made);
             } else if let Some(task) = entry.task {
+                if let Some(live) = entry.live {
+                    ledger.live.insert(task, live);
+                    continue;
+                }
+                if let Some(approved) = entry.approved {
+                    ledger.approved.insert(task.clone(), approved);
+                }
                 ledger.starts.insert(task, entry.run.ok_or_else(|| entry.error.unwrap_or_default()));
             }
         }
         ledger
+    }
+
+    /// The title and brief the card shows for `made`: the live text once it changed, else as made.
+    pub fn shown(&self, made: &Made) -> (String, String) {
+        made.id.as_ref().and_then(|id| self.live.get(id)).cloned().unwrap_or_else(|| (made.title.clone(), made.brief.clone()))
     }
 
     /// The tasks answer `turn` made: at once, or from its proposal once you pressed Make.
@@ -524,13 +558,19 @@ pub fn record_made(dir: &Path, turn: &str, made: &[Made]) -> Result<(), String> 
     record(dir, &Entry { turn: Some(turn.to_string()), made: made.to_vec(), ..Entry::default() })
 }
 
-/// Keeps how starting task `task` went.
-pub fn record_start(dir: &Path, task: &str, started: &Result<u32, String>) -> Result<(), String> {
+/// Keeps how starting task `task` went, and the snapshot of the text you approved.
+pub fn record_start(dir: &Path, task: &str, approved: Option<&str>, started: &Result<u32, String>) -> Result<(), String> {
     let (run, error) = match started {
         Ok(n) => (Some(*n), None),
         Err(why) => (None, Some(why.clone())),
     };
-    record(dir, &Entry { task: Some(task.to_string()), run, error, ..Entry::default() })
+    record(dir, &Entry { task: Some(task.to_string()), run, error, approved: approved.map(str::to_string), ..Entry::default() })
+}
+
+/// Keeps task `task`'s live title and brief, which no longer match what the card showed: the
+/// card shows them next, and Start must be pressed again.
+pub fn record_live(dir: &Path, task: &str, title: &str, brief: &str) -> Result<(), String> {
+    record(dir, &Entry { task: Some(task.to_string()), live: Some((title.to_string(), brief.to_string())), ..Entry::default() })
 }
 
 #[cfg(test)]
@@ -697,6 +737,10 @@ mod tests {
         ] {
             assert!(!asks_to_start(text), "{text}");
         }
+        // Any apostrophe, and split forms, still negate.
+        for text in ["don\u{2019}t start them", "you shouldn\u{2019}t start", "don\u{02BC}t start it", "don\u{FF07}t start it", "don t start it", "won t start yet", "shouldn t start"] {
+            assert!(!asks_to_start(text), "{text}");
+        }
         // Start words in quotes or code are someone else's.
         for text in ["make a task titled \"start the migration\"", "add a task: run `start.sh`", "make a task called 'kick off the launch'", "a task “start here”"] {
             assert!(!asks_to_start(text), "{text}");
@@ -752,11 +796,20 @@ mod tests {
         let dir = tmp.path().join("dm");
         let made = vec![Made { title: "Hero".into(), assignee: "mira".into(), project: "website".into(), id: Some("KTS-9".into()), ..Made::default() }];
         record_made(&dir, "t1", &made).unwrap();
-        record_start(&dir, "KTS-9", &Ok(4)).unwrap();
-        record_start(&dir, "KTS-8", &Err("Mira is paused".into())).unwrap();
+        record_start(&dir, "KTS-9", Some(&snapshot("Hero", "")), &Ok(4)).unwrap();
+        record_start(&dir, "KTS-8", None, &Err("Mira is paused".into())).unwrap();
         let ledger = Ledger::read(&dir);
         assert_eq!(ledger.made_for("t1", &acted), &made[..]);
         assert_eq!(ledger.starts.get("KTS-9"), Some(&Ok(4)));
         assert_eq!(ledger.starts.get("KTS-8"), Some(&Err("Mira is paused".to_string())));
+        assert_eq!(ledger.approved.get("KTS-9"), Some(&snapshot("Hero", "")));
+        assert_ne!(snapshot("Hero", "a"), snapshot("Hero", "b"));
+        assert_ne!(snapshot("ab", ""), snapshot("a", "b"));
+        // A changed task's live text replaces what the card shows; its start isn't touched.
+        assert_eq!(ledger.shown(&made[0]), ("Hero".to_string(), String::new()));
+        record_live(&dir, "KTS-9", "Hero v2", "now with a carousel").unwrap();
+        let ledger = Ledger::read(&dir);
+        assert_eq!(ledger.shown(&made[0]), ("Hero v2".to_string(), "now with a carousel".to_string()));
+        assert_eq!(ledger.starts.get("KTS-9"), Some(&Ok(4)));
     }
 }

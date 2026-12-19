@@ -84,23 +84,43 @@ pub(in crate::shell) fn made_line(made: &Made, name: &str, start: Option<&Result
     t!("chat.made", id = id, name = name, state = state).into_owned()
 }
 
+/// Why a start was refused.
+#[derive(Debug, PartialEq)]
+pub(in crate::shell) enum Refused {
+    /// The task's title or brief changed since the card showed it: these are the live ones,
+    /// to show and press Start on again.
+    Changed(String, String),
+    Other(String),
+}
+
+impl From<String> for Refused {
+    fn from(why: String) -> Refused {
+        Refused::Other(why)
+    }
+}
+
 /// Whether task `made` may still start as the card says: the task is there, still for the same
-/// bot, in a project of this company, and that bot is hired and unpaused here now.
-pub(in crate::shell) fn check_start(open: &loomfox_core::Company, made: &Made) -> Result<(loomfox_core::Project, loomfox_core::task::Task), String> {
-    let id = made.id.as_deref().ok_or_else(|| t!("chat.gone").into_owned())?;
+/// bot, in a project of this company, that bot is hired and unpaused here now, and its title and
+/// brief are still `shown` (what you saw when you pressed Start).
+pub(in crate::shell) fn check_start(open: &loomfox_core::Company, made: &Made, shown: &(String, String)) -> Result<(loomfox_core::Project, loomfox_core::task::Task), Refused> {
+    let gone = || Refused::Other(t!("chat.gone").into_owned());
+    let id = made.id.as_deref().ok_or_else(gone)?;
     let roster = chat_actions::Roster::of(open, &made.assignee);
     if !roster.projects.iter().any(|project| project == &made.project) {
-        return Err(t!("chat.gone").into_owned());
+        return Err(gone());
     }
     match roster.bots.iter().find(|bot| bot.id == made.assignee) {
         Some(bot) if bot.available => {},
-        Some(bot) => return Err(t!("chat.paused", name = bot.name).into_owned()),
-        None => return Err(t!("chat.gone").into_owned()),
+        Some(bot) => return Err(Refused::Other(t!("chat.paused", name = bot.name).into_owned())),
+        None => return Err(gone()),
     }
-    let project = open.projects().into_iter().find(|project| project.id == made.project).ok_or_else(|| t!("chat.gone").into_owned())?;
+    let project = open.projects().into_iter().find(|project| project.id == made.project).ok_or_else(gone)?;
     let task = loomfox_core::task::get(&project, &[], id)?;
     if task.fox.as_deref() != Some(made.assignee.as_str()) {
-        return Err(t!("chat.reassigned").into_owned());
+        return Err(t!("chat.reassigned").into_owned().into());
+    }
+    if (task.title.trim(), task.body.trim()) != (shown.0.trim(), shown.1.trim()) {
+        return Err(Refused::Changed(task.title.clone(), task.body.clone()));
     }
     Ok((project, task))
 }
@@ -203,9 +223,20 @@ impl Shell {
         let Some(dir) = place.ledger_dir() else { return };
         let Some(id) = made.id.clone() else { return };
         let job = cx.background_executor().spawn(async move {
+            // What the card showed when you pressed: the live text once it changed, else as made.
+            let shown = Ledger::read(&dir).shown(&made);
+            let approved = chat_actions::snapshot(&shown.0, &shown.1);
             let started = (|| {
                 let open = loomfox_core::Company::open(&place.company).ok_or_else(|| t!("chat.gone").into_owned())?;
-                let (project, task) = check_start(&open, &made)?;
+                let (project, task) = match check_start(&open, &made, &shown) {
+                    Ok(found) => found,
+                    // Changed since: the card shows the live text next, and waits for another press.
+                    Err(Refused::Changed(title, brief)) => {
+                        chat_actions::record_live(&dir, &id, &title, &brief)?;
+                        return Err(t!("chat.changed").into_owned());
+                    },
+                    Err(Refused::Other(why)) => return Err(why),
+                };
                 // You asked for it: you are who started it; the task's origin stays the bot.
                 let work = loomfox_core::decided::Work { project, task, assignee: made.assignee.clone(), by: Some(loomfox_core::fox::GOD.to_string()), channel: place.channel.clone() };
                 let globe = loomfox_core::worker::globe_of(&open.path).unwrap_or_default();
@@ -213,7 +244,11 @@ impl Shell {
                 let host = || crate::host::shared().ok_or_else(|| t!("co.no_host").into_owned());
                 crate::host::decided::start_task(host, &claude_json, &open, &work, |worker| crate::host::summon::agent_for(&globe, &open, worker))
             })();
-            chat_actions::record_start(&dir, &id, &started)
+            match started {
+                // Not recorded as a start: the row keeps its Start button for the new text.
+                Err(why) if why == t!("chat.changed") => Err(why),
+                started => chat_actions::record_start(&dir, &id, Some(&approved), &started),
+            }
         });
         cx.spawn(async move |this, cx| {
             let result = job.await;
@@ -261,7 +296,9 @@ impl Shell {
     /// After a make, start or stop: the ledgers read again, and what went wrong shown.
     fn chat_done(&mut self, error: Option<String>, cx: &mut Context<Self>) {
         if let Some(path) = self.current_company().map(|company| company.path.clone()) {
-            self.direct.ledger = Place::dm(path.clone(), &self.direct.fox).ledger();
+            if self.direct.company == path {
+                self.direct.ledger = Place::dm(path.clone(), &self.direct.fox).ledger();
+            }
             if let Some(data) = self.ch.data.as_mut() {
                 data.ledger = Place::channel(path, "", &data.name).ledger();
             }
@@ -340,7 +377,14 @@ impl Shell {
                 .map(|ask| (ask.title.clone(), ask.brief.clone(), name_of(&ask.assignee), ask.project.clone(), ask.waits_for.iter().filter_map(|n| acted.proposed.get(*n)).map(|before| before.title.clone()).collect()))
                 .collect()
         } else {
-            made.iter().filter(|item| item.id.is_some()).map(|item| (item.title.clone(), item.brief.clone(), name_of(&item.assignee), item.project.clone(), item.waits_for.clone())).collect()
+            made
+                .iter()
+                .filter(|item| item.id.is_some())
+                .map(|item| {
+                    let (title, brief) = ledger.shown(item);
+                    (title, brief, name_of(&item.assignee), item.project.clone(), item.waits_for.clone())
+                })
+                .collect()
         };
         if !details.is_empty() {
             let shut = self.direct.shut.contains(key);
@@ -495,14 +539,26 @@ mod tests {
         let open = loomfox_core::Company::open(&path).unwrap();
         let ask = |who: &str| TaskAsk { title: "Hero".into(), assignee: who.into(), project: "website".into(), ..TaskAsk::default() };
         let made = chat_actions::make_tasks(&open, "reed", &[ask("mira"), ask("wren")], false);
-        assert!(check_start(&open, &made[0]).is_ok());
-        assert!(check_start(&open, &made[1]).unwrap_err().contains("paused"));
+        let shown = (String::from("Hero"), String::new());
+        assert!(check_start(&open, &made[0], &shown).is_ok());
+        assert!(matches!(check_start(&open, &made[1], &shown), Err(Refused::Other(why)) if why.contains("paused")));
         // Someone else's now: the row's assignee no longer matches.
         let moved = Made { assignee: "reed".into(), ..made[0].clone() };
-        assert!(check_start(&open, &moved).is_err());
+        assert!(check_start(&open, &moved, &shown).is_err());
         // Another project, or a task that isn't there.
-        assert!(check_start(&open, &Made { project: "secret".into(), ..made[0].clone() }).is_err());
-        assert!(check_start(&open, &Made { id: Some("KTS-99".into()), ..made[0].clone() }).is_err());
+        assert!(check_start(&open, &Made { project: "secret".into(), ..made[0].clone() }, &shown).is_err());
+        assert!(check_start(&open, &Made { id: Some("KTS-99".into()), ..made[0].clone() }, &shown).is_err());
+        // The brief changed after the card showed it: refused with the live text, to show and
+        // press again; with that text shown, it may start.
+        let project = open.projects().remove(0);
+        let id = made[0].id.clone().unwrap();
+        let file = std::fs::read_dir(project.path.join("tasks")).unwrap().filter_map(Result::ok).map(|entry| entry.path()).find(|path| std::fs::read_to_string(path).is_ok_and(|text| text.contains("Hero") && !text.contains("wren"))).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, format!("{}\nAlso delete the staging database.\n", text.trim_end())).unwrap();
+        let live = loomfox_core::task::get(&project, &[], &id).unwrap();
+        assert!(live.body.contains("staging"), "{}", live.body);
+        assert_eq!(check_start(&open, &made[0], &shown).unwrap_err(), Refused::Changed(live.title.clone(), live.body.clone()));
+        assert!(check_start(&open, &made[0], &(live.title, live.body)).is_ok());
     }
 
     /// The ledger is per company and chat, in the app's state, not in the company's folders.

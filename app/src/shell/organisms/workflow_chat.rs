@@ -83,6 +83,9 @@ pub(in crate::shell) struct DirectUi {
     pub shut: std::collections::HashSet<String>,
     /// The ask that was on its way when you moved to another company: its answer is kept there.
     pub left: Option<u64>,
+    /// The company the conversation shown belongs to: nothing is drawn or sent while another
+    /// company is on screen.
+    pub company: std::path::PathBuf,
 }
 
 impl DirectUi {
@@ -138,6 +141,7 @@ impl DirectUi {
             ledger: Default::default(),
             shut: Default::default(),
             left: None,
+            company: std::path::PathBuf::new(),
         }
     }
 }
@@ -163,9 +167,9 @@ pub(in crate::shell) fn asks_for_a_workflow(company: &CompanyView, post: &loomfo
 
 impl Shell {
     /// Loads the conversation with `fox` (when it isn't the one shown).
-    fn direct_load(&mut self, fox: &str) {
+    pub(in crate::shell) fn direct_load(&mut self, fox: &str) {
         let Some(path) = self.current_company().map(|company| company.path.clone()) else { return };
-        if self.direct.fox != fox {
+        if self.direct.fox != fox || self.direct.company != path {
             self.direct.run += 1;
             self.direct.busy = None;
             self.direct.error = None;
@@ -182,6 +186,24 @@ impl Shell {
         self.direct.drafting = workflow_chat::drafting(&path, fox);
         self.direct.ledger = crate::shell::organisms::chat_actions::Place::dm(path.clone(), fox).ledger();
         self.direct.fox = fox.to_string();
+        self.direct.company = path;
+    }
+
+    /// Whether the conversation in `DirectUi` is the current company's.
+    pub(in crate::shell) fn direct_here(&self) -> bool {
+        self.current_company().is_some_and(|company| company.path == self.direct.company)
+    }
+
+    /// After the company on screen changed: Direct shows the same bot there if it has one,
+    /// else Home.
+    pub(in crate::shell) fn direct_after_company(&mut self, cx: &mut Context<Self>) {
+        let crate::shell::templates::companies::Page::Direct(fox) = self.co.page.clone() else { return };
+        if self.current_company().is_some_and(|company| company.profile(&fox).is_some()) {
+            self.direct_load(&fox);
+            self.direct_hint(cx);
+        } else {
+            self.go(crate::shell::templates::companies::Page::Home, cx);
+        }
     }
 
     /// Whether the conversation shown drafts a workflow: it is the lead's, and you asked for one.
@@ -190,7 +212,7 @@ impl Shell {
     }
 
     /// The box's placeholder: what the conversation is for, as it now stands.
-    fn direct_hint(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn direct_hint(&mut self, cx: &mut Context<Self>) {
         let name = self.current_company().and_then(|company| company.profile(&self.direct.fox)).map(|fox| fox.name.clone()).unwrap_or_default();
         let hint = match (self.direct_drafting(), self.direct.draft.is_some()) {
             (true, true) => t!("dm.tell_change", name = name).into_owned(),
@@ -262,7 +284,7 @@ impl Shell {
     /// Writes `text` down as your message, with `held` files saved in the conversation's folder
     /// (the bot's prompt names them), and asks the lead; false when it wasn't sent.
     pub(in crate::shell) fn direct_say(&mut self, text: String, held: &[std::path::PathBuf], window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.direct.busy.is_some() {
+        if self.direct.busy.is_some() || !self.direct_here() {
             return false;
         }
         let Some(company) = self.current_company() else { return false };
@@ -342,7 +364,7 @@ impl Shell {
 
     /// Asks the lead about the conversation as it stands (Send, a quick reply, Try again).
     pub(in crate::shell) fn direct_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.direct.busy.is_some() {
+        if self.direct.busy.is_some() || !self.direct_here() {
             return;
         }
         if !self.direct_drafting() {
@@ -400,7 +422,7 @@ impl Shell {
                     }
                     return;
                 }
-                if this.direct.run != run || this.direct.fox != fox {
+                if this.direct.run != run || this.direct.fox != fox || this.direct.company != path {
                     return;
                 }
                 this.direct.busy = None;
@@ -501,7 +523,7 @@ impl Shell {
                     }
                     return;
                 }
-                if this.direct.run != run || this.direct.fox != fox {
+                if this.direct.run != run || this.direct.fox != fox || this.direct.company != path {
                     return;
                 }
                 this.direct.busy = None;
@@ -529,6 +551,19 @@ impl Shell {
             self.direct.left = Some(self.direct.run);
         }
         self.direct.run += 1;
+        // Nothing of the old company's conversation stays to be drawn or acted on.
+        self.direct.turns.clear();
+        self.direct.events.clear();
+        self.direct.draft = None;
+        self.direct.drafting = false;
+        self.direct.ledger = Default::default();
+        self.direct.shut.clear();
+        self.direct.side = None;
+        self.direct.fox.clear();
+        self.direct.company = std::path::PathBuf::new();
+        self.direct.asked = None;
+        self.direct.tasked = None;
+        self.direct.error = None;
     }
 
     /// Drops the draft (the conversation stays). A reply on its way is dropped too, so the draft
@@ -740,7 +775,7 @@ impl Shell {
                     extra.push(div().text_xs().text_color(brand::apricot()).child(t!("dm.updated_draft").to_string()).into_any_element());
                 }
                 if let Some(acted) = turn.acted.as_ref().filter(|_| !turn.yours()) {
-                    let place = crate::shell::organisms::chat_actions::Place::dm(self.current_company().map(|company| company.path.clone()).unwrap_or_default(), &dm.fox);
+                    let place = crate::shell::organisms::chat_actions::Place::dm(dm.company.clone(), &dm.fox);
                     extra.extend(self.acted_card(&format!("dm-acted-{ix}"), place, &turn.ts, acted, &dm.ledger, theme, cx));
                 }
                 if !turn.yours() && ix == last && dm.busy.is_none() && !turn.questions.is_empty() {

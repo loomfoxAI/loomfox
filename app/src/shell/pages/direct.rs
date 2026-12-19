@@ -94,6 +94,10 @@ impl Shell {
 
     /// The conversation's page: the chat, and the draft at the right.
     pub(in crate::shell) fn direct_page(&self, company: &CompanyView, fox: &str, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        // Another company's conversation is never drawn here.
+        if self.direct.company != company.path || self.direct.fox != fox {
+            return div().into_any_element();
+        }
         // The lead's page has the draft beside it only while you are drafting a workflow.
         if lead_of(company).is_none_or(|lead| lead.id != fox) || !self.direct_drafting() {
             return self.worker_dm_page(company, fox, theme, cx);
