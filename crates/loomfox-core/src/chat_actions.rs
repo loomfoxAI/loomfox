@@ -319,17 +319,54 @@ pub fn split(text: &str) -> (String, Option<String>) {
     (kept.trim().to_string(), Some(json.trim().to_string()))
 }
 
-/// The one block a run's reply acts on: the reply's own, else the last one the bot wrote in its
-/// own words in that turn (`said`, [`crate::run_trace::last_turn_said`]): bots often end their
-/// turn with the block instead of sending it. Never both, so nothing is asked for twice; either
-/// goes through the same checks ([`act`]).
-pub fn reply_block(reply: &str, said: &str) -> Option<String> {
-    if let Some(block) = split(reply).1 {
-        return Some(block);
-    }
+/// The block a bot's final message ends with ([`crate::run_trace::final_said`]), when it ended
+/// its turn with the block instead of sending it in its reply. Only a block that is the
+/// message's very end: its fence opens at the start of a line, outside any other fenced text,
+/// and closes on the message's last line. Anything else (a block quoted mid-message, inside
+/// another fence, or left open) is none.
+pub fn trailing_block(said: &str) -> Option<String> {
     let open = format!("```{FENCE}");
-    let at = said.rfind(&open)?;
-    split(&said[at..]).1
+    let lines: Vec<&str> = said.trim_end().lines().collect();
+    // Where each fenced text opens and closes, outside the others.
+    let mut fenced: Option<usize> = None;
+    let mut last: Option<(usize, usize)> = None;
+    for (ix, line) in lines.iter().enumerate() {
+        if !line.trim_start().starts_with("```") {
+            continue;
+        }
+        match fenced {
+            None => fenced = Some(ix),
+            Some(at) if line.trim() == "```" => {
+                last = Some((at, ix));
+                fenced = None;
+            },
+            Some(_) => {},
+        }
+    }
+    let (at, end) = last.filter(|_| fenced.is_none())?;
+    (end + 1 == lines.len() && lines[at].trim_end() == open).then(|| lines[at + 1..end].join("\n").trim().to_string())
+}
+
+/// What a block taken from a bot's final message ([`trailing_block`]) asks for. It is text the
+/// bot didn't send, so nothing is made or started by itself: tasks are only proposed (made when
+/// you press Make, started when you press Start), and only where [`act`] would make or propose
+/// them; hire, fire and lead open their page or sheet for you to finish, as from a reply. A
+/// block that doesn't read is none (no card for it).
+pub fn propose(company: &Path, me: &str, json: Option<&str>, asked: &str) -> Option<Acted> {
+    let open = Company::open(company)?;
+    let roster = Roster::of(&open, me);
+    let actions = parse(json?, &roster).ok()?;
+    let mut acted = Acted::default();
+    for action in actions {
+        match action {
+            Action::Tasks { tasks } if asks_for_tasks(asked, &roster) || roster.lead => {
+                acted.proposed = tasks.into_iter().map(|task| TaskAsk { start: false, ..task }).collect()
+            },
+            Action::Tasks { .. } => {},
+            other => acted.opens.push(other),
+        }
+    }
+    (acted != Acted::default()).then_some(acted)
 }
 
 /// Whether your message asks to start the work now, not only to plan it: "start", "begin",
@@ -892,31 +929,42 @@ mod tests {
         assert!(!act(&company.path, "reed", Some(json), "make a task, start it once Ana replies").unwrap().made[0].to_start);
     }
 
-    /// A bot that ends its turn with the block instead of sending it in its reply still gets it
-    /// read, through the same checks; the reply's own block wins, and only one is ever used.
+    /// A bot that ends its turn with the block instead of sending it in its reply: only a block
+    /// that ends its final message is read, and it only proposes (nothing made or started) or
+    /// opens a page, through the same checks.
     #[test]
-    fn a_block_the_bot_ended_its_turn_with_is_read() {
-        let block = |title: &str| format!("```loomfox-action\n{{\"tasks\": [{{\"title\": \"{title}\", \"assignee\": \"mira\", \"start\": true}}]}}\n```");
-        let said = format!("Sent.\n\n{}\n\nLater:\n{}", block("Old"), block("Research"));
-        // The reply has none: the last one the bot wrote.
-        let json = reply_block("Done. I made a task for Mira.", &said).unwrap();
-        assert!(json.contains("Research") && !json.contains("Old"), "{json}");
-        // The reply has one: that one only.
-        let json = reply_block(&format!("Asked for it.\n{}", block("Hero")), &said).unwrap();
-        assert!(json.contains("Hero") && !json.contains("Research"), "{json}");
-        assert_eq!(reply_block("Hi.", "Nothing to do."), None);
-        assert_eq!(reply_block("Hi.", ""), None);
-        // The same checks: the user said not to start yet, so it is made and held.
+    fn a_block_the_bot_ended_its_turn_with_only_proposes() {
+        let block = "```loomfox-action\n{\"tasks\": [{\"title\": \"Research\", \"assignee\": \"mira\", \"start\": true}]}\n```";
+        assert!(trailing_block(&format!("Sent.\n\n{block}\n")).unwrap().contains("Research"));
+        // Not at its end, quoted inside another fence, indented, left open, or after an open fence.
+        for said in [
+            format!("{block}\nAnd more words."),
+            format!("```text\n{block}\n```"),
+            format!("Look:\n    {block}"),
+            "Sent.\n```loomfox-action\n{\"tasks\": []}".to_string(),
+            format!("```\nopen fence\n{block}"),
+            "Nothing to do.".to_string(),
+            String::new(),
+        ] {
+            assert_eq!(trailing_block(&said), None, "{said}");
+        }
+        let json = trailing_block(block).unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let company = kitsune(tmp.path());
-        let json = reply_block("Done, starting now.", &block("Research")).unwrap();
-        let acted = act(&company.path, "reed", Some(&json), "make a task for Mira, don't start yet").unwrap();
-        assert_eq!(acted.made.len(), 1);
-        assert!(!acted.made[0].to_start);
-        // Nothing asked for, from a bot that is not the lead: nothing made.
-        assert!(act(&company.path, "mira", Some(&json), "how is it going").is_none());
+        // Asked to start, by the lead: still only proposed, not to start.
+        let acted = propose(&company.path, "reed", Some(&json), "make a task for Mira and start it").unwrap();
+        assert!(acted.made.is_empty() && acted.opens.is_empty());
+        assert_eq!(acted.proposed.len(), 1);
+        assert!(!acted.proposed[0].start);
+        assert!(crate::task::list(&company.projects()[0], &[], &|id| id.to_string()).is_empty(), "nothing made");
+        // Not asked, by a bot that is not the lead: nothing.
+        assert_eq!(propose(&company.path, "mira", Some(&json), "how is it going"), None);
+        // Fire only opens its confirm.
+        let fire = propose(&company.path, "reed", Some(r#"{"fire": {"bot": "mira", "successor": null}}"#), "fire Mira").unwrap();
+        assert_eq!(fire.opens, vec![Action::Fire { bot: "mira".into(), successor: None }]);
+        // A block that doesn't read: no card.
+        assert_eq!(propose(&company.path, "reed", Some("{not json"), "make a task"), None);
     }
-
     #[test]
     fn the_ledger_lives_in_app_state_not_a_bot_folder() {
         let tmp = tempfile::tempdir().unwrap();
