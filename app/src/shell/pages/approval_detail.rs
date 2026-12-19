@@ -600,7 +600,7 @@ impl Shell {
             "enter" if command_open && !composing && (keys.modifiers.platform || !self.note_focused(window, cx)) => {
                 self.decide_here(n, Status::Approved, cx);
             },
-            "d" if command_open && plain && !keys.modifiers.shift && !self.note_focused(window, cx) => self.decide_here(n, Status::Declined, cx),
+            "d" if command_open && plain && !keys.modifiers.shift && !crate::shell::molecules::attachments::typing(window) => self.decide_here(n, Status::Declined, cx),
             "enter" if folder_open && !composing && (keys.modifiers.platform || !self.note_focused(window, cx)) => {
                 self.decide_here(n, Status::Approved, cx);
             },
@@ -620,7 +620,7 @@ impl Shell {
                 self.co.nyd.project_open = false;
                 cx.notify();
             },
-            key if plain && !keys.modifiers.shift && !self.note_focused(window, cx) => match key {
+            key if plain && !keys.modifiers.shift && !crate::shell::molecules::attachments::typing(window) => match key {
                 "j" => self.step_approval(true, cx),
                 "k" => self.step_approval(false, cx),
                 "r" if open && !matches!(item.kind, Kind::Browser | Kind::Access) => self.open_detail_changes(window, cx),

@@ -407,7 +407,7 @@ impl Shell {
     }
 
     fn reply_focused(&self, window: &Window, cx: &Context<Self>) -> bool {
-        self.rp.input.as_ref().is_some_and(|(_, input)| input.read(cx).is_focused(window))
+        self.rp.input.as_ref().is_some_and(|(_, input)| input.read(cx).is_focused(window)) || crate::shell::molecules::attachments::typing(window)
     }
 
     /// Sends your reply to message `id` ([`loomfox_core::decided::reply_from_you`]): it leaves

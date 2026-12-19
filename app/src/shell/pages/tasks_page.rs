@@ -675,7 +675,7 @@ impl Shell {
 
     /// Some box on the page has the keys (search, the first task's title, the plan).
     fn tasks_typing(&self, window: &Window, cx: &Context<Self>) -> bool {
-        [&self.tk.search, &self.tk.new_title, &self.tk.plan].iter().any(|input| input.read(cx).is_focused(window))
+        [&self.tk.search, &self.tk.new_title, &self.tk.plan].iter().any(|input| input.read(cx).is_focused(window)) || crate::shell::molecules::attachments::typing(window)
     }
 
     /// The rows the keys move over, in the order shown.
