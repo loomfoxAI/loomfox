@@ -70,6 +70,38 @@ pub(in crate::shell) fn save_pasted(image: &gpui::Image) -> Result<std::path::Pa
 /// Copies `files` into `dir` (a channel's folder) under names a post can name, `-2`, `-3`…
 /// added when another file has the name; their names, in order.
 pub(in crate::shell) fn attach_into(dir: &std::path::Path, files: &[std::path::PathBuf]) -> Result<Vec<String>, String> {
+    copy_into(dir, files, false)
+}
+
+/// [`attach_into`] for files sent before (a DM's Retry): each is opened without following a
+/// link and copied from that handle, and only a regular file is; a file that has become a link
+/// (or anything else) refuses the whole send.
+pub(in crate::shell) fn attach_regular_into(dir: &std::path::Path, files: &[std::path::PathBuf]) -> Result<Vec<String>, String> {
+    copy_into(dir, files, true)
+}
+
+/// `file` opened to read without following a link, refused unless it is a regular file.
+fn open_regular(file: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let refused = || std::io::Error::other("it is no longer a plain file");
+    #[cfg(unix)]
+    let opened = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(file).map_err(|error| if error.raw_os_error() == Some(libc::ELOOP) { refused() } else { error })?
+    };
+    #[cfg(not(unix))]
+    let opened = {
+        if std::fs::symlink_metadata(file)?.file_type().is_symlink() {
+            return Err(refused());
+        }
+        std::fs::File::open(file)?
+    };
+    if !opened.metadata()?.is_file() {
+        return Err(refused());
+    }
+    Ok(opened)
+}
+
+fn copy_into(dir: &std::path::Path, files: &[std::path::PathBuf], no_links: bool) -> Result<Vec<String>, String> {
     std::fs::create_dir_all(dir).map_err(|error| format!("Couldn't make the channel's folder: {error}"))?;
     let mut names = Vec::new();
     for file in files {
@@ -93,7 +125,8 @@ pub(in crate::shell) fn attach_into(dir: &std::path::Path, files: &[std::path::P
                 Err(error) => return Err(format!("Couldn't attach {shown}: {error}")),
             }
         };
-        let copied = std::fs::File::open(file).and_then(|mut from| std::io::copy(&mut from, &mut out));
+        let from = if no_links { open_regular(file) } else { std::fs::File::open(file) };
+        let copied = from.and_then(|mut from| std::io::copy(&mut from, &mut out));
         if let Err(error) = copied {
             let _ = std::fs::remove_file(&target);
             return Err(format!("Couldn't attach {shown}: {error}"));
@@ -241,5 +274,22 @@ mod tests {
         assert!(add_unique(&mut held, [a.clone(), a.clone(), dir.path().to_path_buf(), b.clone()]));
         assert_eq!(held, [a.clone(), b]);
         assert!(!add_unique(&mut held, [a]), "already held");
+    }
+
+    /// A file sent before that has become a link since is refused, and nothing is left in
+    /// the folder; a plain file still goes.
+    #[cfg(unix)]
+    #[test]
+    fn a_resent_file_that_became_a_link_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (secret, sent, folder) = (dir.path().join("secret.txt"), dir.path().join("notes.txt"), dir.path().join("dm"));
+        std::fs::write(&secret, b"keys").unwrap();
+        std::fs::write(&sent, b"notes").unwrap();
+        assert_eq!(attach_regular_into(&folder, std::slice::from_ref(&sent)).unwrap(), ["notes.txt"]);
+        std::fs::remove_file(&sent).unwrap();
+        std::os::unix::fs::symlink(&secret, &sent).unwrap();
+        let refused = attach_regular_into(&folder, std::slice::from_ref(&sent)).unwrap_err();
+        assert!(refused.contains("no longer a plain file"), "{refused}");
+        assert!(!folder.join("notes-2.txt").exists(), "nothing copied");
     }
 }

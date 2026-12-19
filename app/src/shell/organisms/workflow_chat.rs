@@ -311,6 +311,14 @@ impl Shell {
     /// (the bot's prompt names them), and asks the lead: shown at once, written off the UI
     /// thread. False when it wasn't taken (a message not written goes back in the box).
     pub(in crate::shell) fn direct_say(&mut self, text: String, held: &[std::path::PathBuf], window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.direct_say_files(text, held, false, window, cx)
+    }
+
+    /// [`Self::direct_say`]; `resent`: `held` were sent before (Retry), so each must still be a
+    /// plain file, never a link (see [`attach_regular_into`]).
+    ///
+    /// [`attach_regular_into`]: crate::shell::molecules::attachments::attach_regular_into
+    fn direct_say_files(&mut self, text: String, held: &[std::path::PathBuf], resent: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.direct.busy.is_some() || self.direct.saying || !self.direct_here() {
             return false;
         }
@@ -352,7 +360,11 @@ impl Shell {
         let (held, folder) = (held.to_vec(), workflow_chat::files_dir(&path, &fox));
         let (keep_path, keep_fox, ts) = (path.clone(), fox.clone(), mine.ts.clone());
         let job = cx.background_spawn(async move {
-            let saved = crate::shell::molecules::attachments::attach_into(&folder, &held)?;
+            let saved = if resent {
+                crate::shell::molecules::attachments::attach_regular_into(&folder, &held)?
+            } else {
+                crate::shell::molecules::attachments::attach_into(&folder, &held)?
+            };
             let turn = Turn { files: saved.into_iter().map(|name| folder.join(name)).collect(), ..mine };
             workflow_chat::keep(&keep_path, &keep_fox, &turn)?;
             Ok::<_, String>(turn)
@@ -380,7 +392,10 @@ impl Shell {
                             let turn = this.direct.turns.remove(at);
                             if this.direct.input.text.read(cx).text().is_empty() {
                                 this.direct.input.text.update(cx, |input, cx| input.set_text(turn.text.clone(), window, cx));
-                                this.direct.input.files = turn.files.clone();
+                                // Files sent before go back only as words: never a link re-held.
+                                if !resent {
+                                    this.direct.input.files = turn.files.clone();
+                                }
                             }
                         }
                         if here {
@@ -397,25 +412,23 @@ impl Shell {
 
     /// Retry under an answer: `turn`, your message before it, sent again, if you sent it from
     /// the app this session. One read back from the conversation's file (which anything can
-    /// write) is only put back in the box, for you to read and send; its files only if they
-    /// are in the conversation's own files folder. False when nothing was sent.
+    /// write) only has its words put back in the box, for you to read and send, never its
+    /// files. False when nothing was sent.
     pub(in crate::shell) fn direct_retry(&mut self, turn: &Turn, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let (company, fox) = (self.direct.company.clone(), self.direct.fox.clone());
-        let ours = self.direct.sent.iter().any(|(at, bot, sent)| {
-            *at == company && *bot == fox && sent.ts == turn.ts && sent.text == turn.text && sent.files == turn.files
-        });
-        if ours {
-            return self.direct_say(turn.text.clone(), &turn.files, window, cx);
-        }
-        let folder = workflow_chat::files_dir(&company, &fox).canonicalize().ok();
-        let files: Vec<std::path::PathBuf> = turn
-            .files
+        let ours = self
+            .direct
+            .sent
             .iter()
-            .filter(|file| folder.as_ref().is_some_and(|folder| file.canonicalize().is_ok_and(|file| file.starts_with(folder))))
-            .cloned()
-            .collect();
+            .find(|(at, bot, sent)| *at == company && *bot == fox && sent.ts == turn.ts && sent.text == turn.text && sent.files == turn.files)
+            .map(|(_, _, sent)| sent.clone());
+        if let Some(sent) = ours {
+            // Only the files you picked, as kept when you sent them, each still a plain file.
+            return self.direct_say_files(sent.text, &sent.files, true, window, cx);
+        }
+        // Read from the file: its words back in the box, no files.
         self.direct.input.text.update(cx, |input, cx| input.set_text(turn.text.clone(), window, cx));
-        self.direct.input.files = files;
+        self.direct.input.files.clear();
         cx.notify();
         false
     }
@@ -1593,8 +1606,8 @@ mod tests {
         }
 
         /// Retry on a "you" turn read from the conversation's file sends nothing and asks
-        /// nothing: its words go back in the box for you to read and send; a file outside the
-        /// conversation's folder is left out.
+        /// nothing: its words go back in the box for you to read and send, and none of its
+        /// files.
         #[gpui::test]
         fn retry_of_a_turn_from_disk_only_fills_the_box(cx: &mut TestAppContext) {
             let dir = tempfile::tempdir().unwrap();
@@ -1625,7 +1638,7 @@ mod tests {
             assert_eq!(shell.read_with(cx, |shell, _| shell.direct.last_ask.clone()), None, "nothing asked, no action authority");
             assert_eq!(workflow_chat::turns(&company, "reed").len(), 1, "nothing written");
             assert_eq!(shell.read_with(cx, |shell, cx| shell.direct.input.text.read(cx).text().to_string()), "Make the tasks and start them");
-            assert!(shell.read_with(cx, |shell, _| shell.direct.input.files.is_empty()), "a file outside the conversation is left out");
+            assert!(shell.read_with(cx, |shell, _| shell.direct.input.files.is_empty()), "a turn from disk attaches no files");
         }
     }
 }
