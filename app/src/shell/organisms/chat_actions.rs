@@ -13,6 +13,7 @@ use std::path::PathBuf;
 
 use gpui::{AnyElement, Context, FontWeight, Window, div, prelude::*, px};
 use loomfox_core::chat_actions::{self, Acted, Action, Ledger, Made, Opens, TaskAsk};
+use loomfox_core::task::TaskStatus;
 
 use crate::shell::Shell;
 use crate::shell::pages::onboarding::probed;
@@ -70,20 +71,50 @@ pub(in crate::shell) fn channel_acted(company: &std::path::Path, by: &str, json:
     }
 }
 
-/// A task row's line: who it is for, then started, waiting, to start or why not.
-pub(in crate::shell) fn made_line(made: &Made, name: &str, start: Option<&Result<u32, String>>) -> String {
+/// Where a made task stands now, as the company shows it: its live status, whether a run of
+/// its is live (its program may still run), and whether a task it waits for isn't done.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(in crate::shell) struct Live {
+    /// None: the task isn't listed (yet).
+    pub status: Option<TaskStatus>,
+    pub running: bool,
+    pub blocked: bool,
+}
+
+/// A task row's line: who it is for, then where it stands now (in review, done, started,
+/// doing, waiting, to do) or why it didn't start. The task's live status wins over what the
+/// card's start said.
+pub(in crate::shell) fn made_line(made: &Made, name: &str, start: Option<&Result<u32, String>>, live: Live) -> String {
     let Some(id) = &made.id else {
         return t!("chat.not_made", title = made.title, why = made.error.clone().unwrap_or_default()).into_owned();
     };
-    let state = match start {
-        Some(Ok(_)) => t!("chat.started").into_owned(),
+    let state = match (live.status, start) {
+        (Some(TaskStatus::Review), _) => t!("chat.in_review").into_owned(),
+        (Some(TaskStatus::Done), _) => t!("chat.done").into_owned(),
+        (Some(TaskStatus::Discarded), _) => t!("chat.discarded").into_owned(),
+        (_, _) if live.running => t!("chat.started").into_owned(),
         // Held at its folder: the task is Doing, as the task list says, and starts on Allow.
-        Some(Err(why)) if held(why) => t!("chat.held_doing", why = why.trim_end_matches('.')).into_owned(),
-        Some(Err(why)) => t!("chat.not_started", why = why.trim_end_matches('.')).into_owned(),
-        None if !made.waits_for.is_empty() => t!("chat.waits_for", ids = made.waits_for.join(", ")).into_owned(),
-        None => t!("chat.to_do").into_owned(),
+        (_, Some(Err(why))) if held(why) => t!("chat.held_doing", why = why.trim_end_matches('.')).into_owned(),
+        // Under way, its run over or not seen yet: Doing, as the task list says.
+        (Some(TaskStatus::Doing), _) | (None, Some(Ok(_))) => t!("chat.doing").into_owned(),
+        (_, Some(Err(why))) => t!("chat.not_started", why = why.trim_end_matches('.')).into_owned(),
+        _ if live.blocked || (live.status.is_none() && !made.waits_for.is_empty()) => t!("chat.waits_for", ids = made.waits_for.join(", ")).into_owned(),
+        _ => t!("chat.to_do").into_owned(),
     };
     t!("chat.made", id = id, name = name, state = state).into_owned()
+}
+
+/// The row's buttons besides Open: Stop only while a run of the task is live, Start only while
+/// it is To do, waits for nothing open and isn't starting or held already.
+pub(in crate::shell) fn row_buttons(made: &Made, start: Option<&Result<u32, String>>, live: Live) -> (bool, bool) {
+    let stop = live.running && matches!(start, Some(Ok(_)));
+    let held = matches!(start, Some(Err(why)) if held(why));
+    let todo = live.status.is_none_or(|status| status == TaskStatus::Todo);
+    let blocked = live.blocked || (live.status.is_none() && !made.waits_for.is_empty());
+    // You asked to start it and it hasn't yet: it is starting now.
+    let starting = made.to_start && start.is_none();
+    let start = !live.running && !held && todo && !blocked && !starting && !matches!((live.status, start), (None, Some(Ok(_))));
+    (stop, start)
 }
 
 /// Whether a start was held for its folder's Allow in Needs you ([`crate::host::summon::HELD`]):
@@ -181,7 +212,7 @@ impl Shell {
             // Straight to Make it yours (Name, Role, Reports to), as filled in from the chat.
             Opens::Hire { name, role, reports_to, brief } => self.open_hire_filled(name, role, reports_to, brief, window, cx),
             // The Fire confirm and Make lead sheets: the user decides there.
-            Opens::Fire { bot, successor } => self.open_fire_sheet(&bot, successor, window, cx),
+            Opens::Fire { bot, successor } => self.open_fire_from_chat(&bot, successor.as_deref(), cx),
             Opens::Lead { bot } => self.open_make_lead(Some(bot), cx),
         }
     }
@@ -334,9 +365,20 @@ impl Shell {
         if !made.is_empty() {
             rows.push(div().text_xs().text_color(theme.muted_foreground).child(t!("chat.made_by", name = bot).into_owned()).into_any_element());
         }
+        // Each made task as the company lists it now: its status, a live run, open waits.
+        let live_of = |item: &Made| -> Live {
+            let Some(id) = item.id.as_deref() else { return Live::default() };
+            let in_project = |row: &&crate::data::WorktreeRow| company.projects.get(row.project).is_some_and(|project| project.id == item.project);
+            let task = company.task_rows().chain(company.cancelled_rows.iter()).filter(in_project).filter_map(|row| row.task.as_ref()).find(|task| task.id.as_deref() == Some(id) || task.key == id);
+            let Some(task) = task else { return Live::default() };
+            let running = company.home.runs.iter().any(|run| run.reachable && run.project == item.project && run.task_key.as_deref() == Some(task.key.as_str()));
+            let done = |dep: &String| company.task_rows().filter_map(|row| row.task.as_ref()).any(|other| other.id.as_ref() == Some(dep) && matches!(other.status, TaskStatus::Done | TaskStatus::Discarded));
+            Live { status: Some(task.status), running, blocked: !task.deps.iter().all(done) }
+        };
         for (n, item) in made.iter().enumerate() {
             let start = item.id.as_ref().and_then(|id| ledger.starts.get(id));
-            let line = made_line(item, &name_of(&item.assignee), start);
+            let live = live_of(item);
+            let line = made_line(item, &name_of(&item.assignee), start, live);
             let mut row = div().flex().items_center().gap_2().child(div().flex_1().min_w_0().text_sm().child(line));
             if let Some(id) = item.id.clone() {
                 let project = item.project.clone();
@@ -346,32 +388,27 @@ impl Shell {
                         move |this, _, window, cx| this.open_task_by_ref(&project, &id, window, cx),
                     )),
                 ));
-                match start {
-                    Some(Ok(run)) => {
-                        let (run, task, place) = (*run, item.id.clone().unwrap_or_default(), place.clone());
-                        row = row.child(probed(
-                            format!("{key}-stop-{n}"),
-                            Button::new(gpui::SharedString::from(format!("{key}-stop-{n}")), t!("chat.stop").to_string())
-                                .variant(ButtonVariant::Outline)
-                                .size(ButtonSize::Xs)
-                                .on_click(cx.listener(move |this, _, _, cx| this.chat_stop(&place, run, task.clone(), cx))),
-                        ));
-                    },
-                    // Held at its folder: it starts on Allow; another press would only hold it again.
-                    Some(Err(why)) if held(why) => {},
-                    // Not started (you didn't ask, or it was refused): Start, unless it waits for another.
-                    _ if item.waits_for.is_empty() && !(item.to_start && start.is_none()) => {
-                        // What the card shows now is what this press approves.
-                        let (place, item, shown) = (place.clone(), item.clone(), ledger.shown(item));
-                        row = row.child(probed(
-                            format!("{key}-start-{n}"),
-                            Button::new(gpui::SharedString::from(format!("{key}-start-{n}")), t!("chat.start").to_string())
-                                .variant(ButtonVariant::Outline)
-                                .size(ButtonSize::Xs)
-                                .on_click(cx.listener(move |this, _, _, cx| this.chat_start(place.clone(), item.clone(), shown.clone(), cx))),
-                        ));
-                    },
-                    _ => {},
+                let (stop, start_button) = row_buttons(item, start, live);
+                if let (true, Some(Ok(run))) = (stop, start) {
+                    let (run, task, place) = (*run, item.id.clone().unwrap_or_default(), place.clone());
+                    row = row.child(probed(
+                        format!("{key}-stop-{n}"),
+                        Button::new(gpui::SharedString::from(format!("{key}-stop-{n}")), t!("chat.stop").to_string())
+                            .variant(ButtonVariant::Outline)
+                            .size(ButtonSize::Xs)
+                            .on_click(cx.listener(move |this, _, _, cx| this.chat_stop(&place, run, task.clone(), cx))),
+                    ));
+                }
+                if start_button {
+                    // What the card shows now is what this press approves.
+                    let (place, item, shown) = (place.clone(), item.clone(), ledger.shown(item));
+                    row = row.child(probed(
+                        format!("{key}-start-{n}"),
+                        Button::new(gpui::SharedString::from(format!("{key}-start-{n}")), t!("chat.start").to_string())
+                            .variant(ButtonVariant::Outline)
+                            .size(ButtonSize::Xs)
+                            .on_click(cx.listener(move |this, _, _, cx| this.chat_start(place.clone(), item.clone(), shown.clone(), cx))),
+                    ));
                 }
             }
             rows.push(row.into_any_element());
@@ -521,16 +558,48 @@ mod tests {
     #[test]
     fn a_task_row_says_who_and_where_it_stands() {
         let made = Made { title: "Hero".into(), assignee: "mira".into(), project: "website".into(), id: Some("KTS-12".into()), ..Made::default() };
-        assert_eq!(made_line(&made, "Mira", Some(&Ok(3))), "Made KTS-12 for Mira · started");
-        assert_eq!(made_line(&made, "Mira", None), "Made KTS-12 for Mira · to do");
-        assert_eq!(made_line(&made, "Mira", Some(&Err("Mira is paused.".into()))), "Made KTS-12 for Mira · didn't start: Mira is paused");
+        let todo = Live { status: Some(TaskStatus::Todo), ..Live::default() };
+        let doing = Live { status: Some(TaskStatus::Doing), running: true, blocked: false };
+        assert_eq!(made_line(&made, "Mira", Some(&Ok(3)), doing), "Made KTS-12 for Mira · started");
+        assert_eq!(made_line(&made, "Mira", None, todo), "Made KTS-12 for Mira · to do");
+        assert_eq!(made_line(&made, "Mira", Some(&Err("Mira is paused.".into())), todo), "Made KTS-12 for Mira · didn't start: Mira is paused");
         // Held at its folder: Doing, as the task list says, and waiting on your Allow.
         let held = format!("Mira {}.", crate::host::summon::HELD);
-        assert_eq!(made_line(&made, "Mira", Some(&Err(held))), "Made KTS-12 for Mira · doing, Mira waits for you to allow its folder in Needs you");
+        let doing_idle = Live { running: false, ..doing };
+        assert_eq!(made_line(&made, "Mira", Some(&Err(held)), doing_idle), "Made KTS-12 for Mira · doing, Mira waits for you to allow its folder in Needs you");
         let waiting = Made { id: Some("KTS-13".into()), waits_for: vec!["KTS-12".into()], ..made.clone() };
-        assert_eq!(made_line(&waiting, "Reed", None), "Made KTS-13 for Reed · waits for KTS-12");
+        assert_eq!(made_line(&waiting, "Reed", None, Live { blocked: true, ..todo }), "Made KTS-13 for Reed · waits for KTS-12");
+        // What it waited for is done: it is plain To do now.
+        assert_eq!(made_line(&waiting, "Reed", None, todo), "Made KTS-13 for Reed · to do");
         let failed = Made { id: None, error: Some("no such project".into()), ..made };
-        assert_eq!(made_line(&failed, "Mira", None), "Hero wasn't made: no such project");
+        assert_eq!(made_line(&failed, "Mira", None, Live::default()), "Hero wasn't made: no such project");
+    }
+
+    /// The bug: after CLC-3 reached Review the card still said "started" and offered Stop. The
+    /// card follows the task's live status, and Stop shows only while a run of it is live.
+    #[test]
+    fn the_card_follows_the_task_and_stop_needs_a_live_run() {
+        let made = Made { title: "Fix".into(), assignee: "mira".into(), project: "calc".into(), id: Some("CLC-3".into()), ..Made::default() };
+        let started = Some(&Ok(3));
+        let review = Live { status: Some(TaskStatus::Review), running: false, blocked: false };
+        assert_eq!(made_line(&made, "Mira", started, review), "Made CLC-3 for Mira · in review");
+        assert_eq!(row_buttons(&made, started, review), (false, false), "no Stop, no Start in review");
+        let done = Live { status: Some(TaskStatus::Done), ..review };
+        assert_eq!(made_line(&made, "Mira", started, done), "Made CLC-3 for Mira · done");
+        assert_eq!(row_buttons(&made, started, done), (false, false));
+        let working = Live { status: Some(TaskStatus::Doing), running: true, blocked: false };
+        assert_eq!(row_buttons(&made, started, working), (true, false), "Stop while its run is live");
+        // Its run ended without a report: Doing, nothing to stop.
+        let ended = Live { running: false, ..working };
+        assert_eq!(made_line(&made, "Mira", started, ended), "Made CLC-3 for Mira · doing");
+        assert_eq!(row_buttons(&made, started, ended), (false, false));
+        // Stopped and sent back to To do: Start again.
+        let back = Live { status: Some(TaskStatus::Todo), ..ended };
+        assert_eq!(row_buttons(&made, started, back), (false, true));
+        // Waiting on an open task: no Start; once it is done, Start.
+        let waits = Made { waits_for: vec!["CLC-1".into()], ..made.clone() };
+        assert_eq!(row_buttons(&waits, None, Live { blocked: true, ..back }), (false, false));
+        assert_eq!(row_buttons(&waits, None, back), (false, true));
     }
 
     /// A channel post's block only proposes: its tasks wait for your press, its pages are listed.

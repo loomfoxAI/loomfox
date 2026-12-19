@@ -1773,5 +1773,51 @@ mod tests {
             cx.run_until_parked();
             assert!(cx.debug_bounds("dm-busy").is_some() && cx.debug_bounds("dm-held-open").is_none(), "Thinking again");
         }
+
+        /// The bug: a bot's request opened the Fire (or Make lead) sheet over its DM; the sheet
+        /// took the keys, Esc closed it, and what you typed next went nowhere. Esc, Cancel or
+        /// the sheet's own close give the keys back to the DM's box.
+        #[gpui::test]
+        fn after_a_sheet_from_a_dm_closes_the_box_has_the_keys(cx: &mut TestAppContext) {
+            use loomfox_core::chat_actions::Opens;
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("loomfox");
+            let company = root.join("globes/demo/companies/opn");
+            std::fs::create_dir_all(&company).unwrap();
+            std::fs::write(root.join("globes/demo/globe.toml"), "name = \"demo\"\n").unwrap();
+            std::fs::write(company.join("company.toml"), "name = \"Opensource\"\nprefix = \"OPN\"\n").unwrap();
+            for (id, name, boss) in [("nadia", "Nadia", "GOD"), ("reed", "Reed", "nadia"), ("mira", "Mira", "nadia")] {
+                std::fs::create_dir_all(company.join(format!("foxes/{id}/memories"))).unwrap();
+                std::fs::write(company.join(format!("foxes/{id}/fox.toml")), format!("name = \"{name}\"\nrole = \"\"\nreports_to = \"{boss}\"\nmodel = \"\"\n")).unwrap();
+            }
+            cx.update(crate::tokens::theme::init);
+            let (shell, cx) = cx.add_window_view(move |window, cx| Shell::new(Some(root), "Menlo".into(), window, cx));
+            shell.update_in(cx, |shell, window, cx| {
+                shell.set_mode(crate::shell::COMPANIES_MODE, window, cx);
+                shell.open_direct("reed".into(), cx);
+                let handle = shell.direct.input.text.read(cx).focus_handle(cx);
+                window.focus(&handle, cx);
+            });
+            cx.run_until_parked();
+            let typed = |shell: &gpui::Entity<Shell>, cx: &mut gpui::VisualTestContext| shell.read_with(cx, |shell, cx| shell.direct.input.text.read(cx).text().to_string());
+            for opens in [Opens::Fire { bot: "mira".into(), successor: None }, Opens::Lead { bot: "mira".into() }] {
+                shell.update_in(cx, |shell, window, cx| {
+                    let place = crate::shell::organisms::chat_actions::Place::dm(company.clone(), "reed");
+                    shell.chat_open(&place, opens.clone(), window, cx);
+                });
+                cx.run_until_parked();
+                // In the app the sheet takes the keys two frames after it opens, onto its own
+                // handle, which is gone once it closes: the box no longer has them.
+                shell.update_in(cx, |_, window, cx| window.blur(cx));
+                assert!(shell.read_with(cx, |shell, _| shell.co.fire.is_some() || shell.co.make_lead.is_some()), "the sheet is open");
+                cx.simulate_keystrokes("escape");
+                cx.run_until_parked();
+                assert!(shell.read_with(cx, |shell, _| shell.co.fire.is_none() && shell.co.make_lead.is_none()), "Esc closed it");
+                cx.simulate_input("ok");
+                cx.run_until_parked();
+                assert_eq!(typed(&shell, cx), "ok", "{opens:?}");
+                shell.update_in(cx, |shell, window, cx| shell.direct.input.text.update(cx, |input, cx| input.set_text("", window, cx)));
+            }
+        }
     }
 }

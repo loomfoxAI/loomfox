@@ -2266,7 +2266,7 @@ impl Render for Shell {
             // Esc closes an open sheet before any box behind it takes the key (it would leave
             // the box, and the next thing typed would go nowhere).
             .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() && (this.close_sheet_on_escape(cx) || this.escape_stops(window, cx)) {
+                if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() && (this.close_sheet_on_escape(window, cx) || this.escape_stops(window, cx)) {
                     cx.stop_propagation();
                 }
             }))
