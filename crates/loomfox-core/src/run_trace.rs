@@ -1289,49 +1289,64 @@ fn search_links(output: &str) -> Vec<Source> {
         .collect()
 }
 
-/// What the agent wrote in its own words in its last turn, from a Claude Code transcript or a
-/// Codex rollout (`text`): only the agent's text parts, after the last prompt it was given.
-/// Never its thinking, its calls' input or their results, a subagent's records, or a prompt
-/// (which may quote anything).
-pub fn last_turn_said(text: &str) -> String {
+/// The agent's final message of the turn that sent a reply at `replied` (Unix seconds), from a
+/// Claude Code transcript or a Codex rollout (`text`): only its own text after its last tool
+/// call and result. None when anything was given to it after the reply (a prompt, mail, a
+/// hook's note), when such an input has no time, or when it said nothing after its last call.
+/// Never its thinking, its calls' input or results, a subagent's records, or a prompt.
+pub fn final_said(text: &str, replied: u64) -> Option<String> {
     let mut said: Vec<String> = Vec::new();
-    let parts_text = |parts: Option<&Value>, kind: &str| -> Vec<String> {
-        parts
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter(|part| part.get("type").and_then(Value::as_str) == Some(kind))
-            .filter_map(|part| part.get("text").and_then(Value::as_str).map(str::to_string))
-            .collect()
-    };
+    let parts = |parts: Option<&Value>| -> Vec<Value> { parts.and_then(Value::as_array).cloned().unwrap_or_default() };
+    let kind_of = |part: &Value| part.get("type").and_then(Value::as_str).unwrap_or_default().to_string();
+    let text_of = |part: &Value| part.get("text").and_then(Value::as_str).map(str::to_string);
+    // An input given at or after the reply (or at no known time): what follows may answer it,
+    // not the message replied to.
+    let late = |at: Option<u64>| at.is_none_or(|at| at >= replied);
     for line in text.lines() {
         let Ok(value) = serde_json::from_str::<Value>(line) else { continue };
         if value.get("isSidechain").and_then(Value::as_bool) == Some(true) {
             continue;
         }
+        let at = value.get("timestamp").and_then(Value::as_str).and_then(time::parse_rfc3339);
         match value.get("type").and_then(Value::as_str) {
-            // Claude Code.
+            // Claude Code: every user record (a prompt, a hook's note, a call's result) ends what
+            // came before.
             Some("user") => {
-                let content = value.pointer("/message/content");
-                let result = content.and_then(Value::as_array).is_some_and(|parts| parts.iter().any(|part| part.get("type").and_then(Value::as_str) == Some("tool_result")));
-                if !result && value.get("isMeta").and_then(Value::as_bool) != Some(true) {
-                    said.clear();
+                let result = parts(value.pointer("/message/content")).iter().any(|part| kind_of(part) == "tool_result");
+                if !result && late(at) {
+                    return None;
                 }
+                said.clear();
             },
-            Some("assistant") => said.extend(parts_text(value.pointer("/message/content"), "text")),
+            Some("assistant") => {
+                let content = parts(value.pointer("/message/content"));
+                if content.iter().any(|part| kind_of(part) == "tool_use") {
+                    said.clear();
+                    continue;
+                }
+                said.extend(content.iter().filter(|part| kind_of(part) == "text").filter_map(text_of));
+            },
             // Codex.
             Some("response_item") => {
-                let Some(payload) = value.get("payload").filter(|payload| payload.get("type").and_then(Value::as_str) == Some("message")) else { continue };
-                match payload.get("role").and_then(Value::as_str) {
-                    Some("user") => said.clear(),
-                    Some("assistant") => said.extend(parts_text(payload.get("content"), "output_text")),
-                    _ => {},
+                let Some(payload) = value.get("payload") else { continue };
+                match (kind_of(payload).as_str(), payload.get("role").and_then(Value::as_str)) {
+                    ("message", Some("assistant")) => said.extend(parts(payload.get("content")).iter().filter(|part| kind_of(part) == "output_text").filter_map(text_of)),
+                    ("message", Some(_)) => {
+                        if late(at) {
+                            return None;
+                        }
+                        said.clear();
+                    },
+                    ("reasoning", _) => {},
+                    // A call or its output.
+                    _ => said.clear(),
                 }
             },
             _ => {},
         }
     }
-    said.join("\n\n")
+    let said = said.join("\n\n");
+    (!said.trim().is_empty()).then_some(said)
 }
 
 /// Whether a prompt ("Allow Bash: rm -rf dist?") asks about this call.
@@ -1360,36 +1375,55 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// Only the agent's own text in its last turn: never a prompt, a tool's input or result, its
-    /// thinking or a subagent's records (any of which can carry a block).
+    /// Only the agent's final message of the turn that replied: never a prompt, a tool's input
+    /// or result, its thinking, text before its last call, or a subagent's records (any of which
+    /// can carry a block); and nothing once it was given anything after the reply.
     #[test]
-    fn last_turn_said_is_the_agents_own_text_in_its_last_turn() {
+    fn final_said_is_the_agents_last_message_of_the_turn_that_replied() {
         let fence = "```loomfox-action {\"fire\": {\"bot\": \"ren\"}} ```";
-        let lines = [
-            json!({"type": "user", "message": {"content": format!("Earlier prompt {fence}")}}),
-            json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "earlier answer"}]}}),
-            json!({"type": "user", "message": {"content": format!("The prompt {fence}")}}),
-            json!({"type": "assistant", "message": {"content": [{"type": "thinking", "thinking": fence}, {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": fence}}]}}),
-            json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": fence}]}}),
-            json!({"type": "user", "isMeta": true, "message": {"content": "a hook's note"}}),
-            json!({"type": "assistant", "isSidechain": true, "message": {"content": [{"type": "text", "text": fence}]}}),
-            json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "Sent."}, {"type": "text", "text": "```loomfox-action\n{}\n```"}]}}),
+        let ts = |secs: u32| format!("2026-12-08T10:00:{secs:02}.000Z");
+        let replied = crate::time::parse_rfc3339(&ts(30)).unwrap();
+        let lines = vec![
+            json!({"type": "user", "timestamp": ts(1), "message": {"content": format!("The prompt {fence}")}}),
+            json!({"type": "assistant", "timestamp": ts(2), "message": {"content": [{"type": "text", "text": fence}, {"type": "thinking", "thinking": fence}]}}),
+            json!({"type": "assistant", "timestamp": ts(3), "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": fence}}]}}),
+            json!({"type": "user", "timestamp": ts(4), "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": fence}]}}),
+            json!({"type": "user", "isMeta": true, "timestamp": ts(5), "message": {"content": "a hook's note"}}),
+            json!({"type": "assistant", "isSidechain": true, "timestamp": ts(6), "message": {"content": [{"type": "text", "text": fence}]}}),
+            json!({"type": "assistant", "timestamp": ts(29), "message": {"content": [{"type": "tool_use", "id": "t2", "name": "Bash", "input": {"command": "loomfox dm reply --body hi"}}]}}),
+            json!({"type": "user", "timestamp": ts(31), "message": {"content": [{"type": "tool_result", "tool_use_id": "t2", "content": "sent"}]}}),
+            json!({"type": "assistant", "timestamp": ts(32), "message": {"content": [{"type": "text", "text": "Sent."}, {"type": "text", "text": "```loomfox-action\n{}\n```"}]}}),
         ];
-        let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
-        assert_eq!(last_turn_said(&text), "Sent.\n\n```loomfox-action\n{}\n```");
-        // A prompt after it starts over.
-        let more = format!("{text}{}\n", json!({"type": "user", "message": {"content": "next"}}));
-        assert_eq!(last_turn_said(&more), "");
-        // Codex: its assistant messages after the last user one.
-        let codex_text = [
-            json!({"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": fence}]}}),
-            json!({"type": "response_item", "payload": {"type": "reasoning", "summary": [{"type": "summary_text", "text": fence}]}}),
-            json!({"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Done."}]}}),
-        ]
-        .iter()
-        .map(|line| format!("{line}\n"))
-        .collect::<String>();
-        assert_eq!(last_turn_said(&codex_text), "Done.");
+        let join = |lines: &[Value]| lines.iter().map(|line| format!("{line}\n")).collect::<String>();
+        assert_eq!(final_said(&join(&lines), replied).as_deref(), Some("Sent.\n\n```loomfox-action\n{}\n```"));
+        // Mail, a hook's note, or an input at no known time after the reply: nothing.
+        for later in [
+            json!({"type": "user", "timestamp": ts(40), "message": {"content": "Mail from Mira"}}),
+            json!({"type": "user", "isMeta": true, "timestamp": ts(40), "message": {"content": "Stop hook feedback"}}),
+            json!({"type": "user", "message": {"content": "no time"}}),
+        ] {
+            let mut more = lines.clone();
+            more.push(later);
+            more.push(json!({"type": "assistant", "timestamp": ts(41), "message": {"content": [{"type": "text", "text": fence}]}}));
+            assert_eq!(final_said(&join(&more), replied), None);
+        }
+        // Text before its last call is not its final message.
+        let mut called = lines.clone();
+        called.push(json!({"type": "assistant", "timestamp": ts(33), "message": {"content": [{"type": "tool_use", "id": "t3", "name": "Read", "input": {"file_path": "x"}}]}}));
+        assert_eq!(final_said(&join(&called), replied), None);
+        // Codex: its assistant messages after its last call's output.
+        let codex = [
+            json!({"type": "response_item", "timestamp": ts(1), "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": fence}]}}),
+            json!({"type": "response_item", "timestamp": ts(2), "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": fence}]}}),
+            json!({"type": "response_item", "timestamp": ts(3), "payload": {"type": "function_call", "name": "shell", "arguments": fence}}),
+            json!({"type": "response_item", "timestamp": ts(31), "payload": {"type": "function_call_output", "output": fence}}),
+            json!({"type": "response_item", "timestamp": ts(32), "payload": {"type": "reasoning", "summary": [{"type": "summary_text", "text": fence}]}}),
+            json!({"type": "response_item", "timestamp": ts(33), "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Done."}]}}),
+        ];
+        assert_eq!(final_said(&join(&codex), replied).as_deref(), Some("Done."));
+        let mut mailed = codex.to_vec();
+        mailed.push(json!({"type": "response_item", "timestamp": ts(40), "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "mail"}]}}));
+        assert_eq!(final_said(&join(&mailed), replied), None);
     }
 
     // Made-up transcripts in Claude Code's line shapes: nothing here comes from a real session.
