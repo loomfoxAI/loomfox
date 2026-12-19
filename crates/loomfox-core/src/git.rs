@@ -1003,31 +1003,113 @@ pub fn tree_of(dir: &Path, rev: &str) -> Result<String, String> {
 }
 
 /// The id of the tree `dir`'s working tree would commit as now: its tracked files as they are
-/// on disk and its untracked ones that aren't ignored, as `git add -A` stages them (contents,
-/// modes and symlink targets alike). Built in a throwaway copy of its index, so the real index
-/// is untouched; any file git can't read is an error, never skipped.
+/// on disk and its untracked ones that aren't ignored (contents, modes and symlink targets
+/// alike), each submodule and nested repository at its HEAD. Built in a throwaway copy of its
+/// index, so the real index is untouched. No `git add`: git only lists paths (hardened
+/// `status`, `ls-files`); their bytes are hashed with filters off, and the copy is updated
+/// with `update-index --index-info`, so no filter, driver, hook or submodule of the repository
+/// runs. Any path that can't be read is an error, never skipped.
 pub fn work_tree_id(dir: &Path) -> Result<String, String> {
     let index = git(dir, &["rev-parse", "--path-format=absolute", "--git-path", "index"])?.trim().to_string();
     let scratch = tempfile::Builder::new().prefix("loomfox-index").tempdir().map_err(|error| format!("no scratch folder: {error}"))?;
     let copy = scratch.path().join("index");
-    // A copy keeps git's record of each file's size and time, so only changed files are read
-    // again; git reads any whose record it can't trust (racily clean) as well.
+    // A copy keeps git's record of each file's size and time, so status reads only changed
+    // files again (and any whose record it can't trust).
     if Path::new(&index).is_file() {
         std::fs::copy(&index, &copy).map_err(|error| format!("{index}: {error}"))?;
     }
-    let run_with = |args: &[&str]| -> Result<String, String> {
-        let output = command(Some(dir), args, Hooks::Off)?
-            .env("GIT_INDEX_FILE", &copy)
-            .output()
-            .map_err(|error| format!("could not run git: {error}"))?;
+    let call = |args: &[&str], input: Option<&[u8]>| -> Result<String, String> {
+        use std::io::Write;
+        let mut command = command(Some(dir), args, Hooks::Off)?;
+        command.env("GIT_INDEX_FILE", &copy);
+        command.stdin(if input.is_some() { std::process::Stdio::piped() } else { std::process::Stdio::null() });
+        command.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+        let mut child = command.spawn().map_err(|error| format!("could not run git: {error}"))?;
+        if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+            stdin.write_all(input).map_err(|error| format!("could not write to git: {error}"))?;
+        }
+        let output = child.wait_with_output().map_err(|error| format!("could not run git: {error}"))?;
         if output.status.success() {
             Ok(String::from_utf8_lossy(&output.stdout).into_owned())
         } else {
-            Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            Err(if stderr.is_empty() { format!("git {} failed", args.join(" ")) } else { stderr })
         }
     };
-    run_with(&["add", "-A"])?;
-    let tree = run_with(&["write-tree"])?.trim().to_string();
+    let zeros = |sha_len: usize| "0".repeat(sha_len);
+    let mut lines: Vec<String> = Vec::new();
+    // Submodules: whatever their own HEAD is now (git doesn't look inside them).
+    let staged = call(&["ls-files", "-z", "--stage"], None)?;
+    let mut gitlinks = std::collections::HashSet::new();
+    let mut sha_len = 40;
+    for entry in staged.split('\0').filter(|entry| !entry.is_empty()) {
+        let Some((info, path)) = entry.split_once('\t') else { continue };
+        let mut parts = info.split_whitespace();
+        let (mode, sha) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
+        sha_len = sha.len();
+        if mode == "160000" {
+            gitlinks.insert(path.to_string());
+            let head = rev(&dir.join(path), "HEAD").ok_or_else(|| format!("Couldn't read the HEAD of submodule {path}."))?;
+            lines.push(format!("160000 {head}\t{path}"));
+        }
+    }
+    let listed = call(&["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames", "--ignore-submodules=all"], None)?;
+    let mut blobs: Vec<(String, String)> = Vec::new();
+    let links = tempfile::Builder::new().prefix("loomfox-links").tempdir().map_err(|error| format!("no scratch folder: {error}"))?;
+    let mut hash_paths: Vec<String> = Vec::new();
+    for entry in listed.split('\0').filter(|entry| entry.len() > 3) {
+        let path = &entry[3..];
+        if gitlinks.contains(path.trim_end_matches('/')) {
+            continue;
+        }
+        let at = dir.join(path);
+        let meta = match std::fs::symlink_metadata(&at) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                lines.push(format!("0 {}\t{path}", zeros(sha_len)));
+                continue;
+            },
+            Err(error) => return Err(format!("{}: {error}", at.display())),
+        };
+        if meta.is_dir() {
+            // A repository of its own, not yet added: at its HEAD, as `git add` would take it.
+            let path = path.trim_end_matches('/');
+            let head = rev(&dir.join(path), "HEAD").ok_or_else(|| format!("Couldn't read the HEAD of the repository in {path}."))?;
+            lines.push(format!("160000 {head}\t{path}"));
+        } else if meta.file_type().is_symlink() {
+            let target = std::fs::read_link(&at).map_err(|error| format!("{}: {error}", at.display()))?;
+            let held = links.path().join(hash_paths.len().to_string());
+            std::fs::write(&held, target.as_os_str().as_encoded_bytes()).map_err(|error| format!("{}: {error}", held.display()))?;
+            hash_paths.push(held.to_string_lossy().into_owned());
+            blobs.push(("120000".into(), path.to_string()));
+        } else if meta.is_file() {
+            // Read here first: a file git can't read is an error, never left out.
+            std::fs::File::open(&at).map_err(|error| format!("{}: {error}", at.display()))?;
+            let mode = if crate::platform::is_executable(&at) { "100755" } else { "100644" };
+            hash_paths.push(at.to_string_lossy().into_owned());
+            blobs.push((mode.into(), path.to_string()));
+        } else {
+            return Err(format!("{} isn't a file, folder or link.", at.display()));
+        }
+    }
+    if !hash_paths.is_empty() {
+        let mut input = hash_paths.join("\n");
+        input.push('\n');
+        let shas = call(&["hash-object", "-w", "--no-filters", "--stdin-paths"], Some(input.as_bytes()))?;
+        let shas: Vec<&str> = shas.lines().collect();
+        if shas.len() != blobs.len() {
+            return Err("git hash-object gave the wrong number of ids".into());
+        }
+        for ((mode, path), sha) in blobs.iter().zip(shas) {
+            lines.push(format!("{mode} {sha}\t{path}"));
+        }
+    }
+    if !lines.is_empty() {
+        let mut input = lines.join("\0");
+        input.push('\0');
+        call(&["update-index", "-z", "--index-info"], Some(input.as_bytes()))?;
+    }
+    let tree = call(&["write-tree"], None)?.trim().to_string();
     if tree.is_empty() {
         return Err("git write-tree gave no tree".into());
     }
@@ -2093,6 +2175,9 @@ prunable gitdir file points to non-existent location
         std::fs::write(repo.join("calendar.js"), "export const zone = 'Asia/Tokyo';\n").unwrap();
         std::fs::write(repo.join("notes.md"), "# Notes\n\nTokyo first.\n").unwrap();
         std::fs::write(sdk.join("index.js"), "export const sdk = 2;\n").unwrap();
+        // Filters named only in info/attributes (never committed), in the submodule and here.
+        std::fs::write(sdk.join(".git/info/attributes"), "*.js filter=sub\n").unwrap();
+        std::fs::write(repo.join(".git/info/attributes"), "*.js filter=lock\n").unwrap();
         for name in fired(&markers) {
             std::fs::remove_file(markers.join(name)).unwrap();
         }
@@ -2115,6 +2200,8 @@ prunable gitdir file points to non-existent location
             statuses_with_ignored(repo).map(|_| ()),
             status(repo).map(|_| ()),
             dirty_files(repo).map(|_| ()),
+            work_tree_id(repo).map(|_| ()),
+            work_tree_id(&repo.join("vendor/sdk")).map(|_| ()),
             diff_from(repo, "main").map(|_| ()),
             commits_between(repo, "main~1", "main").map(|_| ()),
             list_worktrees(repo).map(|_| ()),

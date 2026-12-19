@@ -57,6 +57,14 @@ pub(in crate::shell) fn spot_now(dir: &Path) -> Result<Spot, String> {
     Ok(Spot { head, tree: loomfox_core::git::work_tree_id(dir)? })
 }
 
+/// Merge binds to a reading only if it read cleanly (no diff or status error) and nothing
+/// moved while it was taken (`after`: where the worktree stood once it was read).
+pub(in crate::shell) fn settle_spot(work: &mut Work, after: Option<Spot>) {
+    if work.error.is_some() || work.changes_error.is_some() || work.at != after {
+        work.at = None;
+    }
+}
+
 /// Why Merge may not go ahead on what was shown: nothing read yet, or the worktree moved since.
 pub(in crate::shell) fn merge_refusal(shown: Option<&Spot>, now: Result<&Spot, &str>) -> Option<String> {
     match (shown, now) {
@@ -200,11 +208,7 @@ impl Shell {
                     work.report = std::fs::read_to_string(report).ok().map(|text| text.trim().to_string()).filter(|text| !text.is_empty());
                 }
             }
-            // Merge binds to this reading only if nothing moved while it was taken.
-            let after = spot_now(&dir).ok();
-            if work.at != after {
-                work.at = None;
-            }
+            settle_spot(&mut work, spot_now(&dir).ok());
             work
         });
         let path = path.to_path_buf();
@@ -560,6 +564,30 @@ mod tests {
 
     /// Source control's uncommitted files: loading, then empty only after a read found none,
     /// and why when git status failed (the files of an earlier read kept, marked).
+    #[test]
+    fn a_reading_with_an_error_or_a_move_binds_no_merge() {
+        let spot = Spot { head: "a1".into(), tree: "t1".into() };
+        let read = |error: Option<&str>, changes_error: Option<&str>| Work {
+            at: Some(spot.clone()),
+            error: error.map(str::to_string),
+            changes_error: changes_error.map(str::to_string),
+            ..Work::default()
+        };
+        let mut clean = read(None, None);
+        settle_spot(&mut clean, Some(spot.clone()));
+        assert_eq!(clean.at, Some(spot.clone()));
+        for (mut work, after) in [
+            (read(Some("unknown revision main"), None), Some(spot.clone())),
+            (read(None, Some("index.lock exists")), Some(spot.clone())),
+            (read(None, None), Some(Spot { head: "a2".into(), tree: "t1".into() })),
+            (read(None, None), None),
+        ] {
+            settle_spot(&mut work, after);
+            assert_eq!(work.at, None);
+            assert!(merge_refusal(work.at.as_ref(), Ok(&spot)).is_some(), "refused: nothing to merge against");
+        }
+    }
+
     #[test]
     fn source_control_says_loading_empty_or_why() {
         assert_eq!(source_control_state(None), DiffState::Loading);
