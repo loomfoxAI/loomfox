@@ -62,8 +62,6 @@ rust_i18n::i18n!("locales", fallback = "en");
 use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, point, prelude::*, px, size};
 
 fn main() {
-    #[cfg(feature = "hot-reload")]
-    hot_reload_log::init();
     // `loomfox hook ...`: an agent reporting its state into a session file (see loomfox-agents).
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("hook") {
@@ -108,6 +106,9 @@ fn main() {
         }
         return;
     }
+    // Only the window's process: `hook` and the shims answer on stdout.
+    #[cfg(feature = "hot-reload")]
+    hot_reload_log::init();
     let app = gpui_platform::application();
     // An offscreen screenshot run starts as an accessory app (no Dock icon, no menu bar), so a
     // sweep of them never takes focus from what the user is doing. Its window still draws.
