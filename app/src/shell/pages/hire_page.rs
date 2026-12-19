@@ -55,12 +55,8 @@ pub(in crate::shell) struct HireUi {
     pub read_only: Vec<String>,
     pub ask_before: Vec<String>,
     pub max_tasks: u32,
-    /// "Use my Claude Code setup" (off: a clean session).
-    pub use_user_setup: bool,
-    /// You let its agent work in this company's channel folders: given here, once, so a channel
-    /// post never meets the agent's trust prompt ([`loomfox_core::folder_trust`]). Off until you
-    /// turn it on.
-    pub trust_folders: bool,
+    /// What you allow this hire on your machine: asked again on every hire, never carried over.
+    pub grants: Grants,
     pub model: String,
     pub model_open: bool,
     /// The model, for an agent whose models are typed in ([`model_typed`]).
@@ -83,6 +79,22 @@ pub(in crate::shell) struct HireUi {
     pub onboard: super::hire_onboard::OnboardUi,
 }
 
+/// What a hire is allowed on your machine, given on Hire's form. Both start off on every hire.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::shell) struct Grants {
+    /// "Use my Claude Code setup" (off: a clean session).
+    pub use_user_setup: bool,
+    /// You let its agent work in this company's channel folders and your DMs with it: given
+    /// here, once, so a channel post never meets the agent's trust prompt
+    /// ([`loomfox_core::folder_trust`]).
+    pub trust_folders: bool,
+}
+
+/// Connectors a draft picks start read only: write access is yours to give, never the agent's.
+pub(in crate::shell) fn drafted_read_only(connectors: &[String]) -> Vec<String> {
+    connectors.to_vec()
+}
+
 impl HireUi {
     pub fn new(cx: &mut Context<Shell>) -> Self {
         Self {
@@ -97,8 +109,7 @@ impl HireUi {
             read_only: Vec::new(),
             ask_before: Vec::new(),
             max_tasks: 1,
-            use_user_setup: false,
-            trust_folders: false,
+            grants: Grants::default(),
             model: String::new(),
             model_open: false,
             run: 0,
@@ -175,6 +186,8 @@ impl Shell {
         hire.connectors.clear();
         hire.read_only.clear();
         hire.ask_before = vec!["merge".into(), "spend".into()];
+        // Consent is per hire: the last hire's grants never carry over.
+        hire.grants = Grants::default();
         hire.max_tasks = 1;
         hire.model.clear();
         for input in [&hire.brief, &hire.instructions, &hire.soul, &hire.monthly, &hire.per_task, &hire.model_text] {
@@ -426,8 +439,8 @@ impl Shell {
         self.hire.instructions.update(cx, |input, cx| input.set_text(draft.instructions.clone(), window, cx));
         self.hire.soul.update(cx, |input, cx| input.set_text(draft.soul.clone(), window, cx));
         self.hire.library = draft.skills.into_iter().collect();
+        self.hire.read_only = drafted_read_only(&draft.connectors);
         self.hire.connectors = draft.connectors;
-        self.hire.read_only.clear();
         let monthly = draft.monthly_usd.map(|usd| usd.to_string()).unwrap_or_default();
         self.hire.monthly.update(cx, |input, cx| input.set_text(monthly, window, cx));
     }
@@ -485,8 +498,8 @@ impl Shell {
         new.max_tasks = Some(self.hire.max_tasks);
         let agent = self.hire_agent_id();
         let spec = self.agents.spec(&agent);
-        new.use_user_setup = self.hire.use_user_setup && spec.is_some_and(|spec| spec.caps.clean_settings);
-        new.trust_folders = self.hire.trust_folders && spec.is_some_and(|spec| spec.caps.folder_trust != FolderTrust::None);
+        new.use_user_setup = self.hire.grants.use_user_setup && spec.is_some_and(|spec| spec.caps.clean_settings);
+        new.trust_folders = self.hire.grants.trust_folders && spec.is_some_and(|spec| spec.caps.folder_trust != FolderTrust::None);
         new.budget_usd = dollars(&self.hire.monthly.read(cx).text())?;
         new.per_task_usd = dollars(&self.hire.per_task.read(cx).text())?;
         new.ask_before = self.hire.ask_before.clone();
@@ -557,6 +570,33 @@ impl Shell {
                     .child(self.hire_budget(theme, cx)),
             )
             .into_any_element()
+    }
+
+    /// Its connectors as they will be given, for Make it yours: "GitHub (read only), Linear (read
+    /// and write, new to the company)". None when it gets none.
+    pub(in crate::shell) fn hire_connector_line(&self) -> Option<String> {
+        if self.hire.connectors.is_empty() {
+            return None;
+        }
+        let company = self.current_company().map(|c| c.path.clone()).unwrap_or_default();
+        let have = worker::connectors(&company);
+        let catalog = worker::catalog();
+        let items: Vec<String> = self
+            .hire
+            .connectors
+            .iter()
+            .map(|id| {
+                let added = have.iter().find(|c| c.id == *id);
+                let name = added.map(|c| c.name.clone()).or_else(|| catalog.iter().find(|e| e.id == *id).map(|e| e.name.clone())).unwrap_or_else(|| id.clone());
+                let access = if self.hire.read_only.contains(id) { t!("hire.read_only") } else { t!("hire.read_write") }.to_lowercase();
+                if added.is_some() {
+                    t!("hire.connector_item", name = name, access = access).into_owned()
+                } else {
+                    t!("hire.connector_item_new", name = name, access = access).into_owned()
+                }
+            })
+            .collect();
+        Some(t!("hire.connector_line", list = items.join(", ")).into_owned())
     }
 
     /// The agent the bot being hired will run: the one picked, else the default installed one.
@@ -639,10 +679,10 @@ impl Shell {
             .when(spec.as_ref().is_some_and(|spec| spec.caps.clean_settings), |this| {
                 this.child(user_setup_toggle(
                     "hire-user-setup",
-                    self.hire.use_user_setup,
+                    self.hire.grants.use_user_setup,
                     theme,
                     cx.listener(|this, on: &bool, _, cx| {
-                        this.hire.use_user_setup = *on;
+                        this.hire.grants.use_user_setup = *on;
                         cx.notify();
                     }),
                 ))
@@ -651,12 +691,12 @@ impl Shell {
                 let name = self.new_fox.name.read(cx).text().trim().to_string();
                 this.child(trust_toggle(
                     "hire-trust-folders",
-                    self.hire.trust_folders,
+                    self.hire.grants.trust_folders,
                     &name,
                     &spec.name,
                     theme,
                     cx.listener(|this, on: &bool, _, cx| {
-                        this.hire.trust_folders = *on;
+                        this.hire.grants.trust_folders = *on;
                         cx.notify();
                     }),
                 ))
@@ -902,6 +942,18 @@ pub(in crate::shell) fn trust_toggle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_hire_grants_nothing() {
+        assert_eq!(Grants::default(), Grants { use_user_setup: false, trust_folders: false });
+    }
+
+    #[test]
+    fn drafted_connectors_start_read_only() {
+        let picked = vec!["gh".to_string(), "slack".to_string()];
+        assert_eq!(drafted_read_only(&picked), picked);
+        assert!(drafted_read_only(&[]).is_empty());
+    }
 
     #[test]
     fn budgets_are_whole_dollars_or_none() {

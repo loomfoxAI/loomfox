@@ -1631,7 +1631,12 @@ impl Shell {
                 cx.notify();
                 return false;
             }
-            let answer = if status == Status::Approved { CommandAnswer::Once } else { CommandAnswer::Deny };
+            // Always allow only from its own button on the command's page.
+            let answer = match status {
+                Status::Approved if self.co.nyd.always_here && self.co.nyd.deciding_here => CommandAnswer::Always,
+                Status::Approved => CommandAnswer::Once,
+                _ => CommandAnswer::Deny,
+            };
             let hash = shown.as_ref().and_then(|item| crate::shell::pages::approval_detail::command_ask(item)).map(|ask| ask.hash.clone()).unwrap_or_default();
             let result = loomfox_core::approval::answer_command(&company, n, answer, &hash);
             if let Ok(decided) = &result {

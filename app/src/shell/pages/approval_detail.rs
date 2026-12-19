@@ -66,6 +66,9 @@ pub(in crate::shell) struct DetailUi {
     /// The decision being made is the page's own Allow button: the only one that can carry the
     /// choice of every bot.
     pub deciding_here: bool,
+    /// The page's Always allow button is the decision being made: a rule for that bot and that
+    /// exact command, as well as this call.
+    pub always_here: bool,
     /// How your last question on an approval reached the one who asks, by its number:
     /// "Reed was woken to read it".
     pub reached: std::collections::HashMap<u32, String>,
@@ -271,7 +274,7 @@ fn approve_word(kind: Kind) -> String {
 pub(in crate::shell) fn access_heading(item: &Approval, who: &str) -> Option<String> {
     let ask = item.access.as_ref().filter(|_| item.kind == Kind::Access)?;
     // A group, a git or a macOS block: its own title says what is wrong.
-    if !ask.also.is_empty() || matches!(ask.kind, loomfox_core::approval::AccessKind::Git | loomfox_core::approval::AccessKind::Macos) {
+    if !ask.also.is_empty() || matches!(ask.kind, loomfox_core::approval::AccessKind::Git | loomfox_core::approval::AccessKind::Macos | loomfox_core::approval::AccessKind::Command) {
         return Some(item.title.clone());
     }
     Some(t!("appr.access_heading", who = who, agent = ask.agent, place = ask.place).into_owned())
@@ -482,6 +485,14 @@ impl Shell {
         }
     }
 
+    /// Always allow on a command's page: this call, and the bot runs that exact command unasked
+    /// from now on. Only offered for one plain command ([`AccessRequest::always`]).
+    pub(in crate::shell) fn always_allow_here(&mut self, n: u32, cx: &mut Context<Self>) {
+        self.co.nyd.always_here = true;
+        self.decide_here(n, Status::Approved, cx);
+        self.co.nyd.always_here = false;
+    }
+
     /// Approves every step of `n`'s plan still waiting on you, each with the note.
     fn approve_plan(&mut self, n: u32, cx: &mut Context<Self>) {
         if !self.co.nyd.decisions.ready(now_ms()) {
@@ -596,7 +607,11 @@ impl Shell {
         let folder_open = item.kind == Kind::Access && item.status != Status::Approved && !command && blocker.is_none();
         let command_open = command && item.waiting(loomfox_core::time::now_secs());
         match keys.key.as_str() {
-            // A command: ⌘↵ (or ↵ outside the note) is Allow once; D is Deny.
+            // A command: ⌘↵ (or ↵ outside the note) is Allow once; A is Always allow, when it is
+            // offered; D is Deny. A and D never fire while a text box has focus.
+            "a" if command_open && command_ask(&item).is_some_and(|ask| ask.always && !ask.hash.is_empty()) && plain && !keys.modifiers.shift && !composing && !crate::shell::molecules::attachments::typing(window) => {
+                self.always_allow_here(n, cx)
+            },
             "enter" if command_open && !composing && (keys.modifiers.platform || !self.note_focused(window, cx)) => {
                 self.decide_here(n, Status::Approved, cx);
             },
@@ -1374,6 +1389,8 @@ impl Shell {
             self.blocker_buttons(item, ask, theme, cx)
         } else if let Some(ask) = command_ask(item) {
             let checked = Some(&ask.hash).filter(|hash| !hash.is_empty());
+            let always = checked.is_some() && ask.always;
+            let command_text = loomfox_core::approval::command_rules::simple_command(&ask.target).unwrap_or_default().to_string();
             div()
                 .flex()
                 .flex_col()
@@ -1396,6 +1413,16 @@ impl Shell {
                                     .on_click(cx.listener(move |this, _, _, cx| this.decide_here(n, Status::Approved, cx)))
                             },
                         ))
+                        .when(always, |this| {
+                            this.child(probed(
+                                "card-always",
+                                Button::new("card-always", t!("needs.always_allow"))
+                                    .variant(ButtonVariant::Outline)
+                                    .disabled(deciding)
+                                    .trailing(Kbd::new("A"))
+                                    .on_click(cx.listener(move |this, _, _, cx| this.always_allow_here(n, cx))),
+                            ))
+                        })
                         .child(probed(
                             "card-decline",
                             Button::new("card-decline", t!("needs.deny"))
@@ -1406,7 +1433,18 @@ impl Shell {
                         )),
                 )
                 .child(div().text_size(px(12.5)).text_color(theme.muted_foreground).child(match checked {
-                    Some(_) => t!("appr.cmd_footnote", who = who).into_owned(),
+                    Some(_) if always => t!("appr.cmd_footnote_always", who = who, command = command_text).into_owned(),
+                    // Why there is no Always allow, in a line.
+                    Some(_) => {
+                        let why = if ask.tool != "Bash" {
+                            t!("appr.cmd_always_shell")
+                        } else if !loomfox_core::approval::command_rules::can_always(&ask.tool, &ask.target) {
+                            t!("appr.cmd_always_no")
+                        } else {
+                            t!("appr.cmd_always_elsewhere")
+                        };
+                        format!("{} {why}", t!("appr.cmd_footnote", who = who))
+                    },
                     None => t!("appr.cmd_unchecked").into_owned(),
                 }))
         } else if item.kind == Kind::Access {
@@ -1686,6 +1724,7 @@ impl Shell {
         let at = item.decided_at.as_deref().and_then(loomfox_core::time::parse_rfc3339).map(|at| clock(at, now)).unwrap_or_default();
         let note = item.decision_note.clone().unwrap_or_default();
         let text = match (item.status, note.as_str()) {
+            (Status::Approved, loomfox_core::approval::ALWAYS_ALLOWED) => t!("appr.cmd_always", at = at, who = who).into_owned(),
             (Status::Approved, _) => t!("appr.cmd_once", at = at, who = who).into_owned(),
             (_, loomfox_core::approval::command::DENIED) => t!("appr.cmd_denied", at = at, who = who).into_owned(),
             (_, note) if note.starts_with(loomfox_core::approval::command::TIMED_OUT) => t!("appr.cmd_timed_out", why = note).into_owned(),
@@ -2158,7 +2197,7 @@ impl Shell {
             .child(rule(theme))
             .child(probed_wide("approval-details", kv(rows)))
             // The agents' trust note is about folder trust only.
-            .when(crate::shell::pages::access_blockers::blocker_ask(item).is_none(), |this| {
+            .when(crate::shell::pages::access_blockers::blocker_ask(item).is_none() && command_ask(item).is_none(), |this| {
                 this.child(rule(theme)).child(div().text_size(px(12.5)).line_height(px(19.0)).text_color(theme.muted_foreground).child(note))
             })
             .into_any_element()
