@@ -117,6 +117,7 @@ impl Loads {
     }
 
     /// A reload is reading now.
+    #[cfg(test)]
     pub fn reading(&self) -> bool {
         self.in_flight
     }

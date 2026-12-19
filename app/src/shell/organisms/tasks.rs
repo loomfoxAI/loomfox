@@ -95,6 +95,9 @@ pub(in crate::shell) struct MergeForm {
     pub error: Option<String>,
     /// The local branch it merges into (`task::base_branch`), once read.
     pub base: Option<String>,
+    /// Where its folder stood in the diff you reviewed, when opened from Review changes: the
+    /// merge takes exactly that, checked again just before it runs.
+    pub reviewed: Option<loomfox_core::task::Reviewed>,
 }
 
 pub(in crate::shell) struct DiscardForm {
@@ -186,7 +189,7 @@ impl TaskUi {
                 commit_all: false,
                 busy: false,
                 error: None,
-                base: None,
+                base: None, reviewed: None,
             },
             discard: DiscardForm { open: false, path: PathBuf::new(), dirty: Vec::new(), unmerged: None, busy: false, error: None },
             status_open: false,
@@ -592,6 +595,11 @@ impl Shell {
 
     /// Merge…: what would be merged, in a confirm dialog.
     pub(in crate::shell) fn open_merge(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_merge_reviewed(path, None, window, cx);
+    }
+
+    /// The merge dialog, bound to `reviewed` (where the folder stood in the diff shown) if given.
+    pub(in crate::shell) fn open_merge_reviewed(&mut self, path: PathBuf, reviewed: Option<loomfox_core::task::Reviewed>, window: &mut Window, cx: &mut Context<Self>) {
         let Some((project, row, _)) = self.task_parts(&path) else { return };
         let Some(info) = row.task.clone() else { return };
         let item = task_of(&row, &info);
@@ -599,6 +607,7 @@ impl Shell {
         let form = &mut self.tasks.merge;
         form.open = true;
         form.path = path;
+        form.reviewed = reviewed;
         form.commits.clear();
         form.files.clear();
         form.dirty.clear();
@@ -637,6 +646,7 @@ impl Shell {
     fn confirm_merge(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let path = self.tasks.merge.path.clone();
         let commit_all = self.tasks.merge.commit_all;
+        let reviewed = self.tasks.merge.reviewed.clone();
         let Some((project, row, foxes)) = self.task_parts(&path) else { return };
         let Some(key) = row.task.map(|task| task.key) else { return };
         let root = self.root.clone();
@@ -646,7 +656,7 @@ impl Shell {
         cx.notify();
         let job = cx.background_executor().spawn(async move {
             let item = task::get(&project, &foxes, &key).map_err(TaskError::Message)?;
-            let done = task::merge(&project, &item, commit_all)?;
+            let done = task::merge_reviewed(&project, &item, commit_all, reviewed.as_ref())?;
             let read = crate::shell::loads::Read::now(&numbers, root);
             Ok::<_, TaskError>((done, read))
         });
@@ -668,6 +678,12 @@ impl Shell {
                         this.show_read(read, cx);
                         let path = this.row_path(&done.dir).unwrap_or(done.dir);
                         this.select_worktree(Some(path), window, cx);
+                    },
+                    Err(TaskError::Moved(_)) => {
+                        // What you reviewed isn't what's there now: read it again, merge nothing.
+                        this.tasks.merge.error = Some(t!("diff.merge_moved").into_owned());
+                        this.right.asked.borrow_mut().remove(&path);
+                        this.want_work(&path, cx);
                     },
                     Err(TaskError::Dirty(files)) => {
                         this.tasks.merge.dirty = files;

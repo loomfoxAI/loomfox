@@ -362,7 +362,7 @@ impl Shell {
                     .into_any_element()
             },
             _ => {
-                let mark = crate::shell::glyph_mark(crate::shell::atoms::glyphs::Glyph::Working, 12.0, &format!("{place}-spin"), theme, cx);
+                let mark = crate::shell::glyph_mark(crate::shell::atoms::glyphs::Glyph::Working, 12.0, format!("{place}-spin"), theme, cx);
                 ai::delivery_line(mark, t!("ch.sending").into_owned(), dim())
             },
         };

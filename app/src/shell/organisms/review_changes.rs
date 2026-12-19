@@ -42,33 +42,19 @@ pub(in crate::shell) struct Work {
     pub error: Option<String>,
     /// Why its uncommitted files couldn't be read (git status failed).
     pub changes_error: Option<String>,
-    /// Where it stood when read: HEAD's commit and a digest of its uncommitted files. Merge
+    /// Where it stood when read: HEAD's commit and the tree of its working files. Merge
     /// acts on that reading only, never on a worktree that moved since.
     pub at: Option<Spot>,
 }
 
-/// A worktree's HEAD commit and a digest of its uncommitted files (git status).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(in crate::shell) struct Spot {
-    pub head: Option<String>,
-    pub tree: u64,
-}
+/// A worktree's HEAD commit and the tree its working files make: what Merge binds to.
+pub(in crate::shell) type Spot = loomfox_core::task::Reviewed;
 
-impl Spot {
-    /// Where `dir` stands now. Off the UI thread: it runs git twice.
-    pub fn now(dir: &Path) -> Result<Self, String> {
-        use std::hash::{Hash, Hasher};
-        let changes = loomfox_core::git::file_statuses(dir)?;
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        changes.hash(&mut hasher);
-        // Uncommitted edits to a file already listed change its contents, not its letter.
-        for (_, file) in &changes {
-            if let Ok(meta) = std::fs::metadata(dir.join(file)) {
-                (meta.len(), meta.modified().ok()).hash(&mut hasher);
-            }
-        }
-        Ok(Self { head: loomfox_core::git::head(dir), tree: hasher.finish() })
-    }
+/// Where `dir` stands now. Off the UI thread: it runs git. Any part it can't read is an error,
+/// and an error refuses Merge.
+pub(in crate::shell) fn spot_now(dir: &Path) -> Result<Spot, String> {
+    let head = loomfox_core::git::head(dir).ok_or_else(|| format!("Couldn't read HEAD in {}.", dir.display()))?;
+    Ok(Spot { head, tree: loomfox_core::git::work_tree_id(dir)? })
 }
 
 /// Why Merge may not go ahead on what was shown: nothing read yet, or the worktree moved since.
@@ -192,7 +178,7 @@ impl Shell {
         self.right.asked.borrow_mut().insert(path.to_path_buf(), Instant::now());
         let dir = path.to_path_buf();
         let job = cx.background_executor().spawn(async move {
-            let mut work = Work { at: Spot::now(&dir).ok(), ..Work::default() };
+            let mut work = Work { at: spot_now(&dir).ok(), ..Work::default() };
             let base = base.or_else(|| loomfox_core::git::default_base(&repo)).unwrap_or_else(|| "main".into());
             work.base = base.clone();
             if dir == repo {
@@ -213,6 +199,11 @@ impl Shell {
                     let report = loomfox_core::orchestrate::report_file(&project, &task);
                     work.report = std::fs::read_to_string(report).ok().map(|text| text.trim().to_string()).filter(|text| !text.is_empty());
                 }
+            }
+            // Merge binds to this reading only if nothing moved while it was taken.
+            let after = spot_now(&dir).ok();
+            if work.at != after {
+                work.at = None;
             }
             work
         });
@@ -327,7 +318,7 @@ impl Shell {
     pub(in crate::shell) fn merge_as_read(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let shown = self.right.work.get(&path).and_then(|work| work.at.clone());
         let dir = path.clone();
-        let job = cx.background_spawn(async move { Spot::now(&dir) });
+        let job = cx.background_spawn(async move { spot_now(&dir) });
         let window = self.window;
         cx.spawn(async move |this, cx| {
             let now = job.await;
@@ -340,7 +331,7 @@ impl Shell {
 
     fn merge_checked(&mut self, path: PathBuf, shown: Option<Spot>, now: Result<Spot, String>, window: &mut Window, cx: &mut Context<Self>) {
         match merge_refusal(shown.as_ref(), now.as_ref().map_err(String::as_str)) {
-            None => self.open_merge(path, window, cx),
+            None => self.open_merge_reviewed(path, shown, window, cx),
             Some(why) => {
                 self.right.error = Some(why.clone());
                 self.flash(why, cx);
@@ -602,25 +593,56 @@ mod tests {
         std::fs::write(repo.join("a.txt"), "one\n").unwrap();
         git(repo, &["add", "."]);
         git(repo, &["commit", "-q", "-m", "one"]);
-        let shown = Spot::now(repo).unwrap();
-        assert!(shown.head.is_some());
+        let shown = spot_now(repo).unwrap();
         // Nothing moved: Merge goes ahead.
-        assert_eq!(merge_refusal(Some(&shown), Ok(&Spot::now(repo).unwrap())), None);
+        assert_eq!(merge_refusal(Some(&shown), Ok(&spot_now(repo).unwrap())), None);
         // Nothing read yet, or the check failed: refused, saying why.
         assert!(merge_refusal(None, Ok(&shown)).is_some());
         assert!(merge_refusal(Some(&shown), Err("git failed")).unwrap().contains("git failed"));
         // A new commit (the bot went on working): refused.
         std::fs::write(repo.join("a.txt"), "two\n").unwrap();
         git(repo, &["commit", "-q", "-am", "two"]);
-        let moved = Spot::now(repo).unwrap();
+        let moved = spot_now(repo).unwrap();
         assert_ne!(moved.head, shown.head);
         assert_eq!(merge_refusal(Some(&shown), Ok(&moved)), Some(t!("diff.merge_moved").into_owned()));
-        // Read again: Merge goes ahead; then an uncommitted edit moves it again.
-        assert_eq!(merge_refusal(Some(&moved), Ok(&Spot::now(repo).unwrap())), None);
+        // Read again: Merge goes ahead; then a new file moves it again.
+        assert_eq!(merge_refusal(Some(&moved), Ok(&spot_now(repo).unwrap())), None);
         std::fs::write(repo.join("b.txt"), "new\n").unwrap();
-        assert!(merge_refusal(Some(&moved), Ok(&Spot::now(repo).unwrap())).is_some());
-        let edited = Spot::now(repo).unwrap();
-        std::fs::write(repo.join("b.txt"), "newer, and longer\n").unwrap();
-        assert!(merge_refusal(Some(&edited), Ok(&Spot::now(repo).unwrap())).is_some(), "an edit to a file already uncommitted");
+        assert!(merge_refusal(Some(&moved), Ok(&spot_now(repo).unwrap())).is_some());
+        // Not a git folder: an error, and so no Merge.
+        assert!(spot_now(&repo.join("nowhere")).is_err());
+    }
+
+    /// The bug: a digest of sizes and times missed an edit that kept both.
+    #[test]
+    fn a_same_size_edit_with_its_time_put_back_still_counts_as_a_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git(repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-q", "-m", "one"]);
+        // Uncommitted, then reviewed.
+        std::fs::write(repo.join("a.txt"), "two\n").unwrap();
+        let file = repo.join("a.txt");
+        let at = std::fs::metadata(&file).unwrap().modified().unwrap();
+        let shown = spot_now(repo).unwrap();
+        // The same size, its modified time put back.
+        std::fs::write(&file, "six\n").unwrap();
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(at).unwrap();
+        assert_eq!(std::fs::metadata(&file).unwrap().modified().unwrap(), at);
+        let now = spot_now(repo).unwrap();
+        assert_eq!(now.head, shown.head);
+        assert_ne!(now.tree, shown.tree, "its contents changed");
+        assert!(merge_refusal(Some(&shown), Ok(&now)).is_some());
+        // A symlink's target counts too.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("a.txt", repo.join("link")).unwrap();
+            let linked = spot_now(repo).unwrap();
+            std::fs::remove_file(repo.join("link")).unwrap();
+            std::os::unix::fs::symlink("b.txt", repo.join("link")).unwrap();
+            assert_ne!(spot_now(repo).unwrap().tree, linked.tree);
+        }
     }
 }

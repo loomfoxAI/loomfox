@@ -991,6 +991,49 @@ pub fn head(dir: &Path) -> Option<String> {
     (!sha.is_empty()).then_some(sha)
 }
 
+/// The commit `name` names at `dir`, if any.
+pub fn rev(dir: &Path, name: &str) -> Option<String> {
+    let sha = git(dir, &["rev-parse", "--verify", "--quiet", &format!("{name}^{{commit}}")]).ok()?.trim().to_string();
+    (!sha.is_empty()).then_some(sha)
+}
+
+/// The tree `rev` (a commit) holds.
+pub fn tree_of(dir: &Path, rev: &str) -> Result<String, String> {
+    Ok(git(dir, &["rev-parse", "--verify", &format!("{rev}^{{tree}}")])?.trim().to_string())
+}
+
+/// The id of the tree `dir`'s working tree would commit as now: its tracked files as they are
+/// on disk and its untracked ones that aren't ignored, as `git add -A` stages them (contents,
+/// modes and symlink targets alike). Built in a throwaway copy of its index, so the real index
+/// is untouched; any file git can't read is an error, never skipped.
+pub fn work_tree_id(dir: &Path) -> Result<String, String> {
+    let index = git(dir, &["rev-parse", "--path-format=absolute", "--git-path", "index"])?.trim().to_string();
+    let scratch = tempfile::Builder::new().prefix("loomfox-index").tempdir().map_err(|error| format!("no scratch folder: {error}"))?;
+    let copy = scratch.path().join("index");
+    // A copy keeps git's record of each file's size and time, so only changed files are read
+    // again; git reads any whose record it can't trust (racily clean) as well.
+    if Path::new(&index).is_file() {
+        std::fs::copy(&index, &copy).map_err(|error| format!("{index}: {error}"))?;
+    }
+    let run_with = |args: &[&str]| -> Result<String, String> {
+        let output = command(Some(dir), args, Hooks::Off)?
+            .env("GIT_INDEX_FILE", &copy)
+            .output()
+            .map_err(|error| format!("could not run git: {error}"))?;
+        if output.status.success() {
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        } else {
+            Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
+        }
+    };
+    run_with(&["add", "-A"])?;
+    let tree = run_with(&["write-tree"])?.trim().to_string();
+    if tree.is_empty() {
+        return Err("git write-tree gave no tree".into());
+    }
+    Ok(tree)
+}
+
 /// HEAD's short commit id, for a checkout on a detached HEAD (no branch).
 pub fn head_short(repo: &Path) -> Option<String> {
     let sha = git(repo, &["rev-parse", "--short", "HEAD"]).ok()?.trim().to_string();
@@ -1455,6 +1498,8 @@ pub fn commits_between(repo: &Path, base: &str, branch: &str) -> Result<Vec<Stri
 pub enum MergeError {
     /// These files changed on both sides.
     Conflicts(Vec<String>),
+    /// The branch isn't at the commit it was to merge at: why.
+    Moved(String),
     Git(String),
 }
 
@@ -1464,12 +1509,21 @@ pub enum MergeError {
 /// checked out (which fails cleanly if local changes there would be overwritten) or by
 /// `update-ref`. Returns the new commit.
 pub fn merge_branch(repo: &Path, base: &str, branch: &str, message: &str) -> Result<String, MergeError> {
+    merge_branch_at(repo, base, branch, None, message)
+}
+
+/// [`merge_branch`], of `branch` only while it is at commit `expected`: what was reviewed is
+/// what merges (that very commit), and a branch that moved since is refused.
+pub fn merge_branch_at(repo: &Path, base: &str, branch: &str, expected: Option<&str>, message: &str) -> Result<String, MergeError> {
     let rev = |name: &str| {
         git(repo, &["rev-parse", "--verify", &format!("refs/heads/{name}")])
             .map(|sha| sha.trim().to_string())
             .map_err(MergeError::Git)
     };
     let (base_sha, branch_sha) = (rev(base)?, rev(branch)?);
+    if let Some(expected) = expected.filter(|expected| *expected != branch_sha) {
+        return Err(MergeError::Moved(format!("{branch} moved to {branch_sha} after {expected} was reviewed; nothing was merged.")));
+    }
     let (ok, out, err) = git_output(repo, &["merge-tree", "--write-tree", "--name-only", &base_sha, &branch_sha])
         .map_err(MergeError::Git)?;
     let mut lines = out.lines();
