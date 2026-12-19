@@ -28,6 +28,7 @@ pub(crate) mod markdown;
 pub(super) mod menu;
 pub(super) mod menu_bar;
 pub(super) mod new_worktree;
+pub(super) mod task_delete_sheet;
 pub(super) mod notifications;
 pub(super) mod notify_center;
 pub(super) mod notify_view;

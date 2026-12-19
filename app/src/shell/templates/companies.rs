@@ -378,6 +378,12 @@ pub(in crate::shell) struct CompaniesUi {
     pub fire_undo: Option<crate::shell::organisms::fire_sheet::FireUndo>,
     /// Counts firings, so an older one's countdown can't close a newer Undo.
     pub fire_undo_gen: u64,
+    /// The open Delete task sheet.
+    pub task_delete: Option<crate::shell::organisms::task_delete_sheet::DeleteSheet>,
+    /// The last delete, while Undo shows.
+    pub task_delete_undo: Option<crate::shell::organisms::task_delete_sheet::DeleteUndo>,
+    /// Counts deletes, so an older one's countdown can't close a newer Undo.
+    pub task_delete_gen: u64,
     /// The open Make lead sheet.
     pub make_lead: Option<crate::shell::organisms::fire_sheet::LeadSheet>,
     /// The bot held over the org chart, and the card it is over (`GOD`: You), while dragging.
@@ -646,6 +652,8 @@ impl Shell {
             .child(self.answer_dialog(theme, cx))
             .child(self.fire_dialogs(theme, cx))
             .child(self.fire_toast(theme, cx))
+            .child(self.delete_task_dialog(theme, cx))
+            .child(self.delete_task_toast(theme, cx))
             .child(self.bot_leave_dialog(theme, cx))
             .child(self.profile_dialog(theme, cx))
             .child(self.new_worktree_dialog(theme, cx))

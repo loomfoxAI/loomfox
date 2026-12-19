@@ -22,7 +22,7 @@ use crate::shell::pages::onboarding::probed;
 use crate::shell::templates::companies::and_list;
 use crate::tokens::brand;
 use crate::tokens::icons::{
-    CHECK, CHEVRON_DOWN, FOLDER, GIT_PULL_REQUEST, LINK, LIST, MINUS, PLUS, SEARCH, SQUARE_CHECK, SQUARE_KANBAN, icon,
+    CHECK, CHEVRON_DOWN, ELLIPSIS, FOLDER, GIT_PULL_REQUEST, LINK, LIST, MINUS, PLUS, SEARCH, SQUARE_CHECK, SQUARE_KANBAN, icon,
 };
 use crate::tokens::theme::Theme;
 use crate::ui::dropdown_menu::{DropdownMenu, MenuItem};
@@ -418,6 +418,14 @@ impl Selection {
     }
 }
 
+/// What Delete acts on: the picked tasks still shown, else the focused one. Each as its
+/// project's id and its key.
+pub(in crate::shell) fn delete_targets(sel: &Selection, order: &[String]) -> Vec<(String, String)> {
+    let picked: Vec<&String> = sel.picked.iter().filter(|uid| order.contains(uid)).collect();
+    let uids: Vec<&String> = if picked.is_empty() { sel.focus.iter().filter(|uid| order.contains(uid)).collect() } else { picked };
+    uids.into_iter().filter_map(|uid| uid.split_once('/')).map(|(project, key)| (project.to_string(), key.to_string())).collect()
+}
+
 /// What the bulk bar does to every picked task.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::shell) enum Bulk {
@@ -497,6 +505,8 @@ pub(in crate::shell) struct TasksUi {
     pub focus_next: std::cell::Cell<bool>,
     pub sel: Selection,
     pub menu: Option<Menu>,
+    /// The row or card whose ⋯ is open (its uid).
+    pub item_menu: Option<String>,
     /// Done unfolded (the board's column, the list's group).
     pub done_open: bool,
     pub busy: bool,
@@ -522,6 +532,7 @@ impl TasksUi {
             focus_next: std::cell::Cell::new(false),
             sel: Selection::default(),
             menu: None,
+            item_menu: None,
             done_open: false,
             busy: false,
             error: None,
@@ -727,7 +738,15 @@ impl Shell {
             "a" if picked => self.tk.menu = Some(Menu::Reassign),
             "s" if picked => self.tk.menu = Some(Menu::Status),
             "e" if picked => self.tasks_bulk(Bulk::Archive, cx),
+            "backspace" | "delete" => {
+                let targets = delete_targets(&self.tk.sel, &order);
+                if targets.is_empty() {
+                    return;
+                }
+                self.open_delete_tasks(targets, cx);
+            },
             "escape" if self.tk.menu.is_some() => self.tk.menu = None,
+            "escape" if self.tk.item_menu.is_some() => self.tk.item_menu = None,
             "escape" if !self.tk.sel.picked.is_empty() => self.tk.sel.clear(),
             _ => return,
         }
@@ -1240,6 +1259,56 @@ impl Shell {
         (!children.is_empty()).then_some((done, children.len()))
     }
 
+    /// A row's or card's ⋯ (also on right-click): Open task, then Delete task….
+    fn tasks_item_menu(&self, id: &str, item: &Item, group: SharedString, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let uid = item.uid();
+        let open = self.tk.item_menu.as_deref() == Some(uid.as_str());
+        let trigger = div()
+            .id(SharedString::from(format!("tasks-more-{id}")))
+            .flex_none()
+            .size(px(22.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(6.0))
+            .cursor_pointer()
+            .hover(|this| this.bg(hex(0x26262a)))
+            .when(!open, |this| this.invisible().group_hover(group, |this| this.visible()))
+            .child(icon(ELLIPSIS).size(px(14.0)).text_color(theme.muted_foreground));
+        let (project, key) = (item.project.to_string(), item.task.key.clone());
+        let target = (project.clone(), key.clone());
+        DropdownMenu::new(SharedString::from(format!("tasks-item-menu-{id}")), open)
+            .side(Side::Bottom)
+            .align(Align::End)
+            .width(px(190.0))
+            .trigger(probed(format!("tasks-more-{}", item.label()), trigger))
+            .on_open_change(cx.listener(move |this, open: &bool, _, cx| {
+                // Not a click on the row or card under it.
+                cx.stop_propagation();
+                this.tk.item_menu = open.then(|| uid.clone());
+                cx.notify();
+            }))
+            .item(MenuItem::new(t!("tasks.open_task")).on_select(cx.listener(move |this, _, window, cx| {
+                this.tk.item_menu = None;
+                this.open_task_page(&project, &key, window, cx);
+            })))
+            .separator()
+            .item(MenuItem::new(t!("del.menu")).destructive(true).on_select(cx.listener(move |this, _, _, cx| {
+                this.tk.item_menu = None;
+                this.open_delete_tasks(vec![target.clone()], cx);
+            })))
+            .into_any_element()
+    }
+
+    /// Right-click on a row or card: its ⋯ menu.
+    fn tasks_right_click(&self, uid: String, cx: &mut Context<Self>) -> impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static {
+        cx.listener(move |this, _: &gpui::MouseDownEvent, _, cx| {
+            cx.stop_propagation();
+            this.tk.item_menu = Some(uid.clone());
+            cx.notify();
+        })
+    }
+
     /// A card: id and face, title, the live line, then project, sub-tasks, what it waits on and
     /// its pull request. `compact`: the board by bot's, one line of title.
     #[allow(clippy::too_many_arguments)]
@@ -1266,12 +1335,14 @@ impl Shell {
         let face = self.tasks_face(format!("tasks-face-{key}"), company, item.fox(), 18.0, theme, cx);
         // A bot's messages to you about the task, unread: they count here, not on its DM.
         let unread = crate::shell::templates::companies::unread_badge(crate::shell::organisms::task_mail::unread(company, item.task), format!("tasks-unread-card-{}", item.label()), cx);
+        let group = SharedString::from(format!("tasks-card-group-{key}"));
+        let more = self.tasks_item_menu(&key, item, group.clone(), theme, cx);
         let body = if compact {
             div()
                 .flex()
                 .flex_col()
                 .gap(px(5.0))
-                .child(div().flex().items_center().gap(px(8.0)).min_w_0().child(id).child(title.flex_1().min_w_0().truncate().child(item.task.title.clone())).children(unread))
+                .child(div().flex().items_center().gap(px(8.0)).min_w_0().child(id).child(title.flex_1().min_w_0().truncate().child(item.task.title.clone())).children(unread).child(more))
                 .child(div().flex().items_center().gap(px(8.0)).min_w_0().child(div().min_w_0().child(line)).children(pr).children(waits))
         } else {
             let subs = Self::tasks_subs(company, item).map(|(done, total)| {
@@ -1290,7 +1361,7 @@ impl Shell {
                 .flex()
                 .flex_col()
                 .gap(px(8.0))
-                .child(div().flex().items_center().justify_between().gap_2().child(id).child(div().flex_1()).children(unread).children(face))
+                .child(div().flex().items_center().justify_between().gap_2().child(id).child(div().flex_1()).children(unread).children(face).child(more))
                 .child(title.line_clamp(2).child(item.task.title.clone()))
                 .child(line)
                 .child(
@@ -1310,6 +1381,7 @@ impl Shell {
             format!("tasks-card-{}", item.label()),
             div()
                 .id(SharedString::from(format!("tasks-card-{key}")))
+                .group(group)
                 .w_full()
                 .px(px(12.0))
                 .py(px(11.0))
@@ -1321,6 +1393,7 @@ impl Shell {
                 .cursor_pointer()
                 .hover(|this| this.border_color(hex(0x3a3a3d)))
                 .child(body)
+                .on_mouse_down(gpui::MouseButton::Right, self.tasks_right_click(uid.clone(), cx))
                 .on_click(cx.listener(move |this, _, window, cx| this.open_task_page(&project, &task_key, window, cx))),
         )
     }
@@ -1664,10 +1737,13 @@ impl Shell {
         let unread = crate::shell::templates::companies::unread_badge(crate::shell::organisms::task_mail::unread(company, item.task), format!("tasks-unread-{}", item.label()), cx);
         let cost = company.home.spend_by_task.get(&(item.project.to_string(), item.task.key.clone())).copied().flatten();
         let (project, task_key, again) = (item.project.to_string(), item.task.key.clone(), uid.clone());
+        let group = SharedString::from(format!("tasks-row-group-{uid}"));
+        let more = self.tasks_item_menu(&format!("row-{uid}"), item, group.clone(), theme, cx);
         probed(
             format!("tasks-row-{}", item.label()),
             div()
                 .id(SharedString::from(format!("tasks-row-{uid}")))
+                .group(group)
                 .relative()
                 .w_full()
                 .overflow_hidden()
@@ -1706,6 +1782,8 @@ impl Shell {
                         .text_color(if cost.is_some() { theme.foreground } else { theme.muted_foreground })
                         .child(cost.map_or("–".to_string(), crate::shell::pages::bots::money)),
                 )
+                .child(more)
+                .on_mouse_down(gpui::MouseButton::Right, self.tasks_right_click(uid.clone(), cx))
                 .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                     if event.modifiers().shift {
                         this.tk.sel.extend(&order, &again);
@@ -1717,7 +1795,7 @@ impl Shell {
         )
     }
 
-    /// "2 selected  OPN-6, FRG-4  Reassign A  Status S  Archive E  Clear Esc".
+    /// "2 selected  OPN-6, FRG-4  Reassign A  Status S  Archive E  Delete ⌫  Clear Esc".
     fn tasks_bulk_bar(&self, company: &CompanyView, order: &[String], theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let picked: Vec<&String> = self.tk.sel.picked.iter().filter(|uid| order.contains(uid)).collect();
         if picked.is_empty() {
@@ -1777,6 +1855,15 @@ impl Shell {
             "tasks-archive",
             button("tasks-archive", t!("tasks.archive").into(), "E").on_click(cx.listener(|this, _, _, cx| this.tasks_bulk(Bulk::Archive, cx))),
         );
+        let delete = probed(
+            "tasks-delete",
+            button("tasks-delete", t!("tasks.delete").into(), "⌫").text_color(theme.destructive).on_click(cx.listener(|this, _, _, cx| {
+                let now = loomfox_core::time::now_secs();
+                let Some(order) = this.current_company().map(|company| this.tasks_order(company, now, cx)) else { return };
+                let targets = delete_targets(&Selection { focus: None, ..this.tk.sel.clone() }, &order);
+                this.open_delete_tasks(targets, cx);
+            })),
+        );
         let clear = probed(
             "tasks-clear",
             div()
@@ -1823,6 +1910,7 @@ impl Shell {
                         .child(reassign)
                         .child(status)
                         .child(archive)
+                        .child(delete)
                         .child(clear)
                         .when(self.tk.busy, |this| this.opacity(0.6)),
                 ))
@@ -2486,6 +2574,19 @@ mod tests {
         assert_eq!(sel.picked, ["b"]);
         sel.clear();
         assert!(sel.picked.is_empty());
+    }
+
+    /// Delete (the key, or the bulk bar) acts on the picked rows still shown, else the focused
+    /// row, else nothing.
+    #[test]
+    fn delete_acts_on_the_picked_rows_else_the_focused_one() {
+        let order: Vec<String> = ["booking/1", "booking/2", "site/3"].map(String::from).to_vec();
+        let mut sel = Selection { focus: Some("site/3".into()), ..Selection::default() };
+        assert_eq!(delete_targets(&sel, &order), vec![("site".to_string(), "3".to_string())]);
+        sel.picked = vec!["booking/2".into(), "booking/9".into(), "booking/1".into()];
+        assert_eq!(delete_targets(&sel, &order), vec![("booking".to_string(), "2".to_string()), ("booking".to_string(), "1".to_string())]);
+        assert!(delete_targets(&Selection { focus: Some("gone/1".into()), ..Selection::default() }, &order).is_empty());
+        assert!(delete_targets(&Selection::default(), &order).is_empty());
     }
 
     /// The bulk bar writes through the core setters: Reassign, Status and Archive change the

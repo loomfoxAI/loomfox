@@ -893,7 +893,7 @@ impl Shell {
     }
 
     /// Back: the page the task was opened from.
-    fn task_page_back(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn task_page_back(&mut self, cx: &mut Context<Self>) {
         let back = std::mem::take(&mut self.tp.back);
         self.go(if back == Page::Task { Page::Home } else { back }, cx);
     }
@@ -1763,8 +1763,8 @@ impl Shell {
     }
 
     /// ⋯: Back, the panel, Activity, Related and Browser (each in the middle column, with the
-    /// way back to the chat), then Pause or Resume, Cancel, Add sub-task, Copy as markdown and
-    /// Archive. `asks`: what its browser waits on you for; `steps`: its browser steps.
+    /// way back to the chat), then Pause or Resume, Cancel, Add sub-task, Copy as markdown,
+    /// Archive and Delete task…. `asks`: what its browser waits on you for; `steps`: its browser steps.
     #[allow(clippy::too_many_arguments)]
     fn task_menu(&self, task: &Task, run: Option<crate::data::RunView>, asks: usize, steps: usize, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let trigger = ghost_pill(theme)
@@ -1842,6 +1842,15 @@ impl Shell {
             menu = menu.separator().item(MenuItem::new(if archived { t!("task.unarchive") } else { t!("tasks.archive") }).on_select(cx.listener(
                 move |this, _, _, cx| this.set_task_archived(!archived, false, live, cx),
             )));
+        }
+        // Delete, from any status: the sheet says what goes, and Undo brings it back.
+        if task.file.is_some() && !task.legacy
+            && let Some(target) = self.tp.target.clone()
+        {
+            menu = menu.separator().item(MenuItem::new(t!("del.menu")).destructive(true).on_select(cx.listener(move |this, _, _, cx| {
+                this.tp.menu = false;
+                this.open_delete_tasks(vec![target.clone()], cx);
+            })));
         }
         menu.into_any_element()
     }

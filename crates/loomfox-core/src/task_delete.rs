@@ -503,10 +503,10 @@ fn put_back(project: &Project, one: &Gone, bundle: &Path) -> Result<(), String> 
     }
     let folder = project.path.join("work").join(&one.stem);
     let repo = project.repo();
-    if let (Some(fate), Some(repo)) = (&one.branch, repo.as_deref()) {
-        if let Err(error) = git::rename_branch(repo, &fate.kept_as, &fate.name) {
-            failed.push(format!("{}: {error}", fate.name));
-        }
+    if let (Some(fate), Some(repo)) = (&one.branch, repo.as_deref())
+        && let Err(error) = git::rename_branch(repo, &fate.kept_as, &fate.name)
+    {
+        failed.push(format!("{}: {error}", fate.name));
     }
     if let Some(moved) = &one.folder {
         let from = dir.join("folder");
