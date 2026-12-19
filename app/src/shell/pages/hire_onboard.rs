@@ -1,8 +1,8 @@
-//! Hire a bot, the short way: "What's your goal?" (a template from the loomfoxAI/bots list, or a
-//! blank bot), then "Make it yours" (a face and a name). A dialog over the Hire page; every way to
-//! hire a bot opens it, and so does the page's "Browse templates". Hiring here writes the bot
-//! through the Hire page's own path, with the template applied; "Customize everything" lands on
-//! that page instead, filled in.
+//! Hire a bot, in two steps: "What's your goal?" (a template from the loomfoxAI/bots list, a
+//! blank bot, or "Describe who you need instead": a draft from the CEO), then "Make it yours" (a
+//! face, a name, its role and manager; "Customize everything" shows the rest of the form in the
+//! same card). Every way to hire a bot opens it, and both steps fit the default window. Hire
+//! writes the bot through the form's own path ([`super::hire_page`]).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -12,16 +12,20 @@ use gpui::{
     AnyElement, Context, Entity, ExternalPaths, FontWeight, Hsla, Image, ImageFormat, ObjectFit, Subscription,
     Window, div, img, prelude::*, px, rgb,
 };
+use loomfox_core::fox::GOD;
 use loomfox_core::bots::{self, Template};
 
 use crate::shell::Shell;
 use crate::shell::molecules::portraits::{Choice, SAMPLES, sample_image};
+use crate::shell::organisms::worker_settings::{field, field_row, pill_chip, select_trigger};
 use crate::shell::pages::onboarding::{pill_button, probed};
 use crate::tokens::brand;
 use crate::tokens::fonts;
-use crate::tokens::icons::{self, ARROW_UP_FROM_LINE, PLUS, ROTATE_CW, SEARCH, SHUFFLE, icon};
+use crate::tokens::icons::{self, ARROW_UP_FROM_LINE, PLUS, ROTATE_CW, SEARCH, SHUFFLE, SPARKLES, icon};
 use crate::tokens::theme::Theme;
+use crate::ui::dropdown_menu::{DropdownMenu, MenuItem};
 use crate::ui::input::{InputEvent, TextInput};
+use crate::ui::popover::Side;
 use crate::ui::tooltip::Tooltip;
 
 /// The paper the sample foxes are drawn on, and the tints it can be swapped for: the first is
@@ -66,9 +70,10 @@ pub(in crate::shell) struct OnboardUi {
     /// The monogram's lettering, an index into [`MONO_STYLES`].
     pub mono: usize,
     pub tint: usize,
-    /// Opened to hire (not from the page's "Browse templates"): Escape on the first step drops
-    /// the hire, back where it started, rather than showing the page.
-    pub cancels: bool,
+    /// What's your goal? shows the brief to draft from instead of the templates.
+    pub describe: bool,
+    /// Make it yours shows the rest of the form ("Customize everything") instead of the faces.
+    pub more: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -104,7 +109,8 @@ impl OnboardUi {
             fox: 0,
             mono: 0,
             tint: 0,
-            cancels: false,
+            describe: false,
+            more: false,
             _subscriptions: subscriptions,
         }
     }
@@ -252,7 +258,8 @@ fn tint_png(png: &[u8], paper: u32, tint: u32) -> Option<Vec<u8>> {
 pub(in crate::shell) const MONO_STYLES: [(&str, u16, f32, f32, bool); 4] = [
     ("Inter", 600, 0.42, -0.04, false),
     ("Inter", 400, 0.34, 0.08, false),
-    ("JetBrains Mono", 500, 0.3, 0.0, false),
+    // Spaced capitals in place of the board's typewriter face: no monospace anywhere.
+    ("Inter", 500, 0.3, 0.16, false),
     ("Inter", 600, 0.42, -0.02, true),
 ];
 
@@ -338,7 +345,6 @@ pub(in crate::shell) fn monogram(name: &str, style: usize, tint: usize) -> Optio
     })
 }
 
-/// The four corner screws on the preview panel, as in the design.
 /// "Asks you before merging into its base branch and spending past a limit.": the template's asks, in the
 /// labels Bot settings shows. None when it asks nothing.
 fn asks_line(keys: &[String]) -> Option<String> {
@@ -346,9 +352,10 @@ fn asks_line(keys: &[String]) -> Option<String> {
         .iter()
         .filter_map(|key| loomfox_core::worker::ASK_BEFORE.iter().find(|(id, _)| id == key).map(|(_, label)| label.to_lowercase()))
         .collect();
-    (!labels.is_empty()).then(|| format!("Asks you before {}.", crate::shell::templates::companies::and_list(&labels)))
+    (!labels.is_empty()).then(|| t!("hire.asks_before", what = crate::shell::templates::companies::and_list(&labels)).into_owned())
 }
 
+/// The four corner screws on the preview panel, as in the design.
 fn screws() -> impl Iterator<Item = gpui::Div> {
     [(true, true), (false, true), (true, false), (false, false)].into_iter().map(|(left, top)| {
         let screw = div().absolute().size(px(10.0)).rounded_full().bg(gpui::rgb(0x232326));
@@ -366,23 +373,23 @@ fn steps(n: usize, theme: &Theme) -> AnyElement {
         .gap(px(6.0))
         .child(dot(n == 1))
         .child(dot(n == 2))
-        .child(div().ml(px(6.0)).text_xs().text_color(theme.muted_foreground).child(format!("Step {n} of 2")))
+        .child(div().ml(px(6.0)).text_xs().text_color(theme.muted_foreground).child(t!("hire.step", n = n)))
         .into_any_element()
 }
 
 /// A text button: muted, underlined on hover.
-fn link(id: &'static str, label: &'static str, theme: &Theme) -> gpui::Stateful<gpui::Div> {
+fn link(id: &'static str, label: impl Into<gpui::SharedString>, theme: &Theme) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .text_sm()
         .text_color(theme.muted_foreground)
         .cursor_pointer()
         .hover(|style| style.text_color(gpui::rgb(0xF6F5F4)))
-        .child(label)
+        .child(label.into())
 }
 
 /// A ghost pill, beside the chalk one.
-fn ghost(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
+fn ghost(id: &'static str, label: impl Into<gpui::SharedString>) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .px_5()
@@ -394,7 +401,7 @@ fn ghost(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
         .font_weight(FontWeight::SEMIBOLD)
         .cursor_pointer()
         .hover(|style| style.border_color(gpui::rgb(0x6f6e72)))
-        .child(label)
+        .child(label.into())
 }
 
 /// A skill chip: a preset with an orange dot, a library skill dashed.
@@ -415,24 +422,48 @@ fn chip(name: &str, preset: bool) -> gpui::Div {
 }
 
 impl Shell {
-    /// Opens the dialog on its first step, over the Hire page.
+    /// Opens the dialog on its first step, the templates showing.
     pub(in crate::shell) fn open_onboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ui = &mut self.hire.onboard;
         ui.step = Some(Step::Goal);
-        ui.cancels = false;
+        ui.describe = false;
+        ui.more = false;
         ui.search.update(cx, |input, cx| input.set_text("", window, cx));
         if ui.pick.as_deref().and_then(bots::template).is_none() {
             ui.pick = bots::templates().first().map(|t| t.id.clone());
         }
-        let handle = gpui::Focusable::focus_handle(self.hire.onboard.search.read(cx), cx);
-        window.focus(&handle, cx);
+        self.focus_onboard(window, cx);
         cx.notify();
     }
 
-    fn close_onboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.hire.onboard.step = None;
-        let handle = gpui::Focusable::focus_handle(self.hire.brief.read(cx), cx);
+    /// Focus where the step shown starts: the search, the brief, or the name.
+    fn focus_onboard(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let ui = &self.hire.onboard;
+        let input = match (ui.step, ui.describe) {
+            (Some(Step::Face), _) => &ui.name,
+            (_, true) => &self.hire.brief,
+            _ => &ui.search,
+        };
+        let handle = gpui::Focusable::focus_handle(input.read(cx), cx);
         window.focus(&handle, cx);
+    }
+
+    /// Closes Hire, back where it was opened from.
+    fn close_hire(&mut self, cx: &mut Context<Self>) {
+        self.hire.onboard.step = None;
+        self.close_settings(cx);
+    }
+
+    /// "Describe who you need instead" and back: the brief, or the templates. Leaving the brief
+    /// drops a draft still being written.
+    pub(in crate::shell) fn onboard_describe(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !on && self.hire.busy.is_some() {
+            self.hire.run += 1;
+            self.hire.busy = None;
+        }
+        self.hire.error = None;
+        self.hire.onboard.describe = on;
+        self.focus_onboard(window, cx);
         cx.notify();
     }
 
@@ -440,7 +471,7 @@ impl Shell {
     fn onboard_rows(&self, cx: &gpui::App) -> Vec<Option<&'static Template>> {
         let query = self.hire.onboard.search.read(cx).text().trim().to_lowercase();
         let mut rows: Vec<Option<&'static Template>> = Vec::new();
-        if query.is_empty() || "start from scratch blank".contains(&query) {
+        if query.is_empty() || "start from scratch blank".contains(&query) || t!("hire.scratch").to_lowercase().contains(&query) {
             rows.push(None);
         }
         rows.extend(
@@ -461,6 +492,11 @@ impl Shell {
         self.hire.onboard.pick.as_deref().and_then(bots::template)
     }
 
+    /// The template the form was filled from: what Make it yours describes.
+    fn hire_template(&self) -> Option<&'static Template> {
+        self.hire.template.as_deref().and_then(bots::template)
+    }
+
     /// Up and down move the pick through the rows shown.
     fn onboard_move(&mut self, by: isize, cx: &mut Context<Self>) {
         let rows = self.onboard_rows(cx);
@@ -473,29 +509,91 @@ impl Shell {
         cx.notify();
     }
 
-    /// Continue: a template goes on to "Make it yours"; a blank bot to the Hire page.
+    /// Continue: the pick fills the form (a template, or a blank bot) and goes on to Make it
+    /// yours; with the brief showing, it asks for a draft instead. A pick already applied keeps
+    /// what was typed since, so Back and Continue lose nothing.
     pub(in crate::shell) fn onboard_continue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.onboard_template().is_none() {
-            self.hire_apply_template(None, window, cx);
-            self.close_onboard(window, cx);
+        if self.hire.onboard.describe {
+            if self.hire.busy.is_none() {
+                self.hire_generate(window, cx);
+            }
             return;
         }
-        let name = self.new_fox.name.read(cx).text().to_string();
-        let ui = &mut self.hire.onboard;
-        ui.step = Some(Step::Face);
-        if let Choice::Sample(ix) = self.new_fox.portrait.choice {
-            ui.fox = ix;
+        let pick = self.hire.onboard.pick.clone();
+        let changed = pick != self.hire.template;
+        if changed {
+            self.hire_apply_template(pick.as_deref(), window, cx);
         }
-        ui.name.update(cx, |input, cx| input.set_text(name, window, cx));
-        let handle = gpui::Focusable::focus_handle(self.hire.onboard.name.read(cx), cx);
-        window.focus(&handle, cx);
+        self.onboard_to_face(window, cx);
+        // A blank bot: you write what it owns and pick its skills, so the rest of the form shows.
+        if pick.is_none() && changed {
+            self.hire.onboard.more = true;
+        }
         cx.notify();
     }
 
-    /// Puts the dialog's picks into the Hire page's form: the template, the name and the face.
-    fn onboard_fill(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let id = self.hire.onboard.pick.clone();
-        self.hire_apply_template(id.as_deref(), window, cx);
+    /// Make it yours, from the form as it is: its name, and its face when that is a sample.
+    pub(in crate::shell) fn onboard_to_face(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.new_fox.name.read(cx).text().to_string();
+        let ui = &mut self.hire.onboard;
+        ui.step = Some(Step::Face);
+        ui.describe = false;
+        ui.more = false;
+        if let Choice::Sample(ix) = self.new_fox.portrait.choice {
+            ui.fox = ix;
+            if ui.tab != FaceTab::Foxes && ui.tab != FaceTab::Monogram {
+                ui.tab = FaceTab::Foxes;
+            }
+        }
+        ui.name.update(cx, |input, cx| input.set_text(name, window, cx));
+        self.focus_onboard(window, cx);
+        cx.notify();
+    }
+
+    /// A draft landed: it is the whole form, so it opens on Make it yours, its face picked.
+    pub(in crate::shell) fn onboard_drafted(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let hire = &mut self.hire;
+        hire.onboard.pick = None;
+        hire.template = None;
+        hire.presets.clear();
+        hire.onboard.tab = FaceTab::Foxes;
+        hire.onboard.tint = 0;
+        self.onboard_to_face(window, cx);
+    }
+
+    /// Opens Hire on Make it yours, filled in as a chat asked ("hire a designer who reports to
+    /// Mira"): its name and role when given, its manager, and the brief for a draft later.
+    pub(in crate::shell) fn open_hire_filled(
+        &mut self,
+        name: String,
+        role: String,
+        reports_to: Option<String>,
+        brief: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_hire(reports_to, window, cx);
+        for (input, value) in [(&self.new_fox.name, name), (&self.new_fox.role, role), (&self.hire.brief, brief)] {
+            if !value.trim().is_empty() {
+                input.update(cx, |input, cx| input.set_text(value, window, cx));
+            }
+        }
+        // No template: what the chat asked for is the bot.
+        self.hire.onboard.pick = None;
+        self.onboard_to_face(window, cx);
+    }
+
+    /// Back to What's your goal?, keeping the face and name picked.
+    fn onboard_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.onboard_keep(window, cx);
+        self.hire.onboard.step = Some(Step::Goal);
+        self.hire.onboard.more = false;
+        self.focus_onboard(window, cx);
+        cx.notify();
+    }
+
+    /// Puts Make it yours' name and face into the form.
+    fn onboard_keep(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.hire.onboard.name.read(cx).text().to_string();
         if !name.trim().is_empty() {
             self.new_fox.name.update(cx, |input, cx| input.set_text(name, window, cx));
@@ -526,16 +624,18 @@ impl Shell {
         }
     }
 
-    fn onboard_hire(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Hire {name}: the face and name go into the form, and the form is written.
+    pub(in crate::shell) fn onboard_hire(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.new_fox.busy {
             return;
         }
         if self.hire.onboard.tab == FaceTab::Upload && !matches!(self.new_fox.portrait.choice, Choice::Upload { .. }) {
-            self.new_fox.portrait.error = Some("Choose a picture first, or pick a face.".into());
+            self.hire.onboard.more = false;
+            self.new_fox.portrait.error = Some(t!("hire.choose_picture").into_owned());
             cx.notify();
             return;
         }
-        self.onboard_fill(window, cx);
+        self.onboard_keep(window, cx);
         self.create_new_fox(window, cx);
     }
 
@@ -554,12 +654,65 @@ impl Shell {
         }
     }
 
-    /// The dialog, over the whole Hire page, when it is open.
+    /// Every input in the dialog, and whether it takes Return as a new line.
+    fn onboard_inputs(&self) -> [(&Entity<TextInput>, bool); 11] {
+        let (hire, form) = (&self.hire, &self.new_fox);
+        [
+            (&hire.onboard.search, false),
+            (&hire.onboard.name, false),
+            (&form.role, false),
+            (&hire.monthly, false),
+            (&hire.per_task, false),
+            (&hire.model_text, false),
+            (&hire.brief, true),
+            (&hire.instructions, true),
+            (&hire.soul, true),
+            (&form.memory, true),
+            (&form.name, false),
+        ]
+    }
+
+    /// The dialog's keys, before its inputs see them: ↑↓ move the pick, Return goes on (or
+    /// hires), Escape goes back. Never while an IME composes (Return then commits the syllable),
+    /// a plain Return in a box that breaks lines stays a new line, and an open menu takes Escape.
+    fn onboard_key(&mut self, event: &gpui::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(step) = self.hire.onboard.step else { return };
+        if self.onboard_inputs().iter().any(|(input, _)| input.read(cx).is_composing()) {
+            return;
+        }
+        let keys = &event.keystroke.modifiers;
+        let in_lines = self.onboard_inputs().iter().any(|(input, lines)| *lines && input.read(cx).is_focused(window));
+        let menu = self.new_fox.reports_open || self.hire.model_open;
+        let describe = self.hire.onboard.describe;
+        match (event.keystroke.key.as_str(), step) {
+            ("down" | "up", Step::Goal) if !describe && !keys.modified() => {
+                self.onboard_move(if event.keystroke.key == "down" { 1 } else { -1 }, cx)
+            },
+            ("enter", _) if keys.shift || keys.alt || keys.control => return,
+            ("enter", _) if menu => return,
+            ("enter", _) if in_lines && !keys.platform => return,
+            ("enter", Step::Goal) => self.onboard_continue(window, cx),
+            ("enter", Step::Face) => self.onboard_hire(window, cx),
+            ("escape", _) if menu => {
+                self.new_fox.reports_open = false;
+                self.hire.model_open = false;
+                cx.notify();
+            },
+            ("escape", Step::Face) => self.onboard_back(window, cx),
+            ("escape", Step::Goal) if describe => self.onboard_describe(false, window, cx),
+            ("escape", Step::Goal) => self.close_hire(cx),
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
+    /// The dialog: What's your goal? or Make it yours, over Settings while Hire is open.
     pub(in crate::shell) fn hire_onboard(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let step = self.hire.onboard.step?;
-        let (left, right) = match step {
-            Step::Goal => (self.onboard_goal_preview(theme), self.onboard_goal(theme, cx)),
-            Step::Face => (self.onboard_face_preview(theme, cx), self.onboard_face(theme, cx)),
+        let (left, right) = match (step, self.hire.onboard.describe) {
+            (Step::Goal, true) => (self.onboard_describe_preview(theme), self.onboard_brief(theme, cx)),
+            (Step::Goal, false) => (self.onboard_goal_preview(theme), self.onboard_goal(theme, cx)),
+            (Step::Face, _) => (self.onboard_face_preview(theme, cx), self.onboard_face(theme, cx)),
         };
         let card = div()
             .id("onboard-card")
@@ -604,25 +757,13 @@ impl Shell {
                 .flex()
                 .items_center()
                 .justify_center()
-                .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                    let step = this.hire.onboard.step;
-                    match (event.keystroke.key.as_str(), step) {
-                        ("down", Some(Step::Goal)) => this.onboard_move(1, cx),
-                        ("up", Some(Step::Goal)) => this.onboard_move(-1, cx),
-                        ("enter", Some(Step::Goal)) => this.onboard_continue(window, cx),
-                        ("enter", Some(Step::Face)) => this.onboard_hire(window, cx),
-                        ("escape", Some(Step::Goal)) if this.hire.onboard.cancels => {
-                            this.hire.onboard.step = None;
-                            this.close_settings(cx);
-                        },
-                        ("escape", Some(Step::Goal)) => this.close_onboard(window, cx),
-                        ("escape", Some(Step::Face)) => {
-                            this.hire.onboard.step = Some(Step::Goal);
-                            cx.notify();
-                        },
-                        _ => return,
+                .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| this.onboard_key(event, window, cx)))
+                // A click beside the card on the first step closes Hire; on Make it yours it
+                // would drop what was picked, so it does nothing there.
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if this.hire.onboard.step == Some(Step::Goal) {
+                        this.close_hire(cx);
                     }
-                    cx.stop_propagation();
                 }))
                 .child(card)
                 .into_any_element(),
@@ -630,31 +771,8 @@ impl Shell {
     }
 
     fn onboard_goal_preview(&self, theme: &Theme) -> AnyElement {
-        let title = |text: String| {
-            div().text_size(px(28.0)).font_weight(FontWeight::BOLD).text_color(brand::cream()).text_center().child(text)
-        };
-        let about = |text: String| div().text_size(px(15.0)).line_height(px(23.0)).text_color(theme.muted_foreground).text_center().child(text);
         let Some(t) = self.onboard_template() else {
-            return div()
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(px(18.0))
-                .child(
-                    div()
-                        .size(px(132.0))
-                        .rounded(px(32.0))
-                        .border_2()
-                        .border_dashed()
-                        .border_color(gpui::rgb(0x3a3a3d))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(icon(PLUS).size(px(56.0)).text_color(theme.muted_foreground)),
-                )
-                .child(title("Start from scratch".into()))
-                .child(about("A blank bot. You write what it owns and pick its skills, or describe it and your CEO drafts the rest.".into()))
-                .into_any_element();
+            return blank_preview(PLUS, t!("hire.scratch").into_owned(), t!("hire.scratch_about").into_owned(), theme);
         };
         let library: Vec<String> = super::hire_page::library().into_iter().map(|skill| skill.name).collect();
         let chips = t.skills.iter().map(|name| chip(name, true)).chain(
@@ -666,8 +784,8 @@ impl Shell {
             .items_center()
             .gap(px(18.0))
             .child(template_tile(t, 132.0))
-            .child(title(t.name.clone()))
-            .child(about(t.about.clone()))
+            .child(preview_title(t.name.clone()))
+            .child(preview_about(t.about.clone(), theme))
             .child(
                 div()
                     .w_full()
@@ -678,7 +796,7 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .gap(px(10.0))
-                    .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(theme.muted_foreground).child("Comes with"))
+                    .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(theme.muted_foreground).child(t!("hire.comes_with")))
                     .child(div().flex().flex_wrap().gap(px(6.0)).children(chips))
                     .child(
                         div()
@@ -686,7 +804,7 @@ impl Shell {
                             .gap(px(14.0))
                             .text_xs()
                             .text_color(gpui::rgb(0x8d8c90))
-                            .child(div().flex().items_center().gap(px(6.0)).child(div().size(px(6.0)).rounded_full().bg(brand::fox_orange())).child("Loomfox preset"))
+                            .child(div().flex().items_center().gap(px(6.0)).child(div().size(px(6.0)).rounded_full().bg(brand::fox_orange())).child(t!("hire.loomfox_preset")))
                             .when(t.library.iter().any(|name| library.contains(name)), |this| {
                                 this.child(
                                     div()
@@ -694,12 +812,58 @@ impl Shell {
                                         .items_center()
                                         .gap(px(6.0))
                                         .child(div().w(px(12.0)).h(px(1.0)).border_t_1().border_dashed().border_color(gpui::rgb(0x8d8c90)))
-                                        .child("from your skills library"),
+                                        .child(t!("hire.from_library")),
                                 )
                             }),
                     )
                     .children(asks_line(&t.ask_before).map(|line| div().text_xs().text_color(theme.muted_foreground).child(line))),
             )
+            .into_any_element()
+    }
+
+    /// What's your goal? with the brief showing: who drafts, and what.
+    fn onboard_describe_preview(&self, theme: &Theme) -> AnyElement {
+        let who = self.hire_writer().map(|writer| writer.who).unwrap_or_else(|_| t!("hire.your_ceo").into_owned());
+        blank_preview(SPARKLES, t!("hire.describe").into_owned(), t!("hire.describe_about", who = who).into_owned(), theme)
+    }
+
+    /// The first step's footer: the step dots, a link, and the button that goes on.
+    fn onboard_goal_footer(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let describe = self.hire.onboard.describe;
+        let busy = self.hire.busy.is_some();
+        let next = if describe && busy { t!("hire.drafting_short") } else if describe { t!("hire.draft_it") } else { t!("hire.continue") };
+        div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .child(steps(1, theme))
+            .child(div().flex_1())
+            .child(probed(
+                "onboard-describe",
+                link("onboard-describe", if describe { t!("hire.pick_template") } else { t!("hire.describe_instead") }, theme)
+                    .on_click(cx.listener(move |this, _, window, cx| this.onboard_describe(!describe, window, cx))),
+            ))
+            .child(probed(
+                "onboard-continue",
+                pill_button("onboard-continue", next.into_owned(), false, {
+                    let this = cx.entity().downgrade();
+                    move |_, window, cx| {
+                        let _ = this.update(cx, |this, cx| this.onboard_continue(window, cx));
+                    }
+                })
+                .when(describe && busy, |this| this.opacity(0.6).cursor_default()),
+            ))
+            .into_any_element()
+    }
+
+    /// The step's heading and its line.
+    fn onboard_heading(title: String, line: String, theme: &Theme) -> AnyElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(div().text_size(px(26.0)).font_weight(FontWeight::SEMIBOLD).text_color(brand::cream()).child(title))
+            .child(div().text_size(px(15.0)).line_height(px(22.0)).text_color(theme.muted_foreground).child(line))
             .into_any_element()
     }
 
@@ -713,8 +877,8 @@ impl Shell {
             let (lead, name, line): (AnyElement, String, String) = match row {
                 None => (
                     div().size(px(28.0)).flex().items_center().justify_center().child(icon(PLUS).size(px(18.0)).text_color(theme.muted_foreground)).into_any_element(),
-                    "Start from scratch".into(),
-                    "A blank bot".into(),
+                    t!("hire.scratch").into_owned(),
+                    t!("hire.scratch_line").into_owned(),
                 ),
                 Some(t) => (template_tile(t, 28.0).into_any_element(), t.name.clone(), t.tagline.clone()),
             };
@@ -747,23 +911,13 @@ impl Shell {
                     })),
             )
         });
-        let next = if self.onboard_template().is_some() { "Continue" } else { "Start blank" };
         div()
             .flex_1()
             .min_h_0()
             .flex()
             .flex_col()
             .gap_4()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(div().text_size(px(26.0)).font_weight(FontWeight::SEMIBOLD).text_color(brand::cream()).child("What’s your goal?"))
-                    .child(div().text_size(px(15.0)).line_height(px(22.0)).text_color(theme.muted_foreground).child(
-                        "Give a bot an outcome to own. It plans the work, starts sessions with your agents and keeps going until it’s done.",
-                    )),
-            )
+            .child(Self::onboard_heading(t!("hire.goal_title").into_owned(), t!("hire.goal_line").into_owned(), theme))
             .child(
                 div()
                     .flex_1()
@@ -799,34 +953,56 @@ impl Shell {
                             .gap(px(2.0))
                             .children(list)
                             .when(none, |this| {
-                                this.child(div().p_3().text_sm().text_color(gpui::rgb(0x8d8c90)).child(
-                                    "No template matches. Start from scratch, or describe who you need and your CEO drafts it.",
-                                ))
+                                this.child(probed("onboard-none", div().p_3().text_sm().text_color(gpui::rgb(0x8d8c90)).child(t!("hire.no_match"))))
                             }),
                     ),
             )
+            .child(self.onboard_goal_footer(theme, cx))
+            .into_any_element()
+    }
+
+    /// "Describe who you need instead": the brief, examples to start from, and what the draft
+    /// is doing.
+    fn onboard_brief(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let tries = super::hire_page::TRIES.iter().enumerate().map(|(ix, key)| {
+            let text = t!(*key).into_owned();
+            probed(
+                format!("hire-try-{ix}"),
+                pill_chip(("hire-try", ix), text.clone(), false, theme).on_click(cx.listener(move |this, _, window, cx| {
+                    let text = text.clone();
+                    this.hire.brief.update(cx, |input, cx| input.set_text(text, window, cx));
+                })),
+            )
+        });
+        let status = match (&self.hire.busy, &self.hire.error) {
+            (Some(busy), _) => probed("hire-busy", div().text_xs().text_color(theme.muted_foreground).child(busy.clone())),
+            (None, Some(error)) => probed("hire-error", div().text_xs().text_color(theme.destructive).child(error.clone())),
+            (None, None) => div().text_xs().text_color(theme.muted_foreground).child(t!("hire.draft_line")).into_any_element(),
+        };
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(Self::onboard_heading(t!("hire.goal_title").into_owned(), t!("hire.describe_line").into_owned(), theme))
             .child(
                 div()
+                    .flex_1()
+                    .min_h_0()
                     .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(steps(1, theme))
-                    .child(div().flex_1())
-                    .child(probed(
-                        "onboard-describe",
-                        link("onboard-describe", "Describe who you need instead", theme)
-                            .on_click(cx.listener(|this, _, window, cx| this.close_onboard(window, cx))),
-                    ))
-                    .child(probed(
-                        "onboard-continue",
-                        pill_button("onboard-continue", next.into(), false, {
-                            let this = cx.entity().downgrade();
-                            move |_, window, cx| {
-                                let _ = this.update(cx, |this, cx| this.onboard_continue(window, cx));
-                            }
-                        }),
-                    )),
+                    .flex_col()
+                    .gap(px(14.0))
+                    .p(px(14.0))
+                    .rounded(px(14.0))
+                    .border_1()
+                    .border_color(gpui::rgb(0x2a2a2d))
+                    .bg(gpui::rgb(0x0f0f11))
+                    .child(div().h(px(168.0)).child(probed("hire-brief", self.hire.brief.clone())))
+                    .child(field(t!("hire.try"), None, div().flex().flex_wrap().gap_2().children(tries), theme))
+                    .child(status),
             )
+            .child(self.onboard_goal_footer(theme, cx))
             .into_any_element()
     }
 
@@ -852,70 +1028,134 @@ impl Shell {
                     .px_6()
                     .text_sm()
                     .text_color(gpui::rgb(0x3a2a1a))
-                    .child("Your picture goes here")
+                    .child(t!("hire.picture_here"))
                     .into_any_element(),
             },
         }
     }
 
+    /// Make it yours' preview: the face, its name, what it is and who it reports to (both
+    /// editable here), then its skills and agent.
     fn onboard_face_preview(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let Some(t) = self.onboard_template() else { return div().into_any_element() };
-        let manager = if self.new_fox.reports_to == loomfox_core::fox::GOD {
-            "you".to_string()
+        let template = self.hire_template();
+        let company = self.current_company();
+        let manager = if self.new_fox.reports_to == GOD {
+            t!("hire.you").into_owned()
         } else {
-            self.current_company().and_then(|c| c.profile(&self.new_fox.reports_to)).map(|fox| fox.name.clone()).unwrap_or_else(|| "you".into())
+            company.and_then(|c| c.profile(&self.new_fox.reports_to)).map(|fox| fox.name.clone()).unwrap_or_else(|| t!("hire.you").into_owned())
         };
-        let agent = self.agent_label(&self.hire_agent_id());
+        let role = self.new_fox.role.read(cx).text().trim().to_string();
+        let what = template.map(|t| t.name.clone()).unwrap_or_else(|| if role.is_empty() { t!("hire.new_bot").into_owned() } else { role.clone() });
+        // "reports to you", lowercase in the line; the menu says "You".
+        let to = if self.new_fox.reports_to == GOD { t!("hire.you_lower").into_owned() } else { manager.clone() };
+        let summary = t!("hire.summary", what = what, manager = to).into_owned();
+        let mut reports = DropdownMenu::new("hire-reports-menu", self.new_fox.reports_open)
+            .full_width(true)
+            .side(Side::Bottom)
+            .width(px(200.0))
+            .trigger(probed("hire-reports", select_trigger("hire-reports", manager, theme)))
+            .on_open_change(cx.listener(|this, open: &bool, _, cx| {
+                this.new_fox.reports_open = *open;
+                cx.notify();
+            }));
+        let choices = std::iter::once((GOD.to_string(), t!("hire.you").into_owned()))
+            .chain(company.into_iter().flat_map(|c| c.profiles.iter()).filter(|fox| !fox.pending).map(|fox| (fox.id.clone(), fox.name.clone())));
+        for (id, name) in choices {
+            let on = self.new_fox.reports_to == id;
+            reports = reports.item(MenuItem::new(name).checked(on).on_select(cx.listener(move |this, _, _, cx| {
+                this.new_fox.reports_open = false;
+                this.new_fox.reports_to = id.clone();
+                cx.notify();
+            })));
+        }
+        // Its skills as they will be linked: the template's presets left on, then the library's.
+        let presets: Vec<String> = template.map(|t| t.skills.iter().filter(|name| self.hire.presets.contains(*name)).cloned().collect()).unwrap_or_default();
+        let agent = Some(self.agent_label(&self.hire_agent_id())).filter(|label| !label.trim().is_empty()).unwrap_or_else(|| t!("hire.pick_agent").into_owned());
         div()
+            .w_full()
             .flex()
             .flex_col()
             .items_center()
-            .gap(px(16.0))
-            .child(self.onboard_face_image(196.0, cx))
+            .gap(px(14.0))
+            .child(self.onboard_face_image(176.0, cx))
             .child(
                 div()
-                    .w(px(220.0))
-                    .pb(px(2.0))
-                    .border_b_1()
-                    .border_dashed()
-                    .border_color(gpui::rgb(0x3a3a3d))
-                    .text_size(px(28.0))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(brand::cream())
-                    .child(probed("onboard-name", self.hire.onboard.name.clone())),
-            )
-            .child(probed(
-                "onboard-suggest",
-                div()
-                    .id("onboard-suggest")
                     .flex()
+                    .flex_col()
                     .items_center()
                     .gap(px(6.0))
-                    .text_sm()
-                    .text_color(brand::apricot())
-                    .cursor_pointer()
-                    .child(icon(ROTATE_CW).size(px(13.0)).text_color(brand::apricot()))
-                    .child("Suggest another name")
-                    .on_click(cx.listener(|this, _, window, cx| this.onboard_suggest(window, cx))),
-            ))
-            .child(div().text_size(px(15.0)).text_color(theme.muted_foreground).child(format!("{} · reports to {manager}", t.name)))
+                    .child(
+                        div()
+                            .w(px(220.0))
+                            .pb(px(2.0))
+                            .border_b_1()
+                            .border_dashed()
+                            .border_color(gpui::rgb(0x3a3a3d))
+                            .text_size(px(28.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(brand::cream())
+                            .child(probed("onboard-name", self.hire.onboard.name.clone())),
+                    )
+                    .child(probed(
+                        "onboard-suggest",
+                        div()
+                            .id("onboard-suggest")
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_sm()
+                            .text_color(brand::apricot())
+                            .cursor_pointer()
+                            .child(icon(ROTATE_CW).size(px(13.0)).text_color(brand::apricot()))
+                            .child(t!("hire.suggest_name"))
+                            .on_click(cx.listener(|this, _, window, cx| this.onboard_suggest(window, cx))),
+                    )),
+            )
+            .child(probed("onboard-summary", div().text_size(px(15.0)).text_color(theme.muted_foreground).text_center().child(summary)))
+            .child(
+                div()
+                    .w_full()
+                    .text_left()
+                    .child(
+                        field_row(2)
+                            .child(field(t!("hire.role"), None, probed("hire-role", self.new_fox.role.clone()), theme))
+                            .child(field(t!("hire.reports_to"), None, reports, theme)),
+                    ),
+            )
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .justify_center()
                     .gap(px(6.0))
-                    .children(t.skills.iter().map(|name| chip(name, true)))
-                    .child(
-                        div().px(px(10.0)).py(px(3.0)).rounded_full().border_1().border_color(gpui::rgb(0x3a3a3d)).text_xs().child(agent),
-                    ),
+                    .children(presets.iter().map(|name| chip(name, true)))
+                    .children(self.hire.library.iter().map(|name| chip(name, false)))
+                    .child(probed(
+                        "onboard-agent",
+                        div()
+                            .id("onboard-agent")
+                            .px(px(10.0))
+                            .py(px(3.0))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(gpui::rgb(0x3a3a3d))
+                            .text_xs()
+                            .cursor_pointer()
+                            .hover(|style| style.border_color(gpui::rgb(0x6f6e72)))
+                            .child(agent)
+                            // Its agent and model are with the rest of the form.
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.hire.onboard.more = true;
+                                cx.notify();
+                            })),
+                    )),
             )
             .into_any_element()
     }
 
-    fn onboard_face(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn onboard_faces(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let ui = &self.hire.onboard;
-        let tab = |id: &'static str, label: &'static str, which: FaceTab| {
+        let tab = |id: &'static str, label: String, which: FaceTab| {
             let on = ui.tab == which;
             probed(
                 id,
@@ -984,7 +1224,7 @@ impl Shell {
                         .text_color(theme.muted_foreground)
                         .cursor_pointer()
                         .child(icon(PLUS).size(px(16.0)).text_color(theme.muted_foreground))
-                        .child("Your own")
+                        .child(t!("hire.your_own"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.hire.onboard.tab = FaceTab::Upload;
                             cx.notify();
@@ -1022,9 +1262,7 @@ impl Shell {
                                 })),
                         )
                     })))
-                    .child(
-                        div().text_size(px(13.0)).text_color(gpui::rgb(0x8d8c90)).child("Initials from its name, on the color you pick below."),
-                    )
+                    .child(div().text_size(px(13.0)).text_color(gpui::rgb(0x8d8c90)).child(t!("hire.mono_line")))
                     .into_any_element()
             },
             FaceTab::Upload => div()
@@ -1048,17 +1286,11 @@ impl Shell {
                         this.portrait_from_file(path.clone(), |this| &mut this.new_fox.portrait, window, cx);
                     }
                 }))
-                .child(div().text_size(px(15.0)).font_weight(FontWeight::SEMIBOLD).child("Drop a picture, or choose a file"))
-                .child(
-                    div()
-                        .text_size(px(13.0))
-                        .text_center()
-                        .text_color(theme.muted_foreground)
-                        .child("PNG, JPEG or WebP up to 5 MB, square works best. Saved as its portrait."),
-                )
+                .child(div().text_size(px(15.0)).font_weight(FontWeight::SEMIBOLD).child(t!("hire.drop_title")))
+                .child(div().text_size(px(13.0)).text_center().text_color(theme.muted_foreground).child(t!("hire.drop_line")))
                 .child(probed(
                     "onboard-upload",
-                    ghost("onboard-upload", "Choose file…").on_click(cx.listener(|this, _, window, cx| {
+                    ghost("onboard-upload", t!("hire.choose_file")).on_click(cx.listener(|this, _, window, cx| {
                         this.upload_portrait(|this| &mut this.new_fox.portrait, window, cx)
                     })),
                 ))
@@ -1067,96 +1299,107 @@ impl Shell {
                 })
                 .into_any_element(),
         };
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(tab("onboard-tab-foxes", t!("hire.foxes").into_owned(), FaceTab::Foxes))
+                    .child(tab("onboard-tab-monogram", t!("hire.monogram").into_owned(), FaceTab::Monogram))
+                    .child(tab("onboard-tab-upload", t!("hire.upload").into_owned(), FaceTab::Upload))
+                    .child(div().flex_1())
+                    .child(probed(
+                        "onboard-shuffle",
+                        Tooltip::new("onboard-shuffle-tip", t!("hire.surprise")).trigger(
+                            div()
+                                .id("onboard-shuffle")
+                                .size(px(36.0))
+                                .rounded(px(10.0))
+                                .border_1()
+                                .border_color(theme.border)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .child(icon(SHUFFLE).text_color(theme.muted_foreground))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let ui = &mut this.hire.onboard;
+                                    ui.tab = FaceTab::Foxes;
+                                    ui.fox = (ui.fox + 4) % SAMPLES.len();
+                                    ui.tint = (ui.tint + 4) % TINTS.len();
+                                    cx.notify();
+                                })),
+                        ),
+                    )),
+            )
+            .child(body)
+            .into_any_element()
+    }
+
+    fn onboard_face(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let ui = &self.hire.onboard;
+        let more = ui.more;
         let swatches = TINTS.iter().enumerate().map(|(ix, (name, hex))| {
             let on = ui.tint == ix;
             probed(
                 format!("onboard-tint-{ix}"),
-                Tooltip::new(("onboard-tint-tip", ix), *name).trigger(div()
-                    .id(("onboard-tint", ix))
-                    .size(px(34.0))
-                    .rounded_full()
-                    .border_2()
-                    .border_color(if on { brand::fox_orange() } else { gpui::transparent_black() })
-                    .p(px(3.0))
-                    .cursor_pointer()
-                    .child(div().size_full().rounded_full().bg(gpui::rgb(*hex)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.hire.onboard.tint = ix;
-                        cx.notify();
-                    })),
+                Tooltip::new(("onboard-tint-tip", ix), t!(tint_key(name))).trigger(
+                    div()
+                        .id(("onboard-tint", ix))
+                        .size(px(34.0))
+                        .rounded_full()
+                        .border_2()
+                        .border_color(if on { brand::fox_orange() } else { gpui::transparent_black() })
+                        .p(px(3.0))
+                        .cursor_pointer()
+                        .child(div().size_full().rounded_full().bg(gpui::rgb(*hex)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.hire.onboard.tint = ix;
+                            cx.notify();
+                        })),
                 ),
             )
-        });
-        let name = self.hire.onboard.name.read(cx).text().trim().to_string();
-        let label = if self.new_fox.busy { "Hiring…".to_string() } else { format!("Hire {}", if name.is_empty() { "bot" } else { &name }) };
+        }).collect::<Vec<_>>();
+        let name = ui.name.read(cx).text().trim().to_string();
+        let label = if self.new_fox.busy {
+            t!("hire.hiring").into_owned()
+        } else if name.is_empty() {
+            t!("hire.hire_bot").into_owned()
+        } else {
+            t!("hire.hire_name", name = name).into_owned()
+        };
+        let body = if more { self.hire_more(theme, cx) } else { self.onboard_faces(theme, cx) };
         div()
             .flex_1()
             .min_h_0()
             .flex()
             .flex_col()
             .gap_4()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(div().text_size(px(26.0)).font_weight(FontWeight::SEMIBOLD).text_color(brand::cream()).child("Make it yours"))
-                    .child(div().text_size(px(15.0)).line_height(px(22.0)).text_color(theme.muted_foreground).child(
-                        "Pick a face and a name. Skills, agent and budget can change any time in its settings.",
-                    )),
-            )
+            .child(Self::onboard_heading(t!("hire.face_title").into_owned(), t!(if more { "hire.more_line" } else { "hire.face_line" }).into_owned(), theme))
             .child(
                 div()
                     .flex_1()
                     .min_h_0()
                     .flex()
                     .flex_col()
-                    .gap(px(14.0))
                     .p(px(14.0))
                     .rounded(px(14.0))
                     .border_1()
                     .border_color(gpui::rgb(0x2a2a2d))
                     .bg(gpui::rgb(0x0f0f11))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(tab("onboard-tab-foxes", "Foxes", FaceTab::Foxes))
-                            .child(tab("onboard-tab-monogram", "Monogram", FaceTab::Monogram))
-                            .child(tab("onboard-tab-upload", "Upload", FaceTab::Upload))
-                            .child(div().flex_1())
-                            .child(probed(
-                                "onboard-shuffle",
-                                Tooltip::new("onboard-shuffle-tip", "Surprise me").trigger(div()
-                                    .id("onboard-shuffle")
-                                    .size(px(36.0))
-                                    .rounded(px(10.0))
-                                    .border_1()
-                                    .border_color(theme.border)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .child(icon(SHUFFLE).text_color(theme.muted_foreground))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let ui = &mut this.hire.onboard;
-                                        ui.tab = FaceTab::Foxes;
-                                        ui.fox = (ui.fox + 4) % SAMPLES.len();
-                                        ui.tint = (ui.tint + 4) % TINTS.len();
-                                        cx.notify();
-                                    })),
-                                ),
-                            )),
-                    )
                     .child(body),
             )
-            .when(ui.tab != FaceTab::Upload, |this| this.child(div().flex().justify_between().px_1().children(swatches)))
+            .when(!more && ui.tab != FaceTab::Upload, |this| this.child(div().flex().justify_between().px_1().children(swatches)))
             // Your OK for its agent's folder trust, given once here (see `trust_toggle`).
             .when_some(
                 self.agents.spec(&self.hire_agent_id()).filter(|spec| spec.caps.folder_trust != loomfox_core::agents::FolderTrust::None),
                 |this, spec| {
-                    let name = ui.name.read(cx).text().trim().to_string();
                     this.child(div().px_1().child(super::hire_page::trust_toggle(
                         "onboard-trust-folders",
                         self.hire.trust_folders,
@@ -1182,32 +1425,70 @@ impl Shell {
                     .child(div().flex_1())
                     .child(probed(
                         "onboard-customize",
-                        link("onboard-customize", "Customize everything", theme).on_click(cx.listener(|this, _, window, cx| {
-                            this.onboard_fill(window, cx);
-                            this.close_onboard(window, cx);
-                        })),
+                        link("onboard-customize", if more { t!("hire.pick_face") } else { t!("hire.customize") }, theme).on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                this.hire.onboard.more = !more;
+                                cx.notify();
+                            },
+                        )),
                     ))
                     .child(probed(
                         "onboard-back",
-                        ghost("onboard-back", "Back").on_click(cx.listener(|this, _, window, cx| {
-                            this.hire.onboard.step = Some(Step::Goal);
-                            let handle = gpui::Focusable::focus_handle(this.hire.onboard.search.read(cx), cx);
-                            window.focus(&handle, cx);
-                            cx.notify();
-                        })),
+                        ghost("onboard-back", t!("hire.back")).on_click(cx.listener(|this, _, window, cx| this.onboard_back(window, cx))),
                     ))
                     .child(probed(
-                        "onboard-hire",
-                        pill_button("onboard-hire", label, false, {
-                            let this = cx.entity().downgrade();
-                            move |_, window, cx| {
-                                let _ = this.update(cx, |this, cx| this.onboard_hire(window, cx));
-                            }
-                        }),
+                        "hire-save",
+                        probed(
+                            "onboard-hire",
+                            pill_button("onboard-hire", label, false, {
+                                let this = cx.entity().downgrade();
+                                move |_, window, cx| {
+                                    let _ = this.update(cx, |this, cx| this.onboard_hire(window, cx));
+                                }
+                            })
+                            .when(self.new_fox.busy, |this| this.opacity(0.6).cursor_default()),
+                        ),
                     )),
             )
             .into_any_element()
     }
+}
+
+/// A tint's name key ("Apricot" → `hire.tint_apricot`).
+fn tint_key(name: &str) -> String {
+    format!("hire.tint_{}", name.to_lowercase())
+}
+
+fn preview_title(text: String) -> gpui::Div {
+    div().text_size(px(28.0)).font_weight(FontWeight::BOLD).text_color(brand::cream()).text_center().child(text)
+}
+
+fn preview_about(text: String, theme: &Theme) -> gpui::Div {
+    div().text_size(px(15.0)).line_height(px(23.0)).text_color(theme.muted_foreground).text_center().child(text)
+}
+
+/// A preview with no template: a dashed tile with `glyph`, a title and a line.
+fn blank_preview(glyph: &'static [u8], title: String, about: String, theme: &Theme) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(18.0))
+        .child(
+            div()
+                .size(px(132.0))
+                .rounded(px(32.0))
+                .border_2()
+                .border_dashed()
+                .border_color(gpui::rgb(0x3a3a3d))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon(glyph).size(px(56.0)).text_color(theme.muted_foreground)),
+        )
+        .child(preview_title(title))
+        .child(preview_about(about, theme))
+        .into_any_element()
 }
 
 #[cfg(test)]

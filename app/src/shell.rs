@@ -1582,10 +1582,9 @@ impl Shell {
     /// presses Create.
     pub fn show_new_fox(&mut self, name: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
         self.open_new_fox(window, cx);
-        // The form itself, as "Describe who you need instead" shows it.
-        self.hire.onboard.step = None;
-        let handle = gpui::Focusable::focus_handle(self.new_fox.name.read(cx), cx);
-        window.focus(&handle, cx);
+        // Make it yours, as a blank bot.
+        self.hire.onboard.pick = None;
+        self.onboard_continue(window, cx);
         if let Some(name) = name {
             let name = name.to_string();
             self.new_fox.name.update(cx, |input, cx| input.set_text(name, window, cx));
@@ -1594,7 +1593,8 @@ impl Shell {
             if let Some(skill) = self.current_company().and_then(|company| company.skills.first()) {
                 self.new_fox.skills.insert(skill.name.clone());
             }
-            self.create_new_fox(window, cx);
+            self.onboard_to_face(window, cx);
+            self.onboard_hire(window, cx);
         }
     }
 
@@ -1602,8 +1602,6 @@ impl Shell {
     /// skills, the company's three connectors (one read only) and a budget.
     pub fn show_hire_filled(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_new_fox(window, cx);
-        // The form itself, as "Describe who you need instead" shows it.
-        self.hire.onboard.step = None;
         let text = [
             (&self.new_fox.name, "Wren"),
             (&self.new_fox.role, "backend engineer"),
@@ -1621,6 +1619,10 @@ impl Shell {
         self.hire.library = ["tdd", "code-review", "diagnosing-bugs"].into_iter().map(String::from).collect();
         self.hire.connectors = ["gh", "linear", "slack"].into_iter().map(String::from).collect();
         self.hire.read_only = vec!["slack".into()];
+        // Make it yours with the rest of the form showing.
+        self.hire.onboard.pick = None;
+        self.onboard_to_face(window, cx);
+        self.hire.onboard.more = true;
         cx.notify();
     }
 
@@ -1667,21 +1669,36 @@ impl Shell {
                 };
             },
             // Hire a bot: its dialog opens on its own, as on every hire. `hire-goal:<template>`
-            // opens the dialog with that template picked, `hire-face:<template>` goes on to Make
-            // it yours, and `hire-page:<template>` fills the page from it.
-            "hire" | "hire-goal" | "hire-face" | "hire-page" => {
+            // opens it with that template picked, `hire-face:<template>` goes on to Make it
+            // yours, `hire-page:<template>` there with Customize everything open,
+            // `hire-describe[:<brief>]` shows the brief, and `hire-chat:<name>|<role>|<manager's
+            // name>` opens it as a chat's "hire …" does.
+            "hire-chat" => {
+                let mut parts = arg.splitn(3, '|').map(str::to_string);
+                let (name, role, manager) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
+                let reports_to = self
+                    .current_company()
+                    .and_then(|company| company.profiles.iter().find(|fox| fox.name.eq_ignore_ascii_case(&manager)))
+                    .map(|fox| fox.id.clone());
+                self.open_hire_filled(name, role, reports_to, String::new(), window, cx);
+            },
+            "hire" | "hire-goal" | "hire-face" | "hire-page" | "hire-describe" => {
                 self.open_hire(None, window, cx);
                 if kind == "hire" {
                     return;
                 }
-                let pick = (!arg.is_empty()).then(|| arg.to_string());
-                if kind == "hire-page" {
-                    self.hire_apply_template(pick.as_deref(), window, cx);
-                    self.hire.onboard.step = None;
+                if kind == "hire-describe" {
+                    self.hire.brief.update(cx, |input, cx| input.set_text(arg, window, cx));
+                    self.onboard_describe(true, window, cx);
                     return;
                 }
-                self.open_onboard(window, cx);
+                let pick = (!arg.is_empty()).then(|| arg.to_string());
                 self.hire.onboard.pick = pick;
+                if kind == "hire-page" {
+                    self.onboard_continue(window, cx);
+                    self.hire.onboard.more = true;
+                    return;
+                }
                 if kind == "hire-face" {
                     self.onboard_continue(window, cx);
                     // LOOMFOX_SCREENSHOT_TINT: a tint by number.
