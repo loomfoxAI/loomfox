@@ -194,21 +194,25 @@ const DM_ALLOWED_SECS: u64 = 60;
 /// block it may have ended its turn with instead ([`said_after_reply`]).
 const DM_SAID_WAIT_SECS: u64 = 30;
 
-/// What bot's run `n` wrote in its own words in its turn, once that turn ended (or at most
-/// [`DM_SAID_WAIT_SECS`] after its reply `reply`): read only when the reply carries no block.
-fn said_after_reply(open: &loomfox_core::Company, n: u32, reply: &Turn) -> String {
+/// The final message bot's run `n` ended the turn that sent `reply` with
+/// ([`loomfox_core::run_trace::final_said`]), read only when the reply carries no block, and only
+/// once that turn's end is confirmed (its agent said so after the reply): never when the run
+/// ended or the wait ran out without that, nor when anything was given to it after the reply.
+fn said_after_reply(open: &loomfox_core::Company, n: u32, reply: &Turn) -> Option<String> {
     if loomfox_core::chat_actions::split(&reply.text).1.is_some() {
-        return String::new();
+        return None;
     }
-    let replied = loomfox_core::time::parse_rfc3339(&reply.ts).unwrap_or_else(loomfox_core::time::now_secs);
+    let replied = loomfox_core::time::parse_rfc3339(&reply.ts)?;
     let since = loomfox_core::time::now_secs();
     loop {
-        let Some(run) = loomfox_core::dispatch::get(open, n) else { return String::new() };
+        let run = loomfox_core::dispatch::get(open, n)?;
         let turn_ended = loomfox_core::read_regular(&run.session_file).and_then(|session| loomfox_core::run_trace::turn_end(&session)).is_some_and(|at| at >= replied);
-        if turn_ended || run.ended.is_some() || loomfox_core::time::now_secs().saturating_sub(since) > DM_SAID_WAIT_SECS {
-            return loomfox_core::usage::read_session(&run.session_file, &run.project)
-                .map(|session| crate::shell::organisms::run_trace::last_turn_said(&session))
-                .unwrap_or_default();
+        if turn_ended {
+            let session = loomfox_core::usage::read_session(&run.session_file, &run.project)?;
+            return crate::shell::organisms::run_trace::final_said(&session, replied);
+        }
+        if run.ended.is_some() || loomfox_core::time::now_secs().saturating_sub(since) > DM_SAID_WAIT_SECS {
+            return None;
         }
         std::thread::sleep(std::time::Duration::from_millis(DM_POLL_MS));
     }
@@ -661,7 +665,7 @@ impl Shell {
             loop {
                 if let Some(turn) = workflow_chat::reply_after(workflow_chat::turns(&launch_path, &launch_fox), before) {
                     let said = said_after_reply(&open, turn.run.unwrap_or_default(), &turn);
-                    return Ok::<(Turn, String), String>((turn, said));
+                    return Ok::<(Turn, Option<String>), String>((turn, said));
                 }
                 // Waiting on your OK (held, or stopped at the agent's question): no time runs out.
                 // Not now ends the wait, so the conversation isn't stuck on it.
@@ -699,12 +703,15 @@ impl Shell {
             let reply = job.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 let place = crate::shell::organisms::chat_actions::Place::dm(path.clone(), &fox);
-                // The app acts on the reply's block (else the one the bot ended its turn with),
-                // against your message as kept above.
-                let reply = reply.map(|(turn, said)| (loomfox_core::chat_actions::reply_block(&turn.text, &said), turn));
-                let acted = reply.as_ref().ok().and_then(|(block, turn)| {
+                // The app acts on the reply's block, against your message as kept above. A block
+                // the bot only ended its turn with, not sent, is never acted on by itself: its
+                // tasks are proposed for you to Make, and hire, fire and lead only open.
+                let acted = reply.as_ref().ok().and_then(|(turn, said)| {
                     let asked = asked.as_deref()?;
-                    let acted = loomfox_core::chat_actions::act(&path, &fox, block.as_deref(), asked)?;
+                    let acted = match loomfox_core::chat_actions::split(&turn.text).1 {
+                        Some(block) => loomfox_core::chat_actions::act(&path, &fox, Some(&block), asked),
+                        None => loomfox_core::chat_actions::propose(&path, &fox, said.as_deref().and_then(loomfox_core::chat_actions::trailing_block).as_deref(), asked),
+                    }?;
                     if let Some(dir) = place.ledger_dir() {
                         let _ = loomfox_core::chat_actions::record_acted(&dir, &turn.ts, &acted);
                     }
@@ -723,7 +730,7 @@ impl Shell {
                 }
                 this.direct.busy = None;
                 match reply {
-                    Ok((_, mut turn)) => {
+                    Ok((mut turn, _)) => {
                         turn.acted = acted.clone();
                         this.direct.ledger = place.ledger();
                         this.direct.turns.push(turn);
