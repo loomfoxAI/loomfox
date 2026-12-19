@@ -371,6 +371,10 @@ fn revoke_all(company: &Path, id: &str, grants: &[crate::folder_trust::FolderGra
         Err(error) => vec![error],
     };
     let mut failed: Vec<String> = Vec::new();
+    // Its Always allow rules go too, for good: Undo doesn't bring them back.
+    if let Err(error) = crate::approval::command_rules::drop_rules(company, id) {
+        failed.push(error);
+    }
     match claude_json {
         None => {
             // Claude Code's file can't be changed, but the grants and the ledger still let go of
@@ -764,6 +768,23 @@ mod tests {
         assert!(!crate::folder_trust::claude_trusted(&s.claude, &folder));
         assert!(s.company.foxes().iter().any(|fox| fox.id == "fern" && !fox.trust_folders), "its own fox.toml no longer says so");
         assert!(!crate::folder_trust::granted(&s.company, "fern", &folder));
+    }
+
+    #[test]
+    fn firing_takes_back_its_always_allow_rules_and_undo_gives_none_back() {
+        use crate::approval::command_rules::{add_rule, covers, rules};
+        let s = setup(&[("reed", "CEO", GOD), ("fern", "Frontend", "reed")]);
+        let folder = s.company.path.join("projects").join(&s.project.id).to_string_lossy().into_owned();
+        add_rule(&s.company.path, "fern", &folder, "date -u").unwrap();
+        add_rule(&s.company.path, "reed", &folder, "date -u").unwrap();
+        let date = serde_json::json!({"command": "date -u"});
+        let fired = fire(&s.company, "fern", &Plan { successor: "reed".into(), new_lead: None }, &s.trash, Some(&s.claude)).unwrap();
+        assert!(fired.revoke_failed.is_empty(), "{:?}", fired.revoke_failed);
+        assert!(!covers(&s.company.path, "fern", &folder, "Bash", &date));
+        assert!(covers(&s.company.path, "reed", &folder, "Bash", &date), "another bot keeps its own");
+        undo(&s.company, &fired, &s.trash).unwrap();
+        assert!(!covers(&s.company.path, "fern", &folder, "Bash", &date), "undo brings no rule back");
+        assert_eq!(rules(&s.company.path).len(), 1);
     }
 
     #[cfg(unix)]

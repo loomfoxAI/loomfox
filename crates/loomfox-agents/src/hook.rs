@@ -147,7 +147,7 @@ pub fn bridge_permission(session: &Path, payload: &Value, wait: Duration, poll: 
         && loomfox_core::dispatch::launch_dir(session).is_some_and(|dir| Path::new(&cwd).canonicalize().is_ok_and(|cwd| cwd.starts_with(dir)));
     // Always allow: a rule you kept for this bot and this exact command answers it unasked, for a
     // run Loomfox launched for that bot, in the folder it launched it in.
-    if bound && cwd_usual && loomfox_core::approval::command_rules::covers(&company, &fox, tool, &input) {
+    if bound && cwd_usual && loomfox_core::approval::command_rules::covers(&company, &fox, &cwd, tool, &input) {
         return Some(permission_output(true, ""));
     }
     let place = match (&run.channel, &project) {
@@ -707,7 +707,7 @@ mod tests {
             bridge_permission(&file, &payload, wait, Duration::from_millis(10)).unwrap()
         };
         let filed = || loomfox_core::approval::list(&company).len();
-        add_rule(&company, "nadia", "date -u").unwrap();
+        add_rule(&company, "nadia", &forge.to_string_lossy(), "date -u").unwrap();
         // No launch record of whose run it is: the run record alone (the agent can write it)
         // never lets a rule answer.
         loomfox_core::dispatch::record_launch_dir(&file, &forge).unwrap();
@@ -729,7 +729,7 @@ mod tests {
             .map(|entry| entry.unwrap().path())
             .find(|path| path.extension().is_some_and(|ext| ext == "toml"))
             .unwrap();
-        add_rule(&company, "mira", "uname -a").unwrap();
+        add_rule(&company, "mira", &forge.to_string_lossy(), "uname -a").unwrap();
         let text = std::fs::read_to_string(&toml).unwrap().replace("worker = \"nadia\"", "worker = \"mira\"");
         std::fs::write(&toml, text).unwrap();
         assert!(call("uname -a", Duration::from_millis(50)).contains("\"deny\""));
