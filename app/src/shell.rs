@@ -798,6 +798,7 @@ impl Shell {
         self.sync_agents(cx);
         self.note_reviews(&before);
         self.forget_missing_projects(&before, cx);
+        self.close_gone_reviews();
         let still_there = self.selected.as_ref().is_some_and(|path| self.rows().iter().any(|row| &row.path == path));
         if !still_there {
             self.selected = self.rows().first().map(|row| row.path.clone());

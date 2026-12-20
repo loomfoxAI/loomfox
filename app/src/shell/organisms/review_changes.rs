@@ -104,6 +104,11 @@ impl RightUi {
     }
 }
 
+/// Whether Review changes on a worktree should close: its row is gone, or its folder is.
+fn review_gone(row: Option<&crate::data::WorktreeRow>) -> bool {
+    row.is_none_or(|row| !row.exists)
+}
+
 /// What a new diff view starts from: the worktree's last reading and true, or nothing read yet
 /// and false (it shows loading until the read lands, never "No changes").
 fn known_work(work: Option<&Work>) -> (Work, bool) {
@@ -154,6 +159,11 @@ impl Shell {
         let Some((project_dir, repo, base, _)) = self.work_parts(path) else { return };
         let Some(company) = self.company_view() else { return };
         let row = company.rows.iter().find(|row| row.path == path).cloned();
+        // A task's folder that is gone (merged, cleared, not started) has nothing to read: asking
+        // would only bring back "isn't a git repository".
+        if row.as_ref().is_some_and(|row| !row.exists) {
+            return;
+        }
         let foxes = company.foxes.clone();
         self.right.asked.borrow_mut().insert(path.to_path_buf(), Instant::now());
         self.right.reading.borrow_mut().insert(path.to_path_buf());
@@ -230,6 +240,26 @@ impl Shell {
     pub(in crate::shell) fn diff_totals(&self, path: &Path) -> Option<(usize, usize)> {
         let work = self.right.work.get(path)?;
         (!work.files.is_empty()).then(|| loomfox_core::review::totals(&work.files))
+    }
+
+    /// Forgets what was read in the worktree at `path` and closes its Review changes: its
+    /// folder is gone (merged, cleared), so its last diff and checks no longer stand.
+    pub(in crate::shell) fn forget_work(&mut self, path: &Path) {
+        self.right.full.remove(path);
+        self.right.work.remove(path);
+        self.right.asked.borrow_mut().remove(path);
+        self.right.checks.remove(path);
+        self.right.checked_at.remove(path);
+    }
+
+    /// After a read of the folder: Review changes closes for a worktree whose folder went away
+    /// (a merge from the command line, the storage rule), so Merge never acts on a stale diff.
+    pub(in crate::shell) fn close_gone_reviews(&mut self) {
+        let rows: Vec<&crate::data::WorktreeRow> = self.companies.iter().flat_map(|company| company.rows.iter()).collect();
+        let gone: Vec<PathBuf> = self.right.full.keys().filter(|path| review_gone(rows.iter().copied().find(|row| &row.path == *path))).cloned().collect();
+        for path in gone {
+            self.forget_work(&path);
+        }
     }
 
     pub(in crate::shell) fn review_active(&self, path: &Path) -> bool {
@@ -485,6 +515,27 @@ mod tests {
         // Read, and the read failed: why.
         let failed = Work { error: Some("unknown revision main".into()), ..Work::default() };
         assert_eq!(opens_as(Some(&failed)), DiffState::Error("unknown revision main".into()));
+    }
+
+    fn row(exists: bool) -> crate::data::WorktreeRow {
+        crate::data::WorktreeRow {
+            project: 0,
+            kind: loomfox_core::WorktreeKind::Linked,
+            fox: None,
+            label: String::new(),
+            path: PathBuf::from("/p/work/1-x"),
+            exists,
+            task: None,
+        }
+    }
+
+    /// Review changes closes once its worktree's folder is gone (merged here or from the
+    /// command line), so Merge can't act on the diff read before.
+    #[test]
+    fn review_changes_closes_when_its_folder_is_gone() {
+        assert!(!review_gone(Some(&row(true))));
+        assert!(review_gone(Some(&row(false))));
+        assert!(review_gone(None));
     }
 
     fn outcome(passed: bool, timed_out: bool, last: &str) -> CheckState {

@@ -875,6 +875,9 @@ Integration tests run `/bin/sh` and check:
     mode shows no task: no title, number or status;
   - **Review changes +N −M** (toggles Review changes in the centre, `toggle_review`; lit while
     on; the counts are `diff_totals`; only for a worktree with git) and **Bot profile ›** (tooltip: "N skills · M memories"), both 36px pills.
+  - when the row's own folder isn't there, a note (`folder_note`): "Merged into {base} · {commit}"
+    for a merged task, nothing for a task not started, else "folder missing", with where its open
+    tabs run ("running in the project folder") while any are open.
 
   The tab strip's ⋯ menu ends with the branch's actions (`branch_menu_items`): its pull request
   (or Open pull request), Merge {branch} into {base}…, Copy branch, and Discard branch and
@@ -940,7 +943,12 @@ Integration tests run `/bin/sh` and check:
   from {bot}** (the comments as one message in the task's chat), **Commit** and **Merge into
   {base}**. Viewed files (with the diff they were viewed at, so a changed file comes back
   unviewed) and comments are kept in the worktree's own git folder (`loomfox-review.toml`), never
-  in the worktree.
+  in the worktree. The bot's report is markdown, drawn as in a card (`render_text_compact`:
+  bold, headings, lists; inline code keeps the UI font). Review changes closes, and what was read
+  is forgotten (`forget_work`), once the worktree's folder is gone: after Merge, and after any
+  read that finds the folder removed (a merge from the command line, the storage rule), so Merge
+  never acts on a stale diff. A merge closes no tab and ends no program: the task's session rows
+  keep their last state (Done) until you close them.
 - **Skills** (Companies sidebar, `pages/skills_library.rs`): a table of the company's and the
   globe's skills (Loomfox's own are left out, with a note): Skill and description, Source with
   its key or folder, Version (else the commit, else when it was last edited) and any update,

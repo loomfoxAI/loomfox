@@ -931,6 +931,7 @@ mod tests {
             updated: String::new(),
             pr: None,
             merges_on_github: false,
+            merged: None,
             archived: false,
             labels: Vec::new(),
         };

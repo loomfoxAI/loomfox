@@ -2378,6 +2378,7 @@ mod tests {
                 updated: at(spec.minutes),
                 pr: None,
                 merges_on_github: false,
+                merged: None,
                 archived: spec.archived,
                 labels: spec.labels.iter().map(|label| label.to_string()).collect(),
             }),

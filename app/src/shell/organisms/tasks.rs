@@ -657,14 +657,10 @@ impl Shell {
                 match result {
                     Ok((done, read)) => {
                         this.tasks.merge.open = false;
-                        // The task's folder is gone: so are its tabs' programs' working folder.
-                        if let Some(set) = this.tab_sets.remove(&path) {
-                            for tab in set.panes.into_values().flat_map(|pane| pane.tabs) {
-                                if let Some(view) = tab.terminal() {
-                                    view.update(cx, |view, _| view.close());
-                                }
-                            }
-                        }
+                        // The task's folder is gone, so Review changes closes; its header says
+                        // what was merged. Its sessions keep their rows and their last state
+                        // until you close them: a merge closes nothing and ends no program.
+                        this.forget_work(&path);
                         this.show_read(read, cx);
                         let path = this.row_path(&done.dir).unwrap_or(done.dir);
                         this.select_worktree(Some(path), window, cx);
