@@ -19,7 +19,7 @@ use crate::shell::molecules::foxes::{LinkLook, fox_badge, you_avatar};
 use crate::shell::molecules::task_state::{glyph_word, state_line};
 use crate::shell::organisms::home_work::{holds, row_state, task_run};
 use crate::shell::pages::onboarding::probed;
-use crate::shell::templates::companies::and_list;
+use crate::shell::templates::companies::{PAGE_X, and_list};
 use crate::tokens::brand;
 use crate::tokens::icons::{
     CHECK, CHEVRON_DOWN, ELLIPSIS, FOLDER, GIT_PULL_REQUEST, LINK, LIST, MINUS, PLUS, SEARCH, SQUARE_CHECK, SQUARE_KANBAN, icon,
@@ -896,7 +896,7 @@ impl Shell {
             .child(self.tasks_top(company, &totals, &options, empty, theme, cx))
             .child(self.tasks_filters(company, &all, &totals, &options, empty, theme, cx))
             .when_some(self.tk.error.clone(), |this, error| {
-                this.child(div().px_6().pb_2().text_sm().text_color(theme.destructive).child(error))
+                this.child(div().px(px(PAGE_X)).pb_2().text_sm().text_color(theme.destructive).child(error))
             })
             .child(div().flex_1().min_h_0().flex().flex_col().border_t_1().border_color(theme.border).child(body))
             .into_any_element()
@@ -1015,7 +1015,7 @@ impl Shell {
             .flex()
             .items_center()
             .gap_3()
-            .px_6()
+            .px(px(PAGE_X))
             .pt(px(14.0))
             .pb(px(10.0))
             .child(div().text_size(px(17.0)).font_weight(FontWeight::SEMIBOLD).child(t!("co.tasks")))
@@ -1174,7 +1174,7 @@ impl Shell {
             .flex()
             .items_center()
             .gap(px(6.0))
-            .px_6()
+            .px(px(PAGE_X))
             .pb(px(12.0))
             .when(empty, |this| this.opacity(0.45))
             .child(self.tasks_filter_menu("tasks-project", Menu::Project, Some(FOLDER), t!("appr.project").into_owned(), projects, |options, id| flip(&mut options.projects, id.to_string()), theme, cx))
@@ -1450,7 +1450,7 @@ impl Shell {
         crate::ui::scroll_area::ScrollArea::new("tasks-board-scroll")
             .flex_1()
             .min_h_0()
-            .child(div().flex().items_start().gap(px(14.0)).px_6().py(px(18.0)).children(columns))
+            .child(div().flex().items_start().gap(px(14.0)).px(px(PAGE_X)).py(px(18.0)).children(columns))
             .into_any_element()
     }
 
@@ -1546,7 +1546,7 @@ impl Shell {
             .flex()
             .items_center()
             .gap_3()
-            .px_6()
+            .px(px(PAGE_X))
             .py(px(9.0))
             .border_b_1()
             .border_color(hex(0x232326))
@@ -1599,7 +1599,7 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .px_6()
+                    .px(px(PAGE_X))
                     .py(px(8.0))
                     .bg(hex(0x161618))
                     .border_b_1()
@@ -1641,7 +1641,7 @@ impl Shell {
             .flex()
             .items_center()
             .gap(px(14.0))
-            .px_6()
+            .px(px(PAGE_X))
             .py(px(9.0))
             .border_t_1()
             .border_color(theme.border)
@@ -1750,7 +1750,7 @@ impl Shell {
                 .flex()
                 .items_center()
                 .gap_3()
-                .px_6()
+                .px(px(PAGE_X))
                 .h(px(39.0))
                 .border_b_1()
                 .border_color(hex(0x1e1e21))
@@ -1925,7 +1925,7 @@ impl Shell {
             .flex()
             .items_center()
             .gap(px(14.0))
-            .px_6()
+            .px(px(PAGE_X))
             .py(px(9.0))
             .border_b_1()
             .border_color(hex(0x232326))
@@ -2053,7 +2053,7 @@ impl Shell {
                 .flex()
                 .items_start()
                 .gap(px(14.0))
-                .px_6()
+                .px(px(PAGE_X))
                 .py(px(12.0))
                 .border_b_1()
                 .border_color(hex(0x232326))

@@ -11,7 +11,7 @@ use gpui::{AnyElement, Context, Div, FontWeight, Hsla, SharedString, Window, can
 use loomfox_core::approval::{Kind, Status};
 use loomfox_core::fox::{self, GOD};
 
-use crate::shell::templates::companies::{Page, WorkerState, error_line, worker_state};
+use crate::shell::templates::companies::{CARD_GAP, Page, WorkerState, error_line, page_bar, page_body, worker_state};
 use crate::shell::pages::onboarding::probed;
 use crate::shell::organisms::org_move::drop_target;
 use crate::shell::organisms::org_side;
@@ -719,9 +719,12 @@ impl Shell {
                             .overflow_y_scroll()
                             .flex()
                             .flex_col()
-                            .when_some(self.co.error.clone(), |this, error| this.child(div().px_4().py_3().child(error_line(error, theme))))
-                            .child(probed("org-chart", card))
-                            .children(self.org_workflow_strip(company, theme, cx)),
+                            .child(
+                                page_body(div().flex().flex_col().gap(px(CARD_GAP)), true)
+                                    .when_some(self.co.error.clone(), |this, error| this.child(error_line(error, theme)))
+                                    .child(probed("org-chart", card))
+                                    .children(self.org_workflow_strip(company, theme, cx)),
+                            ),
                     )
                     .children(toast),
             )
@@ -739,13 +742,7 @@ impl Shell {
             .map(|(n, key)| crate::i18n::count(n, key))
             .collect::<Vec<_>>()
             .join(" · ");
-        div()
-            .flex_none()
-            .h(px(64.0))
-            .px(px(22.0))
-            .flex()
-            .items_center()
-            .gap(px(12.0))
+        page_bar()
             .border_b_1()
             .border_color(line_color())
             .child(

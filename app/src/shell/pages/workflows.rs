@@ -17,7 +17,7 @@ use crate::shell::Shell;
 use crate::shell::organisms::prompt_input::{PromptActions, PromptInput, prompt_input};
 use crate::shell::organisms::workflow_dry_run::Dry;
 use crate::shell::pages::onboarding::probed;
-use crate::shell::templates::companies::{Page, error_line};
+use crate::shell::templates::companies::{PAGE_X, Page, error_line};
 use crate::tokens::brand;
 use crate::tokens::icons::{ARROW_LEFT, icon};
 use crate::tokens::theme::Theme;
@@ -703,7 +703,7 @@ impl Shell {
             .flex()
             .items_end()
             .gap_4()
-            .px_8()
+            .px(px(PAGE_X))
             .pt_5()
             .pb_4()
             .child(
@@ -754,8 +754,8 @@ impl Shell {
             .flex()
             .flex_col()
             .child(header)
-            .when_some(self.wf.error.clone(), |this, error| this.child(div().px_8().pb_2().child(probed("wf-error", error_line(error, theme)))))
-            .child(div().flex_1().min_h_0().flex().gap_4().px_8().pb_6().child(left).child(right))
+            .when_some(self.wf.error.clone(), |this, error| this.child(div().px(px(PAGE_X)).pb_2().child(probed("wf-error", error_line(error, theme)))))
+            .child(div().flex_1().min_h_0().flex().gap_4().px(px(PAGE_X)).pb_6().child(left).child(right))
             .when(reading, |this| this.child(self.wf_delete_dialog(company, theme, cx)))
             .into_any_element()
     }
