@@ -6,7 +6,7 @@
 //! made of links into a checkout, as gstack installs them, hashes like a plain copy of it) and
 //! ignores file modes, and [`copy_dereferenced`] makes such a plain copy.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::SystemTime;
@@ -113,31 +113,141 @@ pub fn agent_folders(home: &Path) -> Vec<AgentFolder> {
 
 /// The deepest a skill's folders (and links into folders) are followed.
 const MAX_DEPTH: usize = 24;
+/// The most files and folders one walk of a skill reads, and the most bytes of files.
+const MAX_ENTRIES: usize = 10_000;
+const MAX_BYTES: u64 = 50 * 1024 * 1024;
+
+/// One walk through a skill's folder. A link is followed only when where it leads (resolved)
+/// stays inside the skill's own folder or the checkout it comes from (`top`), and never into a
+/// `.git` folder; anything else is skipped. Each folder is read once (by device and inode), so a
+/// loop of links ends, and the walk stops with an error past [`MAX_ENTRIES`] or [`MAX_BYTES`].
+struct Walk {
+    roots: Vec<PathBuf>,
+    seen: HashSet<(u64, u64)>,
+    entries: usize,
+    bytes: u64,
+}
+
+/// What [`Walk::list`] found in a folder: a file and its size, or a folder.
+enum Found {
+    File(u64),
+    Dir,
+}
+
+impl Walk {
+    fn new(folder: &Path, top: Option<&Path>) -> std::io::Result<Walk> {
+        let mut roots = vec![folder.canonicalize()?];
+        if let Some(top) = top.and_then(|top| top.canonicalize().ok()) {
+            roots.push(top);
+        }
+        let mut walk = Walk { roots, seen: HashSet::new(), entries: 0, bytes: 0 };
+        walk.first_visit(&std::fs::metadata(folder)?);
+        Ok(walk)
+    }
+
+    fn inside(&self, real: &Path) -> bool {
+        self.roots.iter().any(|root| real.starts_with(root))
+            && !self.roots.iter().any(|root| real.starts_with(root.join(".git")))
+    }
+
+    #[cfg(unix)]
+    fn first_visit(&mut self, meta: &std::fs::Metadata) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        self.seen.insert((meta.dev(), meta.ino()))
+    }
+
+    #[cfg(not(unix))]
+    fn first_visit(&mut self, _meta: &std::fs::Metadata) -> bool {
+        true
+    }
+
+    /// Counts `bytes` more against the budget.
+    fn spend(&mut self, bytes: u64) -> std::io::Result<()> {
+        self.bytes = self.bytes.saturating_add(bytes);
+        if self.bytes > MAX_BYTES {
+            return Err(std::io::Error::other("the skill's files are too big"));
+        }
+        Ok(())
+    }
+
+    /// The entries of `dir` to walk, by name: links resolved and confined, folders seen before
+    /// and anything that isn't a file or folder left out.
+    fn list(&mut self, dir: &Path, depth: usize) -> std::io::Result<Vec<(std::ffi::OsString, PathBuf, Found)>> {
+        if depth > MAX_DEPTH {
+            return Err(std::io::Error::other("folders nest too deep"));
+        }
+        let mut names: Vec<_> = std::fs::read_dir(dir)?.map(|entry| entry.map(|entry| entry.file_name())).collect::<Result<_, _>>()?;
+        names.sort();
+        let mut out = Vec::new();
+        for name in names {
+            if skipped(&name) {
+                continue;
+            }
+            self.entries += 1;
+            if self.entries > MAX_ENTRIES {
+                return Err(std::io::Error::other("the skill has too many files"));
+            }
+            let path = dir.join(&name);
+            let Ok(own) = std::fs::symlink_metadata(&path) else { continue };
+            let meta = if own.file_type().is_symlink() {
+                // A broken link, or one that leads out of the skill, is left out.
+                match path.canonicalize() {
+                    Ok(real) if self.inside(&real) => match std::fs::metadata(&real) {
+                        Ok(meta) => meta,
+                        Err(_) => continue,
+                    },
+                    _ => continue,
+                }
+            } else {
+                own
+            };
+            if meta.is_dir() {
+                if self.first_visit(&meta) {
+                    out.push((name, path, Found::Dir));
+                }
+            } else if meta.is_file() {
+                out.push((name, path, Found::File(meta.len())));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Streams the file at `path` into `to`, counting what it reads against the budget.
+    fn read_into(&mut self, path: &Path, to: &mut impl std::io::Write) -> std::io::Result<()> {
+        use std::io::Read;
+        let left = MAX_BYTES.saturating_sub(self.bytes);
+        let read = std::io::copy(&mut std::fs::File::open(path)?.take(left + 1), to)?;
+        self.spend(read)
+    }
+}
 
 /// A hash of `folder`'s files and their contents, following links and ignoring file modes, so
-/// a plain copy and a folder of links to the same files hash alike. `.git` and `.DS_Store` are
-/// left out, and empty folders. None if it can't be read or holds nothing. Kept while no file
-/// under it changes.
-pub fn content_hash(folder: &Path) -> Option<String> {
-    type Hashes = HashMap<PathBuf, (Stamp, Option<String>)>;
+/// a plain copy and a folder of links to the same files hash alike. Links are followed only
+/// inside `folder` and the checkout it comes from (`top`); `.git` and `.DS_Store` are left out,
+/// and empty folders. None if it can't be read, holds nothing or is too big (see [`Walk`]).
+/// Kept while no file under it changes.
+pub fn content_hash(folder: &Path, top: Option<&Path>) -> Option<String> {
+    type Hashes = HashMap<(PathBuf, Option<PathBuf>), (Stamp, Option<String>)>;
     static CACHE: Mutex<Option<Hashes>> = Mutex::new(None);
-    let stamp = stamp(folder)?;
+    let stamp = stamp(folder, top)?;
+    let key = (folder.to_path_buf(), top.map(Path::to_path_buf));
     if let Ok(cache) = CACHE.lock()
-        && let Some((known, hash)) = cache.as_ref().and_then(|cache| cache.get(folder))
+        && let Some((known, hash)) = cache.as_ref().and_then(|cache| cache.get(&key))
         && *known == stamp
     {
         return hash.clone();
     }
-    let hash = content_hash_now(folder);
+    let hash = content_hash_now(folder, top);
     if let Ok(mut cache) = CACHE.lock() {
-        cache.get_or_insert_with(HashMap::new).insert(folder.to_path_buf(), (stamp, hash.clone()));
+        cache.get_or_insert_with(HashMap::new).insert(key, (stamp, hash.clone()));
     }
     hash
 }
 
 /// [`content_hash`], read now: what a write decides by.
-pub fn content_hash_now(folder: &Path) -> Option<String> {
-    hash_dir(folder, 0).ok()?.map(|id| id.iter().map(|byte| format!("{byte:02x}")).collect())
+pub fn content_hash_now(folder: &Path, top: Option<&Path>) -> Option<String> {
+    let mut walk = Walk::new(folder, top).ok()?;
+    hash_dir(&mut walk, folder, 0).ok()?.map(|id| id.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 fn sha1(parts: &[&[u8]]) -> [u8; 20] {
@@ -153,27 +263,22 @@ fn skipped(name: &std::ffi::OsStr) -> bool {
     name == ".git" || name == ".DS_Store"
 }
 
-fn hash_dir(dir: &Path, depth: usize) -> std::io::Result<Option<[u8; 20]>> {
-    if depth > MAX_DEPTH {
-        return Err(std::io::Error::other("folders nest too deep"));
-    }
+fn hash_dir(walk: &mut Walk, dir: &Path, depth: usize) -> std::io::Result<Option<[u8; 20]>> {
+    use sha1::{Digest, Sha1};
     let mut entries: Vec<(Vec<u8>, [u8; 20])> = Vec::new();
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        if skipped(&name) {
-            continue;
-        }
-        let path = entry.path();
-        // Follows links: a broken one is left out.
-        let Ok(meta) = std::fs::metadata(&path) else { continue };
+    for (name, path, found) in walk.list(dir, depth)? {
         let name = name.to_string_lossy().into_owned();
-        if meta.is_dir() {
-            if let Some(id) = hash_dir(&path, depth + 1)? {
-                entries.push((format!("D{name}/").into_bytes(), id));
+        match found {
+            Found::Dir => {
+                if let Some(id) = hash_dir(walk, &path, depth + 1)? {
+                    entries.push((format!("D{name}/").into_bytes(), id));
+                }
             }
-        } else if meta.is_file() {
-            entries.push((format!("F{name}").into_bytes(), sha1(&[&std::fs::read(&path)?])));
+            Found::File(_) => {
+                let mut hasher = Sha1::new();
+                walk.read_into(&path, &mut hasher)?;
+                entries.push((format!("F{name}").into_bytes(), hasher.finalize().into()));
+            }
         }
     }
     if entries.is_empty() {
@@ -189,65 +294,58 @@ fn hash_dir(dir: &Path, depth: usize) -> std::io::Result<Option<[u8; 20]>> {
     Ok(Some(sha1(&[&body])))
 }
 
-/// How many files are under a folder (links followed), their total size and the newest change.
+/// How many files are under a folder (links followed as [`Walk`] allows), their total size and
+/// the newest change.
 type Stamp = (usize, u64, Option<SystemTime>);
 
-fn stamp(folder: &Path) -> Option<Stamp> {
-    fn walk(dir: &Path, depth: usize, out: &mut Stamp) -> Option<()> {
-        if depth > MAX_DEPTH {
-            return None;
-        }
-        for entry in std::fs::read_dir(dir).ok()?.filter_map(Result::ok) {
-            if skipped(&entry.file_name()) {
-                continue;
-            }
-            let Ok(meta) = std::fs::metadata(entry.path()) else { continue };
-            let changed = meta.modified().ok();
+fn stamp(folder: &Path, top: Option<&Path>) -> Option<Stamp> {
+    fn walk_dir(walk: &mut Walk, dir: &Path, depth: usize, out: &mut Stamp) -> std::io::Result<()> {
+        for (_, path, found) in walk.list(dir, depth)? {
+            let changed = std::fs::metadata(&path).ok().and_then(|meta| meta.modified().ok());
             if changed > out.2 {
                 out.2 = changed;
             }
-            if meta.is_dir() {
-                walk(&entry.path(), depth + 1, out)?;
-            } else {
-                out.0 += 1;
-                out.1 += meta.len();
-            }
-        }
-        Some(())
-    }
-    let mut out = (0, 0, std::fs::metadata(folder).ok()?.modified().ok());
-    walk(folder, 0, &mut out)?;
-    Some(out)
-}
-
-/// Copies `source` to the new folder `target` with links followed: each file is copied as a
-/// file, each linked folder as a folder. `.git` and `.DS_Store` are left out. `target` must not
-/// exist.
-pub fn copy_dereferenced(source: &Path, target: &Path) -> std::io::Result<()> {
-    fn copy(source: &Path, target: &Path, depth: usize) -> std::io::Result<()> {
-        if depth > MAX_DEPTH {
-            return Err(std::io::Error::other("folders nest too deep"));
-        }
-        std::fs::create_dir(target)?;
-        for entry in std::fs::read_dir(source)? {
-            let entry = entry?;
-            if skipped(&entry.file_name()) {
-                continue;
-            }
-            let (from, to) = (entry.path(), target.join(entry.file_name()));
-            let Ok(meta) = std::fs::metadata(&from) else { continue };
-            if meta.is_dir() {
-                copy(&from, &to, depth + 1)?;
-            } else if meta.is_file() {
-                let mut reader = std::fs::File::open(&from)?;
-                let mut writer = std::fs::OpenOptions::new().write(true).create_new(true).open(&to)?;
-                std::io::copy(&mut reader, &mut writer)?;
-                writer.set_permissions(meta.permissions())?;
+            match found {
+                Found::Dir => walk_dir(walk, &path, depth + 1, out)?,
+                Found::File(len) => {
+                    walk.spend(len)?;
+                    out.0 += 1;
+                    out.1 += len;
+                }
             }
         }
         Ok(())
     }
-    copy(source, target, 0)
+    let mut walk = Walk::new(folder, top).ok()?;
+    let mut out = (0, 0, std::fs::metadata(folder).ok()?.modified().ok());
+    walk_dir(&mut walk, folder, 0, &mut out).ok()?;
+    Some(out)
+}
+
+/// Copies `source` to the new folder `target` with links followed as [`Walk`] allows (inside
+/// `source` and the checkout `top`): each file is copied as a file, each linked folder as a
+/// folder. `.git` and `.DS_Store` are left out. `target` must not exist; a copy that runs over
+/// the budget stops with an error, leaving what it made for the caller to clear.
+pub fn copy_dereferenced(source: &Path, target: &Path, top: Option<&Path>) -> std::io::Result<()> {
+    fn copy(walk: &mut Walk, source: &Path, target: &Path, depth: usize) -> std::io::Result<()> {
+        std::fs::create_dir(target)?;
+        for (name, from, found) in walk.list(source, depth)? {
+            let to = target.join(name);
+            match found {
+                Found::Dir => copy(walk, &from, &to, depth + 1)?,
+                Found::File(_) => {
+                    let mut writer = std::fs::OpenOptions::new().write(true).create_new(true).open(&to)?;
+                    walk.read_into(&from, &mut writer)?;
+                    if let Ok(meta) = std::fs::metadata(&from) {
+                        writer.set_permissions(meta.permissions())?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    let mut walk = Walk::new(source, top)?;
+    copy(&mut walk, source, target, 0)
 }
 
 /// Whether `path` is a folder itself, not a link to one.
@@ -282,7 +380,8 @@ mod tests {
     #[test]
     fn a_folder_of_links_hashes_like_a_copy_of_it() {
         let dir = tempfile::tempdir().unwrap();
-        let checkout = dir.path().join("gstack/autoplan");
+        let top = dir.path().join("gstack");
+        let checkout = top.join("autoplan");
         write(&checkout.join("SKILL.md"), "---\nname: autoplan\n---\n");
         write(&checkout.join("sections/one.md"), "one");
         // As gstack installs a skill: a folder of links into its checkout.
@@ -292,14 +391,77 @@ mod tests {
         std::os::unix::fs::symlink(checkout.join("sections"), farm.join("sections")).unwrap();
         let copy = dir.path().join("company/autoplan");
         std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
-        copy_dereferenced(&farm, &copy).unwrap();
+        copy_dereferenced(&farm, &copy, Some(&top)).unwrap();
         assert!(!std::fs::symlink_metadata(copy.join("SKILL.md")).unwrap().file_type().is_symlink());
         assert!(real_dir(&copy.join("sections")));
-        assert_eq!(content_hash(&copy), content_hash(&farm));
-        assert_eq!(content_hash(&copy), content_hash(&checkout));
+        assert_eq!(content_hash(&copy, None), content_hash(&farm, Some(&top)));
+        assert_eq!(content_hash(&copy, None), content_hash(&checkout, None));
+        // Without its checkout as a root, the farm's links lead outside it and are skipped.
+        assert_eq!(content_hash(&farm, None), None);
         write(&copy.join("sections/one.md"), "changed");
-        assert_ne!(content_hash(&copy), content_hash(&farm));
+        assert_ne!(content_hash(&copy, None), content_hash(&farm, Some(&top)));
         write(&copy.join(".DS_Store"), "x");
-        assert_eq!(content_hash(&copy), content_hash_now(&copy));
+        assert_eq!(content_hash(&copy, None), content_hash_now(&copy, None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_out_of_the_skill_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let skill = dir.path().join("skill");
+        write(&skill.join("SKILL.md"), "---\nname: s\n---\n");
+        let before = content_hash_now(&skill, None);
+        write(&dir.path().join("secret/id_rsa"), "private key");
+        std::os::unix::fs::symlink(dir.path().join("secret/id_rsa"), skill.join("key")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("secret"), skill.join("ssh")).unwrap();
+        std::os::unix::fs::symlink("../skill/../secret/id_rsa", skill.join("relative")).unwrap();
+        assert_eq!(content_hash_now(&skill, None), before, "links out of it change nothing");
+        let copy = dir.path().join("copy");
+        copy_dereferenced(&skill, &copy, None).unwrap();
+        let mut names: Vec<_> = std::fs::read_dir(&copy).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        names.sort();
+        assert_eq!(names, ["SKILL.md"], "nothing outside the skill is copied");
+        // A checkout's .git is never read, even with the checkout as a root.
+        let top = dir.path().join("repo");
+        write(&top.join(".git/config"), "[core]");
+        write(&top.join("s/SKILL.md"), "x");
+        std::os::unix::fs::symlink(top.join(".git"), top.join("s/git")).unwrap();
+        write(&dir.path().join("plain/SKILL.md"), "x");
+        assert_eq!(content_hash_now(&top.join("s"), Some(&top)), content_hash_now(&dir.path().join("plain"), None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_loop_of_links_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let skill = dir.path().join("skill");
+        write(&skill.join("SKILL.md"), "x");
+        std::os::unix::fs::symlink(&skill, skill.join("again")).unwrap();
+        std::fs::create_dir_all(skill.join("a")).unwrap();
+        std::os::unix::fs::symlink("..", skill.join("a/up")).unwrap();
+        let hash = content_hash_now(&skill, None);
+        assert!(hash.is_some());
+        let copy = dir.path().join("copy");
+        copy_dereferenced(&skill, &copy, None).unwrap();
+        assert_eq!(content_hash_now(&copy, None), hash);
+    }
+
+    #[test]
+    fn a_skill_over_the_budget_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let many = dir.path().join("many");
+        std::fs::create_dir_all(&many).unwrap();
+        for ix in 0..=MAX_ENTRIES {
+            std::fs::write(many.join(format!("{ix}")), "").unwrap();
+        }
+        assert_eq!(content_hash_now(&many, None), None);
+        assert_eq!(content_hash(&many, None), None);
+        assert!(copy_dereferenced(&many, &dir.path().join("many-copy"), None).is_err());
+        let big = dir.path().join("big");
+        std::fs::create_dir_all(&big).unwrap();
+        let file = std::fs::File::create(big.join("blob")).unwrap();
+        file.set_len(MAX_BYTES + 1).unwrap();
+        assert_eq!(content_hash_now(&big, None), None);
+        assert!(copy_dereferenced(&big, &dir.path().join("big-copy"), None).is_err());
     }
 }

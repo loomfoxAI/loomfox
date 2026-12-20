@@ -335,9 +335,18 @@ fn source_detail(skill: &LibrarySkill) -> String {
     }
 }
 
-/// Whether a skill has somewhere to check for a newer version.
-fn updatable(source: &Source) -> bool {
-    matches!(source, Source::SkillsSh { .. } | Source::Git { .. })
+/// Whether Loomfox checks and updates a skill itself (see [`skill_library::updates_here`]).
+fn updatable(skill: &LibrarySkill) -> bool {
+    skill_library::updates_here(skill)
+}
+
+/// What the Source card says when Loomfox doesn't check a skill.
+fn no_check_note(skill: &LibrarySkill) -> &'static str {
+    if matches!(skill.source, Source::Git { .. }) {
+        "It comes from a git checkout that its own tool keeps up to date. Update it there."
+    } else {
+        "A local skill has nowhere to update from."
+    }
 }
 
 /// The Skills page's line under its title.
@@ -794,7 +803,7 @@ impl Shell {
         };
         let level = self.skl.level;
         let skills: Vec<LibrarySkill> = listed(company)
-            .filter(|skill| updatable(&skill.source) && level.admits(skill.level))
+            .filter(|skill| updatable(skill) && level.admits(skill.level))
             .cloned()
             .collect();
         self.check_skills(skills, cx);
@@ -1985,7 +1994,7 @@ impl Shell {
                         }))
                     }),
             ));
-        } else if updatable(&skill.source) {
+        } else if updatable(skill) {
             actions.push(probed(
                 "skill-check",
                 ghost(
@@ -2098,8 +2107,10 @@ impl Shell {
             "This computer's copy. Adding it to a level links here, so an update reaches every bot that has it."
         } else if skill.linked {
             "Bots get this folder through a link, so an update reaches all of them at once."
-        } else if skill.copy_of.is_some() {
+        } else if skill.copy_of.is_some() && updatable(skill) {
             "A copy of a skill on this computer, with the same files: updating updates that one, then copies it over this one, unless this copy was changed."
+        } else if skill.copy_of.is_some() {
+            "A copy of a skill on this computer, with the same files. It stays as it is when that one changes."
         } else {
             "The company's own copy: every bot reads it from this folder."
         };
@@ -2441,10 +2452,10 @@ impl Shell {
                     .text_size(px(13.0))
                     .text_color(hex(DANGER))
                     .child(format!("Couldn't check: {error}")),
-                (None, None) if !updatable(&skill.source) => status
+                (None, None) if !updatable(skill) => status
                     .text_size(px(13.0))
                     .text_color(hex(MUTED))
-                    .child("A local skill has nowhere to update from."),
+                    .child(no_check_note(skill)),
                 (None | Some(Ok(Some(_))), None) => status
                     .text_size(px(13.0))
                     .text_color(hex(MUTED))
@@ -3459,6 +3470,6 @@ mod tests {
         assert_eq!(source_detail(&skill("notes", None, Source::Local)), "on this computer");
         let claude = skill("notes", None, Source::Agent { agent: "Claude Code" });
         assert_eq!((claude.source.label(), source_detail(&claude).as_str()), ("Claude Code", "its skills folder"));
-        assert!(SourceFilter::Local.admits(&claude.source) && !updatable(&claude.source));
+        assert!(SourceFilter::Local.admits(&claude.source) && !updatable(&claude));
     }
 }
