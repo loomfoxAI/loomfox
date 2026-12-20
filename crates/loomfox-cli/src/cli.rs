@@ -719,6 +719,10 @@ pub enum ApprovalCommand {
         /// and only in the folder it names.
         #[arg(long)]
         everyone: bool,
+        /// A command a bot asks to run: the hash `approval show N` printed with the whole call.
+        /// It is allowed once only if the call is still the one shown.
+        #[arg(long)]
+        hash: Option<String>,
     },
     /// Send it back with what to change (the user only). The note goes to the bot that asked, as
     /// mail; one with no run going is woken with it.

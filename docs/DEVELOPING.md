@@ -673,11 +673,15 @@ loomfox hook --session <file> --status needs_you [--detail <text>]
   Allow once beside the whole call, wrapped, never cut; Review alone for a call to read on its
   page first, `chat_cards::card_command`, checked again on the press by `allow_from_card`), and a refusal
   shows under the stream (`co.error`), so Allow never seems to do nothing.
-  From the command line, `loomfox approval approve N` on a command request is Allow once for the
-  call in Loomfox's own record (`approval::answer_command`, as the app does) and `decline N` is
-  Deny; `--all-folders` and `--everyone` are refused for it. It never goes the folder-request way
+  From the command line, `approval show N` (and `list`) read a command request from its record
+  (`command::shown`): `show` prints the tool, every line of the call (what doesn't print
+  escaped, `visible::escaped`), the folder (flagged when it isn't the run's own), the input's
+  other fields and the call's hash. `approval approve N --hash H` is Allow once through
+  `approval::answer_command`, as the app does, and only when the record still hashes to `H`, the
+  call you were shown; without `--hash` it is refused and points to `show`. `decline N` is Deny.
+  `--all-folders` and `--everyone` are refused for it. It never goes the folder-request way
   (which once ended the asking session and let the request time out as declined after "You
-  allowed"). `approval show N` shows a command request from its record (`command::shown`).
+  allowed").
 - **Codex** starts as `codex -c 'notify=["<loomfox>","hook","--session","<file>","--codex"]'`.
   Codex runs that program with one JSON argument. Its only event, `agent-turn-complete`, maps to
   ready. Otherwise a running Codex tab shows working.
@@ -2168,7 +2172,7 @@ loomfox setup status                             # the link, the login shell's P
 loomfox approval request --kind publish|budget|decision --title T [--summary S] [--on-approval S]
        [--risks S] [--file PATH]... [--decide-by TIME] [--channel C] [--project P] [--task N] [--from W]
 loomfox approval list [--all] | show N
-loomfox approval approve N [--note S] | request-changes N --note S | decline N [--note S]
+loomfox approval approve N [--note S] [--hash H] | request-changes N --note S | decline N [--note S]
 loomfox approval snooze N [--until TIME]          # deciding is refused inside an agent's session
 loomfox approval answer N TEXT                    # a bot answers what the user asked before deciding
 loomfox usage [--month 2026-12]                   # API-equivalent dollars per bot, from transcripts

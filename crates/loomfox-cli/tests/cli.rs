@@ -1165,9 +1165,24 @@ fn approving_a_command_request_from_the_cli_allows_it_once_for_the_waiting_hook(
     let n = filed.n.to_string();
     let run = |args: &[&str]| env.cmd(args).env("LOOMFOX_STATE_DIR", &state).output().unwrap();
 
-    let wide = run(&["approval", "approve", &n, "--everyone"]);
-    assert_eq!(wide.status.code(), Some(1), "{}", String::from_utf8_lossy(&wide.stdout));
-    let out = run(&["approval", "approve", &n]);
+    let refused = |args: &[&str]| {
+        let out = run(args);
+        assert!(!out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stdout));
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    // Allowed only with the hash `show` printed with the whole call: never unseen, never another.
+    assert!(refused(&["approval", "approve", &n]).contains(&format!("loomfox approval show {n}")));
+    assert!(refused(&["approval", "approve", &n, "--hash", "not-it"]).contains("changed since it was shown"));
+    assert!(refused(&["approval", "approve", &n, "--everyone", "--hash", &hash]).contains("folder requests"));
+    assert_eq!(command::private_decision(&company, filed.n, &session, &hash), None, "nothing answered yet");
+    let show = run(&["approval", "show", &n]);
+    let shown = String::from_utf8_lossy(&show.stdout);
+    assert!(shown.contains("Tool: Bash\nRuns:\n    npm test\nIn: /x (not the folder Loomfox started the run in)\n"), "{shown}");
+    assert!(shown.contains(&format!("loomfox approval approve {n} --hash {hash}")), "{shown}");
+    let json: Value = serde_json::from_slice(&run(&["--json", "approval", "show", &n]).stdout).unwrap();
+    assert_eq!((json["access"]["tool"].as_str(), json["access"]["cwd_usual"].as_bool()), (Some("Bash"), Some(false)));
+    assert_eq!(json["access"]["hash"].as_str(), Some(hash.as_str()));
+    let out = run(&["approval", "approve", &n, "--hash", &hash]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let said = String::from_utf8_lossy(&out.stdout);
     assert!(said.contains(&format!("You allowed #{n} once: Ren wants to run npm test.")), "{said}");

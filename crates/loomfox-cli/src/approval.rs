@@ -63,6 +63,23 @@ fn waiting_json(ask: &approval::AccessRequest) -> Vec<serde_json::Value> {
 }
 
 pub fn approval_json(here: &Here, item: &Approval) -> Value {
+    let mut value = approval_fields(here, item);
+    // A command request's call, from Loomfox's own record (`command::shown`): the tool, the
+    // folder it runs in, whether that is the run's own, the input's other fields, and the hash
+    // `approval approve N --hash` takes.
+    if let Some(ask) = &item.access
+        && let Some(access) = value.get_mut("access").and_then(Value::as_object_mut)
+    {
+        access.insert("tool".into(), json!(ask.tool));
+        access.insert("cwd".into(), json!(ask.cwd));
+        access.insert("cwd_usual".into(), json!(ask.cwd_usual));
+        access.insert("extra".into(), json!(ask.extra));
+        access.insert("hash".into(), json!(ask.hash));
+    }
+    value
+}
+
+fn approval_fields(here: &Here, item: &Approval) -> Value {
     json!({
         "number": item.n,
         "kind": item.kind.as_str(),
@@ -174,6 +191,9 @@ fn describe(here: &Here, item: &Approval) -> String {
             if step.used { "; taken" } else { "" },
         ));
     }
+    if let Some(ask) = item.access.as_ref().filter(|ask| ask.kind == approval::AccessKind::Command) {
+        text.push_str(&command_call(item.n, ask));
+    }
     if !item.files.is_empty() {
         text.push_str(&format!("Files: {}\n", item.files.join(", ")));
     }
@@ -189,6 +209,30 @@ fn describe(here: &Here, item: &Approval) -> String {
     }
     if !item.body.is_empty() {
         text.push_str(&format!("\n{}\n", item.body));
+    }
+    text
+}
+
+/// A command request's whole call, as `approval show` prints it: the tool, every line of what it
+/// runs (with what doesn't print escaped), the folder and the input's other fields, then how to
+/// allow exactly this call. `ask` is from Loomfox's own record ([`approval::command::shown`]).
+fn command_call(n: u32, ask: &approval::AccessRequest) -> String {
+    use loomfox_core::visible::escaped;
+    let mut text = format!("Tool: {}\nRuns:\n", escaped(&ask.tool));
+    for line in ask.target.lines() {
+        text.push_str(&format!("    {}\n", escaped(line)));
+    }
+    if !ask.cwd.is_empty() {
+        let usual = if ask.cwd_usual { "" } else { " (not the folder Loomfox started the run in)" };
+        text.push_str(&format!("In: {}{usual}\n", escaped(&ask.cwd)));
+    }
+    if !ask.extra.is_empty() {
+        text.push_str(&format!("Other fields: {}\n", escaped(&ask.extra)));
+    }
+    if ask.hash.is_empty() {
+        text.push_str(&format!("Loomfox can't check this request, so it can only be declined: loomfox approval decline {n}\n"));
+    } else {
+        text.push_str(&format!("To allow this call once: loomfox approval approve {n} --hash {}\n", ask.hash));
     }
     text
 }
@@ -247,13 +291,13 @@ fn decided_word(status: Status) -> &'static str {
     }
 }
 
-fn decide(here: &Here, key: &str, status: Status, note: Option<String>, level: Level) -> Result<Out> {
+fn decide(here: &Here, key: &str, status: Status, note: Option<String>, level: Level, hash: Option<&str>) -> Result<Out> {
     refuse_agents("Only you can decide approvals.")?;
     let item = approval::get(&here.company.path, key)?;
     // A command a bot's agent asks to run: its hook waits for this answer, never a folder grant.
     // Told apart by Loomfox's own record too, as the agent can rewrite the item's kind.
     if approval::command::is_command(&item) || approval::command::record(&here.company.path, item.n).is_some() {
-        return command(here, &item, status, level);
+        return command(here, &item, status, level, hash);
     }
     if item.kind == approval::Kind::Access {
         return access(here, &item, status, level);
@@ -301,17 +345,27 @@ fn decide(here: &Here, key: &str, status: Status, note: Option<String>, level: L
 }
 
 /// A command request (Claude Code's permission prompt, bridged by `loomfox hook`): approve is
-/// Allow once, for the call in Loomfox's own record of it; decline is Deny. The waiting hook
-/// reads the answer and lets the call run, or tells the agent no.
-fn command(here: &Here, item: &Approval, status: Status, level: Level) -> Result<Out> {
+/// Allow once, decline is Deny. The waiting hook reads the answer and lets the call run, or tells
+/// the agent no. Allow needs `--hash`, the one `approval show N` printed with the whole call:
+/// `answer_command` refuses it unless Loomfox's own record of the call still hashes to it, so
+/// only the call you were shown is allowed, never what the record says by then.
+fn command(here: &Here, item: &Approval, status: Status, level: Level, hash: Option<&str>) -> Result<Out> {
     use approval::CommandAnswer;
     let company = &here.company.path;
-    let record = approval::command::record(company, item.n);
     let (answer, hash) = match status {
         Status::Approved if level != Level::Folder => {
             return Err("--all-folders and --everyone are for folder requests. A command is allowed once.".into());
         },
-        Status::Approved => (CommandAnswer::Once, record.as_ref().map(|record| record.hash.clone()).unwrap_or_default()),
+        Status::Approved => match hash.map(str::trim).filter(|hash| !hash.is_empty()) {
+            Some(hash) => (CommandAnswer::Once, hash.to_string()),
+            None => {
+                return Err(format!(
+                    "#{n} asks to run a command. Read the whole call with `loomfox approval show {n}`, then allow it with the --hash it prints.",
+                    n = item.n
+                )
+                .into());
+            },
+        },
         Status::Declined => (CommandAnswer::Deny, String::new()),
         _ => return Err("A command request is answered with approve (allow once) or decline.".into()),
     };
@@ -458,8 +512,12 @@ pub fn approval(global: &Global, command: ApprovalCommand) -> Result<Out> {
         },
         ApprovalCommand::List { all } => {
             let now = time::now_secs();
-            let items: Vec<Approval> =
-                approval::list(&here.company.path).into_iter().filter(|item| all || item.waiting(now)).collect();
+            // Command requests as Loomfox's own record says, as the app shows them.
+            let items: Vec<Approval> = approval::list(&here.company.path)
+                .into_iter()
+                .filter(|item| all || item.waiting(now))
+                .map(|item| approval::command::shown(&here.company.path, item))
+                .collect();
             let mut text = String::new();
             for item in &items {
                 text.push_str(&format!(
@@ -481,14 +539,14 @@ pub fn approval(global: &Global, command: ApprovalCommand) -> Result<Out> {
             let item = approval::command::shown(&here.company.path, approval::get(&here.company.path, &key)?);
             Ok(Out::new(describe(&here, &item), approval_json(&here, &item)))
         },
-        ApprovalCommand::Approve { approval: key, note, all_folders, everyone } => {
+        ApprovalCommand::Approve { approval: key, note, all_folders, everyone, hash } => {
             let level = if everyone { Level::Everyone } else if all_folders { Level::AllFolders } else { Level::Folder };
-            decide(&here, &key, Status::Approved, note, level)
+            decide(&here, &key, Status::Approved, note, level, hash.as_deref())
         },
         ApprovalCommand::RequestChanges { approval: key, note } => {
-            decide(&here, &key, Status::ChangesRequested, Some(note), Level::Folder)
+            decide(&here, &key, Status::ChangesRequested, Some(note), Level::Folder, None)
         },
-        ApprovalCommand::Decline { approval: key, note } => decide(&here, &key, Status::Declined, note, Level::Folder),
+        ApprovalCommand::Decline { approval: key, note } => decide(&here, &key, Status::Declined, note, Level::Folder, None),
         ApprovalCommand::RevokeFolders { bot, folder } => {
             refuse_agents("Only you can take back folder access.")?;
             let claude_json = loomfox_core::folder_trust::user_claude_json().unwrap_or_default();
