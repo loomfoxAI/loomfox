@@ -296,6 +296,11 @@ impl RunView {
     pub fn turn_started(&self) -> u64 {
         self.session.turn_started.unwrap_or(self.started)
     }
+
+    /// What it last said, never a hook's bare name ([`loomfox_core::task_state::said`]).
+    pub fn said(&self) -> Option<&str> {
+        loomfox_core::task_state::said(self.detail.as_deref())
+    }
 }
 
 /// The session files whose programs the session host runs, as of its latest list; None before

@@ -229,7 +229,7 @@ pub(in crate::shell) fn now_line(fox: &FoxView, company: &CompanyView, now: u64)
         let title = if asks {
             format!("\u{201c}{}\u{201d}", run.detail.as_deref().unwrap_or_default().trim())
         } else {
-            run.task.clone().or_else(|| run.detail.clone()).unwrap_or_else(|| run.project.clone())
+            run.task.clone().or_else(|| run.said().map(str::to_string)).unwrap_or_else(|| run.project.clone())
         };
         let tail = if asks {
             None

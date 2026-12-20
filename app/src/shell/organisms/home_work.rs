@@ -587,7 +587,7 @@ impl Shell {
                 let line = match (&item.state, item.flow) {
                     (TaskState::Working { .. }, _) => item.run.map(|run| {
                         let usd = (run.usd > 0.0).then(|| dollars(run.usd));
-                        join(&[worker.clone(), run.detail.as_deref().map(crate::shell::organisms::markdown::plain_line), Some(crate::shell::templates::companies::elapsed(run.turn_started(), now)), usd])
+                        join(&[worker.clone(), run.said().map(crate::shell::organisms::markdown::plain_line), Some(crate::shell::templates::companies::elapsed(run.turn_started(), now)), usd])
                     }),
                     // Waiting on you, on other work, or paused: who, then what it waits for.
                     (TaskState::WaitingOnYou { .. } | TaskState::WaitingOn { .. } | TaskState::Paused { .. }, _) => {

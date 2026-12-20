@@ -4176,7 +4176,7 @@ impl Shell {
         let small = |text: String| div().flex_1().min_w_0().truncate().text_xs().font_features(crate::tokens::fonts::numeric()).text_color(theme.muted_foreground).child(text);
         let live = run.map(|run| {
             let mut words = t!("ch.working_for", time = crate::shell::templates::companies::elapsed(run.turn_started(), now)).into_owned();
-            if let Some(detail) = run.detail.as_deref().map(str::trim).filter(|detail| !detail.is_empty()) {
+            if let Some(detail) = run.said() {
                 words.push_str(&format!(" · {detail}"));
             }
             let stop = run.clone();
