@@ -2235,7 +2235,7 @@ impl Render for Shell {
             self.new_globe_page(&theme, cx)
         } else if self.new_co.is_some() {
             self.new_company_page(&theme, window, cx)
-        } else if self.mode == MARKET_MODE {
+        } else if self.mode == MARKET_MODE && !self.agent_settings.open {
             self.market_page(&theme, cx)
         } else if self.agent_settings.open && self.companies.is_empty() {
             // Settings (Manage globes… among the ways in) opens from an empty globe too.

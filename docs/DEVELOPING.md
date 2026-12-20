@@ -231,7 +231,10 @@ Reads the `~/loomfox` folder described in `~/loomfox/README.md`:
     no one goes to the bots in that thread (`channel::thread_bots`: those who posted in it,
     else those called in it), whatever `unmentioned` says. The composer says who will answer
     before you send ("Morgan answers"; in a thread, under the box), and in orange when no one
-    will ("Nobody answers this: @-mention a bot"). Your post shows in the stream as it goes
+    will. It never says "Nobody answers" while a bot is hired: then it says "@-mention a bot to
+    have it answer", and "Nobody answers yet: hire a bot" only with no bot hired. An empty channel
+    says the same ("No messages yet. Post here and Reed, Riley and Sage answer, or @-mention one
+    bot.", `channels::empty_line`). Your post shows in the stream as it goes
     (dimmed, "Sending…"; the box clears at once) and stays there with "Not sent · Retry" if it
     fails. A bot your mention woke shows where its answer will come: "Starting up · reading
     #name" until its run's session file has something in it, then "Thinking · 12s" from the
@@ -665,7 +668,10 @@ loomfox hook --session <file> --status needs_you [--detail <text>]
   the bell and the toast list only the request, the task banner and the DM or channel line say
   it waits for your OK with Open in Needs you, and a reply doesn't unblock it. Once a request is
   answered, timed out or let go its record goes; a display copy (`command-shown`, no hash) keeps
-  its page showing the command, who and where, and never allows anything.
+  its page showing the command, who and where, and never allows anything. A request filed to a
+  channel shows there as the bot's card with the same buttons as its Needs you row (Details and
+  Allow once; Review alone for a call to read on its page first, `command_to_read`), and a refusal
+  shows under the stream (`co.error`), so Allow never seems to do nothing.
 - **Codex** starts as `codex -c 'notify=["<loomfox>","hook","--session","<file>","--codex"]'`.
   Codex runs that program with one JSON argument. Its only event, `agent-turn-complete`, maps to
   ready. Otherwise a running Codex tab shows working.
@@ -2286,6 +2292,9 @@ loomfox browser click N | fill N --text T | send N | pay N | download N
 - **Workflow delete.** The workflow page's ⋯ beside Pause has Delete workflow…, a confirm dialog
   that moves it and its runs to the Trash (`workflow::delete`). While a run is under way the
   dialog says to stop it first and has no Delete.
+- **Settings** (⌘, and the menus' Settings…) opens over the mode you are in, Companies, Code or
+  Market; the top bar keeps that mode lit and Back to app returns to it. Only the top bar (and
+  the View menu's mode items) change the mode.
 - **Settings › Company.** A nav row (when a company is open) with the company's Name: Save or
   Enter renames it (`project::rename_company`); the folder keeps its id.
 - **Approval files and task.** The approval rail's Files are chips (basename, full path on hover);

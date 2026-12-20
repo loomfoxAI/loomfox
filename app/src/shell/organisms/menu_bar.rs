@@ -414,13 +414,11 @@ impl Shell {
             this.notice("Loomfox", text, cx);
         }))
         .on_action(cx.listener(|this, _: &CheckForUpdates, _, cx| this.check_for_updates(cx)))
-        .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
-            this.go_code(cx);
-            this.open_agent_settings(cx);
-        }))
+        // Settings opens over the mode you are in and Back to app returns there: only the top
+        // bar changes the mode.
+        .on_action(cx.listener(|this, _: &OpenSettings, _, cx| this.open_agent_settings(cx)))
         .on_action(cx.listener(|this, _: &SetUpLoomfox, window, cx| this.open_setup(0, window, cx)))
         .on_action(cx.listener(|this, _: &InstallCommand, _, cx| {
-            this.go_code(cx);
             this.open_agent_settings(cx);
             this.onboarding.settings_page = true;
         }))
@@ -982,5 +980,43 @@ mod update_notice_tests {
         let (title, text, link) = published_notice("0.1.3", &Published::Unknown("Could not resolve host".into()));
         assert_eq!((title.as_str(), link), ("Couldn't check for updates", None));
         assert!(!text.contains("up to date"), "{text}");
+    }
+}
+
+/// Settings opens over the mode you are in, and Back to app returns there: only the top bar
+/// switches between Companies and Code.
+#[cfg(test)]
+mod settings_mode_tests {
+    use crate::app_menu::OpenSettings;
+    use crate::shell::{CODE_MODE, COMPANIES_MODE, Shell};
+    use gpui::TestAppContext;
+
+    fn root() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("loomfox");
+        let company = root.join("globes/demo/companies/opn");
+        std::fs::create_dir_all(&company).unwrap();
+        std::fs::write(root.join("globes/demo/globe.toml"), "name = \"demo\"\n").unwrap();
+        std::fs::write(company.join("company.toml"), "name = \"Opensource\"\nprefix = \"OPN\"\n").unwrap();
+        (dir, root)
+    }
+
+    #[gpui::test]
+    fn settings_keeps_the_mode_it_was_opened_from(cx: &mut TestAppContext) {
+        let (_dir, root) = root();
+        cx.update(crate::tokens::theme::init);
+        let (shell, cx) = cx.add_window_view(move |window, cx| Shell::new(Some(root), "Menlo".into(), window, cx));
+        for mode in [COMPANIES_MODE, CODE_MODE] {
+            shell.update_in(cx, |shell, window, cx| shell.set_mode(mode, window, cx));
+            cx.run_until_parked();
+            // Cmd+, (and the menu's Settings…): Settings shows, the mode stays.
+            cx.dispatch_action(OpenSettings);
+            cx.run_until_parked();
+            assert_eq!(shell.read_with(cx, |shell, _| (shell.agent_settings.open, shell.mode)), (true, mode));
+            // Back to app: where you were.
+            shell.update_in(cx, |shell, _, cx| shell.close_settings(cx));
+            cx.run_until_parked();
+            assert_eq!(shell.read_with(cx, |shell, _| (shell.agent_settings.open, shell.mode)), (false, mode));
+        }
     }
 }

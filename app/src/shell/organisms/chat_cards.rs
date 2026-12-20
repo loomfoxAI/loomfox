@@ -358,25 +358,53 @@ impl Shell {
             },
             _ => {
                 let line = item.summary.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or(item.kind.as_str()).to_string();
-                let (open, approve_word) = if item.kind == Kind::Access { ("Details", "Allow") } else { ("Preview", "Approve") };
-                let preview = probed(
-                    format!("ch-approval-preview-{n}"),
-                    Button::new(("ch-approval-preview", n as usize), open)
-                        .variant(ButtonVariant::Outline)
-                        .size(ButtonSize::Sm)
-                        .rounded_full()
-                        .on_click(cx.listener(move |this, _, _, cx| this.go(Page::Approval(n), cx))),
-                );
-                let approve = asks.then(|| {
+                // The same buttons as its Needs you row: a command a card can't show whole is read
+                // on its page first (Allow here would only be refused), a git or macOS block is
+                // fixed there, and a plain command is allowed once.
+                let command = loomfox_core::approval::command::is_command(item);
+                let read_first = command && crate::shell::templates::companies::command_to_read(item);
+                let (open, approve_word): (SharedString, SharedString) = if command {
+                    ("Details".into(), t!("needs.allow_once").into_owned().into())
+                } else if crate::shell::pages::access_blockers::blocker_ask(item).is_some() {
+                    ("Details".into(), t!("needs.fix").into_owned().into())
+                } else if item.kind == Kind::Access {
+                    ("Details".into(), t!("ch.allow").into_owned().into())
+                } else {
+                    ("Preview".into(), "Approve".into())
+                };
+                let preview = (!(asks && read_first)).then(|| {
+                    probed(
+                        format!("ch-approval-preview-{n}"),
+                        Button::new(("ch-approval-preview", n as usize), open)
+                            .variant(ButtonVariant::Outline)
+                            .size(ButtonSize::Sm)
+                            .rounded_full()
+                            .on_click(cx.listener(move |this, _, _, cx| this.go(Page::Approval(n), cx))),
+                    )
+                });
+                let review = (asks && read_first).then(|| {
+                    probed(
+                        format!("ch-approval-review-{n}"),
+                        chalk_button(("ch-approval-review", n as usize), t!("needs.read_first").into_owned(), cx.listener(move |this, _, _, cx| {
+                            this.go(Page::Approval(n), cx);
+                            this.open_approval_detail(n, cx);
+                        })),
+                    )
+                });
+                let approve = (asks && !read_first).then(|| {
                     probed(
                         format!("ch-approval-approve-{n}"),
-                        chalk_button(("ch-approval-approve", n as usize), approve_word, cx.listener(move |this, _, _, cx| this.decide(n, Status::Approved, None, cx))),
+                        chalk_button(("ch-approval-approve", n as usize), approve_word, cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.decide(n, Status::Approved, None, cx);
+                        })),
                     )
                 });
                 self.card_frame(asks, theme)
                     .child(two_lines(item.title.clone(), line, theme))
                     .children(done.map(|(glyph, word)| glyph_badge(glyph, word, format!("ch-approval-{n}"), theme, cx)))
-                    .child(preview)
+                    .children(preview)
+                    .children(review)
                     .children(approve)
                     .into_any_element()
             },

