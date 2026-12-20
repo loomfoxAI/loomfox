@@ -29,6 +29,7 @@ use crate::shell::molecules::task_state::glyph_badge;
 use crate::shell::pages::approval_detail::{clock, step_task, worker_of};
 use crate::shell::pages::onboarding::probed;
 use crate::shell::templates::companies::{
+    PAGE_X,
     Need, NeedAction, NeedParts, Page, error_line, mail_about, mail_excerpt, mail_sender, probed_wide, quiet, run_need_title,
 };
 use crate::tokens::brand;
@@ -1100,7 +1101,7 @@ impl Shell {
         let header = div()
             .flex_none()
             .h(px(57.0))
-            .px(px(24.0))
+            .px(px(PAGE_X))
             .flex()
             .items_center()
             .gap(px(14.0))
@@ -1119,7 +1120,7 @@ impl Shell {
                 .flex_col()
                 .child(self.ny_chips(&all, theme, cx))
                 .child(if rows.is_empty() {
-                    div().px(px(24.0)).py(px(20.0)).child(quiet(&t!("needs.chip_none"), theme)).into_any_element()
+                    div().px(px(PAGE_X)).py(px(20.0)).child(quiet(&t!("needs.chip_none"), theme)).into_any_element()
                 } else {
                     self.ny_open(company, &needs, &rows, wide, now, theme, window, cx)
                 })
@@ -1139,7 +1140,7 @@ impl Shell {
             .flex()
             .flex_col()
             .child(header)
-            .when_some(self.co.error.clone(), |this, error| this.child(div().px(px(24.0)).pt_2().child(error_line(error, theme))))
+            .when_some(self.co.error.clone(), |this, error| this.child(div().px(px(PAGE_X)).pt_2().child(error_line(error, theme))))
             .children(self.other_globes_waiting(theme, cx))
             .child(body)
             .into_any_element()
@@ -1194,7 +1195,7 @@ impl Shell {
             "ny-chips",
             div()
                 .flex_none()
-                .px(px(24.0))
+                .px(px(PAGE_X))
                 .py(px(12.0))
                 .flex()
                 .items_center()
@@ -1227,7 +1228,7 @@ impl Shell {
             div()
                 .w_full()
                 .h(px(36.0))
-                .px(px(24.0))
+                .px(px(PAGE_X))
                 .flex()
                 .items_center()
                 .gap(px(8.0))
@@ -1346,7 +1347,7 @@ impl Shell {
                 .id(("ny-row", ix))
                 .relative()
                 .w_full()
-                .px(px(24.0))
+                .px(px(PAGE_X))
                 .pt(px(13.0))
                 .pb(px(12.0))
                 .flex()
@@ -1391,7 +1392,7 @@ impl Shell {
         };
         div()
             .flex_none()
-            .px(px(24.0))
+            .px(px(PAGE_X))
             .py(px(10.0))
             .flex()
             .items_center()
@@ -1811,7 +1812,7 @@ impl Shell {
             .flex()
             .items_center()
             .justify_center()
-            .px(px(24.0))
+            .px(px(PAGE_X))
             .child(
                 div()
                     .w(px(620.0))
@@ -1901,7 +1902,7 @@ impl Shell {
         let now = loomfox_core::time::now_secs();
         let past = history(company);
         if past.is_empty() {
-            return div().px(px(24.0)).py(px(24.0)).child(quiet(&t!("needs.nothing_decided"), theme)).into_any_element();
+            return div().px(px(PAGE_X)).py(px(24.0)).child(quiet(&t!("needs.nothing_decided"), theme)).into_any_element();
         }
         let rows: Vec<AnyElement> = past
             .into_iter()
@@ -1935,7 +1936,7 @@ impl Shell {
         crate::ui::scroll_area::ScrollArea::new("ny-history-scroll")
             .flex_1()
             .min_h_0()
-            .child(div().px(px(24.0)).py(px(20.0)).max_w(px(960.0)).child(crate::shell::templates::companies::card(rows, theme)))
+            .child(div().px(px(PAGE_X)).py(px(20.0)).max_w(px(960.0)).child(crate::shell::templates::companies::card(rows, theme)))
             .into_any_element()
     }
 }

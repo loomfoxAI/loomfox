@@ -285,7 +285,44 @@ pub(in crate::shell) enum Page {
     Activity,
 }
 
+/// How a Companies page meets the page inset ([`PAGE_X`]).
+// Read by the `page_inset` test; the match in `Page::frame` is the checklist a new page meets.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::shell) enum PageFrame {
+    /// Draws its content in [`page_body`] (through [`page_scroll`] or beside a [`page_bar`]).
+    Body,
+    /// A full-width board or list whose rows run under the header; each row and the header
+    /// pad by [`PAGE_X`] themselves.
+    Rows,
+    /// A conversation or detail layout with its own panes (chat, composer, side panel); each
+    /// pane pads its own text.
+    Panes,
+}
+
 impl Page {
+    /// How this page meets the page inset. No catch-all: a new page has to choose.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(in crate::shell) fn frame(&self) -> PageFrame {
+        match self {
+            Page::Home
+            | Page::Workers
+            | Page::Worker(_)
+            | Page::Org
+            | Page::Workflows
+            | Page::Spend
+            | Page::Skills
+            | Page::Skill(_)
+            | Page::Connectors
+            | Page::Storefront
+            | Page::Project(_)
+            | Page::Discovery
+            | Page::Activity => PageFrame::Body,
+            Page::Tasks | Page::Inbox | Page::Workflow => PageFrame::Rows,
+            Page::Task | Page::Channel(_) | Page::Notes | Page::Direct(_) | Page::Approval(_) | Page::Reply(_) => PageFrame::Panes,
+        }
+    }
+
     /// The page as saved for the next launch; None for one that has no place to come back to
     /// (an approval, a reply, a workflow being made, a task: those are kept by `Shell`).
     pub(in crate::shell) fn key(&self) -> Option<String> {
@@ -2369,9 +2406,37 @@ pub(in crate::shell) fn probed_wide(name: impl Into<String>, element: impl IntoE
     div().w_full().child(probed(name, div().w_full().flex_1().child(element))).into_any_element()
 }
 
-/// A page's scrolling body, padded.
+// The Companies page spacing scale (docs/DESIGN.md). Every page's header and body share one
+// left/right inset, so nothing a page draws touches the edge of the area it sits in.
+
+/// Left and right inset of every Companies page: its header bar and its body.
+pub(in crate::shell) const PAGE_X: f32 = 32.0;
+/// Space above a page body that has no header bar of its own.
+pub(in crate::shell) const PAGE_TOP: f32 = 24.0;
+/// Space under the last thing in a page body, so a card never ends on the window's edge.
+pub(in crate::shell) const PAGE_BOTTOM: f32 = 32.0;
+/// Space between cards (and between a page's groups) in a page body.
+pub(in crate::shell) const CARD_GAP: f32 = 16.0;
+/// Padding inside a side panel (the run panel, the org chart's bot panel).
+pub(in crate::shell) const PANEL_PAD: f32 = 20.0;
+/// Height of a page's header bar (title, counts, actions).
+pub(in crate::shell) const PAGE_BAR_H: f32 = 64.0;
+
+/// The one page body every Companies page draws its content in: [`PAGE_X`] left and right and
+/// [`PAGE_BOTTOM`] below (`top`: [`PAGE_TOP`] above too, for a page with no header bar). The
+/// tests find it as `page-body`.
+pub(in crate::shell) fn page_body(content: Div, top: bool) -> Div {
+    content.debug_selector(|| "page-body".into()).px(px(PAGE_X)).when(top, |this| this.pt(px(PAGE_TOP))).pb(px(PAGE_BOTTOM))
+}
+
+/// A page's header bar, inset as its body is: [`PAGE_BAR_H`] tall, [`PAGE_X`] left and right.
+pub(in crate::shell) fn page_bar() -> Div {
+    div().flex_none().h(px(PAGE_BAR_H)).px(px(PAGE_X)).flex().items_center().gap(px(12.0))
+}
+
+/// A page's scrolling body: [`page_body`] in a scroll area.
 pub(in crate::shell) fn page_scroll(id: &'static str, content: Div) -> AnyElement {
-    ScrollArea::new(id).flex_1().min_h_0().child(content.px_8().py_6()).into_any_element()
+    ScrollArea::new(id).flex_1().min_h_0().child(page_body(content, true)).into_any_element()
 }
 
 /// Who `fox` reports to, by name ("You" for GOD).
@@ -3254,5 +3319,80 @@ mod esc_stop_tests {
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();
         assert_eq!(stopped(&shell, cx), [file]);
+    }
+}
+
+#[cfg(test)]
+mod page_inset {
+    use super::*;
+    use gpui::TestAppContext;
+
+    /// A company with two bots, a project and a workflow with one run.
+    fn root() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("loomfox");
+        let company = root.join("globes/demo/companies/kitsune");
+        std::fs::create_dir_all(company.join("projects/booking")).unwrap();
+        std::fs::write(company.join("projects/booking/project.toml"), "name = \"Booking\"\nkind = \"folder\"\n").unwrap();
+        std::fs::write(root.join("globes/demo/globe.toml"), "name = \"demo\"\n").unwrap();
+        std::fs::write(company.join("company.toml"), "name = \"Kitsune Studio\"\n").unwrap();
+        for (id, name) in [("mira", "Mira"), ("reed", "Reed")] {
+            std::fs::create_dir_all(company.join(format!("foxes/{id}/memories"))).unwrap();
+            std::fs::write(company.join(format!("foxes/{id}/fox.toml")), format!("name = \"{name}\"\nrole = \"\"\nreports_to = \"GOD\"\nmodel = \"\"\n")).unwrap();
+        }
+        std::fs::create_dir_all(company.join("workflows/weekly/runs")).unwrap();
+        std::fs::write(
+            company.join("workflows/weekly/workflow.toml"),
+            "name = \"Weekly review\"\nbudget_per_run = 5.0\n\n[when]\nkind = \"manual\"\n\n[[step]]\ntitle = \"Sum up\"\nwho = { kind = \"worker\", id = \"mira\" }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            company.join("workflows/weekly/runs/r20261219-0900.toml"),
+            "started = \"2026-12-19T09:00:00Z\"\nended = \"2026-12-19T09:12:00Z\"\nstatus = \"done\"\nstep = 1\nbudget = 5.0\n",
+        )
+        .unwrap();
+        (dir, root)
+    }
+
+    /// Every page that draws in the page body does: content sits PAGE_X in from the area's
+    /// left edge (Workflows' table and the org chart included, which used to run edge to edge).
+    #[gpui::test]
+    fn body_pages_draw_inside_the_page_inset(cx: &mut TestAppContext) {
+        let (_dir, root) = root();
+        cx.update(crate::tokens::theme::init);
+        let (shell, cx) = cx.add_window_view(move |window, cx| Shell::new(Some(root), "Menlo".into(), window, cx));
+        shell.update_in(cx, |shell, window, cx| shell.set_mode(crate::shell::COMPANIES_MODE, window, cx));
+        cx.run_until_parked();
+        let pages = [
+            Page::Home,
+            Page::Workers,
+            Page::Worker("mira".into()),
+            Page::Org,
+            Page::Workflows,
+            Page::Spend,
+            Page::Skills,
+            Page::Connectors,
+            Page::Storefront,
+            Page::Project("booking".into()),
+            Page::Activity,
+        ];
+        for page in pages {
+            assert_eq!(page.frame(), PageFrame::Body, "{page:?}");
+            shell.update_in(cx, |shell, _, cx| shell.go(page.clone(), cx));
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("page-body").is_some(), "{page:?} draws in the page body");
+            if page == Page::Org {
+                let body = cx.debug_bounds("page-body").unwrap();
+                let chart = cx.debug_bounds("org-chart").expect("the chart");
+                assert_eq!(chart.left() - body.left(), px(PAGE_X), "the chart is inset");
+                assert_eq!(body.right() - chart.right(), px(PAGE_X), "on both sides");
+            }
+            if page == Page::Workflows {
+                let body = cx.debug_bounds("page-body").unwrap();
+                let row = cx.debug_bounds("wf-srow-0").expect("a workflow row");
+                assert!(row.left() - body.left() >= px(PAGE_X), "the table is inset: {row:?} in {body:?}");
+                assert!(body.right() - row.right() >= px(PAGE_X), "on both sides");
+            }
+        }
     }
 }

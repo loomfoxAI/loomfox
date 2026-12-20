@@ -83,6 +83,26 @@ The `LOOMFOX_SCREENSHOT_*` variables in DEVELOPING.md open menus, click and sele
 - When behavior changes, update DEVELOPING.md in the same pull request, including "Stubbed and
   known gaps".
 
+### Spacing (Companies pages)
+
+The constants live in `app/src/shell/templates/companies.rs`. Use them, not new numbers.
+
+| Constant | Value | What it sets |
+|---|---|---|
+| `PAGE_X` | 32 | Left and right inset of every page: its header bar and its body |
+| `PAGE_TOP` | 24 | Space above a page body that has no header bar |
+| `PAGE_BOTTOM` | 32 | Space under the last card on a page |
+| `CARD_GAP` | 16 | Space between cards and between a page's groups |
+| `PANEL_PAD` | 20 | Padding inside a side panel (run panel, org chart's bot panel) |
+| `PAGE_BAR_H` | 64 | Height of a page's header bar |
+
+- Draw a page's content in `page_body` (or `page_scroll`, which wraps it), and its header in
+  `page_bar`. Then the header and the body share one inset.
+- Every `Page` says how it meets the inset in `Page::frame()`, which has no catch-all, so a new
+  page has to choose. `Body` pages are checked by the `page_inset` test. `Rows` pages (full-width
+  boards and lists) pad each row by `PAGE_X`. `Panes` pages (chats, the task page) pad each pane.
+- Text and cards never touch the edge of the area or panel they sit in.
+
 ### Words
 
 - In UI text and docs, an AI agent is a **worker**. Code and file names often say `fox` for the

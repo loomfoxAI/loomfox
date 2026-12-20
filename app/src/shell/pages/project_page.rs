@@ -16,6 +16,7 @@ use crate::shell::pages::onboarding::{chalk_button, probed};
 use crate::shell::pages::task_page::quick_replies;
 use crate::shell::pages::settings_page::SettingsSection;
 use crate::shell::templates::companies::{
+    PAGE_X,
     Need, NeedAction, NeedParts, Page, dollars, elapsed, mark_label, month_name, page_scroll, plural, quiet, status_label, worker_state,
 };
 use crate::shell::Shell;
@@ -304,7 +305,7 @@ impl Shell {
             .flex()
             .flex_col()
             .child(header)
-            .child(div().flex_none().px_4().border_b_1().border_color(theme.border).child(probed("project-tabs", tabs)))
+            .child(div().flex_none().px(px(PAGE_X)).border_b_1().border_color(theme.border).child(probed("project-tabs", tabs)))
             .child(page_scroll(
                 "project-scroll",
                 div().flex().flex_wrap().items_start().gap_5().child(div().flex_1().min_w(px(MAIN_MIN_W)).flex().flex_col().gap_4().children(main)).child(
@@ -355,7 +356,7 @@ impl Shell {
             .flex_wrap()
             .items_center()
             .gap_3()
-            .px_6()
+            .px(px(PAGE_X))
             .py_3()
             .border_b_1()
             .border_color(theme.border)
