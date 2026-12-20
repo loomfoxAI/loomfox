@@ -13,7 +13,7 @@ use gpui::{
     Window, div, prelude::*, px,
 };
 use loomfox_core::Level;
-use loomfox_core::skill_library::{self, Copied, Found, LibrarySkill, SkillFile, Source, Update};
+use loomfox_core::skill_library::{self, Found, LibrarySkill, SkillFile, Source, Update};
 use loomfox_core::skills;
 
 use crate::data::{CompanyView, FoxView};
@@ -64,7 +64,8 @@ impl SourceFilter {
             SourceFilter::All => true,
             SourceFilter::SkillsSh => matches!(source, Source::SkillsSh { .. }),
             SourceFilter::Git => matches!(source, Source::Git { .. }),
-            SourceFilter::Local => matches!(source, Source::Local),
+            // A skill in an agent's folder is local too: nothing says where it came from.
+            SourceFilter::Local => matches!(source, Source::Local | Source::Agent { .. }),
         }
     }
 }
@@ -137,7 +138,7 @@ impl SkillsUi {
         Self {
             search: cx.new(|cx| {
                 TextInput::new(cx)
-                    .placeholder("Search skills by name or what they do")
+                    .placeholder("Search skills")
                     .bare()
             }),
             source: SourceFilter::All,
@@ -203,7 +204,7 @@ fn source_icon(source: &Source) -> &'static [u8] {
     match source {
         Source::SkillsSh { .. } => BOX,
         Source::Git { .. } => GITHUB,
-        Source::Local => FOLDER,
+        Source::Agent { .. } | Source::Local => FOLDER,
     }
 }
 
@@ -314,11 +315,10 @@ fn version_text(skill: &LibrarySkill) -> String {
 /// The second line of the Source column: the source's key, or the folder within the level.
 fn source_detail(skill: &LibrarySkill) -> String {
     if let Some(key) = skill.key() {
-        return match skill.copied {
-            Some(Copied::Same) => format!("{key} · copy"),
-            Some(Copied::Differs) => format!("{key} · changed copy"),
-            None => key,
-        };
+        return if skill.copy_of.is_some() { format!("{key} · copy") } else { key };
+    }
+    if let Source::Agent { .. } = skill.source {
+        return "its skills folder".into();
     }
     if matches!(skill.source, Source::Git { .. }) {
         return "no remote".into();
@@ -331,7 +331,21 @@ fn source_detail(skill: &LibrarySkill) -> String {
     match skill.level {
         Some(Level::Globe) => format!("globe/skills/{file}"),
         Some(_) => format!("skills/{file}"),
-        None => "your skills library".into(),
+        None => "on this computer".into(),
+    }
+}
+
+/// Whether Loomfox checks and updates a skill itself (see [`skill_library::updates_here`]).
+fn updatable(skill: &LibrarySkill) -> bool {
+    skill_library::updates_here(skill)
+}
+
+/// What the Source card says when Loomfox doesn't check a skill.
+fn no_check_note(skill: &LibrarySkill) -> &'static str {
+    if matches!(skill.source, Source::Git { .. }) {
+        "It comes from a git checkout. Update it with git pull in its folder, or the checkout's own tool."
+    } else {
+        "A local skill has nowhere to update from."
     }
 }
 
@@ -341,7 +355,7 @@ fn subtitle(company: &str, of_company: usize, of_globe: usize, of_library: usize
         format!("What your bots know how to do. {of_company} from {company}, {of_globe} from your globe.");
     if of_library > 0 {
         line.push_str(&format!(
-            " {} in your skills library that no bot has yet.",
+            " {} on this computer that no bot has yet.",
             if of_library == 1 { "1 more is".to_string() } else { format!("{of_library} more are") }
         ));
     }
@@ -371,7 +385,7 @@ impl EmptyAction {
     fn label(self) -> &'static str {
         match self {
             EmptyAction::AddSkill => "Add skill",
-            EmptyAction::ShowLibrary => "Show your library",
+            EmptyAction::ShowLibrary => "Show the library",
             EmptyAction::ShowAllSources => "Show every source",
             EmptyAction::ClearSearch => "Clear the search",
         }
@@ -400,7 +414,7 @@ fn empty_state(
         let library = || if in_library > 0 { vec![ShowLibrary, AddSkill] } else { vec![AddSkill] };
         return match level {
             LevelFilter::Globe => (
-                "Your globe has no skills yet. A globe skill reaches the bots of every company: open one from your library and give it to the globe.".into(),
+                "Your globe has no skills yet. A globe skill reaches the bots of every company: open one from the library and give it to the globe.".into(),
                 library(),
             ),
             LevelFilter::Company => (
@@ -408,7 +422,7 @@ fn empty_state(
                 library(),
             ),
             _ => (
-                "Your skills library is empty. Skills you add from skills.sh are installed there, for every agent.".into(),
+                "No other skills on this computer. Skills you add from skills.sh are installed for every agent, and show up here.".into(),
                 vec![AddSkill],
             ),
         };
@@ -418,7 +432,7 @@ fn empty_state(
     }
     let where_ = match level {
         LevelFilter::All => String::new(),
-        LevelFilter::Library => " in your library".into(),
+        LevelFilter::Library => " in the library".into(),
         LevelFilter::Company => format!(" in {company}"),
         LevelFilter::Globe => " on your globe".into(),
     };
@@ -789,7 +803,7 @@ impl Shell {
         };
         let level = self.skl.level;
         let skills: Vec<LibrarySkill> = listed(company)
-            .filter(|skill| skill.source != Source::Local && level.admits(skill.level))
+            .filter(|skill| updatable(skill) && level.admits(skill.level))
             .cloned()
             .collect();
         self.check_skills(skills, cx);
@@ -1340,7 +1354,10 @@ impl Shell {
         let search = probed(
             "skills-search",
             div()
-                .w(px(340.0))
+                // Gives way first, so the chips and the level switch stay inside the page.
+                .flex_1()
+                .min_w(px(180.0))
+                .max_w(px(340.0))
                 .h(px(36.0))
                 .flex()
                 .items_center()
@@ -1362,12 +1379,13 @@ impl Shell {
         );
         let toolbar = div()
             .flex()
+            // On a narrow window the level switch moves to its own line instead of past the edge.
+            .flex_wrap()
             .items_center()
             .gap_3()
             .child(search)
-            .child(source_seg)
-            .child(div().flex_1())
-            .child(level_seg);
+            .child(div().flex_none().child(source_seg))
+            .child(div().flex_none().ml_auto().child(level_seg));
 
         let mut rows: Vec<AnyElement> = vec![self.library_head()];
         if shown.is_empty() {
@@ -1582,7 +1600,7 @@ impl Shell {
             .child(level_label(skill.level));
         let tip = match skill.level {
             Some(Level::Globe) => Some("Set on your globe. Every company gets it."),
-            None => Some("In your skills library. No bot has it until the company or the globe takes it."),
+            None => Some("On this computer, in an agent's skills folder. No bot has it until the company or the globe takes it."),
             _ => None,
         };
         let level: AnyElement = match tip {
@@ -1976,7 +1994,7 @@ impl Shell {
                         }))
                     }),
             ));
-        } else if skill.source != Source::Local {
+        } else if updatable(skill) {
             actions.push(probed(
                 "skill-check",
                 ghost(
@@ -2086,11 +2104,13 @@ impl Shell {
             })
             .collect();
         let file_note = if skill.level.is_none() {
-            "The skills library's copy. Adding it to a level links here, so an update reaches every bot that has it."
+            "This computer's copy. Adding it to a level links here, so an update reaches every bot that has it."
         } else if skill.linked {
             "Bots get this folder through a link, so an update reaches all of them at once."
-        } else if skill.copied.is_some() {
-            "A copy of a library skill: updating installs it again and copies it over this one."
+        } else if skill.copy_of.is_some() && updatable(skill) {
+            "A copy of a skill on this computer, with the same files: updating updates that one, then copies it over this one, unless this copy was changed."
+        } else if skill.copy_of.is_some() {
+            "A copy of a skill on this computer, with the same files. It stays as it is when that one changes."
         } else {
             "The company's own copy: every bot reads it from this folder."
         };
@@ -2360,6 +2380,12 @@ impl Shell {
             "Folder",
             mono_text(short_path(&skill.entry), MUTED).text_size(px(12.0)).line_height(px(18.0)),
         ));
+        if let Some(original) = &skill.copy_of {
+            facts = facts.child(fact(
+                "Copy of",
+                mono_text(short_path(original), MUTED).text_size(px(12.0)).line_height(px(18.0)),
+            ));
+        }
         if skill.linked {
             facts = facts.child(fact(
                 "Links to",
@@ -2426,10 +2452,10 @@ impl Shell {
                     .text_size(px(13.0))
                     .text_color(hex(DANGER))
                     .child(format!("Couldn't check: {error}")),
-                (None, None) if skill.source == Source::Local => status
+                (None, None) if !updatable(skill) => status
                     .text_size(px(13.0))
                     .text_color(hex(MUTED))
-                    .child("A local skill has nowhere to update from."),
+                    .child(no_check_note(skill)),
                 (None | Some(Ok(Some(_))), None) => status
                     .text_size(px(13.0))
                     .text_color(hex(MUTED))
@@ -2677,7 +2703,7 @@ impl Shell {
                         .child(div().flex_1().min_w_0().child(form.url.clone())),
                 )
                 .child(div().text_size(px(12.0)).text_color(hex(DIM)).child(
-                    "A repository with SKILL.md at its top. Loomfox clones it into the company's skills, so Check for updates can fetch it.",
+                    "A repository with SKILL.md at its top. Loomfox clones it into the company's skills; update it later with git pull in its folder.",
                 ))
                 .into_any_element(),
             _ => div()
@@ -3350,8 +3376,9 @@ mod tests {
             skill_md: PathBuf::new(),
             linked: false,
             source: Source::Local,
-            copied: None,
-            installed: None,
+            copy_of: None,
+            checkout: None,
+            root: None,
             commit: None,
             edited: None,
         };
@@ -3372,8 +3399,9 @@ mod tests {
             skill_md: PathBuf::new(),
             linked: false,
             source,
-            copied: None,
-            installed: None,
+            copy_of: None,
+            checkout: None,
+            root: None,
             commit: None,
             edited: None,
         }
@@ -3430,7 +3458,7 @@ mod tests {
     fn the_subtitle_counts_the_library() {
         assert_eq!(
             subtitle("test_company", 22, 0, 130),
-            "What your bots know how to do. 22 from test_company, 0 from your globe. 130 more are in your skills library that no bot has yet."
+            "What your bots know how to do. 22 from test_company, 0 from your globe. 130 more are on this computer that no bot has yet."
         );
         assert_eq!(subtitle("c", 1, 2, 0), "What your bots know how to do. 1 from c, 2 from your globe.");
     }
@@ -3438,10 +3466,12 @@ mod tests {
     #[test]
     fn a_copy_shows_its_source_and_whether_it_changed() {
         let mut copy = skill("frontend-design", Some(Level::Company), skills_sh());
-        copy.copied = Some(Copied::Same);
+        assert_eq!(source_detail(&copy), "anthropics/skills@frontend-design");
+        copy.copy_of = Some(PathBuf::from("/home/ren/.agents/skills/frontend-design"));
         assert_eq!(source_detail(&copy), "anthropics/skills@frontend-design · copy");
-        copy.copied = Some(Copied::Differs);
-        assert_eq!(source_detail(&copy), "anthropics/skills@frontend-design · changed copy");
-        assert_eq!(source_detail(&skill("notes", None, Source::Local)), "your skills library");
+        assert_eq!(source_detail(&skill("notes", None, Source::Local)), "on this computer");
+        let claude = skill("notes", None, Source::Agent { agent: "Claude Code" });
+        assert_eq!((claude.source.label(), source_detail(&claude).as_str()), ("Claude Code", "its skills folder"));
+        assert!(SourceFilter::Local.admits(&claude.source) && !updatable(&claude));
     }
 }

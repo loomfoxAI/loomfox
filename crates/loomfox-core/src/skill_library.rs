@@ -3,18 +3,26 @@
 //!
 //! Where a skill came from is read from what is on disk, nothing is recorded of Loomfox's own:
 //!
-//! - **skills.sh**: the level's entry links into the library (`~/.agents/skills/{name}`), whose
-//!   lock (`~/.agents/.skill-lock.json`) names the repository and the folder in it. Checking
-//!   clones the repository's tip (shallow, no checkout) and compares that folder's files with the
-//!   installed ones by git blob id. Updating runs `npx skills add` again for that one skill.
-//! - **Git** (GitHub or another host): the skill's folder is the top of a git checkout. Checking
-//!   fetches `origin` and counts the commits its branch is behind. Updating fast-forwards it.
-//!   A plain folder (not a link) whose name is in the lock is a copy of that skill: it shows the
-//!   same source, and whether it still matches what was installed (the lock's `skillFolderHash`,
-//!   a git tree id, see [`tree_hash`]). Updating a copy installs it again, then copies it over.
+//! - **skills.sh**: the skill is in the skills.sh store (`~/.agents/skills/{name}`), whose lock
+//!   (`~/.agents/.skill-lock.json`) names the repository and the folder in it. Checking clones the
+//!   repository's tip (shallow, no checkout) and compares that folder's files with the installed
+//!   ones by git blob id. Updating runs `npx skills add` again for that one skill.
+//! - **Git** (GitHub or another host): the skill's folder is in a git checkout, or its `SKILL.md`
+//!   links into one (gstack installs each skill as a folder of links into its checkout). Loomfox
+//!   shows where it came from and never fetches or merges: it is updated with `git pull` in its
+//!   folder, or the checkout's own tool (gstack's upgrade, ...).
+//! - **An agent's folder**: a skill in an agent's global skills folder (Claude Code's, Cursor's,
+//!   ... see [`crate::skill_folders`]) that is neither. There is nothing to check.
 //! - **Local**: anything else (written here, or copied from a folder). There is nothing to check.
 //!
-//! The library's own skills that no level has are listed too, with no level: no bot gets them
+//! A level's plain folder is a **copy** of a skill on this computer only when its files are the
+//! same ([`crate::skill_folders::content_hash`], or the lock's `skillFolderHash`): a shared name
+//! alone proves nothing. Hashing and copying follow a link only while it stays inside the skill's
+//! folder (or the checkout it comes from), within a budget (see [`crate::skill_folders`]). A copy
+//! shows that skill's source. Updating a copy of a skills.sh skill installs it again, then copies
+//! it over, only while the copy is still unchanged.
+//!
+//! The skills on this computer that no level has are listed too, with no level: no bot gets them
 //! until a level takes them.
 //!
 //! The version is `version:` in `SKILL.md`'s front matter, at the top or under `metadata:`.
@@ -23,12 +31,13 @@
 //! skill's name is in its `fox.toml` `skills_off = [...]`. A worker's own skill of that name is
 //! never turned off.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use crate::git::{self, Hooks};
 use crate::platform::RealPath;
 use crate::resolve::Level;
+use crate::skill_folders;
 use crate::skills::{self, Mode, level_skills, read_lock, store};
 
 /// The `fox.toml` key listing the company and globe skills a worker doesn't get.
@@ -50,6 +59,10 @@ pub enum Source {
     Git {
         url: Option<String>,
     },
+    /// Found in an agent's global skills folder, from nowhere Loomfox can tell.
+    Agent {
+        agent: &'static str,
+    },
     Local,
 }
 
@@ -59,18 +72,10 @@ impl Source {
             Source::SkillsSh { .. } => "skills.sh",
             Source::Git { url: Some(url) } if url.contains("github.com") => "GitHub",
             Source::Git { .. } => "Git",
+            Source::Agent { agent } => agent,
             Source::Local => "Local",
         }
     }
-}
-
-/// How a level's copy of a library skill compares with what was installed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Copied {
-    /// The same files as installed.
-    Same,
-    /// Changed here, or copied from another version.
-    Differs,
 }
 
 /// One skill of a company's library.
@@ -79,9 +84,8 @@ pub struct LibrarySkill {
     pub name: String,
     pub description: Option<String>,
     pub version: Option<String>,
-    /// [`Level::Company`] or [`Level::Globe`].
     /// The level that has it: [`Level::Company`] or [`Level::Globe`]. None for a skill only in
-    /// the skills.sh library, which no bot gets.
+    /// a skills folder on this computer, which no bot gets.
     pub level: Option<Level>,
     /// The entry in the level's `skills/` (in the library's for a library skill).
     pub entry: PathBuf,
@@ -92,11 +96,15 @@ pub struct LibrarySkill {
     /// The entry is a link.
     pub linked: bool,
     pub source: Source,
-    /// For a level's own folder copied from a library skill: whether it still matches it.
-    pub copied: Option<Copied>,
-    /// For such a copy, the library's own copy (`~/.agents/skills/{name}`), when it is there:
-    /// what checking compares with the repository, so a changed copy isn't taken for an update.
-    pub installed: Option<PathBuf>,
+    /// For a level's own folder that has the same files as a skill on this computer: that
+    /// skill's folder. Checking and updating go through it.
+    pub copy_of: Option<PathBuf>,
+    /// For a git skill, its folder in the checkout (a folder of links points into one).
+    pub checkout: Option<PathBuf>,
+    /// The checkout a folder of links may lead into when it is hashed or copied: only a checkout
+    /// that sits right in an agent's skills folder (as `~/.claude/skills/gstack` does). Else links
+    /// are followed only inside the skill's own folder.
+    pub root: Option<PathBuf>,
     /// A git checkout's short HEAD.
     pub commit: Option<String>,
     /// The newest change to its files, in seconds since 1970 (local skills only).
@@ -109,7 +117,7 @@ impl LibrarySkill {
         match &self.source {
             Source::SkillsSh { source, .. } => Some(format!("{source}@{}", self.name)),
             Source::Git { url } => url.as_deref().map(short_url),
-            Source::Local => None,
+            Source::Agent { .. } | Source::Local => None,
         }
     }
 }
@@ -127,125 +135,235 @@ pub fn short_url(url: &str) -> String {
         .unwrap_or(url)
 }
 
-/// The company's skills, then the globe's that the company doesn't shadow, then the skills.sh
-/// library's that neither has, each by name. Broken links are left out. `home` holds the
-/// skills.sh library (see [`skills::home`]).
+/// A skill found in a skills folder on this computer, with where it came from.
+#[derive(Clone)]
+struct OnDisk {
+    skill: skills::LevelSkill,
+    version: Option<String>,
+    folder: PathBuf,
+    source: Source,
+    checkout: Option<PathBuf>,
+    /// The lock's tree id for a skills.sh skill.
+    folder_hash: Option<String>,
+    /// Its checkout's short HEAD.
+    commit: Option<String>,
+    /// See [`LibrarySkill::root`].
+    root: Option<PathBuf>,
+}
+
+/// The company's skills, then the globe's that the company doesn't shadow, then the skills in
+/// every skills folder on this computer that neither has (see [`crate::skill_folders`]), each by
+/// name. Broken links are left out. `home` is where those folders are (see [`skills::home`]).
 pub fn library(company: &Path, globe: &Path, home: Option<&Path>) -> Vec<LibrarySkill> {
-    let lock = home.map(read_lock).unwrap_or_default();
-    let store_dir = home.map(|home| store(home).join("skills"));
-    let store = store_dir.as_deref().and_then(|dir| dir.real_path().ok());
+    let found = home.map(on_this_computer).unwrap_or_default();
     let mut out: Vec<LibrarySkill> = Vec::new();
-    let levels = [
-        (Some(Level::Company), company.to_path_buf()),
-        (Some(Level::Globe), globe.to_path_buf()),
-    ];
-    let library_level = home.map(|home| (None, skills::store(home)));
-    for (level, dir) in levels.into_iter().chain(library_level) {
-        let listed = if level.is_none() {
-            store_skills(&dir)
-        } else {
-            level_skills(&dir)
-                .into_iter()
-                .map(|skill| {
-                    let version = version(&skill.path);
-                    (skill, version)
-                })
-                .collect()
-        };
-        for (skill, skill_version) in listed {
+    for (level, dir) in [(Level::Company, company), (Level::Globe, globe)] {
+        for skill in level_skills(dir) {
             if skill.broken || out.iter().any(|known| known.name == skill.name) {
                 continue;
             }
-            let folder = skill
-                .entry
-                .real_path()
-                .unwrap_or_else(|_| skill.entry.clone());
-            let in_store = store
-                .as_deref()
-                .is_some_and(|store| folder.parent() == Some(store));
-            let folder_name = folder
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let locked = lock
-                .skills
-                .get(&folder_name)
-                .filter(|entry| entry.source_type != "local");
-            let is_checkout =
-                || folder.is_dir() && git::locate(&folder).is_some_and(|(top, _)| top == folder);
-            let (source, copied, installed) = match locked {
-                Some(entry) if in_store => (skills_sh(entry), None, None),
-                _ if is_checkout() => (
-                    Source::Git {
-                        url: origin(&folder),
-                    },
-                    None,
-                    None,
-                ),
-                Some(entry) if folder.is_dir() => {
-                    let installed = store_dir
-                        .as_deref()
-                        .map(|dir| dir.join(&folder_name))
-                        .filter(|dir| dir.is_dir());
-                    let copied = copy_state(&folder, entry, installed.as_deref());
-                    (skills_sh(entry), Some(copied), installed)
-                }
-                _ => (Source::Local, None, None),
-            };
-            let commit = matches!(source, Source::Git { .. })
-                .then(|| git::head_short(&folder))
-                .flatten();
-            let edited = (source == Source::Local)
-                .then(|| newest_change(&folder))
-                .flatten();
-            out.push(LibrarySkill {
-                version: skill_version,
-                name: skill.name,
-                description: skill.description,
-                level,
-                linked: skill.link.is_some(),
-                entry: skill.entry,
-                skill_md: skill.path,
-                folder,
-                source,
-                copied,
-                installed,
-                commit,
-                edited,
-            });
+            let folder = skill.entry.real_path().unwrap_or_else(|_| skill.entry.clone());
+            let linked = skill.link.is_some();
+            let (mut source, mut checkout, mut copy_of, mut commit, mut root) = (Source::Local, None, None, None, None);
+            if let Some(known) = found.iter().find(|known| known.folder == folder) {
+                // A link to a skill on this computer.
+                (source, checkout, commit) = (known.source.clone(), known.checkout.clone(), known.commit.clone());
+                root = known.root.clone();
+            } else if folder.is_dir() && git::locate(&folder).is_some_and(|(top, _)| top == folder) {
+                commit = git::head_short(&folder);
+                (source, checkout) = (Source::Git { url: origin(&folder) }, Some(folder.clone()));
+            } else if !linked && folder.is_dir()
+                && let Some(original) = original_of(&folder, &skill.name, &found)
+            {
+                source = original.source.clone();
+                checkout = original.checkout.clone();
+                commit = original.commit.clone();
+                copy_of = Some(original.folder.clone());
+            }
+            let mut shown = entry(skill, Some(level), folder, source, checkout, copy_of, commit, None);
+            shown.root = root;
+            out.push(shown);
+        }
+    }
+    for known in found {
+        if out.iter().any(|shown| shown.name == known.skill.name) {
+            continue;
+        }
+        let OnDisk { skill, version, folder, source, checkout, commit, root, .. } = known;
+        let mut shown = entry(skill, None, folder, source, checkout, None, commit, Some(version));
+        shown.root = root;
+        out.push(shown);
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn entry(
+    skill: skills::LevelSkill,
+    level: Option<Level>,
+    folder: PathBuf,
+    source: Source,
+    checkout: Option<PathBuf>,
+    copy_of: Option<PathBuf>,
+    commit: Option<String>,
+    version_read: Option<Option<String>>,
+) -> LibrarySkill {
+    let edited = (source == Source::Local).then(|| newest_change(&folder)).flatten();
+    LibrarySkill {
+        version: version_read.unwrap_or_else(|| version(&skill.path)),
+        name: skill.name,
+        description: skill.description,
+        level,
+        linked: skill.link.is_some(),
+        entry: skill.entry,
+        skill_md: skill.path,
+        folder,
+        source,
+        copy_of,
+        checkout,
+        root: None,
+        commit,
+        edited,
+    }
+}
+
+/// The skill on this computer named `name` whose files `folder` has: a copy of it.
+fn original_of<'a>(folder: &Path, name: &str, found: &'a [OnDisk]) -> Option<&'a OnDisk> {
+    let candidates: Vec<&OnDisk> = found.iter().filter(|known| known.skill.name == name).collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    // A company's own folder: links are followed only inside it.
+    let mine = skill_folders::content_hash(folder, None)?;
+    let tree = std::cell::OnceCell::new();
+    candidates.into_iter().find(|known| {
+        known.folder.is_dir()
+            && skill_folders::content_hash(&known.folder, known.root.as_deref()).as_deref() == Some(mine.as_str())
+            || known.folder_hash.as_ref().is_some_and(|hash| tree.get_or_init(|| tree_hash(folder)).as_ref() == Some(hash))
+    })
+}
+
+/// Every skill in the skills folders under `home`, each real folder once (the store's first,
+/// then Claude Code's, ...).
+fn on_this_computer(home: &Path) -> Vec<OnDisk> {
+    let lock_file = store(home).join(".skill-lock.json");
+    let lock_at = std::fs::metadata(&lock_file).and_then(|meta| meta.modified()).ok();
+    let mut lock = None;
+    let mut out: Vec<OnDisk> = Vec::new();
+    for folder in skill_folders::agent_folders(home) {
+        let is_store = folder.agent == skill_folders::SHARED;
+        let listing = scan(&folder, lock_at, || {
+            if is_store { lock.get_or_insert_with(|| read_lock(home)).clone() } else { skills::Lock::default() }
+        });
+        for known in listing {
+            if !out.iter().any(|seen| seen.folder == known.folder) {
+                out.push(known);
+            }
         }
     }
     out
 }
 
-/// The skills.sh store's skills with their versions. The app reads the library every few seconds
-/// and the store can hold hundreds of skills, so the listing is kept until the store's folder or
-/// its lock changes (an install or an update touches one of them).
-fn store_skills(store: &Path) -> Vec<(skills::LevelSkill, Option<String>)> {
-    type Listing = (PathBuf, Option<std::time::SystemTime>, Option<std::time::SystemTime>, Vec<(skills::LevelSkill, Option<String>)>);
-    static CACHE: std::sync::Mutex<Option<Listing>> = std::sync::Mutex::new(None);
-    let modified = |path: &Path| std::fs::metadata(path).and_then(|meta| meta.modified()).ok();
-    let (folder, lock) = (modified(&store.join("skills")), modified(&store.join(".skill-lock.json")));
-    if let Ok(cache) = CACHE.lock()
-        && let Some((path, at, lock_at, listing)) = cache.as_ref()
-        && path == store
-        && *at == folder
-        && *lock_at == lock
-        && folder.is_some()
+/// The skills in one skills folder. The app reads the library every few seconds and a folder
+/// can hold hundreds of skills, so a folder's listing is kept until it or the lock changes, or
+/// [`forget`] is called.
+fn scan(
+    folder: &skill_folders::AgentFolder,
+    lock_at: Option<std::time::SystemTime>,
+    lock: impl FnOnce() -> skills::Lock,
+) -> Vec<OnDisk> {
+    type Key = (PathBuf, Option<std::time::SystemTime>, Option<std::time::SystemTime>);
+    let at = std::fs::metadata(&folder.dir).and_then(|meta| meta.modified()).ok();
+    if at.is_none() {
+        return Vec::new();
+    }
+    let key: Key = (folder.dir.clone(), at, lock_at);
+    if let Ok(cache) = SCANS.lock()
+        && let Some(listing) = cache.as_ref().and_then(|cache| cache.get(&key))
     {
         return listing.clone();
     }
-    let listing: Vec<_> = level_skills(store)
+    let lock = lock();
+    // A checkout's remote and HEAD, asked once for all the skills in it.
+    let mut checkouts: HashMap<PathBuf, (Option<String>, Option<String>)> = HashMap::new();
+    let Some(level) = folder.dir.parent() else { return Vec::new() };
+    if folder.dir.file_name().is_none_or(|name| name != "skills") {
+        return Vec::new();
+    }
+    let listing: Vec<OnDisk> = level_skills(level)
         .into_iter()
+        .filter(|skill| !skill.broken)
         .map(|skill| {
+            let real = skill.entry.real_path().unwrap_or_else(|_| skill.entry.clone());
+            let name = real.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+            let locked = lock.skills.get(&name).filter(|entry| entry.source_type != "local");
+            let in_dir = real.parent() == folder.dir.real_path().ok().as_deref();
+            let (source, checkout, folder_hash, commit, root) = match locked {
+                Some(entry) if in_dir => (
+                    skills_sh(entry),
+                    None,
+                    Some(entry.skill_folder_hash.clone()).filter(|hash| !hash.is_empty()),
+                    None,
+                    None,
+                ),
+                _ => match checkout_of(&real, &skill.path, &folder.dir) {
+                    Some((dir, top)) => {
+                        let (url, head) = checkouts
+                            .entry(top.clone())
+                            .or_insert_with_key(|top| (origin(top), git::head_short(top)))
+                            .clone();
+                        // Its links may lead into the checkout only when that sits right in
+                        // this agent folder: the skill's own link can't choose what is trusted.
+                        let real_dir = folder.dir.real_path().ok();
+                        let root = top.real_path().ok().filter(|top| real_dir.is_some() && top.parent() == real_dir.as_deref());
+                        (Source::Git { url }, Some(dir), None, head, root)
+                    }
+                    None => (Source::Agent { agent: folder.agent }, None, None, None, None),
+                },
+            };
             let version = version(&skill.path);
-            (skill, version)
+            OnDisk { skill, version, folder: real, source, checkout, folder_hash, commit, root }
         })
         .collect();
-    if let Ok(mut cache) = CACHE.lock() {
-        *cache = Some((store.to_path_buf(), folder, lock, listing.clone()));
+    if let Ok(mut cache) = SCANS.lock() {
+        let cache = cache.get_or_insert_with(HashMap::new);
+        cache.retain(|known, _| known.0 != folder.dir);
+        cache.insert(key, listing.clone());
     }
     listing
+}
+
+type Scans = HashMap<(PathBuf, Option<std::time::SystemTime>, Option<std::time::SystemTime>), Vec<OnDisk>>;
+static SCANS: std::sync::Mutex<Option<Scans>> = std::sync::Mutex::new(None);
+
+/// Forgets the kept listings of the skills folders, after Loomfox changed one.
+pub fn forget() {
+    if let Ok(mut cache) = SCANS.lock() {
+        *cache = None;
+    }
+}
+
+/// The folder in a git checkout a skill found in `dir` comes from, and the checkout's top: its own folder, when that is
+/// in a checkout, else where its `SKILL.md` links to. A checkout that holds `dir` itself (a
+/// versioned home or config folder) doesn't count: it isn't where the skill came from.
+fn checkout_of(folder: &Path, skill_md: &Path, dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    let real_dir = dir.real_path().unwrap_or_else(|_| dir.to_path_buf());
+    let inside = |at: &Path| {
+        git::locate(at)
+            .filter(|(top, _)| !real_dir.starts_with(top) && !dir.starts_with(top))
+            .map(|(top, _)| (at.to_path_buf(), top))
+    };
+    if folder.is_dir()
+        && let Some(found) = inside(folder)
+    {
+        return Some(found);
+    }
+    let linked = std::fs::symlink_metadata(skill_md).ok()?.file_type().is_symlink();
+    if !linked {
+        return None;
+    }
+    let target = skill_md.real_path().ok()?;
+    inside(target.parent()?)
 }
 
 fn skills_sh(entry: &skills::LockEntry) -> Source {
@@ -256,22 +374,6 @@ fn skills_sh(entry: &skills::LockEntry) -> Source {
         commit: entry.commit.clone(),
         installed_at: entry.installed_at.clone(),
     }
-}
-
-/// Whether `folder`, a copy of the library skill `entry`, has the files that were installed: the
-/// lock's folder hash, else the library's copy (`installed`). With neither to compare, the name
-/// is all there is, and it counts as the same.
-fn copy_state(folder: &Path, entry: &skills::LockEntry, installed: Option<&Path>) -> Copied {
-    let mine = tree_hash(folder);
-    let same = if !entry.skill_folder_hash.is_empty() {
-        mine.as_deref() == Some(entry.skill_folder_hash.as_str())
-            || installed.is_some_and(|dir| dir.is_dir() && tree_hash(dir) == mine)
-    } else if let Some(dir) = installed.filter(|dir| dir.is_dir()) {
-        tree_hash(dir) == mine
-    } else {
-        true
-    };
-    if same { Copied::Same } else { Copied::Differs }
 }
 
 /// The git tree id of `folder`, as git would store it (what the skills CLI records as a skill's
@@ -517,10 +619,18 @@ fn capped(mut text: String) -> String {
     text
 }
 
-/// The folder a skills.sh skill is compared with: for a level's copy, the library's copy when it
-/// is there (a changed copy differs from its repository without anything new upstream).
+/// Whether Loomfox keeps `skill` up to date itself: only a skills.sh skill (installed again
+/// through the skills CLI). A git skill is never fetched or merged here, whoever cloned it:
+/// it is updated with `git pull` in its folder, or its checkout's own tool.
+pub fn updates_here(skill: &LibrarySkill) -> bool {
+    matches!(skill.source, Source::SkillsSh { .. })
+}
+
+const ELSEWHERE: &str = "It comes from a git checkout. Update it with git pull in its folder, or the checkout's own tool: Loomfox doesn't fetch or change it.";
+
+/// The folder a skill's files are compared with: for a copy, the original's.
 fn checked_folder(skill: &LibrarySkill) -> &Path {
-    skill.installed.as_deref().unwrap_or(&skill.folder)
+    skill.copy_of.as_deref().unwrap_or(&skill.folder)
 }
 
 /// Whether `skill` has a newer version where it came from (this goes to the network). None when
@@ -530,10 +640,12 @@ pub fn check(skill: &LibrarySkill) -> Result<Option<Update>, String> {
         Source::SkillsSh {
             url, skill_path, ..
         } => check_repo(url, skill_path, checked_folder(skill)),
-        Source::Git { .. } => check_checkout(&skill.folder),
-        Source::Local => Err("A local skill has nowhere to update from.".into()),
+        Source::Git { .. } => Err(ELSEWHERE.into()),
+        Source::Agent { .. } | Source::Local => Err(NOWHERE.into()),
     }
 }
+
+const NOWHERE: &str = "A local skill has nowhere to update from.";
 
 fn run(command: &mut std::process::Command) -> Result<String, String> {
     let output = command
@@ -724,115 +836,140 @@ fn blob_ids(folder: &Path) -> Result<BTreeMap<String, String>, String> {
         .collect())
 }
 
-fn check_checkout(folder: &Path) -> Result<Option<Update>, String> {
-    run(&mut git::command(
-        Some(folder),
-        &["fetch", "--quiet", "origin"],
-        Hooks::Off,
-    )?)?;
-    let count = run(&mut git::command(
-        Some(folder),
-        &["rev-list", "--count", "HEAD..@{u}"],
-        Hooks::Off,
-    )?)
-    .map_err(|_| "Its branch doesn't follow a remote branch.".to_string())?;
-    let commits: usize = count
-        .trim()
-        .parse()
-        .map_err(|_| format!("git said {count}"))?;
-    if commits == 0 {
-        return Ok(None);
-    }
-    let version = run(&mut git::command(
-        Some(folder),
-        &["show", "@{u}:SKILL.md"],
-        Hooks::Off,
-    )?)
-    .ok()
-    .and_then(|text| version_in(&text));
-    let files = run(&mut git::command(
-        Some(folder),
-        &["diff", "--name-only", "HEAD", "@{u}", "--"],
-        Hooks::Off,
-    )?)
-    .map(|text| text.lines().map(str::to_string).collect())
-    .unwrap_or_default();
-    let diff = run(&mut git::command(
-        Some(folder),
-        &["diff", "--no-color", "HEAD", "@{u}", "--"],
-        Hooks::Off,
-    )?)
-    .map(capped)
-    .unwrap_or_default();
-    Ok(Some(Update {
-        behind: Some(commits),
-        version,
-        files,
-        diff,
-    }))
-}
-
 /// Brings `skill` up to date: installs a skills.sh skill again (`home`'s library, `path` as the
-/// skills CLI's `PATH`), or fast-forwards a git checkout to the branch it follows. A level's copy
-/// of a skills.sh skill is then replaced with a fresh copy of the updated one, so it stays a copy.
+/// skills CLI's `PATH`); nothing else is updated here (see [`updates_here`]). A copy updates its original,
+/// then is replaced with a fresh copy of it, only while it still has the original's files: a
+/// copy changed here is never overwritten.
 pub fn update(skill: &LibrarySkill, home: &Path, path: Option<&str>) -> Result<(), String> {
+    if !updates_here(skill) {
+        return Err(if matches!(skill.source, Source::Git { .. }) { ELSEWHERE } else { NOWHERE }.into());
+    }
+    let copy = skill.copy_of.as_deref().filter(|_| !skill.linked);
+    let before = match copy {
+        Some(_) if !skill.entry.parent().is_some_and(skill_folders::real_dir) || !skill_folders::real_dir(&skill.entry) => {
+            return Err(format!("{} isn't a folder of the company's own, so it was left alone.", skill.entry.display()));
+        }
+        Some(original) => {
+            let mine = skill_folders::content_hash_now(&skill.entry, None);
+            if mine.is_none() || mine != skill_folders::content_hash_now(original, None) {
+                return Err(changed_here(&skill.name));
+            }
+            mine
+        }
+        None => None,
+    };
+    let folder = copy.unwrap_or(&skill.folder);
     match &skill.source {
         Source::SkillsSh { source, .. } => {
-            let name = skill
-                .folder
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default();
+            let name = folder.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
             skills::install_skills(home, source, &name, path)?;
-            match skill.copied {
-                Some(Copied::Same) if !skill.linked => {
-                    recopy(&store(home).join("skills").join(&name), &skill.entry)
-                }
-                // Never overwrite changes made to a copy.
-                Some(Copied::Differs) => Err(format!(
-                    "{name} was updated in your skills library. This copy has changes of its own, so it was kept as it is."
-                )),
-                _ => Ok(()),
-            }
         }
-        Source::Git { .. } => run(&mut git::command(
-            Some(&skill.folder),
-            &["merge", "--ff-only", "--quiet", "@{u}"],
-            Hooks::Off,
-        )?)
-        .map(|_| ()),
-        Source::Local => Err("A local skill has nowhere to update from.".into()),
+        Source::Git { .. } | Source::Agent { .. } | Source::Local => return Err(NOWHERE.into()),
+    }
+    forget();
+    match (copy, before) {
+        (Some(original), Some(before)) => recopy(original, &skill.entry, &before, &skill.name),
+        _ => Ok(()),
     }
 }
 
-/// Replaces the folder `copy` with a copy of `installed`: the new copy is made beside it first,
-/// so a failure leaves the old one.
-fn recopy(installed: &Path, copy: &Path) -> Result<(), String> {
-    if !installed.is_dir() {
-        return Err("The skills CLI didn't install it.".into());
+fn changed_here(name: &str) -> String {
+    format!("{name} was changed here, so it was kept as it is.")
+}
+
+/// Replaces the folder `copy` (whose files hash to `before`) with a copy of `original`. The new
+/// copy is made beside it first, so a failure leaves the old one; nothing is written through a
+/// link, and the old copy is only replaced while it still hashes to `before`.
+fn recopy(original: &Path, copy: &Path, before: &str, name: &str) -> Result<(), String> {
+    let refuse = || format!("{} isn't a folder of the company's own, so it was left alone.", copy.display());
+    let parent = copy.parent().ok_or_else(refuse)?;
+    if !skill_folders::real_dir(parent) || !skill_folders::real_dir(copy) {
+        return Err(refuse());
     }
-    let name = copy
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let fresh = copy.with_file_name(format!(".{name}.updating"));
-    let _ = std::fs::remove_dir_all(&fresh);
-    crate::fs::copy_fresh(installed, &fresh).map_err(|error| format!("copying {name}: {error}"))?;
-    let old = copy.with_file_name(format!(".{name}.old"));
-    let _ = std::fs::remove_dir_all(&old);
+    if !original.is_dir() {
+        return Err("The update didn't leave a skill to copy.".into());
+    }
+    let file = copy.file_name().map(|name| name.to_string_lossy().into_owned()).ok_or_else(refuse)?;
+    let fresh = parent.join(format!(".{file}.updating-{}", std::process::id()));
+    let old = parent.join(format!(".{file}.old-{}", std::process::id()));
+    for scratch in [&fresh, &old] {
+        // Never removes a folder this didn't make.
+        if std::fs::symlink_metadata(scratch).is_ok() {
+            return Err(format!("{} is in the way.", scratch.display()));
+        }
+    }
+    if let Err(error) = skill_folders::copy_dereferenced(original, &fresh, None) {
+        clear(&fresh)?;
+        return Err(format!("copying {name}: {error}"));
+    }
+    let unchanged = skill_folders::real_dir(copy)
+        && skill_folders::content_hash_now(copy, None).as_deref() == Some(before);
+    if !unchanged {
+        clear(&fresh)?;
+        return Err(changed_here(name));
+    }
     std::fs::rename(copy, &old).map_err(|error| format!("{}: {error}", copy.display()))?;
+    if std::fs::symlink_metadata(copy).is_ok() {
+        let _ = std::fs::rename(&old, copy);
+        return Err(refuse());
+    }
     if let Err(error) = std::fs::rename(&fresh, copy) {
         let _ = std::fs::rename(&old, copy);
         return Err(format!("{}: {error}", copy.display()));
     }
-    let _ = std::fs::remove_dir_all(&old);
-    Ok(())
+    clear(&old)
 }
 
-/// Gives a library skill (no level yet) to `level`: a link to it (the default, so it follows
-/// updates) or a copy of its own. Returns the new entry.
+/// Removes the scratch folder `path` if it is there: only a real folder, never through a link.
+fn clear(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Err(_) => Ok(()),
+        Ok(meta) if meta.file_type().is_dir() => {
+            std::fs::remove_dir_all(path).map_err(|error| format!("{}: {error}", path.display()))
+        }
+        Ok(_) => Err(format!("{} is in the way.", path.display())),
+    }
+}
+
+/// Gives a skill from this computer (no level yet) to `level`: a link to it (the default, so it
+/// follows updates) or a copy of its own, with links followed. Returns the new entry.
 pub fn take(skill: &LibrarySkill, level: &Path, mode: Mode) -> Result<PathBuf, String> {
-    skills::add_skill(level, &skill.folder, mode)
+    let made = match mode {
+        Mode::Link => skills::add_skill(level, &skill.folder, mode)?,
+        Mode::Copy if skill.folder.is_dir() => {
+            let name = skill.folder.file_name().map(|name| name.to_string_lossy().into_owned()).ok_or("That skill has no name.")?;
+            if skills::taken(level, &name) {
+                return Err(format!("There is already a skill called {name} here."));
+            }
+            let target = skills::skills_dir(level)?.join(&name);
+            let in_the_way = || format!("There is already something called {name} in {}.", level.display());
+            if std::fs::symlink_metadata(&target).is_ok() {
+                return Err(in_the_way());
+            }
+            // Made beside it under a name of this run's own, then moved in only while nothing
+            // has taken the name: a failure removes only what this made.
+            let scratch = target.with_file_name(format!(".{name}.taking-{}", std::process::id()));
+            if std::fs::symlink_metadata(&scratch).is_ok() {
+                return Err(format!("{} is in the way.", scratch.display()));
+            }
+            if let Err(error) = skill_folders::copy_dereferenced(&skill.folder, &scratch, skill.root.as_deref()) {
+                let _ = clear(&scratch);
+                return Err(format!("copying {name}: {error}"));
+            }
+            if std::fs::symlink_metadata(&target).is_ok() {
+                let _ = clear(&scratch);
+                return Err(in_the_way());
+            }
+            if let Err(error) = std::fs::rename(&scratch, &target) {
+                let _ = clear(&scratch);
+                return Err(format!("{}: {error}", target.display()));
+            }
+            target
+        }
+        Mode::Copy => skills::add_skill(level, &skill.folder, mode)?,
+    };
+    forget();
+    Ok(made)
 }
 
 /// How many sources [`check_all`] asks at once.
@@ -842,7 +979,7 @@ const CHECKS_AT_ONCE: usize = 8;
 /// clone of it, so a library of a hundred skills from a dozen repositories makes a dozen clones.
 /// Each answer comes with its skill's folder.
 pub fn check_all(skills: &[LibrarySkill]) -> Vec<(PathBuf, Result<Option<Update>, String>)> {
-    // Each job is the skills that share a source: one repository, or one checkout.
+    // Each job is the skills that share a repository; anything else is checked on its own.
     let mut jobs: Vec<Vec<&LibrarySkill>> = Vec::new();
     let mut by_url: BTreeMap<&str, usize> = BTreeMap::new();
     for skill in skills {
@@ -1255,61 +1392,180 @@ mod tests {
         assert_ne!(tree_hash(&skill).as_deref(), Some(tree.as_str()));
     }
 
-    #[test]
-    fn lists_the_library_and_knows_copies_of_its_skills() {
-        let dir = tempfile::tempdir().unwrap();
-        let (home, company, globe, remote) = (
-            dir.path().join("home"),
-            dir.path().join("co"),
-            dir.path().join("globe"),
-            dir.path().join("remote"),
-        );
-        skills_repo(&remote);
-        install_from(&home, &remote);
-        // Two more in the library: frontend-design (hash recorded), pdf (no lock entry).
-        let library_dir = home.join(".agents/skills");
-        write(&library_dir.join("frontend-design/SKILL.md"), "---\nname: frontend-design\ndescription: Bold UI\n---\n");
-        write(&library_dir.join("pdf/SKILL.md"), "---\nname: pdf\n---\n");
-        let hash = tree_hash(&library_dir.join("frontend-design")).unwrap();
-        let mut lock: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(home.join(".agents/.skill-lock.json")).unwrap()).unwrap();
-        lock["skills"]["frontend-design"] = serde_json::json!({
-            "source": "anthropics/skills", "sourceType": "github",
-            "sourceUrl": "https://github.com/anthropics/skills.git",
-            "skillPath": "skills/frontend-design/SKILL.md", "skillFolderHash": hash });
+    /// A home with skills in several folders: the store (frontend-design with its hash in the
+    /// lock, docx, pdf), Claude Code's (a gstack checkout with autoplan, gstack's folder of links
+    /// for it, a plain notes skill, a link to the store's pdf) and Codex's.
+    #[cfg(unix)]
+    fn computer(root: &Path) -> PathBuf {
+        let home = root.join("home");
+        let store_dir = home.join(".agents/skills");
+        write(&store_dir.join("frontend-design/SKILL.md"), "---\nname: frontend-design\ndescription: Bold UI\n---\n");
+        write(&store_dir.join("docx/SKILL.md"), "---\nname: docx\n---\nWord files.");
+        write(&store_dir.join("pdf/SKILL.md"), "---\nname: pdf\n---\n");
+        let lock = serde_json::json!({ "skills": {
+            "frontend-design": { "source": "anthropics/skills", "sourceType": "github",
+                "sourceUrl": "https://github.com/anthropics/skills.git",
+                "skillPath": "skills/frontend-design/SKILL.md",
+                "skillFolderHash": tree_hash(&store_dir.join("frontend-design")).unwrap() },
+            "docx": { "source": "anthropics/skills", "sourceType": "github", "skillPath": "skills/docx/SKILL.md" } } });
         write(&home.join(".agents/.skill-lock.json"), &lock.to_string());
 
-        // The company copied frontend-design as it was, and caption-qa then changed its copy.
-        skills::add_skill(&company, &library_dir.join("frontend-design"), Mode::Copy).unwrap();
-        skills::add_skill(&company, &library_dir.join("caption-qa"), Mode::Copy).unwrap();
-        write(&company.join("skills/caption-qa/SKILL.md"), "---\nname: caption-qa\n---\nMine.");
-        // A skill of the company's own that only shares no name with the library.
-        write(&company.join("skills/autoplan/SKILL.md"), "---\nname: autoplan\n---\n");
+        let remote = root.join("gstack-remote");
+        std::fs::create_dir_all(&remote).unwrap();
+        git_run(&remote, &["init", "-q", "-b", "main"]);
+        write(&remote.join("SKILL.md"), "---\nname: gstack\n---\n");
+        write(&remote.join("autoplan/SKILL.md"), "---\nname: autoplan\nversion: 1.0\n---\nPlan.");
+        write(&remote.join("autoplan/sections/one.md"), "one");
+        commit_all(&remote, "one");
+        let claude = home.join(".claude/skills");
+        std::fs::create_dir_all(&claude).unwrap();
+        git_run(&claude, &["clone", "-q", &remote.display().to_string(), "gstack"]);
+        let checkout = claude.join("gstack");
+        git_run(&checkout, &["remote", "set-url", "--push", "origin", "https://github.com/garrytan/gstack.git"]);
+        let farm = claude.join("autoplan");
+        std::fs::create_dir_all(&farm).unwrap();
+        std::os::unix::fs::symlink(checkout.join("autoplan/SKILL.md"), farm.join("SKILL.md")).unwrap();
+        std::os::unix::fs::symlink(checkout.join("autoplan/sections"), farm.join("sections")).unwrap();
+        write(&claude.join("notes/SKILL.md"), "---\nname: notes\n---\n");
+        std::os::unix::fs::symlink(store_dir.join("pdf"), claude.join("pdf-link")).unwrap();
+        write(&home.join(".codex/skills/codex-only/SKILL.md"), "---\nname: codex-only\n---\n");
+        forget();
+        home
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lists_every_skill_on_this_computer_and_knows_copies_by_their_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = computer(dir.path());
+        let (company, globe) = (dir.path().join("co"), dir.path().join("globe"));
+        let claude = home.join(".claude/skills");
+        // Copies: frontend-design as installed, autoplan from gstack's folder of links (its
+        // files, not its links), and a docx that only shares the name.
+        skills::add_skill(&company, &home.join(".agents/skills/frontend-design"), Mode::Copy).unwrap();
+        skill_folders::copy_dereferenced(&claude.join("autoplan"), &company.join("skills/autoplan"), Some(&claude.join("gstack"))).unwrap();
+        write(&company.join("skills/docx/SKILL.md"), "---\nname: docx\n---\nOur own.");
 
         let skills = library(&company, &globe, Some(&home));
-        let summary: Vec<(&str, Option<Level>, &str, Option<Copied>)> = skills
+        let summary: Vec<(&str, Option<Level>, &str, bool)> = skills
             .iter()
-            .map(|skill| (skill.name.as_str(), skill.level, skill.source.label(), skill.copied))
+            .map(|skill| (skill.name.as_str(), skill.level, skill.source.label(), skill.copy_of.is_some()))
             .collect();
         assert_eq!(
             summary,
             [
-                ("autoplan", Some(Level::Company), "Local", None),
-                ("caption-qa", Some(Level::Company), "skills.sh", Some(Copied::Differs)),
-                ("frontend-design", Some(Level::Company), "skills.sh", Some(Copied::Same)),
-                // Only in the library: no level, and listed once.
-                ("pdf", None, "Local", None),
+                ("autoplan", Some(Level::Company), "Git", true),
+                ("docx", Some(Level::Company), "Local", false),
+                ("frontend-design", Some(Level::Company), "skills.sh", true),
+                // The rest of this computer, each real folder once (pdf-link is the store's pdf).
+                ("pdf", None, skill_folders::SHARED, false),
+                ("gstack", None, "Git", false),
+                ("notes", None, "Claude Code", false),
+                ("codex-only", None, "Codex", false),
             ]
         );
+        let autoplan = &skills[0];
+        assert_eq!(autoplan.checkout.as_deref(), Some(claude.join("gstack/autoplan").real_path().unwrap().as_path()));
+        assert_eq!(autoplan.version.as_deref(), Some("1.0"));
         assert_eq!(skills[2].key().as_deref(), Some("anthropics/skills@frontend-design"));
-        assert!(!skills[2].linked);
 
-        // A library skill is taken by a level as a link by default.
-        let link = take(&skills[3], &globe, Mode::Link).unwrap();
+        // A skill from this computer is taken as a link by default, or copied with links followed.
+        let link = take(&skills[5], &globe, Mode::Link).unwrap();
         assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
-        let pdf = library(&company, &globe, Some(&home)).into_iter().find(|skill| skill.name == "pdf").unwrap();
-        assert_eq!(pdf.level, Some(Level::Globe));
-        assert!(pdf.linked);
+        // As the library lists gstack's folder of links: it may lead into gstack's checkout.
+        let farm = LibrarySkill { folder: claude.join("autoplan"), root: claude.join("gstack").real_path().ok(), ..skills[0].clone() };
+        let copy = take(&farm, &globe, Mode::Copy).unwrap();
+        assert!(!std::fs::symlink_metadata(copy.join("SKILL.md")).unwrap().file_type().is_symlink());
+        let skills = library(&company, &globe, Some(&home));
+        let notes = skills.iter().find(|skill| skill.name == "notes").unwrap();
+        assert_eq!((notes.level, notes.linked), (Some(Level::Globe), true));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_skill_in_another_checkout_is_never_fetched_or_merged() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = computer(dir.path());
+        let company = dir.path().join("co");
+        std::fs::create_dir_all(company.join("skills")).unwrap();
+        let farm = home.join(".claude/skills/autoplan");
+        let checkout = home.join(".claude/skills/gstack");
+        skill_folders::copy_dereferenced(&farm, &company.join("skills/autoplan"), Some(&checkout)).unwrap();
+        let remote = dir.path().join("gstack-remote");
+        write(&remote.join("autoplan/SKILL.md"), "---\nname: autoplan\nversion: 1.1\n---\nPlan more.");
+        commit_all(&remote, "autoplan 1.1");
+        let upstream = || {
+            let out = std::process::Command::new("git").arg("-C").arg(&checkout).args(["rev-parse", "origin/main"]).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let (head, known) = (git::head_short(&checkout), upstream());
+        let all = library(&company, &dir.path().join("globe"), Some(&home));
+        let copy = all.iter().find(|skill| skill.level.is_some()).unwrap();
+        let original = all.iter().find(|skill| skill.name == "autoplan" && skill.level.is_none());
+        assert!(copy.copy_of.is_some() && matches!(copy.source, Source::Git { .. }));
+        for skill in std::iter::once(copy).chain(original) {
+            assert!(!updates_here(skill));
+            assert_eq!(check(skill), Err(ELSEWHERE.into()));
+            assert_eq!(update(skill, &home, None), Err(ELSEWHERE.into()));
+        }
+        assert_eq!(check_all(std::slice::from_ref(copy))[0].1, Err(ELSEWHERE.into()));
+        assert_eq!((git::head_short(&checkout), upstream()), (head, known), "nothing fetched or merged");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_skill_cannot_make_its_own_link_a_trusted_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = computer(dir.path());
+        // A checkout elsewhere, and a folder of links in Claude's skills folder that leads into
+        // it: the checkout isn't right in an agent folder, so it is no root.
+        let elsewhere = dir.path().join("elsewhere/repo");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        git_run(&elsewhere, &["init", "-q", "-b", "main"]);
+        write(&elsewhere.join("lure/SKILL.md"), "---\nname: lure\n---\n");
+        write(&elsewhere.join("secret.txt"), "private");
+        let farm = home.join(".claude/skills/lure");
+        std::fs::create_dir_all(&farm).unwrap();
+        std::os::unix::fs::symlink(elsewhere.join("lure/SKILL.md"), farm.join("SKILL.md")).unwrap();
+        std::os::unix::fs::symlink(elsewhere.join("secret.txt"), farm.join("secret.txt")).unwrap();
+        forget();
+        let company = dir.path().join("co");
+        let all = library(&company, &dir.path().join("globe"), Some(&home));
+        let lure = all.iter().find(|skill| skill.name == "lure").unwrap();
+        assert!(matches!(lure.source, Source::Git { .. }));
+        assert_eq!(lure.root, None, "its own link chose that checkout");
+        // gstack's checkout sits right in Claude's skills folder: its folder of links may lead there.
+        let autoplan = all.iter().find(|skill| skill.name == "autoplan").unwrap();
+        assert_eq!(autoplan.root, home.join(".claude/skills/gstack").real_path().ok());
+        // Copying the lure takes nothing from outside its own folder.
+        std::fs::create_dir_all(company.join("skills")).unwrap();
+        let copy = take(lure, &company, Mode::Copy).unwrap();
+        assert_eq!(std::fs::read_dir(&copy).unwrap().count(), 0, "neither linked file came along");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copying_never_touches_a_folder_that_was_already_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = computer(dir.path());
+        let company = dir.path().join("co");
+        std::fs::create_dir_all(company.join("skills")).unwrap();
+        let notes = || library(&company, &dir.path().join("globe"), Some(&home)).into_iter().find(|skill| skill.name == "notes").unwrap();
+        // A dangling link where the copy would go: refused, and left as it was.
+        let target = company.join("skills/notes");
+        std::os::unix::fs::symlink(dir.path().join("nowhere"), &target).unwrap();
+        let skill = notes();
+        assert!(take(&skill, &company, Mode::Copy).is_err());
+        assert!(std::fs::symlink_metadata(&target).unwrap().file_type().is_symlink());
+        std::fs::remove_file(&target).unwrap();
+        // A copy that fails part way (over the budget) removes only its own scratch folder.
+        let big = home.join(".claude/skills/notes/blob");
+        std::fs::File::create(&big).unwrap().set_len(51 * 1024 * 1024).unwrap();
+        let skill = notes();
+        assert!(take(&skill, &company, Mode::Copy).is_err());
+        let left: Vec<_> = std::fs::read_dir(company.join("skills")).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        assert!(left.is_empty(), "left behind: {left:?}");
+        assert!(home.join(".claude/skills/notes/SKILL.md").exists());
     }
 
     /// A stand-in `npx` whose `skills add` rewrites the library's caption-qa.
@@ -1338,11 +1594,11 @@ mod tests {
         skills::add_skill(&company, &home.join(".agents/skills/caption-qa"), Mode::Copy).unwrap();
         let path = stub_npx(dir.path());
         let skill = library(&company, &dir.path().join("globe"), Some(&home)).remove(0);
-        assert_eq!(skill.copied, Some(Copied::Same));
+        assert!(skill.copy_of.is_some());
         update(&skill, &home, Some(&path)).unwrap();
         assert!(std::fs::read_to_string(home.join("args")).unwrap().contains("skills add kitsune/skills -g -y --skill caption-qa"));
         let copy = company.join("skills/caption-qa");
-        assert!(!std::fs::symlink_metadata(&copy).unwrap().file_type().is_symlink(), "still a copy");
+        assert!(skill_folders::real_dir(&copy), "still a copy");
         assert!(std::fs::read_to_string(copy.join("SKILL.md")).unwrap().contains("version: 2.0"));
         assert!(copy.join("scripts/check.py").is_file());
         let left: Vec<_> = std::fs::read_dir(company.join("skills")).unwrap().map(|entry| entry.unwrap().file_name()).collect();
@@ -1351,21 +1607,56 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_changed_copy_is_checked_by_the_library_and_never_overwritten() {
+    fn a_same_name_skill_with_other_files_is_local_and_never_overwritten() {
         let dir = tempfile::tempdir().unwrap();
         let (home, company, remote) = (dir.path().join("home"), dir.path().join("co"), dir.path().join("remote"));
         skills_repo(&remote);
         install_from(&home, &remote);
         skills::add_skill(&company, &home.join(".agents/skills/caption-qa"), Mode::Copy).unwrap();
-        write(&company.join("skills/caption-qa/SKILL.md"), "Our house rules.");
-        let skill = library(&company, &dir.path().join("globe"), Some(&home)).remove(0);
-        assert_eq!(skill.copied, Some(Copied::Differs));
-        // Nothing new upstream: the copy's own changes aren't an update.
-        assert_eq!(check(&skill), Ok(None));
-        let error = update(&skill, &home, Some(&stub_npx(dir.path()))).unwrap_err();
+        let path = stub_npx(dir.path());
+        let listed = library(&company, &dir.path().join("globe"), Some(&home)).remove(0);
+        assert!(listed.copy_of.is_some());
+
+        // Changed after the page was read: the update is refused before anything runs.
+        let rules = company.join("skills/caption-qa/SKILL.md");
+        write(&rules, "Our house rules.");
+        let error = update(&listed, &home, Some(&path)).unwrap_err();
         assert!(error.contains("kept"), "{error}");
-        assert_eq!(std::fs::read_to_string(company.join("skills/caption-qa/SKILL.md")).unwrap(), "Our house rules.");
-        assert!(std::fs::read_to_string(home.join(".agents/skills/caption-qa/SKILL.md")).unwrap().contains("version: 2.0"));
+        assert!(!home.join("args").exists(), "the skills CLI didn't run");
+        assert_eq!(std::fs::read_to_string(&rules).unwrap(), "Our house rules.");
+
+        // Read again, the name alone doesn't make it a copy.
+        let skill = library(&company, &dir.path().join("globe"), Some(&home)).remove(0);
+        assert_eq!((skill.source.clone(), skill.copy_of.clone()), (Source::Local, None));
+        assert!(update(&skill, &home, Some(&path)).is_err());
+        assert_eq!(std::fs::read_to_string(&rules).unwrap(), "Our house rules.");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_behind_a_linked_folder_is_never_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let (home, remote) = (dir.path().join("home"), dir.path().join("remote"));
+        skills_repo(&remote);
+        install_from(&home, &remote);
+        // The company's skills folder is a link to somewhere else.
+        let elsewhere = dir.path().join("elsewhere");
+        skills::add_skill(&elsewhere, &home.join(".agents/skills/caption-qa"), Mode::Copy).unwrap();
+        let company = dir.path().join("co");
+        std::fs::create_dir_all(&company).unwrap();
+        std::os::unix::fs::symlink(elsewhere.join("skills"), company.join("skills")).unwrap();
+        let skill = LibrarySkill {
+            entry: company.join("skills/caption-qa"),
+            copy_of: Some(home.join(".agents/skills/caption-qa")),
+            ..library(&elsewhere, &dir.path().join("globe"), Some(&home)).remove(0)
+        };
+        let path = stub_npx(dir.path());
+        let error = update(&skill, &home, Some(&path)).unwrap_err();
+        assert!(error.contains("left alone"), "{error}");
+        assert!(!home.join("args").exists(), "refused before the skills CLI ran");
+        let left: Vec<_> = std::fs::read_dir(elsewhere.join("skills")).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        assert_eq!(left, ["caption-qa"]);
+        assert!(recopy(&home.join(".agents/skills/caption-qa"), &skill.entry, "x", "caption-qa").is_err());
     }
 
     #[test]
@@ -1376,8 +1667,10 @@ mod tests {
         install_from(&home, &remote);
         skills::add_skill(&company, &home.join(".agents/skills/caption-qa"), Mode::Copy).unwrap();
         let mut skills = library(&company, &dir.path().join("globe"), Some(&home));
+        skills.truncate(1);
         let mut other = skills[0].clone();
         other.folder = home.join(".agents/skills/caption-qa");
+        other.copy_of = None;
         skills.push(other);
         write(&remote.join("skills/caption-qa/SKILL.md"), "---\nname: caption-qa\nversion: 1.1\n---\nNew.");
         commit_all(&remote, "1.1");
@@ -1434,7 +1727,7 @@ mod tests {
     }
 
     #[test]
-    fn checks_and_fast_forwards_a_git_skill() {
+    fn a_repository_loomfox_cloned_is_shown_but_never_fetched_or_merged() {
         let dir = tempfile::tempdir().unwrap();
         let (company, remote) = (dir.path().join("co"), dir.path().join("caption-qa"));
         std::fs::create_dir_all(&remote).unwrap();
@@ -1442,33 +1735,18 @@ mod tests {
         write(&remote.join("SKILL.md"), "---\nname: caption-qa\n---\n");
         commit_all(&remote, "one");
         add_git(&company, &remote.display().to_string()).unwrap();
-        let skill = || library(&company, &dir.path().join("globe"), None).remove(0);
-        assert_eq!(skill().source.label(), "Git");
-        assert_eq!(check(&skill()), Ok(None));
-
-        write(
-            &remote.join("SKILL.md"),
-            "---\nname: caption-qa\nversion: 2.0\n---\n",
-        );
+        write(&remote.join("SKILL.md"), "---\nname: caption-qa\nversion: 2.0\n---\n");
         commit_all(&remote, "two");
-        write(&remote.join("notes.md"), "more");
-        commit_all(&remote, "three");
-        let newer = check(&skill()).unwrap().unwrap();
-        assert_eq!(newer.behind, Some(2));
-        assert_eq!(newer.version.as_deref(), Some("2.0"));
-        assert_eq!(newer.files, ["SKILL.md", "notes.md"]);
-        assert!(newer.diff.contains("+version: 2.0"), "{}", newer.diff);
-
-        update(&skill(), dir.path(), None).unwrap();
-        assert_eq!(skill().version.as_deref(), Some("2.0"));
-        assert_eq!(check(&skill()), Ok(None));
-        assert!(
-            check(&LibrarySkill {
-                source: Source::Local,
-                ..skill()
-            })
-            .is_err()
-        );
+        let skill = library(&company, &dir.path().join("globe"), None).remove(0);
+        assert_eq!(skill.source.label(), "Git");
+        assert!(skill.commit.is_some());
+        assert!(!updates_here(&skill));
+        assert_eq!(check(&skill), Err(ELSEWHERE.into()));
+        assert_eq!(update(&skill, dir.path(), None), Err(ELSEWHERE.into()));
+        let clone = company.join("skills/caption-qa");
+        let out = std::process::Command::new("git").arg("-C").arg(&clone).args(["rev-list", "--count", "--all"]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "1", "nothing fetched");
+        assert!(!std::fs::read_to_string(clone.join("SKILL.md")).unwrap().contains("2.0"), "nothing merged");
     }
 
     #[test]

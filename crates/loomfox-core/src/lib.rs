@@ -66,6 +66,7 @@ mod resolve;
 pub mod session_skills;
 pub mod setup;
 pub mod simulator;
+pub mod skill_folders;
 pub mod skill_library;
 pub mod skills;
 pub mod task;
