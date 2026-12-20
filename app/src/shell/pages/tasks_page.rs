@@ -524,6 +524,9 @@ pub(in crate::shell) struct TasksUi {
     pub plan_for: Option<PathBuf>,
     /// The side panel is drawn this frame: the board and list make room for it.
     pub panel_shown: std::cell::Cell<bool>,
+    /// The card or row a single click just picked: a double-click opens it, wherever its
+    /// second click lands once the board made room for the panel.
+    pub clicked: Option<String>,
 }
 
 impl TasksUi {
@@ -548,6 +551,7 @@ impl TasksUi {
             plan,
             plan_for: None,
             panel_shown: std::cell::Cell::new(false),
+            clicked: None,
         }
     }
 }
@@ -906,10 +910,19 @@ impl Shell {
             .id("tasks-page")
             .track_focus(&self.tk.focus)
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| this.tasks_key(event, window, cx)))
-            .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, window, cx| {
+            .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
                 // A click on the page (not in a box) gives its keys back.
                 if !this.tasks_typing(window, cx) {
                     window.focus(&this.tk.focus, cx);
+                }
+                // A double-click opens the task its first click picked: the panel opened between
+                // the two clicks, so the second may land on another card, a gap or the panel.
+                let first = this.tk.clicked.take();
+                if event.click_count >= 2
+                    && let Some((project, key)) = first.as_deref().and_then(|uid| uid.split_once('/'))
+                {
+                    let (project, key) = (project.to_string(), key.to_string());
+                    this.open_task_page(&project, &key, window, cx);
                 }
             }))
             .flex_1()
@@ -1450,14 +1463,9 @@ impl Shell {
     /// range, ⌘ adds it to the picks, a double-click opens the task.
     fn tasks_click(&mut self, uid: &str, event: &gpui::ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
         let mods = event.modifiers();
+        // The page's mouse-down opened it already (see `tasks_page`).
         if event.click_count() >= 2 {
-            // The first click opened the panel and the board made room, so the pointer may now
-            // be over another card: open the one the first click picked.
-            let open = self.tk.sel.focus.clone().unwrap_or_else(|| uid.to_string());
-            if let Some((project, key)) = open.split_once('/') {
-                let (project, key) = (project.to_string(), key.to_string());
-                self.open_task_page(&project, &key, window, cx);
-            }
+            let _ = window;
             return;
         }
         if mods.shift {
@@ -1472,6 +1480,7 @@ impl Shell {
             self.tk.sel.focus = Some(uid.to_string());
         }
         self.tk.menu = None;
+        self.tk.clicked = Some(uid.to_string());
         cx.notify();
     }
 
@@ -3113,6 +3122,32 @@ mod tests {
             assert!(!shown(cx, "tasks-panel"), "two picked: the bulk bar's, no panel");
         }
 
+        /// At 1280 wide, a double-click on a card in the right-hand column opens that task, though
+        /// the panel the first click opened now sits where the second click lands.
+        #[gpui::test]
+        fn a_double_click_at_1280_opens_the_task_its_first_click_picked(cx: &mut TestAppContext) {
+            let (_dir, root) = root();
+            let (shell, cx) = open(cx, root);
+            cx.simulate_resize(gpui::size(gpui::px(1280.0), gpui::px(820.0)));
+            // OPN-2 to Review: the rightmost open column.
+            shell.update_in(cx, |shell, _, cx| shell.tasks_apply(vec!["forge/2".into()], Bulk::Status(TaskStatus::Review), false, cx));
+            for _ in 0..50 {
+                cx.run_until_parked();
+                if shell.read_with(cx, |shell, _| !shell.tk.busy) {
+                    break;
+                }
+            }
+            cx.run_until_parked();
+            let panel_free = cx.debug_bounds("tasks-card-OPN-2").expect("the card");
+            let at = panel_free.center();
+            for count in [1, 2] {
+                cx.simulate_event(gpui::MouseDownEvent { position: at, button: gpui::MouseButton::Left, modifiers: Modifiers::none(), click_count: count, first_mouse: false });
+                cx.simulate_event(gpui::MouseUpEvent { position: at, button: gpui::MouseButton::Left, modifiers: Modifiers::none(), click_count: count });
+                cx.run_until_parked();
+            }
+            assert_eq!(page(&shell, cx), (Page::Task, Some("2".into())), "the double-click opens OPN-2");
+        }
+
         /// At 1280 wide the board and the list make room: nothing runs under the panel.
         #[gpui::test]
         fn the_board_and_list_fit_beside_the_panel_at_1280(cx: &mut TestAppContext) {
@@ -3126,6 +3161,7 @@ mod tests {
                 assert!(bounds.right() <= panel.left(), "{card} clear of the panel: {bounds:?} vs {panel:?}");
             }
             shell.update_in(cx, |shell, _, cx| shell.update_company_ui(|ui| ui.tasks.layout = TasksLayout::List, cx));
+
             cx.run_until_parked();
             let panel = cx.debug_bounds("tasks-panel").expect("the panel beside the list");
             for more in ["tasks-more-OPN-1", "tasks-more-OPN-2"] {
