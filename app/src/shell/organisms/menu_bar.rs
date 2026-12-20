@@ -194,15 +194,6 @@ impl Shell {
         }
     }
 
-    /// Code mode, for the items whose dialog or panel lives there.
-    pub(in crate::shell) fn go_code(&mut self, cx: &mut Context<Self>) {
-        if self.bot_blocks(crate::shell::pages::bot_edit::Leave::Mode(CODE_MODE), cx) {
-            return;
-        }
-        self.mode = CODE_MODE;
-        cx.notify();
-    }
-
     /// Says a one-line success at the bottom left, over the sidebar's empty foot, for a few seconds:
     /// nothing to close or OK, and clear of every page's own actions.
     pub(in crate::shell) fn flash(&mut self, text: String, cx: &mut Context<Self>) {
@@ -1149,5 +1140,72 @@ mod settings_mode_tests {
         shell.update_in(cx, |_, window, cx| window.dispatch_action(Box::new(CompanyHome), cx));
         cx.run_until_parked();
         assert_eq!(shell.read_with(cx, |shell, _| (shell.mode, shell.co.page.clone())), (COMPANIES_MODE, Page::Home));
+    }
+
+    /// Nothing inside the app jumps between modes: ⌘K's results, New company's clone and New
+    /// globe's Open a code project each do their job in the mode you are in.
+    #[gpui::test]
+    fn in_app_actions_keep_the_mode(cx: &mut TestAppContext) {
+        use crate::shell::MARKET_MODE;
+        use crate::shell::organisms::company_find::FindRow;
+        use crate::shell::organisms::tasks::SourceChoice;
+        let (_dir, root) = root();
+        cx.update(crate::tokens::theme::init);
+        let (shell, cx) = cx.add_window_view(move |window, cx| Shell::new(Some(root), "Menlo".into(), window, cx));
+
+        // ⌘K, then ⌘↵ on a result: it opens in Companies, as ↵ does (there is no Open in Code).
+        let want = shell.update_in(cx, |shell, window, cx| {
+            shell.set_mode(COMPANIES_MODE, window, cx);
+            shell.open_company_find(window, cx);
+            match shell.company_find_rows(cx).into_iter().next() {
+                Some(FindRow::Page(page)) => page.page,
+                other => panic!("an empty search lists the pages first, got {other:?}"),
+            }
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("cmd-enter");
+        cx.run_until_parked();
+        let (mode, open, page) = shell.read_with(cx, |shell, _| (shell.mode, shell.company_find.open, shell.co.page.clone()));
+        assert_eq!((mode, open), (COMPANIES_MODE, false), "⌘↵ opens the result where you are");
+        assert_eq!(page, want);
+
+        // New company with a clone URL: the Clone sheet, filled in, over the company's Home.
+        let url = "https://github.com/acme/site.git";
+        shell.update_in(cx, |shell, window, cx| {
+            shell.set_mode(COMPANIES_MODE, window, cx);
+            shell.open_new_company(window, cx);
+            let made = loomfox_core::company_new::Made { dir: shell.companies[0].path.clone(), goal: None, ceo: None };
+            shell.new_company_made(made, Default::default(), Some(url.into()), window, cx);
+        });
+        cx.run_until_parked();
+        let (mode, form) = shell.read_with(cx, |shell, cx| {
+            let form = &shell.tasks.new_project;
+            (shell.mode, (form.open, form.source == SourceChoice::Clone, form.url.read(cx).text().to_string()))
+        });
+        assert_eq!(mode, COMPANIES_MODE, "New company's clone changed the mode");
+        assert_eq!(form, (true, true, url.to_string()));
+
+        // New globe › Open a code project adds the folder where you are, in every mode.
+        for mode in [COMPANIES_MODE, CODE_MODE, MARKET_MODE] {
+            shell.update_in(cx, |shell, window, cx| {
+                shell.tasks.new_project.open = false;
+                shell.set_mode(mode, window, cx);
+                shell.new_globe_open_project(window, cx);
+            });
+            cx.run_until_parked();
+            assert_eq!(shell.read_with(cx, |shell, _| shell.mode), mode, "Open a code project changed the mode");
+        }
+    }
+
+    /// Take over on a browser approval answers it where you are: only Code opens the bot's tab,
+    /// and nothing in it sets the mode. (A bot's browser page can't be made offscreen, so this
+    /// reads the source.)
+    #[test]
+    fn take_over_keeps_the_mode() {
+        let source = include_str!("browser_bridge.rs");
+        let body = source.split("fn take_over_in(").nth(1).unwrap().split("\n    }\n").next().unwrap();
+        assert!(!body.contains("set_mode("), "Take over must not change the mode");
+        assert!(!body.contains(".mode = "), "Take over must not change the mode");
+        assert!(body.contains("if self.mode == crate::shell::CODE_MODE"), "only Code opens the tab");
     }
 }

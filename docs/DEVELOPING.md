@@ -796,9 +796,9 @@ Integration tests run `/bin/sh` and check:
   task shows its state badge (as on Home and the task page), a bot its session's shape and
   word. The selected row's preview on
   the right has the badge, then the line under it (the state's shape and `TaskState::face`
-  words in its colour, "Interrupted 5m ago"), its details and Open task / Open bot / Open channel, Reply (the task's reply box,
-  the channel, or a bot's conversation as Message) and Open in Code (a task's folder, or a
-  report in a tab; off for a task with no folder). ↑/↓ move, ↵ opens, ⌘↵ opens in Code, Esc or
+  words in its colour, "Interrupted 5m ago"), its details and Open task / Open bot / Open channel and Reply (the task's reply box,
+  the channel, or a bot's conversation as Message). Both stay in Companies; there is no Open
+  in Code (the top nav switches modes). ↑/↓ move, ↵ opens, Esc or
   a click outside closes. When nothing matches: "Nothing in {company} matches", Give someone a
   task (Home with the query in its composer, to pick who gets it and send; also ↵), who it
   would go to and in which project, and Go to Needs you, Home, Bots. A Give someone a task row
@@ -1016,7 +1016,8 @@ bots, memories and sign-ins. The window shows one globe at a time.
   2. **Contents**: Nothing yet, Skills and bots from the current globe, or An existing globe
      folder… (a folder picker). Create globe runs `globe_new::create` and switches to it.
   3. **Ready**: Start a company, Open a code project (in an empty globe this makes a company
-     named after the globe first), or Later. Skipped linked skills are listed here.
+     named after the globe first; the folder is added in the mode you are in, as File › Add
+     Folder… does), or Later. Skipped linked skills are listed here.
 
   Escape or Cancel before Create globe leaves the current globe as it was; after it, Later or
   Escape stays in the new globe.
@@ -1538,7 +1539,7 @@ The screenshot run also understands these variables:
   `setup-globe-name` in setup's first step; `company-search` and `company-find-row-N` for the
   rail's company search (`state` prints `company_search=` as `row:"query"`, or `closed`). `co-search`,
   `co-search-row-N`, `co-search-filter-{all|tasks|bots|messages|files|pages}`, `co-search-open`,
-  `co-search-reply`, `co-search-code`, `co-search-give`, `co-search-give-row` and
+  `co-search-reply`, `co-search-give`, `co-search-give-row` and
   `co-search-go-{inbox|home|bots}` for ⌘K's search inside a company; on Bots (`workers`),
   `bots-chip-N`, `bots-search`, `bots-group`, `bots-row-N`, `bots-message-N`, `bots-assign-N`,
   `bots-more-N`, `bots-raise-N`, `bots-set-role-N`, `bots-task-N`, `bots-task-assign-N`, `bots-hire`
@@ -2233,8 +2234,9 @@ loomfox browser click N | fill N --text T | send N | pay N | download N
   browser it is, or its first waiting step with the same buttons plus Always on this site (not
   for paying or signing in). Allow once approves, and Deny declines. Always on this site approves
   with a note and adds the action and host to the bot's `always` list, so the next such step
-  there goes on its own. Nothing approves a step without the user's click. Take over declines with a note and opens the bot's tab in Code on that page, so the
-  user can take the step themselves. A bot with a waiting browser approval shows as "needs you",
+  there goes on its own. Nothing approves a step without the user's click. Take over declines with a note and sends the bot's tab to that page, so the
+  user can take the step themselves: in Code the tab opens; elsewhere the mode stays and the tab
+  is the one its pane shows when you next open Code. A bot with a waiting browser approval shows as "needs you",
   and one that took a step in the last two minutes as "browsing" (`HomeView::browsing`, from
   `browser::last_steps`).
 - **Task page.** The layout of the AI Elements task boards: a 57px header (the id in mono, the
@@ -2349,6 +2351,16 @@ loomfox browser click N | fill N --text T | send N | pay N | download N
   while the sidebar is hidden (`sheets_drawn`). The menu bar fox may take you to Companies, as
   the top bar does: its New Task…, Search and More needs switch there when the mode you are in
   can't do them.
+- **Nothing else changes the mode.** Only the top nav does (the top bar's Companies / Code /
+  Market and its bell, the View menu's items, and the menu bar fox's Companies rows). Each of
+  these does its job where you are (tests `in_app_actions_keep_the_mode` and
+  `take_over_keeps_the_mode`, in `organisms/menu_bar.rs`):
+  - ⌘K's search in a company has no Open in Code; ↵ and ⌘↵ open the result in Companies.
+  - New company with a clone URL opens the Clone sheet over the new company's Home.
+  - New globe's Open a code project adds the folder in the mode you are in: linked to the
+    company in Companies (and Market), added and selected in Code.
+  - Take over on a browser approval answers it in place; outside Code the bot's tab waits as
+    its pane's tab for when you next open Code.
 - **Settings › Company.** A nav row (when a company is open) with the company's Name: Save or
   Enter renames it (`project::rename_company`); the folder keeps its id.
 - **Approval files and task.** The approval rail's Files are chips (basename, full path on hover);

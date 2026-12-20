@@ -321,8 +321,9 @@ impl Shell {
         cx.notify();
     }
 
-    /// Take over on a browser approval: the bot's step is declined, and its Browser tab opens
-    /// in Code on the step's page for you to do it yourself.
+    /// Take over on a browser approval: the bot's step is declined, and its Browser tab goes to
+    /// the step's page for you to do it yourself. In Code the tab opens; elsewhere the mode stays
+    /// and the tab is waiting there when you next open Code.
     pub(in crate::shell) fn take_over_browser(&mut self, n: u32, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
         let Some(company) = self.current_company().map(|company| company.path.clone()) else { return };
         self.take_over_in(company, n, window, cx);
@@ -368,10 +369,21 @@ impl Shell {
                 tabs.tabs.iter().position(|tab| tab.browser() == Some(&view)).map(|ix| (path.clone(), *pane, ix))
             })
         });
-        if let Some((path, pane, ix)) = found {
-            self.set_mode(crate::shell::CODE_MODE, window, cx);
+        let Some((path, pane, ix)) = found else { return };
+        if self.mode == crate::shell::CODE_MODE {
             self.need_action(NeedAction::OpenTab(path, pane, ix), window, cx);
+            return;
         }
+        // Elsewhere the answer is given where you are, and the mode stays (only the top nav
+        // changes it): the tab is the one its pane shows when you next open Code.
+        if let Some(set) = self.tab_sets.get_mut(&path)
+            && let Some(tabs) = set.panes.get_mut(&pane)
+            && ix < tabs.tabs.len()
+        {
+            set.focused = pane;
+            tabs.active = ix;
+        }
+        cx.notify();
     }
 }
 
