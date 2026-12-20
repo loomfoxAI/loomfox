@@ -38,9 +38,9 @@ const PAD: f32 = 32.0;
 /// What hangs under a node starts this far below it.
 const BELOW_GAP: f32 = 8.0;
 const NOTE_H: f32 = 18.0;
-/// An org chart card: a 30px face, the name with its role, and a line of up to two rows.
+/// An org chart card: a 30px face beside three lines: the name, its role, and what it is on.
 pub(in crate::shell) const ORG_W: f32 = 172.0;
-pub(in crate::shell) const ORG_H: f32 = 68.0;
+pub(in crate::shell) const ORG_H: f32 = 84.0;
 /// The chart is never drawn smaller than this to fit its card.
 const MIN_SCALE: f32 = 0.5;
 /// The dots behind the chart.
@@ -302,8 +302,8 @@ pub(in crate::shell) fn layout_with(items: &[Item], m: &Metrics) -> Layout {
 }
 
 impl Shell {
-    /// The org chart page: its header, the chart card (the status strip over the tree) and the
-    /// latest workflow run under it, with the selected bot's panel on the right.
+    /// The org chart page: its header and the chart card (the status strip over the tree), with
+    /// the selected bot's panel on the right. Workflows live on their own page.
     pub(in crate::shell) fn org_page(&self, company: &CompanyView, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let mut items: Vec<Item> = company
             .profiles
@@ -464,8 +464,18 @@ impl Shell {
                                 .min_w_0()
                                 .flex()
                                 .flex_col()
-                                .gap(k(3.0))
-                                .child(name_row(fox.name.clone(), role.clone(), scale, theme))
+                                .gap(k(2.0))
+                                // Name, then role, then what the bot is on: three lines, so a
+                                // long role is not cut to a few letters beside the name.
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(k(13.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(hex(0xf6f5f4))
+                                        .child(fox.name.clone()),
+                                )
+                                .children(role.clone().map(|role| div().truncate().text_size(k(12.5)).line_height(k(16.0)).text_color(theme.muted_foreground).child(role)))
                                 .child(
                                     div()
                                         .flex()
@@ -479,7 +489,7 @@ impl Shell {
                                         .children(line.glyph.map(|glyph| {
                                             div().flex_none().mt(k(2.0)).child(glyph_mark(glyph, 12.0 * scale, format!("org-node-glyph-{ix}"), theme, cx))
                                         }))
-                                        .child(div().min_w_0().line_clamp(2).text_ellipsis().child(line.text)),
+                                        .child(div().min_w_0().truncate().child(line.text)),
                                 ),
                         )
                         // A handle to drag by, over the card's right edge: on hover, and on every
@@ -722,8 +732,7 @@ impl Shell {
                             .child(
                                 page_body(div().flex().flex_col().gap(px(CARD_GAP)), true)
                                     .when_some(self.co.error.clone(), |this, error| this.child(error_line(error, theme)))
-                                    .child(probed("org-chart", card))
-                                    .children(self.org_workflow_strip(company, theme, cx)),
+                                    .child(probed("org-chart", card)),
                             ),
                     )
                     .children(toast),
@@ -732,11 +741,11 @@ impl Shell {
             .into_any_element()
     }
 
-    /// "Org chart & workflows", how many bots and workflows, New workflow and New bot.
+    /// "Org chart", how many bots, who leads, and New bot.
     fn org_header(&self, company: &CompanyView, theme: &Theme, cx: &mut Context<Self>) -> Div {
         let bots = company.profiles.iter().filter(|fox| !fox.pending).count();
         let waiting = company.profiles.iter().filter(|fox| fox.pending).count();
-        let summary = [(bots, "org.bots"), (waiting, "org.waiting_approval"), (company.workflows.len(), "org.workflows")]
+        let summary = [(bots, "org.bots"), (waiting, "org.waiting_approval")]
             .into_iter()
             .filter(|(n, _)| *n > 0)
             .map(|(n, key)| crate::i18n::count(n, key))
@@ -768,14 +777,6 @@ impl Shell {
                         .on_click(cx.listener(|this, _, _, cx| this.open_make_lead(None, cx))),
                 ))
             })
-            .child(probed(
-                "org-new-workflow",
-                Button::new("org-new-workflow", t!("org.new_workflow").to_string())
-                    .variant(ButtonVariant::Outline)
-                    .size(ButtonSize::Sm)
-                    .rounded_full()
-                    .on_click(cx.listener(|this, _, window, cx| this.new_workflow(window, cx))),
-            ))
             .child(probed(
                 "org-new-worker",
                 org_side::action_pill("org-new-worker", t!("org.new_bot").to_string(), true)
