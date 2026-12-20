@@ -78,6 +78,12 @@ pub(in crate::shell) fn apply_pick(spec: &mut loomfox_agents::catalog::AgentSpec
     spec.args.extend(loomfox_core::hire::effort_args(spec.caps, pick.effort.as_deref().unwrap_or_default()));
 }
 
+/// The tag a bot on Ollama runs (`caps`: its own agent's), the one model its pills offer; None
+/// on the cloud.
+pub(in crate::shell) fn ollama_tag(company: &std::path::Path, fox: &str, caps: &Caps) -> Option<String> {
+    loomfox_core::ollama::run_for(company, fox, caps).ok().flatten().map(|run| run.model)
+}
+
 /// The model the next turn runs with: this DM's choice, else the bot's saved one.
 pub(in crate::shell) fn effective_model(saved: &str, pick: &Pick) -> String {
     pick.model.clone().unwrap_or_else(|| saved.to_string())
@@ -287,7 +293,13 @@ impl Shell {
         if pick.other.as_ref().is_some_and(|other| self.agents.spec(&other.agent).is_some_and(|spec| !spec.caps.one_shot.answers())) {
             pick.other = None;
         }
-        dm_choice(&self.agents.worker_agent(&fox.agent), &worker::model(company, &fox.id), &pick)
+        let own = self.agents.worker_agent(&fox.agent);
+        let mut choice = dm_choice(&own, &worker::model(company, &fox.id), &pick);
+        // A bot on Ollama answers on its tag, on any agent that can run there.
+        if let Some(tag) = self.agents.spec(&choice.agent).and_then(|spec| ollama_tag(company, &fox.id, spec.caps)) {
+            choice.model = tag;
+        }
+        choice
     }
 
     /// The writer for `fox`'s DM's next turn: the agent chosen there with its model and effort,
@@ -298,9 +310,11 @@ impl Shell {
             return Err(t!("dm.not_installed_here", name = spec.name).into_owned());
         }
         let mut writer = self.writer_on(company, fox, &choice.agent)?;
-        writer.model = choice.model.clone();
+        // A bot on Ollama answers on its tag, whatever a pill was left on.
+        let model = writer.ollama.as_ref().map_or(choice.model, |run| run.model.clone());
+        writer.model = model.clone();
         writer.effort = choice.effort;
-        Ok((writer, WrittenBy { agent: choice.agent, model: choice.model }))
+        Ok((writer, WrittenBy { agent: choice.agent, model }))
     }
 
     /// "Codex · Default" for an answer's header: the agent and model that wrote it. None for an
@@ -363,6 +377,12 @@ impl Shell {
         let choice = self.dm_choice_of(&company.path, fox);
         let detected = self.agents.detected;
         let rows = agent_rows(&self.agents.specs, |spec| detected.then(|| self.agents.location(spec).is_some()), &own);
+        // A bot on Ollama: an agent that can't run there says it answers on its own cloud.
+        let on_ollama = loomfox_core::ollama::runs_on(&company.path, &fox.id) == Ok(loomfox_core::ollama::RunsOn::Ollama);
+        let named = |row: &AgentRow| match on_ollama && row.caps.ollama == loomfox_core::agents::Ollama::None {
+            true => t!("dm.own_cloud", name = row.name).into_owned(),
+            false => row.name.clone(),
+        };
         let Some(chosen) = rows.iter().find(|row| row.id == choice.agent).or_else(|| rows.iter().find(|row| row.id == own)).cloned() else { return Vec::new() };
         let open = |which: Menu| self.direct.menu == Some((SURFACE, which));
         let muted = theme.muted_foreground;
@@ -370,7 +390,7 @@ impl Shell {
 
         // Agent.
         let lead = agent_mark(&chosen.id, &chosen.name, 18.0).into_any_element();
-        let mut menu = self.pill_menu(SURFACE, Some(lead), (None, chosen.name.clone()), Menu::Agent, theme, cx).width(px(320.0));
+        let mut menu = self.pill_menu(SURFACE, Some(lead), (None, named(&chosen)), Menu::Agent, theme, cx).width(px(320.0));
         for row in &rows {
             let mark = agent_mark(&row.id, &row.name, 16.0);
             if let Some(why) = row.why {
@@ -379,7 +399,7 @@ impl Shell {
                 continue;
             }
             let (id, agent, own) = (fox.id.clone(), row.id.clone(), own.clone());
-            menu = menu.item(MenuItem::new(row.name.clone()).icon(mark).radio(row.id == chosen.id).on_select(cx.listener(move |this, _, _, cx| {
+            menu = menu.item(MenuItem::new(named(row)).icon(mark).radio(row.id == chosen.id).on_select(cx.listener(move |this, _, _, cx| {
                 let (agent, own) = (agent.clone(), own.clone());
                 this.bot_choose(&id, move |pick| choose_agent_in_dm(pick, &own, &agent), cx);
             })));
@@ -395,10 +415,14 @@ impl Shell {
         // Model: the chosen agent's.
         let row_saved = if chosen.id == own { saved.as_str() } else { "" };
         let known = if open(Menu::Model) { self.known_models(&chosen.id) } else { Vec::new() };
-        let models = with_known(dm_models(chosen.caps, row_saved), &known);
+        let tag = ollama_tag(&company.path, &fox.id, chosen.caps);
+        let models = match &tag {
+            Some(tag) => vec![(tag.clone(), tag.clone())],
+            None => with_known(dm_models(chosen.caps, row_saved), &known),
+        };
         let lead = model_mark(&chosen.id, &chosen.name, &choice.model, 14.0, theme.foreground);
         let shown = model_words(chosen.caps, &choice.model);
-        let mut menu = self.pill_menu(SURFACE, Some(lead), (None, shown), Menu::Model, theme, cx).width(px(240.0)).label(chosen.name.clone());
+        let mut menu = self.pill_menu(SURFACE, Some(lead), (None, shown), Menu::Model, theme, cx).width(px(240.0)).label(named(&chosen));
         for (value, label) in models {
             let selected = value == choice.model;
             let mark = model_mark(&chosen.id, &chosen.name, &value, 14.0, muted);
@@ -486,9 +510,13 @@ impl Shell {
         let mut pills = Vec::new();
 
         let known = if open(Menu::Model) { self.known_models(&agent) } else { Vec::new() };
-        let models = with_known(model_choices(spec.caps, &saved), &known);
+        let tag = ollama_tag(&company.path, &fox.id, spec.caps);
+        let models = match &tag {
+            Some(tag) => vec![(tag.clone(), tag.clone())],
+            None => with_known(model_choices(spec.caps, &saved), &known),
+        };
         if !models.is_empty() {
-            let current = effective_model(&saved, &pick);
+            let current = tag.clone().unwrap_or_else(|| effective_model(&saved, &pick));
             let shown = if current.is_empty() { t!("dm.default").into_owned() } else { label_of(&models, &current) };
             let lead = crate::shell::atoms::logos::model_mark(&agent, &spec.name, &current, 14.0, theme.foreground);
             let mut menu = self.pill_menu(surface, Some(lead), (None, shown), Menu::Model, theme, cx).label(spec.name.clone());

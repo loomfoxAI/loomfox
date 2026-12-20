@@ -125,7 +125,9 @@ impl ChatScroll {
         if state.jump && let Some(top) = state.line_top {
             state.jump = false;
             jumped = true;
-            self.go_to(top);
+            // `state` is borrowed here: `scroll_to` leaves it alone.
+            state.pinned = false;
+            self.scroll_to(top);
         }
         let settled = state.settled && !state.jump && !jumped;
         let pinned = settled && sticks(state.pinned, state.last, scrolled, max);
@@ -199,15 +201,16 @@ impl ChatScroll {
         let top = self.state.borrow().line_top;
         match top {
             Some(top) => {
-                self.go_to(top);
+                self.state.borrow_mut().pinned = false;
+                self.scroll_to(top);
                 window.refresh();
             },
             None => self.state.borrow_mut().jump = true,
         }
     }
 
-    fn go_to(&self, top: Pixels) {
-        self.state.borrow_mut().pinned = false;
+    /// Scrolls so `top` sits just under the bar. Never borrows `state`: `frame` holds it.
+    fn scroll_to(&self, top: Pixels) {
         let max = self.handle.max_offset().y;
         let y = (top - px(LINE_MARGIN)).max(px(0.0)).min(max);
         let x = self.handle.offset().x;
@@ -238,6 +241,22 @@ impl ChatScroll {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opening_onto_unread_messages_goes_to_the_new_line_without_a_double_borrow() {
+        // Opened with a message that came after what you'd read: it waits for the New line.
+        let scroll = ChatScroll::default();
+        let first = scroll.frame("dm-reed", 2, false, &[200], 100, 300);
+        assert_eq!(first.unread, 1);
+        assert_eq!(first.line, Some(100));
+        // A frame laid the New line out (its probe), then the next frame goes there. This
+        // panicked with "already borrowed" when the jump borrowed the state `frame` held.
+        scroll.state.borrow_mut().line_top = Some(px(500.0));
+        scroll.frame("dm-reed", 2, false, &[200], 100, 301);
+        let state = scroll.state.borrow();
+        assert!(!state.jump, "it went to the line once");
+        assert!(!state.pinned, "going up to the line lets go of the bottom");
+    }
 
     #[test]
     fn your_own_message_always_follows() {

@@ -197,8 +197,24 @@ impl Shell {
                     .text_size(px(13.0))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(gpui::rgb(0x8E8D91))
-                    .child(icon(FOLDER).size(px(14.0)).text_color(gpui::rgb(0x8E8D91)))
-                    .child(div().min_w_0().truncate().child(project))
+                    .child({
+                        // The project's folder opens its page.
+                        let id = data.project_id.clone();
+                        probed(
+                            "tp-crumb-project",
+                            div()
+                                .id("tp-crumb-project")
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .cursor_pointer()
+                                .hover(|this| this.text_color(theme.foreground))
+                                .child(icon(FOLDER).size(px(14.0)))
+                                .child(div().min_w_0().truncate().child(project))
+                                .on_click(cx.listener(move |this, _, _, cx| this.open_project_page(&id, cx))),
+                        )
+                    })
                     .child(div().flex_none().text_color(gpui::rgb(0x3A3A3D)).child("/"))
                     .child(crate::shell::atoms::task_key::task_key(id, px(12.5)).text_color(gpui::rgb(0xAAA9AD))),
             ))
@@ -369,7 +385,24 @@ impl Shell {
         let mut first = true;
         for part in [
             asked.map(|asked| div().flex_none().child(asked).into_any_element()),
-            project.map(|name| div().flex_none().flex().items_center().gap(px(5.0)).child(icon(FOLDER).size(px(13.0)).text_color(gpui::rgb(0x8E8D91))).child(name).into_any_element()),
+            project.map(|name| {
+                let id = data.project_id.clone();
+                probed(
+                    "tp-meta-project",
+                    div()
+                    .id("tp-meta-project")
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .cursor_pointer()
+                    .hover(|this| this.text_color(theme.foreground))
+                    .child(icon(FOLDER).size(px(13.0)))
+                    .child(name)
+                    .on_click(cx.listener(move |this, _, _, cx| this.open_project_page(&id, cx))),
+                )
+                .into_any_element()
+            }),
             goal.map(|goal| div().min_w_0().truncate().child(goal).into_any_element()),
         ]
         .into_iter()
@@ -812,6 +845,22 @@ mod tests {
         assert!(shown(cx, "tp-strip") && !shown(cx, "tp-crumb"), "scrolled past the title: the strip with id, title and status");
         click(cx, "tp-strip-title");
         assert!(shown(cx, "tp-crumb"), "its title scrolls back to the brief");
+    }
+
+    /// The bug: the project folder on a task page ("calc / CLC-5", and "calc" under the title)
+    /// couldn't be clicked. Both open the project's page.
+    #[gpui::test]
+    fn the_project_folder_on_a_task_opens_the_project(cx: &mut TestAppContext) {
+        let (_dir, root, project, made) = page_root(TaskStatus::Doing);
+        let (shell, cx) = open_page(cx, &root, &made.key);
+        for name in ["tp-crumb-project", "tp-meta-project"] {
+            click(cx, name);
+            assert_eq!(shell.read_with(cx, |shell, _| shell.co.page.clone()), crate::shell::templates::companies::Page::Project(project.id.clone()), "{name}");
+            let key = made.key.clone();
+            let id = project.id.clone();
+            shell.update_in(cx, |shell, window, cx| shell.open_task_page(&id, &key, window, cx));
+            cx.run_until_parked();
+        }
     }
 
     #[gpui::test]

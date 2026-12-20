@@ -32,6 +32,8 @@ pub(in crate::shell) struct Lead {
     pub caps: &'static loomfox_core::agents::Caps,
     pub command: String,
     pub model: String,
+    /// Its run on Ollama, when it runs there.
+    pub ollama: Option<loomfox_core::ollama::Run>,
 }
 
 impl Shell {
@@ -43,7 +45,9 @@ impl Shell {
             return Err(self.agents.no_agent());
         }
         let spec = self.agents.spec(&agent).ok_or_else(|| format!("{} runs an agent Loomfox doesn't know.", lead.name))?;
-        Ok(Lead { name: lead.name.clone(), caps: spec.caps, command: spec.command.clone(), model: loomfox_core::worker::model(&company.path, &lead.id) })
+        // A lead on Ollama reads on Ollama, or not at all.
+        let ollama = loomfox_core::ollama::run_for(&company.path, &lead.id, spec.caps)?;
+        Ok(Lead { name: lead.name.clone(), caps: spec.caps, command: spec.command.clone(), model: loomfox_core::worker::model(&company.path, &lead.id), ollama })
     }
 
     /// Dry run: the draft as it stands (saved or not) to the lead, off the UI thread.
@@ -75,10 +79,10 @@ impl Shell {
         let seq = self.wf.dry_seq;
         self.wf.dry = Some(Dry::Running(lead.name.clone()));
         cx.notify();
-        let (caps, command, who, model) = (lead.caps, lead.command, lead.name, lead.model);
+        let (caps, command, who, model, ollama) = (lead.caps, lead.command, lead.name, lead.model, lead.ollama);
         let job = cx.background_executor().spawn(async move {
             let (program, path) = crate::shell::pages::hire_page::agent_program(&command)?;
-            let runner = loomfox_core::notes_skill::Agent { caps, program: &program, path: &path, model: &model };
+            let runner = loomfox_core::notes_skill::Agent { caps, program: &program, path: &path, model: &model, ollama: ollama.as_ref() };
             workflow::dry_run(&company_path, &draft, &offer, &runner, &scratch, crate::shell::pages::hire_page::DRAFT_TIMEOUT)
         });
         cx.spawn_in(window, async move |this, cx| {

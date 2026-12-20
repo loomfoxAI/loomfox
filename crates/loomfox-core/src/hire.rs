@@ -367,14 +367,47 @@ pub fn one_shot_call(
     reading: Option<&Path>,
     scratch: &Path,
 ) -> Result<OneShotCall, String> {
+    one_shot_call_on(caps, None, model, effort, system, prompt, reading, scratch)
+}
+
+/// [`one_shot_call`] on `ollama` when the writer is a bot that runs there
+/// ([`crate::ollama::run_for`]): its tag in place of `model`, with Codex's provider flags
+/// ([`crate::ollama::provider_args`]), or for Claude Code the environment that points it there
+/// ([`crate::ollama::env`]), also in its `--settings`.
+#[allow(clippy::too_many_arguments)]
+pub fn one_shot_call_on(
+    caps: &crate::agents::Caps,
+    ollama: Option<&crate::ollama::Run>,
+    model: &str,
+    effort: &str,
+    system: &str,
+    prompt: &str,
+    reading: Option<&Path>,
+    scratch: &Path,
+) -> Result<OneShotCall, String> {
     use crate::agents::OneShot;
+    let ollama = ollama.filter(|_| caps.ollama != crate::agents::Ollama::None);
+    let model = ollama.map_or(model, |run| run.model.as_str());
     let mut args = one_shot_args_reading(caps, model, reading)?;
+    let mut env = Vec::new();
+    if let Some(run) = ollama {
+        args.extend(crate::ollama::provider_args(caps, run));
+        if let Some(extra) = crate::ollama::settings_env(caps, run) {
+            for arg in args.iter_mut().filter(|arg| arg.starts_with("--settings=")) {
+                let mut settings: serde_json::Value = serde_json::from_str(&arg["--settings=".len()..]).unwrap_or_else(|_| serde_json::json!({}));
+                if let Some(map) = settings.as_object_mut() {
+                    map.insert("env".into(), extra.clone());
+                }
+                *arg = format!("--settings={settings}");
+            }
+        }
+        env.extend(crate::ollama::env(caps, run));
+    }
     args.extend(effort_args(caps, effort));
     std::fs::create_dir_all(scratch).map_err(|error| format!("{}: {error}", scratch.display()))?;
     let dir = tempfile::Builder::new().prefix("call-").tempdir_in(scratch).map_err(|error| error.to_string())?;
     private_dir(dir.path())?;
     std::fs::create_dir(dir.path().join("run")).map_err(|error| error.to_string())?;
-    let mut env = Vec::new();
     let system = system.trim();
     match caps.one_shot {
         OneShot::Claude if !system.is_empty() => {
@@ -473,9 +506,14 @@ fn full_prompt(caps: &crate::agents::Caps, system: &str, prompt: &str) -> String
 /// under `scratch`. Returns what it printed, or a plain error; past `timeout` it is ended with
 /// everything it started.
 pub fn run(program: &Path, args: &[String], prompt: &str, path: &str, scratch: &Path, timeout: Duration) -> Result<String, String> {
+    run_with(program, args, prompt, path, &[], scratch, timeout)
+}
+
+/// [`run`] with `env` given to the agent besides (a bot on Ollama's, [`crate::ollama::env`]).
+pub fn run_with(program: &Path, args: &[String], prompt: &str, path: &str, env: &[(String, String)], scratch: &Path, timeout: Duration) -> Result<String, String> {
     std::fs::create_dir_all(scratch).map_err(|error| format!("{}: {error}", scratch.display()))?;
     let cwd = tempfile::Builder::new().prefix("hire-").tempdir_in(scratch).map_err(|error| error.to_string())?;
-    run_in(program, args, prompt, path, cwd.path(), &[], timeout)
+    run_in(program, args, prompt, path, cwd.path(), env, timeout)
 }
 
 /// [`run`], in `cwd` itself.
@@ -689,6 +727,49 @@ mod tests {
             }
         }
         assert!(check_model("-m").is_err() && check_model("claude-opus-4-1").is_ok());
+        // Ollama's tags: a name, a size after `:`, a Hugging Face path and quantisation.
+        for tag in ["qwen3:8b", "hf.co/a/b:Q4_K_M", "gpt-oss:20b", "qwen3-coder", "gpt-oss:120b-cloud"] {
+            assert!(check_model(tag).is_ok(), "{tag}");
+        }
+        for bad in ["-x", "a b", "a=b", "qwen3:8b --yolo", "a\tb"] {
+            assert!(check_model(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// A bot on Ollama asks it, not the cloud: Claude Code with Ollama's environment (in its
+    /// `--settings` too) and the tag; Codex with Loomfox's provider for the host. Without a
+    /// run, the call is as before.
+    #[test]
+    fn a_one_shot_call_on_ollama_goes_to_ollama() {
+        use crate::agents::{CLAUDE, CODEX, GEMINI};
+        let dir = tempfile::tempdir().unwrap();
+        let scratch = dir.path().join("scratch");
+        let run = crate::ollama::Run { host: crate::ollama::DEFAULT_HOST.into(), model: "qwen3:8b".into() };
+        let claude = one_shot_call_on(&CLAUDE, Some(&run), "opus", "", "Be Mira.", "hi", None, &scratch).unwrap();
+        assert!(claude.args.contains(&"--model=qwen3:8b".to_string()) && !claude.args.iter().any(|arg| arg == "--model=opus"), "{:?}", claude.args);
+        let env: std::collections::HashMap<&str, &str> = claude.env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        assert_eq!(env["ANTHROPIC_BASE_URL"], crate::ollama::DEFAULT_HOST);
+        assert_eq!(env["ANTHROPIC_AUTH_TOKEN"], "ollama");
+        assert_eq!(env["ANTHROPIC_API_KEY"], "");
+        assert_eq!(env["ANTHROPIC_DEFAULT_HAIKU_MODEL"], "qwen3:8b");
+        let settings = claude.args.iter().find_map(|arg| arg.strip_prefix("--settings=")).unwrap();
+        let settings: serde_json::Value = serde_json::from_str(settings).unwrap();
+        assert_eq!(settings["disableAllHooks"], true);
+        assert_eq!(settings["env"]["ANTHROPIC_BASE_URL"], crate::ollama::DEFAULT_HOST);
+        assert_eq!(claude.args.iter().filter(|arg| arg.starts_with("--settings")).count(), 1);
+        let codex = one_shot_call_on(&CODEX, Some(&run), "gpt-5", "", "", "hi", None, &scratch).unwrap();
+        let provider = format!(r#"model_providers.loomfox_ollama={{name="Ollama",base_url="{}/v1",wire_api="responses"}}"#, crate::ollama::DEFAULT_HOST);
+        for flag in ["exec", "--ignore-user-config", provider.as_str(), r#"model_provider="loomfox_ollama""#, "--model=qwen3:8b"] {
+            assert!(codex.args.iter().any(|arg| arg == flag), "{flag}: {:?}", codex.args);
+        }
+        assert!(!codex.args.iter().any(|arg| arg.contains("oss")), "never --oss's own provider: {:?}", codex.args);
+        assert!(codex.env.is_empty());
+        // Not set: the cloud call is unchanged; an agent with no Ollama option ignores a run.
+        let cloud = one_shot_call_on(&CLAUDE, None, "opus", "", "", "hi", None, &scratch).unwrap();
+        assert_eq!(cloud.args, one_shot_call(&CLAUDE, "opus", "", "", "hi", None, &scratch).unwrap().args);
+        assert!(cloud.env.is_empty() && cloud.args.contains(&"--model=opus".to_string()));
+        let gemini = one_shot_call_on(&GEMINI, Some(&run), "", "", "", "hi", None, &scratch).unwrap();
+        assert!(!gemini.args.iter().any(|arg| arg.contains("qwen3") || arg.contains("oss")) && gemini.env.iter().all(|(key, _)| !key.starts_with("ANTHROPIC")));
     }
 
     /// Codex is handed the pictures as images; a text file it reads in its sandbox.

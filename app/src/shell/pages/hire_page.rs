@@ -162,6 +162,8 @@ pub(in crate::shell) struct Writer {
     /// The effort or reasoning level to ask for (`""`: the agent's own).
     pub effort: String,
     pub system: String,
+    /// A bot that runs on Ollama, on its own agent: the call goes there, on its tag.
+    pub ollama: Option<loomfox_core::ollama::Run>,
 }
 
 impl Shell {
@@ -250,6 +252,7 @@ impl Shell {
             model: String::new(),
             effort: String::new(),
             system: String::new(),
+            ollama: None,
         })
     }
 
@@ -297,16 +300,18 @@ impl Shell {
             return Err(hire::cant_write_as(&fox.name, &spec.name, &self.one_shot_agents()));
         }
         let own = self.agents.worker_agent(&fox.agent) == agent;
+        let (model, ollama) = writer_model(company, &fox.id, own, spec.caps)?;
         Ok(Writer {
             who: fox.name.clone(),
             caps: spec.caps,
             command: spec.command.clone(),
-            model: if own { worker::model(company, &fox.id) } else { String::new() },
+            model,
             effort: String::new(),
             // Who it is first, then how it works: the same order its sessions get.
             system: worker::settings(company, &fox.id)
                 .map(|s| worker::system_prompt(&s.soul, &s.instructions, &[], &[], ""))
                 .unwrap_or_default(),
+            ollama,
         })
     }
 
@@ -340,7 +345,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Result<(String, gpui::Task<Result<String, String>>), String> {
         let scratch = hire::scratch_dir(&crate::ui_state::state_dir().unwrap_or_else(std::env::temp_dir));
-        let call = hire::one_shot_call(writer.caps, &writer.model, &writer.effort, &writer.system, &prompt, reading.as_ref().map(|read| read.dir()), &scratch)?;
+        let call = hire::one_shot_call_on(writer.caps, writer.ollama.as_ref(), &writer.model, &writer.effort, &writer.system, &prompt, reading.as_ref().map(|read| read.dir()), &scratch)?;
         let command = writer.command.clone();
         let task = cx.background_executor().spawn(async move {
             // Held until the call ends, even when it is dropped: then the copies go.
@@ -932,9 +937,55 @@ pub(in crate::shell) fn trust_toggle(
         .into_any_element()
 }
 
+/// The model a writer as bot `id` asks for with agent `caps` (`own`: the bot's own agent), and
+/// its run on Ollama. A bot on Ollama writes there on any agent that can run there, its own or
+/// one a DM picked, with its tag; one whose run can't be made writes nothing. An agent with no
+/// Ollama option (Gemini) a DM picked runs on its own cloud with its own default model.
+pub(in crate::shell) fn writer_model(company: &std::path::Path, id: &str, own: bool, caps: &'static loomfox_core::agents::Caps) -> Result<(String, Option<loomfox_core::ollama::Run>), String> {
+    let ollama = loomfox_core::ollama::run_for(company, id, caps)?;
+    let model = match &ollama {
+        Some(run) => run.model.clone(),
+        None if own => worker::model(company, id),
+        None => String::new(),
+    };
+    Ok((model, ollama))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A bot on Ollama writes on Ollama through any agent that can run there, not only its own;
+    /// one whose `runs_on` can't be read writes nothing; Gemini, picked for a DM, keeps its own
+    /// model on its own cloud.
+    #[test]
+    fn a_bot_on_ollama_writes_on_ollama_through_any_agent_that_can() {
+        use loomfox_core::agents::{CLAUDE, CODEX, GEMINI};
+        use loomfox_core::ollama::{DEFAULT_HOST, RunsOn};
+        let dir = tempfile::tempdir().unwrap();
+        let company = dir.path().join("globes/g/companies/acme");
+        std::fs::create_dir_all(company.join("foxes")).unwrap();
+        let new = loomfox_core::fox::NewFox { name: "fern".into(), role: "dev".into(), model: "qwen3:8b".into(), ..Default::default() };
+        loomfox_core::fox::create_fox(&company, &new).unwrap();
+        loomfox_core::worker::set_runs_on(&company, "fern", RunsOn::Ollama).unwrap();
+        // fern's own agent is Claude Code; Codex is picked for this DM.
+        let (model, run) = writer_model(&company, "fern", false, &CODEX).unwrap();
+        let run = run.expect("Codex can run on Ollama");
+        assert_eq!((model.as_str(), run.host.as_str()), ("qwen3:8b", DEFAULT_HOST));
+        let call = hire::one_shot_call_on(&CODEX, Some(&run), &model, "", "", "hi", None, &dir.path().join("s")).unwrap();
+        assert!(call.args.iter().any(|arg| arg.contains("model_providers.loomfox_ollama=")) && call.args.contains(&"--model=qwen3:8b".to_string()), "{:?}", call.args);
+        let (_, own) = writer_model(&company, "fern", true, &CLAUDE).unwrap();
+        let call = hire::one_shot_call_on(&CLAUDE, own.as_ref(), "qwen3:8b", "", "", "hi", None, &dir.path().join("s")).unwrap();
+        assert!(call.env.iter().any(|(key, value)| key == "ANTHROPIC_BASE_URL" && value == DEFAULT_HOST), "{:?}", call.env);
+        // Gemini, picked by you: its own cloud, its own default, never the tag.
+        assert_eq!(writer_model(&company, "fern", false, &GEMINI).unwrap(), (String::new(), None));
+        // A runs_on that can't be read: nothing is written, on any agent that could run there.
+        let fox = company.join("foxes/fern/fox.toml");
+        let text = std::fs::read_to_string(&fox).unwrap().replace("runs_on = \"ollama\"", "runs_on = 3");
+        std::fs::write(&fox, text).unwrap();
+        assert!(writer_model(&company, "fern", false, &CODEX).is_err());
+        assert!(writer_model(&company, "fern", true, &CLAUDE).is_err());
+    }
 
     #[test]
     fn a_new_hire_grants_nothing() {

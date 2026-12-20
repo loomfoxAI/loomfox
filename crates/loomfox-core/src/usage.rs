@@ -568,6 +568,25 @@ pub fn sessions(company: &Path) -> Vec<Session> {
     out
 }
 
+/// [`sessions`], and the runs of your direct messages to each bot (kept in its DM folder,
+/// `direct/{bot}/sessions`, project empty): what spend, budgets and `loomfox usage` count. Only
+/// spend reads these; the runs and tasks surfaces keep to [`sessions`].
+pub fn spend_sessions(company: &Path) -> Vec<Session> {
+    let mut out = sessions(company);
+    for (_, dir) in crate::subdirs(&company.join("direct")) {
+        for entry in crate::list_dir(&dir.join("sessions")) {
+            if !entry.is_dir
+                && entry.name.ends_with(".jsonl")
+                && let Some(session) = read_session(&entry.path, "")
+            {
+                out.push(session);
+            }
+        }
+    }
+    out.sort_by_key(|session| session.started);
+    out
+}
+
 /// One line of a month file.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Line {
@@ -739,7 +758,7 @@ fn most_first(map: HashMap<String, f64>) -> Vec<(String, f64)> {
 }
 
 /// `month`'s spend from its month file, split by day, bot, project, model and run. `sessions`
-/// (from [`sessions`]) name each run's task and outcome.
+/// (from [`spend_sessions`]) name each run's task and outcome.
 pub fn month_report(company: &Path, month: &str, sessions: &[Session]) -> MonthReport {
     let mut report =
         MonthReport { month: month.to_string(), by_day: vec![0.0; days_in_month(month)], ..MonthReport::default() };
@@ -966,7 +985,7 @@ pub struct TaskSpend {
 pub fn fox_costs(company: &Path, fox: &str, month: &str) -> FoxCosts {
     let lines: Vec<Line> = read_month(company, month).into_iter().filter(|line| line.fox.as_deref() == Some(fox)).collect();
     let by_id: HashMap<String, Session> =
-        sessions(company).into_iter().map(|session| (session.id.clone(), session)).collect();
+        spend_sessions(company).into_iter().map(|session| (session.id.clone(), session)).collect();
     let mut costs = FoxCosts { by_day: vec![0.0; days_in_month(month)], ..FoxCosts::default() };
     let mut agents: BTreeMap<String, (HashMap<String, u64>, u64, f64)> = BTreeMap::new();
     let mut tasks: BTreeMap<(String, Option<String>), (HashSet<String>, f64)> = BTreeMap::new();
@@ -1094,7 +1113,7 @@ impl Scanner {
     /// Every month's lines, from the company's sessions.
     pub fn scan(&mut self, company: &Path) -> BTreeMap<String, Vec<Line>> {
         let mut months: BTreeMap<String, BTreeMap<(String, String, u32), Line>> = BTreeMap::new();
-        for session in sessions(company) {
+        for session in spend_sessions(company) {
             for message in self.session_messages(&session) {
                 let at = if message.at == 0 { session.started } else { message.at };
                 let month = time::month_of(at);
@@ -1550,6 +1569,38 @@ mod tests {
             messages[1].tokens,
             Tokens { input: 1, output: 2, cache_write_5m: 3, cache_write_1h: 4, cache_read: 0 }
         );
+    }
+
+    /// The bug: `loomfox usage` showed Reed $0.00 though he answered DMs. A DM run's session
+    /// (in the bot's DM folder) counts toward its bot's spend; the runs and tasks surfaces don't
+    /// list it as a project's session.
+    #[test]
+    fn a_dm_run_counts_toward_its_bots_spend() {
+        let dir = tempfile::tempdir().unwrap();
+        let company = dir.path().join("calc_works");
+        let dm = crate::workflow_chat::dir(&company, "reed").join("sessions");
+        std::fs::create_dir_all(&dm).unwrap();
+        let transcript = dir.path().join("t.jsonl");
+        std::fs::write(
+            &transcript,
+            r#"{"type":"assistant","timestamp":"2026-12-04T10:00:00Z","message":{"id":"m1","model":"claude-opus-5-5","usage":{"input_tokens":1000000,"output_tokens":0}}}"#.to_string() + "\n",
+        )
+        .unwrap();
+        let session = format!(
+            "{}\n{}\n",
+            r#"{"ts":"2026-12-04T09:59:00Z","event":"start","session":"d1","agent":"claude","fox":"reed","worktree":"/x","cmd":"claude"}"#,
+            serde_json::json!({"ts":"2026-12-04T09:59:01Z","event":"transcript","path":transcript})
+        );
+        std::fs::write(dm.join("d1.jsonl"), session).unwrap();
+        assert!(Scanner::default().update(&company).contains(&"2026-12".to_string()));
+        let lines = read_month(&company, "2026-12");
+        assert_eq!(lines.len(), 1);
+        assert_eq!((lines[0].fox.as_deref(), lines[0].project.as_str()), (Some("reed"), ""));
+        assert!(lines[0].usd.is_some_and(|usd| usd > 0.0));
+        assert!(spend_by_fox(&company, "2026-12")["reed"] > 0.0);
+        assert!(fox_costs(&company, "reed", "2026-12").usd > 0.0);
+        assert!(sessions(&company).is_empty(), "not a project's or channel's session");
+        assert_eq!(spend_sessions(&company).len(), 1);
     }
 
     #[test]

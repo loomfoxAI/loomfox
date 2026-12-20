@@ -53,6 +53,7 @@ pub mod import;
 pub mod git;
 pub mod github;
 pub mod goal;
+pub mod ollama;
 pub mod org;
 pub mod portraits;
 pub mod pr;

@@ -600,8 +600,8 @@ pub fn start(host: &Arc<Host>, company: &Company, spec: AgentSpec, start: Start)
     let file = SessionFile::new(&project.sessions_dir()).map_err(|error| format!("Could not make a session file: {error}"))?;
     let skills = crate::dir().map(|dir| loomfox_core::session_skills::scratch(&dir));
     let session = skills.as_deref().map(|scratch| (scratch, file.id.as_str()));
-    let setup = loomfox_core::worker::session_args(&company.path, worker, &spec.id, spec.caps, &project.sessions_dir(), session)?;
-    spec.args.splice(0..0, setup.args.iter().cloned());
+    let mut setup = loomfox_core::worker::session_args(&company.path, worker, &spec.id, spec.caps, &project.sessions_dir(), session)?;
+    setup.put_on(&mut spec.args, &mut spec.env);
     // An agent with no flag for the worker's instructions is told them before the prompt.
     let prompt = setup.prompt(Some(prompt)).unwrap_or_default();
     spec.args.splice(0..0, trusted);
@@ -1726,6 +1726,9 @@ mod tests {
         folder_trust::grant(&company.path, "reed", &claude_json).unwrap();
         let company = Company::open(&company.path).unwrap();
         let DmStart::Run(n) = dm_wake(&host, &company, "reed", "first".into(), Some("first".into()), trusting.clone(), &claude_json, None).unwrap() else { panic!("held") };
+        // Its DM run's session is Reed's, so its spend counts toward Reed (`loomfox usage`, budgets).
+        let dm_sessions = loomfox_core::workflow_chat::dir(&company.path, "reed").join("sessions");
+        assert!(loomfox_core::usage::spend_sessions(&company.path).iter().any(|session| session.fox.as_deref() == Some("reed") && session.file.parent() == Some(dm_sessions.as_path())));
         folder_trust::revoke_bot(&company.path, "reed", &claude_json).unwrap();
         let company = Company::open(&company.path).unwrap();
         assert_eq!(dm_wake(&host, &company, "reed", "second".into(), Some("second".into()), trusting, &claude_json, None), Ok(DmStart::Held));

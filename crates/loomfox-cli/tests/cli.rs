@@ -1961,6 +1961,63 @@ fn a_claude_workers_session_is_clean_unless_it_uses_your_setup() {
     assert_eq!(std::fs::read_to_string(&settings).unwrap(), r#"{"permissions":{"defaultMode":"acceptEdits"}}"#);
 }
 
+/// `loomfox agent launch` starts a bot on Ollama with Ollama's environment, through the login
+/// shell, over a key your shell exports: Claude Code with the tag, the host, a token that isn't
+/// your login and an empty API key (also in its one --settings); Codex with Loomfox's provider for the host and the tag, never `--oss`.
+/// Set to Ollama with no tag, nothing starts.
+#[cfg(unix)]
+#[test]
+fn a_bot_on_ollama_is_launched_on_ollama_never_the_cloud() {
+    let env = Env::new();
+    env.booking();
+    let record = r#"printf '%s\n' "$@" > "$LOOMFOX_SESSION.args.part"; env | grep -E '^(ANTHROPIC|CLAUDE_CODE)_' > "$LOOMFOX_SESSION.env"; mv "$LOOMFOX_SESSION.args.part" "$LOOMFOX_SESSION.args"; exec sleep 60"#;
+    env.stub("claude", record);
+    env.stub("codex", record);
+    let fox = env.company().join("foxes/ren/fox.toml");
+    let text = std::fs::read_to_string(&fox).unwrap().replace("model = \"\"", "model = \"qwen3:8b\"");
+    std::fs::write(&fox, format!("runs_on = \"ollama\"\n{text}")).unwrap();
+    let launch = |agent: &str| -> (String, String) {
+        let output = env
+            .cmd(&["--json", "agent", "launch", "--project", "booking", "--worker", "ren", "--agent", agent, "--prompt", "Fix the calendar"])
+            .env("ANTHROPIC_API_KEY", "sk-from-your-shell")
+            .env("ANTHROPIC_BASE_URL", "https://api.anthropic.com")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let launched: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let file = launched["session_file"].as_str().unwrap().to_string();
+        for _ in 0..150 {
+            if let (Ok(args), Ok(vars)) = (std::fs::read_to_string(format!("{file}.args")), std::fs::read_to_string(format!("{file}.env"))) {
+                return (args, vars);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!("the stub never started: {file}");
+    };
+    let (args, vars) = launch("claude");
+    assert!(args.contains("--model\nqwen3:8b\n"), "{args}");
+    for line in ["ANTHROPIC_BASE_URL=http://127.0.0.1:11434", "ANTHROPIC_AUTH_TOKEN=ollama", "ANTHROPIC_API_KEY=", "ANTHROPIC_DEFAULT_HAIKU_MODEL=qwen3:8b", "CLAUDE_CODE_SUBAGENT_MODEL=qwen3:8b"] {
+        assert!(vars.lines().any(|var| var == line), "{line} in {vars}");
+    }
+    assert!(!vars.contains("sk-from-your-shell") && !vars.contains("api.anthropic.com"), "{vars}");
+    let lines: Vec<&str> = args.lines().collect();
+    assert_eq!(lines.iter().filter(|line| **line == "--settings").count(), 1, "{args}");
+    let settings: Value = serde_json::from_str(lines[lines.iter().position(|line| *line == "--settings").unwrap() + 1]).unwrap();
+    assert_eq!(settings["env"]["ANTHROPIC_BASE_URL"], "http://127.0.0.1:11434", "{settings}");
+    assert_eq!(settings["env"]["ANTHROPIC_API_KEY"], "");
+
+    let (args, _) = launch("codex");
+    let provider = r#"model_providers.loomfox_ollama={name="Ollama",base_url="http://127.0.0.1:11434/v1",wire_api="responses"}"#;
+    assert!(args.contains(&format!("-c\n{provider}\n-c\nmodel_provider=\"loomfox_ollama\"\n-m\nqwen3:8b\n")), "{args}");
+    assert!(!args.lines().any(|line| line == "--oss"), "{args}");
+
+    // On Ollama with no tag: refused, and no agent starts on the cloud in its place.
+    let text = std::fs::read_to_string(&fox).unwrap().replace("model = \"qwen3:8b\"", "model = \"\"");
+    std::fs::write(&fox, text).unwrap();
+    let error = env.fails(&["agent", "launch", "--project", "booking", "--worker", "ren", "--agent", "claude"], 1);
+    assert!(error.contains("runs on Ollama but has no model"), "{error}");
+}
+
 /// Socket paths are limited to about 100 bytes: `/tmp` on Unix, the temp folder on Windows.
 fn short_tmp() -> std::path::PathBuf {
     if cfg!(unix) { std::path::PathBuf::from("/tmp") } else { std::env::temp_dir() }
