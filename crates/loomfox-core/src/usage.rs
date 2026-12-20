@@ -720,7 +720,35 @@ pub struct RunSpend {
     /// That task's short id (`KIT-9`) and title, from the project's task file.
     pub task_id: Option<String>,
     pub title: Option<String>,
+    /// Where it ran, from where its session file is; None when the file wasn't found.
+    pub place: Option<RunPlace>,
     pub usd: f64,
+}
+
+/// Where a run's session ran: a project, a channel's own folder (a reply in a channel with no
+/// project) or your direct messages with a bot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RunPlace {
+    Project,
+    /// The channel's name, without its `#`.
+    Channel(String),
+    /// The bot's id.
+    Direct(String),
+}
+
+impl RunPlace {
+    /// Where the session in `file` ran, from the folder it is kept in:
+    /// `channels/{name}/sessions/…` or `direct/{bot}/sessions/…`; anything else is a project's.
+    pub fn of(file: &Path) -> Self {
+        let mut up = file.ancestors().skip(2);
+        let (Some(owner), Some(kind)) = (up.next(), up.next()) else { return Self::Project };
+        let name = owner.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        match kind.file_name().and_then(|kind| kind.to_str()) {
+            Some("channels") if !name.is_empty() => Self::Channel(name),
+            Some("direct") if !name.is_empty() => Self::Direct(name),
+            _ => Self::Project,
+        }
+    }
 }
 
 /// What a company's month cost, as the Spend page shows it.
@@ -741,8 +769,12 @@ pub struct MonthReport {
     pub by_fox: HashMap<String, FoxMonth>,
     /// Your own sessions.
     pub yours: FoxMonth,
-    /// (project folder, dollars), most first. Lines that name no project count toward none.
+    /// (project folder, dollars), most first. Lines that name no project are in `no_project`.
     pub by_project: Vec<(String, f64)>,
+    /// Dollars of lines that name no project: runs in a channel's own folder, your direct
+    /// messages, and lines written before lines named a project. With `by_project`, adds up to
+    /// `usd`.
+    pub no_project: f64,
     /// (the model's name in `pricing.toml`, else its id; dollars), most first.
     pub by_model: Vec<(String, f64)>,
     /// Tokens of models `pricing.toml` doesn't list: no dollars for them.
@@ -787,7 +819,9 @@ pub fn month_report(company: &Path, month: &str, sessions: &[Session]) -> MonthR
             Some(slot) => *slot += usd,
             None => report.undated += usd,
         }
-        if !line.project.is_empty() {
+        if line.project.is_empty() {
+            report.no_project += usd;
+        } else {
             *projects.entry(line.project.clone()).or_insert(0.0) += usd;
         }
         let model = price(&line.model).map(|price| price.name.clone()).unwrap_or(line.model);
@@ -815,6 +849,7 @@ pub fn month_report(company: &Path, month: &str, sessions: &[Session]) -> MonthR
         };
         run.task = session.task.clone();
         run.outcome = session.exited.then(|| session.outcome());
+        run.place = Some(RunPlace::of(&session.file));
         let Some(key) = run.task.as_ref().filter(|_| !run.project.is_empty()) else { continue };
         let listed = tasks.entry(run.project.clone()).or_insert_with(|| {
             let project = crate::Project::open(company.join("projects").join(&run.project));
@@ -1919,11 +1954,14 @@ mod tests {
         assert_eq!(report.by_fox["fern"], FoxMonth { usd: 3.0, runs: 3, tokens: 330 });
         assert_eq!(report.yours, FoxMonth { usd: 0.5, runs: 1, tokens: 110 });
         assert_eq!(report.by_project, vec![("shop".to_string(), 16.5), ("blog".to_string(), 1.5)]);
+        assert_eq!(report.no_project, 3.0);
+        assert_eq!(report.by_project.iter().map(|(_, usd)| usd).sum::<f64>() + report.no_project, report.usd, "the rows add up to the month");
         assert_eq!(report.by_model, vec![("Claude Opus 5.5".to_string(), 19.0), ("Claude Haiku 4.5".to_string(), 2.0)]);
         let top = &report.top_runs[0];
         assert_eq!((top.session.as_str(), top.usd, top.task.as_deref()), ("s1", 14.5, Some("9")));
         assert_eq!(top.outcome.as_deref(), Some("failed (exit 3)"));
         assert_eq!((top.task_id.as_deref(), top.title.as_deref()), (Some("KIT-9"), Some("Thumbnail set")));
+        assert_eq!(top.place, Some(RunPlace::Project));
         assert_eq!(report.top_runs[1].session, "s6");
         assert_eq!(report.top_runs[1].task, None);
         assert_eq!(months(company), vec!["2026-12".to_string()]);
@@ -1931,6 +1969,36 @@ mod tests {
         std::fs::write(super::dir(company).join("notes.jsonl"), "").unwrap();
         assert_eq!(months(company), vec!["2026-12".to_string(), "2026-11".to_string()]);
         assert_eq!(month_report(company, "2026-10", &[]), MonthReport { month: "2026-10".into(), by_day: vec![0.0; 31], ..MonthReport::default() });
+    }
+
+    #[test]
+    fn runs_outside_a_project_count_and_say_where_they_ran() {
+        let dir = tempfile::tempdir().unwrap();
+        let company = dir.path();
+        let start = |folder: &Path, id: &str| {
+            std::fs::create_dir_all(folder.join("sessions")).unwrap();
+            let start = serde_json::json!({"ts":"2026-12-02T09:00:00Z","event":"start","agent":"claude","fox":"sage"});
+            std::fs::write(folder.join("sessions").join(format!("{id}.jsonl")), format!("{start}\n")).unwrap();
+        };
+        start(&company.join("projects/fieldnote-site"), "p1");
+        start(&company.join("channels/studio"), "c1");
+        start(&company.join("direct/sage"), "d1");
+        let line = |session: &str, project: &str, usd: f64| {
+            serde_json::json!({"fox":"sage","session":session,"project":project,"agent":"claude","model":"m","day":2,"input":0,"output":0,"cache_write":0,"cache_read":0,"usd":usd}).to_string()
+        };
+        std::fs::create_dir_all(super::dir(company)).unwrap();
+        let lines = [line("p1", "fieldnote-site", 0.71), line("c1", "", 0.6), line("d1", "", 0.49), line("gone", "", 0.0)];
+        std::fs::write(month_file(company, "2026-12"), lines.join("\n") + "\n").unwrap();
+
+        let report = month_report(company, "2026-12", &spend_sessions(company));
+        assert_eq!(report.by_project, vec![("fieldnote-site".to_string(), 0.71)]);
+        assert!((report.no_project - 1.09).abs() < 1e-9, "{}", report.no_project);
+        assert!((report.by_project[0].1 + report.no_project - report.usd).abs() < 1e-9, "the rows add up to the month");
+        let place = |session: &str| report.top_runs.iter().find(|run| run.session == session).unwrap().place.clone();
+        assert_eq!(place("p1"), Some(RunPlace::Project));
+        assert_eq!(place("c1"), Some(RunPlace::Channel("studio".into())));
+        assert_eq!(place("d1"), Some(RunPlace::Direct("sage".into())));
+        assert_eq!(place("gone"), None, "no session file: nowhere known");
     }
 
     #[test]

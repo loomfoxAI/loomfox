@@ -2348,6 +2348,8 @@ dm.lead_line: "%{role} · 다이렉트 메시지 · 어느 채널에서든 @%{id
 dm.gone_bot: "이 대화는 없어요: 회사에 그런 이름의 봇이 없어요."
 dm.worker_line: "다이렉트 메시지 · 자기 도구로 직접 일하고 여기로 답해요"
 dm.no_reply: "답하지 않고 멈췄어요"
+dm.no_reply_ollama: "Ollama(%{model})에서 답하지 않고 멈췄어요. 컨텍스트 길이가 64k보다 짧거나, 모델이 에이전트 작업에 너무 작을 가능성이 커요. Ollama 앱의 설정에서 컨텍스트 길이를 64k로 올리거나, OLLAMA_CONTEXT_LENGTH=65536으로 Ollama를 시작하거나, 봇 페이지에서 더 큰 모델을 고르세요"
+dm.no_reply_ollama_plain: "Ollama에서 답하지 않고 멈췄어요. 컨텍스트 길이가 64k보다 짧거나, 모델이 에이전트 작업에 너무 작을 가능성이 커요. Ollama 앱의 설정에서 컨텍스트 길이를 64k로 올리거나, OLLAMA_CONTEXT_LENGTH=65536으로 Ollama를 시작하거나, 봇 페이지에서 더 큰 모델을 고르세요"
 dm.draft_workflow: "워크플로 초안 만들기"
 dm.with: "%{name}와(과) 함께"
 dm.close: "닫기"

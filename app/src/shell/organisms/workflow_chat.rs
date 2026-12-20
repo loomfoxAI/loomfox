@@ -716,7 +716,7 @@ impl Shell {
                 let over;
                 (quiet, over) = turn_over(ended_at, sent, quiet, now);
                 if over {
-                    let turn = workflow_chat::reply_after(workflow_chat::turns(&launch_path, &launch_fox), before, &launch_fox, watch).ok_or_else(|| t!("dm.no_reply").into_owned())?;
+                    let turn = workflow_chat::reply_after(workflow_chat::turns(&launch_path, &launch_fox), before, &launch_fox, watch).ok_or_else(|| no_reply(&launch_path, &launch_fox))?;
                     let said = said_after_reply(&open, turn.run.unwrap_or_default(), &turn);
                     return Ok((turn, said));
                 }
@@ -724,7 +724,7 @@ impl Shell {
                 let grace = if was_held { DM_ALLOWED_SECS } else { DM_GONE_SECS };
                 if gone.is_some_and(|at| now.saturating_sub(at) >= grace) || now.saturating_sub(since) > DM_WAIT_SECS {
                     // A reply sent just before it ended.
-                    let turn = workflow_chat::reply_after(workflow_chat::turns(&launch_path, &launch_fox), before, &launch_fox, watch).ok_or_else(|| t!("dm.no_reply").into_owned())?;
+                    let turn = workflow_chat::reply_after(workflow_chat::turns(&launch_path, &launch_fox), before, &launch_fox, watch).ok_or_else(|| no_reply(&launch_path, &launch_fox))?;
                     let said = said_after_reply(&open, turn.run.unwrap_or_default(), &turn);
                     return Ok((turn, said));
                 }
@@ -1531,6 +1531,24 @@ fn strip_mention(text: &str, id: &str, name: &str) -> String {
 
 /// The line under a DM whose answer failed: an agent that isn't signed in says how to sign in
 /// (Try again is beside it); anything else is why it couldn't answer.
+/// Why a DM answer stopped without a reply. A bot on Ollama gets the likely cause and the fix:
+/// Loomfox can't see the server's context length, but a context under 64k (or a model too small
+/// for an agent) is what makes an agent stop without a word there.
+fn no_reply(company: &std::path::Path, fox: &str) -> String {
+    match loomfox_core::ollama::runs_on(company, fox) {
+        Ok(loomfox_core::ollama::RunsOn::Ollama) => no_reply_on_ollama(&loomfox_core::worker::model(company, fox)),
+        _ => t!("dm.no_reply").into_owned(),
+    }
+}
+
+fn no_reply_on_ollama(model: &str) -> String {
+    let model = model.trim();
+    if model.is_empty() {
+        return t!("dm.no_reply_ollama_plain").into_owned();
+    }
+    t!("dm.no_reply_ollama", model = model).into_owned()
+}
+
 fn dm_error(who: &str, why: &str) -> String {
     if loomfox_core::hire::is_signed_out(why) {
         return why.to_string();
@@ -1594,6 +1612,27 @@ mod tests {
         let line = loomfox_core::hire::signed_out_line("codex");
         assert_eq!(super::dm_error("Mira", &line), "Codex isn't signed in. Run `codex login` in Terminal, then Try again.");
         assert_eq!(super::dm_error("Mira", "codex took longer than 600s. Try again."), "Mira couldn't answer that: codex took longer than 600s. Try again.");
+    }
+
+    /// A bot on Ollama that stops without a reply says the likely cause (context under 64k, or a
+    /// model too small) and how to raise it; on the cloud it says only that it stopped.
+    #[test]
+    fn an_ollama_bot_that_stops_without_a_reply_says_why_and_the_fix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let company = tmp.path();
+        let bot = |id: &str, toml: &str| {
+            let dir = company.join("foxes").join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("fox.toml"), toml).unwrap();
+        };
+        bot("sage", "name = \"Sage\"\nruns_on = \"ollama\"\nmodel = \"qwen3:4b\"\n");
+        bot("reed", "name = \"Reed\"\nmodel = \"\"\n");
+        let said = super::dm_error("Sage", &super::no_reply(company, "sage"));
+        assert!(said.starts_with("Sage couldn't answer that: stopped without replying on Ollama (qwen3:4b)."), "{said}");
+        assert!(said.contains("context length is likely under 64k"), "{said}");
+        assert!(said.contains("OLLAMA_CONTEXT_LENGTH=65536"), "{said}");
+        assert!(!said.contains('\u{2014}'), "no em dash: {said}");
+        assert_eq!(super::dm_error("Reed", &super::no_reply(company, "reed")), "Reed couldn't answer that: stopped without replying.");
     }
 
     /// Enter in a DM, on the real Shell: your message is in the conversation, and the box

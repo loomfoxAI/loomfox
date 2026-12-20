@@ -673,6 +673,18 @@ loomfox hook --session <file> --status needs_you [--detail <text>]
   Allow once beside the whole call, wrapped, never cut; Review alone for a call to read on its
   page first, `chat_cards::card_command`, checked again on the press by `allow_from_card`), and a refusal
   shows under the stream (`co.error`), so Allow never seems to do nothing.
+  From the command line, `approval show N` and `list` treat an item as a command request
+  whenever Loomfox holds a record for it, whatever kind the company folder says, and print it
+  only from that record (`command::shown`): the bot's name, the tool, every line of the call
+  (split on line feeds only; what doesn't print escaped with `visible::escaped`, and line
+  breaks escaped in one-line fields), a warning line before a folder that isn't the run's own,
+  and the input's other fields. Each record holds a random `code` (`CommandRecord::code`) that
+  only `show` prints, never in an agent's session; `approval approve N --code C` is Allow once
+  through `approval::answer_command`, as the app does, and is refused without the code or with
+  another one (the call's hash, which the agent can compute, doesn't do). `decline N` is Deny.
+  `--all-folders` and `--everyone` are refused for it. It never goes the folder-request way
+  (which once ended the asking session and let the request time out as declined after "You
+  allowed").
 - **Codex** starts as `codex -c 'notify=["<loomfox>","hook","--session","<file>","--codex"]'`.
   Codex runs that program with one JSON argument. Its only event, `agent-turn-complete`, maps to
   ready. Otherwise a running Codex tab shows working.
@@ -1257,7 +1269,9 @@ variant) and Codex. The bot page's Agent card has a Runs on line ("Claude Code's
 `hf.co/user/repo:Q4_K_M`), checked like any model (`hire::check_model`: no leading `-`, no
 whitespace or `=`). The bot's `fox.toml` gets `runs_on = "ollama"` next to `model`. Under it the
 page says where it runs (this computer, another one, or Ollama's cloud for a `:cloud` / `-cloud`
-tag) and asks for a context length of 64k or more.
+tag) and asks for a context length of 64k or more. A DM to a bot on Ollama that stops without
+a reply says so with the likely cause (context under 64k, or a model too small) and how to
+raise it; Loomfox can't read the server's context length, so it says "likely".
 
 The server's address is the globe's, set only in Settings › Agents ("Ollama for bots"), stored as
 `[ollama] host = "…"` in the globe's `agents.toml`; unset means `http://127.0.0.1:11434`. Only an
@@ -1825,7 +1839,12 @@ notice (`dx self-update` would break the match).
     `kept_paused = true` to its `fox.toml`; Raise and resume and Resume remove it), the tiles, the daily chart with the even-pace line (the
     company budget, else the bots' budgets added up, over the month's days), a row per bot with
     its budget bar, runs and state (a removed bot's spend keeps a row, marked removed), and By
-    project, By model and Most expensive runs. A past
+    project, By model and Most expensive runs. By project has a No project row for lines that
+    name none (runs in a channel's own folder, your DMs, and older lines), so its rows add up to
+    the month (`MonthReport::no_project`). A run with no task is named by where it ran, from
+    its session file's folder (`usage::RunPlace`): "#studio reply", "DM with Sage", else "A
+    Claude Code run in …". A workflow's dry run is a one-shot call with no session file, so it
+    isn't in usage and isn't listed. A past
     month swaps At this pace and Today for Daily average and Busiest day, and has no State
     column (state is now, not then); its budget bars use today's budgets. Days are UTC days.
     Lines written before lines named their day are left out of the chart and counted under it.
@@ -2156,7 +2175,7 @@ loomfox setup status                             # the link, the login shell's P
 loomfox approval request --kind publish|budget|decision --title T [--summary S] [--on-approval S]
        [--risks S] [--file PATH]... [--decide-by TIME] [--channel C] [--project P] [--task N] [--from W]
 loomfox approval list [--all] | show N
-loomfox approval approve N [--note S] | request-changes N --note S | decline N [--note S]
+loomfox approval approve N [--note S] [--code C] | request-changes N --note S | decline N [--note S]
 loomfox approval snooze N [--until TIME]          # deciding is refused inside an agent's session
 loomfox approval answer N TEXT                    # a bot answers what the user asked before deciding
 loomfox usage [--month 2026-12]                   # API-equivalent dollars per bot, from transcripts

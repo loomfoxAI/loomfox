@@ -117,6 +117,11 @@ pub struct CommandRecord {
     /// Whether `fox` comes from Loomfox's own launch record ([`NewCommandAsk::bound`]).
     #[serde(default)]
     pub bound: bool,
+    /// A random code for this request, kept only here: `loomfox approval show` prints it with
+    /// the whole call, and `approval approve --code` must give it back. Unlike the call's hash,
+    /// the agent can't work it out from what it asked. Empty in records written before.
+    #[serde(default)]
+    pub code: String,
 }
 
 impl CommandRecord {
@@ -327,6 +332,7 @@ pub fn ask_command(company: &Path, new: &NewCommandAsk) -> Result<Approval, Stri
         expires: Some(expires),
         ..AccessRequest::default()
     };
+    let code: String = crate::dispatch::new_hook_token()?.chars().take(16).collect();
     let item = create(company, &NewApproval {
         kind: Kind::Access,
         title: format!("{name} wants to run {what}"),
@@ -359,6 +365,7 @@ pub fn ask_command(company: &Path, new: &NewCommandAsk) -> Result<Approval, Stri
         why,
         cwd_usual: new.cwd_usual,
         bound: new.bound,
+        code,
     };
     let file = record_file(company, item.n).ok_or("No folder for Loomfox's own settings: set HOME.")?;
     if let Err(error) = write_private(&file, &record) {
