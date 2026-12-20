@@ -177,8 +177,7 @@ impl Shell {
     }
 
     /// Ready › Open a code project: a company is made first (named for the globe) when the globe
-    /// has none, since projects live in a company.
-    /// Opens a code project; in a globe with no company yet, one named after the globe first.
+    /// has none, since projects live in a company. The project is added where you are.
     pub(in crate::shell) fn new_globe_open_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = self
             .new_globe
@@ -198,8 +197,7 @@ impl Shell {
                         if this.current_company().map(|company| &company.path) != Some(&path) {
                             return;
                         }
-                        this.go_code(cx);
-                        this.browse_for_project(window, cx);
+                        this.add_project_here(window, cx);
                     });
                     return;
                 },
@@ -209,8 +207,18 @@ impl Shell {
                 },
             }
         }
-        self.go_code(cx);
-        self.browse_for_project(window, cx);
+        self.add_project_here(window, cx);
+    }
+
+    /// The folder picked becomes a project in the mode you are in, as File › Add Folder… does:
+    /// Companies links it to the company (it shows in its projects), Code adds and selects it.
+    /// The mode stays; only the top nav changes it.
+    fn add_project_here(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mode == crate::shell::CODE_MODE {
+            self.browse_for_project(window, cx);
+        } else {
+            self.open_folder_here(window, cx);
+        }
     }
 
     /// A globe switched to, while its companies are read: its light and name, and shapes where

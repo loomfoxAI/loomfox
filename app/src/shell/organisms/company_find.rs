@@ -17,7 +17,7 @@ use crate::shell::organisms::home_work::{Flow, state_of_row};
 use crate::shell::pages::onboarding::probed;
 use crate::shell::pages::task_page::TaskTab;
 use crate::shell::templates::companies::Page;
-use crate::shell::{CODE_MODE, COMPANIES_MODE, Shell};
+use crate::shell::{COMPANIES_MODE, Shell};
 use crate::tokens::brand;
 use crate::tokens::icons::{SEARCH, icon};
 use crate::tokens::theme::Theme;
@@ -334,7 +334,6 @@ impl Shell {
             "up" => self.company_find.highlight = (highlight + count - 1) % count,
             "tab" => self.set_find_filter(self.company_find.filter.step(modifiers.shift), cx),
             "enter" => match rows.get(highlight).cloned() {
-                Some(row) if modifiers.platform => self.find_in_code(&row, window, cx),
                 Some(row) => self.find_open(&row, window, cx),
                 None => self.find_give_task(window, cx),
             },
@@ -388,43 +387,6 @@ impl Shell {
                 self.close_company_find(cx);
                 self.open_direct(id, cx);
             },
-        }
-    }
-
-    /// A task's folder in Code, once it has been made.
-    fn task_folder(&self, project: &str, key: &str) -> Option<std::path::PathBuf> {
-        let company = self.current_company()?;
-        company
-            .rows
-            .iter()
-            .find(|row| {
-                company.projects.get(row.project).is_some_and(|p| p.id == project)
-                    && row.task.as_ref().is_some_and(|task| task.key == key)
-            })
-            .filter(|row| row.exists)
-            .map(|row| row.path.clone())
-    }
-
-    /// Where Open in Code goes, if anywhere: a file, or a task's folder.
-    fn code_target(&self, row: &FindRow) -> Option<std::path::PathBuf> {
-        let FindRow::Hit(hit) = row else { return None };
-        match &hit.target {
-            // A file opens as a tab of the selected folder, so it needs one.
-            Target::File { path, .. } => self.selected.as_ref().map(|_| path.clone()),
-            Target::Task { project, key } => self.task_folder(project, key),
-            _ => None,
-        }
-    }
-
-    /// Open in Code: the file in a tab, or the task's folder selected.
-    fn find_in_code(&mut self, row: &FindRow, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(path) = self.code_target(row) else { return };
-        self.close_company_find(cx);
-        self.mode = CODE_MODE;
-        if matches!(row, FindRow::Hit(Hit { target: Target::File { .. }, .. })) {
-            self.open_file(path, window, cx);
-        } else {
-            self.select_worktree(Some(path), window, cx);
         }
     }
 
@@ -781,15 +743,6 @@ impl Shell {
                     button("co-search-reply", reply_label, false)
                         .on_click(cx.listener(move |this, _, window, cx| this.find_reply(&reply, window, cx))),
                 ));
-                if matches!(hit.target, Target::Task { .. } | Target::File { .. }) {
-                    let code = row.clone();
-                    actions.push(probed(
-                        "co-search-code",
-                        button("co-search-code", "Open in Code", false)
-                            .disabled(self.code_target(row).is_none())
-                            .on_click(cx.listener(move |this, _, window, cx| this.find_in_code(&code, window, cx))),
-                    ));
-                }
             },
             FindRow::Page(page) => {
                 pane = pane

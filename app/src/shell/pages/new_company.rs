@@ -415,9 +415,9 @@ impl Shell {
             self.hire.brief.update(cx, |input, cx| input.set_text(goal, window, cx));
         }
         // A clone takes a while and asks about the repository's hooks: the usual Clone from URL,
-        // filled in (over Hire a worker when that opened too).
+        // filled in, over the new company's Home (and over Hire a worker when that opened too).
+        // Companies draws the sheet, so the mode stays.
         if let Some(url) = clone_url {
-            self.go_code(cx);
             self.open_clone_project(window, cx);
             self.tasks.new_project.url.update(cx, |input, cx| input.set_text(url, window, cx));
         }
