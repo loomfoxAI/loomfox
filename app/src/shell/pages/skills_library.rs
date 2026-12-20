@@ -3351,6 +3351,7 @@ mod tests {
             linked: false,
             source: Source::Local,
             copied: None,
+            installed: None,
             commit: None,
             edited: None,
         };
@@ -3372,6 +3373,7 @@ mod tests {
             linked: false,
             source,
             copied: None,
+            installed: None,
             commit: None,
             edited: None,
         }

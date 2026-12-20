@@ -94,6 +94,9 @@ pub struct LibrarySkill {
     pub source: Source,
     /// For a level's own folder copied from a library skill: whether it still matches it.
     pub copied: Option<Copied>,
+    /// For such a copy, the library's own copy (`~/.agents/skills/{name}`), when it is there:
+    /// what checking compares with the repository, so a changed copy isn't taken for an update.
+    pub installed: Option<PathBuf>,
     /// A git checkout's short HEAD.
     pub commit: Option<String>,
     /// The newest change to its files, in seconds since 1970 (local skills only).
@@ -138,7 +141,18 @@ pub fn library(company: &Path, globe: &Path, home: Option<&Path>) -> Vec<Library
     ];
     let library_level = home.map(|home| (None, skills::store(home)));
     for (level, dir) in levels.into_iter().chain(library_level) {
-        for skill in level_skills(&dir) {
+        let listed = if level.is_none() {
+            store_skills(&dir)
+        } else {
+            level_skills(&dir)
+                .into_iter()
+                .map(|skill| {
+                    let version = version(&skill.path);
+                    (skill, version)
+                })
+                .collect()
+        };
+        for (skill, skill_version) in listed {
             if skill.broken || out.iter().any(|known| known.name == skill.name) {
                 continue;
             }
@@ -159,19 +173,24 @@ pub fn library(company: &Path, globe: &Path, home: Option<&Path>) -> Vec<Library
                 .filter(|entry| entry.source_type != "local");
             let is_checkout =
                 || folder.is_dir() && git::locate(&folder).is_some_and(|(top, _)| top == folder);
-            let (source, copied) = match locked {
-                Some(entry) if in_store => (skills_sh(entry), None),
+            let (source, copied, installed) = match locked {
+                Some(entry) if in_store => (skills_sh(entry), None, None),
                 _ if is_checkout() => (
                     Source::Git {
                         url: origin(&folder),
                     },
                     None,
+                    None,
                 ),
                 Some(entry) if folder.is_dir() => {
-                    let installed = store_dir.as_deref().map(|dir| dir.join(&folder_name));
-                    (skills_sh(entry), Some(copy_state(&folder, entry, installed.as_deref())))
+                    let installed = store_dir
+                        .as_deref()
+                        .map(|dir| dir.join(&folder_name))
+                        .filter(|dir| dir.is_dir());
+                    let copied = copy_state(&folder, entry, installed.as_deref());
+                    (skills_sh(entry), Some(copied), installed)
                 }
-                _ => (Source::Local, None),
+                _ => (Source::Local, None, None),
             };
             let commit = matches!(source, Source::Git { .. })
                 .then(|| git::head_short(&folder))
@@ -180,7 +199,7 @@ pub fn library(company: &Path, globe: &Path, home: Option<&Path>) -> Vec<Library
                 .then(|| newest_change(&folder))
                 .flatten();
             out.push(LibrarySkill {
-                version: version(&skill.path),
+                version: skill_version,
                 name: skill.name,
                 description: skill.description,
                 level,
@@ -190,12 +209,43 @@ pub fn library(company: &Path, globe: &Path, home: Option<&Path>) -> Vec<Library
                 folder,
                 source,
                 copied,
+                installed,
                 commit,
                 edited,
             });
         }
     }
     out
+}
+
+/// The skills.sh store's skills with their versions. The app reads the library every few seconds
+/// and the store can hold hundreds of skills, so the listing is kept until the store's folder or
+/// its lock changes (an install or an update touches one of them).
+fn store_skills(store: &Path) -> Vec<(skills::LevelSkill, Option<String>)> {
+    type Listing = (PathBuf, Option<std::time::SystemTime>, Option<std::time::SystemTime>, Vec<(skills::LevelSkill, Option<String>)>);
+    static CACHE: std::sync::Mutex<Option<Listing>> = std::sync::Mutex::new(None);
+    let modified = |path: &Path| std::fs::metadata(path).and_then(|meta| meta.modified()).ok();
+    let (folder, lock) = (modified(&store.join("skills")), modified(&store.join(".skill-lock.json")));
+    if let Ok(cache) = CACHE.lock()
+        && let Some((path, at, lock_at, listing)) = cache.as_ref()
+        && path == store
+        && *at == folder
+        && *lock_at == lock
+        && folder.is_some()
+    {
+        return listing.clone();
+    }
+    let listing: Vec<_> = level_skills(store)
+        .into_iter()
+        .map(|skill| {
+            let version = version(&skill.path);
+            (skill, version)
+        })
+        .collect();
+    if let Ok(mut cache) = CACHE.lock() {
+        *cache = Some((store.to_path_buf(), folder, lock, listing.clone()));
+    }
+    listing
 }
 
 fn skills_sh(entry: &skills::LockEntry) -> Source {
@@ -467,13 +517,19 @@ fn capped(mut text: String) -> String {
     text
 }
 
+/// The folder a skills.sh skill is compared with: for a level's copy, the library's copy when it
+/// is there (a changed copy differs from its repository without anything new upstream).
+fn checked_folder(skill: &LibrarySkill) -> &Path {
+    skill.installed.as_deref().unwrap_or(&skill.folder)
+}
+
 /// Whether `skill` has a newer version where it came from (this goes to the network). None when
 /// it is up to date; an error for a local skill or when the source can't be read.
 pub fn check(skill: &LibrarySkill) -> Result<Option<Update>, String> {
     match &skill.source {
         Source::SkillsSh {
             url, skill_path, ..
-        } => check_repo(url, skill_path, &skill.folder),
+        } => check_repo(url, skill_path, checked_folder(skill)),
         Source::Git { .. } => check_checkout(&skill.folder),
         Source::Local => Err("A local skill has nowhere to update from.".into()),
     }
@@ -728,10 +784,16 @@ pub fn update(skill: &LibrarySkill, home: &Path, path: Option<&str>) -> Result<(
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_default();
             skills::install_skills(home, source, &name, path)?;
-            if skill.copied.is_some() && !skill.linked {
-                recopy(&store(home).join("skills").join(&name), &skill.entry)?;
+            match skill.copied {
+                Some(Copied::Same) if !skill.linked => {
+                    recopy(&store(home).join("skills").join(&name), &skill.entry)
+                }
+                // Never overwrite changes made to a copy.
+                Some(Copied::Differs) => Err(format!(
+                    "{name} was updated in your skills library. This copy has changes of its own, so it was kept as it is."
+                )),
+                _ => Ok(()),
             }
-            Ok(())
         }
         Source::Git { .. } => run(&mut git::command(
             Some(&skill.folder),
@@ -825,7 +887,7 @@ fn check_job(job: &[&LibrarySkill]) -> Vec<(PathBuf, Result<Option<Update>, Stri
             .map(|skill| {
                 let answer = match &skill.source {
                     Source::SkillsSh { skill_path, .. } => {
-                        compare_with_tip(scratch.path(), skill_path, &skill.folder)
+                        compare_with_tip(scratch.path(), skill_path, checked_folder(skill))
                     }
                     _ => check(skill),
                 };
@@ -1285,6 +1347,25 @@ mod tests {
         assert!(copy.join("scripts/check.py").is_file());
         let left: Vec<_> = std::fs::read_dir(company.join("skills")).unwrap().map(|entry| entry.unwrap().file_name()).collect();
         assert_eq!(left, ["caption-qa"], "no scratch folders left behind");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_changed_copy_is_checked_by_the_library_and_never_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let (home, company, remote) = (dir.path().join("home"), dir.path().join("co"), dir.path().join("remote"));
+        skills_repo(&remote);
+        install_from(&home, &remote);
+        skills::add_skill(&company, &home.join(".agents/skills/caption-qa"), Mode::Copy).unwrap();
+        write(&company.join("skills/caption-qa/SKILL.md"), "Our house rules.");
+        let skill = library(&company, &dir.path().join("globe"), Some(&home)).remove(0);
+        assert_eq!(skill.copied, Some(Copied::Differs));
+        // Nothing new upstream: the copy's own changes aren't an update.
+        assert_eq!(check(&skill), Ok(None));
+        let error = update(&skill, &home, Some(&stub_npx(dir.path()))).unwrap_err();
+        assert!(error.contains("kept"), "{error}");
+        assert_eq!(std::fs::read_to_string(company.join("skills/caption-qa/SKILL.md")).unwrap(), "Our house rules.");
+        assert!(std::fs::read_to_string(home.join(".agents/skills/caption-qa/SKILL.md")).unwrap().contains("version: 2.0"));
     }
 
     #[test]
