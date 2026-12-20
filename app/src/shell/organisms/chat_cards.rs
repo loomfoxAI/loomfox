@@ -362,7 +362,9 @@ impl Shell {
                 // on its page first (Allow here would only be refused), a git or macOS block is
                 // fixed there, and a plain command is allowed once.
                 let command = loomfox_core::approval::command::is_command(item);
-                let read_first = command && crate::shell::templates::companies::command_to_read(item);
+                // Allowed here only when the card shows the whole call (wrapped, never cut).
+                let whole = card_command(item);
+                let read_first = command && whole.is_none();
                 let (open, approve_word): (SharedString, SharedString) = if command {
                     ("Details".into(), t!("needs.allow_once").into_owned().into())
                 } else if crate::shell::pages::access_blockers::blocker_ask(item).is_some() {
@@ -396,12 +398,28 @@ impl Shell {
                         format!("ch-approval-approve-{n}"),
                         chalk_button(("ch-approval-approve", n as usize), approve_word, cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            this.decide(n, Status::Approved, None, cx);
+                            this.allow_from_card(n, cx);
                         })),
                     )
                 });
+                // A command shows whole and wrapped above its Allow: what you allow is what you read.
+                let lines = match whole.filter(|_| asks) {
+                    Some(target) => {
+                        let who = company.profile(&item.requested_by).map(|fox| fox.name.clone()).unwrap_or_else(|| item.requested_by.clone());
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(t!("ch.wants_to_run", name = who).into_owned()))
+                            .child(probed(format!("ch-approval-command-{n}"), div().w_full().min_w_0().text_xs().whitespace_normal().child(target)))
+                            .into_any_element()
+                    },
+                    None => two_lines(item.title.clone(), line, theme),
+                };
                 self.card_frame(asks, theme)
-                    .child(two_lines(item.title.clone(), line, theme))
+                    .child(lines)
                     .children(done.map(|(glyph, word)| glyph_badge(glyph, word, format!("ch-approval-{n}"), theme, cx)))
                     .children(preview)
                     .children(review)
@@ -964,6 +982,32 @@ impl Shell {
                     .when_some(outcome(item, now), |this, (glyph, word)| this.child(glyph_badge(glyph, word, "ch-proposal", theme, cx))),
             );
         Some(panel.into_any_element())
+    }
+}
+
+/// A command request's whole call, as a channel card shows it next to Allow once: None when the
+/// card can't show it whole (several lines, long, run elsewhere, extra fields: read on its page
+/// first) or it isn't a command request.
+pub(in crate::shell) fn card_command(item: &Approval) -> Option<String> {
+    let ask = crate::shell::pages::approval_detail::command_ask(item)?;
+    if crate::shell::templates::companies::command_to_read(item) {
+        return None;
+    }
+    let shown = loomfox_core::approval::command::first_line(&ask.target);
+    (shown == ask.target).then_some(shown)
+}
+
+impl Shell {
+    /// Allow once on a channel card: refused, with the reason under the stream, unless the card
+    /// showed the whole call ([`card_command`]), checked again here, not only when drawing.
+    pub(in crate::shell) fn allow_from_card(&mut self, n: u32, cx: &mut Context<Self>) {
+        let shown = self.company_view().and_then(|company| company.home.approvals.iter().find(|item| item.n == n).cloned());
+        if shown.as_ref().is_some_and(|item| loomfox_core::approval::command::is_command(item) && card_command(item).is_none()) {
+            self.co.error = Some(t!("needs.read_first_why").into_owned());
+            cx.notify();
+            return;
+        }
+        self.decide(n, Status::Approved, None, cx);
     }
 }
 

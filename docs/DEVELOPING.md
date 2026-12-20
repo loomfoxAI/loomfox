@@ -670,7 +670,8 @@ loomfox hook --session <file> --status needs_you [--detail <text>]
   answered, timed out or let go its record goes; a display copy (`command-shown`, no hash) keeps
   its page showing the command, who and where, and never allows anything. A request filed to a
   channel shows there as the bot's card with the same buttons as its Needs you row (Details and
-  Allow once; Review alone for a call to read on its page first, `command_to_read`), and a refusal
+  Allow once beside the whole call, wrapped, never cut; Review alone for a call to read on its
+  page first, `chat_cards::card_command`, checked again on the press by `allow_from_card`), and a refusal
   shows under the stream (`co.error`), so Allow never seems to do nothing.
 - **Codex** starts as `codex -c 'notify=["<loomfox>","hook","--session","<file>","--codex"]'`.
   Codex runs that program with one JSON argument. Its only event, `agent-turn-complete`, maps to

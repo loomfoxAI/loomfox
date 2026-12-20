@@ -5507,6 +5507,7 @@ mod tests {
             let (shell, cx) = open(cx, &root);
             let allow = cx.debug_bounds("ch-approval-approve-1").expect("Allow on Reed's card");
             assert_eq!(n, 1);
+            assert!(cx.debug_bounds("ch-approval-command-1").is_some(), "the whole command, beside its Allow");
             cx.simulate_click(allow.center(), gpui::Modifiers::default());
             cx.run_until_parked();
             let item = loomfox_core::approval::get(&company, "1").unwrap();
@@ -5527,6 +5528,26 @@ mod tests {
             cx.run_until_parked();
             assert_eq!(shell.read_with(cx, |shell, _| shell.co.page.clone()), Page::Approval(1));
             assert_eq!(loomfox_core::approval::get(&company, "1").unwrap().status, loomfox_core::approval::Status::Pending);
+        }
+
+        /// The card offers Allow once only for a call it shows whole, and a press from it is
+        /// checked again: one it can't show whole stays pending, and why shows under the stream.
+        #[gpui::test]
+        fn a_card_allows_only_a_command_it_shows_whole(cx: &mut TestAppContext) {
+            use crate::shell::organisms::chat_cards::card_command;
+            let (dir, root, company) = root();
+            ask_to_run(dir.path(), &company, "git push origin main");
+            ask_to_run(dir.path(), &company, &format!("git log {}", "x".repeat(100)));
+            let shown = |n: &str| loomfox_core::approval::command::shown(&company, loomfox_core::approval::get(&company, n).unwrap());
+            assert_eq!(card_command(&shown("1")).as_deref(), Some("git push origin main"));
+            assert_eq!(card_command(&shown("2")), None, "too long for the card to show whole");
+            let (shell, cx) = open(cx, &root);
+            assert!(cx.debug_bounds("ch-approval-approve-2").is_none());
+            shell.update_in(cx, |shell, _, cx| shell.allow_from_card(2, cx));
+            cx.run_until_parked();
+            assert_eq!(loomfox_core::approval::get(&company, "2").unwrap().status, loomfox_core::approval::Status::Pending);
+            assert!(shell.read_with(cx, |shell, _| shell.co.error.is_some()));
+            assert!(cx.debug_bounds("ch-error").is_some(), "the refusal shows in the channel");
         }
     }
 }
