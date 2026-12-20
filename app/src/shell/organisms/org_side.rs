@@ -15,7 +15,7 @@ use crate::shell::atoms::glyphs::Glyph;
 use crate::shell::pages::onboarding::probed;
 use crate::shell::pages::org_chart::{line_color, node_bg};
 use crate::shell::templates::companies::{NeedAction, Page, WorkerState, dollars, limit_usd, run_need_actions, worker_state};
-use crate::shell::molecules::task_state::{glyph_badge, glyph_word};
+use crate::shell::molecules::task_state::glyph_word;
 use crate::shell::{Shell, glyph_mark};
 use crate::tokens::brand;
 use crate::tokens::theme::Theme;
@@ -204,10 +204,21 @@ pub(in crate::shell) fn node_line(fox: &FoxView, company: &CompanyView) -> NodeL
         return line(Glyph::NeedsYou, mail_title(mail));
     }
     if let Some(run) = top {
-        let what = run.task.clone().or_else(|| run.detail.as_deref().map(crate::shell::organisms::markdown::plain_line)).unwrap_or_else(|| run.project.clone());
-        return line(Glyph::of(&run.state), what);
+        let glyph = Glyph::of(&run.state);
+        // Its task, by short id and title. A session with no task says what it is doing, else
+        // only its state: never a folder or session name.
+        let what = match &run.task {
+            Some(title) => with_id(run.task_key.as_deref().and_then(|key| task_short_id(company, &run.project, key)), title),
+            None => run
+                .detail
+                .as_deref()
+                .map(crate::shell::organisms::markdown::plain_line)
+                .filter(|detail| !detail.trim().is_empty())
+                .unwrap_or_else(|| glyph.label().to_string()),
+        };
+        return line(glyph, what);
     }
-    let open = |status: TaskStatus| worker_tasks(fox, company).find(|(_, task)| task.status == status).map(|(_, task)| task.title.clone());
+    let open = |status: TaskStatus| worker_tasks(fox, company).find(|(_, task)| task.status == status).map(|(_, task)| with_id(task.id.clone(), &task.title));
     if let Some(title) = open(TaskStatus::Review) {
         return line(Glyph::Review, title);
     }
@@ -215,6 +226,22 @@ pub(in crate::shell) fn node_line(fox: &FoxView, company: &CompanyView) -> NodeL
         return line(Glyph::Queued, title);
     }
     line(Glyph::Idle, Glyph::Idle.label().to_string())
+}
+
+/// "FLD-2 Apply new homepage colors": a task's short id before its title, when it has one.
+fn with_id(id: Option<String>, title: &str) -> String {
+    match id.filter(|id| !id.is_empty() && !title.starts_with(id.as_str())) {
+        Some(id) => format!("{id} {title}"),
+        None => title.to_string(),
+    }
+}
+
+/// A task's short id ("FLD-2"), by its project folder and key.
+fn task_short_id(company: &CompanyView, project: &str, key: &str) -> Option<String> {
+    company.task_rows().find_map(|row| {
+        let task = row.task.as_ref()?;
+        (company.projects.get(row.project)?.id == project && task.key == key).then(|| task.id.clone()).flatten()
+    })
 }
 
 /// The branch a session works on: its task's, else its worktree folder's name.
@@ -332,22 +359,6 @@ pub(in crate::shell) fn duration(secs: u64) -> String {
     if minutes < 60 { t!("org.dur_m", m = minutes).into_owned() } else { t!("task.dur_hm", h = minutes / 60, m = minutes % 60).into_owned() }
 }
 
-/// The run the strip under the chart follows, with its number: the newest one still going, else
-/// the newest. A workflow that never ran shows with no run.
-pub(in crate::shell) fn strip_run(company: &CompanyView) -> Option<(&Workflow, Option<(usize, &Run)>)> {
-    let runs = || {
-        company.workflows.iter().flat_map(|workflow| {
-            let runs = company.workflow_runs.get(&workflow.id).map(Vec::as_slice).unwrap_or_default();
-            runs.iter().enumerate().map(move |(ix, run)| (workflow, runs.len() - ix, run))
-        })
-    };
-    let going = |run: &Run| matches!(run.status, Status::Running | Status::WaitingYou | Status::Paused);
-    let newest = runs().filter(|(_, _, run)| going(run)).max_by(|a, b| a.2.started.cmp(&b.2.started)).or_else(|| runs().max_by(|a, b| a.2.started.cmp(&b.2.started)));
-    match newest {
-        Some((workflow, n, run)) => Some((workflow, Some((n, run)))),
-        None => company.workflows.first().map(|workflow| (workflow, None)),
-    }
-}
 
 /// One step of the strip: what it is, who does it, and how far the run got with it.
 #[derive(Debug, PartialEq)]
@@ -426,14 +437,6 @@ pub(in crate::shell) fn step_cells(workflow: &Workflow, run: Option<&Run>, compa
             StepCell { title: step.title.clone(), fox, who, glyph, note }
         })
         .collect()
-}
-
-/// "Mon 09:00", local.
-fn weekday_hm(at: &str) -> Option<String> {
-    let at = loomfox_core::time::local(loomfox_core::time::parse_rfc3339(at)?);
-    // time.weekday_N counts from Thursday (the epoch's weekday); `weekday` counts from Monday.
-    let key = format!("time.weekday_{}", (at.weekday + 4) % 7);
-    Some(format!("{} {}", t!(&key), at.hm))
 }
 
 /// A group's heading in the panel: "Live tasks 3", "Today".
@@ -856,119 +859,6 @@ impl Shell {
         cx.notify();
     }
 
-    /// The latest workflow run under the chart: its name, where it stands and when it runs,
-    /// then each step with who does it and how far it got.
-    pub(in crate::shell) fn org_workflow_strip(&self, company: &CompanyView, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (workflow, run) = strip_run(company)?;
-        let now = loomfox_core::time::now_secs();
-        let cells = step_cells(workflow, run.map(|(_, run)| run), company, now);
-        let status = match run {
-            Some((_, run)) => {
-                let glyph = strip_glyph(run, &cells);
-                glyph_badge(glyph, glyph.label(), "org-wf-status", theme, cx)
-            },
-            None => glyph_badge(Glyph::Queued, t!("org.not_run_yet").to_string(), "org-wf-status", theme, cx),
-        };
-        let meta = [
-            run.map(|(n, run)| match weekday_hm(&run.started) {
-                Some(at) => t!("org.run_started", n = n, at = at).into_owned(),
-                None => t!("org.run_n", n = n).into_owned(),
-            }),
-            Some(crate::shell::organisms::workflow_status::when_label(&workflow.when)),
-        ]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join(" · ");
-        let shown = workflow.clone();
-        let steps = cells.into_iter().enumerate().map(|(ix, cell)| {
-            let face = match &cell.fox {
-                Some(id) => {
-                    let portrait = company.profile(id).and_then(|fox| fox.portrait.clone());
-                    crate::shell::molecules::foxes::fox_avatar(&cell.who, portrait.as_ref(), 18.0)
-                },
-                None => self.user_avatar(18.0, theme),
-            };
-            let who = if cell.fox.is_none() { t!("org.review_gate").into_owned() } else { cell.who };
-            let (note, color) = match cell.glyph {
-                Glyph::Done => (cell.note, theme.foreground),
-                glyph if glyph.quiet() => (if cell.note.is_empty() { glyph.label().to_string() } else { cell.note }, theme.muted_foreground),
-                glyph => (cell.note, glyph.color(theme)),
-            };
-            div().flex_1().min_w_0().child(crate::shell::templates::companies::probed_wide(
-                format!("org-wf-step-{ix}"),
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .px(px(11.0))
-                    .py(px(9.0))
-                    .rounded(px(9.0))
-                    .border_1()
-                    .border_color(line_color())
-                    .bg(node_bg())
-                    .child(div().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).truncate().child(cell.title))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(7.0))
-                            .min_w_0()
-                            .child(face)
-                            .child(div().min_w_0().text_size(px(12.5)).text_color(theme.muted_foreground).truncate().child(who)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(7.0))
-                            .min_w_0()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(color)
-                            .child(glyph_mark(cell.glyph, 12.0, format!("org-wf-glyph-{ix}"), theme, cx))
-                            .child(div().min_w_0().truncate().child(note)),
-                    ),
-            ))
-        });
-        Some(crate::shell::templates::companies::probed_wide(
-            "org-wf-strip",
-            div()
-                .flex_none()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(12.0))
-                .p(px(16.0))
-                .rounded(px(12.0))
-                .border_1()
-                .border_color(line_color())
-                .bg(brand::panel())
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(10.0))
-                        .min_w_0()
-                        .child(probed(
-                            "org-wf-name",
-                            div()
-                                .id("org-wf-name")
-                                .flex_none()
-                                .text_size(px(14.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(brand::cream())
-                                .cursor_pointer()
-                                .hover(|this| this.text_color(brand::apricot()))
-                                .child(workflow.name.clone())
-                                .on_click(cx.listener(move |this, _, window, cx| this.wf_open(shown.clone(), window, cx))),
-                        ))
-                        .child(status)
-                        .child(div().flex_1().min_w_0().flex().justify_end().child(div().min_w_0().text_size(px(12.5)).text_color(theme.muted_foreground).truncate().child(meta))),
-                )
-                .child(div().flex().gap(px(10.0)).children(steps)),
-        ))
-    }
 }
 
 /// The shape a run shows on the strip: the step it is on when that step was cut off, failed,
@@ -1104,17 +994,38 @@ mod tests {
         let company = studio(loomfox_core::time::now_secs());
         let line = |id: &str| node_line(company.profile(id).unwrap(), &company);
         let title = |id: &str| company.home.runs.iter().find(|run| run.fox.as_deref() == Some(id)).and_then(|run| run.task.clone()).unwrap();
-        // A live session: its shape and what it works on.
-        assert_eq!(line("fern"), NodeLine { glyph: Some(Glyph::Working), text: title("fern") });
+        // A live session: its shape and what it works on, by the task's short id and title.
+        assert_eq!(line("fern"), NodeLine { glyph: Some(Glyph::Working), text: format!("KTS-1 {}", title("fern")) });
         assert_eq!(line("scout").glyph, Some(Glyph::NeedsYou));
         assert_eq!(line("bram").glyph, Some(Glyph::Interrupted));
         assert_eq!(line("wren"), NodeLine { glyph: Some(Glyph::Failed), text: title("wren") });
         // No session: a task in review, a pause, or nothing.
         let reed = line("reed");
         assert_eq!(reed.glyph, Some(Glyph::Review));
-        assert!(!reed.text.is_empty() && reed.text != "Idle");
+        assert!(reed.text.starts_with("KTS-8 "), "{}", reed.text);
         assert_eq!(line("ash"), NodeLine { glyph: Some(Glyph::Paused), text: "Paused".into() });
         assert_eq!(line("piper"), NodeLine { glyph: Some(Glyph::Idle), text: "Idle".into() });
+    }
+
+    #[test]
+    fn a_session_with_no_task_never_shows_a_folder_or_session_name() {
+        let mut company = studio(loomfox_core::time::now_secs());
+        let fern = company.home.runs.iter_mut().find(|run| run.fox.as_deref() == Some("fern")).unwrap();
+        fern.task = None;
+        fern.task_key = None;
+        fern.project = "bright-heron".into();
+        let line = node_line(company.profile("fern").unwrap(), &company);
+        assert_eq!(line, NodeLine { glyph: Some(Glyph::Working), text: Glyph::Working.label().to_string() });
+        // What its hooks last said, when they said something.
+        company.home.runs.iter_mut().find(|run| run.fox.as_deref() == Some("fern")).unwrap().detail = Some("Running the tests".into());
+        assert_eq!(node_line(company.profile("fern").unwrap(), &company).text, "Running the tests");
+    }
+
+    #[test]
+    fn a_title_already_led_by_its_id_is_not_doubled() {
+        assert_eq!(super::with_id(Some("FLD-2".into()), "Apply new homepage colors"), "FLD-2 Apply new homepage colors");
+        assert_eq!(super::with_id(Some("FLD-2".into()), "FLD-2 Apply new homepage colors"), "FLD-2 Apply new homepage colors");
+        assert_eq!(super::with_id(None, "Weekly product update"), "Weekly product update");
     }
 
     #[test]
