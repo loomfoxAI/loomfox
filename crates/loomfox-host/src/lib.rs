@@ -483,6 +483,37 @@ mod tests {
             assert_eq!(connect(&dir).host_pid, std::process::id());
         }
 
+        /// A task merged (its worktree removed) while its agent still ran: settle ends that
+        /// program "folder gone", never "closed", and forgets it in the host. Its file keeps its
+        /// last state (Done) for the row the app keeps until you press Close.
+        #[test]
+        fn settle_ends_a_program_whose_folder_went_without_closing_it() {
+            let (tmp, dir) = host();
+            let app = connect(&dir);
+            let worktree = tmp.path().join("wt");
+            std::fs::create_dir_all(&worktree).unwrap();
+            let file = tmp.path().join("session.jsonl");
+            let lines = [
+                json!({"ts": "2026-12-16T10:15:00Z", "event": "start", "session": "s1", "agent": "claude", "worktree": worktree.to_string_lossy()}),
+                json!({"ts": "2026-12-16T10:20:00Z", "event": "status", "status": "ready", "detail": "Stop"}),
+            ];
+            std::fs::write(&file, lines.iter().map(|line| format!("{line}\n")).collect::<String>()).unwrap();
+            let meta = json!({"session": file.to_string_lossy(), "worktree": worktree.to_string_lossy()});
+            let (spec, meta) = sh("sleep 30", meta);
+            let (_terminal, info) = app.spawn(&spec, GridSize::default(), meta).unwrap();
+            let listed = app.list().unwrap();
+            assert_eq!(settle::settle(&app, listed).len(), 1, "its folder is there: it stands");
+
+            std::fs::remove_dir_all(&worktree).unwrap();
+            let listed = app.list().unwrap();
+            assert!(settle::settle(&app, listed).is_empty());
+            wait_for("the host to forget it", || app.list().unwrap().iter().all(|session| session.id != info.id));
+            let session = loomfox_core::usage::read_session(&file, "").unwrap();
+            assert!(session.exited && !session.closed);
+            assert_eq!(session.exit_how.as_deref(), Some("folder_gone"));
+            assert_eq!(session.status.as_deref(), Some("ready"), "its last state stays");
+        }
+
         #[test]
         fn typing_counts_as_someone_at_the_keys_and_mail_typed_in_does_not() {
             let (_tmp, dir) = host();

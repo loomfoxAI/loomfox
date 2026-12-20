@@ -507,7 +507,10 @@ UTC times:
   gets at most one informational line ("… was interrupted", "… failed", "… stopped without
   reporting"; `HomeView::ended`, `note_states`). Its sidebar row follows its tab: a tab still
   open keeps the row with its final state (Failed: exit N, Interrupted, Done) until it closes;
-  with no tab there is no row.
+  with no tab there is no row. That holds across a restart even once the row's folder is gone
+  (its task merged): `restore_saved` (`recovery::saved_in`) brings each tab you hadn't closed
+  back as it ended, never waiting to resume, since nothing starts in a missing folder. Only a
+  folder no company lists any more (its project removed) brings nothing back.
 - A task is formed from any number of sessions, by any bots and you. Each session has its own
   state (`task_state::for_session`, `data::SessionView`): Working, Monitoring, Needs you, Idle,
   No update, After restart, Interrupted, Stopped without reporting, Failed, Paused and Done. A
@@ -592,7 +595,8 @@ away, the next tick connects again (starting a host), backing off from 2 s to a 
 sessions are keyed by host pid and id, so a new host's sessions are picked up. Every session the
 host lists goes through `settle::settle` on each tick: an exited one is recorded and forgotten
 in the host (not restored as a tab), a running one whose folder is gone is ended `folder_gone`
-and killed, tab or not; a tab set dropped because its folder went ends its tabs the same way. A
+(not `closed`: its file keeps its last state, and its row comes back as it ended) and killed,
+tab or not; a tab set dropped because its folder went ends its tabs the same way. A
 tab whose connection ended ends its run `host_lost` only if that host no longer answers (or
 another took its place); the same host still answering shows it again. The Code sidebar's chips
 take their shape from the session's task state where Home lists it.

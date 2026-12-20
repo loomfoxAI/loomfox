@@ -1,6 +1,8 @@
 //! The host's sessions held against what they belong to, so nothing it lists outlives its
 //! session: an exited program is recorded as ended and forgotten, a program whose folder is gone
-//! is ended and killed. The app runs this on the sessions it picks up as tabs.
+//! is ended and killed. The app runs this on the sessions it picks up as tabs. Ending is not
+//! closing: the session file keeps its last state, and the app keeps a row you hadn't closed
+//! (`restore_saved`), as it ended, until you press Close.
 
 use std::path::{Path, PathBuf};
 
@@ -22,7 +24,9 @@ pub fn live_files(sessions: &[Info]) -> Vec<PathBuf> {
 /// Settles `sessions` (as the host listed them) and returns those that still stand: running,
 /// in a folder that is there. One whose program exited has its end recorded (as the host did
 /// when it exited; this changes nothing then) and is forgotten in the host. A running one whose
-/// folder is gone (its project removed or trashed) is ended "folder gone", then killed.
+/// folder is gone (its task merged, its project removed or trashed) is ended "folder gone"
+/// (never "closed", so it keeps the state it last reported), then killed: nothing runs or
+/// starts again in a folder that is gone.
 pub fn settle(host: &Host, sessions: Vec<Info>) -> Vec<Info> {
     sessions
         .into_iter()
