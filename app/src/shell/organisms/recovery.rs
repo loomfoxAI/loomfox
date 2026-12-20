@@ -4,7 +4,9 @@
 //! logout, a reboot, an update's swap) waits in its place, idle, with nothing running; when you
 //! open it (its row, its tab, a click or a key in it) it starts again on the host answering now
 //! ([`loomfox_host::recover`]): the same session and run, its agent resuming its own
-//! conversation, no prompt sent. Nothing here starts a new run or a session you closed.
+//! conversation, no prompt sent. Nothing here starts a new run or a session you closed. A row
+//! whose folder went (its task merged) keeps its sessions too, each as it ended: none can resume
+//! in a folder that is gone.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -145,17 +147,17 @@ impl Shell {
             .filter_map(|tab| tab.terminal())
             .filter_map(|view| view.read(cx).session_path().map(canonical))
             .collect();
+        let rows: HashSet<PathBuf> =
+            self.companies.iter().flat_map(|company| company.task_rows().map(|row| row.path.clone())).collect();
         for (row, files) in self.projects.state.open_sessions.clone() {
             let path = PathBuf::from(row);
-            if !path.is_dir() {
-                continue;
-            }
+            let is_row = rows.contains(&path);
             for file in files.iter().map(PathBuf::from) {
                 if shown.contains(&canonical(&file)) {
                     continue;
                 }
                 let Some(session) = loomfox_core::usage::read_session(&file, "") else { continue };
-                let waits = match saved_as(&file, &session, &listed) {
+                let waits = match saved_in(&path, is_row, &file, &session, &listed) {
                     Saved::Skip => continue,
                     Saved::Waits => true,
                     Saved::Ended => false,
@@ -246,6 +248,26 @@ enum Saved {
     Waits,
     /// Its program ended: how, until you close it.
     Ended,
+}
+
+/// [`saved_as`] for a tab of row `row` (`is_row`: a company still lists it). A row whose folder
+/// went while it is still a row (its task merged) keeps its sessions as they ended, each Ended
+/// whatever its file says last (a host killed mid-turn left no exit line), never Waits: nothing
+/// starts in a folder that is gone. A folder no company lists any more (its project removed):
+/// no tab.
+fn saved_in(row: &Path, is_row: bool, file: &Path, session: &loomfox_core::usage::Session, listed: &[crate::host::Info]) -> Saved {
+    if !row.is_dir() && !is_row {
+        return Saved::Skip;
+    }
+    // Where its program ran: its own folder, else the row's (an older file names none).
+    let folder = session.worktree.as_deref().unwrap_or(row);
+    if folder.is_dir() {
+        saved_as(file, session, listed)
+    } else if session.closed {
+        Saved::Skip
+    } else {
+        Saved::Ended
+    }
 }
 
 fn saved_as(file: &Path, session: &loomfox_core::usage::Session, listed: &[crate::host::Info]) -> Saved {
@@ -354,6 +376,45 @@ mod tests {
         assert_eq!(saved(&closed, &[]), Saved::Skip);
         let done = session_file(&dir.path().join("done"), "claude", &[json!({"ts": "2026-12-16T10:30:00Z", "event": "exit", "code": 0})]);
         assert_eq!(saved(&done, &[]), Saved::Ended);
+    }
+
+    /// A task merged (its worktree removed), then Loomfox quits and opens again: each of its
+    /// sessions comes back as it ended (Done), never waiting to resume nor skipped, whether its
+    /// program exited, the host ended it "folder gone", or the host was killed with it (no exit
+    /// line). Only Close takes it away; a folder no company lists any more brings nothing back.
+    #[test]
+    fn rows_of_a_merged_task_come_back_as_they_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let ready = json!({"ts": "2026-12-16T10:25:00Z", "event": "status", "status": "ready", "detail": "Stop"});
+        let exited = session_file(&dir.path().join("exited"), "claude", &[ready.clone(), json!({"ts": "2026-12-16T10:30:00Z", "event": "exit", "code": 0})]);
+        let ended = session_file(
+            &dir.path().join("ended"),
+            "claude",
+            &[ready.clone(), json!({"ts": "2026-12-16T10:30:00Z", "event": "exit", "code": null, "how": "folder_gone"})],
+        );
+        let killed = session_file(&dir.path().join("killed"), "claude", std::slice::from_ref(&ready));
+        let lost = session_file(&dir.path().join("lost"), "claude", &[ready.clone(), host_lost()]);
+        let closed = session_file(&dir.path().join("closed"), "claude", &[ready, json!({"ts": "2026-12-16T10:30:00Z", "event": "closed"})]);
+        let row = |file: &Path| file.parent().unwrap().parent().unwrap().join("repo");
+        for file in [&exited, &ended, &killed, &lost, &closed] {
+            std::fs::remove_dir_all(row(file)).unwrap();
+        }
+        let in_row = |file: &Path, is_row: bool| saved_in(&row(file), is_row, file, &loomfox_core::usage::read_session(file, "").unwrap(), &[]);
+        for file in [&exited, &ended, &killed, &lost] {
+            assert_eq!(in_row(file, true), Saved::Ended, "{}", file.display());
+            assert!(!loomfox_host::recover::lost_with_host(file), "never resumed in a folder that is gone: {}", file.display());
+            let session = loomfox_core::usage::read_session(file, "").unwrap();
+            let facts = loomfox_core::task_state::SessionFacts {
+                session: &session,
+                liveness: loomfox_core::task_state::Liveness::Gone,
+                open_jobs: Vec::new(),
+                turn_runs: None,
+            };
+            let state = loomfox_core::task_state::of_session(&facts, 0, session.last + 3600);
+            assert_eq!(state, loomfox_core::task_state::TaskState::Done, "keeps its last state: {}", file.display());
+            assert_eq!(in_row(file, false), Saved::Skip, "its project is gone: {}", file.display());
+        }
+        assert_eq!(in_row(&closed, true), Saved::Skip, "one you closed doesn't come back");
     }
 
     /// A waiting tab reads as idle with nothing running; a key in it asks to resume (the Shell
