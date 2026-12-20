@@ -673,12 +673,15 @@ loomfox hook --session <file> --status needs_you [--detail <text>]
   Allow once beside the whole call, wrapped, never cut; Review alone for a call to read on its
   page first, `chat_cards::card_command`, checked again on the press by `allow_from_card`), and a refusal
   shows under the stream (`co.error`), so Allow never seems to do nothing.
-  From the command line, `approval show N` (and `list`) read a command request from its record
-  (`command::shown`): `show` prints the tool, every line of the call (what doesn't print
-  escaped, `visible::escaped`), the folder (flagged when it isn't the run's own), the input's
-  other fields and the call's hash. `approval approve N --hash H` is Allow once through
-  `approval::answer_command`, as the app does, and only when the record still hashes to `H`, the
-  call you were shown; without `--hash` it is refused and points to `show`. `decline N` is Deny.
+  From the command line, `approval show N` and `list` treat an item as a command request
+  whenever Loomfox holds a record for it, whatever kind the company folder says, and print it
+  only from that record (`command::shown`): the bot's name, the tool, every line of the call
+  (split on line feeds only; what doesn't print escaped with `visible::escaped`, and line
+  breaks escaped in one-line fields), a warning line before a folder that isn't the run's own,
+  and the input's other fields. Each record holds a random `code` (`CommandRecord::code`) that
+  only `show` prints, never in an agent's session; `approval approve N --code C` is Allow once
+  through `approval::answer_command`, as the app does, and is refused without the code or with
+  another one (the call's hash, which the agent can compute, doesn't do). `decline N` is Deny.
   `--all-folders` and `--everyone` are refused for it. It never goes the folder-request way
   (which once ended the asking session and let the request time out as declined after "You
   allowed").
@@ -2172,7 +2175,7 @@ loomfox setup status                             # the link, the login shell's P
 loomfox approval request --kind publish|budget|decision --title T [--summary S] [--on-approval S]
        [--risks S] [--file PATH]... [--decide-by TIME] [--channel C] [--project P] [--task N] [--from W]
 loomfox approval list [--all] | show N
-loomfox approval approve N [--note S] [--hash H] | request-changes N --note S | decline N [--note S]
+loomfox approval approve N [--note S] [--code C] | request-changes N --note S | decline N [--note S]
 loomfox approval snooze N [--until TIME]          # deciding is refused inside an agent's session
 loomfox approval answer N TEXT                    # a bot answers what the user asked before deciding
 loomfox usage [--month 2026-12]                   # API-equivalent dollars per bot, from transcripts

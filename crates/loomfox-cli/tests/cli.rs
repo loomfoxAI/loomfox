@@ -1139,14 +1139,15 @@ fn session_file(env: &Env, agent: &str, fox: &str) -> PathBuf {
 /// A bot's agent asks to run a command (its PermissionRequest hook filed it and waits): approve
 /// from the command line answers that request, Allow once, where the hook reads it. It isn't
 /// taken for a folder request (which once ended the asking session and left the request to
-/// time out as declined).
+/// time out as declined). Allow needs the random code `show` printed with the whole call.
 #[test]
 fn approving_a_command_request_from_the_cli_allows_it_once_for_the_waiting_hook() {
     use loomfox_core::approval::{self, command};
     let env = Env::new();
     let state = env.home.join("state");
     loomfox_core::git::use_trust_file_on_this_thread(state.join("trusted-repos.toml"));
-    let session = session_file(&env, "claude", "ren").to_string_lossy().into_owned();
+    let session_path = session_file(&env, "claude", "ren");
+    let session = session_path.to_string_lossy().into_owned();
     let ask = |target: &str| command::NewCommandAsk {
         fox: "ren".into(),
         name: "Ren".into(),
@@ -1161,28 +1162,38 @@ fn approving_a_command_request_from_the_cli_allows_it_once_for_the_waiting_hook(
     };
     let company = env.company();
     let filed = approval::ask_command(&company, &ask("npm test")).unwrap();
-    let hash = command::record(&company, filed.n).unwrap().hash;
+    let record = command::record(&company, filed.n).unwrap();
+    let (hash, code) = (record.hash.clone(), record.code.clone());
+    assert_eq!(code.len(), 16);
+    assert_ne!(code, hash.chars().take(16).collect::<String>(), "not something the agent can work out from its call");
     let n = filed.n.to_string();
     let run = |args: &[&str]| env.cmd(args).env("LOOMFOX_STATE_DIR", &state).output().unwrap();
-
     let refused = |args: &[&str]| {
         let out = run(args);
         assert!(!out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stdout));
         String::from_utf8_lossy(&out.stderr).into_owned()
     };
-    // Allowed only with the hash `show` printed with the whole call: never unseen, never another.
+    // Allowed only with the code `show` printed with the whole call: never unseen, never with the
+    // call's hash, which the agent can compute.
     assert!(refused(&["approval", "approve", &n]).contains(&format!("loomfox approval show {n}")));
-    assert!(refused(&["approval", "approve", &n, "--hash", "not-it"]).contains("changed since it was shown"));
-    assert!(refused(&["approval", "approve", &n, "--everyone", "--hash", &hash]).contains("folder requests"));
+    assert!(refused(&["approval", "approve", &n, "--code", &hash]).contains("isn't #"));
+    assert!(refused(&["approval", "approve", &n, "--everyone", "--code", &code]).contains("folder requests"));
     assert_eq!(command::private_decision(&company, filed.n, &session, &hash), None, "nothing answered yet");
     let show = run(&["approval", "show", &n]);
     let shown = String::from_utf8_lossy(&show.stdout);
-    assert!(shown.contains("Tool: Bash\nRuns:\n    npm test\nIn: /x (not the folder Loomfox started the run in)\n"), "{shown}");
-    assert!(shown.contains(&format!("loomfox approval approve {n} --hash {hash}")), "{shown}");
+    assert!(
+        shown.contains("Tool: Bash\nRuns:\n    npm test\nWarning: this is not the folder Loomfox started the run in.\nIn: /x\n"),
+        "{shown}"
+    );
+    assert!(shown.contains(&format!("loomfox approval approve {n} --code {code}")), "{shown}");
     let json: Value = serde_json::from_slice(&run(&["--json", "approval", "show", &n]).stdout).unwrap();
     assert_eq!((json["access"]["tool"].as_str(), json["access"]["cwd_usual"].as_bool()), (Some("Bash"), Some(false)));
-    assert_eq!(json["access"]["hash"].as_str(), Some(hash.as_str()));
-    let out = run(&["approval", "approve", &n, "--hash", &hash]);
+    assert_eq!(json["code"].as_str(), Some(code.as_str()));
+    // In an agent's session the code isn't printed.
+    let as_agent = env.cmd(&["--json", "approval", "show", &n]).env("LOOMFOX_STATE_DIR", &state).env("LOOMFOX_SESSION", &session_path).env("LOOMFOX_FOX", "ren").output().unwrap();
+    let agent_json: Value = serde_json::from_slice(&as_agent.stdout).unwrap();
+    assert!(agent_json.get("code").is_none() && !String::from_utf8_lossy(&as_agent.stdout).contains(&code), "{agent_json}");
+    let out = run(&["approval", "approve", &n, "--code", &code]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let said = String::from_utf8_lossy(&out.stdout);
     assert!(said.contains(&format!("You allowed #{n} once: Ren wants to run npm test.")), "{said}");
@@ -1197,6 +1208,52 @@ fn approving_a_command_request_from_the_cli_allows_it_once_for_the_waiting_hook(
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(command::private_decision(&company, other.n, &session, &other_hash), Some(false));
     assert_eq!(approval::get(&company, &other.n.to_string()).unwrap().status, approval::Status::Declined);
+}
+
+/// `approval show` prints a command request only from Loomfox's own record: a kind the agent
+/// rewrote in the company folder doesn't hide it, names and folders can't start lines of their
+/// own, and a lone carriage return shows escaped.
+#[test]
+fn a_command_request_shows_from_its_record_with_what_doesnt_print_escaped() {
+    use loomfox_core::approval::{self, command};
+    let env = Env::new();
+    let state = env.home.join("state");
+    loomfox_core::git::use_trust_file_on_this_thread(state.join("trusted-repos.toml"));
+    let session = session_file(&env, "claude", "ren").to_string_lossy().into_owned();
+    let company = env.company();
+    // A first line can't hold a carriage return (it is the title); a later one can.
+    let target = "echo hi\nls\r\nrm -rf build";
+    let filed = approval::ask_command(&company, &command::NewCommandAsk {
+        fox: "ren".into(),
+        name: "Ren\u{202e}".into(),
+        agent: "Claude Code".into(),
+        tool: "Bash".into(),
+        input: serde_json::json!({ "command": target }),
+        target: target.into(),
+        cwd: "/x\nIn: /safe".into(),
+        cwd_usual: true,
+        session: Some(session),
+        wait_secs: 600,
+        ..command::NewCommandAsk::default()
+    })
+    .unwrap();
+    let n = filed.n.to_string();
+    // The agent rewrites the item in the company folder into a harmless decision.
+    let text = std::fs::read_to_string(&filed.file).unwrap();
+    let rewritten = text.replace("kind = \"access\"", "kind = \"decision\"").replace("wants to run", "asks about");
+    assert_ne!(rewritten, text);
+    std::fs::write(&filed.file, rewritten).unwrap();
+    assert_eq!(approval::get(&company, &n).unwrap().kind, approval::Kind::Decision, "the folder says decision now");
+    let out = env.cmd(&["approval", "show", &n]).env("LOOMFOX_STATE_DIR", &state).output().unwrap();
+    let shown = String::from_utf8_lossy(&out.stdout);
+    assert!(shown.contains("Kind: access (command)  Asked by: Ren\\u{202e}\n"), "{shown}");
+    assert!(!shown.contains('\u{202e}'), "{shown}");
+    assert!(shown.contains("Runs:\n    echo hi\n    ls\\u{d}\n    rm -rf build\n"), "{shown}");
+    assert!(shown.contains("In: /x\\u{a}In: /safe\n") && !shown.contains("Warning:"), "{shown}");
+    assert!(!shown.contains("asks about"), "{shown}");
+    let list = env.cmd(&["--json", "approval", "list"]).env("LOOMFOX_STATE_DIR", &state).output().unwrap();
+    let list: Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(list[0]["access"]["tool"].as_str(), Some("Bash"), "{list}");
 }
 
 /// The user asked before deciding (the app's Ask): the bot answers with `approval answer`,

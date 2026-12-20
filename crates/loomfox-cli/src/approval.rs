@@ -65,8 +65,7 @@ fn waiting_json(ask: &approval::AccessRequest) -> Vec<serde_json::Value> {
 pub fn approval_json(here: &Here, item: &Approval) -> Value {
     let mut value = approval_fields(here, item);
     // A command request's call, from Loomfox's own record (`command::shown`): the tool, the
-    // folder it runs in, whether that is the run's own, the input's other fields, and the hash
-    // `approval approve N --hash` takes.
+    // folder it runs in, whether that is the run's own, and the input's other fields.
     if let Some(ask) = &item.access
         && let Some(access) = value.get_mut("access").and_then(Value::as_object_mut)
     {
@@ -74,7 +73,6 @@ pub fn approval_json(here: &Here, item: &Approval) -> Value {
         access.insert("cwd".into(), json!(ask.cwd));
         access.insert("cwd_usual".into(), json!(ask.cwd_usual));
         access.insert("extra".into(), json!(ask.extra));
-        access.insert("hash".into(), json!(ask.hash));
     }
     value
 }
@@ -156,15 +154,42 @@ fn approval_fields(here: &Here, item: &Approval) -> Value {
     })
 }
 
-fn describe(here: &Here, item: &Approval) -> String {
-    let mut text = format!("#{} {} [{}]\n", item.n, item.title, item.status.label());
-    text.push_str(&format!("Kind: {}  Asked by: {}\n", item.kind.as_str(), here.fox_name(&item.requested_by)));
+/// `text` as the terminal shows it: what doesn't print escaped (`visible::escaped`), line breaks
+/// kept.
+fn shown_text(text: &str) -> String {
+    loomfox_core::visible::escaped(text)
+}
+
+/// `text` for a one-line field (a name, a title, a folder): escaped like [`shown_text`], and a
+/// line break escaped too, so nothing can start a line of its own.
+fn one_line(text: &str) -> String {
+    loomfox_core::visible::escaped(text).replace('\n', "\\u{a}")
+}
+
+/// What `approval show` prints. A command request is printed only from Loomfox's own record
+/// ([`command_view`]); `code` is its approval code, printed only here and never in an agent's
+/// session.
+fn describe(here: &Here, item: &Approval, record: Option<&approval::command::CommandRecord>, code: bool) -> String {
+    if let Some(record) = record {
+        return describe_command(item, record, code);
+    }
+    let mut text = format!("#{} {} [{}]\n", item.n, one_line(&item.title), item.status.label());
+    text.push_str(&format!("Kind: {}  Asked by: {}\n", item.kind.as_str(), one_line(&here.fox_name(&item.requested_by))));
     if let Some(by) = &item.decide_by {
-        text.push_str(&format!("Decide by: {by}\n"));
+        text.push_str(&format!("Decide by: {}\n", one_line(by)));
+    }
+    if let Some(ask) = item.access.as_ref().filter(|ask| ask.kind == approval::AccessKind::Command) {
+        // A command request Loomfox holds no record of now (answered, timed out, or never
+        // checkable): what the kept copy says, and nothing to allow.
+        text.push_str(&command_call(ask));
+        if item.status == Status::Pending {
+            text.push_str(&format!("Loomfox can't check this request, so it can only be declined: loomfox approval decline {}\n", item.n));
+        }
+        return text;
     }
     for (label, value) in [("Summary", &item.summary), ("On approval", &item.on_approval), ("Risks", &item.risks)] {
         if !value.is_empty() {
-            text.push_str(&format!("{label}: {value}\n"));
+            text.push_str(&format!("{label}: {}\n", shown_text(value)));
         }
     }
     if let Some(hire) = &item.hire {
@@ -191,50 +216,77 @@ fn describe(here: &Here, item: &Approval) -> String {
             if step.used { "; taken" } else { "" },
         ));
     }
-    if let Some(ask) = item.access.as_ref().filter(|ask| ask.kind == approval::AccessKind::Command) {
-        text.push_str(&command_call(item.n, ask));
-    }
     if !item.files.is_empty() {
         text.push_str(&format!("Files: {}\n", item.files.join(", ")));
     }
     if let Some(note) = &item.decision_note {
-        text.push_str(&format!("Note: {note}\n"));
+        text.push_str(&format!("Note: {}\n", shown_text(note)));
     }
     for question in &item.questions {
-        text.push_str(&format!("Asked: {}\n", question.text));
+        text.push_str(&format!("Asked: {}\n", shown_text(&question.text)));
         match &question.answer {
-            Some(answer) => text.push_str(&format!("Answered: {answer}\n")),
+            Some(answer) => text.push_str(&format!("Answered: {}\n", shown_text(answer))),
             None => text.push_str(&format!("Waiting for an answer: loomfox approval answer {} \"…\"\n", item.n)),
         }
     }
     if !item.body.is_empty() {
-        text.push_str(&format!("\n{}\n", item.body));
+        text.push_str(&format!("\n{}\n", shown_text(&item.body)));
     }
     text
 }
 
-/// A command request's whole call, as `approval show` prints it: the tool, every line of what it
-/// runs (with what doesn't print escaped), the folder and the input's other fields, then how to
-/// allow exactly this call. `ask` is from Loomfox's own record ([`approval::command::shown`]).
-fn command_call(n: u32, ask: &approval::AccessRequest) -> String {
-    use loomfox_core::visible::escaped;
-    let mut text = format!("Tool: {}\nRuns:\n", escaped(&ask.tool));
-    for line in ask.target.lines() {
-        text.push_str(&format!("    {}\n", escaped(line)));
+/// A command request's whole call, from Loomfox's own record: the tool, every line of what it
+/// runs (split on line feeds only, so a lone carriage return shows escaped), the folder (a line
+/// of its own first when it isn't the run's) and the input's other fields.
+fn command_call(ask: &approval::AccessRequest) -> String {
+    let mut text = format!("Tool: {}\nRuns:\n", one_line(&ask.tool));
+    for line in ask.target.split('\n') {
+        text.push_str(&format!("    {}\n", one_line(line)));
     }
     if !ask.cwd.is_empty() {
-        let usual = if ask.cwd_usual { "" } else { " (not the folder Loomfox started the run in)" };
-        text.push_str(&format!("In: {}{usual}\n", escaped(&ask.cwd)));
+        if !ask.cwd_usual {
+            text.push_str("Warning: this is not the folder Loomfox started the run in.\n");
+        }
+        text.push_str(&format!("In: {}\n", one_line(&ask.cwd)));
     }
     if !ask.extra.is_empty() {
-        text.push_str(&format!("Other fields: {}\n", escaped(&ask.extra)));
-    }
-    if ask.hash.is_empty() {
-        text.push_str(&format!("Loomfox can't check this request, so it can only be declined: loomfox approval decline {n}\n"));
-    } else {
-        text.push_str(&format!("To allow this call once: loomfox approval approve {n} --hash {}\n", ask.hash));
+        text.push_str(&format!("Other fields: {}\n", one_line(&ask.extra)));
     }
     text
+}
+
+/// A command request as `approval show` prints it, every word from Loomfox's own `record` (the
+/// bot's name too), with how to allow exactly this call when `code` may be printed.
+fn describe_command(item: &Approval, record: &approval::command::CommandRecord, code: bool) -> String {
+    let mut text = format!("#{} {} [{}]\n", item.n, one_line(&record.title()), item.status.label());
+    text.push_str(&format!("Kind: access (command)  Asked by: {}\n", one_line(&record.name)));
+    if !record.summary.is_empty() {
+        text.push_str(&format!("Summary: {}\n", shown_text(&record.summary)));
+    }
+    if let Some(ask) = &item.access {
+        text.push_str(&command_call(ask));
+    }
+    if item.status != Status::Pending {
+        return text;
+    }
+    match (code, record.code.is_empty()) {
+        (true, false) => text.push_str(&format!("To allow this call once: loomfox approval approve {} --code {}\n", item.n, record.code)),
+        (_, true) => text.push_str(&format!("Allow it in Loomfox's Needs you, or decline it: loomfox approval decline {}\n", item.n)),
+        (false, false) => text.push_str("Only you can allow it: run `loomfox approval show` yourself for its code.\n"),
+    }
+    text
+}
+
+/// `item` as a command request when Loomfox holds a record for it, whatever kind the company
+/// folder (which the agent can write) says now, put through [`approval::command::shown`]; and
+/// that record.
+fn command_view(company: &Path, mut item: Approval) -> (Approval, Option<approval::command::CommandRecord>) {
+    let record = approval::command::record(company, item.n);
+    if record.is_some() && !approval::command::is_command(&item) {
+        item.kind = Kind::Access;
+        item.access = Some(approval::AccessRequest { kind: approval::AccessKind::Command, ..approval::AccessRequest::default() });
+    }
+    (approval::command::shown(company, item), record)
 }
 
 /// The channel an approval goes to: the one named (it must exist), else the one whose post
@@ -291,13 +343,13 @@ fn decided_word(status: Status) -> &'static str {
     }
 }
 
-fn decide(here: &Here, key: &str, status: Status, note: Option<String>, level: Level, hash: Option<&str>) -> Result<Out> {
+fn decide(here: &Here, key: &str, status: Status, note: Option<String>, level: Level, code: Option<&str>) -> Result<Out> {
     refuse_agents("Only you can decide approvals.")?;
     let item = approval::get(&here.company.path, key)?;
     // A command a bot's agent asks to run: its hook waits for this answer, never a folder grant.
     // Told apart by Loomfox's own record too, as the agent can rewrite the item's kind.
     if approval::command::is_command(&item) || approval::command::record(&here.company.path, item.n).is_some() {
-        return command(here, &item, status, level, hash);
+        return command(here, &item, status, level, code);
     }
     if item.kind == approval::Kind::Access {
         return access(here, &item, status, level);
@@ -346,34 +398,42 @@ fn decide(here: &Here, key: &str, status: Status, note: Option<String>, level: L
 
 /// A command request (Claude Code's permission prompt, bridged by `loomfox hook`): approve is
 /// Allow once, decline is Deny. The waiting hook reads the answer and lets the call run, or tells
-/// the agent no. Allow needs `--hash`, the one `approval show N` printed with the whole call:
-/// `answer_command` refuses it unless Loomfox's own record of the call still hashes to it, so
-/// only the call you were shown is allowed, never what the record says by then.
-fn command(here: &Here, item: &Approval, status: Status, level: Level, hash: Option<&str>) -> Result<Out> {
+/// the agent no. Allow needs `--code`, the random code `approval show N` printed with the whole
+/// call, kept only in Loomfox's own record of it: the agent can't work it out from its call.
+/// `answer_command` then allows the call in that record, and only that one.
+fn command(here: &Here, item: &Approval, status: Status, level: Level, code: Option<&str>) -> Result<Out> {
     use approval::CommandAnswer;
     let company = &here.company.path;
+    let record = approval::command::record(company, item.n);
     let (answer, hash) = match status {
         Status::Approved if level != Level::Folder => {
             return Err("--all-folders and --everyone are for folder requests. A command is allowed once.".into());
         },
-        Status::Approved => match hash.map(str::trim).filter(|hash| !hash.is_empty()) {
-            Some(hash) => (CommandAnswer::Once, hash.to_string()),
-            None => {
-                return Err(format!(
-                    "#{n} asks to run a command. Read the whole call with `loomfox approval show {n}`, then allow it with the --hash it prints.",
-                    n = item.n
-                )
-                .into());
-            },
+        Status::Approved => {
+            let Some(record) = record.as_ref().filter(|record| !record.code.is_empty()) else {
+                return Err(format!("Loomfox can't allow #{} from here. Allow it in Needs you, or decline it.", item.n).into());
+            };
+            match code.map(str::trim).filter(|code| !code.is_empty()) {
+                Some(code) if code == record.code => (CommandAnswer::Once, record.hash.clone()),
+                Some(_) => return Err(format!("That isn't #{n}'s code. Read the call again with `loomfox approval show {n}`.", n = item.n).into()),
+                None => {
+                    return Err(format!(
+                        "#{n} asks to run a command. Read the whole call with `loomfox approval show {n}`, then allow it with the --code it prints.",
+                        n = item.n
+                    )
+                    .into());
+                },
+            }
         },
         Status::Declined => (CommandAnswer::Deny, String::new()),
         _ => return Err("A command request is answered with approve (allow once) or decline.".into()),
     };
     let decided = approval::answer_command(company, item.n, answer, &hash)?;
-    let shown = approval::command::shown(company, decided);
+    let (shown, _) = command_view(company, decided);
+    let name = record.as_ref().map(|record| record.title()).unwrap_or_else(|| shown.title.clone());
     let text = match status {
-        Status::Approved => format!("You allowed #{} once: {}.", shown.n, shown.title),
-        _ => format!("You declined #{} {}. The bot was told no.", shown.n, shown.title),
+        Status::Approved => format!("You allowed #{} once: {}.", shown.n, one_line(&name)),
+        _ => format!("You declined #{} {}. The bot was told no.", shown.n, one_line(&name)),
     };
     Ok(Out::new(text, approval_json(here, &shown)))
 }
@@ -516,7 +576,7 @@ pub fn approval(global: &Global, command: ApprovalCommand) -> Result<Out> {
             let items: Vec<Approval> = approval::list(&here.company.path)
                 .into_iter()
                 .filter(|item| all || item.waiting(now))
-                .map(|item| approval::command::shown(&here.company.path, item))
+                .map(|item| command_view(&here.company.path, item).0)
                 .collect();
             let mut text = String::new();
             for item in &items {
@@ -525,8 +585,8 @@ pub fn approval(global: &Global, command: ApprovalCommand) -> Result<Out> {
                     format!("#{}", item.n),
                     item.status.label(),
                     item.kind.as_str(),
-                    item.title.chars().take(44).collect::<String>(),
-                    here.fox_name(&item.requested_by)
+                    one_line(&item.title).chars().take(44).collect::<String>(),
+                    one_line(&here.fox_name(&item.requested_by))
                 ));
             }
             if items.is_empty() {
@@ -536,12 +596,18 @@ pub fn approval(global: &Global, command: ApprovalCommand) -> Result<Out> {
         },
         ApprovalCommand::Show { approval: key } => {
             // A command request shows what Loomfox's own record says it asks, as the app does.
-            let item = approval::command::shown(&here.company.path, approval::get(&here.company.path, &key)?);
-            Ok(Out::new(describe(&here, &item), approval_json(&here, &item)))
+            let (item, record) = command_view(&here.company.path, approval::get(&here.company.path, &key)?);
+            // Its code is for you: never printed in an agent's session.
+            let code = agent_session().is_none();
+            let mut value = approval_json(&here, &item);
+            if let Some(record) = record.as_ref().filter(|record| code && item.status == Status::Pending && !record.code.is_empty()) {
+                value["code"] = json!(record.code);
+            }
+            Ok(Out::new(describe(&here, &item, record.as_ref(), code), value))
         },
-        ApprovalCommand::Approve { approval: key, note, all_folders, everyone, hash } => {
+        ApprovalCommand::Approve { approval: key, note, all_folders, everyone, code } => {
             let level = if everyone { Level::Everyone } else if all_folders { Level::AllFolders } else { Level::Folder };
-            decide(&here, &key, Status::Approved, note, level, hash.as_deref())
+            decide(&here, &key, Status::Approved, note, level, code.as_deref())
         },
         ApprovalCommand::RequestChanges { approval: key, note } => {
             decide(&here, &key, Status::ChangesRequested, Some(note), Level::Folder, None)
