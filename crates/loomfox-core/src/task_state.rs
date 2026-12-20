@@ -526,6 +526,12 @@ pub fn of_session(facts: &SessionFacts, app_started: u64, now: u64) -> TaskState
     session_state(facts, app_started, now)
 }
 
+/// A status detail's words, if it has any: a hook with nothing to say writes its event's name
+/// ("Stop", "UserPromptSubmit"), which is never shown.
+pub fn said(detail: Option<&str>) -> Option<&str> {
+    detail.map(str::trim).filter(|detail| !detail.is_empty() && !detail.chars().all(|ch| ch.is_ascii_alphabetic()))
+}
+
 /// A session that went with the host comes back in its place unless you closed it or its
 /// folder is gone.
 fn waits_to_resume(session: &Session) -> bool {
@@ -537,11 +543,7 @@ fn session_state(facts: &SessionFacts, app_started: u64, now: u64) -> TaskState 
     let liveness = facts.liveness_at(now);
     let since = session.last;
     let status = session.status.as_deref();
-    // A hook with nothing to say writes its event's name ("Stop", "UserPromptSubmit"): no words.
-    let detail = session
-        .detail
-        .clone()
-        .filter(|detail| !detail.is_empty() && !detail.chars().all(|ch| ch.is_ascii_alphabetic()));
+    let detail = said(session.detail.as_deref()).map(str::to_string);
     let turn_ended = matches!(status, Some("ready") | Some("idle"));
     let failed = |why: Option<String>| TaskState::Failed { why: why.unwrap_or_else(|| "the agent's turn failed".into()), since };
     // A program that ended with its turn over: a worker run that never ran `loomfox done`
@@ -680,6 +682,16 @@ mod tests {
         assert_eq!(Badge::NeedsYou.counted(1), "1 needs you");
         assert_eq!(Badge::NeedsYou.counted(2), "2 need you");
         assert_eq!(Badge::Failed.counted(2), "2 failed");
+    }
+
+    #[test]
+    fn a_hooks_bare_name_is_never_words() {
+        for name in ["UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop", " SessionEnd ", ""] {
+            assert_eq!(said(Some(name)), None, "{name:?}");
+        }
+        assert_eq!(said(None), None);
+        assert_eq!(said(Some("Running cargo test")), Some("Running cargo test"));
+        assert_eq!(said(Some("$60")), Some("$60"));
     }
 
     /// One case per row of the session status table: a real session log (as the hooks, the
