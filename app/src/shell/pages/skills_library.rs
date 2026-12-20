@@ -3378,6 +3378,7 @@ mod tests {
             source: Source::Local,
             copy_of: None,
             checkout: None,
+            root: None,
             commit: None,
             edited: None,
         };
@@ -3400,6 +3401,7 @@ mod tests {
             source,
             copy_of: None,
             checkout: None,
+            root: None,
             commit: None,
             edited: None,
         }

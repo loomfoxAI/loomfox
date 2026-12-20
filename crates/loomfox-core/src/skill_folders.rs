@@ -118,8 +118,10 @@ const MAX_ENTRIES: usize = 10_000;
 const MAX_BYTES: u64 = 50 * 1024 * 1024;
 
 /// One walk through a skill's folder. A link is followed only when where it leads (resolved)
-/// stays inside the skill's own folder or the checkout it comes from (`top`), and never into a
-/// `.git` folder; anything else is skipped. Each folder is read once (by device and inode), so a
+/// stays inside the skill's own folder or the checkout it comes from (`top`, which the caller
+/// only passes for a checkout right in an agent's skills folder), and never through a folder
+/// named `.git` at any depth; anything else is skipped. Each file is read through a handle that
+/// must still be the file that was listed (device and inode). Each folder is read once (by device and inode), so a
 /// loop of links ends, and the walk stops with an error past [`MAX_ENTRIES`] or [`MAX_BYTES`].
 struct Walk {
     roots: Vec<PathBuf>,
@@ -128,10 +130,29 @@ struct Walk {
     bytes: u64,
 }
 
-/// What [`Walk::list`] found in a folder: a file and its size, or a folder.
+/// What [`Walk::list`] found in a folder: a file (its size and identity), or a folder.
 enum Found {
-    File(u64),
+    File(u64, Id),
     Dir,
+}
+
+/// A file's device and inode.
+type Id = (u64, u64);
+
+#[cfg(unix)]
+fn id(meta: &std::fs::Metadata) -> Id {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino())
+}
+
+#[cfg(not(unix))]
+fn id(_meta: &std::fs::Metadata) -> Id {
+    (0, 0)
+}
+
+/// Whether `path` goes through a folder named `.git`.
+fn has_git(path: &Path) -> bool {
+    path.components().any(|part| part.as_os_str() == ".git")
 }
 
 impl Walk {
@@ -140,20 +161,21 @@ impl Walk {
         if let Some(top) = top.and_then(|top| top.canonicalize().ok()) {
             roots.push(top);
         }
+        if roots.iter().any(|root| has_git(root)) {
+            return Err(std::io::Error::other("a skill inside a .git folder isn't read"));
+        }
         let mut walk = Walk { roots, seen: HashSet::new(), entries: 0, bytes: 0 };
         walk.first_visit(&std::fs::metadata(folder)?);
         Ok(walk)
     }
 
     fn inside(&self, real: &Path) -> bool {
-        self.roots.iter().any(|root| real.starts_with(root))
-            && !self.roots.iter().any(|root| real.starts_with(root.join(".git")))
+        self.roots.iter().any(|root| real.starts_with(root)) && !has_git(real)
     }
 
     #[cfg(unix)]
     fn first_visit(&mut self, meta: &std::fs::Metadata) -> bool {
-        use std::os::unix::fs::MetadataExt;
-        self.seen.insert((meta.dev(), meta.ino()))
+        self.seen.insert(id(meta))
     }
 
     #[cfg(not(unix))]
@@ -206,19 +228,39 @@ impl Walk {
                     out.push((name, path, Found::Dir));
                 }
             } else if meta.is_file() {
-                out.push((name, path, Found::File(meta.len())));
+                out.push((name, path, Found::File(meta.len(), id(&meta))));
             }
         }
         Ok(out)
     }
 
-    /// Streams the file at `path` into `to`, counting what it reads against the budget.
-    fn read_into(&mut self, path: &Path, to: &mut impl std::io::Write) -> std::io::Result<()> {
+    /// Streams the file at `path`, which was listed as `listed`, into `to`, counting what it
+    /// reads against the budget. The open handle must still be that file (something swapped in
+    /// since, a link included, is refused); its metadata comes from the handle.
+    fn read_into(&mut self, path: &Path, listed: Id, to: &mut impl std::io::Write) -> std::io::Result<std::fs::Metadata> {
         use std::io::Read;
+        let file = open_to_read(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || id(&meta) != listed {
+            return Err(std::io::Error::other(format!("{} changed while it was read", path.display())));
+        }
         let left = MAX_BYTES.saturating_sub(self.bytes);
-        let read = std::io::copy(&mut std::fs::File::open(path)?.take(left + 1), to)?;
-        self.spend(read)
+        let read = std::io::copy(&mut file.take(left + 1), to)?;
+        self.spend(read)?;
+        Ok(meta)
     }
+}
+
+/// Opens `path` to read without waiting: a pipe swapped in for a file doesn't block the walk.
+fn open_to_read(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    options.open(path)
 }
 
 /// A hash of `folder`'s files and their contents, following links and ignoring file modes, so
@@ -274,9 +316,9 @@ fn hash_dir(walk: &mut Walk, dir: &Path, depth: usize) -> std::io::Result<Option
                     entries.push((format!("D{name}/").into_bytes(), id));
                 }
             }
-            Found::File(_) => {
+            Found::File(_, listed) => {
                 let mut hasher = Sha1::new();
-                walk.read_into(&path, &mut hasher)?;
+                walk.read_into(&path, listed, &mut hasher)?;
                 entries.push((format!("F{name}").into_bytes(), hasher.finalize().into()));
             }
         }
@@ -307,7 +349,7 @@ fn stamp(folder: &Path, top: Option<&Path>) -> Option<Stamp> {
             }
             match found {
                 Found::Dir => walk_dir(walk, &path, depth + 1, out)?,
-                Found::File(len) => {
+                Found::File(len, _) => {
                     walk.spend(len)?;
                     out.0 += 1;
                     out.1 += len;
@@ -333,12 +375,10 @@ pub fn copy_dereferenced(source: &Path, target: &Path, top: Option<&Path>) -> st
             let to = target.join(name);
             match found {
                 Found::Dir => copy(walk, &from, &to, depth + 1)?,
-                Found::File(_) => {
+                Found::File(_, listed) => {
                     let mut writer = std::fs::OpenOptions::new().write(true).create_new(true).open(&to)?;
-                    walk.read_into(&from, &mut writer)?;
-                    if let Ok(meta) = std::fs::metadata(&from) {
-                        writer.set_permissions(meta.permissions())?;
-                    }
+                    let meta = walk.read_into(&from, listed, &mut writer)?;
+                    writer.set_permissions(meta.permissions())?;
                 }
             }
         }
@@ -463,5 +503,39 @@ mod tests {
         file.set_len(MAX_BYTES + 1).unwrap();
         assert_eq!(content_hash_now(&big, None), None);
         assert!(copy_dereferenced(&big, &dir.path().join("big-copy"), None).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_through_a_git_folder_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let skill = dir.path().join("skill");
+        write(&skill.join("SKILL.md"), "x");
+        let before = content_hash_now(&skill, None);
+        write(&skill.join("vendor/.git/config"), "[core]");
+        std::os::unix::fs::symlink(skill.join("vendor/.git/config"), skill.join("config")).unwrap();
+        std::os::unix::fs::symlink(skill.join("vendor/.git"), skill.join("objects")).unwrap();
+        assert_eq!(content_hash_now(&skill, None), before);
+        // Nor is a skill read whose own folder is inside a .git folder.
+        write(&dir.path().join("repo/.git/hooks/skill/SKILL.md"), "x");
+        assert_eq!(content_hash_now(&dir.path().join("repo/.git/hooks/skill"), None), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_swapped_after_it_was_listed_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let skill = dir.path().join("skill");
+        write(&skill.join("SKILL.md"), "x");
+        let mut walk = Walk::new(&skill, None).unwrap();
+        let listed = walk.list(&skill, 0).unwrap();
+        let (_, path, Found::File(_, id)) = &listed[0] else { panic!("a file") };
+        // Swapped for a link to another file between listing and reading.
+        write(&dir.path().join("other"), "secret");
+        std::fs::remove_file(path).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("other"), path).unwrap();
+        let mut sink = Vec::new();
+        assert!(walk.read_into(path, *id, &mut sink).is_err());
+        assert!(sink.is_empty());
     }
 }
