@@ -1136,6 +1136,54 @@ fn session_file(env: &Env, agent: &str, fox: &str) -> PathBuf {
     path
 }
 
+/// A bot's agent asks to run a command (its PermissionRequest hook filed it and waits): approve
+/// from the command line answers that request, Allow once, where the hook reads it. It isn't
+/// taken for a folder request (which once ended the asking session and left the request to
+/// time out as declined).
+#[test]
+fn approving_a_command_request_from_the_cli_allows_it_once_for_the_waiting_hook() {
+    use loomfox_core::approval::{self, command};
+    let env = Env::new();
+    let state = env.home.join("state");
+    loomfox_core::git::use_trust_file_on_this_thread(state.join("trusted-repos.toml"));
+    let session = session_file(&env, "claude", "ren").to_string_lossy().into_owned();
+    let ask = |target: &str| command::NewCommandAsk {
+        fox: "ren".into(),
+        name: "Ren".into(),
+        agent: "Claude Code".into(),
+        tool: "Bash".into(),
+        input: serde_json::json!({ "command": target }),
+        target: target.into(),
+        cwd: "/x".into(),
+        session: Some(session.clone()),
+        wait_secs: 600,
+        ..command::NewCommandAsk::default()
+    };
+    let company = env.company();
+    let filed = approval::ask_command(&company, &ask("npm test")).unwrap();
+    let hash = command::record(&company, filed.n).unwrap().hash;
+    let n = filed.n.to_string();
+    let run = |args: &[&str]| env.cmd(args).env("LOOMFOX_STATE_DIR", &state).output().unwrap();
+
+    let wide = run(&["approval", "approve", &n, "--everyone"]);
+    assert_eq!(wide.status.code(), Some(1), "{}", String::from_utf8_lossy(&wide.stdout));
+    let out = run(&["approval", "approve", &n]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(said.contains(&format!("You allowed #{n} once: Ren wants to run npm test.")), "{said}");
+    assert_eq!(command::private_decision(&company, filed.n, &session, &hash), Some(true), "the waiting hook reads Allow");
+    assert_eq!(approval::get(&company, &n).unwrap().status, approval::Status::Approved);
+    let fox = std::fs::read_to_string(env.company().join("foxes/ren/fox.toml")).unwrap();
+    assert!(!fox.contains("trust"), "no folder grant: {fox}");
+
+    let other = approval::ask_command(&company, &ask("rm -rf build")).unwrap();
+    let other_hash = command::record(&company, other.n).unwrap().hash;
+    let out = run(&["approval", "decline", &other.n.to_string()]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(command::private_decision(&company, other.n, &session, &other_hash), Some(false));
+    assert_eq!(approval::get(&company, &other.n.to_string()).unwrap().status, approval::Status::Declined);
+}
+
 /// The user asked before deciding (the app's Ask): the bot answers with `approval answer`,
 /// from its own session; the answer is kept on the approval, which still waits.
 #[test]

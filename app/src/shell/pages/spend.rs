@@ -239,14 +239,9 @@ impl Shell {
                             .child(share_card(
                                 "By project",
                                 "spend-projects",
-                                &report
-                                    .by_project
-                                    .iter()
-                                    .map(|(id, usd)| {
-                                        let name = company.projects.iter().find(|project| &project.id == id).map(|project| project.name.clone());
-                                        (name.unwrap_or_else(|| id.clone()), *usd)
-                                    })
-                                    .collect::<Vec<_>>(),
+                                &project_rows(report, |id| {
+                                    company.projects.iter().find(|project| project.id == id).map(|project| project.name.clone())
+                                }),
                                 "No project spend this month.",
                                 theme,
                             ))
@@ -820,6 +815,38 @@ fn daily_chart(
     card.into_any_element()
 }
 
+/// By project's rows: each project, and the runs outside any (channels, DMs) as one more, most
+/// first, so they add up to the month.
+fn project_rows(report: &MonthReport, name: impl Fn(&str) -> Option<String>) -> Vec<(String, f64)> {
+    let mut rows: Vec<(String, f64)> =
+        report.by_project.iter().map(|(id, usd)| (name(id).unwrap_or_else(|| id.clone()), *usd)).collect();
+    if report.no_project > 0.0 {
+        rows.push((NO_PROJECT.to_string(), report.no_project));
+        rows.sort_by(|a, b| b.1.total_cmp(&a.1));
+    }
+    rows
+}
+
+/// By project's row for runs in no project: a channel's own folder, your DMs.
+const NO_PROJECT: &str = "No project";
+
+/// A run's line in Most expensive runs: its task when it had one, else where it ran ("#studio
+/// reply", "DM with Sage"), else its agent and project.
+fn run_title(run: &usage::RunSpend, project: impl Fn(&str) -> String, bot: impl Fn(&str) -> String) -> String {
+    let agent = usage::agent_words(&run.agent);
+    match (&run.task, &run.title, &run.place) {
+        (Some(_), Some(title), _) => match &run.task_id {
+            Some(id) => format!("{id} {title}"),
+            None => title.clone(),
+        },
+        (Some(key), None, _) => format!("Task {key}"),
+        (None, _, Some(usage::RunPlace::Channel(channel))) => format!("#{channel} reply"),
+        (None, _, Some(usage::RunPlace::Direct(id))) => format!("DM with {}", bot(id)),
+        (None, ..) if run.project.is_empty() => format!("A {agent} run"),
+        (None, ..) => format!("A {agent} run in {}", project(&run.project)),
+    }
+}
+
 fn share_card(
     title: &'static str,
     probe: &'static str,
@@ -888,21 +915,7 @@ fn top_runs(shell: &Shell, company: &CompanyView, report: &MonthReport, theme: &
                 },
                 None => you_avatar(20.0, theme),
             };
-            let title = match (&run.task, &run.title) {
-                (Some(_), Some(title)) => match &run.task_id {
-                    Some(id) => format!("{id} {title}"),
-                    None => title.clone(),
-                },
-                (Some(key), None) => format!("Task {key}"),
-                (None, _) if run.project.is_empty() => {
-                    format!("A {} run", if run.agent.is_empty() { "session" } else { &run.agent })
-                }
-                (None, _) => format!(
-                    "A {} run in {}",
-                    if run.agent.is_empty() { "session" } else { &run.agent },
-                    project_name(&run.project)
-                ),
-            };
+            let title = run_title(run, project_name, |id| company.profile(id).map(|fox| fox.name.clone()).unwrap_or_else(|| id.to_string()));
             let outcome = run.outcome.clone().filter(|outcome| outcome != "completed");
             div()
                 .flex()
@@ -941,7 +954,36 @@ fn top_runs(shell: &Shell, company: &CompanyView, report: &MonthReport, theme: &
 
 #[cfg(test)]
 mod tests {
-    use super::{at_pace, bar_label, cents, day_range, shares, tokens_short};
+    use super::{NO_PROJECT, at_pace, bar_label, cents, day_range, project_rows, run_title, shares, tokens_short};
+    use loomfox_core::usage::{MonthReport, RunPlace, RunSpend};
+
+    #[test]
+    fn by_project_counts_runs_outside_a_project_so_it_adds_up() {
+        let report = MonthReport {
+            usd: 1.8,
+            by_project: vec![("fieldnote-site".into(), 0.71)],
+            no_project: 1.09,
+            ..MonthReport::default()
+        };
+        let rows = project_rows(&report, |id| (id == "fieldnote-site").then(|| "Fieldnote site".to_string()));
+        assert_eq!(rows, vec![(NO_PROJECT.to_string(), 1.09), ("Fieldnote site".to_string(), 0.71)]);
+        assert!((rows.iter().map(|(_, usd)| usd).sum::<f64>() - report.usd).abs() < 1e-9);
+        let only = MonthReport { by_project: vec![("a".into(), 2.0)], ..MonthReport::default() };
+        assert_eq!(project_rows(&only, |_| None), vec![("a".to_string(), 2.0)], "no row for nothing");
+    }
+
+    #[test]
+    fn a_run_without_a_task_is_named_by_where_it_ran() {
+        let project = |id: &str| format!("P {id}");
+        let bot = |id: &str| if id == "sage" { "Sage".to_string() } else { id.to_string() };
+        let run = |place: Option<RunPlace>, project: &str| RunSpend { agent: "claude".into(), project: project.into(), place, ..RunSpend::default() };
+        assert_eq!(run_title(&run(Some(RunPlace::Channel("studio".into())), ""), project, bot), "#studio reply");
+        assert_eq!(run_title(&run(Some(RunPlace::Direct("sage".into())), ""), project, bot), "DM with Sage");
+        assert_eq!(run_title(&run(Some(RunPlace::Project), "site"), project, bot), "A Claude Code run in P site");
+        assert_eq!(run_title(&run(None, ""), project, bot), "A Claude Code run");
+        let task = RunSpend { task: Some("9".into()), task_id: Some("KIT-9".into()), title: Some("Thumbnails".into()), ..run(Some(RunPlace::Channel("studio".into())), "") };
+        assert_eq!(run_title(&task, project, bot), "KIT-9 Thumbnails", "a task names it first");
+    }
 
     #[test]
     fn the_page_says_its_numbers_short() {

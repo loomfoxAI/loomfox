@@ -250,6 +250,11 @@ fn decided_word(status: Status) -> &'static str {
 fn decide(here: &Here, key: &str, status: Status, note: Option<String>, level: Level) -> Result<Out> {
     refuse_agents("Only you can decide approvals.")?;
     let item = approval::get(&here.company.path, key)?;
+    // A command a bot's agent asks to run: its hook waits for this answer, never a folder grant.
+    // Told apart by Loomfox's own record too, as the agent can rewrite the item's kind.
+    if approval::command::is_command(&item) || approval::command::record(&here.company.path, item.n).is_some() {
+        return command(here, &item, status, level);
+    }
     if item.kind == approval::Kind::Access {
         return access(here, &item, status, level);
     }
@@ -293,6 +298,30 @@ fn decide(here: &Here, key: &str, status: Status, note: Option<String>, level: L
     let mut value = approval_json(here, &decided);
     value["started"] = json!({ "work": started.work, "wake": started.wake });
     Ok(Out::new(text, value))
+}
+
+/// A command request (Claude Code's permission prompt, bridged by `loomfox hook`): approve is
+/// Allow once, for the call in Loomfox's own record of it; decline is Deny. The waiting hook
+/// reads the answer and lets the call run, or tells the agent no.
+fn command(here: &Here, item: &Approval, status: Status, level: Level) -> Result<Out> {
+    use approval::CommandAnswer;
+    let company = &here.company.path;
+    let record = approval::command::record(company, item.n);
+    let (answer, hash) = match status {
+        Status::Approved if level != Level::Folder => {
+            return Err("--all-folders and --everyone are for folder requests. A command is allowed once.".into());
+        },
+        Status::Approved => (CommandAnswer::Once, record.as_ref().map(|record| record.hash.clone()).unwrap_or_default()),
+        Status::Declined => (CommandAnswer::Deny, String::new()),
+        _ => return Err("A command request is answered with approve (allow once) or decline.".into()),
+    };
+    let decided = approval::answer_command(company, item.n, answer, &hash)?;
+    let shown = approval::command::shown(company, decided);
+    let text = match status {
+        Status::Approved => format!("You allowed #{} once: {}.", shown.n, shown.title),
+        _ => format!("You declined #{} {}. The bot was told no.", shown.n, shown.title),
+    };
+    Ok(Out::new(text, approval_json(here, &shown)))
 }
 
 /// What a revoke took back, said exactly: the bots that lost their grant, and the folders whose
@@ -448,7 +477,8 @@ pub fn approval(global: &Global, command: ApprovalCommand) -> Result<Out> {
             Ok(Out::new(text, json!(items.iter().map(|item| approval_json(&here, item)).collect::<Vec<_>>())))
         },
         ApprovalCommand::Show { approval: key } => {
-            let item = approval::get(&here.company.path, &key)?;
+            // A command request shows what Loomfox's own record says it asks, as the app does.
+            let item = approval::command::shown(&here.company.path, approval::get(&here.company.path, &key)?);
             Ok(Out::new(describe(&here, &item), approval_json(&here, &item)))
         },
         ApprovalCommand::Approve { approval: key, note, all_folders, everyone } => {

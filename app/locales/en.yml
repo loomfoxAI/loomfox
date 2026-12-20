@@ -2343,6 +2343,8 @@ dm.lead_line: "%{role} · direct message · also works in any channel with @%{id
 dm.gone_bot: "This conversation is gone: the company has no bot by that name."
 dm.worker_line: "direct message · it does the work with its own tools and replies here"
 dm.no_reply: "stopped without replying"
+dm.no_reply_ollama: "stopped without replying on Ollama (%{model}). Its context length is likely under 64k, or the model is too small for agent work. Raise the context length to 64k in the Ollama app's Settings, or start Ollama with OLLAMA_CONTEXT_LENGTH=65536, or pick a larger model on the bot's page"
+dm.no_reply_ollama_plain: "stopped without replying on Ollama. Its context length is likely under 64k, or the model is too small for agent work. Raise the context length to 64k in the Ollama app's Settings, or start Ollama with OLLAMA_CONTEXT_LENGTH=65536, or pick a larger model on the bot's page"
 dm.draft_workflow: "Draft a workflow"
 dm.with: "with %{name}"
 dm.close: "Close"
