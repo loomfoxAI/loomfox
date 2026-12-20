@@ -12,10 +12,13 @@
 //!   only when false);
 //! - the command uses a short allowlist of characters (no quotes, `$`, `;`, `&`, `|`, `<`, `>`,
 //!   backticks, globs or line breaks), so the shell runs it as the words it shows;
-//! - its program is on [`PROGRAMS`], compared lowercased and exactly: programs whose arguments
-//!   pin what they do and that run nothing else. git is not on it: a bot that can write its
-//!   repository's `.git/config` can make `git status` or `git diff` run a program of its own
-//!   (`core.fsmonitor`, `diff.external`, a textconv driver).
+//! - its program is on [`PROGRAMS`], compared exactly (on a Mac `Cat` would still run cat):
+//!   programs whose arguments pin what they do and that run nothing else. git is not on it: a bot
+//!   that can write its repository's `.git/config` can make `git status` or `git diff` run a
+//!   program of its own (`core.fsmonitor`, `diff.external`, a textconv driver);
+//! - it names no path ([`no_path_operands`]): a path, even one inside the folder, can be a link a
+//!   bot made to a file outside it, so nothing that reads files (cat, head, tail, wc) is on the
+//!   list, and ls, du, df and stat take flags only, never one that follows links.
 //!
 //! The one normalization is trimming spaces at the ends.
 
@@ -27,7 +30,22 @@ use super::command::{canonical, write_private};
 
 /// Read-only programs whose arguments pin what they do and that start no other program. Anything
 /// else gets only Allow once or Deny.
-pub const PROGRAMS: &[&str] = &["date", "uname", "ls", "pwd", "whoami", "id", "cat", "head", "tail", "wc", "echo", "du", "df", "stat"];
+pub const PROGRAMS: &[&str] = &["date", "uname", "ls", "pwd", "whoami", "id", "echo", "du", "df", "stat"];
+
+/// Whether `program`'s arguments `args` name no path: no word with `/` or `..` at all, and for
+/// every program but echo (whose words are only printed) flags only. date also takes a `+FORMAT`
+/// but no flag that reads a file (`-f`, `-r`); ls, du and stat no flag that follows links.
+fn no_path_operands(program: &str, args: &[&str]) -> bool {
+    if args.iter().any(|arg| arg.contains('/') || arg.contains("..")) {
+        return false;
+    }
+    match program {
+        "echo" => true,
+        "date" => args.iter().all(|arg| matches!(*arg, "-u" | "-R") || arg.starts_with('+')),
+        "ls" | "du" | "stat" => args.iter().all(|arg| arg.starts_with('-') && !arg.starts_with("--") && !arg.contains('L') && !arg.contains('H')),
+        _ => args.iter().all(|arg| arg.starts_with('-')),
+    }
+}
 
 /// The Bash input keys a rule may cover. `dangerouslyDisableSandbox` is allowed only as false.
 const INPUT_KEYS: &[&str] = &["command", "description", "timeout"];
@@ -87,8 +105,10 @@ pub fn simple_command(text: &str) -> Option<&str> {
     if !command.chars().all(allowed) {
         return None;
     }
-    let program = command.split(' ').next()?.to_ascii_lowercase();
-    PROGRAMS.contains(&program.as_str()).then_some(command)
+    let mut words = command.split(' ').filter(|word| !word.is_empty());
+    let program = words.next()?;
+    let args: Vec<&str> = words.collect();
+    (PROGRAMS.contains(&program) && no_path_operands(program, &args)).then_some(command)
 }
 
 /// A Bash call's command as a rule would hold it, when the whole input can have one: only the
@@ -212,8 +232,36 @@ mod tests {
 
     #[test]
     fn only_a_plain_read_only_program_can_have_a_rule() {
-        for plain in ["date -u", "ls -la src/", "cat README.md", "wc -l src/main.rs", "uname -a", "pwd", "  date -u  ", "DATE -u", "Ls"] {
+        for plain in ["date -u", "date +%Y-%m-%d", "ls -la", "du -sh", "df -h", "stat -x", "uname -a", "pwd", "whoami", "id -u", "echo hello there", "  date -u  "] {
             assert!(simple_command(plain).is_some(), "{plain:?}");
+        }
+        // Exactly the name: on a Mac's disk `Cat` or `DATE` would run the same program.
+        for cased in ["DATE -u", "Ls", "Date", "PWD"] {
+            assert_eq!(simple_command(cased), None, "{cased:?}");
+        }
+        // Nothing that names a path: any of them can be a link out of the folder.
+        for path in [
+            "cat README.md",
+            "head -n 5 notes",
+            "tail -f log",
+            "wc -l src/main.rs",
+            "ls -la src/",
+            "ls src",
+            "ls ..",
+            "ls -L",
+            "du -sh secrets",
+            "du -L",
+            "du --dereference",
+            "stat link",
+            "stat -L",
+            "df /",
+            "date -f dates",
+            "date -r file",
+            "echo ../x",
+            "echo /etc/passwd",
+            "id root",
+        ] {
+            assert_eq!(simple_command(path), None, "{path:?}");
         }
         assert_eq!(simple_command("  date -u "), Some("date -u"));
         for tricky in [

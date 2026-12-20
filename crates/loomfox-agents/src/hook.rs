@@ -140,7 +140,7 @@ pub fn bridge_permission(session: &Path, payload: &Value, wait: Duration, poll: 
     let view = loomfox_core::Company::open(&company)?;
     let name = view.foxes().into_iter().find(|bot| bot.id == fox).map(|bot| bot.name).unwrap_or_else(|| fox.clone());
     let project = view.projects().into_iter().find(|project| project.id == run.project);
-    let hash = command::call_hash(tool, &cwd, &target);
+    let hash = command::call_hash(tool, &cwd, &target, &input);
     // Where it runs is inside the folder Loomfox launched the run in (its own record, not the
     // project's settings), or the request must be read in full first.
     let cwd_usual = !cwd.is_empty()

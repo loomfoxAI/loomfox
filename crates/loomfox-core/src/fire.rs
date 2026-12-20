@@ -462,6 +462,11 @@ pub fn undo(company: &Company, fired: &Fired, trash: &Path) -> Result<BroughtBac
     if home.exists() {
         return Err(format!("There is a bot called {} again, so {} can't come back.", fired.id, fired.name));
     }
+    // No Always allow rule may be left for its id when it comes back.
+    let dropped = crate::approval::command_rules::drop_rules(&company.path, &fired.id);
+    if dropped.is_err() || crate::approval::command_rules::rules(&company.path).iter().any(|rule| rule.fox == fired.id) {
+        return Err(format!("{}'s Always allow rules couldn't be cleared, so they stay in the Trash.", fired.name));
+    }
     // No grant or ledger entry may be left for its id when it comes back.
     let _ = crate::folder_trust::drop_grants(&company.path, &fired.id);
     let _ = crate::folder_trust::drop_from_ledger(&company.path, &fired.id);
@@ -782,6 +787,8 @@ mod tests {
         assert!(fired.revoke_failed.is_empty(), "{:?}", fired.revoke_failed);
         assert!(!covers(&s.company.path, "fern", &folder, "Bash", &date));
         assert!(covers(&s.company.path, "reed", &folder, "Bash", &date), "another bot keeps its own");
+        // One written for its id while it was gone is dropped before it comes back.
+        add_rule(&s.company.path, "fern", &folder, "date -u").unwrap();
         undo(&s.company, &fired, &s.trash).unwrap();
         assert!(!covers(&s.company.path, "fern", &folder, "Bash", &date), "undo brings no rule back");
         assert_eq!(rules(&s.company.path).len(), 1);
