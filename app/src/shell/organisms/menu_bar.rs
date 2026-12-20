@@ -161,6 +161,39 @@ impl Shell {
         }
     }
 
+    /// Whether the mode's own page is drawn: a company to show, and no Settings, New company or
+    /// New globe over it.
+    pub(in crate::shell) fn mode_page_drawn(&self) -> bool {
+        !self.companies.is_empty() && self.new_co.is_none() && self.new_globe.is_none() && !self.agent_settings.open
+    }
+
+    /// Whether the sheets that New task, New project and Clone open are drawn where you are:
+    /// Companies' page draws them, Code's sidebar does (so only while it shows), Market none.
+    pub(in crate::shell) fn sheets_drawn(&self) -> bool {
+        self.mode_page_drawn()
+            && match self.mode {
+                COMPANIES_MODE => true,
+                CODE_MODE => self.projects.state.view.sidebar,
+                _ => false,
+            }
+    }
+
+    /// New task in the mode you are in: the selected row's project, else the first one that
+    /// can hold tasks; with none, New project first (as + Task does).
+    pub(in crate::shell) fn new_task_here(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let project = if self.mode == CODE_MODE {
+            self.selected_row()
+                .map(|row| row.project)
+                .or_else(|| self.current_company().and_then(|c| c.code_projects().next().map(|(ix, _)| ix)))
+        } else {
+            self.new_task_project()
+        };
+        match project {
+            Some(project) => self.open_new_task(project, window, cx),
+            None => self.open_new_project(window, cx),
+        }
+    }
+
     /// Code mode, for the items whose dialog or panel lives there.
     pub(in crate::shell) fn go_code(&mut self, cx: &mut Context<Self>) {
         if self.bot_blocks(crate::shell::pages::bot_edit::Leave::Mode(CODE_MODE), cx) {
@@ -285,11 +318,11 @@ impl Shell {
 
     /// A read-only Markdown tab, or the text in a dialog when no row is selected.
     fn show_doc(&mut self, title: &str, text: String, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selected.is_none() {
+        // A tab only where tabs are: Code, with a row selected. Elsewhere the dialog.
+        if self.selected.is_none() || self.mode != CODE_MODE || !self.mode_page_drawn() {
             self.notice(title, text, cx);
             return;
         }
-        self.go_code(cx);
         let mono = self.mono.clone();
         let view = cx.new(|cx| MarkdownView::read_only(title, text, mono, window, cx));
         self.open_view_tab(Tab::Markdown(view), window, cx);
@@ -396,7 +429,8 @@ impl Shell {
     pub(in crate::shell) fn menu_actions(&self, root: Div, cx: &mut Context<Self>) -> Div {
         let company = self.current_company();
         let has_company = company.is_some();
-        let code_project = company.is_some_and(|company| company.code_projects().next().is_some());
+        let here = self.mode_page_drawn() && self.mode != MARKET_MODE;
+        let sheets = self.sheets_drawn();
         let can_pause = company.is_some_and(|company| company.profiles.iter().any(pausable));
         let can_resume = company
             .is_some_and(|company| company.profiles.iter().any(|fox| fox.paused_reason.as_deref() == Some("manual")));
@@ -432,72 +466,60 @@ impl Shell {
         .on_action(cx.listener(|this, _: &ToggleMenuBarIcon, _, cx| {
             this.save_view(|view| view.menu_bar_icon = !view.menu_bar_icon, cx)
         }))
-        .when(code_project, |root| {
-            root.on_action(cx.listener(|this, _: &NewTask, window, cx| {
-                this.go_code(cx);
-                let project = this
-                    .selected_row()
-                    .map(|row| row.project)
-                    .or_else(|| this.current_company().and_then(|c| c.code_projects().next().map(|(ix, _)| ix)));
-                if let Some(project) = project {
-                    this.open_new_task(project, window, cx);
-                }
-            }))
+        // Each item works in the mode you are in, or is greyed out there: only the top bar
+        // changes the mode. New task, New project and Clone open sheets the mode's page draws.
+        .when(has_company && sheets, |root| {
+            root.on_action(cx.listener(|this, _: &NewTask, window, cx| this.new_task_here(window, cx)))
+                .on_action(cx.listener(|this, _: &NewProject, window, cx| this.open_new_project(window, cx)))
+                .on_action(cx.listener(|this, _: &CloneRepo, window, cx| {
+                    if this.mode == COMPANIES_MODE {
+                        this.open_clone_sheet(window, cx);
+                    } else {
+                        this.open_clone_github(None, window, cx);
+                    }
+                }))
         })
-        .when(has_company, |root| {
-            root.on_action(cx.listener(|this, _: &NewProject, window, cx| {
-                this.go_code(cx);
-                this.open_new_project(window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &AddFolder, window, cx| {
-                this.go_code(cx);
-                this.browse_for_project(window, cx);
-            }))
-            // The + menu's shortcuts: in Companies mode the project is added where you are; in
-            // Code mode a shell opens in it.
-            .on_action(cx.listener(|this, _: &OpenFolder, window, cx| {
-                if this.mode != COMPANIES_MODE {
-                    this.go_code(cx);
-                }
-                this.open_folder_here(window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &CloneRepo, window, cx| {
+        .when(has_company && here, |root| {
+            // Companies adds the folder where you are (the Projects "+" menu's way); Code adds
+            // it and selects it there.
+            root.on_action(cx.listener(|this, _: &AddFolder, window, cx| {
                 if this.mode == COMPANIES_MODE {
-                    this.open_clone_sheet(window, cx);
+                    this.open_folder_here(window, cx);
                 } else {
-                    this.go_code(cx);
-                    this.open_clone_github(None, window, cx);
+                    this.browse_for_project(window, cx);
                 }
             }))
-            .on_action(cx.listener(|this, _: &NewWorker, window, cx| {
-                this.go_code(cx);
-                this.open_new_fox(window, cx);
-            }))
+            .on_action(cx.listener(|this, _: &OpenFolder, window, cx| this.open_folder_here(window, cx)))
             .on_action(cx.listener(|this, _: &Search, window, cx| {
                 if this.company_find_applies() {
                     this.open_company_find(window, cx);
                 } else {
-                    this.go_code(cx);
                     this.open_menu(window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &Find, window, cx| this.find(false, window, cx)))
             .on_action(cx.listener(|this, _: &FindInFiles, window, cx| this.find(true, window, cx)))
-            .on_action(cx.listener(|this, _: &ToggleFilesPanel, _, cx| {
-                this.save_view(|view| view.files_panel = !view.files_panel, cx)
-            }))
-            .on_action(cx.listener(|this, _: &NeedsYou, _, cx| this.company_page(Page::Inbox, cx)))
-            .on_action(cx.listener(|this, _: &CompanyHome, _, cx| this.company_page(Page::Home, cx)))
-            .on_action(cx.listener(|this, _: &OrgChart, _, cx| this.company_page(Page::Org, cx)))
-            .on_action(cx.listener(|this, _: &Spend, _, cx| this.company_page(Page::Spend, cx)))
-            .on_action(cx.listener(|this, _: &CompanySettings, window, cx| this.open_company_settings(window, cx)))
+            .on_action(cx.listener(|this, action: &OpenRecent, window, cx| this.open_recent(&action.path, window, cx)))
+        })
+        .when(has_company && here && self.mode == COMPANIES_MODE, |root| {
+            root.on_action(cx.listener(|this, _: &NeedsYou, _, cx| this.company_page(Page::Inbox, cx)))
+                .on_action(cx.listener(|this, _: &CompanyHome, _, cx| this.company_page(Page::Home, cx)))
+                .on_action(cx.listener(|this, _: &OrgChart, _, cx| this.company_page(Page::Org, cx)))
+                .on_action(cx.listener(|this, _: &Spend, _, cx| this.company_page(Page::Spend, cx)))
+        })
+        .when(has_company, |root| {
+            // Hire opens over whatever page you're on.
+            root.on_action(cx.listener(|this, _: &NewWorker, window, cx| this.open_new_fox(window, cx)))
+                .on_action(cx.listener(|this, _: &ToggleFilesPanel, _, cx| {
+                    this.save_view(|view| view.files_panel = !view.files_panel, cx)
+                }))
+                .on_action(cx.listener(|this, _: &CompanySettings, window, cx| this.open_company_settings(window, cx)))
         })
         .on_action(cx.listener(|this, _: &NewCompany, window, cx| this.open_new_company(window, cx)))
         .on_action(cx.listener(|this, _: &NewGlobe, window, cx| this.open_new_globe(window, cx)))
         .on_action(cx.listener(|this, _: &FindCompany, window, cx| this.open_company_search(window, cx)))
         .on_action(cx.listener(|this, _: &ShowGlobesInFinder, _, cx| this.show_globes_in_finder(cx)))
         .on_action(cx.listener(|this, action: &SwitchGlobe, window, cx| this.switch_globe_at(action.ix, window, cx)))
-        .on_action(cx.listener(|this, action: &OpenRecent, window, cx| this.open_recent(&action.path, window, cx)))
         // Closing the window hides Loomfox: every tab's program keeps running, as after ⌘Q, and
         // clicking the Dock icon shows the same window again.
         .on_action(cx.listener(|this, _: &crate::shell::SaveBot, _, cx| {
@@ -678,13 +700,21 @@ impl Shell {
         }
     }
 
-    fn company_page(&mut self, page: Page, cx: &mut Context<Self>) {
-        self.mode = COMPANIES_MODE;
+    /// A Companies page of the company shown. The Company menu's items, only in Companies mode.
+    pub(in crate::shell) fn company_page(&mut self, page: Page, cx: &mut Context<Self>) {
         self.go(page, cx);
     }
 
+    /// Find (and Find in Files): Code searches the files panel; Companies opens its own search
+    /// (⌘K's), on Files for Find in Files.
     fn find(&mut self, contents: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.go_code(cx);
+        if self.mode != CODE_MODE {
+            self.open_company_find(window, cx);
+            if contents {
+                self.company_find.filter = crate::shell::organisms::company_find::Filter::Files;
+            }
+            return;
+        }
         self.right_tab = 0;
         self.save_view(|view| view.files_panel = true, cx);
         self.files.update(cx, |files, cx| files.search(contents, window, cx));
@@ -703,8 +733,13 @@ impl Shell {
         if company != self.company {
             self.select_company(company, window, cx);
         }
-        self.mode = CODE_MODE;
-        if let Some(row) = row {
+        // Companies opens the project's page; Code selects its row.
+        if self.mode == COMPANIES_MODE {
+            let id = self.current_company().and_then(|c| c.projects.iter().find(|p| p.path == folder)).map(|p| p.id.clone());
+            if let Some(id) = id {
+                self.open_project_page(&id, cx);
+            }
+        } else if let Some(row) = row {
             self.select_worktree(Some(row), window, cx);
         }
         cx.notify();
@@ -1018,5 +1053,101 @@ mod settings_mode_tests {
             cx.run_until_parked();
             assert_eq!(shell.read_with(cx, |shell, _| (shell.agent_settings.open, shell.mode)), (false, mode));
         }
+    }
+
+    /// What each sheet-opening menu item left open: New task (with no project, New project),
+    /// New project, the clone sheets, search, the + menu and Hire.
+    fn opened(shell: &Shell) -> [bool; 6] {
+        [
+            shell.tasks.new_task.open,
+            shell.tasks.new_project.open,
+            shell.projects.add.clone_open || shell.projects.clone.open,
+            shell.company_find.open,
+            shell.menu.open,
+            shell.new_fox.open,
+        ]
+    }
+
+    fn reset(shell: &mut Shell) {
+        shell.tasks.new_task.open = false;
+        shell.tasks.new_project.open = false;
+        shell.projects.add.clone_open = false;
+        shell.projects.clone.open = false;
+        shell.company_find.open = false;
+        shell.menu.open = false;
+        shell.new_fox.open = false;
+        shell.hire.onboard.step = None;
+    }
+
+    /// The File, Edit and Company menus' items (and their shortcuts) do their job in the mode
+    /// you are in, or are greyed out there; none of them changes the mode.
+    #[gpui::test]
+    fn menu_items_keep_the_mode(cx: &mut TestAppContext) {
+        use crate::app_menu::*;
+        use crate::shell::MARKET_MODE;
+        use crate::shell::templates::companies::Page;
+        let (_dir, root) = root();
+        cx.update(crate::tokens::theme::init);
+        let (shell, cx) = cx.add_window_view(move |window, cx| Shell::new(Some(root), "Menlo".into(), window, cx));
+        let none = [false; 6];
+        let cases: Vec<(usize, Box<dyn gpui::Action>, [bool; 6])> = vec![
+            // Companies: its own New task (New project first, with no project), clone sheet and search.
+            (COMPANIES_MODE, Box::new(NewTask), [false, true, false, false, false, false]),
+            (COMPANIES_MODE, Box::new(NewProject), [false, true, false, false, false, false]),
+            (COMPANIES_MODE, Box::new(CloneRepo), [false, false, true, false, false, false]),
+            (COMPANIES_MODE, Box::new(AddFolder), none),
+            (COMPANIES_MODE, Box::new(OpenFolder), none),
+            (COMPANIES_MODE, Box::new(NewWorker), [false, false, false, false, false, true]),
+            (COMPANIES_MODE, Box::new(Search), [false, false, false, true, false, false]),
+            (COMPANIES_MODE, Box::new(Find), [false, false, false, true, false, false]),
+            (COMPANIES_MODE, Box::new(FindInFiles), [false, false, false, true, false, false]),
+            // Code: its own sheets, + menu and files search.
+            (CODE_MODE, Box::new(NewTask), [false, true, false, false, false, false]),
+            (CODE_MODE, Box::new(NewProject), [false, true, false, false, false, false]),
+            (CODE_MODE, Box::new(AddFolder), none),
+            (CODE_MODE, Box::new(OpenFolder), none),
+            (CODE_MODE, Box::new(NewWorker), [false, false, false, false, false, true]),
+            (CODE_MODE, Box::new(Search), [false, false, false, false, true, false]),
+            (CODE_MODE, Box::new(Find), none),
+            // The Company menu's pages are Companies' own: greyed out in Code.
+            (CODE_MODE, Box::new(CompanyHome), none),
+            (CODE_MODE, Box::new(NeedsYou), none),
+            // Market draws none of these sheets: the items are greyed out, Hire still opens.
+            (MARKET_MODE, Box::new(NewTask), none),
+            (MARKET_MODE, Box::new(NewProject), none),
+            (MARKET_MODE, Box::new(CloneRepo), none),
+            (MARKET_MODE, Box::new(AddFolder), none),
+            (MARKET_MODE, Box::new(OpenFolder), none),
+            (MARKET_MODE, Box::new(Search), none),
+            (MARKET_MODE, Box::new(Find), none),
+            (MARKET_MODE, Box::new(OrgChart), none),
+            (MARKET_MODE, Box::new(NewWorker), [false, false, false, false, false, true]),
+        ];
+        for (mode, action, want) in cases {
+            let name = action.name();
+            shell.update_in(cx, |shell, window, cx| {
+                reset(shell);
+                // As closing a sheet leaves it: the window's root focused.
+                window.focus(&shell.root_focus, cx);
+                shell.set_mode(mode, window, cx);
+            });
+            cx.run_until_parked();
+            shell.update_in(cx, |_, window, cx| window.dispatch_action(action.boxed_clone(), cx));
+            cx.run_until_parked();
+            let (now, got) = shell.read_with(cx, |shell, _| (shell.mode, opened(shell)));
+            assert_eq!(now, mode, "{name} changed the mode");
+            assert_eq!(got, want, "{name} in mode {mode}");
+        }
+        // Company › Home in Companies opens it there.
+        shell.update_in(cx, |shell, window, cx| {
+            reset(shell);
+            window.focus(&shell.root_focus, cx);
+            shell.set_mode(COMPANIES_MODE, window, cx);
+            shell.go(Page::Org, cx);
+        });
+        cx.run_until_parked();
+        shell.update_in(cx, |_, window, cx| window.dispatch_action(Box::new(CompanyHome), cx));
+        cx.run_until_parked();
+        assert_eq!(shell.read_with(cx, |shell, _| (shell.mode, shell.co.page.clone())), (COMPANIES_MODE, Page::Home));
     }
 }

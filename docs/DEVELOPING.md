@@ -1408,7 +1408,9 @@ Add MCP server button. Model tokens are on Spend.
 - ⌘W: close the current tab.
 - ⌘1–⌘8: switch to that tab. ⌘9 switches to the last tab.
 - ⌥⌘F: find a company in the rail.
-- ⌘K: in Companies mode, search inside the company; in Code, the + menu's search.
+- ⌘K: in Companies mode, search inside the company; in Code, the + menu's search. ⌘F and ⇧⌘F
+  search Code's files panel, and in Companies open the same company search (see "Menu items keep
+  the mode").
 - ⌥⌘N: New globe. ⌥⌘1–⌥⌘9: switch to that globe (in folder order). ⇧⌘N is already New project
   and ⌃⌘1–3 switch modes, so globes use ⌥⌘. The bindings are in `app_menu.rs`.
 - ⌘O: Open a folder, ⇧⌘G: Clone from a git repo. In Companies mode they add the project where you
@@ -2327,6 +2329,26 @@ loomfox browser click N | fill N --text T | send N | pay N | download N
 - **Settings** (⌘, and the menus' Settings…) opens over the mode you are in, Companies, Code or
   Market; the top bar keeps that mode lit and Back to app returns to it. Only the top bar (and
   the View menu's mode items) change the mode.
+- **Menu items keep the mode.** No File, Edit, Company or Help item (nor its shortcut) changes the
+  mode; each does its job in the mode you are in, or is greyed out there (`menu_actions` in
+  `organisms/menu_bar.rs`, test `menu_items_keep_the_mode`):
+  - New Task… (⌘N): Companies' New task in the selected or first project (New project first
+    when there is none), as + Task does; in Code, the selected row's project.
+  - New Project… (⇧⌘N): the New project sheet in Companies and Code.
+  - Clone from a Git Repo… (⇧⌘G): Companies' clone sheet; Code's Clone from GitHub.
+  - Add Folder… (⇧⌘O) and Open a Folder… (⌘O): in Companies the folder is linked where you are
+    (the Projects "+" menu's way); in Code it is added and selected.
+  - Hire Bot…: Hire, over whatever page you're on, in every mode.
+  - Search (⌘K): Companies' search inside the company; Code's + menu. Find (⌘F) and Find in Files
+    (⇧⌘F): Code's files panel search; in Companies the same search, on Files for Find in Files.
+  - Open Recent: Companies opens the project's page; Code selects its row.
+  - Company › Needs You, Home, Org Chart and Spend: Companies only.
+  - Help, Using the loomfox CLI and Release notes: a tab in Code with a row selected, else a dialog.
+  The sheets (New task, New project, Clone) are drawn by Companies' page and Code's sidebar, so
+  those items are greyed out in Market, under Settings, New company or New globe, and in Code
+  while the sidebar is hidden (`sheets_drawn`). The menu bar fox may take you to Companies, as
+  the top bar does: its New Task…, Search and More needs switch there when the mode you are in
+  can't do them.
 - **Settings › Company.** A nav row (when a company is open) with the company's Name: Save or
   Enter renames it (`project::rename_company`); the folder keeps its id.
 - **Approval files and task.** The approval rail's Files are chips (basename, full path on hover);
