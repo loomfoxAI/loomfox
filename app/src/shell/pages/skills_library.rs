@@ -1370,12 +1370,13 @@ impl Shell {
         );
         let toolbar = div()
             .flex()
+            // On a narrow window the level switch moves to its own line instead of past the edge.
+            .flex_wrap()
             .items_center()
             .gap_3()
             .child(search)
             .child(div().flex_none().child(source_seg))
-            .child(div().flex_1())
-            .child(div().flex_none().child(level_seg));
+            .child(div().flex_none().ml_auto().child(level_seg));
 
         let mut rows: Vec<AnyElement> = vec![self.library_head()];
         if shown.is_empty() {
