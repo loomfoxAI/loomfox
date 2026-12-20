@@ -4,12 +4,12 @@
 use gpui::{Context, Window};
 use loomfox_core::task::TaskStatus;
 
-use crate::app_menu::{FindCompany, NeedsYou, NewGlobe, NewTask, OpenSettings, PauseAllWorkers, Search};
+use crate::app_menu::{FindCompany, NewGlobe, OpenSettings, PauseAllWorkers};
 use crate::data::CompanyView;
 use crate::fox_menu::{FoxCommand, FoxGroup, FoxMenu, FoxRow, FoxTarget, clip};
 use crate::shell::pages::settings_page::SettingsSection;
 use crate::shell::templates::companies::Page;
-use crate::shell::{COMPANIES_MODE, Shell};
+use crate::shell::{CODE_MODE, COMPANIES_MODE, Shell};
 
 /// How long a row's text may run before it is clipped.
 const TITLE_CHARS: usize = 44;
@@ -70,13 +70,30 @@ impl Shell {
                 self.co.worker_tab = crate::shell::pages::bot_page::BotTab::default();
                 self.go(Page::Worker(fox), cx);
             },
-            FoxCommand::Row(FoxTarget::MoreNeeds) => window.dispatch_action(Box::new(NeedsYou), cx),
+            // The fox may take you to Companies, as the top bar does; its menu items are greyed
+            // out in the other modes, so it calls them itself.
+            FoxCommand::Row(FoxTarget::MoreNeeds) => {
+                self.show_company(self.company, window, cx);
+                self.company_page(Page::Inbox, cx);
+            },
             FoxCommand::Globe(ix) => self.switch_globe_at(ix, window, cx),
             FoxCommand::NewGlobe => window.dispatch_action(Box::new(NewGlobe), cx),
             FoxCommand::ManageGlobes => self.open_settings_section(SettingsSection::Globes, window, cx),
             FoxCommand::FindCompany => window.dispatch_action(Box::new(FindCompany), cx),
-            FoxCommand::Search => window.dispatch_action(Box::new(Search), cx),
-            FoxCommand::NewTask => window.dispatch_action(Box::new(NewTask), cx),
+            FoxCommand::Search => {
+                if self.mode == CODE_MODE && self.mode_page_drawn() {
+                    self.open_menu(window, cx);
+                } else {
+                    self.show_companies_page(window, cx);
+                    self.open_company_find(window, cx);
+                }
+            },
+            FoxCommand::NewTask => {
+                if !self.sheets_drawn() {
+                    self.show_companies_page(window, cx);
+                }
+                self.new_task_here(window, cx);
+            },
             FoxCommand::MessageBot => {
                 self.set_mode(COMPANIES_MODE, window, cx);
                 self.open_message_bot(window, cx);
@@ -98,9 +115,17 @@ impl Shell {
         }
     }
 
+    /// Companies mode with its page drawn: Settings closes.
+    fn show_companies_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_mode(COMPANIES_MODE, window, cx);
+        if self.agent_settings.open {
+            self.close_settings(cx);
+        }
+    }
+
     /// Companies mode, on the company at `ix`.
     fn show_company(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.set_mode(COMPANIES_MODE, window, cx);
+        self.show_companies_page(window, cx);
         if ix < self.companies.len() && ix != self.company {
             self.select_company(ix, window, cx);
         }
@@ -117,7 +142,7 @@ impl Shell {
         });
         match target {
             Some((open, act)) => self.open_need(open, act, window, cx),
-            None => window.dispatch_action(Box::new(NeedsYou), cx),
+            None => self.company_page(Page::Inbox, cx),
         }
     }
 }
