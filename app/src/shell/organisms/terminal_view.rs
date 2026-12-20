@@ -64,6 +64,9 @@ struct Session {
     tail: Tail,
     reported: Option<SessionStatus>,
     detail: Option<String>,
+    /// Loomfox ended its program because its folder went (its task merged, its project removed):
+    /// the kill that follows is not the program failing, and nothing it says after counts.
+    folder_gone: bool,
     /// Messages from other agents waiting for this one (a dispatch's mailbox), and when that was
     /// last looked at. The looking happens off the UI thread, one check at a time.
     waiting: usize,
@@ -79,10 +82,51 @@ fn followed(path: PathBuf) -> Session {
         path,
         reported: None,
         detail: None,
+        folder_gone: false,
         waiting: 0,
         mail_checked: None,
         watch: Default::default(),
         checking: Default::default(),
+    }
+}
+
+impl Session {
+    /// Reads what was appended to its file since: the last status and whether its folder went.
+    /// Whether what the tab shows of it changed.
+    fn read_tail(&mut self) -> bool {
+        let mut changed = false;
+        for record in self.tail.poll() {
+            changed |= self.take(record.event);
+        }
+        changed
+    }
+
+    fn take(&mut self, event: SessionEvent) -> bool {
+        match event {
+            // A program going down with its folder still runs its last hook ("SessionEnd").
+            SessionEvent::Status { .. } if self.folder_gone => false,
+            SessionEvent::Status { status, detail } => {
+                let changed = self.reported != Some(status) || self.detail != detail;
+                self.reported = Some(status);
+                self.detail = detail;
+                changed
+            },
+            SessionEvent::Exit { how, .. } if how.as_deref() == Some(loomfox_core::run_end::How::FolderGone.word()) => {
+                !std::mem::replace(&mut self.folder_gone, true)
+            },
+            SessionEvent::Resumed { .. } | SessionEvent::Restarted { .. } => std::mem::take(&mut self.folder_gone),
+            _ => false,
+        }
+    }
+}
+
+/// How a tab's program ended, as the tab reads it: `exit` as it came, but for one Loomfox ended
+/// because its folder went. The code of that kill (129) says nothing about its work: it is done
+/// when its turn was over, else cut off.
+fn exit_read(exit: Option<Option<i32>>, folder_gone: bool, reported: Option<SessionStatus>) -> Option<Option<i32>> {
+    match exit {
+        Some(_) if folder_gone => Some(matches!(reported, Some(SessionStatus::Ready | SessionStatus::Idle)).then_some(0)),
+        exit => exit,
     }
 }
 
@@ -578,8 +622,8 @@ impl TerminalView {
             crate::data::app_session_ended(&path);
         }
         if let Some(session) = &mut self.session {
-            // Statuses appended before the exit still count for the detail line.
-            session.tail.poll();
+            // What was appended before the exit still counts: its last status, and why it ended.
+            session.read_tail();
             // The session host ends the programs it runs; if the host itself went away, its
             // programs went with it and nobody else will say so.
             if hosted {
@@ -602,14 +646,7 @@ impl TerminalView {
         let Some(session) = &mut self.session else {
             return;
         };
-        let mut changed = false;
-        for record in session.tail.poll() {
-            if let SessionEvent::Status { status, detail } = record.event {
-                changed |= session.reported != Some(status) || session.detail != detail;
-                session.reported = Some(status);
-                session.detail = detail;
-            }
-        }
+        let changed = session.read_tail();
         use std::sync::atomic::Ordering;
         if session.mail_checked.is_none_or(|at| at.elapsed() >= MAIL_CHECK) && !session.checking.swap(true, Ordering::AcqRel) {
             session.mail_checked = Some(Instant::now());
@@ -780,7 +817,7 @@ impl TerminalView {
             return if reported == Some(SessionStatus::NeedsYou) && self.front.is_some() { SessionStatus::NeedsYou } else { front };
         }
         let program = (!shell).then(|| terminal.program_status()).flatten().map(|status| program_status(status.state));
-        SessionStatus::effective(shell, reported.or(program), terminal.exit())
+        SessionStatus::effective(shell, reported.or(program), self.exit())
     }
 
     /// The non-zero exit code behind a failed status, when known: the tab's program's, or for a
@@ -789,17 +826,24 @@ impl TerminalView {
         if self.waiting {
             return None;
         }
-        let terminal = self.terminal.as_ref()?;
-        terminal.exit().flatten().or_else(|| self.front_tracker.exit_code()).filter(|code| *code != 0)
+        self.terminal.as_ref()?;
+        self.exit().flatten().or_else(|| self.front_tracker.exit_code()).filter(|code| *code != 0)
     }
 
     /// How the program ended: `None` while it runs, `Some(code)` after (`code` is `None` for a
-    /// signal).
+    /// signal). One ended because its folder went reads as [`exit_read`] says.
     pub fn exit(&self) -> Option<Option<i32>> {
         if self.waiting {
             return None;
         }
-        self.terminal.as_ref().and_then(|terminal| terminal.exit())
+        let exit = self.terminal.as_ref().and_then(|terminal| terminal.exit());
+        exit_read(exit, self.folder_gone(), self.session.as_ref().and_then(|session| session.reported))
+    }
+
+    /// Whether Loomfox ended its program because its folder went (its task merged, its project
+    /// removed): its session file says how it stands, not the kill's exit code.
+    pub fn folder_gone(&self) -> bool {
+        self.session.as_ref().is_some_and(|session| session.folder_gone)
     }
 
     /// What the agent said with its last status, such as Claude's notification message.
@@ -1176,7 +1220,9 @@ impl Render for TerminalView {
         let palette = self.palette.clone();
         let grid = self.grid.clone();
         let one_off = self.one_off;
+        let folder_gone = self.folder_gone();
         let exit_line = exit.map(|code| match code {
+            _ if folder_gone => t!("term.folder_gone").into_owned(),
             Some(code) if one_off => t!("term.finished_code", code = code).into_owned(),
             None if one_off => t!("term.stopped_signal").into_owned(),
             Some(code) => {
@@ -1417,4 +1463,37 @@ fn paint_run(
 
 fn hsla(color: Rgb) -> Hsla {
     gpui::rgb(((color.r as u32) << 16) | ((color.g as u32) << 8) | color.b as u32).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shell::atoms::glyphs::Glyph;
+    use crate::shell::organisms::code_sidebar::session_face;
+
+    /// A task merged with its session open: Loomfox ends the program as its folder goes, and the
+    /// kill's code (129) and its last hook don't make a finished session read as failed.
+    #[test]
+    fn a_session_whose_folder_went_keeps_its_last_state() {
+        let status = |status, detail: &str| SessionEvent::Status { status, detail: Some(detail.into()) };
+        let exit = |how: &str| SessionEvent::Exit { code: None, how: Some(how.into()) };
+        let read = |events: Vec<SessionEvent>| {
+            let mut session = followed(PathBuf::from("/none.jsonl"));
+            events.into_iter().for_each(|event| {
+                session.take(event);
+            });
+            let exit = exit_read(Some(Some(129)), session.folder_gone, session.reported);
+            let shown = SessionStatus::effective(false, session.reported, exit);
+            (shown, session_face(None, shown, exit, exit.flatten().filter(|code| *code != 0), None, false, 0).0)
+        };
+        let done = status(SessionStatus::Ready, "Stop");
+        let merged = vec![done.clone(), exit("folder_gone"), status(SessionStatus::Idle, "SessionEnd")];
+        assert_eq!(read(merged), (SessionStatus::Ready, Glyph::Done));
+        // Cut off mid-turn: interrupted, not done.
+        assert_eq!(read(vec![status(SessionStatus::Working, "PreToolUse"), exit("folder_gone")]).1, Glyph::Interrupted);
+        // A program that went by itself still says how.
+        assert_eq!(read(vec![done.clone(), exit("exited")]), (SessionStatus::Failed, Glyph::Failed));
+        // Still running: nothing ended.
+        assert_eq!(exit_read(None, true, Some(SessionStatus::Ready)), None);
+    }
 }
