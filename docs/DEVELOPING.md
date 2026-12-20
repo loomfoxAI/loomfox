@@ -595,7 +595,8 @@ away, the next tick connects again (starting a host), backing off from 2 s to a 
 sessions are keyed by host pid and id, so a new host's sessions are picked up. Every session the
 host lists goes through `settle::settle` on each tick: an exited one is recorded and forgotten
 in the host (not restored as a tab), a running one whose folder is gone is ended `folder_gone`
-(not `closed`: its file keeps its last state, and its row comes back as it ended) and killed,
+(not `closed`: its file keeps its last state, and its row comes back as it ended) and killed
+(the host keeps that word, and its open tab reads `folder_gone` too, never the kill's exit 129),
 tab or not; a tab set dropped because its folder went ends its tabs the same way. A
 tab whose connection ended ends its run `host_lost` only if that host no longer answers (or
 another took its place); the same host still answering shows it again. The Code sidebar's chips
