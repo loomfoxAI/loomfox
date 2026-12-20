@@ -343,7 +343,7 @@ fn updatable(skill: &LibrarySkill) -> bool {
 /// What the Source card says when Loomfox doesn't check a skill.
 fn no_check_note(skill: &LibrarySkill) -> &'static str {
     if matches!(skill.source, Source::Git { .. }) {
-        "It comes from a git checkout that its own tool keeps up to date. Update it there."
+        "It comes from a git checkout. Update it with git pull in its folder, or the checkout's own tool."
     } else {
         "A local skill has nowhere to update from."
     }
@@ -2703,7 +2703,7 @@ impl Shell {
                         .child(div().flex_1().min_w_0().child(form.url.clone())),
                 )
                 .child(div().text_size(px(12.0)).text_color(hex(DIM)).child(
-                    "A repository with SKILL.md at its top. Loomfox clones it into the company's skills, so Check for updates can fetch it.",
+                    "A repository with SKILL.md at its top. Loomfox clones it into the company's skills; update it later with git pull in its folder.",
                 ))
                 .into_any_element(),
             _ => div()

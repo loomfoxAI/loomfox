@@ -8,11 +8,9 @@
 //!   repository's tip (shallow, no checkout) and compares that folder's files with the installed
 //!   ones by git blob id. Updating runs `npx skills add` again for that one skill.
 //! - **Git** (GitHub or another host): the skill's folder is in a git checkout, or its `SKILL.md`
-//!   links into one (gstack installs each skill as a folder of links into its checkout). Only a
-//!   checkout that is itself a level's skill folder (added from a repository) is checked (fetch
-//!   `origin`, count the commits behind that touch it) and fast-forwarded here. Any other checkout
-//!   is its own tool's to update (gstack's upgrade, ...): Loomfox shows where the skill came from
-//!   and runs nothing that reaches that checkout's remote.
+//!   links into one (gstack installs each skill as a folder of links into its checkout). Loomfox
+//!   shows where it came from and never fetches or merges: it is updated with `git pull` in its
+//!   folder, or the checkout's own tool (gstack's upgrade, ...).
 //! - **An agent's folder**: a skill in an agent's global skills folder (Claude Code's, Cursor's,
 //!   ... see [`crate::skill_folders`]) that is neither. There is nothing to check.
 //! - **Local**: anything else (written here, or copied from a folder). There is nothing to check.
@@ -621,36 +619,14 @@ fn capped(mut text: String) -> String {
     text
 }
 
-/// Whether Loomfox keeps `skill` up to date itself: a skills.sh skill, or a git checkout that is
-/// itself a company's or globe's skill folder (one added from a repository). A skill inside any
-/// other checkout (gstack and the like), or a copy of one, is kept up to date by that checkout's
-/// own tool: Loomfox never fetches or merges there.
+/// Whether Loomfox keeps `skill` up to date itself: only a skills.sh skill (installed again
+/// through the skills CLI). A git skill is never fetched or merged here, whoever cloned it:
+/// it is updated with `git pull` in its folder, or its checkout's own tool.
 pub fn updates_here(skill: &LibrarySkill) -> bool {
-    match &skill.source {
-        Source::SkillsSh { .. } => true,
-        Source::Git { .. } => {
-            skill.level.is_some()
-                && !skill.linked
-                && skill.copy_of.is_none()
-                && skill.checkout.as_deref() == Some(skill.folder.as_path())
-                && own_checkout(&skill.folder)
-        }
-        Source::Agent { .. } | Source::Local => false,
-    }
+    matches!(skill.source, Source::SkillsSh { .. })
 }
 
-/// Whether `folder` is a checkout of its own: its `.git` is a real folder (not a `.git` file
-/// pointing elsewhere, nor a link), and git finds that same folder as its repository.
-fn own_checkout(folder: &Path) -> bool {
-    let dot = folder.join(".git");
-    skill_folders::real_dir(&dot)
-        && match (git::locate(folder), folder.real_path(), dot.real_path()) {
-            (Some((top, common)), Ok(real), Ok(dot)) => top.real_path().ok() == Some(real) && common == dot,
-            _ => false,
-        }
-}
-
-const ELSEWHERE: &str = "It comes from a git checkout that its own tool keeps up to date. Update it there: Loomfox doesn't fetch or change that checkout.";
+const ELSEWHERE: &str = "It comes from a git checkout. Update it with git pull in its folder, or the checkout's own tool: Loomfox doesn't fetch or change it.";
 
 /// The folder a skill's files are compared with: for a copy, the original's.
 fn checked_folder(skill: &LibrarySkill) -> &Path {
@@ -664,13 +640,6 @@ pub fn check(skill: &LibrarySkill) -> Result<Option<Update>, String> {
         Source::SkillsSh {
             url, skill_path, ..
         } => check_repo(url, skill_path, checked_folder(skill)),
-        Source::Git { .. } if updates_here(skill) => {
-            if !own_checkout(&skill.folder) {
-                return Err(ELSEWHERE.into());
-            }
-            fetch(&skill.folder)?;
-            compare_checkout(&skill.folder)
-        }
         Source::Git { .. } => Err(ELSEWHERE.into()),
         Source::Agent { .. } | Source::Local => Err(NOWHERE.into()),
     }
@@ -867,63 +836,8 @@ fn blob_ids(folder: &Path) -> Result<BTreeMap<String, String>, String> {
         .collect())
 }
 
-/// Fetches `origin` for the checkout `folder` is in.
-fn fetch(folder: &Path) -> Result<(), String> {
-    run(&mut git::command(
-        Some(folder),
-        &["fetch", "--quiet", "origin"],
-        Hooks::Off,
-    )?)
-    .map(|_| ())
-}
-
-/// How far the skill at `folder` (a checkout or a folder in one) is behind its branch's
-/// upstream, counting only the commits and files under `folder`.
-fn compare_checkout(folder: &Path) -> Result<Option<Update>, String> {
-    let count = run(&mut git::command(
-        Some(folder),
-        &["rev-list", "--count", "HEAD..@{u}", "--", "."],
-        Hooks::Off,
-    )?)
-    .map_err(|_| "Its branch doesn't follow a remote branch.".to_string())?;
-    let commits: usize = count
-        .trim()
-        .parse()
-        .map_err(|_| format!("git said {count}"))?;
-    if commits == 0 {
-        return Ok(None);
-    }
-    let version = run(&mut git::command(
-        Some(folder),
-        &["show", "@{u}:./SKILL.md"],
-        Hooks::Off,
-    )?)
-    .ok()
-    .and_then(|text| version_in(&text));
-    let files = run(&mut git::command(
-        Some(folder),
-        &["diff", "--relative", "--name-only", "HEAD", "@{u}", "--", "."],
-        Hooks::Off,
-    )?)
-    .map(|text| text.lines().map(str::to_string).collect())
-    .unwrap_or_default();
-    let diff = run(&mut git::command(
-        Some(folder),
-        &["diff", "--relative", "--no-color", "HEAD", "@{u}", "--", "."],
-        Hooks::Off,
-    )?)
-    .map(capped)
-    .unwrap_or_default();
-    Ok(Some(Update {
-        behind: Some(commits),
-        version,
-        files,
-        diff,
-    }))
-}
-
 /// Brings `skill` up to date: installs a skills.sh skill again (`home`'s library, `path` as the
-/// skills CLI's `PATH`), or fast-forwards a level's own checkout (see [`updates_here`]). A copy updates its original,
+/// skills CLI's `PATH`); nothing else is updated here (see [`updates_here`]). A copy updates its original,
 /// then is replaced with a fresh copy of it, only while it still has the original's files: a
 /// copy changed here is never overwritten.
 pub fn update(skill: &LibrarySkill, home: &Path, path: Option<&str>) -> Result<(), String> {
@@ -950,13 +864,7 @@ pub fn update(skill: &LibrarySkill, home: &Path, path: Option<&str>) -> Result<(
             let name = folder.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
             skills::install_skills(home, source, &name, path)?;
         }
-        Source::Git { .. } => {
-            if !own_checkout(&skill.folder) {
-                return Err(ELSEWHERE.into());
-            }
-            run(&mut git::command(Some(&skill.folder), &["merge", "--ff-only", "--quiet", "@{u}"], Hooks::Off)?)?;
-        }
-        Source::Agent { .. } | Source::Local => return Err(NOWHERE.into()),
+        Source::Git { .. } | Source::Agent { .. } | Source::Local => return Err(NOWHERE.into()),
     }
     forget();
     match (copy, before) {
@@ -1660,31 +1568,6 @@ mod tests {
         assert!(home.join(".claude/skills/notes/SKILL.md").exists());
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn a_checkout_whose_git_lives_elsewhere_is_not_updated_here() {
-        let dir = tempfile::tempdir().unwrap();
-        let (company, remote) = (dir.path().join("co"), dir.path().join("remote"));
-        std::fs::create_dir_all(&remote).unwrap();
-        git_run(&remote, &["init", "-q", "-b", "main"]);
-        write(&remote.join("SKILL.md"), "---\nname: tool\n---\n");
-        commit_all(&remote, "one");
-        std::fs::create_dir_all(company.join("skills")).unwrap();
-        // A level's own clone: checked and updated here.
-        git_run(&company.join("skills"), &["clone", "-q", &remote.display().to_string(), "tool"]);
-        let skill = || library(&company, &dir.path().join("globe"), None).remove(0);
-        assert!(updates_here(&skill()));
-        // The same folder with a .git file pointing at another repository: not its own.
-        let folder = company.join("skills/tool");
-        std::fs::rename(folder.join(".git"), dir.path().join("moved.git")).unwrap();
-        std::fs::write(folder.join(".git"), format!("gitdir: {}\n", dir.path().join("moved.git").display())).unwrap();
-        let skill = skill();
-        assert!(matches!(skill.source, Source::Git { .. }));
-        assert!(!updates_here(&skill));
-        assert_eq!(check(&skill), Err(ELSEWHERE.into()));
-        assert_eq!(update(&skill, dir.path(), None), Err(ELSEWHERE.into()));
-    }
-
     /// A stand-in `npx` whose `skills add` rewrites the library's caption-qa.
     #[cfg(unix)]
     fn stub_npx(dir: &Path) -> String {
@@ -1844,7 +1727,7 @@ mod tests {
     }
 
     #[test]
-    fn checks_and_fast_forwards_a_git_skill() {
+    fn a_repository_loomfox_cloned_is_shown_but_never_fetched_or_merged() {
         let dir = tempfile::tempdir().unwrap();
         let (company, remote) = (dir.path().join("co"), dir.path().join("caption-qa"));
         std::fs::create_dir_all(&remote).unwrap();
@@ -1852,33 +1735,18 @@ mod tests {
         write(&remote.join("SKILL.md"), "---\nname: caption-qa\n---\n");
         commit_all(&remote, "one");
         add_git(&company, &remote.display().to_string()).unwrap();
-        let skill = || library(&company, &dir.path().join("globe"), None).remove(0);
-        assert_eq!(skill().source.label(), "Git");
-        assert_eq!(check(&skill()), Ok(None));
-
-        write(
-            &remote.join("SKILL.md"),
-            "---\nname: caption-qa\nversion: 2.0\n---\n",
-        );
+        write(&remote.join("SKILL.md"), "---\nname: caption-qa\nversion: 2.0\n---\n");
         commit_all(&remote, "two");
-        write(&remote.join("notes.md"), "more");
-        commit_all(&remote, "three");
-        let newer = check(&skill()).unwrap().unwrap();
-        assert_eq!(newer.behind, Some(2));
-        assert_eq!(newer.version.as_deref(), Some("2.0"));
-        assert_eq!(newer.files, ["SKILL.md", "notes.md"]);
-        assert!(newer.diff.contains("+version: 2.0"), "{}", newer.diff);
-
-        update(&skill(), dir.path(), None).unwrap();
-        assert_eq!(skill().version.as_deref(), Some("2.0"));
-        assert_eq!(check(&skill()), Ok(None));
-        assert!(
-            check(&LibrarySkill {
-                source: Source::Local,
-                ..skill()
-            })
-            .is_err()
-        );
+        let skill = library(&company, &dir.path().join("globe"), None).remove(0);
+        assert_eq!(skill.source.label(), "Git");
+        assert!(skill.commit.is_some());
+        assert!(!updates_here(&skill));
+        assert_eq!(check(&skill), Err(ELSEWHERE.into()));
+        assert_eq!(update(&skill, dir.path(), None), Err(ELSEWHERE.into()));
+        let clone = company.join("skills/caption-qa");
+        let out = std::process::Command::new("git").arg("-C").arg(&clone).args(["rev-list", "--count", "--all"]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "1", "nothing fetched");
+        assert!(!std::fs::read_to_string(clone.join("SKILL.md")).unwrap().contains("2.0"), "nothing merged");
     }
 
     #[test]

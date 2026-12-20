@@ -125,34 +125,43 @@ const MAX_BYTES: u64 = 50 * 1024 * 1024;
 /// loop of links ends, and the walk stops with an error past [`MAX_ENTRIES`] or [`MAX_BYTES`].
 struct Walk {
     roots: Vec<PathBuf>,
+    /// The skill's own folder's identity, checked like any folder's when it is read.
+    root: Id,
     seen: HashSet<(u64, u64)>,
     entries: usize,
     bytes: u64,
 }
 
-/// What [`Walk::list`] found in a folder: a file (its size and identity), or a folder.
+/// What [`Walk::list`] found in a folder: a file (its size and identity), or a folder (its
+/// identity).
 enum Found {
     File(u64, Id),
-    Dir,
+    Dir(Id),
 }
 
-/// A file's device and inode.
+/// A file's or folder's device and inode.
 type Id = (u64, u64);
 
 #[cfg(unix)]
-fn id(meta: &std::fs::Metadata) -> Id {
+fn id(meta: &std::fs::Metadata) -> std::io::Result<Id> {
     use std::os::unix::fs::MetadataExt;
-    (meta.dev(), meta.ino())
+    Ok((meta.dev(), meta.ino()))
 }
 
+/// Without a file's identity nothing can be checked, so nothing is read.
 #[cfg(not(unix))]
-fn id(_meta: &std::fs::Metadata) -> Id {
-    (0, 0)
+fn id(_meta: &std::fs::Metadata) -> std::io::Result<Id> {
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "a skill's files can't be checked here"))
 }
 
-/// Whether `path` goes through a folder named `.git`.
+/// Whether `name` is `.git`, in any case (a case-insensitive disk opens `.GIT` as `.git`).
+fn is_git(name: &std::ffi::OsStr) -> bool {
+    name.eq_ignore_ascii_case(".git")
+}
+
+/// Whether `path` goes through a folder named `.git`, in any case.
 fn has_git(path: &Path) -> bool {
-    path.components().any(|part| part.as_os_str() == ".git")
+    path.components().any(|part| is_git(part.as_os_str()))
 }
 
 impl Walk {
@@ -164,8 +173,9 @@ impl Walk {
         if roots.iter().any(|root| has_git(root)) {
             return Err(std::io::Error::other("a skill inside a .git folder isn't read"));
         }
-        let mut walk = Walk { roots, seen: HashSet::new(), entries: 0, bytes: 0 };
-        walk.first_visit(&std::fs::metadata(folder)?);
+        let root = id(&std::fs::metadata(&roots[0])?)?;
+        let mut walk = Walk { roots, root, seen: HashSet::new(), entries: 0, bytes: 0 };
+        walk.seen.insert(root);
         Ok(walk)
     }
 
@@ -173,15 +183,6 @@ impl Walk {
         self.roots.iter().any(|root| real.starts_with(root)) && !has_git(real)
     }
 
-    #[cfg(unix)]
-    fn first_visit(&mut self, meta: &std::fs::Metadata) -> bool {
-        self.seen.insert(id(meta))
-    }
-
-    #[cfg(not(unix))]
-    fn first_visit(&mut self, _meta: &std::fs::Metadata) -> bool {
-        true
-    }
 
     /// Counts `bytes` more against the budget.
     fn spend(&mut self, bytes: u64) -> std::io::Result<()> {
@@ -192,13 +193,23 @@ impl Walk {
         Ok(())
     }
 
-    /// The entries of `dir` to walk, by name: links resolved and confined, folders seen before
-    /// and anything that isn't a file or folder left out.
-    fn list(&mut self, dir: &Path, depth: usize) -> std::io::Result<Vec<(std::ffi::OsString, PathBuf, Found)>> {
+    /// The entries of `dir` (listed as `listed`) to walk, by name: links resolved and confined,
+    /// folders seen before and anything that isn't a file or folder left out. `dir` must still
+    /// lead inside the skill and be the folder that was listed, before and after it is read:
+    /// a folder swapped since stops the walk.
+    fn list(&mut self, dir: &Path, listed: Id, depth: usize) -> std::io::Result<Vec<(std::ffi::OsString, PathBuf, Found)>> {
         if depth > MAX_DEPTH {
             return Err(std::io::Error::other("folders nest too deep"));
         }
-        let mut names: Vec<_> = std::fs::read_dir(dir)?.map(|entry| entry.map(|entry| entry.file_name())).collect::<Result<_, _>>()?;
+        let swapped = || std::io::Error::other(format!("{} changed while it was read", dir.display()));
+        let real = dir.canonicalize()?;
+        if !self.inside(&real) || id(&std::fs::metadata(&real)?)? != listed {
+            return Err(swapped());
+        }
+        let mut names: Vec<_> = std::fs::read_dir(&real)?.map(|entry| entry.map(|entry| entry.file_name())).collect::<Result<_, _>>()?;
+        if dir.canonicalize()? != real || id(&std::fs::metadata(&real)?)? != listed {
+            return Err(swapped());
+        }
         names.sort();
         let mut out = Vec::new();
         for name in names {
@@ -224,11 +235,12 @@ impl Walk {
                 own
             };
             if meta.is_dir() {
-                if self.first_visit(&meta) {
-                    out.push((name, path, Found::Dir));
+                let found = id(&meta)?;
+                if self.seen.insert(found) {
+                    out.push((name, path, Found::Dir(found)));
                 }
             } else if meta.is_file() {
-                out.push((name, path, Found::File(meta.len(), id(&meta))));
+                out.push((name, path, Found::File(meta.len(), id(&meta)?)));
             }
         }
         Ok(out)
@@ -241,7 +253,7 @@ impl Walk {
         use std::io::Read;
         let file = open_to_read(path)?;
         let meta = file.metadata()?;
-        if !meta.is_file() || id(&meta) != listed {
+        if !meta.is_file() || id(&meta)? != listed {
             return Err(std::io::Error::other(format!("{} changed while it was read", path.display())));
         }
         let left = MAX_BYTES.saturating_sub(self.bytes);
@@ -289,7 +301,8 @@ pub fn content_hash(folder: &Path, top: Option<&Path>) -> Option<String> {
 /// [`content_hash`], read now: what a write decides by.
 pub fn content_hash_now(folder: &Path, top: Option<&Path>) -> Option<String> {
     let mut walk = Walk::new(folder, top).ok()?;
-    hash_dir(&mut walk, folder, 0).ok()?.map(|id| id.iter().map(|byte| format!("{byte:02x}")).collect())
+    let root = walk.root;
+    hash_dir(&mut walk, folder, root, 0).ok()?.map(|id| id.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 fn sha1(parts: &[&[u8]]) -> [u8; 20] {
@@ -302,17 +315,17 @@ fn sha1(parts: &[&[u8]]) -> [u8; 20] {
 }
 
 fn skipped(name: &std::ffi::OsStr) -> bool {
-    name == ".git" || name == ".DS_Store"
+    is_git(name) || name == ".DS_Store"
 }
 
-fn hash_dir(walk: &mut Walk, dir: &Path, depth: usize) -> std::io::Result<Option<[u8; 20]>> {
+fn hash_dir(walk: &mut Walk, dir: &Path, listed: Id, depth: usize) -> std::io::Result<Option<[u8; 20]>> {
     use sha1::{Digest, Sha1};
     let mut entries: Vec<(Vec<u8>, [u8; 20])> = Vec::new();
-    for (name, path, found) in walk.list(dir, depth)? {
+    for (name, path, found) in walk.list(dir, listed, depth)? {
         let name = name.to_string_lossy().into_owned();
         match found {
-            Found::Dir => {
-                if let Some(id) = hash_dir(walk, &path, depth + 1)? {
+            Found::Dir(inner) => {
+                if let Some(id) = hash_dir(walk, &path, inner, depth + 1)? {
                     entries.push((format!("D{name}/").into_bytes(), id));
                 }
             }
@@ -341,14 +354,14 @@ fn hash_dir(walk: &mut Walk, dir: &Path, depth: usize) -> std::io::Result<Option
 type Stamp = (usize, u64, Option<SystemTime>);
 
 fn stamp(folder: &Path, top: Option<&Path>) -> Option<Stamp> {
-    fn walk_dir(walk: &mut Walk, dir: &Path, depth: usize, out: &mut Stamp) -> std::io::Result<()> {
-        for (_, path, found) in walk.list(dir, depth)? {
+    fn walk_dir(walk: &mut Walk, dir: &Path, listed: Id, depth: usize, out: &mut Stamp) -> std::io::Result<()> {
+        for (_, path, found) in walk.list(dir, listed, depth)? {
             let changed = std::fs::metadata(&path).ok().and_then(|meta| meta.modified().ok());
             if changed > out.2 {
                 out.2 = changed;
             }
             match found {
-                Found::Dir => walk_dir(walk, &path, depth + 1, out)?,
+                Found::Dir(inner) => walk_dir(walk, &path, inner, depth + 1, out)?,
                 Found::File(len, _) => {
                     walk.spend(len)?;
                     out.0 += 1;
@@ -360,7 +373,8 @@ fn stamp(folder: &Path, top: Option<&Path>) -> Option<Stamp> {
     }
     let mut walk = Walk::new(folder, top).ok()?;
     let mut out = (0, 0, std::fs::metadata(folder).ok()?.modified().ok());
-    walk_dir(&mut walk, folder, 0, &mut out).ok()?;
+    let root = walk.root;
+    walk_dir(&mut walk, folder, root, 0, &mut out).ok()?;
     Some(out)
 }
 
@@ -369,12 +383,12 @@ fn stamp(folder: &Path, top: Option<&Path>) -> Option<Stamp> {
 /// folder. `.git` and `.DS_Store` are left out. `target` must not exist; a copy that runs over
 /// the budget stops with an error, leaving what it made for the caller to clear.
 pub fn copy_dereferenced(source: &Path, target: &Path, top: Option<&Path>) -> std::io::Result<()> {
-    fn copy(walk: &mut Walk, source: &Path, target: &Path, depth: usize) -> std::io::Result<()> {
+    fn copy(walk: &mut Walk, source: &Path, listed: Id, target: &Path, depth: usize) -> std::io::Result<()> {
         std::fs::create_dir(target)?;
-        for (name, from, found) in walk.list(source, depth)? {
+        for (name, from, found) in walk.list(source, listed, depth)? {
             let to = target.join(name);
             match found {
-                Found::Dir => copy(walk, &from, &to, depth + 1)?,
+                Found::Dir(inner) => copy(walk, &from, inner, &to, depth + 1)?,
                 Found::File(_, listed) => {
                     let mut writer = std::fs::OpenOptions::new().write(true).create_new(true).open(&to)?;
                     let meta = walk.read_into(&from, listed, &mut writer)?;
@@ -385,7 +399,8 @@ pub fn copy_dereferenced(source: &Path, target: &Path, top: Option<&Path>) -> st
         Ok(())
     }
     let mut walk = Walk::new(source, top)?;
-    copy(&mut walk, source, target, 0)
+    let root = walk.root;
+    copy(&mut walk, source, root, target, 0)
 }
 
 /// Whether `path` is a folder itself, not a link to one.
@@ -528,7 +543,8 @@ mod tests {
         let skill = dir.path().join("skill");
         write(&skill.join("SKILL.md"), "x");
         let mut walk = Walk::new(&skill, None).unwrap();
-        let listed = walk.list(&skill, 0).unwrap();
+        let root = walk.root;
+        let listed = walk.list(&skill, root, 0).unwrap();
         let (_, path, Found::File(_, id)) = &listed[0] else { panic!("a file") };
         // Swapped for a link to another file between listing and reading.
         write(&dir.path().join("other"), "secret");
@@ -537,5 +553,45 @@ mod tests {
         let mut sink = Vec::new();
         assert!(walk.read_into(path, *id, &mut sink).is_err());
         assert!(sink.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_git_folder_in_any_case_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let skill = dir.path().join("skill");
+        write(&skill.join("SKILL.md"), "x");
+        let before = content_hash_now(&skill, None);
+        write(&skill.join(".GIT/config"), "[core]");
+        write(&skill.join("sub/.Git/HEAD"), "ref");
+        std::os::unix::fs::symlink(skill.join(".GIT/config"), skill.join("config")).unwrap();
+        std::os::unix::fs::symlink(skill.join(".GIT"), skill.join("objects")).unwrap();
+        assert_eq!(content_hash_now(&skill, None), before);
+        let copy = dir.path().join("copy");
+        copy_dereferenced(&skill, &copy, None).unwrap();
+        let mut names: Vec<_> = std::fs::read_dir(&copy).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        names.sort();
+        assert_eq!(names, ["SKILL.md", "sub"]);
+        assert_eq!(std::fs::read_dir(copy.join("sub")).unwrap().count(), 0, "its .Git left out");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_swapped_after_it_was_listed_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let skill = dir.path().join("skill");
+        write(&skill.join("sub/one.md"), "one");
+        let mut walk = Walk::new(&skill, None).unwrap();
+        let root = walk.root;
+        let listed = walk.list(&skill, root, 0).unwrap();
+        let (_, path, Found::Dir(id)) = &listed[0] else { panic!("a folder") };
+        // Swapped for a link to a folder outside the skill, then for another folder inside it.
+        write(&dir.path().join("outside/secret"), "secret");
+        std::fs::rename(path, skill.join("old")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("outside"), path).unwrap();
+        assert!(walk.list(path, *id, 1).is_err());
+        std::fs::remove_file(path).unwrap();
+        std::fs::create_dir(path).unwrap();
+        assert!(walk.list(path, *id, 1).is_err());
     }
 }
