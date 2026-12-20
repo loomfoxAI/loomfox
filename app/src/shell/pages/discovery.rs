@@ -94,7 +94,7 @@ impl Shell {
             .flex_wrap()
             .items_center()
             .gap_3()
-            .px_6()
+            .px(px(crate::shell::templates::companies::PAGE_X))
             .py_3()
             .border_b_1()
             .border_color(theme.border)

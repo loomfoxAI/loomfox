@@ -18,7 +18,7 @@ use crate::shell::organisms::workflow_chart::step_number;
 use crate::shell::organisms::workflow_chat::{lead_of, role_label};
 use crate::shell::pages::onboarding::probed;
 use crate::shell::pages::workflows::{panel, who_label};
-use crate::shell::templates::companies::{Page, page_scroll, probed_wide};
+use crate::shell::templates::companies::{CARD_GAP, PAGE_X, PANEL_PAD, Page, page_bar, page_body, page_scroll, probed_wide};
 use crate::tokens::brand;
 use crate::tokens::icons::{CHECK, CIRCLE_HELP, icon};
 use crate::tokens::theme::Theme;
@@ -450,9 +450,9 @@ impl Shell {
                     .flex_col()
                     .child(self.wf_header(summary, theme, cx))
                     .children(self.wf.error.clone().map(|error| {
-                        probed("wf-list-error", div().px(px(22.0)).pt_2().text_sm().text_color(theme.destructive).child(error))
+                        probed("wf-list-error", div().px(px(PAGE_X)).pt_2().text_sm().text_color(theme.destructive).child(error))
                     }))
-                    .child(div().id("workflows-scroll").flex_1().min_h_0().overflow_y_scroll().child(table)),
+                    .child(div().id("workflows-scroll").flex_1().min_h_0().overflow_y_scroll().child(page_body(div().child(table), true))),
             )
             .children(open.map(|open| self.wf_run_panel(company, open, theme, window, cx)))
             .child(self.wf_delete_dialog(company, theme, cx))
@@ -461,13 +461,7 @@ impl Shell {
 
     /// "Workflows", a line under it, and New workflow.
     fn wf_header(&self, summary: String, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        div()
-            .flex_none()
-            .h(px(64.0))
-            .px(px(22.0))
-            .flex()
-            .items_center()
-            .gap(px(12.0))
+        page_bar()
             .border_b_1()
             .border_color(gpui::rgb(0x303032))
             .child(div().flex_none().text_size(px(16.0)).font_weight(FontWeight::SEMIBOLD).text_color(brand::cream()).child(t!("wf.workflows").to_string()))
@@ -737,11 +731,10 @@ impl Shell {
                     .overflow_y_scroll()
                     .border_l_1()
                     .border_color(gpui::rgb(0x303032))
-                    .px(px(20.0))
-                    .py(px(20.0))
+                    .p(px(PANEL_PAD))
                     .flex()
                     .flex_col()
-                    .gap(px(16.0))
+                    .gap(px(CARD_GAP))
                     .children(body),
             )
         };
