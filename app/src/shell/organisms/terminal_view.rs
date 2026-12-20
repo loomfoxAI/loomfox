@@ -94,7 +94,11 @@ impl Session {
     /// Reads what was appended to its file since: the last status and whether its folder went.
     /// Whether what the tab shows of it changed.
     fn read_tail(&mut self) -> bool {
-        self.tail.poll().into_iter().fold(false, |changed, record| self.take(record.event) || changed)
+        let mut changed = false;
+        for record in self.tail.poll() {
+            changed |= self.take(record.event);
+        }
+        changed
     }
 
     fn take(&mut self, event: SessionEvent) -> bool {
