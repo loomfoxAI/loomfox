@@ -250,6 +250,30 @@ impl Shell {
     }
 }
 
+/// What the header says when a row's own folder isn't there: what a merge left ("Merged into
+/// main · 1a2b3c4"), nothing for a task not started, else that the folder is missing and,
+/// while tabs are open, where they run instead. Matches [`Shell::cwd`] on where tabs run.
+pub(in crate::shell) fn folder_note(row: &WorktreeRow, project_there: bool, tabs: usize) -> Option<String> {
+    if row.exists {
+        return None;
+    }
+    if let Some(task) = &row.task {
+        if let Some(commit) = &task.merged {
+            let base = task.base.as_deref().map(loomfox_core::task::merge_target).map(str::to_string).unwrap_or_else(|| t!("diff.its_base").into_owned());
+            let short: String = commit.chars().take(7).collect();
+            return Some(t!("main.merged_into", base = base, commit = short).into_owned());
+        }
+        if task.status == loomfox_core::task::TaskStatus::Todo && tabs == 0 {
+            return None;
+        }
+    }
+    Some(match (tabs, project_there) {
+        (0, _) => t!("main.folder_missing").into_owned(),
+        (_, true) => t!("main.folder_missing_project").into_owned(),
+        (_, false) => t!("main.folder_missing_home").into_owned(),
+    })
+}
+
 // The worktree header: the bot's face, the branch (or folder), its project and tabs; Review
 // changes and Bot profile on the right. Code mode shows no task.
 impl Shell {
@@ -276,8 +300,8 @@ impl Shell {
         }
         rest.push(if tabs == 1 { t!("main.tab_count_one").into() } else { t!("main.tab_count_other", count = tabs).into() });
         let rest = rest.join(" · ");
-        let (_, missing) = self.cwd(row);
-        let detail = missing.map(str::to_string);
+        let project_there = self.project_of(row).is_some_and(|project| project.path.is_dir());
+        let detail = folder_note(row, project_there, tabs);
         let meta = div()
             .flex()
             .items_center()
@@ -400,5 +424,68 @@ impl Shell {
 
     pub(in crate::shell) fn footer(&self, theme: &Theme, cx: &mut Context<Self>) -> Div {
         self.token_footer(theme, cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::folder_note;
+    use crate::data::{TaskRow, WorktreeRow};
+    use loomfox_core::task::TaskStatus;
+    use std::path::PathBuf;
+
+    fn row(exists: bool, status: TaskStatus, merged: Option<&str>) -> WorktreeRow {
+        WorktreeRow {
+            project: 0,
+            kind: loomfox_core::WorktreeKind::Linked,
+            fox: Some("riley".into()),
+            label: "task/1-x".into(),
+            path: PathBuf::from("/p/work/1-x"),
+            exists,
+            task: Some(TaskRow {
+                key: "1".into(),
+                n: Some(1),
+                id: Some("FLD-1".into()),
+                goal: None,
+                parent: None,
+                deps: Vec::new(),
+                blocked: None,
+                title: "Fix it".into(),
+                body: String::new(),
+                status,
+                agent: None,
+                base: Some("origin/main".into()),
+                branch: Some("task/1-x".into()),
+                ahead: None,
+                legacy: false,
+                updated: String::new(),
+                pr: None,
+                merges_on_github: false,
+                merged: merged.map(str::to_string),
+                archived: false,
+                labels: Vec::new(),
+            }),
+        }
+    }
+
+    /// The header never says "folder missing" of a merged task or one not started, and says
+    /// where tabs run only while some are open.
+    #[test]
+    fn the_header_says_merged_not_folder_missing() {
+        assert_eq!(folder_note(&row(true, TaskStatus::Review, None), true, 1), None);
+        assert_eq!(
+            folder_note(&row(false, TaskStatus::Done, Some("1a2b3c4d5e6f")), true, 2).as_deref(),
+            Some("Merged into main · 1a2b3c4")
+        );
+        assert_eq!(folder_note(&row(false, TaskStatus::Todo, None), true, 0), None);
+        assert_eq!(folder_note(&row(false, TaskStatus::Review, None), true, 0).as_deref(), Some("folder missing"));
+        assert_eq!(
+            folder_note(&row(false, TaskStatus::Review, None), true, 1).as_deref(),
+            Some("folder missing · running in the project folder")
+        );
+        assert_eq!(
+            folder_note(&row(false, TaskStatus::Doing, None), false, 1).as_deref(),
+            Some("folder missing · running in your home folder")
+        );
     }
 }

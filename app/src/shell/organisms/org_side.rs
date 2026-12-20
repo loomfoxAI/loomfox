@@ -1048,6 +1048,7 @@ mod tests {
                 updated: updated.into(),
                 pr: None,
                 merges_on_github: false,
+                merged: None,
                 archived: false,
                 labels: Vec::new(),
             }),

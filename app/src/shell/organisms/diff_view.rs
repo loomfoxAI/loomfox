@@ -78,6 +78,12 @@ pub fn diff_state(read: bool, error: Option<&str>, files: usize) -> DiffState {
     }
 }
 
+/// The line over a diff whose re-read failed: the error's own full stop is dropped, as the
+/// sentence goes on after it.
+fn stale_line(base: &str, error: &str) -> String {
+    t!("diff.stale", base = base, error = error.trim_end().trim_end_matches('.')).into_owned()
+}
+
 /// The bot's own words on the work, with its checks, for the top of Review changes.
 #[derive(Clone, Debug, Default)]
 pub struct Summary {
@@ -575,7 +581,16 @@ impl DiffView {
                     .flex_col()
                     .gap(px(6.0))
                     .child(div().font_weight(FontWeight::SEMIBOLD).text_color(brand::done()).child(format!("{}’s summary", summary.name)))
-                    .child(div().text_size(px(13.5)).text_color(theme.foreground).child(summary.text.clone()))
+                    // The report is markdown: bold, headings and lists drawn, not shown as marks.
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .text_size(px(13.5))
+                            .text_color(theme.foreground)
+                            .children(crate::shell::organisms::markdown::render_text_compact(&summary.text, "review-summary", cx)),
+                    )
                     .when(!summary.checks.is_empty(), |this| this.child(div().pt_1().flex().flex_wrap().gap(px(6.0)).children(chips))),
             )
             .into_any_element()
@@ -1040,7 +1055,7 @@ impl Render for DiffView {
                         .border_color(theme.border)
                         .text_sm()
                         .text_color(theme.muted_foreground)
-                        .child(t!("diff.stale", base = base, error = error).into_owned()),
+                        .child(stale_line(&base, &error)),
                 );
             },
             // The shape of a diff until the real one lands: never a false "No changes".
@@ -1120,7 +1135,16 @@ impl Render for DiffView {
 
 #[cfg(test)]
 mod tests {
-    use super::{DiffState, can_act, diff_state, file_name};
+    use super::{DiffState, can_act, diff_state, file_name, stale_line};
+
+    /// A git error that ends in a full stop doesn't make "use.." in the sentence around it.
+    #[test]
+    fn a_stale_reads_error_keeps_one_full_stop() {
+        let line = stale_line("main", loomfox_core::git::NOT_A_REPO);
+        assert!(!line.contains(".."), "{line}");
+        assert!(line.starts_with("Couldn't read the changes against main again: This folder isn't a git repository Loomfox can use. "), "{line}");
+        assert!(stale_line("main", "git failed").contains("again: git failed. This"));
+    }
 
     #[test]
     fn no_changes_only_follows_a_finished_read() {
