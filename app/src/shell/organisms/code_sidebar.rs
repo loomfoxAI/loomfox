@@ -342,6 +342,11 @@ impl Shell {
         let paused = fox
             .and_then(|fox| company.profile(fox))
             .is_some_and(|fox| fox.paused_reason.is_some() || crate::shell::templates::companies::over_budget(fox));
+        // Ended because its folder went (its task merged): as its session file says, the same as
+        // after a restart, whatever its bot does now.
+        if let Some(state) = state.filter(|_| view.folder_gone() && view.exit().is_some()) {
+            return session_face(Some(state), view.status(), None, None, None, false, now);
+        }
         session_face(state, view.status(), view.exit(), view.failed_exit_code(), view.status_detail(), paused, now)
     }
 

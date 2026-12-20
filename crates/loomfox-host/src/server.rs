@@ -714,7 +714,12 @@ fn record_exit(state: &Shared, id: u64, exit: PtyExit, reader: std::thread::Join
     if let Some(path) = session_file {
         // The exit line and the dispatch's end, together: an app closed it, the host was
         // stopped under it, or it exited.
-        let how = if killed {
+        // Killed for a reason already on file (its folder went): that stands. Only an app's
+        // Close says "closed", and it writes so before it kills.
+        let said = killed.then(|| loomfox_core::run_end::exit_line(&path)).flatten();
+        let how = if let Some((code, how)) = said {
+            loomfox_core::run_end::How::from_line(code, how.as_deref())
+        } else if killed {
             loomfox_core::run_end::How::Closed
         } else if stopping {
             loomfox_core::run_end::How::HostLost

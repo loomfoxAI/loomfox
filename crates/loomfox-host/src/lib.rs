@@ -508,6 +508,12 @@ mod tests {
             let listed = app.list().unwrap();
             assert!(settle::settle(&app, listed).is_empty());
             wait_for("the host to forget it", || app.list().unwrap().iter().all(|session| session.id != info.id));
+            // The host writes its own word on the kill just after it forgets the session.
+            let until = std::time::Instant::now() + Duration::from_secs(1);
+            while std::time::Instant::now() < until {
+                assert!(!loomfox_core::usage::closed_by_you(&file), "{}", std::fs::read_to_string(&file).unwrap());
+                std::thread::sleep(Duration::from_millis(20));
+            }
             let session = loomfox_core::usage::read_session(&file, "").unwrap();
             assert!(session.exited && !session.closed);
             assert_eq!(session.exit_how.as_deref(), Some("folder_gone"));
