@@ -45,6 +45,9 @@ pub struct LockEntry {
     /// The repository's commit it was installed from.
     pub commit: String,
     pub installed_at: String,
+    /// The git tree id of the skill's folder in its repository, as installed
+    /// (`skillFolderHash`; see [`crate::skill_library::tree_hash`]).
+    pub skill_folder_hash: String,
 }
 
 /// `.skill-lock.json` of the store: the agents last installed for, and each skill's entry.
@@ -79,6 +82,7 @@ pub fn read_lock(home: &Path) -> Lock {
                             skill_path: text("skillPath"),
                             commit: text("commit"),
                             installed_at: text("installedAt"),
+                            skill_folder_hash: text("skillFolderHash"),
                         },
                     )
                 })

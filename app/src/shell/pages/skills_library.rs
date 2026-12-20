@@ -13,7 +13,7 @@ use gpui::{
     Window, div, prelude::*, px,
 };
 use loomfox_core::Level;
-use loomfox_core::skill_library::{self, Found, LibrarySkill, SkillFile, Source, Update};
+use loomfox_core::skill_library::{self, Copied, Found, LibrarySkill, SkillFile, Source, Update};
 use loomfox_core::skills;
 
 use crate::data::{CompanyView, FoxView};
@@ -23,7 +23,7 @@ use crate::shell::templates::companies::{Page, page_scroll, probed_wide};
 use crate::tokens::brand;
 use crate::tokens::fonts;
 use crate::tokens::icons::{
-    ARROW_UP, BOX, BUILDING_2, CHECK, CHEVRON_RIGHT, FILE, FILE_TEXT, FOLDER, GITHUB, GLOBE, PLUS,
+    ARROW_UP, BOOK_OPEN, BOX, BUILDING_2, CHECK, CHEVRON_RIGHT, FILE, FILE_TEXT, FOLDER, GITHUB, GLOBE, PLUS,
     REFRESH_CCW, SEARCH, icon,
 };
 use crate::tokens::theme::Theme;
@@ -69,11 +69,49 @@ impl SourceFilter {
     }
 }
 
+/// The table's level filter: the company's skills, the globe's, or the skills.sh library's that
+/// no level has yet.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(in crate::shell) enum LevelFilter {
+    #[default]
+    All,
+    Company,
+    Globe,
+    Library,
+}
+
+impl LevelFilter {
+    const ALL: [LevelFilter; 4] = [
+        LevelFilter::All,
+        LevelFilter::Company,
+        LevelFilter::Globe,
+        LevelFilter::Library,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            LevelFilter::All => "All levels",
+            LevelFilter::Company => "Company",
+            LevelFilter::Globe => "Globe",
+            LevelFilter::Library => "Library",
+        }
+    }
+
+    fn admits(self, level: Option<Level>) -> bool {
+        match self {
+            LevelFilter::All => true,
+            LevelFilter::Company => level == Some(Level::Company),
+            LevelFilter::Globe => level == Some(Level::Globe),
+            LevelFilter::Library => level.is_none(),
+        }
+    }
+}
+
 /// The Skills pages' state.
 pub(in crate::shell) struct SkillsUi {
     pub search: Entity<TextInput>,
     pub source: SourceFilter,
-    pub level: Option<Level>,
+    pub level: LevelFilter,
     /// Check for updates' answers, by skill folder.
     pub checks: HashMap<PathBuf, Result<Option<Update>, String>>,
     pub checking: bool,
@@ -103,7 +141,7 @@ impl SkillsUi {
                     .bare()
             }),
             source: SourceFilter::All,
-            level: None,
+            level: LevelFilter::All,
             checks: HashMap::new(),
             checking: false,
             updating: HashSet::new(),
@@ -169,19 +207,21 @@ fn source_icon(source: &Source) -> &'static [u8] {
     }
 }
 
-fn level_icon(level: Level) -> &'static [u8] {
-    if level == Level::Globe {
-        GLOBE
-    } else {
-        BUILDING_2
+/// A skill's level: None for one only in the skills.sh library.
+fn level_icon(level: Option<Level>) -> &'static [u8] {
+    match level {
+        Some(Level::Globe) => GLOBE,
+        Some(_) => BUILDING_2,
+        None => BOOK_OPEN,
     }
 }
 
-fn level_label(level: Level) -> &'static str {
+fn level_label(level: Option<Level>) -> &'static str {
     match level {
-        Level::Fox => "Bot",
-        Level::Company => "Company",
-        Level::Globe => "Globe",
+        Some(Level::Fox) => "Bot",
+        Some(Level::Company) => "Company",
+        Some(Level::Globe) => "Globe",
+        None => "Library",
     }
 }
 
@@ -209,7 +249,7 @@ fn users<'a>(company: &'a CompanyView, skill: &LibrarySkill) -> Vec<&'a FoxView>
         .filter(|fox| {
             fox.skills
                 .iter()
-                .any(|(name, level)| name == &skill.name && *level == skill.level)
+                .any(|(name, level)| name == &skill.name && Some(*level) == skill.level)
         })
         .collect()
 }
@@ -274,7 +314,11 @@ fn version_text(skill: &LibrarySkill) -> String {
 /// The second line of the Source column: the source's key, or the folder within the level.
 fn source_detail(skill: &LibrarySkill) -> String {
     if let Some(key) = skill.key() {
-        return key;
+        return match skill.copied {
+            Some(Copied::Same) => format!("{key} · copy"),
+            Some(Copied::Differs) => format!("{key} · changed copy"),
+            None => key,
+        };
     }
     if matches!(skill.source, Source::Git { .. }) {
         return "no remote".into();
@@ -284,11 +328,107 @@ fn source_detail(skill: &LibrarySkill) -> String {
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
         .unwrap_or_default();
-    if skill.level == Level::Globe {
-        format!("globe/skills/{file}")
-    } else {
-        format!("skills/{file}")
+    match skill.level {
+        Some(Level::Globe) => format!("globe/skills/{file}"),
+        Some(_) => format!("skills/{file}"),
+        None => "your skills library".into(),
     }
+}
+
+/// The Skills page's line under its title.
+fn subtitle(company: &str, of_company: usize, of_globe: usize, of_library: usize) -> String {
+    let mut line =
+        format!("What your bots know how to do. {of_company} from {company}, {of_globe} from your globe.");
+    if of_library > 0 {
+        line.push_str(&format!(
+            " {} in your skills library that no bot has yet.",
+            if of_library == 1 { "1 more is".to_string() } else { format!("{of_library} more are") }
+        ));
+    }
+    line
+}
+
+/// How many of `skills` at `level` each source chip counts, in [`SourceFilter::ALL`]'s order.
+fn source_counts(skills: &[&LibrarySkill], level: LevelFilter) -> [usize; 4] {
+    SourceFilter::ALL.map(|filter| {
+        skills
+            .iter()
+            .filter(|skill| level.admits(skill.level) && filter.admits(&skill.source))
+            .count()
+    })
+}
+
+/// What an empty table offers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EmptyAction {
+    AddSkill,
+    ShowLibrary,
+    ShowAllSources,
+    ClearSearch,
+}
+
+impl EmptyAction {
+    fn label(self) -> &'static str {
+        match self {
+            EmptyAction::AddSkill => "Add skill",
+            EmptyAction::ShowLibrary => "Show your library",
+            EmptyAction::ShowAllSources => "Show every source",
+            EmptyAction::ClearSearch => "Clear the search",
+        }
+    }
+}
+
+/// What the table says when nothing is shown, and what it offers: `total` skills in all,
+/// `at_level` at the level picked, `in_library` only in the library.
+fn empty_state(
+    company: &str,
+    total: usize,
+    at_level: usize,
+    level: LevelFilter,
+    source: SourceFilter,
+    query: &str,
+    in_library: usize,
+) -> (String, Vec<EmptyAction>) {
+    use EmptyAction::*;
+    if total == 0 {
+        return (
+            "No skills yet. Add one from skills.sh, a git repository or a folder.".into(),
+            vec![AddSkill],
+        );
+    }
+    if at_level == 0 {
+        let library = || if in_library > 0 { vec![ShowLibrary, AddSkill] } else { vec![AddSkill] };
+        return match level {
+            LevelFilter::Globe => (
+                "Your globe has no skills yet. A globe skill reaches the bots of every company: open one from your library and give it to the globe.".into(),
+                library(),
+            ),
+            LevelFilter::Company => (
+                format!("{company} has no skills of its own yet."),
+                library(),
+            ),
+            _ => (
+                "Your skills library is empty. Skills you add from skills.sh are installed there, for every agent.".into(),
+                vec![AddSkill],
+            ),
+        };
+    }
+    if !query.is_empty() {
+        return (format!("No skill matches “{query}”."), vec![ClearSearch]);
+    }
+    let where_ = match level {
+        LevelFilter::All => String::new(),
+        LevelFilter::Library => " in your library".into(),
+        LevelFilter::Company => format!(" in {company}"),
+        LevelFilter::Globe => " on your globe".into(),
+    };
+    let kind = match source {
+        SourceFilter::SkillsSh => "skills.sh",
+        SourceFilter::Git => "GitHub",
+        SourceFilter::Local => "local",
+        SourceFilter::All => "",
+    };
+    (format!("No {kind} skills{where_}."), vec![ShowAllSources, AddSkill])
 }
 
 /// The name a git URL or a folder gives the skill it adds.
@@ -641,37 +781,32 @@ impl Shell {
         self.go(Page::Skill(name), cx);
     }
 
-    /// Check for updates: asks each skills.sh and git skill's source, all at once.
+    /// Check for updates: asks the source of each skills.sh and git skill at the level picked
+    /// (one clone per repository, a few at a time).
     pub(in crate::shell) fn check_skill_updates(&mut self, cx: &mut Context<Self>) {
         let Some(company) = self.current_company() else {
             return;
         };
+        let level = self.skl.level;
         let skills: Vec<LibrarySkill> = listed(company)
-            .filter(|skill| skill.source != Source::Local)
+            .filter(|skill| skill.source != Source::Local && level.admits(skill.level))
             .cloned()
             .collect();
+        self.check_skills(skills, cx);
+    }
+
+    /// Asks the sources of `skills` for newer versions, in the background.
+    fn check_skills(&mut self, skills: Vec<LibrarySkill>, cx: &mut Context<Self>) {
         self.skl.error = None;
         if skills.is_empty() {
             self.skl.error = Some("These skills are all local: there is nowhere to check.".into());
+            self.skl.checking = false;
             cx.notify();
             return;
         }
         self.skl.checking = true;
         cx.notify();
-        let task = cx.background_executor().spawn(async move {
-            std::thread::scope(|scope| {
-                let checks: Vec<_> = skills
-                    .iter()
-                    .map(|skill| {
-                        scope.spawn(move || (skill.folder.clone(), skill_library::check(skill)))
-                    })
-                    .collect();
-                checks
-                    .into_iter()
-                    .filter_map(|check| check.join().ok())
-                    .collect::<Vec<_>>()
-            })
-        });
+        let task = cx.background_executor().spawn(async move { skill_library::check_all(&skills) });
         cx.spawn(async move |this, cx| {
             let checks = task.await;
             let _ = this.update(cx, |this, cx| {
@@ -780,6 +915,28 @@ impl Shell {
             }
             Err(error) => self.skl.error = Some(error),
         }
+        cx.notify();
+    }
+
+    /// Gives the library skill `name` to the company or the globe, linked (the default, so it
+    /// follows updates) or copied.
+    pub(in crate::shell) fn take_library_skill(
+        &mut self,
+        name: &str,
+        level: Level,
+        mode: skills::Mode,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(company) = self.current_company() else {
+            return;
+        };
+        let Some(skill) = company.library.iter().find(|skill| skill.name == name && skill.level.is_none()) else {
+            return;
+        };
+        let target = if level == Level::Globe { company.globe.clone() } else { company.path.clone() };
+        self.skl.error = skill_library::take(skill, &target, mode).err();
+        self.skl.forget_reads();
+        self.refresh(cx);
         cx.notify();
     }
 
@@ -1082,16 +1239,20 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let all: Vec<&LibrarySkill> = listed(company).collect();
-        let of_company = all
-            .iter()
-            .filter(|skill| skill.level == Level::Company)
-            .count();
+        let at = |level: LevelFilter| all.iter().filter(|skill| level.admits(skill.level)).count();
+        let (of_company, of_globe, of_library) =
+            (at(LevelFilter::Company), at(LevelFilter::Globe), at(LevelFilter::Library));
         let query = self.skl.search.read(cx).text();
-        let shown: Vec<&LibrarySkill> = all
+        // The source counts follow the level picked; the search narrows only the rows.
+        let at_level: Vec<&LibrarySkill> = all
+            .iter()
+            .copied()
+            .filter(|skill| self.skl.level.admits(skill.level))
+            .collect();
+        let shown: Vec<&LibrarySkill> = at_level
             .iter()
             .copied()
             .filter(|skill| self.skl.source.admits(&skill.source))
-            .filter(|skill| self.skl.level.is_none_or(|level| skill.level == level))
             .filter(|skill| matches_query(skill, &query))
             .collect();
 
@@ -1111,12 +1272,7 @@ impl Shell {
                         div()
                             .text_size(px(13.5))
                             .text_color(hex(MUTED))
-                            .child(format!(
-                                "What your bots know how to do. {} from {}, {} from your globe.",
-                                of_company,
-                                company.name,
-                                all.len() - of_company
-                            )),
+                            .child(subtitle(&company.name, of_company, of_globe, of_library)),
                     ),
             )
             .child(
@@ -1146,10 +1302,9 @@ impl Shell {
                     )),
             );
 
+        let counts = source_counts(&all, self.skl.level);
         let count = |filter: SourceFilter| {
-            all.iter()
-                .filter(|skill| filter.admits(&skill.source))
-                .count()
+            SourceFilter::ALL.iter().position(|known| *known == filter).map_or(0, |ix| counts[ix])
         };
         let source_seg = self.skill_seg(
             "skills-source",
@@ -1175,11 +1330,11 @@ impl Shell {
         );
         let level_seg = self.skill_seg(
             "skills-level",
-            LEVELS
+            LevelFilter::ALL
                 .into_iter()
-                .map(|(level, label)| (None, label.to_string(), None, self.skl.level == level))
+                .map(|level| (None, level.label().to_string(), None, self.skl.level == level))
                 .collect(),
-            |this, ix| this.skl.level = LEVELS[ix].0,
+            |this, ix| this.skl.level = LevelFilter::ALL[ix],
             cx,
         );
         let search = probed(
@@ -1216,29 +1371,36 @@ impl Shell {
 
         let mut rows: Vec<AnyElement> = vec![self.library_head()];
         if shown.is_empty() {
-            let line = if all.is_empty() {
-                "No skills yet. Add one from skills.sh, a git repository or a folder.".to_string()
-            } else if query.is_empty() {
-                "No skills of that kind.".to_string()
-            } else {
-                format!("No skill matches “{}”.", self.skl.search.read(cx).text().trim())
-            };
-            rows.push(
-                div()
-                    .px_4()
-                    .py_6()
-                    .text_size(px(13.0))
-                    .text_color(hex(MUTED))
-                    .child(line)
-                    .into_any_element(),
+            let empty = empty_state(
+                &company.name,
+                all.len(),
+                at_level.len(),
+                self.skl.level,
+                self.skl.source,
+                query.trim(),
+                of_library,
             );
+            rows.push(self.empty_rows(empty, cx));
         }
         for (ix, skill) in shown.iter().enumerate() {
             rows.push(self.library_row(ix, company, skill, cx));
         }
         let table = card().flex().flex_col().overflow_hidden().children(rows);
 
+        let company_folder = company.path.join("skills");
         let globe_folder = company.globe.join("skills");
+        let link = |id: &'static str, label: &'static str, folder: PathBuf, cx: &mut Context<Self>| {
+            probed(
+                id,
+                div()
+                    .id(id)
+                    .cursor_pointer()
+                    .text_color(brand::apricot())
+                    .hover(|style| style.text_color(brand::fox_orange()))
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, _, _| this.open_skill_folder(&folder))),
+            )
+        };
         let footer = div()
             .flex()
             .flex_wrap()
@@ -1247,26 +1409,11 @@ impl Shell {
             .text_size(px(12.5))
             .text_color(hex(DIM))
             .child(icon(FOLDER).size(px(13.0)).text_color(hex(DIM)).mr_1())
-            .child("Company skills live in")
-            .child(
-                div()
-                    .font_family(fonts::SANS).font_features(fonts::numeric())
-                    .text_size(px(12.0))
-                    .text_color(hex(MUTED))
-                    .child(short_path(&company.path.join("skills"))),
-            )
-            .child("and every bot gets them unless it is switched off on the skill's page. Globe skills come from")
-            .child(probed(
-                "skills-globe-folder",
-                div()
-                    .id("skills-globe-folder")
-                    .cursor_pointer()
-                    .text_color(brand::apricot())
-                    .hover(|style| style.text_color(brand::fox_orange()))
-                    .child("your globe's folder")
-                    .on_click(cx.listener(move |this, _, _, _| this.open_skill_folder(&globe_folder))),
-            ))
-            .child("and reach every company.");
+            .child("Every bot gets the")
+            .child(link("skills-company-folder", "company's skills", company_folder, cx))
+            .child("and the")
+            .child(link("skills-globe-folder", "globe's", globe_folder, cx))
+            .child("unless it is switched off on the skill's page. Library skills reach a bot once a level takes them.");
 
         let _ = theme;
         page_scroll(
@@ -1288,6 +1435,42 @@ impl Shell {
                 .child(footer)
                 .child(self.skill_diff_dialog(cx)),
         )
+    }
+
+    /// The table's empty row: what is empty and buttons for what to do about it.
+    fn empty_rows(&self, (line, actions): (String, Vec<EmptyAction>), cx: &mut Context<Self>) -> AnyElement {
+        let buttons = actions.into_iter().enumerate().map(|(ix, action)| {
+            let id = format!("skills-empty-{ix}");
+            probed(
+                id.clone(),
+                Button::new(gpui::SharedString::from(id), action.label())
+                    .variant(if ix == 0 { ButtonVariant::Default } else { ButtonVariant::Outline })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        match action {
+                            EmptyAction::AddSkill => this.open_add_skill(window, cx),
+                            EmptyAction::ShowLibrary => {
+                                this.skl.level = LevelFilter::Library;
+                                this.skl.source = SourceFilter::All;
+                            }
+                            EmptyAction::ShowAllSources => this.skl.source = SourceFilter::All,
+                            EmptyAction::ClearSearch => {
+                                this.skl.search.update(cx, |input, cx| input.set_text("", window, cx));
+                            }
+                        }
+                        cx.notify();
+                    })),
+            )
+        });
+        div()
+            .px_4()
+            .py_6()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap_3()
+            .child(div().text_size(px(13.0)).text_color(hex(MUTED)).child(line))
+            .child(div().flex().gap_2().children(buttons))
+            .into_any_element()
     }
 
     fn library_head(&self) -> AnyElement {
@@ -1351,13 +1534,27 @@ impl Shell {
                 _ => None,
             }
         };
-        let used = if users.is_empty() {
+        let used: AnyElement = if skill.level.is_none() {
+            // Only in the library: no bot has it until a level takes it.
+            let name = skill.name.clone();
+            probed(
+                format!("skill-take-{}", skill.name),
+                Button::new(("skill-take", ix), "Add to company")
+                    .variant(ButtonVariant::Outline)
+                    .size(crate::ui::button::ButtonSize::Xs)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.take_library_skill(&name, Level::Company, skills::Mode::Link, cx);
+                    })),
+            )
+        } else if users.is_empty() {
             div()
                 .text_size(px(12.5))
                 .text_color(hex(DIM))
                 .child("No bots yet")
+                .into_any_element()
         } else {
-            face_stack(&users)
+            face_stack(&users).into_any_element()
         };
         let version = version_text(skill);
         let version = if version.starts_with("edited") || version == "—" {
@@ -1370,7 +1567,7 @@ impl Shell {
                 .truncate()
                 .child(version)
         };
-        let globe = skill.level == Level::Globe;
+        let globe = skill.level != Some(Level::Company);
         let level = div()
             .flex()
             .items_center()
@@ -1383,12 +1580,14 @@ impl Shell {
                     .text_color(hex(if globe { MUTED } else { FG })),
             )
             .child(level_label(skill.level));
-        let level: AnyElement = if globe {
-            Tooltip::new(("skill-level-tip", ix), "Set on your globe. Every company gets it.")
-                .trigger(level)
-                .into_any_element()
-        } else {
-            level.into_any_element()
+        let tip = match skill.level {
+            Some(Level::Globe) => Some("Set on your globe. Every company gets it."),
+            None => Some("In your skills library. No bot has it until the company or the globe takes it."),
+            _ => None,
+        };
+        let level: AnyElement = match tip {
+            Some(tip) => Tooltip::new(("skill-level-tip", ix), tip).trigger(level).into_any_element(),
+            None => level.into_any_element(),
         };
         let name = skill.name.clone();
         probed_wide(
@@ -1608,11 +1807,6 @@ impl Shell {
     }
 }
 
-const LEVELS: [(Option<Level>, &str); 3] = [
-    (None, "All levels"),
-    (Some(Level::Company), "Company"),
-    (Some(Level::Globe), "Globe"),
-];
 
 const SOURCE_W: f32 = 232.0;
 const VERSION_W: f32 = 120.0;
@@ -1729,7 +1923,23 @@ impl Shell {
         let updating = self.skl.updating.contains(&skill.folder);
 
         let mut actions: Vec<AnyElement> = Vec::new();
-        if skill.level == Level::Company {
+        if skill.level.is_none() {
+            for (id, label, level) in [
+                ("skill-take-globe", "Add to globe", Level::Globe),
+                ("skill-take-company", "Add to company", Level::Company),
+            ] {
+                let name = skill.name.clone();
+                actions.push(probed(
+                    id,
+                    Button::new(id, label)
+                        .variant(if level == Level::Company { ButtonVariant::Default } else { ButtonVariant::Outline })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.take_library_skill(&name, level, skills::Mode::Link, cx)
+                        })),
+                ));
+            }
+        }
+        if skill.level == Some(Level::Company) {
             let name = skill.name.clone();
             actions.push(probed(
                 "skill-remove",
@@ -1777,7 +1987,8 @@ impl Shell {
                 .child(icon(REFRESH_CCW).size(px(13.0)).text_color(hex(FG)))
                 .flex_row_reverse()
                 .when(!self.skl.checking, |this| {
-                    this.on_click(cx.listener(|this, _, _, cx| this.check_skill_updates(cx)))
+                    let skill = skill.clone();
+                    this.on_click(cx.listener(move |this, _, _, cx| this.check_skills(vec![skill.clone()], cx)))
                 }),
             ));
         }
@@ -1802,11 +2013,11 @@ impl Shell {
                     .child(format!("{} skill", level_label(skill.level))),
             )
             .child(dot())
-            .child(div().child(format!(
-                "Used by {} of {}",
-                users.len(),
-                plural(workers.len(), "bot", "bots")
-            )));
+            .child(div().child(if skill.level.is_none() {
+                "No bot has it yet".to_string()
+            } else {
+                format!("Used by {} of {}", users.len(), plural(workers.len(), "bot", "bots"))
+            }));
         let header = div()
             .flex()
             .items_end()
@@ -1874,8 +2085,12 @@ impl Shell {
                 )
             })
             .collect();
-        let file_note = if skill.linked {
+        let file_note = if skill.level.is_none() {
+            "The skills library's copy. Adding it to a level links here, so an update reaches every bot that has it."
+        } else if skill.linked {
             "Bots get this folder through a link, so an update reaches all of them at once."
+        } else if skill.copied.is_some() {
+            "A copy of a library skill: updating installs it again and copies it over this one."
         } else {
             "The company's own copy: every bot reads it from this folder."
         };
@@ -2239,6 +2454,31 @@ impl Shell {
         workers: &[&FoxView],
         cx: &mut Context<Self>,
     ) -> Div {
+        if skill.level.is_none() {
+            let name = skill.name.clone();
+            return card()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .px(px(14.0))
+                .py_3()
+                .child(card_title("Bots with this skill", Some(format!("0 of {}", workers.len()))))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .line_height(px(19.0))
+                        .text_color(hex(MUTED))
+                        .child("It is in your skills library only. Add it to the company and every bot there gets it; add it to the globe and every company's bots do. It is linked, so updates reach them."),
+                )
+                .child(probed(
+                    "skill-copy-company",
+                    Button::new("skill-copy-company", "Copy to the company instead")
+                        .variant(ButtonVariant::Outline)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.take_library_skill(&name, Level::Company, skills::Mode::Copy, cx)
+                        })),
+                ));
+        }
         let have = users(company, skill).len();
         let card = card().flex().flex_col().overflow_hidden().child(
             card_title("Bots with this skill", Some(format!("{have} of {}", workers.len())))
@@ -2262,7 +2502,7 @@ impl Shell {
                 || fox
                     .skills
                     .iter()
-                    .any(|(name, level)| name == &skill.name && *level == skill.level);
+                    .any(|(name, level)| name == &skill.name && Some(*level) == skill.level);
             let line = if own {
                 "has its own copy".to_string()
             } else {
@@ -2273,8 +2513,8 @@ impl Shell {
                     None => role,
                 }
             };
-            let (id, name, level) = (fox.id.clone(), skill.name.clone(), skill.level);
-            let enabled = !own && skill.level != Level::Fox;
+            let (id, name, level) = (fox.id.clone(), skill.name.clone(), skill.level.unwrap_or(Level::Company));
+            let enabled = !own && skill.level != Some(Level::Fox);
             div()
                 .flex()
                 .items_center()
@@ -2330,7 +2570,7 @@ impl Shell {
                 company
                     .library
                     .iter()
-                    .find(|skill| &skill.name == name && skill.level == Level::Company)
+                    .find(|skill| &skill.name == name && skill.level == Some(Level::Company))
             })
         });
         let line = match skill {
@@ -2525,12 +2765,12 @@ impl Shell {
             company
                 .library
                 .iter()
-                .any(|skill| skill.level == Level::Company && &skill.name == name)
+                .any(|skill| skill.level == Some(Level::Company) && &skill.name == name)
         });
-        let saved = name
-            .as_ref()
-            .map(|name| short_path(&company.path.join("skills").join(name)))
-            .unwrap_or_else(|| short_path(&company.path.join("skills")));
+        let saved = match &name {
+            Some(name) => format!("{}'s skills › {name}", company.name),
+            None => format!("{}'s skills", company.name),
+        };
         let given: Vec<String> = workers
             .iter()
             .filter(|fox| form.give.contains(&fox.id))
@@ -3104,12 +3344,14 @@ mod tests {
             name: "youtube-upload".into(),
             description: Some("Uploads a finished cut".into()),
             version: None,
-            level: Level::Company,
+            level: Some(Level::Company),
             entry: PathBuf::new(),
             folder: PathBuf::new(),
             skill_md: PathBuf::new(),
             linked: false,
             source: Source::Local,
+            copied: None,
+            installed: None,
             commit: None,
             edited: None,
         };
@@ -3117,5 +3359,89 @@ mod tests {
         assert!(matches_query(&skill, " YouTube "));
         assert!(matches_query(&skill, "finished CUT"));
         assert!(!matches_query(&skill, "caption"));
+    }
+
+    fn skill(name: &str, level: Option<Level>, source: Source) -> LibrarySkill {
+        LibrarySkill {
+            name: name.into(),
+            description: None,
+            version: None,
+            level,
+            entry: PathBuf::new(),
+            folder: PathBuf::new(),
+            skill_md: PathBuf::new(),
+            linked: false,
+            source,
+            copied: None,
+            installed: None,
+            commit: None,
+            edited: None,
+        }
+    }
+
+    fn skills_sh() -> Source {
+        Source::SkillsSh {
+            source: "anthropics/skills".into(),
+            url: String::new(),
+            skill_path: String::new(),
+            commit: String::new(),
+            installed_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn source_counts_follow_the_level() {
+        let skills = [
+            skill("frontend-design", Some(Level::Company), skills_sh()),
+            skill("autoplan", Some(Level::Company), Source::Local),
+            skill("pdf", None, skills_sh()),
+            skill("docx", None, skills_sh()),
+            skill("notes", None, Source::Local),
+        ];
+        let skills: Vec<&LibrarySkill> = skills.iter().collect();
+        // All, skills.sh, GitHub, Local.
+        assert_eq!(source_counts(&skills, LevelFilter::All), [5, 3, 0, 2]);
+        assert_eq!(source_counts(&skills, LevelFilter::Company), [2, 1, 0, 1]);
+        assert_eq!(source_counts(&skills, LevelFilter::Globe), [0, 0, 0, 0]);
+        assert_eq!(source_counts(&skills, LevelFilter::Library), [3, 2, 0, 1]);
+        assert!(LevelFilter::Library.admits(None) && !LevelFilter::Globe.admits(None));
+    }
+
+    #[test]
+    fn says_what_is_empty_and_offers_a_way_out() {
+        use EmptyAction::*;
+        // The user's case: nothing on the globe, plenty in the library.
+        let (line, actions) =
+            empty_state("test_company", 152, 0, LevelFilter::Globe, SourceFilter::All, "", 130);
+        assert!(line.starts_with("Your globe has no skills yet."), "{line}");
+        assert_eq!(actions, [ShowLibrary, AddSkill]);
+        let (line, actions) =
+            empty_state("test_company", 152, 22, LevelFilter::Company, SourceFilter::Git, "", 130);
+        assert_eq!(line, "No GitHub skills in test_company.");
+        assert_eq!(actions, [ShowAllSources, AddSkill]);
+        let (line, actions) = empty_state("test_company", 152, 22, LevelFilter::All, SourceFilter::All, "pdf", 0);
+        assert_eq!(line, "No skill matches “pdf”.");
+        assert_eq!(actions, [ClearSearch]);
+        assert_eq!(empty_state("c", 0, 0, LevelFilter::All, SourceFilter::All, "", 0).1, [AddSkill]);
+        assert!(!line.contains('/'), "no paths in the copy");
+    }
+
+    #[test]
+    fn the_subtitle_counts_the_library() {
+        assert_eq!(
+            subtitle("test_company", 22, 0, 130),
+            "What your bots know how to do. 22 from test_company, 0 from your globe. 130 more are in your skills library that no bot has yet."
+        );
+        assert_eq!(subtitle("c", 1, 2, 0), "What your bots know how to do. 1 from c, 2 from your globe.");
+    }
+
+    #[test]
+    fn a_copy_shows_its_source_and_whether_it_changed() {
+        let mut copy = skill("frontend-design", Some(Level::Company), skills_sh());
+        copy.copied = Some(Copied::Same);
+        assert_eq!(source_detail(&copy), "anthropics/skills@frontend-design · copy");
+        copy.copied = Some(Copied::Differs);
+        assert_eq!(source_detail(&copy), "anthropics/skills@frontend-design · changed copy");
+        assert_eq!(source_detail(&skill("notes", None, Source::Local)), "your skills library");
     }
 }
