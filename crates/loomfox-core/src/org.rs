@@ -205,7 +205,10 @@ pub fn remove(company: &Company, id: &str, keep: bool, trash: Option<&Path>) -> 
     let target = into.join(crate::fox::unique_id(&base, &taken));
     std::fs::rename(&dir, &target).map_err(|error| format!("Could not move {} to {}: {error}", dir.display(), into.display()))?;
     removed.moved_to = target;
-    crate::approval::drop_access_requests(&company.path, id);
+    // It is gone either way: a request of its that stays open can be set aside by hand.
+    if let Err(error) = crate::approval::drop_access_requests(&company.path, id) {
+        eprintln!("loomfox: could not close its access requests: {error}");
+    }
     crate::activity::append(&company.path, &crate::activity::Event::new(crate::activity::verb::REMOVED).fox(Some(id)));
     Ok(removed)
 }

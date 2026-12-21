@@ -162,6 +162,7 @@ pub fn run(dir: &Path) -> io::Result<()> {
 /// Only for an explicit root: the `session-host` command passes its own; tests pass none.
 pub fn run_in(dir: &Path, root: Option<PathBuf>) -> io::Result<()> {
     prepare_dir(dir)?;
+    loomfox_core::record_lock::prepare();
     let paths = Paths::new(dir);
     let Some(_lock) = transport::try_lock(&paths.lock)? else { return Ok(()) };
     // No session runs yet: what a crashed host left of their skill plugins goes, before the

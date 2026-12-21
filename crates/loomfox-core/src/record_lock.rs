@@ -1,0 +1,234 @@
+//! One edit of a record (an approval) at a time, among the app, the session host and every
+//! `loomfox` command, those bots run too: whoever holds the record's lock reads it, changes it and
+//! writes it back, so no edit writes over another.
+//!
+//! The locks are a fixed set of files in Loomfox's state folder (`locks/`), never beside the
+//! records in the company folder. They are only ever opened to read, which is enough to lock them:
+//! a bot in a sandbox that can't write in that folder locks them too. The app and the session host
+//! make them ahead ([`prepare`]), and nothing here deletes or replaces one.
+//!
+//! Two records can share a lock file, so a thread holds one lock at most: what an edit sets off
+//! (mail, a hire, another record) comes after its lock is let go.
+//!
+//! A record you change in an editor isn't locked: an edit of Loomfox's at that very moment can
+//! still replace yours, or yours its.
+
+use std::cell::Cell;
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use crate::platform::{self, RealPath};
+
+/// How many lock files there are: enough that two busy companies rarely share one.
+const FILES: u8 = 64;
+/// How long an edit waits for another. One takes milliseconds, so past this its holder is stuck.
+const WAIT: Duration = Duration::from_secs(5);
+/// The same on the app's drawing thread ([`wait_briefly_on_this_thread`]).
+const BRIEF: Duration = Duration::from_millis(100);
+const RETRY: Duration = Duration::from_millis(10);
+
+thread_local! {
+    static WAIT_HERE: Cell<Duration> = const { Cell::new(WAIT) };
+    /// Whether this thread holds a lock.
+    static HELD: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Edits on this thread give up after a tenth of a second, enough for another's ordinary save: the
+/// app's window is drawn on it.
+pub fn wait_briefly_on_this_thread() {
+    WAIT_HERE.set(BRIEF);
+}
+
+/// The lock on one record, until dropped.
+#[derive(Debug)]
+#[must_use = "the record is locked only while this is held"]
+pub struct RecordLock {
+    file: File,
+}
+
+impl RecordLock {
+    /// Locks `record` (a file, or a folder of them edited as one), waiting for whoever holds it.
+    /// An error says why it couldn't, `what` it was about ("An approval"), and then nothing may be
+    /// written.
+    pub fn take(record: &Path, what: &str) -> Result<Self, String> {
+        // It could wait for itself, or two threads for each other: a mistake in the code.
+        debug_assert!(!HELD.get(), "this thread holds a record's lock already");
+        let busy = || format!("{what} is being changed elsewhere in Loomfox, so nothing was saved. Try again.");
+        if HELD.get() {
+            return Err(busy());
+        }
+        let path = lock_path(record)?;
+        let failed = |error: std::io::Error| format!("Nothing was saved: {}: {error}", path.display());
+        let deadline = Instant::now() + WAIT_HERE.get();
+        loop {
+            let file = open(&path).map_err(failed)?;
+            match file.try_lock() {
+                // Deleted or replaced before it was locked: a lock on nothing, so again.
+                Ok(()) if platform::still_at(&file, &path).map_err(failed)? => {
+                    HELD.set(true);
+                    return Ok(Self { file });
+                },
+                Ok(()) | Err(TryLockError::WouldBlock) => {},
+                Err(TryLockError::Error(error)) => return Err(failed(error)),
+            }
+            if Instant::now() >= deadline {
+                return Err(busy());
+            }
+            std::thread::sleep(RETRY);
+        }
+    }
+}
+
+impl Drop for RecordLock {
+    fn drop(&mut self) {
+        HELD.set(false);
+        // Said, not left to closing it: a program being started may hold a copy for a moment.
+        let _ = self.file.unlock();
+    }
+}
+
+/// Makes the lock files that aren't there yet, so a bot in a sandbox finds them. One that can't be
+/// made is said by the edit that needs it.
+pub fn prepare() {
+    if let Some(dir) = dir() {
+        for n in 0..FILES {
+            let _ = make(&file(&dir, n));
+        }
+    }
+}
+
+fn dir() -> Option<PathBuf> {
+    crate::git::state_file("locks")
+}
+
+fn file(dir: &Path, n: u8) -> PathBuf {
+    dir.join(format!("{n:02}.lock"))
+}
+
+fn make(path: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(path.parent().unwrap_or(path))?;
+    match OpenOptions::new().write(true).create_new(true).open(path) {
+        Err(error) if error.kind() != ErrorKind::AlreadyExists => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// Opens the lock file, to read only; made first if there is none.
+fn open(path: &Path) -> std::io::Result<File> {
+    match platform::open_any(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            make(path)?;
+            platform::open_any(path)
+        },
+        opened => opened,
+    }
+}
+
+/// The lock file for `record`, by the hash of its real path: its folder's, and its own name (the
+/// file itself is replaced at each edit).
+fn lock_path(record: &Path) -> Result<PathBuf, String> {
+    use sha2::Digest;
+    let folder = record.parent().and_then(|folder| folder.real_path().ok()).ok_or_else(|| format!("{}: its folder is gone.", record.display()))?;
+    let key = folder.join(record.file_name().unwrap_or_default());
+    let hash = sha2::Sha256::digest(key.to_string_lossy().as_bytes());
+    let dir = dir().ok_or("No folder for Loomfox's own settings: set HOME.")?;
+    Ok(file(&dir, hash[0] % FILES))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_record_has_one_lock_however_it_is_reached() {
+        let dir = tempfile::tempdir().unwrap();
+        // Names enough that sharing a file by chance can't pass for the same path.
+        for n in 0..12 {
+            let folder = dir.path().join(format!("Co{n}"));
+            std::fs::create_dir(&folder).unwrap();
+            let path = lock_path(&folder.join("approvals")).unwrap();
+            assert_eq!(path, lock_path(&folder.join(format!("../Co{n}/approvals"))).unwrap());
+            // Where names differ only by case (macOS, Windows), a path typed in another case too.
+            if dir.path().join(format!("co{n}")).exists() {
+                assert_eq!(path, lock_path(&dir.path().join(format!("co{n}/approvals"))).unwrap());
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&folder, dir.path().join(format!("link{n}"))).unwrap();
+                assert_eq!(path, lock_path(&dir.path().join(format!("link{n}/approvals"))).unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn a_lock_held_too_long_is_an_error_and_one_let_go_is_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("1-a.md");
+        let held = open(&lock_path(&record).unwrap()).unwrap();
+        held.lock().unwrap();
+        wait_briefly_on_this_thread();
+        let started = Instant::now();
+        let refused = RecordLock::take(&record, "An approval").unwrap_err();
+        assert_eq!(refused, "An approval is being changed elsewhere in Loomfox, so nothing was saved. Try again.");
+        assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+        drop(held);
+        drop(RecordLock::take(&record, "An approval").unwrap());
+        drop(RecordLock::take(&record, "An approval").unwrap());
+    }
+
+    #[test]
+    #[should_panic(expected = "holds a record's lock already")]
+    fn an_edit_inside_another_is_a_mistake() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("1-a.md");
+        let _held = RecordLock::take(&record, "An approval").unwrap();
+        let _ = RecordLock::take(&dir.path().join("2-b.md"), "An approval");
+    }
+
+    /// On every system: a file opened only to read is locked for one at a time, and one put in its
+    /// place is locked instead.
+    #[test]
+    fn a_file_opened_to_read_is_enough_to_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        prepare();
+        let path = lock_path(&dir.path().join("1-a.md")).unwrap();
+        let held = platform::open_any(&path).unwrap();
+        held.lock().unwrap();
+        assert!(matches!(platform::open_any(&path).unwrap().try_lock(), Err(TryLockError::WouldBlock)));
+        held.unlock().unwrap();
+        platform::open_any(&path).unwrap().try_lock().unwrap();
+        assert!(platform::still_at(&held, &path).unwrap());
+        std::fs::rename(&path, path.with_extension("old")).unwrap();
+        assert!(!platform::still_at(&held, &path).unwrap());
+        drop(RecordLock::take(&dir.path().join("1-a.md"), "An approval").unwrap());
+    }
+
+    /// As in a bot's sandbox: nothing can be made in the state folder, or written there.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cant_be_written_locks_with_the_files_there_and_refuses_without() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("1-a.md");
+        prepare();
+        let path = lock_path(&record).unwrap();
+        let folder = path.parent().unwrap().to_path_buf();
+        let allow = |path: &Path, mode| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        allow(&path, 0o400);
+        allow(&folder, 0o500);
+        let taken = RecordLock::take(&record, "An approval");
+        assert!(taken.is_ok() && open(&path).unwrap().try_lock().is_err());
+        drop(taken);
+        allow(&folder, 0o700);
+        std::fs::remove_file(&path).unwrap();
+        allow(&folder, 0o500);
+        let refused = RecordLock::take(&record, "An approval");
+        allow(&folder, 0o700);
+        // Root is refused nothing.
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(refused.is_err_and(|why| why.starts_with("Nothing was saved")));
+        }
+    }
+}

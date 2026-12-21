@@ -362,7 +362,7 @@ fn decide(here: &Here, key: &str, status: Status, note: Option<String>, level: L
     if status == Status::Approved
         && let Some(held) = &item.mail
     {
-        let n = loomfox_core::orchestrate::send_held(&here.company, held, &crate::agent::live_session_files())?;
+        let n = approval::noting_failure(&decided, loomfox_core::orchestrate::send_held(&here.company, held, &crate::agent::live_session_files()))?;
         if let Some(dir) = loomfox_host::dir() {
             loomfox_host::wake::deliver_all(&dir, &here.company.path, false);
         }
@@ -371,7 +371,7 @@ fn decide(here: &Here, key: &str, status: Status, note: Option<String>, level: L
     // What follows it, as from the app: an approved step becomes its assignee's task and they
     // start; the one who asked is told (and woken) when there is something to tell.
     let live = crate::agent::live_session_files();
-    let follow = loomfox_core::decided::follow_up(&here.company, &decided, &live)?;
+    let follow = approval::noting_failure(&decided, loomfox_core::decided::follow_up(&here.company, &decided, &live))?;
     let dir = loomfox_host::dir();
     let claude_json = loomfox_core::folder_trust::user_claude_json().unwrap_or_default();
     let host = || dir.as_deref().ok_or_else(|| "Loomfox's host folder can't be found".to_string()).and_then(loomfox_host::summon::host_in);

@@ -469,7 +469,7 @@ pub fn launch_agent(
             let claude_json = loomfox_core::folder_trust::user_claude_json().unwrap_or_default();
             match loomfox_host::summon::project_trust(&claude_json, &here.company, &project, &folder, &found.id, &spec) {
                 Ok(args) => {
-                    loomfox_core::approval::project_allowed(&here.company.path, &found.id, &project.id);
+                    loomfox_host::summon::closed(loomfox_core::approval::project_allowed(&here.company.path, &found.id, &project.id));
                     args
                 },
                 Err(loomfox_host::summon::Why::NeedsOk) => {

@@ -198,6 +198,8 @@ fn follow_up_line(item: &Approval, task: Option<&str>, name: &dyn Fn(&str) -> St
             }
             line
         },
+        // What should have followed failed before anyone was told.
+        _ if item.told.is_none() && item.not_started.is_some() => String::new(),
         _ => {
             let told = item.told.as_deref().map(name)?;
             let noted = item.decision_note.is_some();
@@ -214,7 +216,7 @@ fn follow_up_line(item: &Approval, task: Option<&str>, name: &dyn Fn(&str) -> St
     if let Some(why) = &item.not_started {
         line.push_str(&t!("appr.nothing_started", why = why));
     }
-    Some(line)
+    Some(line.trim_start().to_string())
 }
 
 /// What the page's heading reads: the title, without "Start: " on a step that starts a task
@@ -1335,6 +1337,11 @@ impl Shell {
             )
         });
         let snoozed = item.snoozed_until.as_deref().and_then(loomfox_core::time::parse_rfc3339).filter(|_| item.status == Status::Snoozed);
+        // Your last answer couldn't be carried out, so it waits again.
+        let failed = item.not_started.as_ref().map(|why| {
+            let line = t!("appr.not_carried_out", why = why.trim_end_matches('.')).into_owned();
+            probed_wide("approval-not-carried-out", div().text_size(px(13.0)).child(line))
+        });
         let buttons = if asking {
             div()
                 .flex()
@@ -1555,6 +1562,7 @@ impl Shell {
             .children(snoozed.map(|until| {
                 div().text_size(px(12.5)).text_color(theme.muted_foreground).child(t!("appr.snoozed_until", at = clock(until, now)))
             }))
+            .children(failed)
             .children(note_box)
             .children(self.folder_scope(company, item, who, theme, cx))
             .child(buttons)
@@ -1664,7 +1672,7 @@ impl Shell {
                     text.push_str(&t!("appr.has_connector", name = name, id = ask.id, access = ask.access));
                 }
             },
-            (Status::Approved, _) if item.mail.is_some() => text.push_str(&t!("appr.message_out")),
+            (Status::Approved, _) if item.mail.is_some() && item.not_started.is_none() => text.push_str(&t!("appr.message_out")),
             _ => {},
         }
         let task = linked_task(company, item);
@@ -2451,6 +2459,8 @@ mod tests {
         let name = |id: &str| format!("{}{}", id[..1].to_uppercase(), &id[1..]);
         let approved = Approval { assignee: Some("theo".into()), ..item(5, Status::Approved) };
         assert_eq!(follow_up_line(&approved, None, &name), None, "nothing followed yet");
+        let failed = Approval { not_started: Some("the disk is full".into()), ..approved.clone() };
+        assert_eq!(follow_up_line(&failed, None, &name).unwrap(), "Nothing started: the disk is full.");
         let made = Approval { task: Some("CON-5".into()), ..approved.clone() };
         assert_eq!(follow_up_line(&made, Some("CON-5"), &name).unwrap(), "Reed made CON-5 and gave it to Theo. Theo started on it.");
         let paused = Approval { not_started: Some("Theo is paused".into()), ..made };
