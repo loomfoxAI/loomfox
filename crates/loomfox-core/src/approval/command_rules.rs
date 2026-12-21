@@ -152,24 +152,40 @@ pub fn rules(company: &Path) -> Vec<CommandRule> {
 }
 
 /// Lets `fox` in `company` run exactly `command` in folder `cwd` from now on. Refused unless it
-/// can have a rule.
-pub fn add_rule(company: &Path, fox: &str, cwd: &str, command: &str) -> Result<(), String> {
+/// can have a rule. Whether it is new: there was no such rule yet.
+pub fn add_rule(company: &Path, fox: &str, cwd: &str, command: &str) -> Result<bool, String> {
+    let (company, cwd, command) = rule_of(company, fox, cwd, command)?;
+    let mut all = read_all();
+    if all.iter().any(|rule| rule.company == company && rule.fox == fox && rule.cwd == cwd && rule.command == command) {
+        return Ok(false);
+    }
+    all.push(CommandRule { company, fox: fox.to_string(), cwd, command, added: crate::time::now() });
+    write_all(&all)?;
+    Ok(true)
+}
+
+/// Takes back the rule [`add_rule`] made from the same words.
+pub(super) fn take_back(company: &Path, fox: &str, cwd: &str, command: &str) -> Result<bool, String> {
+    let (company, cwd, command) = rule_of(company, fox, cwd, command)?;
+    remove_exact(&company, fox, &cwd, &command)
+}
+
+/// The company, folder and command a rule holds for these words.
+fn rule_of(company: &Path, fox: &str, cwd: &str, command: &str) -> Result<(String, String, String), String> {
     let Some(command) = simple_command(command) else { return Err("Always allow is only for one plain read-only command.".into()) };
     if fox.is_empty() {
         return Err("Always allow needs the bot.".into());
     }
     let Some(cwd) = canonical_cwd(cwd) else { return Err("Always allow needs the folder the command runs in.".into()) };
-    let company = canonical(company);
-    let mut all = read_all();
-    if !all.iter().any(|rule| rule.company == company && rule.fox == fox && rule.cwd == cwd && rule.command == command) {
-        all.push(CommandRule { company, fox: fox.to_string(), cwd, command: command.to_string(), added: crate::time::now() });
-    }
-    write_all(&all)
+    Ok((canonical(company), cwd, command.to_string()))
 }
 
 /// Takes back `fox`'s rule for `command` in `cwd`: it asks again next time. Whether there was one.
 pub fn remove_rule(company: &Path, fox: &str, cwd: &str, command: &str) -> Result<bool, String> {
-    let company = canonical(company);
+    remove_exact(&canonical(company), fox, cwd, command)
+}
+
+fn remove_exact(company: &str, fox: &str, cwd: &str, command: &str) -> Result<bool, String> {
     let mut all = read_all();
     let before = all.len();
     all.retain(|rule| !(rule.company == company && rule.fox == fox && rule.cwd == cwd && rule.command == command));

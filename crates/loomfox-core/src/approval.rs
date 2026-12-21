@@ -1301,9 +1301,10 @@ fn apply_copy(meta: &mut Meta, group: &AccessRequest, names: &[String], channel:
 /// asked for the whole folder), become one: the oldest keeps every waiting bot, the others are
 /// closed with "Merged into n". Safe to run again; reading the list never calls it.
 pub fn merge_folder_asks(company: &Path) {
-    // Being changed right now: next time.
+    // Being changed right now: next time. Tried once, so it never holds up the window, nor uses
+    // a click's wait.
     if dir(company).is_dir()
-        && let Ok(_lock) = lock(&dir(company))
+        && let Some(_lock) = RecordLock::try_take(&dir(company))
     {
         merge_locked(company);
     }

@@ -272,7 +272,9 @@ Reads the `~/loomfox` folder described in `~/loomfox/README.md`:
     can't get the lock in 5 seconds (a tenth of one on the app's drawing thread) writes nothing and
     says so. The locks are a fixed set of files in Loomfox's state folder (`locks/`), made by the
     app and the host and opened only to read, so a sandboxed bot can lock them. Two records can
-    share one, so no thread takes a second (debug builds stop on it). An approval's file changed by
+    share one, so no thread takes a second (debug builds stop on it). Tidying at launch
+    (`merge_folder_asks`) tries once (`RecordLock::try_take`): it never waits, nor counts towards
+    a click's tenth of a second. An approval's file changed by
     hand in an editor isn't locked: a change of Loomfox's at that moment can replace yours.
   - An answer is carried out in steps (`approval/outcome.rs`). Under the lock it is saved with an
     `[outcome]` of `state = "doing"`, the pid and the start time of the process carrying it out
@@ -298,6 +300,10 @@ Reads the `~/loomfox` folder described in `~/loomfox/README.md`:
     - A command request's answer is saved as being told; once its hook has the answer it is
       cleared (`command::heard`). Cut short before that, it times out as declined (with a try
       kept), as the bot was never told yes. Command and folder requests can't be tried again.
+      If the answer can't be written for the hook, the request waits again, and an Always
+      allow rule that answer made is taken back (one there before stays). If it can't wait
+      again either, it stays allowed with `state = "failed"`, and the hook's wait, once over,
+      settles it as declined.
     - A Loomfox from before this reads `not_started` and not `[outcome]`: while an answer isn't
       done, `not_started` says "Loomfox can't tell whether this was carried out. Check before you
       do it again." (hidden by this version). If that Loomfox saves the file, `[outcome]` and

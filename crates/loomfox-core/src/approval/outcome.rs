@@ -426,3 +426,29 @@ pub(super) fn told(meta: &mut Meta) {
 pub(super) fn not_told(meta: &mut Meta, before: &Approval, why: &str) {
     put_back(meta, before, why);
 }
+
+/// The bot couldn't be told, and the request couldn't wait for you again: it stays answered, cut
+/// short for `why`.
+pub(super) fn not_told_and_stuck(meta: &mut Meta, why: &str) {
+    stopped(meta, why);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The point a test makes fail on this thread ([`fault`]).
+    pub(super) static FAULT: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Fails at `point` when a test on this thread says so; never outside the tests.
+#[cfg(test)]
+pub(super) fn fault(point: &str) -> Result<(), String> {
+    match FAULT.with_borrow(|points| points.contains(&point)) {
+        true => Err(format!("Stopped at {point} for the test.")),
+        false => Ok(()),
+    }
+}
+
+#[cfg(not(test))]
+pub(super) fn fault(_point: &str) -> Result<(), String> {
+    Ok(())
+}
