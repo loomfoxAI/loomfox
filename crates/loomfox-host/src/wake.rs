@@ -71,7 +71,7 @@ pub fn shows_choice(screen: &str) -> bool {
     // Claude Code marks the picked option with ❯, Codex with ›.
     let picked = bottom.iter().any(|line| line.starts_with(['❯', '›', '>']) && numbered(line));
     let options = bottom.iter().filter(|line| numbered(line)).count() >= 2;
-    let confirm = bottom.iter().any(|line| line.contains("Enter to confirm"));
+    let confirm = bottom.iter().any(|line| line.to_ascii_lowercase().contains("enter to confirm"));
     let asks = bottom.iter().any(|line| line.contains("Do you want"));
     (picked && options) || confirm || (asks && options)
 }
@@ -629,7 +629,7 @@ mod tests {
     /// A dialog on screen: the mail waits and the session is Needs you; back at the prompt, it goes in.
     #[test]
     fn mail_waits_while_a_dialog_is_on_screen() {
-        mail_after_a_dialog(None);
+        mail_after_a_dialog(&["3\r"], Delivery::Typed(1));
     }
 
     #[cfg(unix)]
@@ -637,12 +637,16 @@ mod tests {
     /// typed onto it.
     #[test]
     fn a_draft_started_after_a_dialog_is_never_typed_over() {
-        mail_after_a_dialog(Some("my draft"));
+        let held = || Delivery::Waiting(1, "someone has started a message".into());
+        mail_after_a_dialog(&["3\r", "h", "e", "y"], held());
+        // All at once: it can't be told apart, so the mail waits.
+        mail_after_a_dialog(&["3\rhey"], held());
     }
 
-    /// Mail comes while a dialog is on screen. You answer it, and may start a `draft`.
+    /// Mail comes while a dialog is on screen: a menu above the prompt, as Claude Code 2.1 draws
+    /// one. You type `keys` (the first answers it), and the mail is then as `wanted`.
     #[cfg(unix)]
-    fn mail_after_a_dialog(draft: Option<&str>) {
+    fn mail_after_a_dialog(keys: &[&str], wanted: Delivery) {
         use loomfox_agents::session::{SessionEvent, append};
         use loomfox_core::dispatch::{Run, save};
         use loomfox_core::mail::{Kind, Mailbox, NewMail, post, waiting};
@@ -694,7 +698,7 @@ mod tests {
         let app = Host::connect(&host_dir).unwrap();
         // A stand-in agent: a command at its prompt opens a dialog; any line answers that and clears
         // the screen.
-        let script = "read open; printf '  Pick one?\\n  \\342\\235\\257 1. Add to them\\n    2. Start fresh\\n\\n  Enter to confirm\\n'; \
+        let script = "read open; printf ' Teach auto mode about your environment?\\n \\342\\235\\257 1. Yes\\n   2. Not now\\n enter to confirm \\302\\267 esc to cancel\\n----\\n\\342\\235\\257 \\n----\\n'; \
                       read answer; printf '\\033[2J\\033[H> '; while read line; do echo \"seen: $line\"; done";
         let spec = SpawnSpec { program: "/bin/sh".into(), args: vec!["-c".into(), script.into()], cwd: std::env::temp_dir(), ..Default::default() };
         let (terminal, _) = app.spawn(&spec, GridSize::default(), json!({ "session": file })).unwrap();
@@ -725,23 +729,17 @@ mod tests {
         assert_eq!(deliver(&host_dir, &file, false), Delivery::Waiting(1, "The agent is asking something".into()));
         assert_eq!(session::read(&file).unwrap().len(), records.len());
         // Someone answers it; once the keys are quiet the mail goes in.
-        terminal.write(b"3\r".to_vec());
-        std::thread::sleep(Duration::from_millis(300));
-        let typed_at = || app.list().unwrap()[0].last_input_ms;
-        assert_eq!(typed_at(), Some(0), "the answer is no draft");
-        if let Some(draft) = draft {
-            for key in draft.bytes() {
-                terminal.write(vec![key]);
-            }
+        for key in keys {
+            terminal.write(key.as_bytes().to_vec());
         }
-        std::thread::sleep(QUIET_FOR + Duration::from_millis(1_100));
-        if draft.is_some() {
-            assert_eq!(deliver(&host_dir, &file, false), Delivery::Waiting(1, "someone has started a message".into()));
+        std::thread::sleep(QUIET_FOR + Duration::from_millis(1_400));
+        assert_eq!(deliver(&host_dir, &file, false), wanted, "{keys:?}");
+        if wanted != Delivery::Typed(1) {
+            std::thread::sleep(Duration::from_millis(300));
             assert!(!terminal.snapshot().text().contains("report-from-noa"));
             terminal.kill();
             return;
         }
-        assert_eq!(deliver(&host_dir, &file, false), Delivery::Typed(1));
         let deadline = Instant::now() + Duration::from_secs(10);
         while !terminal.snapshot().text().contains("report-from-noa") {
             assert!(Instant::now() < deadline, "the mail never reached the program");
