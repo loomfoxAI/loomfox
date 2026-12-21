@@ -421,6 +421,7 @@ fn approval_row(company: &CompanyView, item: &Approval, parts: NeedParts, now: u
             t!("needs.whose_approval", who = who).into_owned(),
             task.map(|task| task.title.clone()).unwrap_or_else(|| item.summary.clone()),
             match (&assignee, &item.hire, &item.mail) {
+                _ if item.can_retry() => t!("needs.head_unfinished", who = who).into_owned(),
                 (Some(name), _, _) if loomfox_core::decided::starts_task(item) => t!("needs.run_held", who = name).into_owned(),
                 (_, Some(hire), _) => t!("needs.cant_join", name = hire.name).into_owned(),
                 (_, _, Some(_)) => t!("needs.message_held").into_owned(),
@@ -985,8 +986,10 @@ impl Shell {
                 }
             },
             NyKey::Changes => {
+                // Not on an answer that stopped short: it has only Open (no second button).
                 if let (ItemId::Approval(n), Some(kind)) = (&row.id, row.approval)
                     && !matches!(kind, Kind::Browser | Kind::Access | Kind::Simulator)
+                    && row.secondary.is_some()
                 {
                     self.go(Page::Approval(*n), cx);
                     self.open_detail_changes(window, cx);
@@ -1646,9 +1649,11 @@ impl Shell {
             }
         }
         column = column.children(held).children(behind);
+        // Your answer stopped short: its page has Try again; nothing more to answer here.
+        let unfinished = item.is_some_and(Approval::can_retry);
         // Approval: the note, then its buttons; the rest of the answer is below.
         let note = match (&row.id, item) {
-            (ItemId::Approval(n), Some(item)) if item.kind != Kind::Access => {
+            (ItemId::Approval(n), Some(item)) if item.kind != Kind::Access && !unfinished => {
                 self.co.nyd.note.as_ref().filter(|(at, _)| at == n).map(|(_, input)| {
                     probed_wide("ny-note", div().w_full().px(px(14.0)).py(px(8.0)).rounded(px(10.0)).border_1().border_color(theme.border).child(input.clone()))
                 })
@@ -1667,7 +1672,7 @@ impl Shell {
                 "ny-pv-primary",
                 Button::new("ny-pv-primary", label)
                     .size(ButtonSize::Lg)
-                    .leading(icon(CHECK).size(px(14.0)).text_color(brand::ink()))
+                    .when(!unfinished, |this| this.leading(icon(CHECK).size(px(14.0)).text_color(brand::ink())))
                     .trailing(Kbd::new("⌘↵"))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if row_c.inline.is_some() {
@@ -1679,7 +1684,7 @@ impl Shell {
             )
         };
         let changes = match (&row.id, row.approval) {
-            (ItemId::Approval(n), Some(kind)) if !matches!(kind, Kind::Browser | Kind::Access | Kind::Simulator) => {
+            (ItemId::Approval(n), Some(kind)) if !matches!(kind, Kind::Browser | Kind::Access | Kind::Simulator) && !unfinished => {
                 let n = *n;
                 Some(probed(
                     "ny-pv-changes",

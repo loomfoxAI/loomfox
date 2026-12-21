@@ -225,7 +225,7 @@ fn approval_tries(item: &Approval, now: u64, theme: &Theme) -> Option<AnyElement
     }
     let lines = item.tries.iter().map(|each| {
         let at = loomfox_core::time::parse_rfc3339(&each.at).map(|at| clock(at, now)).unwrap_or_default();
-        div().text_size(px(13.0)).text_color(theme.muted_foreground).child(t!("appr.tried_before", at = at, why = plain_reason(&each.reason)).into_owned())
+        div().text_size(px(13.0)).text_color(theme.muted_foreground).child(t!("appr.tried_before", at = at, why = sentence(&plain_reason(&each.reason))).into_owned())
     });
     Some(probed_wide("approval-tries", div().flex().flex_col().gap(px(4.0)).children(lines)).into_any_element())
 }
@@ -236,7 +236,7 @@ pub(in crate::shell) fn carried_line(item: &Approval) -> Option<String> {
     let mut line = match item.carried() {
         Carried::Done => return None,
         Carried::Doing => t!("appr.carrying").into_owned(),
-        Carried::Failed => t!("appr.not_through", why = plain_reason(item.outcome.as_ref().map_or("", |outcome| &outcome.reason))).into_owned(),
+        Carried::Failed => t!("appr.not_through", why = sentence(&plain_reason(item.outcome.as_ref().map_or("", |outcome| &outcome.reason)))).into_owned(),
         Carried::Unknown => t!("appr.unknown").into_owned(),
         Carried::CantCheck => t!("appr.cant_check").into_owned(),
     };
@@ -245,6 +245,12 @@ pub(in crate::shell) fn carried_line(item: &Approval) -> Option<String> {
         line.push_str(&t!("appr.sent_of", sent = sent, all = all));
     }
     Some(line)
+}
+
+/// `text` ending as a sentence does, so another can follow it.
+fn sentence(text: &str) -> String {
+    let text = text.trim();
+    if text.is_empty() || text.ends_with(['.', '!', '?', '。']) { text.to_string() } else { format!("{text}.") }
 }
 
 /// Why something didn't go through, as the page says it: a file named by its name, never its
@@ -332,7 +338,7 @@ pub(in crate::shell) fn access_heading(item: &Approval, who: &str) -> Option<Str
 /// What ‹ › and J / K step through: the approvals waiting on you, oldest first as Needs you
 /// lists them, with the one shown kept in its place even once decided.
 pub(in crate::shell) fn step_order(approvals: &[Approval], current: u32, now: u64) -> Vec<u32> {
-    let mut order: Vec<u32> = approvals.iter().filter(|item| item.waiting(now) || item.n == current).map(|item| item.n).collect();
+    let mut order: Vec<u32> = approvals.iter().filter(|item| item.needs_you(now) || item.n == current).map(|item| item.n).collect();
     order.sort_unstable();
     order.dedup();
     order
@@ -1745,6 +1751,8 @@ impl Shell {
             "approval-outcome",
             div()
                 .flex()
+                // A narrow page puts the buttons under the words.
+                .flex_wrap()
                 .items_center()
                 .gap(px(12.0))
                 .px(px(16.0))
@@ -1761,7 +1769,7 @@ impl Shell {
                 .child(
                     div()
                         .flex_1()
-                        .min_w_0()
+                        .min_w(px(180.0))
                         .flex()
                         .flex_col()
                         .gap(px(4.0))
@@ -2551,7 +2559,7 @@ mod tests {
         assert_eq!(plain_reason("Theo is paused."), "Theo is paused.");
         let failed = Outcome { state: State::Failed, reason: "/Users/me/co/mail/worker-c: Not a directory".into(), to: vec!["a".into(), "b".into(), "c".into()], sent: vec!["a".into(), "b".into()], ..Outcome::default() };
         let item = Approval { outcome: Some(failed.clone()), ..item(9, Status::Approved) };
-        assert_eq!(carried_line(&item).unwrap(), "It didn’t go through: worker-c: Not a directory The message went to 2 of 3.");
+        assert_eq!(carried_line(&item).unwrap(), "It didn’t go through: worker-c: Not a directory. The message went to 2 of 3.");
         // Begun by a Loomfox that is gone.
         let gone = Outcome { state: State::Doing, pid: 0x7fff_fff0, born: Some("long ago".into()), ..failed };
         let item = Approval { outcome: Some(gone), ..item };
