@@ -144,9 +144,10 @@ Every file is checked the way OpenSSH checks a private key, and refused when it 
 - the folder is a real folder of yours. It is made 0700, or on Windows given an access list
   that names only you;
 - each file is a plain file (never a link) that you own and nobody else can read. On Unix
-  that means no group or other permissions. On Windows the access list may allow only you,
-  SYSTEM and Administrators, as OpenSSH for Windows requires. New files are written to a
-  scratch name with `O_NOFOLLOW` (on Unix) and renamed into place.
+  that means no group or other permissions. On Windows the owner and every entry in the access
+  list must be you, SYSTEM or Administrators, as OpenSSH for Windows requires. Files are
+  opened with `O_NOFOLLOW` (on Unix), and new ones are written to a scratch name and renamed
+  into place.
 
 A key or list that fails the checks, or doesn't parse, turns pairing off. It is never read as
 "no phones". Settings › Phones then offers Remove all phones. Deleting a phone's line from

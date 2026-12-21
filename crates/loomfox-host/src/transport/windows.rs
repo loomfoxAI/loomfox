@@ -83,8 +83,11 @@ pub fn only_this_user(path: &Path) -> io::Result<bool> {
         return Err(io::Error::from_raw_os_error(error as i32));
     }
     let checked = (|| {
+        // The owner may be you, SYSTEM or Administrators, as OpenSSH for Windows allows: a
+        // file made by an elevated process is owned by Administrators.
         // SAFETY: `owner` is a valid SID inside `descriptor` (checked non-null).
-        if owner.is_null() || unsafe { sid_string(owner) }.as_deref() != Some(user.as_str()) {
+        let owner = if owner.is_null() { None } else { unsafe { sid_string(owner) } };
+        if !owner.as_deref().is_some_and(|owner| owner == user || ALSO_ADMITTED.contains(&owner)) {
             return false;
         }
         // A missing access list lets everyone in.

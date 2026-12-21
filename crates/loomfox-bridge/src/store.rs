@@ -504,7 +504,8 @@ fn read_private(file: &Path) -> Result<Option<String>, String> {
     if !loomfox_host::private_files::only_this_user(file).unwrap_or(false) {
         return Err(format!("{} can be read by others: Loomfox won't use it.", file.display()));
     }
-    std::fs::read_to_string(file).map(Some).map_err(|error| format!("{}: {error}", file.display()))
+    // Opened without following a link, so one swapped in after the checks isn't read.
+    platform::read_no_follow(file).map(Some).map_err(|error| format!("{}: {error}", file.display()))
 }
 
 /// Writes `text` to `file` atomically, readable by you alone, in a folder only you can open.
@@ -556,6 +557,20 @@ mod platform {
             return Err(std::io::Error::other("isn't a plain file"));
         }
         Ok(opened)
+    }
+
+    pub fn read_no_follow(file: &Path) -> std::io::Result<String> {
+        use std::io::Read;
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        no_follow(&mut options);
+        let mut opened = options.open(file)?;
+        if !opened.metadata()?.file_type().is_file() {
+            return Err(std::io::Error::other("isn't a plain file"));
+        }
+        let mut text = String::new();
+        opened.read_to_string(&mut text)?;
+        Ok(text)
     }
 
     pub fn write_new_private(file: &Path, bytes: &[u8]) -> std::io::Result<()> {

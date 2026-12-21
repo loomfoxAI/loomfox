@@ -29,7 +29,8 @@ pub fn prepare_dir(dir: &Path) -> io::Result<()> {
 
 /// Whether `path` (a file or folder, not a link) is this user's alone, the way OpenSSH checks a
 /// private key: on Unix owned by this user with no group or other permissions; on Windows owned
-/// by this user, with an access list that allows only this user, SYSTEM and Administrators.
+/// by this user (or SYSTEM or Administrators), with an access list that allows only this user,
+/// SYSTEM and Administrators.
 pub fn only_this_user(path: &Path) -> io::Result<bool> {
     sys::only_this_user(path)
 }
