@@ -20,3 +20,8 @@ gpui-mobile = { git = "https://github.com/itsbalamurali/gpui-mobile", rev = "fc9
 android-activity = { version = "0.6.1", features = ["native-activity"] }
 android_logger = "0.15"
 log = "0.4"
+
+# wgpu names its Vulkan objects in debug builds, and the Android emulator's driver crashes on that
+# call (vkSetDebugUtilsObjectNameEXT). This crate decides it from debug assertions.
+[profile.dev.package.wgpu-types]
+debug-assertions = false
