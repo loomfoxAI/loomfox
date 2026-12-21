@@ -291,6 +291,12 @@ pub(in crate::shell) struct ChannelUi {
     /// between steps. Whether it was posted in the thread, and the line.
     pub heads_up: Option<(bool, String)>,
     pub new: Option<NewChannelForm>,
+    /// Make a channel for the task whose page is open.
+    pub task_new: Option<crate::shell::organisms::task_channel::TaskChannelForm>,
+    /// The archived channel whose Delete waits for your confirm, by name.
+    pub delete_ask: Option<String>,
+    /// The archived channel opened (read-only) on the Archived page, by name.
+    pub archived_open: Option<String>,
     /// What is open at the right: the channel's details, its tasks or its files.
     pub panel: Option<ChannelPanel>,
     /// The @ picker's highlighted row (↑↓ move it).
@@ -357,6 +363,9 @@ impl ChannelUi {
             notice: None,
             heads_up: None,
             new: None,
+            task_new: None,
+            delete_ask: None,
+            archived_open: None,
             panel: None,
             pick: 0,
             invite_menu: false,
@@ -1712,6 +1721,7 @@ impl Shell {
             members: form.members.iter().cloned().collect(),
             unmentioned: form.unmentioned,
             task_updates: form.task_updates,
+            task: None,
         };
         match channel::create(&path, &new) {
             Ok(made) => {
@@ -1899,58 +1909,6 @@ impl Shell {
                     this.open_hire(None, window, cx);
                 })),
         );
-        let lead = company.lead(form.project.as_deref());
-        let radio = |id: &'static str, on: bool, face: Option<AnyElement>, text: String, choice: Unmentioned, cx: &mut Context<Self>| {
-            probed(
-                id,
-                div()
-                    .id(id)
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .text_sm()
-                    .cursor_pointer()
-                    .child(
-                        div()
-                            .flex_none()
-                            .size(px(14.0))
-                            .rounded_full()
-                            .border_1()
-                            .border_color(if on { brand::fox_orange() } else { theme.border })
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .when(on, |this| this.child(div().size(px(6.0)).rounded_full().bg(brand::fox_orange()))),
-                    )
-                    .children(face)
-                    .child(text)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(form) = &mut this.ch.new {
-                            form.unmentioned = choice;
-                        }
-                        cx.notify();
-                    })),
-            )
-        };
-        let mut unmentioned = div()
-            .flex()
-            .flex_col()
-            .gap_1p5()
-            .child(label(t!("ch.when_unmentioned").to_string()))
-            .child(radio("nch-everyone", form.unmentioned == Unmentioned::Everyone, None, t!("ch.u_everyone").to_string(), Unmentioned::Everyone, cx));
-        // The lead is picked when you post (see `channel::pick_lead`), so this choice is there
-        // before anyone is hired.
-        unmentioned = unmentioned.child(radio(
-            "nch-lead",
-            form.unmentioned == Unmentioned::Lead,
-            lead.map(|lead| crate::shell::molecules::foxes::fox_avatar(&lead.name, lead.portrait.as_ref(), 16.0)),
-            match lead {
-                Some(lead) => t!("ch.u_lead", name = lead.name).into_owned(),
-                None => t!("ch.u_lead_none").to_string(),
-            },
-            Unmentioned::Lead,
-            cx,
-        ));
         let footer = div()
             .flex()
             .gap_2()
@@ -2015,7 +1973,6 @@ impl Shell {
                             .child(div().flex().flex_wrap().gap_2().children(members).child(hire))
                             .child(hint(t!("ch.members_hint").to_string())),
                     )
-                    .child(unmentioned)
                     .child(probed(
                         "nch-updates",
                         Checkbox::new("nch-updates", form.task_updates).label(t!("ch.post_updates").to_string()).on_toggle({
@@ -2053,14 +2010,20 @@ impl Shell {
         let goal = item.goal.and_then(|n| company.home.goals.iter().find(|goal| goal.n == n));
         let project = item.project.as_deref().and_then(|id| company.projects.iter().find(|project| project.id == id));
         let mut line: Vec<String> = Vec::new();
-        if !item.purpose.is_empty() {
+        // A task's channel shows its task in the chip; its purpose would only repeat it.
+        if !item.purpose.is_empty() && item.task.is_none() {
             line.push(item.purpose.clone());
         }
         if let Some(goal) = goal {
             line.push(t!("ch.goal_line", title = goal.title).into_owned());
         }
         let sessions = self.ch.data.as_ref().filter(|data| data.name == name).map(|data| data.sessions.as_slice()).unwrap_or(&[]);
-        line.extend(invited_line(item.members.len(), sessions.len()));
+        match item.task {
+            // A task's channel: "2 bots" (who it is for is in the chip).
+            Some(_) if !item.members.is_empty() => line.push(crate::i18n::count(item.members.len(), "tch.bots")),
+            Some(_) => {},
+            None => line.extend(invited_line(item.members.len(), sessions.len())),
+        }
         let link_label = match project {
             Some(project) => t!("ch.project_line", name = project.name).into_owned(),
             None => t!("ch.link_project").to_string(),
@@ -2178,6 +2141,19 @@ impl Shell {
                 crate::shell::organisms::projects::reveal(&dir);
                 cx.notify();
             })));
+        // Open task first in a task's channel; Archive last, set off. Delete is only on Archived.
+        let more = match item.task.clone() {
+            Some(id) => more.item(MenuItem::new(t!("tch.open_task", id = id).into_owned()).on_select(cx.listener(move |this, _, window, cx| {
+                this.ch.more_menu = false;
+                this.open_task_id(&id, window, cx);
+            }))),
+            None => more,
+        };
+        let archive = item.name.clone();
+        let more = more.separator().item(MenuItem::new(t!("tch.archive_channel").to_string()).on_select(cx.listener(move |this, _, _, cx| {
+            this.ch.more_menu = false;
+            this.archive_channel(&archive, cx);
+        })));
         let title = match project {
             Some(project) => format!("{} / # {}", project.name, item.name),
             None => format!("# {}", item.name),
@@ -2198,7 +2174,15 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .gap_0p5()
-                    .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).truncate().child(title))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .min_w_0()
+                            .child(div().min_w(px(120.0)).text_lg().font_weight(FontWeight::SEMIBOLD).truncate().child(title))
+                            .children(self.task_chip(company, item, theme, cx)),
+                    )
                     .child(
                         div()
                             .flex()
@@ -2207,6 +2191,7 @@ impl Shell {
                             .text_xs()
                             .text_color(theme.muted_foreground)
                             .children((!line.is_empty()).then(|| div().min_w_0().truncate().child(line.join(" · "))))
+                            .children((!line.is_empty()).then(|| div().flex_none().child("·")))
                             .child(div().flex_none().child(link)),
                     ),
             )
@@ -2468,6 +2453,7 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .gap_2()
+                    .children(self.archive_offer(company, item, theme, cx))
                     .children(self.heads_up(false, theme))
                     .children(self.ch.notice.clone().map(|notice| probed("ch-notice", div().text_xs().text_color(brand::fox_orange()).child(notice))))
                     // A card's Allow that was refused (changed since shown, already decided): said
@@ -2807,17 +2793,14 @@ impl Shell {
                     .into_any_element()
             })
             .collect();
+        // Opens the folder in Finder; the UI never shows a raw path.
         let folder_line = |id: &'static str, text: String, path: std::path::PathBuf, cx: &mut Context<Self>| {
             probed(
                 id,
-                div()
-                    .id(id)
-                    .text_xs()
-                    .font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric())
-                    .text_color(theme.muted_foreground)
-                    .cursor_pointer()
-                    .hover(|this| this.text_color(theme.foreground))
-                    .child(text)
+                Button::new(id, text)
+                    .variant(ButtonVariant::Outline)
+                    .size(ButtonSize::Sm)
+                    .rounded_full()
                     .on_click(cx.listener(move |_, _, _, _| crate::shell::organisms::projects::reveal(&path))),
             )
         };
@@ -2855,22 +2838,24 @@ impl Shell {
                 .children(members)
                 .child(div().w_full().flex().flex_col().child(invite))
         });
+        let linked = self.linked_task(company, item, theme, cx);
         let task_list = (details || view == ChannelPanel::Tasks).then(|| {
             div()
                 .w_full()
                 .flex()
                 .flex_col()
                 .gap_2()
-                .when(task_rows.is_empty(), |this| this.child(div().text_xs().text_color(theme.muted_foreground).child(t!("ch.no_task").to_string())))
+                .children(linked)
+                .when(task_rows.is_empty() && item.task.is_none(), |this| this.child(div().text_xs().text_color(theme.muted_foreground).child(t!("ch.no_task").to_string())))
                 .children(task_rows)
         });
         let files = (details || view == ChannelPanel::Files).then(|| {
             div()
                 .flex()
-                .flex_col()
-                .gap_1()
-                .children(project.map(|project| folder_line("ch-files-project", format!("projects/{}/", project.id), project.path.clone(), cx)))
-                .child(folder_line("ch-files-channel", format!("channels/{}/", item.name), item.dir.clone(), cx))
+                .flex_wrap()
+                .gap_2()
+                .child(folder_line("ch-files-channel", t!("tch.channel_folder").to_string(), item.dir.clone(), cx))
+                .children(project.map(|project| folder_line("ch-files-project", t!("tch.project_folder", name = project.name).into_owned(), project.path.clone(), cx)))
         });
         // Groups (who is in it, tasks, workflows, folders) part with a line, no captions.
         let mut groups: Vec<AnyElement> = Vec::new();
@@ -4968,7 +4953,7 @@ fn capitalize(word: &str) -> String {
 /// "→ <lead> will hand this out" under a post that named nobody. On a post that just came it
 /// types in and its arrow nudges 2px once; under Reduce Motion it only fades in.
 /// "Fern", "Fern and Wren", "Fern, Wren and Pip".
-fn and_list(names: &[String]) -> String {
+pub(in crate::shell) fn and_list(names: &[String]) -> String {
     match names {
         [] => String::new(),
         [one] => one.clone(),

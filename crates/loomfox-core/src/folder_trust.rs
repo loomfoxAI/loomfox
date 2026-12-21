@@ -455,6 +455,32 @@ fn write_grants(company: &Path, grants: &[FolderGrant]) -> Result<(), String> {
     crate::write_atomic(&path, format!("{text}\n").as_bytes()).map_err(|error| format!("{}: {error}", path.display()))
 }
 
+/// Folder `dir` is about to be deleted (a channel's): every bot's grant of it comes out of the
+/// grants file, and the Claude Code trust Loomfox wrote for it is taken back from `claude_json`.
+/// Its ledger entries stay, standing on no bot (as [`sweep`] leaves them), so [`loomfox_wrote`]
+/// keeps saying Loomfox wrote this path: should the trust come back (Claude Code restoring its
+/// file), a new folder at the same path still needs a fresh grant. Trust you gave it yourself
+/// (no entry) stays.
+/// Call it while `dir` still exists (Claude Code keys it by its real path). An error changes
+/// nothing after it, so the caller can stop before removing the folder.
+pub fn forget_folder(company: &Path, dir: &Path, claude_json: Option<&Path>) -> Result<(), String> {
+    let key = key_of(dir);
+    let mut list = grants(company)?;
+    let mut entries = read_ledger(company)?;
+    if entries.iter().any(|entry| entry.folder == key) {
+        let file = claude_json.ok_or("There is no Claude Code settings file to change (no home folder).")?;
+        untrust_claude(file, dir)?;
+        for entry in entries.iter_mut().filter(|entry| entry.folder == key) {
+            entry.bots.clear();
+            entry.pending_revoke = false;
+        }
+        write_ledger(company, &entries)?;
+    }
+    let before = list.len();
+    list.retain(|grant| grant.folder != key);
+    if list.len() != before { write_grants(company, &list) } else { Ok(()) }
+}
+
 /// The folder as grants and Claude Code's file key it.
 pub fn folder_key(dir: &Path) -> String {
     key_of(dir)

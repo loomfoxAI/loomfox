@@ -2399,7 +2399,7 @@ impl Shell {
 const PANEL_EVENTS: usize = 4;
 
 /// A task status's shape, as the list's groups draw it.
-fn status_glyph(status: TaskStatus) -> Glyph {
+pub(in crate::shell) fn status_glyph(status: TaskStatus) -> Glyph {
     match status {
         TaskStatus::Todo => Glyph::Queued,
         TaskStatus::Doing => Glyph::Working,

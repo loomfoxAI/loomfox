@@ -48,8 +48,11 @@ pub struct CompanyView {
     /// Cancelled (discarded) tasks of every project, code and folder alike: kept out of the
     /// rows above (no surface lists them), shown only by the Tasks page when asked.
     pub cancelled_rows: Vec<WorktreeRow>,
-    /// `channels/*/channel.toml`, by name.
+    /// `channels/*/channel.toml`, by name: the open ones (the sidebar's, where posts go).
     pub channels: Vec<loomfox_core::channel::Channel>,
+    /// Archived channels, most recently archived first: off the sidebar, read-only, listed on
+    /// the Archived page.
+    pub archived_channels: Vec<loomfox_core::channel::Channel>,
     /// What Companies mode's Home and Needs you show.
     pub home: HomeView,
     /// Each live run's worker and task title, by its session file: whose face its agent row
@@ -849,7 +852,8 @@ pub fn migrate(root: Option<&std::path::Path>) {
 }
 
 fn company(globe: &Globe, company: loomfox_core::Company) -> CompanyView {
-    let channels = loomfox_core::channel::list(&company.path);
+    let (mut archived_channels, channels): (Vec<_>, Vec<_>) = loomfox_core::channel::list(&company.path).into_iter().partition(|channel| channel.is_archived());
+    archived_channels.sort_by(|a, b| b.archived.cmp(&a.archived).then_with(|| a.name.cmp(&b.name)));
     let everyone_trusted = loomfox_core::folder_trust::everyone_trusted(&company.path);
     let arrivals = loomfox_core::unread::arrivals(&company);
     let all = company.foxes();
@@ -1069,6 +1073,7 @@ fn company(globe: &Globe, company: loomfox_core::Company) -> CompanyView {
         reviewers,
         task_ids: ids,
         channels,
+        archived_channels,
         arrivals,
         runs,
         workflow_runs,
