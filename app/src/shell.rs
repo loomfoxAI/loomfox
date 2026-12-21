@@ -2237,9 +2237,12 @@ impl Render for Shell {
             }
         }
         // With nothing focused, or a Code tab focused while another mode is drawn, every menu
-        // item would be left without a handler (the window's root is above the Shell's).
+        // item would be left without a handler (the window's root is above the Shell's). A run's
+        // terminal opened over its chat is drawn there, and keeps the keys.
+        let answering = self.co.run_terminal.as_ref().is_some_and(|view| gpui::Focusable::focus_handle(view, cx).is_focused(window));
         if window.focused(cx).is_none()
             || (self.mode != CODE_MODE
+                && !answering
                 && self.tab_sets.values().flat_map(|set| set.tabs()).any(|tab| tab.focus_handle(cx).is_focused(window)))
         {
             window.focus(&self.root_focus, cx);

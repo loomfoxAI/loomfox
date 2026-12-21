@@ -724,10 +724,13 @@ impl Shell {
     fn confirmation(&self, company: &CompanyView, run: &DispatchView, verb: &'static str, what: &str, key: &str, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let who = run.worker.as_deref().and_then(|id| company.profile(id)).map(|fox| fox.name.clone()).unwrap_or_default();
         let place = company.projects.iter().find(|project| project.id == run.project).map(|project| project.name.clone()).unwrap_or_else(|| run.project.clone());
-        // A direct message's or a channel folder's run has no row in Code, so its own terminal
-        // can't be opened: that is said, with no button that would lead nowhere.
+        // Answered in its own terminal, opened over the chat. Without it (this app doesn't show
+        // that session), a run with a row in Code is answered there; a direct message's or a
+        // channel folder's has none, and that is said, with no button that would lead nowhere.
+        let terminal = run.session.as_ref().and_then(|session| self.run_terminal(&session.file, cx));
         let hidden = run.project.is_empty();
         let line = match (hidden, who.is_empty()) {
+            (true, _) if terminal.is_some() => t!("turn.asks_terminal").into_owned(),
             (true, _) => t!("turn.asks_hidden").into_owned(),
             (false, true) => format!("in {place}"),
             (false, false) => format!("{who} · in {place}"),
@@ -735,7 +738,7 @@ impl Shell {
         let waiting = run.session.as_ref().filter(|_| !hidden).and_then(|session| company.home.runs.iter().find(|view| view.file == session.file)).cloned();
         // A question is read whole; a command is one line, as its row was.
         let question = verb.is_empty();
-        let answer = waiting.map(|view| {
+        let answer = (terminal.is_some() || waiting.is_some()).then(|| {
             probed(
                 format!("{key}-answer"),
                 Button::new(SharedString::from(format!("{key}-answer")), "Answer")
@@ -744,7 +747,14 @@ impl Shell {
                     .rounded_full()
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
-                        this.need_action(crate::shell::templates::companies::NeedAction::Answer(view.clone()), window, cx);
+                        if let Some(terminal) = &terminal {
+                            this.co.run_terminal = Some(terminal.clone());
+                            // The dialog focuses it when first drawn; typed keys may come sooner.
+                            window.focus(&gpui::Focusable::focus_handle(terminal, cx), cx);
+                            cx.notify();
+                        } else if let Some(view) = &waiting {
+                            this.need_action(crate::shell::templates::companies::NeedAction::Answer(view.clone()), window, cx);
+                        }
                     })),
             )
         });
