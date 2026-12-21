@@ -791,6 +791,8 @@ impl Shell {
         self.direct.turns.clear();
         self.direct.events.clear();
         self.direct.draft = None;
+        // A task draft belongs to the company it was opened in.
+        self.ch.task_draft = None;
         self.direct.drafting = false;
         self.direct.ledger = Default::default();
         self.direct.shut.clear();

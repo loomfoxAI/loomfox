@@ -2718,6 +2718,7 @@ tasks.new_task: "새 작업"
 tasks.create_task: "작업 만들기"
 tasks.draft_body: "무엇을 위한 작업인가요"
 tasks.draft_needs_title: "제목을 적어 주세요."
+tasks.draft_no_bot: "그 봇은 이 회사에 없어요. 맡을 사람을 다시 고르세요."
 tasks.delete: "삭제"
 
 check.open_needs: "확인 필요 열기"

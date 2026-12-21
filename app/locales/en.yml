@@ -2713,6 +2713,7 @@ tasks.new_task: "New task"
 tasks.create_task: "Create task"
 tasks.draft_body: "What it's for"
 tasks.draft_needs_title: "Give it a title."
+tasks.draft_no_bot: "That bot isn't in this company. Pick who gets it again."
 tasks.delete: "Delete"
 
 check.open_needs: "Open Needs you"

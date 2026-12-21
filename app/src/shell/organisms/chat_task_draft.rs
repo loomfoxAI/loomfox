@@ -36,6 +36,8 @@ pub(in crate::shell) enum DraftMenu {
 /// The task being drafted beside the chat.
 pub(in crate::shell) struct TaskDraft {
     pub from: DraftFrom,
+    /// The company it was opened in: it is drawn and made there only, never in one switched to.
+    pub company: std::path::PathBuf,
     pub title: Entity<TextInput>,
     pub body: Entity<TextInput>,
     /// Its project, by id.
@@ -57,6 +59,7 @@ impl Shell {
     /// Opens the draft beside the chat, filled in: `text`'s first line as the title and all of
     /// it as what it is for, in `project` (else the first listed), for `fox` (`None`: you).
     pub(in crate::shell) fn open_task_draft(&mut self, from: DraftFrom, text: &str, project: Option<String>, fox: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(company_path) = self.current_company().map(|company| company.path.clone()) else { return };
         let project = project.or_else(|| {
             let company = self.current_company()?;
             self.listed_projects().first().and_then(|ix| company.projects.get(*ix)).map(|project| project.id.clone())
@@ -79,7 +82,7 @@ impl Shell {
             }
         });
         window.focus(&title.focus_handle(cx), cx);
-        self.ch.task_draft = Some(TaskDraft { from, title, body, project, fox, menu: None, busy: false, error: None, _submit: submit });
+        self.ch.task_draft = Some(TaskDraft { from, company: company_path, title, body, project, fox, menu: None, busy: false, error: None, _submit: submit });
         // One thing at the right at a time.
         self.ch.task_preview = None;
         self.ch.thread = None;
@@ -105,6 +108,12 @@ impl Shell {
     pub(in crate::shell) fn create_task_draft(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(company) = self.current_company() else { return };
         let Some(draft) = self.ch.task_draft.as_ref() else { return };
+        if draft.company != company.path {
+            // Opened in another company: nothing is made here.
+            self.ch.task_draft = None;
+            cx.notify();
+            return;
+        }
         if draft.busy {
             return;
         }
@@ -114,6 +123,8 @@ impl Shell {
             Some(t!("tasks.draft_needs_title").into_owned())
         } else if company.projects.iter().all(|project| Some(&project.id) != draft.project.as_ref()) {
             Some(t!("ch.add_project_first").into_owned())
+        } else if draft.fox.as_deref().is_some_and(|id| company.profile(id).is_none()) {
+            Some(t!("tasks.draft_no_bot").into_owned())
         } else {
             None
         };
@@ -198,7 +209,7 @@ impl Shell {
 
     /// The draft beside the chat, if one is open.
     pub(in crate::shell) fn chat_task_draft_panel(&self, company: &CompanyView, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let draft = self.ch.task_draft.as_ref()?;
+        let draft = self.ch.task_draft.as_ref().filter(|draft| draft.company == company.path)?;
         let fox = draft.fox.as_deref().and_then(|id| company.profile(id));
         let title = probed("chat-draft-title", div().w_full().child(draft.title.clone()));
         let body = probed(
@@ -415,6 +426,61 @@ mod tests {
         assert!(!shown(cx, "chat-draft"), "the draft goes");
         assert!(shown(cx, "chat-task"), "the made task shows in its place");
         assert_eq!(shell.read_with(cx, |shell, _| shell.ch.task_preview.clone()), Some(("forge".into(), made[0].key.clone())));
+    }
+
+    /// A draft opened in one company is never made in another: switching companies closes it,
+    /// and a draft that outlived a switch anyway is refused, so nothing lands in the new one.
+    #[gpui::test]
+    fn switching_companies_with_a_draft_open_makes_nothing_there(cx: &mut TestAppContext) {
+        let (_dir, root, company) = root();
+        // A second company, Zed, with its own forge project and a bot called Theo too.
+        let other = root.join("globes/demo/companies/zed");
+        std::fs::create_dir_all(other.join("projects/forge")).unwrap();
+        std::fs::write(other.join("company.toml"), "name = \"Zed\"\nprefix = \"ZED\"\n").unwrap();
+        std::fs::create_dir_all(other.join("foxes/theo/memories")).unwrap();
+        std::fs::write(other.join("foxes/theo/fox.toml"), "name = \"Theo\"\nrole = \"\"\nreports_to = \"GOD\"\nmodel = \"\"\n").unwrap();
+        std::fs::write(other.join("projects/forge/project.toml"), "name = \"forge\"\nkind = \"folder\"\n").unwrap();
+        let (shell, cx) = open(cx, root);
+        let (here, there) = shell.read_with(cx, |shell, _| {
+            let at = |path: &PathBuf| shell.companies.iter().position(|item| &item.path == path).unwrap();
+            (at(&company), at(&other))
+        });
+        let open_draft = |shell: &gpui::Entity<Shell>, cx: &mut VisualTestContext| {
+            shell.update_in(cx, |shell, window, cx| {
+                shell.select_company(here, window, cx);
+                shell.open_channel("general", cx);
+                shell.draft_from_box("Ship the release".into(), Some("theo".into()), window, cx);
+            });
+            cx.run_until_parked();
+            assert!(drafted(shell, cx).is_some(), "a draft is open in Opensource");
+        };
+        // Switching companies closes it.
+        open_draft(&shell, cx);
+        shell.update_in(cx, |shell, window, cx| shell.select_company(there, window, cx));
+        cx.run_until_parked();
+        assert!(drafted(&shell, cx).is_none(), "the switch closes the draft");
+        assert!(!shown(cx, "chat-draft"));
+        // A draft that outlives a switch anyway is not drawn, and Create makes nothing anywhere.
+        open_draft(&shell, cx);
+        shell.update_in(cx, |shell, window, cx| {
+            shell.company = there;
+            shell.create_task_draft(window, cx);
+        });
+        cx.run_until_parked();
+        assert!(drafted(&shell, cx).is_none(), "refused and closed");
+        assert!(tasks(&other).is_empty(), "nothing made in Zed");
+        assert!(tasks(&company).is_empty(), "nor in Opensource");
+    }
+
+    /// A bot that isn't in the company can't be given the task.
+    #[gpui::test]
+    fn a_bot_from_elsewhere_is_refused(cx: &mut TestAppContext) {
+        let (_dir, root, company) = root();
+        let (shell, cx) = open(cx, root);
+        shell.update_in(cx, |shell, window, cx| shell.draft_from_box("Ship the release".into(), Some("mallory".into()), window, cx));
+        click(cx, "chat-draft-create");
+        assert!(shown(cx, "chat-draft-error"), "says the bot isn't here");
+        assert!(tasks(&company).is_empty());
     }
 
     /// Enter in the title makes it; with no title nothing is made and the panel says why.
