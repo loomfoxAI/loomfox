@@ -2449,9 +2449,10 @@ mod tests {
             assert_eq!(shell.read_with(cx, |shell, _| shell.direct.error.clone()).as_deref(), Some("Attach the files again to resend"));
         }
 
-        /// A run of Reed's for your messages in the DM: its session file and transcript, as its
+        /// A run of a bot's for your messages in the DM: its session file and transcript, as its
         /// hooks and its agent write them, seconds ago.
         struct Steps {
+            fox: &'static str,
             company: std::path::PathBuf,
             session: std::path::PathBuf,
             transcript: std::path::PathBuf,
@@ -2463,14 +2464,14 @@ mod tests {
         }
 
         impl Steps {
-            fn start(dir: &std::path::Path, company: &std::path::Path, ago: u64) -> Self {
-                let folder = workflow_chat::folder(company, "reed");
+            fn start(dir: &std::path::Path, company: &std::path::Path, fox: &'static str, ago: u64) -> Self {
+                let folder = workflow_chat::folder(company, fox);
                 std::fs::create_dir_all(folder.sessions_dir()).unwrap();
                 let session = folder.sessions_dir().join("2026-12-21-100000-aaa111.jsonl");
                 let run = loomfox_core::dispatch::start(company, loomfox_core::dispatch::NewRun {
                     project: &folder,
                     task: None,
-                    worker: Some("reed".into()),
+                    worker: Some(fox.into()),
                     by: Some("GOD".into()),
                     goal: None,
                     channel: None,
@@ -2479,8 +2480,8 @@ mod tests {
                     session_file: session.clone(),
                 })
                 .unwrap();
-                let steps = Self { company: company.to_path_buf(), session, transcript: dir.join("transcript.jsonl"), n: run.n };
-                steps.add(&steps.session, serde_json::json!({"ts": stamp(ago), "event": "start", "agent": "claude", "fox": "reed"}));
+                let steps = Self { fox, company: company.to_path_buf(), session, transcript: dir.join("transcript.jsonl"), n: run.n };
+                steps.add(&steps.session, serde_json::json!({"ts": stamp(ago), "event": "start", "agent": "claude", "fox": fox}));
                 steps.add(&steps.session, serde_json::json!({"ts": stamp(ago), "event": "transcript", "path": steps.transcript}));
                 steps
             }
@@ -2512,14 +2513,14 @@ mod tests {
             fn say(&self, ago: u64, by: &str, text: &str) {
                 let run = (by != "GOD").then_some(self.n);
                 let turn = Turn { ts: stamp(ago), by: by.into(), text: text.into(), run, ..Turn::default() };
-                self.add(&workflow_chat::dir(&self.company, "reed").join("messages.jsonl"), serde_json::to_value(turn).unwrap());
+                self.add(&workflow_chat::dir(&self.company, self.fox).join("messages.jsonl"), serde_json::to_value(turn).unwrap());
             }
         }
 
         fn redraw(shell: &gpui::Entity<Shell>, cx: &mut gpui::VisualTestContext) {
             shell.update_in(cx, |shell, _, cx| {
                 shell.reload_now(cx);
-                shell.direct.turns = workflow_chat::turns(&shell.direct.company, "reed");
+                shell.direct.turns = workflow_chat::turns(&shell.direct.company, &shell.direct.fox);
                 cx.notify();
             });
             cx.run_until_parked();
@@ -2530,7 +2531,7 @@ mod tests {
         #[gpui::test]
         fn a_bot_at_work_in_a_dm_shows_its_steps(cx: &mut TestAppContext) {
             let (dir, company, shell, cx) = open_dm(cx, "reed");
-            let steps = Steps::start(dir.path(), &company, 30);
+            let steps = Steps::start(dir.path(), &company, "reed", 30);
             steps.say(31, "GOD", "What is in the folder?");
             steps.prompt(30, "What is in the folder?");
             thinking(&shell, cx, "");
@@ -2559,12 +2560,44 @@ mod tests {
             assert!(cx.debug_bounds("dm-trace-1-0").is_some() && cx.debug_bounds("dm-trace-1-1").is_some(), "both steps");
         }
 
+        /// The same conversation at a channel's side shows the same steps and questions; and Code's
+        /// Agents panel doesn't list its run, which has no tab there to open.
+        #[gpui::test]
+        fn the_conversation_beside_a_channel_shows_its_steps_and_questions(cx: &mut TestAppContext) {
+            let (dir, company, shell, cx) = open_dm(cx, "nadia");
+            let general = company.join("channels/general");
+            std::fs::create_dir_all(&general).unwrap();
+            std::fs::write(general.join("channel.toml"), "name = \"general\"\n").unwrap();
+            let steps = Steps::start(dir.path(), &company, "nadia", 30);
+            steps.say(31, "GOD", "Tidy up");
+            steps.prompt(30, "Tidy up");
+            steps.call(20, "t1", "ls notes");
+            thinking(&shell, cx, "");
+            redraw(&shell, cx);
+            shell.update_in(cx, |shell, _, cx| {
+                shell.go(crate::shell::templates::companies::Page::Channel("general".into()), cx);
+                shell.direct.side = Some("general".into());
+                cx.notify();
+            });
+            redraw(&shell, cx);
+            assert!(cx.debug_bounds("dm-run-1-0-0").is_some() && cx.debug_bounds("dm-stop").is_some(), "its steps, with Stop");
+            shell.read_with(cx, |shell, _| {
+                assert_eq!(shell.current_company().unwrap().home.runs.len(), 1);
+                let (needs, running) = shell.live_runs();
+                assert!(needs.is_empty() && running.is_empty(), "not in Code");
+            });
+            steps.result(15, "t1");
+            steps.status(14, "needs_you", "Claude needs your permission to use Bash");
+            redraw(&shell, cx);
+            assert!(cx.debug_bounds("dm-asks").is_some(), "its question");
+        }
+
         /// A second message to a session that already answered one shows only its own steps, live
         /// and once answered.
         #[gpui::test]
         fn a_second_message_shows_only_its_own_steps(cx: &mut TestAppContext) {
             let (dir, company, shell, cx) = open_dm(cx, "reed");
-            let steps = Steps::start(dir.path(), &company, 90);
+            let steps = Steps::start(dir.path(), &company, "reed", 90);
             steps.say(91, "GOD", "What is in the folder?");
             steps.prompt(90, "What is in the folder?");
             steps.call(85, "t1", "ls notes");
@@ -2589,7 +2622,7 @@ mod tests {
             use loomfox_core::approval::command::{NewCommandAsk, ask_command, waiting_detail};
             let (dir, company, shell, cx) = open_dm(cx, "reed");
             loomfox_core::git::use_trust_file_on_this_thread(dir.path().join("state/trusted-repos.toml"));
-            let steps = Steps::start(dir.path(), &company, 30);
+            let steps = Steps::start(dir.path(), &company, "reed", 30);
             steps.say(31, "GOD", "Publish it");
             steps.prompt(30, "Publish it");
             steps.call(25, "t0", "git log -1");
@@ -2626,7 +2659,7 @@ mod tests {
         #[gpui::test]
         fn a_question_with_no_request_still_shows_in_the_dm(cx: &mut TestAppContext) {
             let (dir, company, shell, cx) = open_dm(cx, "reed");
-            let steps = Steps::start(dir.path(), &company, 30);
+            let steps = Steps::start(dir.path(), &company, "reed", 30);
             steps.say(31, "GOD", "Tidy up");
             steps.prompt(30, "Tidy up");
             steps.status(20, "needs_you", "Claude needs your permission to use Bash");

@@ -161,11 +161,12 @@ fn working(ix: usize, company: &CompanyView, now: u64) -> Vec<FoxRow> {
             continue;
         }
         let Some(fox) = company.profile(id) else { continue };
-        let task = run.task.clone().unwrap_or_else(|| run.project.clone());
+        // A chat's run may have neither a task nor a project: only where it stands.
+        let what = run.task.clone().or_else(|| Some(run.project.clone()).filter(|project| !project.is_empty()));
         rows.push(FoxRow {
             target: FoxTarget::Bot { company: ix, fox: id.to_string() },
             title: fox.name.clone(),
-            line: clip(&format!("{task} · {}", face.label), LINE_CHARS),
+            line: clip(&what.into_iter().chain([face.label.to_string()]).collect::<Vec<_>>().join(" · "), LINE_CHARS),
             portrait: fox.portrait.clone(),
         });
     }

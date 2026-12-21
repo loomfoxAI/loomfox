@@ -2343,7 +2343,10 @@ pub(in crate::shell) fn first_line(text: &str) -> String {
 
 /// "Fix the signup form's time zones · 4 min · $0.38 so far".
 pub(in crate::shell) fn run_line(run: &RunView, now: u64) -> String {
-    let what = run.task.clone().or_else(|| run.said().map(crate::shell::organisms::markdown::plain_line)).unwrap_or_else(|| run.project.clone());
+    let what = run.task.clone().or_else(|| run.said().map(crate::shell::organisms::markdown::plain_line)).unwrap_or_else(|| {
+        // A chat's run may have no project to name: how it stands, then.
+        if run.project.is_empty() { run.state.face(now).label.to_string() } else { run.project.clone() }
+    });
     t!("co.run_line", what = what, time = elapsed(run.started, now), usd = dollars(run.usd)).into_owned()
 }
 

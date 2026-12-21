@@ -4586,6 +4586,75 @@ mod tests {
             }
         }
 
+        /// Mira's agent, on the task, asks to run a command: the chat shows that command to allow
+        /// under its steps, never "Let Mira work in the folder?", whose Allow would have let the
+        /// command run. A question with no request shows too.
+        #[gpui::test]
+        fn a_command_her_agent_asks_to_run_shows_in_the_task_chat(cx: &mut TestAppContext) {
+            use loomfox_core::approval::command::{NewCommandAsk, ask_command, waiting_detail};
+            let (dir, root, project, made) = root();
+            loomfox_core::git::use_trust_file_on_this_thread(dir.path().join("state/trusted-repos.toml"));
+            let company = root.join("globes/demo/companies/opn");
+            std::fs::create_dir_all(company.join("foxes/mira")).unwrap();
+            std::fs::write(company.join("foxes/mira/fox.toml"), "name = \"Mira\"\nagent = \"claude\"\n").unwrap();
+            let made = task::assign(&project, &made, Some("mira")).unwrap();
+            let made = task::set_status(&project, &made, TaskStatus::Doing).unwrap();
+            let stamp = |ago: u64| loomfox_core::time::rfc3339(std::time::UNIX_EPOCH + std::time::Duration::from_secs(loomfox_core::time::now_secs() - ago));
+            std::fs::create_dir_all(project.sessions_dir()).unwrap();
+            let (session, transcript) = (project.sessions_dir().join("2026-12-21-100000-aaa111.jsonl"), dir.path().join("transcript.jsonl"));
+            let write = |file: &std::path::Path, lines: &[serde_json::Value]| {
+                use std::io::Write;
+                let mut file = std::fs::OpenOptions::new().create(true).append(true).open(file).unwrap();
+                lines.iter().for_each(|line| writeln!(file, "{line}").unwrap());
+            };
+            let call = |ago: u64, id: &str, command: &str| serde_json::json!({"type": "assistant", "timestamp": stamp(ago), "message": {"content": [{"type": "tool_use", "id": id, "name": "Bash", "input": {"command": command}}]}});
+            write(&transcript, &[
+                serde_json::json!({"type": "user", "timestamp": stamp(30), "message": {"content": "Do it"}}),
+                call(25, "t0", "git log -1"),
+                serde_json::json!({"type": "user", "timestamp": stamp(24), "message": {"content": [{"type": "tool_result", "tool_use_id": "t0", "content": "done"}]}}),
+                call(20, "t1", "git push origin main"),
+            ]);
+            write(&session, &[
+                serde_json::json!({"ts": stamp(30), "event": "start", "agent": "claude", "fox": "mira", "task": made.key}),
+                serde_json::json!({"ts": stamp(30), "event": "transcript", "path": transcript}),
+                serde_json::json!({"ts": stamp(19), "event": "status", "status": "needs_you", "detail": waiting_detail("git push origin main")}),
+            ]);
+            let new = NewCommandAsk {
+                fox: "mira".into(),
+                name: "Mira".into(),
+                agent: "Claude Code".into(),
+                project: Some("forge".into()),
+                task: Some(made.key.clone()),
+                tool: "Bash".into(),
+                input: serde_json::json!({ "command": "git push origin main" }),
+                target: "git push origin main".into(),
+                cwd_usual: true,
+                session: Some(session.to_string_lossy().into_owned()),
+                wait_secs: 600,
+                ..Default::default()
+            };
+            let n = ask_command(&company, &new).unwrap().n;
+            let (shell, cx) = open(cx, &root, &made.key);
+            let redraw = |cx: &mut gpui::VisualTestContext| {
+                shell.update_in(cx, |shell, _, cx| {
+                    shell.reload_now(cx);
+                    shell.load_task_page(cx);
+                    cx.notify();
+                });
+                cx.run_until_parked();
+            };
+            redraw(cx);
+            assert!(cx.debug_bounds("tp-asks").is_some() && cx.debug_bounds("ch-approval-command-1").is_some(), "what it wants to run");
+            assert!(cx.debug_bounds("tp-t0-0-k0-allow").is_none(), "never as a folder to allow");
+            let allow = cx.debug_bounds("ch-approval-approve-1").expect("Allow once");
+            cx.simulate_click(allow.center(), gpui::Modifiers::default());
+            cx.run_until_parked();
+            assert_eq!(loomfox_core::approval::get(&company, &n.to_string()).unwrap().status, loomfox_core::approval::Status::Approved);
+            write(&session, &[serde_json::json!({"ts": stamp(1), "event": "status", "status": "needs_you", "detail": "Claude needs your permission to use Bash"})]);
+            redraw(cx);
+            assert!(cx.debug_bounds("tp-asks").is_some() && cx.debug_bounds("ch-approval-command-1").is_none(), "a question with no request");
+        }
+
         /// The same task opened again while you type (a notification, a card's link, a run
         /// following its task) leaves the keys where you type them.
         #[gpui::test]

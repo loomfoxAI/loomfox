@@ -222,7 +222,9 @@ impl Shell {
             .approvals
             .iter()
             .filter(|ask| {
+                // A command request shows under its turn's steps, as in every chat ([`Self::turn_view`]).
                 ask.kind == Kind::Access
+                    && !loomfox_core::approval::command::is_command(ask)
                     && ask.access.as_ref().is_some_and(|access| {
                         access.project.as_deref() == Some(data.project_id.as_str()) && access.task.as_deref() == Some(task.key.as_str())
                     })
@@ -460,7 +462,11 @@ impl Shell {
         let end = (last_of_run && !view.live).then(|| view.session.as_ref().and_then(|session| model::RunEnd::of(&session.outcome()))).flatten();
         let state = model::turn_state(items.iter().copied(), running, !answers.is_empty(), end);
         let mut body: Vec<AnyElement> = Vec::new();
-        let rows = |this: &Self, cx: &mut Context<Self>| this.turn_rows(company, data, turn, trace, view, asks, running, &key, now, theme, cx);
+        // The command it waits to run, once its agent asks.
+        let request = self.asked_command(company, view, now).filter(|_| last_of_run);
+        let before = request.map(|_| crate::shell::organisms::run_trace::before_asked(trace.clone()));
+        let steps_shown = before.as_ref().unwrap_or(trace);
+        let rows = |this: &Self, cx: &mut Context<Self>| this.turn_rows(company, data, turn, steps_shown, view, asks, running, &key, now, theme, cx);
         if running || latest {
             // Its rows sit 28px apart, with no gap; the answer stands off them.
             body.push(div().flex().flex_col().children(rows(self, cx)).into_any_element());
@@ -479,6 +485,13 @@ impl Shell {
                 let inner = rows(self, cx);
                 body.push(ai::kids(inner));
             }
+        }
+        if last_of_run {
+            let card = match request {
+                Some(item) => Some(self.approval_card(company, item, now, theme, cx)),
+                None => self.question_card(company, view, trace, &format!("{key}-ask"), theme, cx),
+            };
+            body.extend(card.map(|card| probed("tp-asks", card)));
         }
         for ix in &turn.answers {
             body.push(ai::answer(self.message_body(company, data, *ix, theme, cx)));
