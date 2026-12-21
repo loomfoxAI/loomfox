@@ -248,6 +248,11 @@ impl Shell {
                             this.tp.target = None;
                             this.task_page_back(cx);
                         }
+                        // Tasks that still name what went, as they couldn't be changed.
+                        let missed: Vec<String> = done.iter().flat_map(|deleted| deleted.missed.clone()).collect();
+                        if !missed.is_empty() {
+                            this.flash(missed.join(" "), cx);
+                        }
                         if !done.is_empty() {
                             let company = done[0].company.clone();
                             this.show_delete_undo(company, done, cx);
