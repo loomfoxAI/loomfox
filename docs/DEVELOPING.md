@@ -301,8 +301,8 @@ Reads the `~/loomfox` folder described in `~/loomfox/README.md`:
     - A Loomfox from before this reads `not_started` and not `[outcome]`: while an answer isn't
       done, `not_started` says "Loomfox can't tell whether this was carried out. Check before you
       do it again." (hidden by this version). If that Loomfox saves the file, `[outcome]` and
-      `[[tries]]` are dropped and the line stays, until it next starts a run and clears it: an
-      older app can then show the answer as carried out. This gap is accepted.
+      `[[tries]]` are dropped and only the line is left, which that app may clear later: it can then
+      show the answer as carried out. This gap is accepted.
     - Debug builds only: `LOOMFOX_TEST_STOP_AT=answer-saved|held-sent|told|started|run-task`
       stops the process there, for the tests that kill it partway (`outcome::stop_here`; a
       release build has no such check, and the name isn't in its binary).
