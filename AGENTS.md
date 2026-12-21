@@ -18,6 +18,9 @@ coding agents. It is one Cargo workspace:
 - `crates/loomfox-cli`: the `loomfox` command (package `loomfox`).
 - `skills/`: the agent skills the app installs.
 
+`mobile/ios` and `mobile/android` are the phone apps: separate workspaces with their own lockfiles,
+so the commands below don't cover them (see [mobile/README.md](mobile/README.md)).
+
 The app and the command share everything below them. Put data logic in `loomfox-core` and session
 logic in `loomfox-host`, not in the app or the CLI. [docs/DEVELOPING.md](docs/DEVELOPING.md) has
 the full layout, the file formats and the known gaps. Read the part about the area you change.
