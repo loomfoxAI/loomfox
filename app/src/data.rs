@@ -565,6 +565,9 @@ pub struct ProjectView {
     pub hooks_off: bool,
     /// The editor Open in Settings uses, if one was picked.
     pub editor: Option<String>,
+    /// `land_on_main` in `project.toml`: approving a task lands it on main
+    /// ([`loomfox_core::land`]).
+    pub land_on_main: bool,
     /// `lead` in `project.toml`: the bot who answers this project's channels (see
     /// [`CompanyView::lead`]).
     pub lead: Option<String>,
@@ -990,6 +993,7 @@ fn company(globe: &Globe, company: loomfox_core::Company) -> CompanyView {
             hidden: project.hidden,
             icon: project.icon.clone(),
             editor: project.editor.clone(),
+            land_on_main: project.land_on_main,
             lead: project.lead.clone(),
             detached,
         });

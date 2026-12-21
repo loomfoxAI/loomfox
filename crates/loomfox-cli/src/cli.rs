@@ -388,6 +388,16 @@ pub enum ProjectCommand {
         /// The project's id.
         project: String,
     },
+    /// Land on main when approved: your approval of a task in review merges its branch into
+    /// main and pushes main to origin, with no pull request. --off goes back to merging or
+    /// opening a pull request yourself. Only you can change it, not a bot.
+    LandOnMain {
+        /// The project's id.
+        project: String,
+        /// Turn it off.
+        #[arg(long)]
+        off: bool,
+    },
     /// Take a project out of Loomfox. Its files stay unless --trash.
     Remove {
         /// The project's id.

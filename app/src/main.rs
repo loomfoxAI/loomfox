@@ -992,6 +992,9 @@ mod screenshot {
                 Some("general") => {
                     let _ = window.update(cx, |shell, window, cx| shell.show_general_settings(window, cx));
                 },
+                Some(name) if name.starts_with("project:") => {
+                    let _ = window.update(cx, |shell, window, cx| shell.show_settings_named(name, window, cx));
+                },
                 Some(name @ ("access" | "notifications")) => {
                     let _ = window.update(cx, |shell, window, cx| shell.show_settings_named(name, window, cx));
                     // The checkup reads off the UI thread first.

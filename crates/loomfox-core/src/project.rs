@@ -323,6 +323,19 @@ pub fn set_hidden(company: &Path, id: &str, hidden: bool) -> Result<Project, Str
     Ok(Project::open(project.path))
 }
 
+/// Turns Land on main when approved on or off for project `id` (`land_on_main = true` in its
+/// `project.toml`; off removes the key, so the file reads as it did before).
+pub fn set_land_on_main(company: &Path, id: &str, on: bool) -> Result<Project, String> {
+    let project = listed_project(company, id)?;
+    let file = project.path.join("project.toml");
+    if on {
+        fox::set_top_level_value(&file, "land_on_main", toml::Value::Boolean(true))?;
+    } else {
+        fox::remove_top_level(&file, "land_on_main")?;
+    }
+    Ok(Project::open(project.path))
+}
+
 /// How a project is drawn in the sidebar and tabs, kept in its `project.toml` as
 /// `icon = { kind = "letters", value = "RR", color = "green" }`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -579,6 +592,29 @@ pub(crate) mod tests {
         assert_eq!(kept.parent().unwrap().file_name(), site.path.file_name());
         assert!(kept.is_file());
         assert_eq!(set_icon(company, &site.id, None).unwrap().icon, None);
+    }
+
+    #[test]
+    fn land_on_main_is_off_by_default_kept_in_project_toml_and_off_removes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let company = dir.path();
+        let site = create_project(
+            company,
+            &NewProject { name: "Site".into(), kind: ProjectKind::Folder, source: Source::Empty, lead: None, trust_hooks: false },
+            &mut |_| {},
+        )
+        .unwrap();
+        let file = site.path.join("project.toml");
+        let before = std::fs::read_to_string(&file).unwrap();
+        assert!(!site.land_on_main, "off for every project until you turn it on");
+        let on = set_land_on_main(company, &site.id, true).unwrap();
+        assert!(on.land_on_main && Project::open(&site.path).land_on_main);
+        assert!(std::fs::read_to_string(&file).unwrap().contains("land_on_main = true"));
+        assert_eq!(on.name, "Site", "the other keys stay");
+        let off = set_land_on_main(company, &site.id, false).unwrap();
+        assert!(!off.land_on_main);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), before, "off reads as the file did before");
+        assert!(set_land_on_main(company, "nope", true).is_err());
     }
 
     use super::*;

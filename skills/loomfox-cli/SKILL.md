@@ -247,6 +247,11 @@ can reply, and the user sees only what you send this way.
 
 - Merge only after reading `task diff`. If merge reports conflicts, say which files and stop;
   don't force anything.
+- A project can land approved work on main (`land_on_main` in `project show`; your task's
+  prompt says so too). There the user's approval of a task merges its branch into main and
+  pushes main: don't merge it, don't open a pull request with `task pr`, and don't ask for an
+  approval to merge. Commit on your branch and hand it back with `loomfox done`. Only the user
+  turns it on or off (`project land-on-main ID [--off]`).
 - `task discard` refuses uncommitted work; use `--force` only when the user said to drop it.
 - `project remove ID` only takes the project out of Loomfox; its files stay. Add `--trash` only
   when the user asked to delete a project Loomfox made (a folder of their own is never moved).

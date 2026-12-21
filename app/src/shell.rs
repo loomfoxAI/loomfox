@@ -1974,7 +1974,12 @@ impl Shell {
     /// Settings › Access (`LOOMFOX_SCREENSHOT_SETUP=access`) or Notifications (`notifications`).
     pub fn show_settings_named(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         use crate::shell::pages::settings_page::SettingsSection;
-        let section = if name == "notifications" { SettingsSection::Notifications } else { SettingsSection::Access };
+        let section = match name {
+            "notifications" => SettingsSection::Notifications,
+            // `project:<n>`: Settings › the company's nth project.
+            _ if name.starts_with("project:") => SettingsSection::Project(name["project:".len()..].parse().unwrap_or(0)),
+            _ => SettingsSection::Access,
+        };
         self.open_agent_settings(cx);
         self.open_settings_section(section, window, cx);
     }

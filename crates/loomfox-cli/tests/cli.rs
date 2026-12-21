@@ -462,6 +462,15 @@ fn projects_are_renamed_hidden_and_removed() {
     assert!(env.fails(&["project", "rename", "booking", "--name", "site"], 1).contains("a project called"));
     assert_eq!(env.json(&["project", "hide", "site"])["hidden"], true);
     assert_eq!(env.json(&["project", "unhide", "site"])["hidden"], false);
+    // Land on main when approved: off until you turn it on, and only you can.
+    assert_eq!(env.json(&["project", "show", "site"])["land_on_main"], false);
+    assert_eq!(env.json(&["project", "land-on-main", "site"])["land_on_main"], true);
+    let session = env.home.join("agent-session.jsonl");
+    std::fs::write(&session, "{\"ts\":\"2026-01-01T00:00:00Z\",\"event\":\"start\",\"agent\":\"codex\"}\n").unwrap();
+    let refused = env.cmd(&["project", "land-on-main", "site", "--off"]).env("LOOMFOX_SESSION", &session).output().unwrap();
+    assert_eq!(refused.status.code(), Some(3), "a bot can't change it");
+    std::fs::remove_file(&session).unwrap();
+    assert_eq!(env.json(&["project", "land-on-main", "site", "--off"])["land_on_main"], false);
 
     // A folder of the user's own is never moved; removing drops only the entry.
     assert!(env.fails(&["project", "remove", "site", "--trash"], 1).contains("never moves it"));

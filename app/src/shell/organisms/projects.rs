@@ -510,6 +510,7 @@ mod tests {
             hooks_off: false,
             icon: None,
             editor: None,
+            land_on_main: false,
             lead: None,
             detached: None,
         }

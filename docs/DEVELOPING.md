@@ -989,6 +989,27 @@ Integration tests run `/bin/sh` and check:
   Open folder and Update. **Add skill** opens a dialog: search skills.sh, a git URL, or a
   folder; the bots that get it (unticked ones get it in `skills_off`); and where it is saved.
 
+  **Land on main when approved** (`land_on_main = true` in `project.toml`, off by default;
+  `loomfox::land`, `project::set_land_on_main`, CLI `loomfox project land-on-main ID [--off]`,
+  refused from a bot's session). Bots still work on their own task branches. With it on, the
+  task page's Approve reads "Approve & land on main" ("Landing on main…" while it runs, off the
+  UI thread) and `land::approve` merges the branch into main through Merge's own steps
+  (`task::merge_commit`, then `task::finish_merge`) and pushes main to origin from the folder
+  where main is checked out (`git::push_branch`). Before anything moves it refuses uncommitted
+  work in the task folder, an origin main that has commits neither main nor the branch has
+  (fetched just now), and a main that isn't checked out anywhere; a conflict or a dirty main
+  checkout fails in `merge_branch` without moving main. A push that fails after the merge keeps
+  main merged here, records `merged_commit` and keeps the folder and branch, so the next approval
+  only pushes (no second merge commit). Every failure leaves the task in Review with
+  `blocked = { by = "you", reason = "Didn't land on main. …" }`, shows the reason as the page's
+  error, and posts a "{id} didn't land on main" message to Needs you (Mark read); a sign-in or
+  certificate failure files the project's git access request instead (`note_git`). Code mode's
+  Source control "Into main" section says "Lands on {base} when you approve." with Open pull
+  request and Merge as small secondary buttons; held, it shows the reason in apricot and the two
+  as the main buttons again. A "Land on main when approved" switch sits there and in Settings ›
+  the project › Approved work. A bot's task prompt in such a project gets `land::BOT_NOTE` (don't
+  merge, don't open a pull request, don't ask to merge) before `dispatch::FINISH`.
+
 ## Globes
 
 A globe is one account on this Mac: `~/loomfox/globes/{account}/` with its own companies,
@@ -1474,6 +1495,7 @@ The screenshot run also understands these variables:
   text typed (`1`: empty).
   `LOOMFOX_SCREENSHOT_SUBMENU=<agent id>` also opens that agent's submenu.
 - `LOOMFOX_SCREENSHOT_AGENTS=1` opens Agent settings.
+- `LOOMFOX_SCREENSHOT_SETUP=project:<n>` opens Settings › the company's nth project (0 first).
 - `LOOMFOX_SCREENSHOT_SKILLS=<fox id>` opens that fox's Skills & memories sheet (`ss-…` names).
 - `LOOMFOX_SCREENSHOT_OPEN=<path>` opens a file as Files does.
 - `LOOMFOX_SCREENSHOT_PAGE=<page>` opens a Companies page: `inbox` (Needs you; `inbox:<row>` selects the nth row, 0 first, `inbox:history` opens History, and `LOOMFOX_SCREENSHOT_COMPOSE` types into the selected question's answer box), `approval:<n>` (approval n’s page), `workers`, `org`, `workflows`,
@@ -1608,6 +1630,12 @@ notice (`dx self-update` would break the match).
   version with the dark palette edited.
 
 ## Stubbed and known gaps
+
+- **Land on main when approved:** only the task page's Approve lands. Moving a task to Done
+  with the status picker or `loomfox task move` still only moves it. A push rejected after the
+  merge (a race with someone else's push, or no write access while reads work) leaves main
+  merged locally and unpushed until the next approval or a push by hand. Wake prompts after the
+  first (a reply in the task's chat) don't repeat the note; the skill's Rules say it.
 
 - **Bots on Ollama**: never run against a live Ollama server or a real Claude Code or Codex;
   tests check the built args and environment, and a stub agent's view of them. The model is

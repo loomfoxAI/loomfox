@@ -136,6 +136,7 @@ impl Channel {
             removed: false,
             icon: None,
             editor: None,
+            land_on_main: false,
         }
     }
 }

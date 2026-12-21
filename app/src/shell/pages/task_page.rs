@@ -163,6 +163,8 @@ pub(in crate::shell) struct TaskPageUi {
     pub archiving: bool,
     /// Start was pressed on this To do task and its run is being started.
     pub starting: bool,
+    /// Approve was pressed in a project that lands on main: it is merging and pushing.
+    pub landing: bool,
     pub reply_to_menu: bool,
     /// The + menu of the chat box is open.
     pub attach_menu: bool,
@@ -239,6 +241,7 @@ impl TaskPageUi {
             archive_dirty: None,
             archiving: false,
             starting: false,
+            landing: false,
             reply_to_menu: false,
             attach_menu: false,
             reply_to: None,
@@ -753,9 +756,10 @@ pub(in crate::shell) fn move_to(project: &loomfox_core::Project, task: &Task, st
 }
 
 /// Approve: the task moves to Done as it stands, which logs "done" as `loomfox task move <task>
-/// done` does. Nothing is merged or removed (Code's Merge does that).
+/// done` does. Nothing is merged or removed (Code's Merge does that), unless the project lands
+/// approved work on main ([`loomfox_core::land::approve`]).
 pub(in crate::shell) fn approve(project: &loomfox_core::Project, task: &Task) -> Result<Task, String> {
-    task::set_status(project, task, TaskStatus::Done)
+    loomfox_core::land::approve(project, task)
 }
 
 /// Whether `text` names `id` as a whole word.
@@ -2539,9 +2543,48 @@ impl Shell {
         self.send_task_text(text.trim().to_string(), Vec::new(), None, true, cx);
     }
 
-    /// Approve & mark done: one click, no dialog (Reopen undoes it).
+    /// Approve & mark done: one click, no dialog (Reopen undoes it). In a project that lands on
+    /// main the same click is Approve & land on main: merging and pushing take seconds, so they
+    /// run off the UI thread, the button says so, and a failure shows as the page's error.
     pub(in crate::shell) fn approve_review(&mut self, cx: &mut Context<Self>) {
-        self.change_task(cx, approve);
+        if self.tp.landing {
+            return;
+        }
+        if !self.shown_task_lands() {
+            self.change_task(cx, approve);
+            return;
+        }
+        let Some(data) = &self.tp.data else { return };
+        let Some(company) = self.current_company() else { return };
+        let Some(project) = company.projects.iter().find(|project| project.id == data.project_id) else { return };
+        let (path, key) = (project.path.clone(), data.task.key.clone());
+        self.tp.landing = true;
+        self.co.error = None;
+        cx.notify();
+        let job = cx.background_spawn(async move {
+            let project = loomfox_core::Project::open(path);
+            let task = task::get(&project, &[], &key)?;
+            approve(&project, &task)
+        });
+        cx.spawn(async move |this, cx| {
+            let landed = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.tp.landing = false;
+                this.co.error = landed.err();
+                this.reload(cx);
+                this.load_task_page(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Whether Approve on the shown task lands it on main ([`loomfox_core::land::lands`]).
+    pub(in crate::shell) fn shown_task_lands(&self) -> bool {
+        let Some(data) = &self.tp.data else { return false };
+        let Some(company) = self.current_company() else { return false };
+        company.projects.iter().any(|project| project.id == data.project_id && project.land_on_main && project.repo.is_some())
+            && data.task.branch.is_some()
     }
 
     /// Start on a To do task's page: its bot's run on it, through the guarded path a chat card's

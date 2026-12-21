@@ -96,6 +96,7 @@ pub fn folder(company: &Path, fox: &str) -> crate::Project {
         removed: false,
         icon: None,
         editor: None,
+        land_on_main: false,
     }
 }
 
