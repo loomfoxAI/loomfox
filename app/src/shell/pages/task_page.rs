@@ -1786,7 +1786,7 @@ impl Shell {
                 .into_any_element()
         };
         // The description lives in the brief now: the panel keeps properties and sessions.
-        let sections: Vec<AnyElement> = self.task_sessions(company, data, now, theme, cx).into_iter().collect();
+        let sections: Vec<AnyElement> = self.task_channel_section(company, data, theme, cx).into_iter().chain(self.task_sessions(company, data, now, theme, cx)).collect();
         let narrow = self.tp_narrow();
         let panel = self.tp_panel_shown().then(|| self.task_panel(company, data, run, now, sections, theme, cx)).map(|panel| self.tp_panel_with_edge(panel, cx));
         // Narrow, the panel lies over the chat's right edge instead of squeezing it.

@@ -32,6 +32,15 @@
 //! ([`thread_bots`]): the ones who posted in it, else the ones called in it.
 //!
 //! A reply in a thread stays in its thread: the channel shows only posts outside threads.
+//!
+//! A channel can belong to a task ([`Channel::task`]; made with [`for_task`]): its members are you
+//! and the task's bots, and the app shows the task and its status in the channel. Once the task is
+//! Done the app offers to archive it; nothing archives a channel by itself.
+//!
+//! Removing a channel archives it ([`archive`]): it leaves the sidebar, its posts stay readable,
+//! and nobody can post there until it is unarchived. Only an archived channel can be deleted
+//! ([`delete`]), which erases its folder and posts for good. A task and its task chat are never
+//! touched by either.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -70,6 +79,15 @@ pub struct Channel {
     pub task_updates: bool,
     #[serde(default)]
     pub created: String,
+    /// The task (its short id, `OPN-2`) this channel was made for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+    /// When it was archived (RFC 3339): off the sidebar, read-only (see [`archive`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived: Option<String>,
+    /// You chose to keep it when its task was done: the app stops offering to archive it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kept: bool,
     #[serde(skip)]
     pub dir: PathBuf,
 }
@@ -95,6 +113,10 @@ impl Unmentioned {
 }
 
 impl Channel {
+    pub fn is_archived(&self) -> bool {
+        self.archived.is_some()
+    }
+
     pub fn messages_file(&self) -> PathBuf {
         self.dir.join("messages.jsonl")
     }
@@ -376,6 +398,8 @@ pub struct NewChannel {
     pub members: Vec<String>,
     pub unmentioned: Unmentioned,
     pub task_updates: bool,
+    /// The task it is made for, by short id.
+    pub task: Option<String>,
 }
 
 /// Makes a channel. Refuses an empty or taken name.
@@ -386,7 +410,10 @@ pub fn create(company: &Path, new: &NewChannel) -> Result<Channel, String> {
     }
     let dir = root(company).join(&name);
     if dir.exists() {
-        return Err(format!("There is already a #{name}."));
+        return Err(match get(company, &name) {
+            Some(old) if old.is_archived() => format!("There is already a #{name}, archived. Unarchive it or pick another name."),
+            _ => format!("There is already a #{name}."),
+        });
     }
     if new.purpose.chars().any(|c| c.is_control() && c != '\n') {
         return Err("Keep what it's for to plain text.".into());
@@ -406,6 +433,9 @@ pub fn create(company: &Path, new: &NewChannel) -> Result<Channel, String> {
         unmentioned: new.unmentioned,
         task_updates: new.task_updates,
         created: crate::time::rfc3339(std::time::SystemTime::now()),
+        task: new.task.clone().filter(|task| !task.is_empty()),
+        archived: None,
+        kept: false,
         dir: dir.clone(),
     };
     std::fs::create_dir_all(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
@@ -432,6 +462,129 @@ pub fn set_project(company: &Company, channel: &Channel, project: Option<&str>) 
     let text = toml::to_string(&changed).map_err(|error| error.to_string())?;
     crate::write_atomic(&channel.dir.join("channel.toml"), text.as_bytes()).map_err(|error| error.to_string())?;
     Ok(changed)
+}
+
+/// Writes `channel` back to its `channel.toml`.
+fn save(channel: &Channel) -> Result<(), String> {
+    let text = toml::to_string(channel).map_err(|error| error.to_string())?;
+    crate::write_atomic(&channel.dir.join("channel.toml"), text.as_bytes()).map_err(|error| error.to_string())
+}
+
+/// A name for a channel about task `id` titled `title`: `opn-2-pr-readiness-checklist`, cut at a
+/// dash to fit the 32-letter limit.
+pub fn name_for_task(id: &str, title: &str) -> String {
+    let mut full = String::new();
+    for c in format!("{id} {title}").chars() {
+        if c.is_ascii_alphanumeric() {
+            full.push(c.to_ascii_lowercase());
+        } else if !full.is_empty() && !full.ends_with('-') {
+            full.push('-');
+        }
+    }
+    let full = full.trim_end_matches('-').to_string();
+    let id_part = clean_name(id);
+    if full.len() <= 32 {
+        return full;
+    }
+    let cut = &full[..32];
+    match cut.rfind('-') {
+        Some(at) if at > id_part.len() => cut[..at].to_string(),
+        _ => cut.trim_end_matches('-').to_string(),
+    }
+}
+
+/// The channel made for task `id`, archived or not, if there is one.
+pub fn for_task(company: &Path, id: &str) -> Option<Channel> {
+    list(company).into_iter().find(|channel| channel.task.as_deref() == Some(id))
+}
+
+/// Makes the channel for `task` (named by [`name_for_task`] unless `name` is given), linked to it,
+/// with `bots` as members (you are always in a channel). Its project and goal are the task's.
+/// Refuses a second channel for the same task.
+pub fn create_for_task(company: &Path, task: &crate::task::Task, project: &str, name: Option<&str>, bots: &[String]) -> Result<Channel, String> {
+    let id = task.id.clone().ok_or_else(|| "This task has no id yet.".to_string())?;
+    if let Some(old) = for_task(company, &id) {
+        return Err(format!("{id} already has #{}.", old.name));
+    }
+    let name = name.map(str::to_string).filter(|name| !clean_name(name).is_empty()).unwrap_or_else(|| name_for_task(&id, &task.title));
+    create(
+        company,
+        &NewChannel {
+            name,
+            purpose: format!("{id}: {}", task.title),
+            goal: task.goal,
+            project: Some(project.to_string()).filter(|project| !project.is_empty()),
+            members: bots.to_vec(),
+            task: Some(id),
+            ..NewChannel::default()
+        },
+    )
+}
+
+/// The bots on `task`, for its channel: its assignee, its reviewer, and the assignees of its
+/// sub-tasks (`children`), each once. Never you.
+pub fn task_bots(task: &crate::task::Task, children: &[crate::task::Task]) -> Vec<String> {
+    let mut bots: Vec<String> = Vec::new();
+    for bot in task.fox.iter().chain(task.reviewer.iter()).chain(children.iter().filter_map(|child| child.fox.as_ref())) {
+        if bot != GOD && !bot.is_empty() && !bots.contains(bot) {
+            bots.push(bot.clone());
+        }
+    }
+    bots
+}
+
+/// Archives `channel`: off the sidebar, read-only, kept on disk. Archiving twice is fine.
+pub fn archive(channel: &Channel) -> Result<Channel, String> {
+    let mut changed = channel.clone();
+    if changed.archived.is_none() {
+        changed.archived = Some(crate::time::rfc3339(std::time::SystemTime::now()));
+    }
+    save(&changed)?;
+    Ok(changed)
+}
+
+/// Puts an archived channel back in the sidebar.
+pub fn unarchive(channel: &Channel) -> Result<Channel, String> {
+    let mut changed = channel.clone();
+    changed.archived = None;
+    save(&changed)?;
+    Ok(changed)
+}
+
+/// Stops offering to archive a done task's channel ("Keep it").
+pub fn keep(channel: &Channel) -> Result<Channel, String> {
+    let mut changed = channel.clone();
+    changed.kept = true;
+    save(&changed)?;
+    Ok(changed)
+}
+
+/// Whether to offer archiving `channel`: it belongs to a task that is Done, isn't archived yet,
+/// and you didn't choose to keep it.
+pub fn offer_archive(channel: &Channel, task_done: bool) -> bool {
+    channel.task.is_some() && task_done && !channel.is_archived() && !channel.kept
+}
+
+/// Every archived channel, most recently archived first.
+pub fn archived(company: &Path) -> Vec<Channel> {
+    let mut channels: Vec<Channel> = list(company).into_iter().filter(Channel::is_archived).collect();
+    channels.sort_by(|a, b| b.archived.cmp(&a.archived).then_with(|| a.name.cmp(&b.name)));
+    channels
+}
+
+/// Every channel that isn't archived, by name: the ones the sidebar shows and posts can go to.
+pub fn open(company: &Path) -> Vec<Channel> {
+    list(company).into_iter().filter(|channel| !channel.is_archived()).collect()
+}
+
+/// Deletes an archived channel: its folder and every post, for good. Refuses one that isn't
+/// archived, so a delete is always two steps. The task it was made for is not touched.
+pub fn delete(channel: &Channel) -> Result<(), String> {
+    let fresh = get(channel.dir.parent().and_then(Path::parent).unwrap_or(Path::new("")), &channel.name);
+    if !fresh.as_ref().is_some_and(Channel::is_archived) {
+        return Err(format!("Archive #{} before deleting it.", channel.name));
+    }
+    std::fs::remove_dir_all(&channel.dir).map_err(|error| format!("#{}: {error}", channel.name))
 }
 
 /// Adds `worker` (a hired worker's id) to the channel's members: it sees every message.
@@ -1063,12 +1216,23 @@ fn flat(text: &str) -> String {
 
 /// Appends `post` to `channel` (made if missing): for a skill's answer in your notes.
 pub fn append_to(channel: &Channel, post: &Post) -> Result<(), String> {
+    refuse_archived(channel)?;
     std::fs::create_dir_all(&channel.dir).map_err(|error| format!("{}: {error}", channel.dir.display()))?;
     append(channel, post)
 }
 
+/// Errs when `channel` is archived on disk (read fresh: the copy in hand may be old).
+fn refuse_archived(channel: &Channel) -> Result<(), String> {
+    let toml = crate::read_regular(&channel.dir.join("channel.toml"));
+    if toml.and_then(|text| toml::from_str::<Channel>(&text).ok()).is_some_and(|on_disk| on_disk.is_archived()) {
+        return Err(format!("#{} is archived. Unarchive it to post there.", channel.name));
+    }
+    Ok(())
+}
+
 /// Appends `post` as one line, after a fresh line break if a crash cut the last one off.
 fn append(channel: &Channel, post: &Post) -> Result<(), String> {
+    refuse_archived(channel)?;
     let mut line = serde_json::to_string(post).map_err(|error| error.to_string())?;
     line.push('\n');
     if crate::read_regular(&channel.messages_file()).is_some_and(|text| !text.is_empty() && !text.ends_with('\n')) {
@@ -1620,4 +1784,116 @@ mod tests {
         assert_eq!(posts(&channel).iter().map(|p| p.text.as_str()).collect::<Vec<_>>(), ["first", "second"]);
         assert!(post(&company, &channel, &Sender::You, &"x".repeat(MAX_BODY + 1), None, &[]).is_err());
     }
+
+    fn a_task(id: Option<&str>, fox: Option<&str>, reviewer: Option<&str>) -> crate::task::Task {
+        crate::task::Task {
+            key: String::new(),
+            n: None,
+            id: id.map(str::to_string),
+            goal: Some(1),
+            parent: None,
+            deps: Vec::new(),
+            labels: Vec::new(),
+            reviewer: reviewer.map(str::to_string),
+            by: None,
+            started_at: None,
+            blocked: None,
+            stem: String::new(),
+            title: "PR-readiness checklist".into(),
+            status: crate::task::TaskStatus::default(),
+            fox: fox.map(str::to_string),
+            agent: None,
+            base: None,
+            branch: None,
+            created: String::new(),
+            updated: String::new(),
+            merged_commit: None,
+            pr: None,
+            merges_on_github: false,
+            body: String::new(),
+            dir: PathBuf::new(),
+            file: None,
+            legacy: false,
+            archived: false,
+        }
+    }
+
+    fn opn2(fox: Option<&str>, reviewer: Option<&str>) -> crate::task::Task {
+        a_task(Some("OPN-2"), fox, reviewer)
+    }
+
+    #[test]
+    fn task_channel_names_fit_the_limit() {
+        assert_eq!(name_for_task("OPN-2", "PR-readiness checklist"), "opn-2-pr-readiness-checklist");
+        let long = name_for_task("OPN-12", "Write the contributor guide for every outside repository");
+        assert!(long.len() <= 32 && long.starts_with("opn-12-") && !long.ends_with('-'), "{long}");
+        assert_eq!(long, "opn-12-write-the-contributor");
+    }
+
+    #[test]
+    fn task_bots_are_assignee_reviewer_and_subtask_assignees_once() {
+        let task = opn2(Some("fern"), Some(GOD));
+        let child = a_task(None, Some("wren"), None);
+        let again = a_task(None, Some("fern"), None);
+        assert_eq!(task_bots(&task, &[child, again]), vec!["fern".to_string(), "wren".to_string()]);
+    }
+
+    #[test]
+    fn a_task_channel_is_linked_once_and_untagged_posts_go_to_its_bots() {
+        let (_dir, company) = company();
+        let task = opn2(Some("fern"), None);
+        let made = create_for_task(&company.path, &task, "shop", None, &["fern".into(), "wren".into()]).unwrap();
+        assert_eq!(made.name, "opn-2-pr-readiness-checklist");
+        assert_eq!(made.task.as_deref(), Some("OPN-2"));
+        assert_eq!(made.project.as_deref(), Some("shop"));
+        assert_eq!(made.members, vec!["fern".to_string(), "wren".to_string()]);
+        assert_eq!(for_task(&company.path, "OPN-2").map(|channel| channel.name), Some(made.name.clone()));
+        assert!(create_for_task(&company.path, &task, "shop", Some("other"), &[]).unwrap_err().contains("already has #opn-2-pr-readiness-checklist"));
+        // No @-mention: every member bot, never nobody.
+        assert_eq!(everyone(&company, &get(&company.path, &made.name).unwrap()), vec!["fern".to_string(), "wren".to_string()]);
+    }
+
+    #[test]
+    fn archive_offer_waits_for_done_and_stops_after_keep() {
+        let (_dir, company) = company();
+        let made = create_for_task(&company.path, &opn2(Some("fern"), None), "shop", None, &["fern".into()]).unwrap();
+        assert!(!offer_archive(&made, false), "never while the task is open");
+        assert!(offer_archive(&made, true));
+        let kept = keep(&made).unwrap();
+        assert!(!offer_archive(&get(&company.path, &kept.name).unwrap(), true), "Keep it is remembered");
+        let plain = create(&company.path, &NewChannel { name: "general".into(), ..NewChannel::default() }).unwrap();
+        assert!(!offer_archive(&plain, true), "only a task's channel");
+    }
+
+    #[test]
+    fn archived_channels_leave_the_sidebar_stay_readable_and_refuse_posts() {
+        let (_dir, company) = company();
+        let made = create_for_task(&company.path, &opn2(Some("fern"), None), "shop", None, &["fern".into()]).unwrap();
+        note(&made, "", "Started").unwrap();
+        let archived_one = archive(&made).unwrap();
+        assert!(archived_one.is_archived());
+        assert!(!open(&company.path).iter().any(|channel| channel.name == made.name), "off the sidebar");
+        assert_eq!(archived(&company.path).len(), 1);
+        assert_eq!(posts(&archived_one).len(), 1, "still readable");
+        // The copy in hand is old: the check reads the file.
+        assert!(note(&made, "", "More").unwrap_err().contains("is archived"));
+        assert!(create(&company.path, &NewChannel { name: made.name.clone(), ..NewChannel::default() }).unwrap_err().contains("archived"));
+        let back = unarchive(&archived_one).unwrap();
+        assert!(open(&company.path).iter().any(|channel| channel.name == back.name));
+        note(&back, "", "More").unwrap();
+    }
+
+    #[test]
+    fn delete_needs_archive_first_and_leaves_the_task_alone() {
+        let (_dir, company) = company();
+        let made = create_for_task(&company.path, &opn2(Some("fern"), None), "shop", None, &["fern".into()]).unwrap();
+        assert!(delete(&made).unwrap_err().contains("Archive #"));
+        assert!(made.dir.exists());
+        let gone = archive(&made).unwrap();
+        delete(&gone).unwrap();
+        assert!(!gone.dir.exists());
+        assert!(get(&company.path, &gone.name).is_none());
+        assert!(for_task(&company.path, "OPN-2").is_none(), "the task can get a new channel");
+    }
+
 }

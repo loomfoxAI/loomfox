@@ -1854,6 +1854,7 @@ impl Shell {
                     "storefront" => Page::Storefront,
                     "discovery" => Page::Discovery,
                     "activity" => Page::Activity,
+                    "archived" => Page::Archived,
                     _ => Page::Home,
                 };
                 self.go(page, cx);

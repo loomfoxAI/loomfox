@@ -242,7 +242,7 @@ pub fn channel(global: &Global, command: crate::cli::ChannelCommand) -> Result<O
     let find = |name: &str| channel::get(company, name).ok_or_else(|| format!("There is no #{} in {}.", channel::clean_name(name), here.company.name));
     match command {
         ChannelCommand::List => {
-            let channels = channel::list(company);
+            let channels = channel::open(company);
             let lines: Vec<String> = channels
                 .iter()
                 .map(|item| if item.purpose.is_empty() { format!("#{}", item.name) } else { format!("#{}  {}", item.name, item.purpose) })

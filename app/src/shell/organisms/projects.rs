@@ -569,6 +569,7 @@ mod tests {
             rows: vec![task(0, "2026-12-01T10:00:00Z"), task(2, "2026-12-03T09:00:00Z")],
             home: Default::default(),
             channels: Vec::new(),
+            archived_channels: Vec::new(),
             arrivals: Default::default(),
             runs: Default::default(),
             workflows: Vec::new(),
