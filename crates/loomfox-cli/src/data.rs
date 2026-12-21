@@ -118,7 +118,7 @@ fn project_json(project: &Project) -> Value {
         "repo": project.repo(),
         "git_trusted": project.repo().is_some_and(|repo| loomfox_core::git::trusted(&repo)),
         "hidden": project.hidden,
-        "land_on_main": project.land_on_main,
+        "land_on_main": loomfox_core::land::turned_on(project).is_some(),
     })
 }
 

@@ -983,6 +983,8 @@ fn company(globe: &Globe, company: loomfox_core::Company) -> CompanyView {
             }
         }
         let hooks_off = repo.as_deref().is_some_and(|repo| !git::trusted(repo));
+        // Only your recorded choice counts, not project.toml alone (a bot can write it).
+        let land_on_main = loomfox_core::land::turned_on(&project).is_some();
         projects.push(ProjectView {
             hooks_off,
             id: project.id.clone(),
@@ -993,7 +995,7 @@ fn company(globe: &Globe, company: loomfox_core::Company) -> CompanyView {
             hidden: project.hidden,
             icon: project.icon.clone(),
             editor: project.editor.clone(),
-            land_on_main: project.land_on_main,
+            land_on_main,
             lead: project.lead.clone(),
             detached,
         });

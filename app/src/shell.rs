@@ -885,6 +885,11 @@ impl Shell {
 
     /// A worktree gets a shell tab the first time it is shown.
     fn ensure_tabs(&mut self, cx: &mut Context<Self>) {
+        // Unit tests never start the user's login shell (its rc files, a PTY thread the test
+        // scheduler can't track).
+        if cfg!(test) {
+            return;
+        }
         if let Some(path) = self.selected.clone()
             && !self.tab_sets.contains_key(&path)
         {

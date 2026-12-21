@@ -1508,12 +1508,19 @@ pub enum MergeError {
 /// checked out (which fails cleanly if local changes there would be overwritten) or by
 /// `update-ref`. Returns the new commit.
 pub fn merge_branch(repo: &Path, base: &str, branch: &str, message: &str) -> Result<String, MergeError> {
-    let rev = |name: &str| {
-        git(repo, &["rev-parse", "--verify", &format!("refs/heads/{name}")])
-            .map(|sha| sha.trim().to_string())
-            .map_err(MergeError::Git)
-    };
-    let (base_sha, branch_sha) = (rev(base)?, rev(branch)?);
+    let branch_sha = git(repo, &["rev-parse", "--verify", &format!("refs/heads/{branch}")])
+        .map(|sha| sha.trim().to_string())
+        .map_err(MergeError::Git)?;
+    merge_commit_into(repo, base, &branch_sha, message)
+}
+
+/// [`merge_branch`] for one exact commit (`branch_sha`, a full id) rather than whatever a
+/// branch points at now.
+pub fn merge_commit_into(repo: &Path, base: &str, branch_sha: &str, message: &str) -> Result<String, MergeError> {
+    let base_sha = git(repo, &["rev-parse", "--verify", &format!("refs/heads/{base}")])
+        .map(|sha| sha.trim().to_string())
+        .map_err(MergeError::Git)?;
+    let branch_sha = branch_sha.to_string();
     let (ok, out, err) = git_output(repo, &["merge-tree", "--write-tree", "--name-only", &base_sha, &branch_sha])
         .map_err(MergeError::Git)?;
     let mut lines = out.lines();
@@ -1545,6 +1552,34 @@ pub fn merge_branch(repo: &Path, base: &str, branch: &str, message: &str) -> Res
             .map_err(MergeError::Git)?,
     };
     Ok(commit_sha)
+}
+
+/// The full commit id `name` (a full ref such as `refs/heads/main`, or `HEAD`) points at.
+pub fn commit_of(repo: &Path, name: &str) -> Option<String> {
+    git(repo, &["rev-parse", "--verify", "--quiet", &format!("{name}^{{commit}}")])
+        .ok()
+        .map(|sha| sha.trim().to_string())
+        .filter(|sha| !sha.is_empty())
+}
+
+/// The full ids of `commit`'s parents, in order.
+pub fn parents_of(repo: &Path, commit: &str) -> Option<Vec<String>> {
+    let line = git(repo, &["rev-list", "--parents", "-n", "1", commit]).ok()?;
+    let mut ids = line.split_whitespace().map(str::to_string);
+    ids.next()?;
+    Some(ids.collect())
+}
+
+/// Whether `commit` is exactly a clean merge of its two parents: two parents, and the tree
+/// `git merge-tree` makes of them. Nothing else slipped into it.
+pub fn is_plain_merge(repo: &Path, commit: &str) -> bool {
+    let Some(parents) = parents_of(repo, commit).filter(|parents| parents.len() == 2) else { return false };
+    let made = git_output(repo, &["merge-tree", "--write-tree", &parents[0], &parents[1]])
+        .ok()
+        .filter(|(ok, _, _)| *ok)
+        .and_then(|(_, out, _)| out.lines().next().map(|tree| tree.trim().to_string()));
+    let tree = git(repo, &["rev-parse", "--verify", "--quiet", &format!("{commit}^{{tree}}")]).ok().map(|tree| tree.trim().to_string());
+    made.is_some() && made == tree
 }
 
 /// Removes the worktree folder `dir` (`force`: even with changes) and prunes git's record of it.

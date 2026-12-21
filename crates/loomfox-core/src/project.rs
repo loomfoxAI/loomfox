@@ -329,8 +329,14 @@ pub fn set_land_on_main(company: &Path, id: &str, on: bool) -> Result<Project, S
     let project = listed_project(company, id)?;
     let file = project.path.join("project.toml");
     if on {
+        let repo = project.repo().ok_or("Only a project with a git repository can land on main.")?;
+        let target = crate::land::default_target(&repo).ok_or("Loomfox can't tell which branch is this repository's main.")?;
+        // Your choice goes in Loomfox's own state first: project.toml alone (which a bot can
+        // write) never turns it on.
+        crate::land::record(&project, Some(&target))?;
         fox::set_top_level_value(&file, "land_on_main", toml::Value::Boolean(true))?;
     } else {
+        crate::land::record(&project, None)?;
         fox::remove_top_level(&file, "land_on_main")?;
     }
     Ok(Project::open(project.path))
@@ -598,21 +604,30 @@ pub(crate) mod tests {
     fn land_on_main_is_off_by_default_kept_in_project_toml_and_off_removes_it() {
         let dir = tempfile::tempdir().unwrap();
         let company = dir.path();
+        let folder = create_project(
+            company,
+            &NewProject { name: "Notes".into(), kind: ProjectKind::Folder, source: Source::Empty, lead: None, trust_hooks: false },
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(set_land_on_main(company, &folder.id, true).unwrap_err().contains("git repository"), "a folder has no main");
         let site = create_project(
             company,
-            &NewProject { name: "Site".into(), kind: ProjectKind::Folder, source: Source::Empty, lead: None, trust_hooks: false },
+            &NewProject { name: "Site".into(), kind: ProjectKind::Code, source: Source::Init, lead: None, trust_hooks: false },
             &mut |_| {},
         )
         .unwrap();
         let file = site.path.join("project.toml");
         let before = std::fs::read_to_string(&file).unwrap();
-        assert!(!site.land_on_main, "off for every project until you turn it on");
+        assert!(!site.land_on_main && crate::land::turned_on(&site).is_none(), "off for every project until you turn it on");
         let on = set_land_on_main(company, &site.id, true).unwrap();
         assert!(on.land_on_main && Project::open(&site.path).land_on_main);
         assert!(std::fs::read_to_string(&file).unwrap().contains("land_on_main = true"));
+        let target = crate::land::default_target(&on.repo().unwrap());
+        assert!(target.is_some() && crate::land::turned_on(&on) == target, "and recorded in Loomfox's state, with its branch");
         assert_eq!(on.name, "Site", "the other keys stay");
         let off = set_land_on_main(company, &site.id, false).unwrap();
-        assert!(!off.land_on_main);
+        assert!(!off.land_on_main && crate::land::turned_on(&off).is_none());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), before, "off reads as the file did before");
         assert!(set_land_on_main(company, "nope", true).is_err());
     }

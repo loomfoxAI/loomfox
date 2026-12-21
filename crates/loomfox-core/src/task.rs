@@ -1191,11 +1191,16 @@ pub(crate) fn merge_commit(repo: &Path, base: &str, branch: &str, task: &Task) -
     if let Some(commit) = task.merged_commit.clone().filter(|_| in_target()) {
         return Ok(commit);
     }
-    let label = task.n.map(|n| format!("task {n}")).unwrap_or_else(|| "task".into());
-    git::merge_branch(repo, target, branch, &format!("Merge {label}: {}", task.title)).map_err(|error| match error {
+    git::merge_branch(repo, target, branch, &merge_message(task)).map_err(|error| match error {
         git::MergeError::Conflicts(files) => TaskError::Conflicts(files),
         git::MergeError::Git(message) => TaskError::Message(message),
     })
+}
+
+/// The message of a task's merge commit: "Merge task 4: Add a terms page".
+pub(crate) fn merge_message(task: &Task) -> String {
+    let label = task.n.map(|n| format!("task {n}")).unwrap_or_else(|| "task".into());
+    format!("Merge {label}: {}", task.title)
 }
 
 /// After [`merge_commit`]: removes the task's folder and branch and marks it Done with the merge

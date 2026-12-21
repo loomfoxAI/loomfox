@@ -257,10 +257,11 @@ impl Shell {
         match status {
             TaskStatus::Review => {
                 // In a project that lands on main the button says that is what approving does.
+                // It names the branch, read with the task: the one the approval is bound to.
                 let label = match (self.shown_task_lands(), self.tp.landing) {
-                    (_, true) => t!("brief.landing"),
-                    (true, false) => t!("brief.approve_land"),
-                    (false, false) => t!("brief.approve_done"),
+                    (Some(base), true) => t!("brief.landing", base = base),
+                    (Some(base), false) => t!("brief.approve_land", base = base),
+                    (None, _) => t!("brief.approve_done"),
                 };
                 Some(probed(
                     "tp-approve",
@@ -842,6 +843,8 @@ mod tests {
     /// `on`), and Nadia's task in review with `file` committed on its branch.
     fn code_root(on: bool, file: &str) -> (tempfile::TempDir, PathBuf, loomfox_core::Project, Task) {
         let (dir, root, folder, _) = page_root(TaskStatus::Todo);
+        // Loomfox's own state (trust, the recorded land-on-main choice) stays in the test folder.
+        loomfox_core::git::use_trust_file_on_this_thread(dir.path().join("state/trusted-repos.toml"));
         std::fs::remove_dir_all(&folder.path).unwrap();
         let company = root.join("globes/demo/companies/opn");
         let new = loomfox_core::project::NewProject {
@@ -884,7 +887,8 @@ mod tests {
         let (_dir, root, project, made) = code_root(true, "terms.md");
         let (shell, cx) = open_page(cx, &root, &made.key);
         assert!(shown(cx, "tp-approve"));
-        assert!(shell.read_with(cx, |shell, _| shell.shown_task_lands()), "the button reads Approve & land on main");
+        let target = shell.read_with(cx, |shell, _| shell.shown_task_lands());
+        assert!(target.is_some(), "the button reads Approve & land on {target:?}");
         click(cx, "tp-approve");
         cx.run_until_parked();
         assert_eq!(status_on_disk(&project, &made.key), TaskStatus::Done);
@@ -907,10 +911,27 @@ mod tests {
     }
 
     #[gpui::test]
+    fn work_added_after_the_page_was_read_is_not_landed(cx: &mut TestAppContext) {
+        let (_dir, root, project, made) = code_root(true, "terms.md");
+        let (shell, cx) = open_page(cx, &root, &made.key);
+        // The bot commits more after you looked: approving what you saw must not land it.
+        std::fs::write(made.dir.join("later.md"), "unseen\n").unwrap();
+        for args in [&["add", "-A"][..], &["-c", "user.name=Ren", "-c", "user.email=ren@kitsune.studio", "-c", "commit.gpgsign=false", "commit", "-qm", "Later"][..]] {
+            assert!(std::process::Command::new("git").arg("-C").arg(&made.dir).args(args).status().unwrap().success());
+        }
+        click(cx, "tp-approve");
+        cx.run_until_parked();
+        assert_eq!(status_on_disk(&project, &made.key), TaskStatus::Review);
+        let error = shell.read_with(cx, |shell, _| shell.co.error.clone()).unwrap_or_default();
+        assert!(error.contains("changed after you looked"), "{error}");
+        assert!(!project.path.join("repo/terms.md").exists(), "main untouched");
+    }
+
+    #[gpui::test]
     fn with_land_on_main_off_approve_is_unchanged(cx: &mut TestAppContext) {
         let (_dir, root, project, made) = code_root(false, "terms.md");
         let (shell, cx) = open_page(cx, &root, &made.key);
-        assert!(!shell.read_with(cx, |shell, _| shell.shown_task_lands()), "the button reads Approve & mark done");
+        assert_eq!(shell.read_with(cx, |shell, _| shell.shown_task_lands()), None, "the button reads Approve & mark done");
         click(cx, "tp-approve");
         assert_eq!(status_on_disk(&project, &made.key), TaskStatus::Done);
         assert!(!project.path.join("repo/terms.md").exists(), "nothing merged: Merge does that");

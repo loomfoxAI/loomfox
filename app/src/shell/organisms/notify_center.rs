@@ -399,6 +399,8 @@ impl Shell {
                     use loomfox_core::mail::Kind as MailKind;
                     let about = mail_about(mail);
                     let (level, text) = match mail.kind {
+                        // A note from Loomfox itself: what happened, as the line.
+                        _ if mail.from == GOD => (Level::NeedsYou, about.clone()),
                         MailKind::Question => (Level::NeedsYou, t!("notify.asked_question").into_owned()),
                         MailKind::Reply => (Level::NeedsYou, t!("notify.replied").into_owned()),
                         MailKind::Message => (Level::NeedsYou, t!("notify.sent_message").into_owned()),
