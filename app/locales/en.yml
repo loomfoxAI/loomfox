@@ -2880,6 +2880,8 @@ phones.line: "Answer Needs you, chat with your bots and check tasks from your ph
 phones.pair_title: "Pair a phone"
 phones.pair_line: "Install Loomfox on your phone, then press Show code and scan it. The code lasts 10 minutes and works once."
 phones.mac_only: "Pairing a phone works on a Mac for now."
+phones.tampered: "Phone pairing is turned off because its Keychain item was changed by another app. Remove all phones to reset."
+phones.reset: "Remove all phones"
 phones.show_code: "Show code"
 phones.scan_title: "Scan this with your phone"
 phones.scan_line: "Open Loomfox on your phone. It asks to scan a code on first launch."

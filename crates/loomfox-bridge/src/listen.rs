@@ -24,7 +24,7 @@ use tungstenite::protocol::WebSocketConfig;
 
 use crate::pairing::{self, Offer};
 use crate::proto::{self, Hello, Reply};
-use crate::store::{self, Keystore, MacKey, Phones};
+use crate::store::{self, MacKey, Store};
 use crate::Service;
 
 /// Connections at once, and of those, ones not yet past the handshake.
@@ -51,19 +51,13 @@ pub const MAX_PER_PHONE: usize = 2;
 /// The longest an address waits after failing, doubling from a second.
 pub const MAX_BACKOFF: Duration = Duration::from_secs(5 * 60);
 
-/// How often the listener re-reads the paired phones, so one signed out elsewhere (another
-/// Loomfox process) is cut off too.
-const WATCH_EVERY: Duration = Duration::from_millis(500);
-
 /// What to listen with.
 #[derive(Clone)]
 pub struct Config {
     /// The folder of globes.
     pub root: PathBuf,
-    /// Where the paired phones are kept ([`store::dir`]).
-    pub dir: PathBuf,
-    /// The bridge's secret: the Mac's key and what vouches for each paired phone.
-    pub keystore: Arc<dyn Keystore>,
+    /// The Mac's key and the paired phones (shared with Settings › Phones).
+    pub store: Arc<Store>,
     /// The addresses to bind ([`addresses`]).
     pub addrs: Vec<IpAddr>,
     pub port: u16,
@@ -82,7 +76,7 @@ pub type Pause = Arc<dyn Fn(&str) + Send + Sync>;
 
 impl std::fmt::Debug for Config {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Config").field("root", &self.root).field("dir", &self.dir).field("addrs", &self.addrs).field("port", &self.port).finish_non_exhaustive()
+        f.debug_struct("Config").field("root", &self.root).field("addrs", &self.addrs).field("port", &self.port).finish_non_exhaustive()
     }
 }
 
@@ -102,7 +96,7 @@ struct Live {
 
 struct Shared {
     key: MacKey,
-    phones: Phones,
+    phones: Arc<Store>,
     port: u16,
     follow_network: bool,
     /// The addresses listened on now, and their accept loops.
@@ -131,9 +125,8 @@ impl Listener {
     /// is listening already, or (unless it follows the network, and waits for one) there is no
     /// LAN or Tailscale address.
     pub fn start<E: Env + Send + Sync + 'static>(config: Config, env: E) -> Result<Self, String> {
-        let key = MacKey::from(config.keystore.as_ref())?;
-        let phones = Phones::in_dir(&config.dir, config.keystore.clone());
-        phones.list()?;
+        let key = config.store.mac_key()?;
+        let phones = config.store.clone();
         let service = Service::new(config.root.clone(), env);
         let shared = Arc::new(Shared {
             key,
@@ -217,6 +210,19 @@ impl Listener {
             self.shared.cut(&key);
         }
         Ok(removed)
+    }
+
+    /// Remove all phones: every phone is signed out and cut off, the record (tampered or not)
+    /// deleted, and the Mac gets a new key the next time it listens.
+    pub fn reset(&self) -> Result<(), String> {
+        let _acting = self.shared.acting.lock().unwrap_or_else(|poison| poison.into_inner());
+        self.cancel_code();
+        self.shared.phones.reset()?;
+        let all: Vec<[u8; 32]> = self.shared.live.lock().unwrap_or_else(|poison| poison.into_inner()).keys().copied().collect();
+        for key in all {
+            self.shared.cut(&key);
+        }
+        Ok(())
     }
 
     /// The keys (hex) of the phones connected now.
@@ -368,10 +374,10 @@ fn accept_loop(shared: &Arc<Shared>, listener: &TcpListener, at: SocketAddr) {
     }
 }
 
-/// Cuts off phones signed out elsewhere and, when it follows the network, keeps the bound
-/// addresses in step with the Mac's.
+/// When it follows the network, keeps the bound addresses in step with the Mac's. (Signing out
+/// goes through [`Listener::sign_out`], which cuts the phone off; every request checks the list
+/// again besides.)
 fn watch(shared: &Arc<Shared>) {
-    let mut last = Instant::now();
     let mut looked = Instant::now();
     while !shared.stop.load(Ordering::SeqCst) {
         // Short sleeps, so stopping never waits long.
@@ -379,19 +385,6 @@ fn watch(shared: &Arc<Shared>) {
         if shared.follow_network && looked.elapsed() >= ADDRESSES_EVERY {
             looked = Instant::now();
             follow(shared);
-        }
-        if last.elapsed() < WATCH_EVERY {
-            continue;
-        }
-        last = Instant::now();
-        // A list that can't be read cuts nobody off here; requests are refused meanwhile.
-        let Ok(phones) = shared.phones.list() else { continue };
-        let keys: Vec<[u8; 32]> = shared.live.lock().unwrap_or_else(|poison| poison.into_inner()).keys().copied().collect();
-        for key in keys {
-            let hex = store::hex(&key);
-            if !phones.iter().any(|phone| phone.key == hex) {
-                shared.cut(&key);
-            }
         }
     }
 }

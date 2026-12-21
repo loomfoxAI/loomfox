@@ -2884,6 +2884,8 @@ phones.line: "휴대폰에서 확인할 일에 답하고, 봇과 대화하고, �
 phones.pair_title: "휴대폰 연결"
 phones.pair_line: "휴대폰에 Loomfox를 설치한 다음 코드 보기를 눌러 스캔하세요. 코드는 10분 동안 한 번만 쓸 수 있어요."
 phones.mac_only: "지금은 Mac에서만 휴대폰을 연결할 수 있어요."
+phones.tampered: "다른 앱이 키체인 항목을 바꿔서 휴대폰 연결이 꺼졌어요. 모든 휴대폰을 지우면 다시 켤 수 있어요."
+phones.reset: "모든 휴대폰 지우기"
 phones.show_code: "코드 보기"
 phones.scan_title: "휴대폰으로 스캔하세요"
 phones.scan_line: "휴대폰에서 Loomfox를 여세요. 처음 실행할 때 코드를 스캔하라고 안내해요."

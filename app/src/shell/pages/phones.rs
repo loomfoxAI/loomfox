@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use gpui::{AnyElement, Context, FontWeight, IntoElement, ParentElement, Styled, canvas, div, point, prelude::FluentBuilder, px, size};
 use loomfox_bridge::listen::{self, Listener};
-use loomfox_bridge::store::{self, Phone, Phones};
+use loomfox_bridge::store::{self, Phone, State, Store};
 
 use crate::shell::Shell;
 use crate::shell::pages::onboarding::probed;
@@ -37,24 +37,29 @@ pub(in crate::shell) struct PhonesUi {
 /// The QR code's side, in points.
 const QR_SIDE: f32 = 174.0;
 
-/// Where the paired phones are kept and the secret that vouches for them. A release app uses
-/// only its own state folder and the Keychain item it made. A screenshot run uses its scratch
-/// state folder and a made-up secret, never this Mac's. None where pairing isn't offered yet
-/// (not a Mac): it fails closed.
-fn phone_store() -> Option<(std::path::PathBuf, Arc<dyn store::Keystore>)> {
-    if cfg!(feature = "screenshot") {
-        let dir = std::env::var_os("LOOMFOX_STATE_DIR").filter(|dir| !dir.is_empty())?;
-        return Some((std::path::PathBuf::from(dir).join("bridge"), Arc::new(store::TestKeystore([7; 32]))));
-    }
-    #[cfg(target_os = "macos")]
-    {
-        // One per run, so the Keychain is asked once.
-        static KEYCHAIN: std::sync::OnceLock<Arc<loomfox_bridge::keychain::Keychain>> = std::sync::OnceLock::new();
-        let keychain: Arc<dyn store::Keystore> = KEYCHAIN.get_or_init(Default::default).clone();
-        Some((store::dir()?, keychain))
-    }
-    #[cfg(not(target_os = "macos"))]
-    None
+/// Where the Mac's key and the paired phones are kept, one per run. On a Mac running a build
+/// signed with a Developer ID: one Keychain item that app makes for itself. An unsigned build or
+/// a screenshot run keeps them in memory only (gone at quit), never in this Mac's Keychain.
+/// None where pairing isn't offered yet (not a Mac): it fails closed.
+fn phone_store() -> Option<Arc<Store>> {
+    static STORE: std::sync::OnceLock<Option<Arc<Store>>> = std::sync::OnceLock::new();
+    STORE
+        .get_or_init(|| {
+            #[cfg(target_os = "macos")]
+            {
+                let team = if cfg!(feature = "screenshot") { None } else { loomfox_bridge::keychain::team() };
+                // A screenshot run can show the changed-item state (LOOMFOX_SCREENSHOT_PHONES=tampered).
+                let tampered = cfg!(feature = "screenshot") && std::env::var("LOOMFOX_SCREENSHOT_PHONES").is_ok_and(|phones| phones == "tampered");
+                Some(match team {
+                    Some(team) => Store::new(loomfox_bridge::keychain::Keychain::new(team)),
+                    None if tampered => Store::new(store::MemoryVault::holding(store::Read::Tampered)),
+                    None => Store::new(store::MemoryVault::default()),
+                })
+            }
+            #[cfg(not(target_os = "macos"))]
+            None
+        })
+        .clone()
 }
 
 impl Shell {
@@ -62,8 +67,8 @@ impl Shell {
     /// list (and so the Keychain, which may ask you) is read off the UI thread; the link then
     /// starts with the secret already read.
     pub(crate) fn start_phone_link_if_paired(&mut self, cx: &mut Context<Self>) {
-        let Some((dir, keystore)) = phone_store() else { return };
-        let reading = cx.background_executor().spawn(async move { Phones::in_dir(&dir, keystore).list().is_ok_and(|phones| !phones.is_empty()) });
+        let Some(store) = phone_store() else { return };
+        let reading = cx.background_executor().spawn(async move { store.list().is_ok_and(|phones| !phones.is_empty()) });
         cx.spawn(async move |this, cx| {
             if reading.await {
                 let _ = this.update(cx, |this, cx| {
@@ -79,7 +84,10 @@ impl Shell {
         if self.phones.listener.is_some() {
             return Ok(());
         }
-        let (dir, keystore) = phone_store().ok_or_else(|| t!("phones.mac_only").to_string())?;
+        let store = phone_store().ok_or_else(|| t!("phones.mac_only").to_string())?;
+        if store.state()? == State::Tampered {
+            return Err(t!("phones.tampered").to_string());
+        }
         let root = self.root.clone().ok_or("There is no Loomfox folder yet.")?;
         // A screenshot run listens on loopback only, never on this Mac's network.
         let (addrs, port) = if cfg!(feature = "screenshot") {
@@ -87,7 +95,7 @@ impl Shell {
         } else {
             (listen::addresses(), loomfox_bridge::proto::PORT)
         };
-        let config = listen::Config { root, dir, keystore, addrs, port, follow_network: !cfg!(feature = "screenshot"), pause: None };
+        let config = listen::Config { root, store, addrs, port, follow_network: !cfg!(feature = "screenshot"), pause: None };
         let env = crate::host::AppEnv { no_host: t!("ch.no_host").into() };
         self.phones.listener = Some(Listener::start(config, env)?);
         Ok(())
@@ -104,10 +112,6 @@ impl Shell {
     /// Show code / Show new code.
     pub(in crate::shell) fn show_phone_code(&mut self, cx: &mut Context<Self>) {
         self.phones.error = None;
-        // You asked again: a Keychain read refused before may ask once more.
-        if let Some((_, keystore)) = phone_store() {
-            keystore.retry();
-        }
         let shown = self.start_phone_link().and_then(|()| {
             let listener = self.phones.listener.as_ref().ok_or("No link")?;
             let (uri, expires) = listener.show_code()?;
@@ -138,12 +142,27 @@ impl Shell {
         self.phones.error = None;
         let signed_out = match &self.phones.listener {
             Some(listener) => listener.sign_out(&key),
-            None => phone_store().ok_or_else(|| t!("phones.mac_only").to_string()).and_then(|(dir, keystore)| Phones::in_dir(&dir, keystore).remove(&key)),
+            None => phone_store().ok_or_else(|| t!("phones.mac_only").to_string()).and_then(|store| store.remove(&key)),
         };
         if let Err(error) = signed_out {
             self.phones.error = Some(error);
         }
         self.stop_phone_link_if_idle();
+        cx.notify();
+    }
+
+    /// Remove all phones: signs every phone out and deletes the Keychain item (Loomfox's or a
+    /// changed one); the next pairing makes a new one with a new Mac key.
+    fn reset_phones(&mut self, cx: &mut Context<Self>) {
+        self.phones.error = None;
+        self.phones.code = None;
+        let reset = match self.phones.listener.take() {
+            Some(listener) => listener.reset(),
+            None => phone_store().ok_or_else(|| t!("phones.mac_only").to_string()).and_then(|store| store.reset()),
+        };
+        if let Err(error) = reset {
+            self.phones.error = Some(error);
+        }
         cx.notify();
     }
 
@@ -202,11 +221,21 @@ impl Shell {
                         .flex_col()
                         .gap_1()
                         .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child(t!("phones.pair_title").to_string()))
-                        .child(div().text_sm().text_color(theme.muted_foreground).child(t!("phones.pair_line").to_string())),
+                        .child(div().text_sm().text_color(theme.muted_foreground).child(if phone_store().and_then(|store| store.state().ok()) == Some(State::Tampered) {
+                            t!("phones.tampered").to_string()
+                        } else {
+                            t!("phones.pair_line").to_string()
+                        })),
                 )
                 .map(|card| {
-                    if phone_store().is_none() {
+                    let Some(store) = phone_store() else {
                         return card.child(div().text_sm().text_color(theme.muted_foreground).child(t!("phones.mac_only").to_string()));
+                    };
+                    if store.state().ok() == Some(State::Tampered) {
+                        return card.child(probed(
+                            "phones-reset",
+                            Button::new("phones-reset", t!("phones.reset").to_string()).variant(ButtonVariant::Outline).on_click(cx.listener(|this, _, _, cx| this.reset_phones(cx))),
+                        ));
                     }
                     card.child(probed(
                         "phones-show-code",
@@ -273,12 +302,15 @@ impl Shell {
         // The phones paired with this Mac.
         let phones: Result<Vec<Phone>, String> = match &self.phones.listener {
             Some(listener) => listener.phones(),
-            None => phone_store().map(|(dir, keystore)| Phones::in_dir(&dir, keystore).list()).unwrap_or_else(|| Ok(Vec::new())),
+            None => phone_store().map(|store| store.list()).unwrap_or_else(|| Ok(Vec::new())),
         };
         let connected = self.phones.listener.as_ref().map(Listener::connected).unwrap_or_default();
         let now = loomfox_core::time::now_secs();
         let rows: Vec<AnyElement> = match phones {
-            Err(error) => vec![div().px_4().py(px(13.0)).text_sm().text_color(theme.destructive).child(error).into_any_element()],
+            Err(error) if error == store::TAMPERED => vec![div().px_4().py(px(13.0)).text_sm().text_color(theme.muted_foreground).child(t!("phones.none").to_string()).into_any_element()],
+            Err(error) => {
+                vec![div().px_4().py(px(13.0)).text_sm().text_color(theme.destructive).child(error).into_any_element()]
+            },
             Ok(phones) if phones.is_empty() => vec![div().px_4().py(px(13.0)).text_sm().text_color(theme.muted_foreground).child(t!("phones.none").to_string()).into_any_element()],
             Ok(phones) => phones
                 .into_iter()

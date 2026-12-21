@@ -42,16 +42,8 @@ struct Fixture {
     _tmp: tempfile::TempDir,
     co: PathBuf,
     listener: Listener,
-    dir: PathBuf,
-}
-
-/// This Mac's secret in these tests: the Keychain's stand-in.
-fn keystore() -> Arc<dyn store::Keystore> {
-    Arc::new(store::TestKeystore([9; 32]))
-}
-
-fn phones_in(dir: &Path) -> store::Phones {
-    store::Phones::in_dir(dir, keystore())
+    /// The Mac's key and paired phones, held in memory: the Keychain item's stand-in.
+    store: Arc<store::Store>,
 }
 
 fn fixture() -> Fixture {
@@ -70,9 +62,13 @@ fn fixture_with(pause: Option<Pause>) -> Fixture {
     }
     std::fs::write(co.join("company.toml"), "name = \"Kitsune Studio\"\n").unwrap();
     loomfox_core::channel::create(&co, &loomfox_core::channel::NewChannel { name: "general".into(), ..Default::default() }).unwrap();
-    let dir = tmp.path().join("state/bridge");
-    let listener = Listener::start(Config { root, dir: dir.clone(), keystore: keystore(), addrs: vec!["127.0.0.1".parse().unwrap()], port: 0, follow_network: false, pause }, NoEnv).unwrap();
-    Fixture { _tmp: tmp, co, listener, dir }
+    let store = store::Store::new(store::MemoryVault::default());
+    let listener = Listener::start(config(root, store.clone(), pause), NoEnv).unwrap();
+    Fixture { _tmp: tmp, co, listener, store }
+}
+
+fn config(root: PathBuf, store: Arc<store::Store>, pause: Option<Pause>) -> Config {
+    Config { root, store, addrs: vec!["127.0.0.1".parse().unwrap()], port: 0, follow_network: false, pause }
 }
 
 fn command(co: &Path, target: &str) -> approval::Approval {
@@ -209,7 +205,7 @@ impl Link {
 }
 
 fn paired(fixture: &Fixture) -> Vec<store::Phone> {
-    phones_in(&fixture.dir).list().unwrap()
+    fixture.store.list().unwrap()
 }
 
 /// Shows a code, pairs `phone` with it and returns the link.
@@ -382,36 +378,30 @@ fn an_oversized_frame_or_a_request_in_pieces_ends_the_link() {
 }
 
 #[test]
-fn a_phone_signed_out_elsewhere_is_cut_off() {
+fn removing_all_phones_cuts_every_link_and_changes_the_macs_key() {
     let fixture = fixture();
     let phone = Phone::new();
-    let (mut link, _) = pair(&fixture, &phone);
-    // Signed out by another Loomfox process while connected: cut off within a moment.
-    phones_in(&fixture.dir).remove(&store::hex(&phone.public)).unwrap();
-    std::thread::sleep(Duration::from_millis(1200));
+    let (mut link, qr) = pair(&fixture, &phone);
+    fixture.listener.reset().unwrap();
     assert!(link.ask(json!({ "op": "needs" })).is_none());
+    assert!(paired(&fixture).is_empty());
+    // The old key gets nowhere, and a new listener has a new Mac key.
+    assert!(connect(&phone, qr.at, &qr.key, None).and_then(|mut link| link.ask(json!({ "op": "needs" }))).is_none());
+    let root = fixture._tmp.path().join("loomfox");
+    let again = Listener::start(config(root, fixture.store.clone(), None), NoEnv).unwrap();
+    assert_ne!(again.mac_key(), store::hex(&qr.key));
 }
 
 #[test]
-fn a_phone_written_into_the_list_by_something_else_gets_nowhere() {
-    let fixture = fixture();
-    let phone = Phone::new();
-    let key = store::unhex32(&fixture.listener.mac_key()).unwrap();
-    let at = fixture.listener.bound()[0];
-    // An agent running as you adds its own key to phones.json, with no MAC or another Mac's.
-    let mut planted = phones_in(&fixture.dir).add(&phone.public.clone().try_into().unwrap(), "Mine").unwrap();
-    let file = fixture.dir.join("phones.json");
-    for mac in [String::new(), "00".repeat(32)] {
-        planted.mac = mac;
-        std::fs::write(&file, serde_json::to_string(&[&planted]).unwrap()).unwrap();
-        assert!(paired(&fixture).is_empty());
-        assert!(connect(&phone, at, &key, None).and_then(|mut link| link.ask(json!({ "op": "needs" }))).is_none());
-        std::thread::sleep(Duration::from_millis(2100));
-    }
-    store::Phones::in_dir(&fixture.dir, Arc::new(store::TestKeystore([1; 32]))).add(&phone.public.clone().try_into().unwrap(), "Mine").unwrap();
-    assert!(paired(&fixture).is_empty());
-    std::thread::sleep(Duration::from_millis(4100));
-    assert!(connect(&phone, at, &key, None).and_then(|mut link| link.ask(json!({ "op": "needs" }))).is_none());
+fn a_record_another_program_made_means_no_listener_until_reset() {
+    state();
+    let tmp = tempfile::tempdir().unwrap();
+    let store = store::Store::new(store::MemoryVault::holding(store::Read::Tampered));
+    let refused = Listener::start(config(tmp.path().to_path_buf(), store.clone(), None), NoEnv).err().unwrap();
+    assert_eq!(refused, store::TAMPERED);
+    store.reset().unwrap();
+    let listener = Listener::start(config(tmp.path().to_path_buf(), store.clone(), None), NoEnv).unwrap();
+    assert!(listener.show_code().is_ok());
 }
 
 /// A pause that, at `point`, tells the test (`reached`) and waits for it (`go`).
@@ -508,11 +498,11 @@ fn nothing_is_paired_once_the_listener_stops() {
     };
     reached.recv_timeout(Duration::from_secs(10)).unwrap();
     // The app closes the link (Settings closed, app quitting) right then.
-    let Fixture { _tmp, listener, dir, .. } = fixture;
+    let Fixture { _tmp, listener, store, .. } = fixture;
     drop(listener);
     go.send(()).unwrap();
     assert!(trying.join().unwrap().is_none());
-    assert!(phones_in(&dir).list().unwrap().is_empty());
+    assert!(store.list().unwrap().is_empty());
 }
 
 #[test]
