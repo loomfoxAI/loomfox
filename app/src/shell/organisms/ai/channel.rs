@@ -111,7 +111,8 @@ impl Shell {
             let worktree = run.session.as_ref().and_then(|session| session.worktree.clone());
             out.extend(self.changed_rows(&trace.changed(line.turn), worktree.as_deref(), working, key, theme, cx));
         }
-        out
+        // One block: its rows sit together whatever gap the answer's parts have.
+        vec![div().w_full().min_w_0().flex().flex_col().children(out).into_any_element()]
     }
 
     /// A checkpoint row for each commit run `run` made in its folder, once it isn't working.

@@ -2120,6 +2120,16 @@ More text."#;
     }
 
     #[test]
+    fn a_notebook_cell_edit_shows_its_new_text() {
+        let edit = call(1, "n1", "NotebookEdit", json!({"notebook_path": "/w/a.ipynb", "cell_id": "c1", "new_source": "x = 1\nprint(x)"}));
+        let trace = read(&lines(&[prompt(0, "go"), edit, result(2, "n1", "Updated cell c1", false)]), &[], false);
+        let changed = trace.changed(Some(0));
+        assert_eq!((changed.len(), changed[0].path.as_str(), changed[0].added), (1, "/w/a.ipynb", 2));
+        assert!(changed[0].changes[0].made());
+        assert_eq!(shown(&changed[0].changes), ["+x = 1", "+print(x)"]);
+    }
+
+    #[test]
     fn a_binary_file_has_no_lines() {
         let trace = read(&lines(&[call(1, "w1", "Write", json!({"file_path": "a.bin", "content": "a\u{0}b\nc"})), result(2, "w1", "File created", false)]), &[], false);
         let change = &changes_of(&trace.items[0])[0];

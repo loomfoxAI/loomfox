@@ -12,7 +12,7 @@ use gpui::{AnyElement, ClipboardItem, Context, FontWeight, SharedString, StyledT
 use loomfox_core::run_trace::{Ask, FilesVerb, Item, PlanState, State, Trace};
 
 use crate::data::{CompanyView, DispatchView, Turn};
-use crate::shell::organisms::ai::changes::newest_edit;
+use crate::shell::organisms::ai::changes::{file_name, newest_edit};
 use crate::shell::organisms::ai::model::{Copied, elapsed, files_words, turn_copy};
 use crate::shell::organisms::ai::trace::{Words, kids, words};
 use crate::shell::Shell;
@@ -179,15 +179,6 @@ pub(in crate::shell) fn worked_words(secs: u64) -> String {
 /// How long, for a folded row: "18s", "1m 12s".
 fn took(secs: Option<u64>) -> Option<String> {
     secs.filter(|secs| *secs > 0).map(elapsed)
-}
-
-/// `path` inside `worktree`, else as it is.
-fn short_path(path: &str, worktree: Option<&std::path::Path>) -> String {
-    worktree
-        .and_then(|worktree| std::path::Path::new(path).strip_prefix(worktree).ok())
-        .map(|rest| rest.display().to_string())
-        .filter(|rest| !rest.is_empty())
-        .unwrap_or_else(|| path.to_string())
 }
 
 /// The byte ranges of a failed command's lines that say what went wrong (an error, a failed
@@ -581,7 +572,7 @@ impl Shell {
                     out.extend(self.test_rows(key, target, *secs, tests, open, theme, cx));
                     return out;
                 }
-                let shown = if command { target.trim().to_string() } else { format!("{tool} {}", short_path(target, worktree)).trim_end().to_string() };
+                let shown = if command { target.trim().to_string() } else { format!("{tool} {}", file_name(target, worktree)).trim_end().to_string() };
                 if *ask == Some(Ask::Waiting) && *state == State::Running {
                     out.push(self.confirmation(company, run, if command { "Run" } else { "Allow" }, &format!("{shown}?"), key, theme, cx));
                     return out;
@@ -623,7 +614,7 @@ impl Shell {
             },
             Item::Files { verb: FilesVerb::Edit, .. } => out.extend(self.edit_rows(item, key, worktree, newest, theme, cx)),
             Item::Files { verb, targets, state, .. } => {
-                let shown: Vec<String> = targets.iter().map(|target| short_path(target, worktree)).collect();
+                let shown: Vec<String> = targets.iter().map(|target| file_name(target, worktree)).collect();
                 let (bold, mono, dim) = files_words(*verb, &shown, None, *state == State::Running);
                 // One file is the row itself; more list under it.
                 let more = more && shown.len() > 1;
@@ -646,7 +637,7 @@ impl Shell {
                                 .child(div().min_w_0().truncate().child(selectable_text::text(
                                     &self.ch.select,
                                     format!("{key}-f{k}"),
-                                    StyledText::new(SharedString::from(short_path(target, worktree))),
+                                    StyledText::new(SharedString::from(file_name(target, worktree))),
                                 )))
                                 .into_any_element()
                         })

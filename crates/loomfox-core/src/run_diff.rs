@@ -313,7 +313,7 @@ pub(crate) fn patch_in(command: &str) -> Option<&str> {
 pub(crate) fn patch_went(output: &str, exit: Option<i64>) -> (State, bool) {
     let said = output.to_lowercase();
     let denied = said.contains("rejected by user") || said.contains("rejected by the user");
-    let made = !denied && exit.map_or_else(|| said.contains("success") || said.trim() == "done!", |code| code == 0);
+    let made = !denied && exit.map_or_else(|| said.trim_start().starts_with("success") || said.trim() == "done!", |code| code == 0);
     (if made { State::Done } else { State::Failed }, denied)
 }
 

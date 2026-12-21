@@ -195,8 +195,7 @@ impl Shell {
             };
             out.push(kids(inner));
         }
-        // One block, so its rows sit together under whatever gap the answer's parts have.
-        vec![div().w_full().min_w_0().flex().flex_col().children(out).into_any_element()]
+        out
     }
     /// A file's changed lines in one card: removed red, added green, each with its number when the
     /// agent's record says it. Long ones show their first [`FIRST`] with "Show N more lines"; what

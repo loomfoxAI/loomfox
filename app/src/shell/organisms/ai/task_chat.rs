@@ -468,9 +468,10 @@ impl Shell {
         let before = request.map(|_| crate::shell::organisms::run_trace::before_asked(trace.clone()));
         let steps_shown = before.as_ref().unwrap_or(trace);
         let rows = |this: &Self, cx: &mut Context<Self>| this.turn_rows(company, data, turn, steps_shown, view, asks, running, &key, now, theme, cx);
+        // Its rows sit 28px apart, with no gap; the answer stands off them.
+        let mut did: Vec<AnyElement> = Vec::new();
         if running || latest {
-            // Its rows sit 28px apart, with no gap; the answer stands off them.
-            body.push(div().flex().flex_col().children(rows(self, cx)).into_any_element());
+            did.extend(rows(self, cx));
         } else {
             let steps = model::steps(items.iter().copied());
             let thought = items.iter().find_map(|item| match item {
@@ -481,17 +482,18 @@ impl Shell {
             let dim = model::line_dim(model::failed_steps(items.iter().copied()), state, took);
             let open = self.ai_open(&key, false);
             let mark = self.ai_mark(&key, state, CIRCLE_CHECK, theme, cx);
-            body.push(self.ai_line(&key, true, open, mark, state, words(label, None, dim), false, cx));
+            did.push(self.ai_line(&key, true, open, mark, state, words(label, None, dim), false, cx));
             if open {
                 let inner = rows(self, cx);
-                body.push(ai::kids(inner));
+                did.push(ai::kids(inner));
             }
         }
         if !running {
             // What the turn changed, whether or not its steps are opened.
             let worktree = view.session.as_ref().and_then(|session| session.worktree.clone());
-            body.extend(self.changed_rows(&trace.changed(Some(turn.turn)), worktree.as_deref(), false, &key, theme, cx));
+            did.extend(self.changed_rows(&trace.changed(Some(turn.turn)), worktree.as_deref(), false, &key, theme, cx));
         }
+        body.push(div().w_full().min_w_0().flex().flex_col().children(did).into_any_element());
         if last_of_run {
             let card = match request {
                 Some(item) => Some(self.approval_card(company, item, now, theme, cx)),
