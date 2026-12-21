@@ -1786,7 +1786,9 @@ notice (`dx self-update` would break the match).
   - Codex reports only turn completion. The host watches every session's screen instead (once
     its output settles, and on each status update): a choice on screen (a Codex command
     approval, a Claude Code dialog) is Needs you, and goes back to the earlier status once
-    answered. Loomfox never answers it.
+    answered. Loomfox never answers it. The key you answer it with isn't taken for a draft at the
+    prompt, and going back to Ready isn't a turn's end, so mail then goes in unless you have
+    started typing.
   - Codex hand-offs wait for your approval: Codex's sandbox asks before a `loomfox` command
     writes outside the repository (a task, a report), and that shows as "Codex asks to run a
     command. Open the session to answer." Routing those writes through the host is planned.

@@ -93,6 +93,10 @@ struct Session {
     last_typed: Instant,
     /// The same, as a wall-clock time (None until someone types), to compare with turn ends.
     typed_at: Option<std::time::SystemTime>,
+    /// Whether the last thing typed ended with Enter, so nothing typed is left at its prompt.
+    sent: bool,
+    /// The choice on its screen, as the watcher last saw it ([`watch_choices`]).
+    choice: Option<Choice>,
     /// The client whose `TAKE` was its last frame for this session: its next `INPUT` is typing.
     taking: Option<u64>,
     /// Output so far (a count of reads) and when the last came: the choice watcher looks at a
@@ -101,6 +105,14 @@ struct Session {
     last_output: Instant,
     /// What the watcher last looked at: the output count and the session file's mtime.
     checked: (u64, Option<std::time::SystemTime>),
+}
+
+/// A choice an agent shows. The key that answers it isn't a draft at the prompt.
+struct Choice {
+    /// [`Session::typed_at`] from before it, for a draft that was there already.
+    before: Option<std::time::SystemTime>,
+    /// Answered since the watcher last saw it: what is typed next may be a draft.
+    answered: bool,
 }
 
 #[derive(Default)]
@@ -360,7 +372,14 @@ fn handle(state: &Shared, client: u64, sender: &Sender<Frame>, frame: Frame) {
                         session.taking = None;
                         session.last_typed = Instant::now();
                         session.lane.typed();
-                        session.typed_at = Some(std::time::SystemTime::now());
+                        session.typed_at = match &mut session.choice {
+                            Some(choice) if !choice.answered && answers_prompt(&frame.body) => {
+                                choice.answered = true;
+                                choice.before
+                            },
+                            _ => Some(std::time::SystemTime::now()),
+                        };
+                        session.sent = frame.body.ends_with(b"\r");
                     }
                     // Only a key that answers the prompt does (Enter, a number, Esc): not a mouse
                     // report or a scroll over the tab.
@@ -493,6 +512,8 @@ fn spawn(state: &Shared, client: u64, sender: &Sender<Frame>, token: u64, reques
             held: Vec::new(),
             last_typed: Instant::now(),
             typed_at: None,
+            sent: false,
+            choice: None,
             taking: None,
             output_seq: 0,
             last_output: Instant::now(),
@@ -832,8 +853,8 @@ fn watch_choices(state: &Shared) {
     loop {
         std::thread::sleep(WATCH_EVERY);
         let due: Vec<(PathBuf, Info, Vec<u8>)> = {
-            let mut state = lock(state);
-            state
+            let mut guard = lock(state);
+            guard
                 .sessions
                 .values_mut()
                 .filter(|session| session.pty.is_some())
@@ -850,7 +871,19 @@ fn watch_choices(state: &Shared) {
                 .collect()
         };
         for (file, info, output) in due {
-            mark_choice(&file, &screen_text(&info, &output));
+            let screen = screen_text(&info, &output);
+            // Not when it drew more meanwhile: an answer may be in between. It is looked at again.
+            if let Some(session) = lock(state).sessions.get_mut(&info.id).filter(|session| session.output_seq == session.checked.0) {
+                session.choice = crate::wake::shows_choice(&screen).then_some(Choice {
+                    before: match &session.choice {
+                        Some(choice) => choice.before,
+                        None if session.sent => None,
+                        None => session.typed_at,
+                    },
+                    answered: false,
+                });
+            }
+            mark_choice(&file, &screen);
         }
     }
 }
@@ -897,10 +930,7 @@ pub(crate) fn mark_choice(file: &Path, screen: &str) {
             detail: Some(crate::wake::asking_detail(agent.unwrap_or_default(), file)),
         }
     } else if !choice && asking {
-        // Back to what it was before it asked: Ready after a dialog that came at the end of a
-        // turn (so waiting mail can go in), Working mid-turn.
-        let before = statuses.iter().rev().skip(1).find(|(_, detail)| !detail.as_deref().is_some_and(crate::wake::is_asking));
-        SessionEvent::Status { status: before.map_or(loomfox_agents::SessionStatus::Working, |(status, _)| *status), detail: None }
+        SessionEvent::Status { status: crate::wake::before_choice(&records), detail: None }
     } else {
         return;
     };
