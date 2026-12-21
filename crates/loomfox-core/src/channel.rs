@@ -577,14 +577,37 @@ pub fn open(company: &Path) -> Vec<Channel> {
     list(company).into_iter().filter(|channel| !channel.is_archived()).collect()
 }
 
-/// Deletes an archived channel: its folder and every post, for good. Refuses one that isn't
-/// archived, so a delete is always two steps. The task it was made for is not touched.
-pub fn delete(channel: &Channel) -> Result<(), String> {
-    let fresh = get(channel.dir.parent().and_then(Path::parent).unwrap_or(Path::new("")), &channel.name);
-    if !fresh.as_ref().is_some_and(Channel::is_archived) {
+/// Deletes an archived channel's posts for good. Refuses one that isn't archived (so a delete is
+/// always two steps) and one a bot still works in (a run there, or woken by a post there, that
+/// hasn't ended): it never stops a run.
+///
+/// Before anything is removed, every grant of the channel's folder and the Claude Code trust
+/// Loomfox wrote for it (`claude_json`) are taken back; if that fails nothing is deleted. The
+/// run records (`sessions/`) are kept, beside the channel folder as `{name}.deleted-{secs}`
+/// (not a channel name, so no listing shows it): spend, budgets and run history still count
+/// them. The rest of the folder goes. The task it was made for is not touched, and a new
+/// channel of the same name starts with a fresh folder: no grant, no trust, no runs.
+pub fn delete(company: &Company, channel: &Channel, claude_json: Option<&Path>) -> Result<(), String> {
+    let Some(fresh) = get(&company.path, &channel.name).filter(Channel::is_archived) else {
         return Err(format!("Archive #{} before deleting it.", channel.name));
+    };
+    let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let dir = real(&fresh.dir);
+    let working = crate::dispatch::list(company)
+        .into_iter()
+        // By the run record's folder, which exists (its session file may not yet).
+        .any(|run| run.ended.is_none() && (run.channel.as_deref() == Some(fresh.name.as_str()) || run.file.parent().is_some_and(|runs| real(runs).starts_with(&dir))));
+    if working {
+        return Err(format!("A bot is still working in #{}. Stop it or wait, then delete.", fresh.name));
     }
-    std::fs::remove_dir_all(&channel.dir).map_err(|error| format!("#{}: {error}", channel.name))
+    crate::folder_trust::forget_folder(&company.path, &fresh.dir, claude_json)?;
+    let sessions = fresh.dir.join("sessions");
+    if sessions.is_dir() {
+        let kept = root(&company.path).join(format!("{}.deleted-{}", fresh.name, crate::time::now_secs()));
+        std::fs::create_dir_all(&kept).map_err(|error| format!("{}: {error}", kept.display()))?;
+        std::fs::rename(&sessions, kept.join("sessions")).map_err(|error| format!("#{}: {error}", fresh.name))?;
+    }
+    std::fs::remove_dir_all(&fresh.dir).map_err(|error| format!("#{}: {error}", fresh.name))
 }
 
 /// Adds `worker` (a hired worker's id) to the channel's members: it sees every message.
@@ -1887,13 +1910,105 @@ mod tests {
     fn delete_needs_archive_first_and_leaves_the_task_alone() {
         let (_dir, company) = company();
         let made = create_for_task(&company.path, &opn2(Some("fern"), None), "shop", None, &["fern".into()]).unwrap();
-        assert!(delete(&made).unwrap_err().contains("Archive #"));
+        assert!(delete(&company, &made, None).unwrap_err().contains("Archive #"));
         assert!(made.dir.exists());
         let gone = archive(&made).unwrap();
-        delete(&gone).unwrap();
+        delete(&company, &gone, None).unwrap();
         assert!(!gone.dir.exists());
         assert!(get(&company.path, &gone.name).is_none());
         assert!(for_task(&company.path, "OPN-2").is_none(), "the task can get a new channel");
     }
 
+    /// An archived task channel of Fern's in `company`, as the tests below start from.
+    fn archived_channel(company: &Company) -> Channel {
+        let made = create_for_task(&company.path, &opn2(Some("fern"), None), "", None, &["fern".into()]).unwrap();
+        archive(&made).unwrap()
+    }
+
+    /// Deleting a channel erases its posts, not what its runs cost: a bot over budget from work
+    /// in the channel is still over budget after it is deleted, however often spend is rescanned.
+    #[test]
+    fn a_bot_over_budget_stays_over_after_its_channel_is_deleted() {
+        let (dir, company) = company();
+        std::fs::write(company.path.join("foxes/fern/fox.toml"), "name = \"Fern\"\nreports_to = \"GOD\"\n\n[budget]\nmonthly_usd = 1.0\n").unwrap();
+        let gone = archived_channel(&company);
+        let model = crate::usage::prices()[0].ids[0].clone();
+        let transcript = dir.path().join("transcript.jsonl");
+        let now = crate::time::now();
+        let message = serde_json::json!({"timestamp": now, "message": {"id": "m1", "model": model, "usage": {"input_tokens": 50_000_000, "output_tokens": 5_000_000}}});
+        std::fs::write(&transcript, format!("{message}\n")).unwrap();
+        std::fs::create_dir_all(gone.dir.join("sessions")).unwrap();
+        let start = serde_json::json!({"ts": now, "event": "start", "agent": "claude", "fox": "fern"});
+        let file = serde_json::json!({"ts": now, "event": "transcript", "path": transcript});
+        std::fs::write(gone.dir.join("sessions/s1.jsonl"), format!("{start}\n{file}\n")).unwrap();
+        crate::usage::Scanner::default().update(&company.path);
+        assert!(crate::usage::over_budget(&company.path, "fern"), "the channel's run put Fern over");
+
+        delete(&company, &gone, None).unwrap();
+        crate::usage::Scanner::default().update(&company.path);
+        assert!(crate::usage::over_budget(&company.path, "fern"), "still over once the channel is gone");
+        assert!(!gone.dir.exists() && get(&company.path, &gone.name).is_none());
+        assert!(list(&company.path).iter().all(|channel| !channel.name.contains("deleted")), "the kept runs list as no channel");
+    }
+
+    /// Delete takes back every grant of the channel's folder and the Claude Code trust Loomfox
+    /// wrote for it, before removing it; a new channel of the same name inherits none of it.
+    #[test]
+    fn delete_takes_back_the_folders_grants_and_trust() {
+        let (dir, company) = company();
+        let claude_json = dir.path().join(".claude.json");
+        std::fs::write(&claude_json, "{\"projects\": {}}\n").unwrap();
+        let gone = archived_channel(&company);
+        crate::folder_trust::grant_folder(&company.path, "fern", &gone.dir, &claude_json, true).unwrap();
+        let key = crate::folder_trust::folder_key(&gone.dir);
+        let trusted = || {
+            let value: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&claude_json).unwrap()).unwrap();
+            value["projects"][&key]["hasTrustDialogAccepted"] == serde_json::Value::Bool(true)
+        };
+        assert!(trusted() && crate::folder_trust::granted(&company, "fern", &gone.dir), "set up: granted and trusted");
+
+        // With no Claude Code file to take its trust back from, nothing is deleted.
+        assert!(delete(&company, &gone, None).is_err());
+        assert!(gone.dir.exists() && trusted());
+
+        delete(&company, &gone, Some(&claude_json)).unwrap();
+        assert!(!trusted(), "Claude Code's trust is taken back");
+        assert!(crate::folder_trust::folder_grants(&company.path).iter().all(|grant| grant.folder != key), "no grant left");
+        assert!(crate::folder_trust::written(&company.path).iter().all(|entry| entry.folder != key), "no ledger entry left");
+
+        let again = create(&company.path, &new(&gone.name, &["fern"])).unwrap();
+        assert!(!crate::folder_trust::granted(&company, "fern", &again.dir), "the new channel starts ungranted");
+        assert!(!again.dir.join("sessions").exists(), "and with no runs");
+    }
+
+    /// A bot still working in the channel (a run in its folder, or one its post woke) holds the
+    /// delete back; it isn't stopped. Once the run ends, the delete goes through.
+    #[test]
+    fn delete_waits_for_live_runs() {
+        let (_dir, company) = company();
+        let gone = archived_channel(&company);
+        let mut woken = run(&company, 1, "wren");
+        woken.channel = Some(gone.name.clone());
+        crate::dispatch::save(&woken).unwrap();
+        let refused = delete(&company, &gone, None).unwrap_err();
+        assert_eq!(refused, format!("A bot is still working in #{}. Stop it or wait, then delete.", gone.name));
+        assert!(gone.dir.exists());
+
+        woken.ended = Some(crate::time::now());
+        crate::dispatch::save(&woken).unwrap();
+        let sessions = gone.dir.join("sessions");
+        let mut inside = run(&company, 2, "fern");
+        inside.project = String::new();
+        inside.session_file = sessions.join("s2.jsonl");
+        inside.file = sessions.join("runs/2.toml");
+        std::fs::create_dir_all(sessions.join("runs")).unwrap();
+        crate::dispatch::save(&inside).unwrap();
+        assert!(delete(&company, &gone, None).unwrap_err().contains("still working"), "a run in its own folder too");
+        assert!(crate::dispatch::get(&company, 2).is_some_and(|run| run.ended.is_none()), "the run isn't stopped");
+
+        inside.ended = Some(crate::time::now());
+        crate::dispatch::save(&inside).unwrap();
+        delete(&company, &gone, None).unwrap();
+        assert!(!gone.dir.exists());
+    }
 }

@@ -152,8 +152,10 @@ impl Shell {
     fn delete_channel(&mut self, name: &str, cx: &mut Context<Self>) {
         let Some(company) = self.current_company() else { return };
         let Some(item) = channel::get(&company.path, name) else { return };
+        let Some(open) = loomfox_core::Company::open(&company.path) else { return };
         self.ch.delete_ask = None;
-        match channel::delete(&item) {
+        let claude_json = loomfox_core::folder_trust::user_claude_json();
+        match channel::delete(&open, &item, claude_json.as_deref()) {
             Ok(()) => {
                 if self.ch.archived_open.as_deref() == Some(name) {
                     self.ch.archived_open = None;
