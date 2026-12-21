@@ -107,3 +107,9 @@ fn a_computer_that_stopped_listening_is_unreachable() {
     drop(fixture);
     assert_eq!(Link::pair(&code, &Keys::generate().unwrap(), "Test iPhone").err(), Some(Failure::Unreachable));
 }
+
+#[test]
+fn tests_never_use_your_home_folder() {
+    state();
+    loomfox_testenv::assert_temporary([loomfox_host::dir(), loomfox_host::shims::dir()]);
+}

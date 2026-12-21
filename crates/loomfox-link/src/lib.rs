@@ -8,3 +8,11 @@ pub mod proto;
 
 pub use client::{CallError, Failure, Keys, Link};
 pub use code::PairCode;
+
+#[cfg(test)]
+mod testenv {
+    #[test]
+    fn tests_never_use_your_home_folder() {
+        loomfox_testenv::assert_isolated();
+    }
+}
