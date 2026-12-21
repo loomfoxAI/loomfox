@@ -10,6 +10,7 @@
 //! phone of its own. That same program can already run anything you can. Remove all phones
 //! makes a new key, so every phone (any planted one too) must pair again. See docs/BRIDGE.md.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -27,7 +28,8 @@ pub fn dir() -> Option<PathBuf> {
 /// What Settings › Phones says when the key or the phone list can't be trusted.
 pub const TAMPERED: &str = "Phone pairing is turned off because its key files can be read by others or are damaged. Remove all phones to reset.";
 
-/// Added to a failed Remove all phones that didn't turn pairing off either.
+/// Added to a failed Remove all phones that couldn't write its mark either. Pairing may be off all
+/// the same, but another change can still turn it on again, so it always says this.
 const STILL_PAIRED: &str = "Phones paired before may still be let in.";
 
 /// The private key's file and the paired phones' file, in [`dir`].
@@ -62,8 +64,9 @@ pub trait Vault: Send + Sync {
     /// Replaces the record, making it if there is none.
     fn write(&self, data: &[u8]) -> Result<(), String>;
     /// Removes the record, tampered or not: every phone is signed out and the Mac gets a new key.
-    /// `lock` is the lock it runs under, if there is one.
-    fn reset(&self, lock: Option<&mut Lock>) -> Result<(), String>;
+    /// `lock` is the lock it runs under, if there is one. `marked` is whether the last try at the
+    /// mark that turns pairing off left one there.
+    fn reset(&self, lock: Option<&mut Lock>, marked: &Cell<bool>) -> Result<(), String>;
 }
 
 /// A record held in memory: tests and screenshot runs.
@@ -94,7 +97,7 @@ impl Vault for MemoryVault {
         Ok(())
     }
 
-    fn reset(&self, _: Option<&mut Lock>) -> Result<(), String> {
+    fn reset(&self, _: Option<&mut Lock>, _: &Cell<bool>) -> Result<(), String> {
         *self.kept.lock().unwrap_or_else(|poison| poison.into_inner()) = Read::Missing;
         Ok(())
     }
@@ -238,11 +241,12 @@ impl Vault for Files {
 
     /// Runs under the lock, with the reset marked ([`mark_reset`]). The folder is made private
     /// only once the old files are gone: stopped anywhere, it reads as [`Read::Tampered`].
-    fn reset(&self, lock: Option<&mut Lock>) -> Result<(), String> {
+    fn reset(&self, lock: Option<&mut Lock>, left: &Cell<bool>) -> Result<(), String> {
         // Marked again now the lock is held: another Loomfox's reset may have finished and taken
         // the mark away meanwhile. One that can't be written (a full disk) doesn't stop the
         // deletes, which are what matters.
         let marked = mark(&self.dir);
+        left.set(marked.is_ok());
         self.clear().map_err(|error| match &marked {
             Ok(()) => error,
             Err(mark) => format!("{error}; {mark}"),
@@ -254,7 +258,7 @@ impl Vault for Files {
         }
         loomfox_host::private_files::prepare_dir(&self.dir).map_err(|error| format!("{}: {error}", self.dir.display()))?;
         // Until now others may have been able to take the mark away or put old files back.
-        let _ = mark(&self.dir);
+        left.set(mark(&self.dir).is_ok());
         #[cfg(test)]
         tests::BEFORE_KEEP.with_borrow_mut(|run| run.take().map(|run| run()));
         // Or the lock file, so another Loomfox may be changing the files under one of its own.
@@ -522,10 +526,11 @@ impl Store {
     pub fn reset(&self) -> Result<(), String> {
         // Marked before waiting for the lock, so pairing is off from here on, and stays off if
         // anything below fails. The one change that takes back a folder others can open.
-        let done = self.locked_in(mark_reset, |lock| {
+        let marked = Cell::new(false);
+        let done = self.locked_in(|dir| mark_reset(dir, &marked), |lock| {
             // Counted first: a pairing that checks after this sees it, even if the delete fails.
             self.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let done = self.vault.reset(lock);
+            let done = self.vault.reset(lock, &marked);
             match self.seen_file() {
                 Some(file) => {
                     let _ = std::fs::remove_file(file);
@@ -534,11 +539,8 @@ impl Store {
             }
             done.and(self.sync())
         });
-        // The mark may be what couldn't be written, so ask rather than assume that pairing is off.
-        done.map_err(|error| match self.list() {
-            Ok(phones) if !phones.is_empty() => format!("{error} {STILL_PAIRED}"),
-            _ => error,
-        })
+        // Said whatever the files look like now: a pairing under way may yet write old phones back.
+        done.map_err(|error| if marked.get() { error } else { format!("{error} {STILL_PAIRED}") })
     }
 }
 
@@ -638,7 +640,7 @@ fn missing(path: &Path) -> bool {
 /// Turns pairing off in `dir` until a reset succeeds. The folder must be a real one of yours. One
 /// opened up to others is left as open as it is: made private now, the old files in it would be
 /// trusted.
-fn mark_reset(dir: &Path) -> Result<(), String> {
+fn mark_reset(dir: &Path, marked: &Cell<bool>) -> Result<(), String> {
     if missing(dir) {
         private_dir(dir)?;
     }
@@ -652,7 +654,7 @@ fn mark_reset(dir: &Path) -> Result<(), String> {
         let _ = loomfox_host::private_files::prepare_dir(dir);
     }
     // One that can't be written doesn't stop the reset, which tries again ([`Files::reset`]).
-    let _ = mark(dir);
+    marked.set(mark(dir).is_ok());
     // Lasts through a power loss where it can; the reset itself reports a failed flush.
     let _ = loomfox_host::private_files::sync_dir(dir);
     Ok(())
@@ -892,8 +894,7 @@ mod tests {
         let old = store.mac_key().unwrap().public;
         let stuck = dir.join(".mac_key.1.0.tmp");
         std::thread::scope(|scope| {
-            let lock = lock_file(&dir).unwrap();
-            lock.try_lock().unwrap();
+            let lock = Lock::take(&dir).unwrap();
             let waiting = scope.spawn(|| store.reset());
             while missing(&dir.join(RESET_FILE)) {
                 std::thread::sleep(std::time::Duration::from_millis(5));
@@ -953,11 +954,16 @@ mod tests {
         let old = store.mac_key().unwrap().public;
         store.add(&[7u8; 32], "Phone").unwrap();
         // No mark, and no turn at the lock to delete anything.
-        let lock = lock_file(&dir).unwrap();
-        lock.try_lock().unwrap();
+        let lock = Lock::take(&dir).unwrap();
         DISK_FULL.set(true);
         let error = store.reset().unwrap_err();
         assert!(store.find(&[7u8; 32]).is_some() && error.ends_with(STILL_PAIRED), "{error}");
+        // It says so even with the list gone for now: a pairing that read it may write it back.
+        let list = std::fs::read_to_string(dir.join(PHONES_FILE)).unwrap();
+        std::fs::remove_file(dir.join(PHONES_FILE)).unwrap();
+        let error = store.reset().unwrap_err();
+        assert!(error.ends_with(STILL_PAIRED), "{error}");
+        write_private(&dir.join(PHONES_FILE), &list).unwrap();
         // With the mark there, pairing is off, and nothing says otherwise.
         DISK_FULL.set(false);
         let error = store.reset().unwrap_err();
@@ -967,11 +973,13 @@ mod tests {
         assert_reset(&store, &dir, &old);
     }
 
-    /// A lock file like another Loomfox's, taken after the one there was deleted.
+    /// Another Loomfox's lock file in place of the one there, already held: put there in one
+    /// step, so nobody waiting can take it first.
     fn replace_lock(dir: &Path) -> std::fs::File {
-        std::fs::remove_file(dir.join(LOCK_FILE)).unwrap();
-        let lock = lock_file(dir).unwrap();
+        let new = dir.join("new.lock");
+        let lock = std::fs::File::create(&new).unwrap();
         lock.try_lock().unwrap();
+        std::fs::rename(&new, dir.join(LOCK_FILE)).unwrap();
         lock
     }
 
@@ -982,8 +990,7 @@ mod tests {
         let dir = tmp.path().join("bridge");
         let store = Store::new(dir.clone());
         store.add(&[7u8; 32], "Phone").unwrap();
-        let first = lock_file(&dir).unwrap();
-        first.try_lock().unwrap();
+        let first = Lock::take(&dir).unwrap();
         let waiter = std::thread::spawn({
             let store = Store::new(dir.clone());
             move || store.add(&[8u8; 32], "Other").map(|_| ())
@@ -1082,8 +1089,7 @@ mod tests {
     #[test]
     fn a_reset_that_fails_leaves_pairing_off() {
         let held = |dir: &Path| {
-            let lock = lock_file(dir).unwrap();
-            lock.try_lock().unwrap();
+            let lock = Lock::take(dir).unwrap();
             Box::new(move || drop(lock)) as Box<dyn FnOnce()>
         };
         let lock_is_a_folder = |dir: &Path| {

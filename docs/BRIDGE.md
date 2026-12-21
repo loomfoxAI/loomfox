@@ -165,8 +165,9 @@ can't write to (0500) is first given back your own access, or neither step would
 
 If neither the mark nor the deletes work, a `bridge/` that is yours alone is still trusted, so
 pairing stays on. Examples are a folder locked in Finder, or a full disk while another Loomfox
-holds the lock. Remove all phones then fails and says that phones paired before may still be let
-in. Remove the `bridge/` folder by hand to sign them out.
+holds the lock. Whenever Remove all phones fails and couldn't write its mark, it says that phones
+paired before may still be let in. That is a caution: sometimes pairing is off all the same.
+Remove the `bridge/` folder by hand to sign them out.
 
 A key or list that fails the checks, or doesn't parse, turns pairing off. It is never read as
 "no phones". Settings › Phones then offers Remove all phones. Deleting a phone's line from
@@ -216,7 +217,9 @@ Smaller limits, also left as they are:
 - **A folder others could write to has a gap during Remove all phones.** The folder is made
   private just before `reset_pending` is put back. Another user who puts your old files back and
   deletes the mark at that moment is only caught by the second round of deletes. If Loomfox stops
-  right there, the old files are trusted. That user can also delete `phones.lock`, so a second
+  right there, the old files are trusted. The same goes if the mark and those deletes both fail,
+  and a pairing that read the old files in the meantime can write them back until it is done. Remove
+  all phones then fails, and says that old phones may still be let in. That user can also delete `phones.lock`, so a second
   Loomfox gets a lock of its own. Remove all phones checks for that once the folder is private,
   and waits for the other to finish before the second round of deletes. If it can't get the lock
   in time it fails, and pairing stays off.
@@ -226,7 +229,7 @@ Smaller limits, also left as they are:
 - **Some leftovers make Remove all phones fail every time.** Examples are a folder where one of
   the bridge's files should be, a `phones.lock` that is a link or that another user holds locked,
   or a `bridge/` whose permissions you can't change back. Pairing stays off if `reset_pending`
-  could be written, or if others can open the folder; if it stays on, the error says so. Either
+  could be written, or if others can open the folder; if it may stay on, the error says so. Either
   way you must remove the `bridge/` folder by hand.
 - **A crash while `bridge/` is first made can leave a `.bridge.<number>.<number>.tmp` folder**
   beside it, and nothing deletes it. It holds only an empty lock file, no key.
