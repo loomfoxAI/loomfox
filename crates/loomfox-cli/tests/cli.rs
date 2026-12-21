@@ -197,6 +197,7 @@ fn agent_context_is_json_covering_every_command() {
         "project hide",
         "project unhide",
         "project trust",
+        "project land-on-main",
         "project remove",
         "worker list",
         "worker show",
@@ -292,7 +293,7 @@ fn agent_context_is_json_covering_every_command() {
     ] {
         assert!(commands.contains(&format!("loomfox {expected}").as_str()), "agent-context lacks {expected}");
     }
-    assert_eq!(commands.len(), 110, "a command was added: list it above too");
+    assert_eq!(commands.len(), 111, "a command was added: list it above too");
     let merge = context["commands"].as_array().unwrap().iter().find(|c| c["command"] == "loomfox task merge").unwrap();
     assert!(merge["args"].as_array().unwrap().iter().any(|arg| arg["long"] == "--commit-all"));
     assert!(context["global_options"].as_array().unwrap().iter().any(|arg| arg["long"] == "--json"));
@@ -462,6 +463,23 @@ fn projects_are_renamed_hidden_and_removed() {
     assert!(env.fails(&["project", "rename", "booking", "--name", "site"], 1).contains("a project called"));
     assert_eq!(env.json(&["project", "hide", "site"])["hidden"], true);
     assert_eq!(env.json(&["project", "unhide", "site"])["hidden"], false);
+    // Land on main when approved: off until you turn it on, and only you can.
+    // The choice is kept in Loomfox's own state, the test's.
+    let state = env.home.join("state");
+    let land = |args: &[&str]| {
+        let out = env.cmd(args).env("LOOMFOX_STATE_DIR", &state).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()["land_on_main"].clone()
+    };
+    assert_eq!(land(&["--json", "project", "show", "site"]), false);
+    assert_eq!(land(&["--json", "project", "land-on-main", "site"]), true);
+    assert!(std::fs::read_to_string(state.join("land-on-main.toml")).unwrap().contains("target = \"main\""));
+    let session = env.home.join("agent-session.jsonl");
+    std::fs::write(&session, "{\"ts\":\"2026-01-01T00:00:00Z\",\"event\":\"start\",\"agent\":\"codex\"}\n").unwrap();
+    let refused = env.cmd(&["project", "land-on-main", "site", "--off"]).env("LOOMFOX_STATE_DIR", &state).env("LOOMFOX_SESSION", &session).output().unwrap();
+    assert_eq!(refused.status.code(), Some(3), "a bot can't change it");
+    std::fs::remove_file(&session).unwrap();
+    assert_eq!(land(&["--json", "project", "land-on-main", "site", "--off"]), false);
 
     // A folder of the user's own is never moved; removing drops only the entry.
     assert!(env.fails(&["project", "remove", "site", "--trash"], 1).contains("never moves it"));

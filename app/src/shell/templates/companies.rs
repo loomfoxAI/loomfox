@@ -1159,7 +1159,10 @@ impl Shell {
                 let who = mail_sender(mail);
                 let about = mail_about(mail);
                 // About an approval: its whole title, never the mail's "Re: Approval #5: …".
+                // A note from Loomfox itself (a task that didn't land on main) is titled by its subject.
+                let own_note = mail.from == loomfox_core::fox::GOD;
                 let title = crate::shell::pages::reply_page::row_title(company, mail, &who).unwrap_or_else(|| match mail.kind {
+                    _ if own_note => about.clone(),
                     MailKind::Question => t!("co.mail_asks", who = who, about = about).into_owned(),
                     MailKind::Done => t!("co.mail_finished", who = who, about = about).into_owned(),
                     MailKind::Reply => t!("co.mail_replied", who = who, about = about).into_owned(),
@@ -1171,6 +1174,7 @@ impl Shell {
                 }
                 // As Needs you words it: a question is answered, anything else replied to.
                 let action = match mail.kind {
+                    _ if own_note => t!("needs.mark_read"),
                     MailKind::Done => t!("needs.mark_read"),
                     MailKind::Question => t!("needs.answer"),
                     MailKind::Message | MailKind::Reply => t!("needs.reply"),
@@ -1228,7 +1232,9 @@ impl Shell {
                 Page::Home,
                 run_need_actions(run, now).into_iter().next().map_or_else(|| NeedAction::Answer((*run).clone()), |(_, act)| act),
             ),
-            Need::Mail(mail) if mail.kind == MailKind::Done => (Page::Reply(mail.id.clone()), NeedAction::Read((*mail).clone())),
+            Need::Mail(mail) if mail.kind == MailKind::Done || mail.from == loomfox_core::fox::GOD => {
+                (Page::Reply(mail.id.clone()), NeedAction::Read((*mail).clone()))
+            },
             Need::Mail(mail) => (Page::Reply(mail.id.clone()), NeedAction::Reply((*mail).clone())),
             Need::Memory(run) => {
                 let worker = run.worker.clone().unwrap_or_default();

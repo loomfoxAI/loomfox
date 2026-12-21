@@ -1107,9 +1107,8 @@ impl Shell {
                 new_task: Some(Rc::new(move |window, cx| {
                     let _ = draft.update(cx, |this, cx| {
                         this.direct.attach_menu = false;
-                        let typed = this.direct.input.text.read(cx).text().to_string();
-                        let fox = this.direct.fox.clone();
-                        this.draft_from_box(typed, Some(fox), window, cx);
+                        let (composer, fox) = (this.direct.input.text.clone(), this.direct.fox.clone());
+                        this.draft_from_box(composer, Some(fox), window, cx);
                     });
                 })),
             }),

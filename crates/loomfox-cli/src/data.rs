@@ -118,6 +118,7 @@ fn project_json(project: &Project) -> Value {
         "repo": project.repo(),
         "git_trusted": project.repo().is_some_and(|repo| loomfox_core::git::trusted(&repo)),
         "hidden": project.hidden,
+        "land_on_main": loomfox_core::land::turned_on(project).is_some(),
     })
 }
 
@@ -235,6 +236,16 @@ pub fn project(global: &Global, command: ProjectCommand) -> Result<Out> {
             let made = project::set_hidden(&here.company.path, &project, false)?;
             Ok(Out::new(format!("{} shows in the sidebar again.", made.name), project_json(&made)))
         },
+        ProjectCommand::LandOnMain { project, off } => {
+            crate::approval::refuse_agents(LANDING_IS_YOURS)?;
+            let made = project::set_land_on_main(&here.company.path, &project, !off)?;
+            let text = if made.land_on_main {
+                format!("{}: approving a task now lands it on main and pushes main. No pull request.", made.name)
+            } else {
+                format!("{}: approving a task only marks it done. You merge it or open a pull request.", made.name)
+            };
+            Ok(Out::new(text, project_json(&made)))
+        },
         ProjectCommand::Trust { project } => {
             crate::approval::refuse_agents(TRUST_IS_YOURS)?;
             let project = here.project(&project)?;
@@ -295,6 +306,7 @@ fn absolute(path: &Path) -> Result<PathBuf> {
 /// A fox's `reports_to`, from its `fox.toml`.
 /// Trusting a repository lets its own hooks, filters and Codex project settings run: the
 /// user's decision, never an agent's.
+const LANDING_IS_YOURS: &str = "Only you can choose how approved work lands: run `loomfox project land-on-main` in your own terminal, or use Loomfox.";
 const TRUST_IS_YOURS: &str = "Only you can trust a project's repository: run `loomfox project trust` in your own terminal, or use Loomfox.";
 
 /// The agent a worker's sessions start with when a launch names none: its own, else (with

@@ -4697,11 +4697,10 @@ impl Shell {
                 window.focus(&handle, cx);
                 cx.notify();
             }))),
-            // New task: drafted at the right from what the box holds (it stays in the box).
+            // New task: drafted at the right from what the box holds (Create task empties it).
             Some(act(Box::new(move |this, window, cx| {
                 this.ch.attach_menu = None;
-                let typed = draft_input.read(cx).text().to_string();
-                this.draft_from_box(typed, None, window, cx);
+                this.draft_from_box(draft_input.clone(), None, window, cx);
             }))),
         );
         // The mic starts the system's dictation into this box: speak, and the words (Korean
@@ -5056,6 +5055,7 @@ mod tests {
                 detached: None,
                 hooks_off: false,
                 editor: None,
+                land_on_main: None,
                 lead: Some("piper".into()),
             }],
             ..CompanyView::default()

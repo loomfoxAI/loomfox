@@ -155,7 +155,11 @@ fn start_work(
     if let Some(why) = work.changed(&task) {
         return Err(why);
     }
-    let ask = if task.body.trim().is_empty() { task.title.clone() } else { format!("{}\n\n{}", task.title, task.body.trim()) };
+    let mut ask = if task.body.trim().is_empty() { task.title.clone() } else { format!("{}\n\n{}", task.title, task.body.trim()) };
+    // In a project that lands on main, the bot leaves merging to your approval.
+    if let Some(note) = loomfox_core::land::bot_note(&work.project) {
+        ask = format!("{ask}\n\n{note}");
+    }
     let host = connect()?;
     summon::start(&host, company, spec, Start {
         project: &work.project,

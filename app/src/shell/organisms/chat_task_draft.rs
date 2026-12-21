@@ -47,6 +47,9 @@ pub(in crate::shell) struct TaskDraft {
     pub menu: Option<DraftMenu>,
     pub busy: bool,
     pub error: Option<String>,
+    /// The box it was seeded from (+ › New task) and what it held then: Create task empties
+    /// the box if it still holds that, so ↵ doesn't post it too. Cancel leaves it.
+    pub composer: Option<(Entity<TextInput>, String)>,
     _submit: Subscription,
 }
 
@@ -82,7 +85,7 @@ impl Shell {
             }
         });
         window.focus(&title.focus_handle(cx), cx);
-        self.ch.task_draft = Some(TaskDraft { from, company: company_path, title, body, project, fox, menu: None, busy: false, error: None, _submit: submit });
+        self.ch.task_draft = Some(TaskDraft { from, company: company_path, title, body, project, fox, menu: None, busy: false, error: None, composer: None, _submit: submit });
         // One thing at the right at a time.
         self.ch.thread = None;
         self.ch.proposal = None;
@@ -91,9 +94,13 @@ impl Shell {
     }
 
     /// + › New task in a box: a draft from what is typed there (for the DM's bot in a DM).
-    pub(in crate::shell) fn draft_from_box(&mut self, typed: String, fox: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn draft_from_box(&mut self, composer: Entity<TextInput>, fox: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let typed = composer.read(cx).text().to_string();
         let project = self.channel_project();
         self.open_task_draft(DraftFrom::Blank, &typed, project, fox, window, cx);
+        if let Some(draft) = self.ch.task_draft.as_mut() {
+            draft.composer = Some((composer, typed));
+        }
     }
 
     /// The open channel's linked project, if it has one.
@@ -138,6 +145,7 @@ impl Shell {
         let Some(project) = company.projects.iter().find(|project| Some(&project.id) == draft.project.as_ref()) else { return };
         let (project_path, company_path) = (project.path.clone(), company.path.clone());
         let from = draft.from.clone();
+        let composer = draft.composer.clone();
         let channel = match &from {
             DraftFrom::Answer { channel, .. } => company.channels.iter().find(|item| &item.name == channel).cloned(),
             _ => None,
@@ -190,6 +198,14 @@ impl Shell {
                         }
                         // The draft closes; the chat keeps the note, whose link opens the task.
                         this.ch.task_draft = None;
+                        // The box it came from empties, unless it was changed since.
+                        if let Some((input, seeded)) = composer {
+                            input.update(cx, |input, cx| {
+                                if input.text().trim() == seeded.trim() {
+                                    input.prefill(String::new(), cx);
+                                }
+                            });
+                        }
                     },
                     Err(why) => {
                         this.direct.making = false;
@@ -378,6 +394,41 @@ mod tests {
         })
     }
 
+    /// + › New task in the channel box, holding `text`.
+    fn seed(shell: &mut Shell, text: &str, fox: Option<String>, window: &mut gpui::Window, cx: &mut gpui::Context<Shell>) {
+        let composer = shell.ch.composer.clone();
+        composer.update(cx, |input, cx| input.prefill(text.to_string(), cx));
+        shell.draft_from_box(composer, fox, window, cx);
+    }
+
+    fn composer_text(shell: &gpui::Entity<Shell>, cx: &mut VisualTestContext) -> String {
+        shell.read_with(cx, |shell, cx| shell.ch.composer.read(cx).text().to_string())
+    }
+
+    /// + › New task seeds the draft from the box: Create task empties the box (so ↵ doesn't
+    /// post it too), Cancel leaves it, and a box changed since keeps what it holds now.
+    #[gpui::test]
+    fn create_empties_the_box_it_came_from_and_cancel_keeps_it(cx: &mut TestAppContext) {
+        let (_dir, root, company) = root();
+        let (shell, cx) = open(cx, root);
+        shell.update_in(cx, |shell, window, cx| seed(shell, "Write the release notes", None, window, cx));
+        click(cx, "chat-draft-cancel");
+        assert_eq!(composer_text(&shell, cx), "Write the release notes", "Cancel leaves the box");
+        assert!(tasks(&company).is_empty());
+        shell.update_in(cx, |shell, window, cx| seed(shell, "Write the release notes", None, window, cx));
+        click(cx, "chat-draft-create");
+        assert_eq!(tasks(&company).len(), 1);
+        assert_eq!(composer_text(&shell, cx), "", "Create task empties the box");
+        // Typed on in the box after opening the draft: Create leaves it.
+        shell.update_in(cx, |shell, window, cx| {
+            seed(shell, "Tidy the docs", None, window, cx);
+            shell.ch.composer.update(cx, |input, cx| input.prefill("Tidy the docs, then ping Theo".to_string(), cx));
+        });
+        click(cx, "chat-draft-create");
+        assert_eq!(tasks(&company).len(), 2);
+        assert_eq!(composer_text(&shell, cx), "Tidy the docs, then ping Theo", "a changed box keeps its words");
+    }
+
     fn tasks(company: &std::path::Path) -> Vec<loomfox_core::task::Task> {
         loomfox_core::task::list(&loomfox_core::Project::open(company.join("projects/forge")), &[], &|id: &str| id.to_string())
     }
@@ -444,7 +495,7 @@ mod tests {
             shell.update_in(cx, |shell, window, cx| {
                 shell.select_company(here, window, cx);
                 shell.open_channel("general", cx);
-                shell.draft_from_box("Ship the release".into(), Some("theo".into()), window, cx);
+                seed(shell, "Ship the release", Some("theo".into()), window, cx);
             });
             cx.run_until_parked();
             assert!(drafted(shell, cx).is_some(), "a draft is open in Opensource");
@@ -472,7 +523,7 @@ mod tests {
     fn a_bot_from_elsewhere_is_refused(cx: &mut TestAppContext) {
         let (_dir, root, company) = root();
         let (shell, cx) = open(cx, root);
-        shell.update_in(cx, |shell, window, cx| shell.draft_from_box("Ship the release".into(), Some("mallory".into()), window, cx));
+        shell.update_in(cx, |shell, window, cx| seed(shell, "Ship the release", Some("mallory".into()), window, cx));
         click(cx, "chat-draft-create");
         assert!(shown(cx, "chat-draft-error"), "says the bot isn't here");
         assert!(tasks(&company).is_empty());
@@ -483,7 +534,7 @@ mod tests {
     fn enter_in_the_title_makes_it_and_an_empty_title_says_why(cx: &mut TestAppContext) {
         let (_dir, root, company) = root();
         let (shell, cx) = open(cx, root);
-        shell.update_in(cx, |shell, window, cx| shell.draft_from_box(String::new(), None, window, cx));
+        shell.update_in(cx, |shell, window, cx| seed(shell, "", None, window, cx));
         assert_eq!(drafted(&shell, cx).map(|draft| draft.2), Some(Some("forge".into())), "the first project");
         click(cx, "chat-draft-create");
         assert!(shown(cx, "chat-draft-error"), "says it needs a title");

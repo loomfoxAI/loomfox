@@ -885,6 +885,11 @@ impl Shell {
 
     /// A worktree gets a shell tab the first time it is shown.
     fn ensure_tabs(&mut self, cx: &mut Context<Self>) {
+        // Unit tests never start the user's login shell (its rc files, a PTY thread the test
+        // scheduler can't track).
+        if cfg!(test) {
+            return;
+        }
         if let Some(path) = self.selected.clone()
             && !self.tab_sets.contains_key(&path)
         {
@@ -1974,7 +1979,12 @@ impl Shell {
     /// Settings › Access (`LOOMFOX_SCREENSHOT_SETUP=access`) or Notifications (`notifications`).
     pub fn show_settings_named(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         use crate::shell::pages::settings_page::SettingsSection;
-        let section = if name == "notifications" { SettingsSection::Notifications } else { SettingsSection::Access };
+        let section = match name {
+            "notifications" => SettingsSection::Notifications,
+            // `project:<n>`: Settings › the company's nth project.
+            _ if name.starts_with("project:") => SettingsSection::Project(name["project:".len()..].parse().unwrap_or(0)),
+            _ => SettingsSection::Access,
+        };
         self.open_agent_settings(cx);
         self.open_settings_section(section, window, cx);
     }
