@@ -4117,8 +4117,10 @@ fn a_second_host_leaves_the_first_hosts_runs() {
     assert!(run_record(&env, n).ended.is_none(), "the first host's run is not the second's to end");
     assert!(hosted(&env, &file).is_some_and(|info| info.exited.is_none()));
     // The first host dies: then its run is over, whoever looks.
-    Process::new("kill").args(["-9", &host_pid(&env).to_string()]).status().unwrap();
-    wait_until("the first host to go", || loomfox_host::client::Host::connect(&env.host).is_err());
+    let pid = host_pid(&env);
+    Process::new("kill").args(["-9", &pid.to_string()]).status().unwrap();
+    // The process, not its socket, which closes a moment before.
+    wait_until("the first host to go", || !loomfox_core::platform::process_alive(pid as u32));
     let live = loomfox_core::run_end::LiveSet::default().of_host(&second);
     let ended = loomfox_core::run_end::reconcile_root(&env.root, Some(&live));
     assert_eq!(ended.iter().map(|run| u64::from(run.n)).collect::<Vec<_>>(), [n]);
