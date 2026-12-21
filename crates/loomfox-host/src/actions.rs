@@ -155,10 +155,10 @@ pub fn decide(env: &impl Env, company: &Company, item: &Approval, status: Status
     if status == Status::Approved
         && let Some(held) = &item.mail
     {
-        approval::noting_failure(&decided, loomfox_core::orchestrate::send_held(company, held, &env.live()))?;
+        loomfox_core::orchestrate::send_held(company, held, &env.live())?;
         sent_held = true;
     }
-    let mut follow = approval::noting_failure(&decided, loomfox_core::decided::follow_up(company, &decided, &env.live()))?;
+    let mut follow = loomfox_core::decided::follow_up(company, &decided, &env.live())?;
     follow.deliver |= sent_held;
     Ok(Decided { approval: decided, follow })
 }

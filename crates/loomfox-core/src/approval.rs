@@ -23,8 +23,7 @@
 //! step = 2                            # its place in that plan, from 1
 //! assignee = "theo"                   # optional: the fox who gets the work once approved
 //! told = "reed"                       # who was sent your decision (once, by `follow_up`)
-//! not_started = "Theo is paused"      # why the run that should follow it didn't start; while it
-//!                                     # waits, why your last answer couldn't be carried out
+//! not_started = "Theo is paused"      # why the run that should follow it didn't start
 //!
 //! [hire]                              # kind = "hire" only: the proposed fox
 //! fox = "translator"                  # its id; the folder exists with status = "pending"
@@ -945,7 +944,6 @@ pub fn same_for_action(a: &Approval, b: &Approval) -> bool {
         asked: None,
         decision_note: None,
         decided_at: None,
-        not_started: None,
         ..item.clone()
     };
     plain(a) == plain(b)
@@ -954,7 +952,10 @@ pub fn same_for_action(a: &Approval, b: &Approval) -> bool {
 /// Records your decision. `Approved`, `ChangesRequested` or `Declined`; a decided approval
 /// can't be decided again. For a hire, approving makes the pending fox a normal one and
 /// declining moves its folder to the Trash (`trash`). `approval` is what you decided on: one
-/// whose file says anything else, then or as it is written, is refused.
+/// whose file says anything else is refused.
+///
+/// The lock is held from the check to the save, so of two answers only the one that stands is
+/// carried out. One that can't be carried out isn't saved: the request still waits for you.
 pub fn decide(
     company: &Path,
     approval: &Approval,
@@ -965,81 +966,58 @@ pub fn decide(
     if !status.decided() {
         return Err("Decide with approve, request-changes or decline.".into());
     }
-    let decided = {
-        let _lock = lock(&dir(company))?;
-        let current = get(company, &approval.n.to_string())?;
-        if current.status.decided() {
-            return Err(format!("Approval {} was already decided: {}.", current.n, current.status.label().to_lowercase()));
-        }
-        // What you decided on is what is decided: a file changed since then is refused.
-        if !same_for_action(approval, &current) {
-            return Err(format!("Approval {} changed since it was shown, so nothing was decided. Look at it again.", current.n));
-        }
-        // Allow grants the folder and wakes the bot again; Not now sets it aside (`access_not_now`).
-        if current.kind == Kind::Access {
-            return Err("An access request is answered with Allow or Not now, in Needs you or the channel.".into());
-        }
-        let note = note.map(str::trim).filter(|note| !note.is_empty()).map(str::to_string);
-        edit_locked(&current, |meta| {
-            undecided(current.n, meta)?;
-            // Changed in an editor since, which takes no lock.
-            let now = from(current.n, current.stem.clone(), meta.clone(), current.body.clone(), current.file.clone());
-            if !same_for_action(&now, approval) {
-                return Err(format!("Approval {} changed since it was shown, so nothing was decided. Look at it again.", current.n));
-            }
-            meta.status = status;
-            meta.decision_note = note;
-            meta.decided_at = Some(time::now());
-            meta.snoozed_until = None;
-            meta.not_started = None;
-            Ok(())
-        })?
-    };
-    // Only for the answer that was saved, once it is.
-    if let Err(why) = carry_out(company, &decided, trash) {
-        // Nothing came of it: it waits for you again, and says why.
-        let back = edit(&decided, |meta| {
-            if meta.status != decided.status || meta.decided_at != decided.decided_at {
-                return Err("it changed meanwhile".into());
-            }
-            meta.status = Status::Pending;
-            meta.decision_note = None;
-            meta.decided_at = None;
-            meta.not_started = Some(why.clone());
-            Ok(())
-        });
-        return Err(match back {
-            Ok(_) => why,
-            Err(error) => format!("{why} Approval {} still says {}: {error}", decided.n, decided.status.label().to_lowercase()),
-        });
+    let _lock = lock(&dir(company))?;
+    let current = get(company, &approval.n.to_string())?;
+    if current.status.decided() {
+        return Err(format!("Approval {} was already decided: {}.", current.n, current.status.label().to_lowercase()));
     }
-    Ok(decided)
+    // What you decided on is what is decided: a file changed since then is refused.
+    let changed = || format!("Approval {} changed since it was shown, so nothing was decided. Look at it again.", current.n);
+    if !same_for_action(approval, &current) {
+        return Err(changed());
+    }
+    // Allow grants the folder and wakes the bot again; Not now sets it aside (`access_not_now`).
+    if current.kind == Kind::Access {
+        return Err("An access request is answered with Allow or Not now, in Needs you or the channel.".into());
+    }
+    let acted = carry_out(company, &current, status, trash)?;
+    let note = note.map(str::trim).filter(|note| !note.is_empty()).map(str::to_string);
+    let decided = edit_locked(&current, |meta| {
+        undecided(current.n, meta)?;
+        // Changed in an editor since, which takes no lock.
+        let now = from(current.n, current.stem.clone(), meta.clone(), current.body.clone(), current.file.clone());
+        if !same_for_action(&now, approval) {
+            return Err(changed());
+        }
+        meta.status = status;
+        meta.decision_note = note;
+        meta.decided_at = Some(time::now());
+        meta.snoozed_until = None;
+        Ok(())
+    });
+    match decided {
+        Err(why) if acted => Err(format!("Your answer to approval {} was carried out but couldn't be saved, so it still waits. {why}", current.n)),
+        decided => decided,
+    }
 }
 
 /// What your decision does by itself: the bot joins, or its folder goes to the Trash; the
-/// connector is given.
-fn carry_out(company: &Path, decided: &Approval, trash: Option<&Path>) -> Result<(), String> {
-    match (decided.kind, decided.status, &decided.hire, &decided.connector) {
+/// connector is given. Whether there was anything to do.
+fn carry_out(company: &Path, item: &Approval, status: Status, trash: Option<&Path>) -> Result<bool, String> {
+    match (item.kind, status, &item.hire, &item.connector) {
         (Kind::Hire, Status::Approved, Some(hire), _) => {
             crate::fox::set_pending(company, &hire.fox, false)?;
             let event = crate::activity::Event::new(crate::activity::verb::HIRED).fox(Some(&hire.fox));
             crate::activity::append(company, &event.detail(hire.name.clone()));
-            Ok(())
         },
-        (Kind::Hire, Status::Declined, Some(hire), _) => trash.map_or(Ok(()), |trash| crate::fox::trash_pending(company, &hire.fox, trash)),
-        (Kind::Connector, Status::Approved, _, Some(ask)) => grant_connector(company, ask),
-        _ => Ok(()),
+        (Kind::Hire, Status::Declined, Some(hire), _) => match trash {
+            Some(trash) => crate::fox::trash_pending(company, &hire.fox, trash)?,
+            None => return Ok(false),
+        },
+        (Kind::Connector, Status::Approved, _, Some(ask)) => grant_connector(company, ask)?,
+        _ => return Ok(false),
     }
-}
-
-/// `result` of what follows your decision on `approval`: a failure is noted on it too, so it never
-/// looks done.
-pub fn noting_failure<T>(approval: &Approval, result: Result<T, String>) -> Result<T, String> {
-    result.inspect_err(|why| {
-        if let Err(error) = set_not_started(approval, Some(why)) {
-            eprintln!("loomfox: could not note on approval {}: {error}", approval.n);
-        }
-    })
+    Ok(true)
 }
 
 /// Gives `ask.fox` the connector `ask.id` at its access level: the company's own if it has it,

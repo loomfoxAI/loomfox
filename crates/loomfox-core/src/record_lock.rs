@@ -25,20 +25,39 @@ use crate::platform::{self, RealPath};
 const FILES: u8 = 64;
 /// How long an edit waits for another. One takes milliseconds, so past this its holder is stuck.
 const WAIT: Duration = Duration::from_secs(5);
-/// The same on the app's drawing thread ([`wait_briefly_on_this_thread`]).
+/// The same on the app's drawing thread ([`wait_briefly_on_this_thread`]), for all it edits in
+/// [`CLICK`]: a click that changes ten records waits this long once, not ten times.
 const BRIEF: Duration = Duration::from_millis(100);
+const CLICK: Duration = Duration::from_secs(1);
 const RETRY: Duration = Duration::from_millis(10);
 
 thread_local! {
-    static WAIT_HERE: Cell<Duration> = const { Cell::new(WAIT) };
+    /// On the app's drawing thread: since when, and how long it has waited of its [`BRIEF`].
+    static WAITED: Cell<Option<(Option<Instant>, Duration)>> = const { Cell::new(None) };
     /// Whether this thread holds a lock.
     static HELD: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Edits on this thread give up after a tenth of a second, enough for another's ordinary save: the
-/// app's window is drawn on it.
+/// Edits on this thread give up after a tenth of a second between them, enough for another's
+/// ordinary save: the app's window is drawn on it.
 pub fn wait_briefly_on_this_thread() {
-    WAIT_HERE.set(BRIEF);
+    WAITED.set(Some((None, Duration::ZERO)));
+}
+
+/// How long an edit on this thread may wait now.
+fn may_wait() -> Duration {
+    let Some((since, waited)) = WAITED.get() else { return WAIT };
+    if since.is_some_and(|since| since.elapsed() < CLICK) {
+        return BRIEF.saturating_sub(waited);
+    }
+    WAITED.set(Some((Some(Instant::now()), Duration::ZERO)));
+    BRIEF
+}
+
+fn note_wait(wait: Duration) {
+    if let Some((since, waited)) = WAITED.get() {
+        WAITED.set(Some((since, waited + wait)));
+    }
 }
 
 /// The lock on one record, until dropped.
@@ -61,19 +80,22 @@ impl RecordLock {
         }
         let path = lock_path(record)?;
         let failed = |error: std::io::Error| format!("Nothing was saved: {}: {error}", path.display());
-        let deadline = Instant::now() + WAIT_HERE.get();
+        let started = Instant::now();
+        let deadline = started + may_wait();
         loop {
             let file = open(&path).map_err(failed)?;
             match file.try_lock() {
                 // Deleted or replaced before it was locked: a lock on nothing, so again.
                 Ok(()) if platform::still_at(&file, &path).map_err(failed)? => {
                     HELD.set(true);
+                    note_wait(started.elapsed());
                     return Ok(Self { file });
                 },
                 Ok(()) | Err(TryLockError::WouldBlock) => {},
                 Err(TryLockError::Error(error)) => return Err(failed(error)),
             }
             if Instant::now() >= deadline {
+                note_wait(started.elapsed());
                 return Err(busy());
             }
             std::thread::sleep(RETRY);
@@ -173,6 +195,12 @@ mod tests {
         let refused = RecordLock::take(&record, "An approval").unwrap_err();
         assert_eq!(refused, "An approval is being changed elsewhere in Loomfox, so nothing was saved. Try again.");
         assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+        // The other records of one click don't wait again.
+        let again = Instant::now();
+        for _ in 0..20 {
+            assert!(RecordLock::take(&record, "An approval").is_err());
+        }
+        assert!(started.elapsed() > CLICK || again.elapsed() < Duration::from_millis(500), "{:?}", again.elapsed());
         drop(held);
         drop(RecordLock::take(&record, "An approval").unwrap());
         drop(RecordLock::take(&record, "An approval").unwrap());

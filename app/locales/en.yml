@@ -1206,7 +1206,6 @@ appr.nobody_given: "Nobody could be given it, so %{who} was told to make it a ta
 appr.note_went: "Your note went to %{who}."
 appr.told_note: "%{who} was told, with your note."
 appr.told: "%{who} was told."
-appr.not_carried_out: "Your last answer couldn't be carried out: %{why}. Answer it again."
 appr.nothing_started: " Nothing started: %{why}."
 appr.wants_publish: "wants to publish"
 appr.wants_hire: "wants to hire a bot"

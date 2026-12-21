@@ -205,19 +205,19 @@ fn only_the_answer_that_stands_is_carried_out() {
     }
 }
 
-/// An answer nothing came of isn't one: the request waits again and says why, and can be answered.
+/// An answer nothing came of isn't one: you are told why, and the request still waits as it was.
 #[test]
-fn an_answer_that_cant_be_carried_out_waits_again_and_says_why() {
+fn an_answer_that_cant_be_carried_out_leaves_the_request_waiting() {
     let place = Place::new();
     let trash = place.company.with_file_name("trash");
     let new = crate::fox::NewFox { name: "Wren".into(), ..Default::default() };
     let (item, _) = file_hire(&place.company, &new, "Busy.", None, "fern", None, None).unwrap();
     std::fs::write(&trash, "in the way").unwrap();
     let why = decide(&place.company, &item, Status::Declined, None, Some(&trash)).unwrap_err();
-    let now = place.now(&item);
-    assert_eq!((now.status, now.not_started.as_deref()), (Status::Pending, Some(why.as_str())));
+    assert!(why.contains("trash"), "{why}");
+    assert_eq!(place.now(&item), item);
     std::fs::remove_file(&trash).unwrap();
-    let done = decide(&place.company, &now, Status::Declined, None, Some(&trash)).unwrap();
+    let done = decide(&place.company, &item, Status::Declined, None, Some(&trash)).unwrap();
     assert_eq!((done.status, done.not_started), (Status::Declined, None));
 }
 

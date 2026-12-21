@@ -272,9 +272,9 @@ Reads the `~/loomfox` folder described in `~/loomfox/README.md`:
     can't get the lock in 5 seconds (a tenth of one on the app's drawing thread) writes nothing and
     says so. The locks are a fixed set of files in Loomfox's state folder (`locks/`), made by the
     app and the host and opened only to read, so a sandboxed bot can lock them. Two records can
-    share one, so no thread takes a second (debug builds stop on it): what a decision does (a hire,
-    a connector) comes after it is saved and unlocked, and when it fails the request waits again
-    with the reason in `not_started`. An approval's file changed by hand in an editor isn't locked:
+    share one, so no thread takes a second (debug builds stop on it). What a decision does by itself
+    (a hire, a connector) is done with the lock held, just before the answer is saved: if it fails
+    you are told why, and the request still waits. An approval's file changed by hand in an editor isn't locked:
     a change of Loomfox's at that moment can replace yours.
   - What follows a decision is one path for the app (approval page, chat cards, Approve plan)
     and `loomfox approval approve|request-changes|decline`: `decided::follow_up` (core) writes

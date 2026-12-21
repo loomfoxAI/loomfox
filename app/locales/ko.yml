@@ -1211,7 +1211,6 @@ appr.nobody_given: "맡을 봇이 없어서 %{who}에게 작업으로 만들라�
 appr.note_went: "메모를 %{who}에게 보냈어요."
 appr.told_note: "%{who}에게 메모와 함께 알렸어요."
 appr.told: "%{who}에게 알렸어요."
-appr.not_carried_out: "지난번 답을 처리하지 못했어요: %{why}. 다시 답해 주세요."
 appr.nothing_started: " 시작하지 않았어요: %{why}."
 appr.wants_publish: "게시하려고 해요"
 appr.wants_hire: "봇을 고용하려고 해요"
