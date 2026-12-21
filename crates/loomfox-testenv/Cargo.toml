@@ -1,0 +1,11 @@
+[package]
+name = "loomfox-testenv"
+description = "Keeps Loomfox's tests out of the home folder of whoever runs them. Tests only, never published."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+ctor = "1"

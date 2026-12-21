@@ -45,6 +45,7 @@ crates/loomfox-host     the session host (`session-host`), its client, and how a
                         `actions`: deciding, replying and posting, shared by the app and the bridge
 crates/loomfox-bridge   what a paired phone may see and do (`loomfox bridge`): an allowlist,
                         and the encrypted phone link (pairing, Noise, listener; see BRIDGE.md)
+crates/loomfox-testenv  a temporary home folder for test binaries (tests only)
 crates/loomfox-cli      package and binary `loomfox`: the command line (see "The `loomfox` command")
 skills/                 the agent skills `loomfox skills install` writes; crates/loomfox-core/skills/ is a
                         copy for crates.io, checked by a test (copy skills/ over it after an edit)
@@ -2461,6 +2462,13 @@ loomfox browser click N | fill N --text T | send N | pay N | download N
 - **Live in the app.** The app watches the Loomfox folder (task files, `project.toml`, foxes,
   companies; not the code) and asks the host for new sessions every 1.5 s, so CLI changes show up
   without a restart.
+
+Tests never use your home folder. `crates/loomfox-testenv` (a dev-dependency, never published)
+gives each test binary that links it a temporary HOME and clears `LOOMFOX_*` folder variables,
+`CLAUDE_CONFIG_DIR` and the like before any test runs. Without it, code run inside the test
+process reads your Claude settings and rewrites the `claude` and `codex` wrappers of the Loomfox
+you use. A new test binary that calls Loomfox code in process needs a test calling
+`loomfox_testenv::assert_isolated()`, which also links it in.
 
 The tests (`cargo test -p loomfox`) run the binary in a temporary HOME, Loomfox folder and
 session host, with stub agents.
