@@ -2946,6 +2946,7 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "{stubs}/got-$n"; done"#
         channel: None,
         thread: None,
         post: None,
+        message: None,
         claude_json: &claude_json,
     };
     assert_eq!(loomfox_host::summon::start(&host, &open, spec.clone(), start).map(u64::from), Ok(n), "its own run, resumed");
@@ -2970,6 +2971,7 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "{stubs}/got-$n"; done"#
         channel: Some("general"),
         thread: None,
         post: None,
+        message: None,
         claude_json: &claude_json,
     };
     assert_eq!(loomfox_host::summon::start(&host, &open, spec, mention).map(u64::from), Ok(n));
@@ -3003,6 +3005,7 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "{stubs}/got-$n"; done"#
             channel: None,
             thread: None,
             post: None,
+            message: None,
             claude_json: &claude_json,
         })
     };
@@ -3054,6 +3057,7 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "{stubs}/got-$n"; done"#
         channel: Some("general"),
         thread: None,
         post: None,
+        message: None,
         claude_json: &claude_json,
     });
     assert!(in_channel.as_ref().is_err_and(|why| why.contains(loomfox_host::summon::HELD)), "{in_channel:?}");
@@ -3207,6 +3211,7 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "{stubs}/got-$n"; done"#
         channel: None,
         thread: None,
         post: None,
+        message: None,
         claude_json: &claude_json,
     });
     assert_eq!(woken.map(|_| ()), Err(loomfox_host::recover::BUSY.to_string()));
@@ -3729,6 +3734,7 @@ kill $! 2>/dev/null"#
         reply_to: None,
         task: None,
         interrupt: false,
+        about: None,
     })
     .unwrap();
     // The host goes (twice, the second time before the mail was typed in): each time the run
@@ -4318,7 +4324,7 @@ exec sleep 60
     let screen = env.screen_with(&session, "Do you trust");
     assert!(screen.contains("Do you trust"), "{screen}");
     let reached = send_in_task_chat(&env, &id, "Use the staging calendar.", stub_spec(&env, "unused", "exit 1"));
-    assert_eq!(reached, loomfox_host::decided::Reached::AtTurnEnd, "its live run has it, typed in only at its prompt");
+    assert_eq!(reached, loomfox_host::decided::Reached::Asks, "its live run has it, read only after you answer");
     std::thread::sleep(Duration::from_millis(500));
     let screen = env.ok(&["agent", "read", &session]);
     assert!(!screen.contains("staging calendar"), "typed into the trust prompt: {screen}");

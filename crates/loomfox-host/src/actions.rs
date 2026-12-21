@@ -19,6 +19,7 @@ use loomfox_core::orchestrate::{Sent, Sender};
 
 use crate::client::Host;
 use crate::decided::{Reached, Started};
+use crate::wake::Delivery;
 use crate::summon::{self, Answered, Scope, Woken};
 
 /// Who asks for an action.
@@ -197,8 +198,9 @@ pub struct Written {
     pub post: Post,
     /// What went wrong for some of those it called, one line each.
     pub failed: Vec<String>,
-    /// The bots it @-mentioned mid-run: their run reads it between steps.
-    pub busy: Vec<String>,
+    /// The bots it called that have a run going, with that run: it has the post as mail, and
+    /// [`answer_busy`] gets it answered.
+    pub busy: Vec<(String, u32)>,
     /// The bots with no run going, to wake for it ([`wake_post`]).
     pub wake: Vec<String>,
     /// It answered questions to you waiting in its thread.
@@ -232,8 +234,8 @@ pub fn write_post(env: &impl Env, company: &Company, channel: &Channel, text: &s
     let mut busy = Vec::new();
     let mut wake = Vec::new();
     for call in posted.calls {
-        if let (channel::Mention::Worker(id), Outcome::Sent(Sent::Posted(_))) = (&call.mention, &call.outcome) {
-            busy.push(id.clone());
+        if let (channel::Mention::Worker(id), Outcome::Sent(Sent::Posted(posted))) = (&call.mention, &call.outcome) {
+            busy.extend(posted.iter().filter_map(|(mailbox, _)| if let Mailbox::Dispatch(n) = mailbox { Some((id.clone(), *n)) } else { None }));
         }
         match call.outcome {
             Outcome::Wake(worker) => wake.push(worker),
@@ -242,6 +244,22 @@ pub fn write_post(env: &impl Env, company: &Company, channel: &Channel, text: &s
         }
     }
     Ok(Written { post: posted.post, failed, busy, wake, replied: !asked.is_empty() })
+}
+
+/// The bots a post of yours called that have a run going (`busy`, [`Written::busy`]), and what came
+/// of it for each: one answering the same thread is stopped and answers the post, one on anything
+/// else reads it when its turn ends ([`crate::wake::answer_now`]). All at once, as each may take
+/// a few seconds.
+pub fn answer_busy(host_dir: Option<&Path>, company: &Company, channel: &Channel, post: &Post, busy: &[(String, u32)]) -> Vec<(String, u32, Delivery)> {
+    let conversation = loomfox_core::turn::channel(&channel.name, post.thread.as_deref().unwrap_or(&post.id));
+    let reach = |n: u32| match (host_dir, loomfox_core::dispatch::get(company, n)) {
+        (Some(dir), Some(run)) => crate::wake::answer_now(dir, &run.session_file, &conversation),
+        _ => Delivery::Waiting(1, "no session host".into()),
+    };
+    std::thread::scope(|scope| {
+        let each: Vec<_> = busy.iter().map(|(bot, n)| (bot, *n, scope.spawn(|| reach(*n)))).collect();
+        each.into_iter().map(|(bot, n, reached)| (bot.clone(), n, reached.join().unwrap_or(Delivery::Nothing))).collect()
+    })
 }
 
 /// Who started for a post of yours, and why the others didn't.
@@ -293,6 +311,7 @@ pub fn post(env: &impl Env, company: &Company, name: &str, text: &str, thread: O
     let asked = thread.map(|root| asked_in_thread(company, &channel, root)).unwrap_or_default();
     let written = write_post(env, company, &channel, text, thread, &asked)?;
     let globe = loomfox_core::worker::globe_of(&company.path).unwrap_or_default();
+    answer_busy(env.host_dir().as_deref(), company, &channel, &written.post, &written.busy);
     let woke = wake_post(env, &globe, company, &channel, &written.post, &written.wake, written.replied);
     Ok((written, woke))
 }
@@ -309,11 +328,12 @@ pub fn dm(env: &impl Env, company: &Company, fox: &str, text: &str) -> Result<su
     let actions = loomfox_core::chat_actions::section_for(&company.path, fox);
     let prompt = workflow_chat::work_prompt(&company.name, &bot.name, &turns, &actions);
     let follow_up = workflow_chat::follow_up(&turns);
+    let message = loomfox_core::turn::message_key(&turns);
     let globe = loomfox_core::worker::globe_of(&company.path).unwrap_or_default();
     let spec = summon::agent_for(&globe, company, fox)?;
     let claude_json = env.claude_json().unwrap_or_default();
     let host = env.host()?;
-    summon::dm_wake(&host, company, fox, prompt, follow_up, spec, &claude_json, None)
+    summon::dm_wake(&host, company, fox, prompt, follow_up, message, spec, &claude_json, None)
 }
 
 #[cfg(test)]
@@ -474,6 +494,7 @@ mod tests {
             reply_to: None,
             task: None,
             interrupt: false,
+            about: None,
         };
         let mine = mail::post(&company.path, &Mailbox::God, message(loomfox_core::fox::GOD)).unwrap();
         let theirs = mail::post(&company.path, &Mailbox::Worker("reed".into()), message("worker:reed")).unwrap();

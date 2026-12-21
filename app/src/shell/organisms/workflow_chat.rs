@@ -5,6 +5,8 @@
 //! The conversation and draft live in [`loomfox_core::workflow_chat`].
 
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use gpui::{AnyElement, Context, Entity, Focusable, FontWeight, Window, div, prelude::*, px};
 use loomfox_core::workflow::{self, Workflow};
@@ -89,6 +91,11 @@ pub(in crate::shell) struct DirectUi {
     pub starting: std::collections::HashSet<String>,
     /// Your message shown is being written down: the bot is asked once it is.
     pub saying: bool,
+    /// Your messages sent and not written down yet, oldest first: one is written at a time, so
+    /// they are kept, and asked, in the order you sent them.
+    outbox: std::collections::VecDeque<Outgoing>,
+    /// The last ask of each bot, as its wait sees it: your next message to that bot overrides it.
+    asking: Vec<Arc<Asking>>,
     /// What you last sent here, as you sent it: (company, bot, your message, the conversation
     /// then). Try again asks about it; never about a turn read back from disk.
     pub last_sent: Option<(std::path::PathBuf, String, String, Vec<Turn>)>,
@@ -100,7 +107,70 @@ pub(in crate::shell) struct DirectUi {
     pub last_ask: Option<(Option<String>, Vec<String>)>,
 }
 
+/// A message of yours on its way into the conversation's file.
+struct Outgoing {
+    path: std::path::PathBuf,
+    fox: String,
+    turn: Turn,
+    /// Its files as you attached them: copied in as it is written.
+    held: Vec<std::path::PathBuf>,
+    /// The conversation as it stood when you sent it: what the bot is asked about.
+    before: Vec<Turn>,
+}
+
+/// One ask on its way, shared with the job that waits for its answer.
+struct Asking {
+    path: std::path::PathBuf,
+    fox: String,
+    /// Your message that overrode it ([`loomfox_core::turn::message_key`]), if one has. An answer
+    /// from before the bot was given that one is the earlier message's: it is shown, and does
+    /// nothing by itself.
+    newer: Mutex<Option<String>>,
+    /// Why the message isn't with the bot yet: [`WAITS_NOT`], [`WAITS_TURN`] or [`WAITS_YOU`].
+    waits: AtomicU8,
+}
+
+impl Asking {
+    fn newer(&self) -> Option<String> {
+        self.newer.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+}
+
+/// One ask of a bot that works for it ([`Shell::direct_ask_worker`]), for when its wait ends.
+struct WorkerAsk {
+    run: u64,
+    path: std::path::PathBuf,
+    fox: String,
+    /// The bot's name.
+    who: String,
+    /// Your message it is about, as you sent it.
+    asked: Option<String>,
+    asking: Arc<Asking>,
+}
+
+const WAITS_NOT: u8 = 0;
+/// The bot reads it when its current turn ends.
+const WAITS_TURN: u8 = 1;
+/// The bot asks you something, which is never typed over: it reads it after your answer.
+const WAITS_YOU: u8 = 2;
+
+/// Whether `turn` was sent before its run was given your message `message`
+/// ([`loomfox_core::turn::message_key`]): a late answer to an earlier one.
+pub(in crate::shell) fn answers_earlier(turn: &Turn, message: &str) -> bool {
+    turn.answers.as_deref().is_some_and(|given| !loomfox_core::turn::covers(given, message))
+}
+
 impl DirectUi {
+    /// Why your last message isn't with the bot yet, in words, for `name`'s row.
+    pub fn waits_words(&self, name: &str) -> Option<String> {
+        let asking = self.asking.iter().find(|asking| asking.fox == self.fox && asking.path == self.company)?;
+        match asking.waits.load(Ordering::Relaxed) {
+            WAITS_TURN => Some(t!("dm.waits_turn", name = name).into_owned()),
+            WAITS_YOU => Some(t!("dm.waits_you", name = name).into_owned()),
+            _ => None,
+        }
+    }
+
     pub fn new(cx: &mut Context<Shell>) -> Self {
         let input = PromptInput::new(t!("dm.what_when").into_owned(), cx);
         cx.subscribe(&input.text, |_, _, _: &crate::ui::input::InputEvent, cx| cx.notify()).detach();
@@ -156,6 +226,8 @@ impl DirectUi {
             company: std::path::PathBuf::new(),
             starting: Default::default(),
             saying: false,
+            outbox: Default::default(),
+            asking: Vec::new(),
             last_sent: None,
             sent: Vec::new(),
             #[cfg(test)]
@@ -197,6 +269,8 @@ const DM_QUIET_SECS: u64 = 3;
 /// How long after a reply without a block the app waits for the bot's turn to end, to read the
 /// block it may have ended its turn with instead ([`said_after_reply`]).
 const DM_SAID_WAIT_SECS: u64 = 30;
+/// How often a message the bot couldn't be given yet is tried again.
+const DM_TRY_AGAIN: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Whether a DM's answer is over though its run is still open: its turn ended (`ended_at`, its
 /// agent's word) after your message was `sent`, and [`DM_QUIET_SECS`] went by since that was
@@ -249,6 +323,8 @@ impl Shell {
             self.direct.tasked = None;
         }
         self.direct.turns = workflow_chat::turns(&path, fox);
+        // Yours on their way into the file still show, after what it holds.
+        self.direct.turns.extend(self.direct.outbox.iter().filter(|out| out.path == path && out.fox == fox).map(|out| out.turn.clone()));
         self.direct.events = crate::shell::organisms::ai::dm::dm_events(&path, fox);
         self.direct.draft = workflow_chat::draft(&path, fox);
         self.direct.drafting = workflow_chat::drafting(&path, fox);
@@ -357,9 +433,10 @@ impl Shell {
 
     /// Writes `text` down as your message, with `held` files saved in the conversation's folder
     /// (the bot's prompt names them), and asks the lead: shown at once, written off the UI
-    /// thread. False when it wasn't taken (a message not written goes back in the box).
+    /// thread. Taken while the bot answers too: this one overrides that answer. False when it
+    /// wasn't taken (a message not written goes back in the box).
     pub(in crate::shell) fn direct_say(&mut self, text: String, held: &[std::path::PathBuf], window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.direct.busy.is_some() || self.direct.saying || !self.direct_here() {
+        if !self.direct_here() {
             return false;
         }
         let Some(company) = self.current_company() else { return false };
@@ -391,14 +468,27 @@ impl Shell {
         // down (its files copied in) off the UI thread, and the bot asked once it is.
         // What the bot is asked about: the conversation as it stands now, with this message
         // as written, whatever the conversation holds by the time it is.
-        let mut asked_turns = self.direct.turns.clone();
+        let before = self.direct.turns.clone();
         self.direct.turns.push(mine.clone());
         self.direct.tasked = None;
-        self.direct.saying = true;
         self.direct.scroll.yours();
+        self.direct.outbox.push_back(Outgoing { path, fox, turn: mine, held: held.to_vec(), before });
+        self.direct_write_next(window, cx);
         cx.notify();
-        let (held, folder) = (held.to_vec(), workflow_chat::files_dir(&path, &fox));
-        let (keep_path, keep_fox, ts) = (path.clone(), fox.clone(), mine.ts.clone());
+        true
+    }
+
+    /// Writes down the oldest message on its way, unless one is being written, then asks the bot
+    /// about it and goes on with the next.
+    fn direct_write_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.direct.saying {
+            return;
+        }
+        let Some(Outgoing { path, fox, turn: mine, held, before }) = self.direct.outbox.pop_front() else { return };
+        self.direct.saying = true;
+        let mut asked_turns = before;
+        let folder = workflow_chat::files_dir(&path, &fox);
+        let (keep_path, keep_fox, shown) = (path.clone(), fox.clone(), mine.clone());
         let job = cx.background_spawn(async move {
             let saved = crate::shell::molecules::attachments::attach_into(&folder, &held)?;
             let turn = Turn { files: saved.into_iter().map(|name| folder.join(name)).collect(), ..mine };
@@ -411,10 +501,29 @@ impl Shell {
                 this.direct.saying = false;
                 // The conversation shown may be another by now: nothing is asked there.
                 let here = this.direct.fox == fox && this.direct.company == path;
-                let at = if here { this.direct.turns.iter().rposition(|turn| turn.yours() && turn.ts == ts) } else { None };
+                let mut at = if here { this.direct.turns.iter().position(|turn| *turn == shown) } else { None };
+                // The conversation was read again meanwhile: with it, or just before it was written.
+                if here
+                    && at.is_none()
+                    && let Ok(turn) = &kept
+                {
+                    at = this.direct.turns.iter().rposition(|each| each == turn).or_else(|| {
+                        let next = this.direct.outbox.iter().filter(|out| out.path == path && out.fox == fox).count();
+                        let ix = this.direct.turns.len().saturating_sub(next);
+                        this.direct.turns.insert(ix, turn.clone());
+                        Some(ix)
+                    });
+                }
                 match (kept, at) {
                     (Ok(turn), Some(at)) => {
                         this.direct.turns[at] = turn.clone();
+                        // Those sent after it were asked with it as it stood then: its files as
+                        // they are kept now.
+                        for later in &mut this.direct.outbox {
+                            if let Some(earlier) = later.before.iter_mut().find(|turn| **turn == shown) {
+                                *earlier = turn.clone();
+                            }
+                        }
                         let asked = turn.text.clone();
                         asked_turns.push(turn);
                         this.direct.last_sent = Some((path.clone(), fox.clone(), asked.clone(), asked_turns.clone()));
@@ -426,21 +535,26 @@ impl Shell {
                         // Not sent: it leaves the conversation and goes back in the box.
                         if let Some(at) = at {
                             let turn = this.direct.turns.remove(at);
-                            if this.direct.input.text.read(cx).text().is_empty() {
-                                this.direct.input.text.update(cx, |input, cx| input.set_text(turn.text.clone(), window, cx));
-                                this.direct.input.files = turn.files.clone();
-                            }
+                            // Before what you have typed since, which stays.
+                            let since = this.direct.input.text.read(cx).text().to_string();
+                            let text = if since.trim().is_empty() { turn.text.clone() } else { format!("{}\n{since}", turn.text) };
+                            this.direct.input.text.update(cx, |input, cx| input.set_text(text, window, cx));
+                            let since = std::mem::replace(&mut this.direct.input.files, turn.files.clone());
+                            crate::shell::molecules::attachments::add_unique(&mut this.direct.input.files, since);
+                        }
+                        for later in &mut this.direct.outbox {
+                            later.before.retain(|turn| *turn != shown);
                         }
                         if here {
                             this.direct.error = Some(error);
                         }
                     },
                 }
+                this.direct_write_next(window, cx);
                 cx.notify();
             });
         })
         .detach();
-        true
     }
 
     /// Retry under an answer: `turn`, your message before it, sent again if you sent it from
@@ -504,8 +618,11 @@ impl Shell {
         .detach();
     }
 
-    /// Asks the lead about the conversation as it stands (Send, a quick reply, Try again).
+    /// Asks the lead about the conversation as it stands (Try again).
     pub(in crate::shell) fn direct_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.direct.busy.is_some() {
+            return;
+        }
         // Only what you sent from this app counts as asked: a turn read from the conversation's
         // file (which anything can write) never does, so with none, actions are not taken.
         let sent = self.direct.last_sent.clone().filter(|(company, fox, ..)| *company == self.direct.company && *fox == self.direct.fox);
@@ -520,10 +637,16 @@ impl Shell {
 
     /// [`Self::direct_ask`] about `turns`, the answer's actions checked against `asked` (your
     /// message it answers), both as they were when you sent it. With no `asked`, the answer's
-    /// actions are dropped.
+    /// actions are dropped. An answer on its way in this conversation is overridden: the bot is
+    /// asked with all said so far, and the earlier answer, should it still come, is never this
+    /// one's.
     fn direct_ask_about(&mut self, asked: Option<String>, turns: Vec<Turn>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.direct.busy.is_some() || !self.direct_here() {
+        if !self.direct_here() {
             return;
+        }
+        if let Some(at) = self.direct.asking.iter().position(|asking| asking.fox == self.direct.fox && asking.path == self.direct.company) {
+            let earlier = self.direct.asking.remove(at);
+            *earlier.newer.lock().unwrap_or_else(PoisonError::into_inner) = loomfox_core::turn::message_key(&turns);
         }
         if !self.direct_drafting() {
             return self.direct_ask_worker(asked, turns, window, cx);
@@ -550,6 +673,9 @@ impl Shell {
         let (who, task, offer) = match started {
             Ok(started) => started,
             Err(error) => {
+                // The one it overrode answers an older message: it isn't waited for.
+                self.direct.run += 1;
+                self.direct.busy = None;
                 self.direct.error = Some(error);
                 cx.notify();
                 return;
@@ -657,7 +783,9 @@ impl Shell {
         self.tick_while_live(cx);
         self.direct.error = None;
         cx.notify();
-        let (launch_path, launch_fox) = (path.clone(), fox.clone());
+        let asking = Arc::new(Asking { path: path.clone(), fox: fox.clone(), newer: Mutex::default(), waits: AtomicU8::new(WAITS_NOT) });
+        self.direct.asking.push(asking.clone());
+        let (launch_path, launch_fox, ask) = (path.clone(), fox.clone(), asking.clone());
         let job = cx.background_executor().spawn(async move {
             let open = loomfox_core::Company::open(&launch_path).ok_or_else(|| t!("chat.gone").into_owned())?;
             let actions = loomfox_core::chat_actions::section_for(&launch_path, &launch_fox);
@@ -670,10 +798,15 @@ impl Shell {
             // from an earlier one answers it too, so an earlier reply of that run never counts.
             let before = workflow_chat::turns(&launch_path, &launch_fox).len();
             let follow_up = workflow_chat::follow_up(&turns);
+            let message = loomfox_core::turn::message_key(&turns);
+            // Overridden before it was handed over: the newer one goes in with it.
+            if ask.newer().is_some() {
+                return Err(String::new());
+            }
             let first = workflow_chat::dm_runs(&open, &launch_fox).last().map_or(0, |run| run.n);
             // A turn end counts only after this: an earlier message's turn never ends this one.
             let sent = loomfox_core::time::now_secs();
-            let mut watch = match crate::host::summon::dm_wake(&host, &open, &launch_fox, prompt, follow_up, spec, &claude_json, None)? {
+            let mut watch = match crate::host::summon::dm_wake(&host, &open, &launch_fox, prompt, follow_up, message.clone(), spec, &claude_json, None)? {
                 crate::host::summon::DmStart::Run(n) => Some(n),
                 // Held for its folder in Needs you: Allow there starts the run, waited for below.
                 crate::host::summon::DmStart::Held => None,
@@ -682,14 +815,29 @@ impl Shell {
             let mut gone: Option<u64> = None;
             let mut quiet: Option<u64> = None;
             let mut was_held = false;
+            let mut tried: Option<std::time::Instant> = None;
+            // The reply to this message: one the run sent once it had this one, and, once a newer
+            // message overrode it, before it had that.
+            let reply = |watch: Option<u32>| {
+                let newer = ask.newer();
+                workflow_chat::reply_after(workflow_chat::turns(&launch_path, &launch_fox), before, &launch_fox, watch, message.as_deref()).filter(|turn| newer.is_none_or(|newer| answers_earlier(turn, &newer)))
+            };
             loop {
                 // Only the run watched (the one started or mailed for it, or the one your Allow
                 // started) by this bot; none while no run is known.
-                if let Some(turn) = workflow_chat::reply_after(workflow_chat::turns(&launch_path, &launch_fox), before, &launch_fox, watch) {
+                if let Some(turn) = reply(watch) {
                     // Answered: nothing kept for an Allow to start again.
                     workflow_chat::drop_held(&launch_path, &launch_fox);
-                    let said = said_after_reply(&open, turn.run.unwrap_or_default(), &turn);
+                    let said = if ask.newer().is_some() { None } else { said_after_reply(&open, turn.run.unwrap_or_default(), &turn) };
                     return Ok::<(Turn, Option<String>), String>((turn, said));
+                }
+                // Overridden, and the bot has the newer message: nothing more comes for this one.
+                let on = watch.and_then(|n| loomfox_core::turn::read(&launch_path, n));
+                let given = on.as_ref().and_then(|on| on.message.as_deref());
+                let has = |message: &str| given.is_none_or(|given| loomfox_core::turn::covers(given, message));
+                let newer = ask.newer();
+                if newer.as_deref().is_some_and(has) {
+                    return Err(String::new());
                 }
                 // Waiting on your OK (held, or stopped at the agent's question): no time runs out.
                 // Not now ends the wait, so the conversation isn't stuck on it.
@@ -714,11 +862,32 @@ impl Shell {
                 // Gone a moment (between your Allow and the run it starts), or for good.
                 let now = loomfox_core::time::now_secs();
                 // Its turn ended without a reply (the run stays open for the next message).
-                let ended_at = watch.and_then(|n| loomfox_core::dispatch::get(&open, n)).and_then(|run| loomfox_core::read_regular(&run.session_file)).and_then(|session| loomfox_core::run_trace::turn_end(&session));
+                let watched = watch.and_then(|n| loomfox_core::dispatch::get(&open, n)).filter(|run| run.ended.is_none());
+                let mut ended_at = watched.as_ref().and_then(|run| loomfox_core::read_regular(&run.session_file)).and_then(|session| loomfox_core::run_trace::turn_end(&session));
+                if let (Some(run), Some(on)) = (&watched, &on) {
+                    if message.as_deref().is_none_or(has) {
+                        // The turn that has it: its end is any after it was handed over.
+                        ask.waits.store(WAITS_NOT, Ordering::Relaxed);
+                        ended_at = ended_at.filter(|_| on.over(&run.session_file)).map(|at| at.max(sent + 1));
+                    } else {
+                        // It waits in the run's mail (the bot asks you something, or can't be
+                        // stopped): an earlier turn's end isn't this one's. Tried again until it is in.
+                        ended_at = None;
+                        if newer.is_none() && tried.is_none_or(|at| at.elapsed() >= DM_TRY_AGAIN) {
+                            let why = match crate::host::wake::answer_now(&host.dir, &run.session_file, loomfox_core::turn::DM) {
+                                crate::host::wake::Delivery::Waiting(_, why) if crate::host::wake::waits_on_you(&why) => WAITS_YOU,
+                                crate::host::wake::Delivery::Waiting(..) => WAITS_TURN,
+                                _ => WAITS_NOT,
+                            };
+                            ask.waits.store(why, Ordering::Relaxed);
+                            tried = Some(std::time::Instant::now());
+                        }
+                    }
+                }
                 let over;
                 (quiet, over) = turn_over(ended_at, sent, quiet, now);
                 if over {
-                    let turn = workflow_chat::reply_after(workflow_chat::turns(&launch_path, &launch_fox), before, &launch_fox, watch).ok_or_else(|| no_reply(&launch_path, &launch_fox))?;
+                    let turn = reply(watch).ok_or_else(|| no_reply(&launch_path, &launch_fox))?;
                     let said = said_after_reply(&open, turn.run.unwrap_or_default(), &turn);
                     return Ok((turn, said));
                 }
@@ -726,56 +895,81 @@ impl Shell {
                 let grace = if was_held { DM_ALLOWED_SECS } else { DM_GONE_SECS };
                 if gone.is_some_and(|at| now.saturating_sub(at) >= grace) || now.saturating_sub(since) > DM_WAIT_SECS {
                     // A reply sent just before it ended.
-                    let turn = workflow_chat::reply_after(workflow_chat::turns(&launch_path, &launch_fox), before, &launch_fox, watch).ok_or_else(|| no_reply(&launch_path, &launch_fox))?;
+                    let turn = reply(watch).ok_or_else(|| no_reply(&launch_path, &launch_fox))?;
                     let said = said_after_reply(&open, turn.run.unwrap_or_default(), &turn);
                     return Ok((turn, said));
                 }
                 std::thread::sleep(std::time::Duration::from_millis(DM_POLL_MS));
             }
         });
+        let ask = WorkerAsk { run, path, fox, who, asked, asking };
         cx.spawn_in(window, async move |this, cx| {
             let reply = job.await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                let place = crate::shell::organisms::chat_actions::Place::dm(path.clone(), &fox);
-                // The app acts on the reply's block, against your message as kept above. A block
-                // the bot only ended its turn with, not sent, is never acted on by itself: its
-                // tasks are proposed for you to Make, and hire, fire and lead only open.
-                let acted = reply.as_ref().ok().and_then(|(turn, said)| {
-                    let asked = asked.as_deref()?;
-                    let acted = match loomfox_core::chat_actions::split(&turn.text).1 {
-                        Some(block) => loomfox_core::chat_actions::act(&path, &fox, Some(&block), asked),
-                        None => loomfox_core::chat_actions::propose(&path, &fox, said.as_deref().and_then(loomfox_core::chat_actions::trailing_block).as_deref(), asked),
-                    }?;
-                    if let Some(dir) = place.ledger_dir() {
-                        let _ = loomfox_core::chat_actions::record_acted(&dir, &turn.ts, &acted);
-                    }
-                    Some(acted)
-                });
-                // You moved to another company while it worked: its tasks are made there only.
-                if this.direct.left == Some(run) {
-                    this.direct.left = None;
-                    if let Some(acted) = &acted {
-                        this.chat_elsewhere(&place, acted, cx);
-                    }
-                    return;
-                }
-                if this.direct.run != run || this.direct.fox != fox || this.direct.company != path {
-                    return;
-                }
-                this.direct.busy = None;
-                match reply {
-                    Ok((mut turn, _)) => {
-                        turn.acted = acted.clone();
-                        this.direct.ledger = place.ledger();
-                        this.direct.turns.push(turn);
-                        this.chat_after_answer(place, acted.as_ref(), window, cx);
-                    },
-                    Err(why) => this.direct.error = Some(dm_error(&who, &why)),
-                }
-                cx.notify();
-            });
+            let _ = this.update_in(cx, |this, window, cx| this.direct_answered(ask, reply, window, cx));
         })
         .detach();
+    }
+
+    /// The end of the wait for `ask`'s answer: the reply (with what its turn ended on), or why
+    /// there is none.
+    fn direct_answered(&mut self, ask: WorkerAsk, reply: Result<(Turn, Option<String>), String>, window: &mut Window, cx: &mut Context<Self>) {
+        let WorkerAsk { run, path, fox, who, asked, asking } = ask;
+        let place = crate::shell::organisms::chat_actions::Place::dm(path.clone(), &fox);
+        // The app acts on the reply's block, against your message as kept above. A block
+        // the bot only ended its turn with, not sent, is never acted on by itself: its
+        // tasks are proposed for you to Make, and hire, fire and lead only open.
+        // An answer you overrode only offers what it would do: your newer message may say
+        // otherwise.
+        let overridden = asking.newer().is_some();
+        let acted = reply.as_ref().ok().and_then(|(turn, said)| {
+            let asked = asked.as_deref()?;
+            let acted = match loomfox_core::chat_actions::split(&turn.text).1 {
+                Some(block) if overridden => loomfox_core::chat_actions::propose(&path, &fox, Some(&block), asked),
+                Some(block) => loomfox_core::chat_actions::act(&path, &fox, Some(&block), asked),
+                None => loomfox_core::chat_actions::propose(&path, &fox, said.as_deref().and_then(loomfox_core::chat_actions::trailing_block).as_deref(), asked),
+            }?;
+            if let Some(dir) = place.ledger_dir() {
+                let _ = loomfox_core::chat_actions::record_acted(&dir, &turn.ts, &acted);
+            }
+            Some(acted)
+        });
+        // You moved to another company while it worked: its tasks are made there only.
+        if self.direct.left == Some(run) {
+            self.direct.left = None;
+            if let Some(acted) = &acted {
+                self.chat_elsewhere(&place, acted, cx);
+            }
+            return;
+        }
+        // Overridden: the newer message's answer is still on its way, so the row stays. Shown
+        // as the earlier one's.
+        if overridden {
+            if let Ok((mut turn, _)) = reply
+                && self.direct.fox == fox
+                && self.direct.company == path
+                && !self.direct.turns.iter().any(|shown| shown.ts == turn.ts && shown.text == turn.text)
+            {
+                turn.acted = acted;
+                self.direct.ledger = place.ledger();
+                self.direct.turns.push(turn);
+                cx.notify();
+            }
+            return;
+        }
+        if self.direct.run != run || self.direct.fox != fox || self.direct.company != path {
+            return;
+        }
+        self.direct.busy = None;
+        match reply {
+            Ok((mut turn, _)) => {
+                turn.acted = acted.clone();
+                self.direct.ledger = place.ledger();
+                self.direct.turns.push(turn);
+                self.chat_after_answer(place, acted.as_ref(), window, cx);
+            },
+            Err(why) => self.direct.error = Some(dm_error(&who, &why)),
+        }
+        cx.notify();
     }
 
     /// Before the company on screen changes: a DM answer on its way belongs to the company it
@@ -1174,7 +1368,7 @@ impl Shell {
                     .children(status)
                     .children(waits)
                     .children(skills)
-                    .child(prompt_input("dm", &dm.input, Some(who), dm.busy.is_some(), actions, theme, cx)),
+                    .child(prompt_input("dm", &dm.input, Some(who), actions, theme, cx)),
             )
             .into_any_element()
     }
@@ -1660,6 +1854,183 @@ mod tests {
             let kept: Vec<String> = workflow_chat::turns(&company, "reed").into_iter().filter(|turn| turn.yours()).map(|turn| turn.text).collect();
             assert_eq!(kept, ["Morning, Reed"], "written once");
             assert_eq!(shown(&shell, cx), ["Morning, Reed"], "and still shown once");
+        }
+
+        /// A company with the bots Nadia (its lead) and Reed, open on the DM with `fox`:
+        /// (dir, company, shell, cx).
+        fn open_dm<'a>(cx: &'a mut TestAppContext, fox: &str) -> (tempfile::TempDir, std::path::PathBuf, gpui::Entity<Shell>, &'a mut gpui::VisualTestContext) {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("loomfox");
+            let company = root.join("globes/demo/companies/opn");
+            std::fs::create_dir_all(&company).unwrap();
+            std::fs::write(root.join("globes/demo/globe.toml"), "name = \"demo\"\n").unwrap();
+            std::fs::write(company.join("company.toml"), "name = \"Opensource\"\nprefix = \"OPN\"\n").unwrap();
+            for (id, name, boss) in [("nadia", "Nadia", "GOD"), ("reed", "Reed", "nadia")] {
+                std::fs::create_dir_all(company.join(format!("foxes/{id}/memories"))).unwrap();
+                std::fs::write(company.join(format!("foxes/{id}/fox.toml")), format!("name = \"{name}\"\nrole = \"\"\nreports_to = \"{boss}\"\nmodel = \"\"\n")).unwrap();
+            }
+            cx.update(crate::tokens::theme::init);
+            let (shell, cx) = cx.add_window_view(move |window, cx| Shell::new(Some(root), "Menlo".into(), window, cx));
+            let fox = fox.to_string();
+            shell.update_in(cx, |shell, window, cx| {
+                shell.set_mode(crate::shell::COMPANIES_MODE, window, cx);
+                shell.open_direct(fox, cx);
+            });
+            cx.run_until_parked();
+            (dir, company, shell, cx)
+        }
+
+        /// The DM's bot has been answering your message for 38 seconds, and the box has `text`.
+        fn thinking(shell: &gpui::Entity<Shell>, cx: &mut gpui::VisualTestContext, text: &str) {
+            shell.update_in(cx, |shell, window, cx| {
+                shell.direct.busy = Some("Reed is writing…".into());
+                shell.direct.busy_since = Some(loomfox_core::time::now_secs() - 38);
+                shell.direct.input.text.update(cx, |input, cx| input.prefill(text, cx));
+                let handle = shell.direct.input.text.read(cx).focus_handle(cx);
+                window.focus(&handle, cx);
+                cx.notify();
+            });
+            cx.run_until_parked();
+        }
+
+        fn kept(company: &std::path::Path, fox: &str) -> Vec<String> {
+            workflow_chat::turns(company, fox).into_iter().filter(|turn| turn.yours()).map(|turn| turn.text).collect()
+        }
+
+        /// The report: with a bot thinking, Send was greyed out and Return did nothing. Both send,
+        /// and the bot is asked again with all you said.
+        #[gpui::test]
+        fn return_and_send_work_while_the_bot_thinks(cx: &mut TestAppContext) {
+            let (_dir, company, shell, cx) = open_dm(cx, "reed");
+            thinking(&shell, cx, "Use the March numbers");
+            assert!(cx.debug_bounds("dm-busy").is_some(), "the bot is thinking");
+            cx.simulate_keystrokes("enter");
+            cx.run_until_parked();
+            assert_eq!(kept(&company, "reed"), ["Use the March numbers"], "Return sent it");
+            assert_eq!(shell.read_with(cx, |shell, cx| shell.direct.input.text.read(cx).text().to_string()), "");
+            thinking(&shell, cx, "April too");
+            let send = cx.debug_bounds("dm-send").expect("Send");
+            cx.simulate_click(send.center(), gpui::Modifiers::default());
+            cx.run_until_parked();
+            assert_eq!(kept(&company, "reed"), ["Use the March numbers", "April too"], "Send sent it");
+            let asked = shell.read_with(cx, |shell, _| shell.direct.last_ask.clone());
+            assert_eq!(asked, Some((Some("April too".to_string()), vec!["Use the March numbers".to_string(), "April too".to_string()])), "asked with both");
+        }
+
+        /// The lead drafts a workflow with one call: your next message drops that call and asks
+        /// again.
+        #[gpui::test]
+        fn a_message_while_the_lead_drafts_is_sent_too(cx: &mut TestAppContext) {
+            let (_dir, company, shell, cx) = open_dm(cx, "nadia");
+            shell.update(cx, |shell, _| {
+                workflow_chat::start_drafting(&company, "nadia").unwrap();
+                shell.direct.drafting = true;
+            });
+            thinking(&shell, cx, "Every Tuesday instead");
+            let run = shell.read_with(cx, |shell, _| shell.direct.run);
+            cx.simulate_keystrokes("enter");
+            cx.run_until_parked();
+            assert_eq!(kept(&company, "nadia"), ["Every Tuesday instead"]);
+            assert!(shell.read_with(cx, |shell, _| shell.direct.run) > run, "the call on its way no longer answers");
+        }
+
+        /// Two sends before anything is written: both show, both are kept, in the order sent, and
+        /// the second is asked with the first.
+        #[gpui::test]
+        fn two_quick_sends_are_both_kept_in_order(cx: &mut TestAppContext) {
+            let (dir, company, shell, cx) = open_dm(cx, "reed");
+            let file = dir.path().join("march.csv");
+            std::fs::write(&file, b"1,2").unwrap();
+            shell.update_in(cx, |shell, window, cx| {
+                shell.direct.input.files = vec![file.clone()];
+                shell.direct.input.text.update(cx, |input, cx| input.prefill("First", cx));
+                shell.direct_send(window, cx);
+                shell.direct.input.text.update(cx, |input, cx| input.prefill("Second", cx));
+                shell.direct_send(window, cx);
+            });
+            let shown = |cx: &mut gpui::VisualTestContext| shell.read_with(cx, |shell, _| shell.direct.turns.iter().filter(|turn| turn.yours()).map(|turn| turn.text.clone()).collect::<Vec<_>>());
+            assert_eq!(shown(cx), ["First", "Second"], "at once");
+            // The conversation read again before they are written keeps the one still waiting.
+            shell.update(cx, |shell, _| shell.direct_load("reed"));
+            cx.run_until_parked();
+            assert_eq!(kept(&company, "reed"), ["First", "Second"]);
+            assert_eq!(shown(cx), ["First", "Second"], "each once");
+            let asked = shell.read_with(cx, |shell, _| shell.direct.last_ask.clone());
+            assert_eq!(asked, Some((Some("Second".to_string()), vec!["First".to_string(), "Second".to_string()])));
+        }
+
+        /// A message that can't be kept while the bot thinks goes back in the box with its files,
+        /// before what you typed since.
+        #[gpui::test]
+        fn a_message_not_taken_stays_in_the_box_with_its_files(cx: &mut TestAppContext) {
+            let (dir, company, shell, cx) = open_dm(cx, "reed");
+            thinking(&shell, cx, "Read this");
+            let gone = dir.path().join("gone.csv");
+            shell.update_in(cx, |shell, window, cx| {
+                shell.direct.input.files = vec![gone.clone()];
+                shell.direct_send(window, cx);
+                shell.direct.input.text.update(cx, |input, cx| input.prefill("and then", cx));
+            });
+            cx.run_until_parked();
+            assert!(kept(&company, "reed").is_empty(), "not sent");
+            let (text, files, error, busy) = shell.read_with(cx, |shell, cx| {
+                (shell.direct.input.text.read(cx).text().to_string(), shell.direct.input.files.clone(), shell.direct.error.clone(), shell.direct.busy.is_some())
+            });
+            assert_eq!(text, "Read this\nand then");
+            assert_eq!(files, [gone]);
+            assert!(error.is_some(), "and says why");
+            assert!(busy, "the answer on its way goes on");
+        }
+
+        /// Return while an IME composes a syllable commits it and sends nothing.
+        #[gpui::test]
+        fn return_while_composing_sends_nothing(cx: &mut TestAppContext) {
+            use gpui::EntityInputHandler;
+            let (_dir, company, shell, cx) = open_dm(cx, "reed");
+            thinking(&shell, cx, "");
+            shell.update_in(cx, |shell, window, cx| {
+                shell.direct.input.text.update(cx, |input, cx| input.replace_and_mark_text_in_range(None, "안", None, window, cx));
+            });
+            cx.simulate_keystrokes("enter");
+            cx.run_until_parked();
+            assert!(kept(&company, "reed").is_empty(), "nothing sent while composing");
+        }
+
+        /// The answer of the turn you overrode, come late: shown as what it is, it doesn't clear
+        /// the new message's row, and what it would do is only offered, never done.
+        #[gpui::test]
+        fn a_late_answer_to_the_overridden_message_does_nothing(cx: &mut TestAppContext) {
+            let (_dir, company, shell, cx) = open_dm(cx, "reed");
+            let folder = company.join("projects/forge");
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("project.toml"), "name = \"forge\"\nkind = \"folder\"\n").unwrap();
+            thinking(&shell, cx, "");
+            let block = "On it.\n```loomfox-action\n{\"tasks\":[{\"title\":\"Old plan\",\"brief\":\"Do it\",\"assignee\":\"reed\",\"project\":\"forge\",\"start\":false}]}\n```";
+            let project = loomfox_core::Project::open(folder);
+            let tasks = || loomfox_core::task::list(&project, &["reed".into()], &|id| id.to_string()).len();
+            let since = shell.read_with(cx, |shell, _| shell.direct.busy_since);
+            shell.update_in(cx, |shell, window, cx| {
+                shell.direct.run += 1;
+                let asking = Arc::new(Asking { path: company.clone(), fox: "reed".into(), newer: Mutex::new(Some("2026-12-21T10:00:00Z#2".into())), waits: AtomicU8::new(WAITS_NOT) });
+                let ask = WorkerAsk { run: shell.direct.run - 1, path: company.clone(), fox: "reed".into(), who: "Reed".into(), asked: Some("Make a task for the old plan".into()), asking };
+                let late = Turn { ts: "2026-12-21T10:00:01Z".into(), by: "reed".into(), text: block.into(), run: Some(1), answers: Some("2026-12-21T09:59:00Z#1".into()), ..Turn::default() };
+                shell.direct_answered(ask, Ok((late, None)), window, cx);
+            });
+            cx.run_until_parked();
+            assert!(shell.read_with(cx, |shell, _| shell.direct.busy.is_some()), "still waiting on the new message's answer");
+            assert_eq!(shell.read_with(cx, |shell, _| shell.direct.busy_since), since);
+            assert!(shell.read_with(cx, |shell, _| shell.direct.turns.iter().any(|turn| turn.text.starts_with("On it."))), "shown");
+            assert_eq!(tasks(), 0, "no task was made of it");
+            // The same answer to a message nothing overrode does make it.
+            shell.update_in(cx, |shell, window, cx| {
+                let asking = Arc::new(Asking { path: company.clone(), fox: "reed".into(), newer: Mutex::default(), waits: AtomicU8::new(WAITS_NOT) });
+                let ask = WorkerAsk { run: shell.direct.run, path: company.clone(), fox: "reed".into(), who: "Reed".into(), asked: Some("Make a task for the old plan".into()), asking };
+                let answer = Turn { ts: "2026-12-21T10:00:09Z".into(), by: "reed".into(), text: block.into(), run: Some(1), answers: Some("2026-12-21T10:00:00Z#2".into()), ..Turn::default() };
+                shell.direct_answered(ask, Ok((answer, None)), window, cx);
+            });
+            cx.run_until_parked();
+            assert_eq!(tasks(), 1);
+            assert!(shell.read_with(cx, |shell, _| shell.direct.busy.is_none()), "and the row goes");
         }
 
         /// What the bot is asked about is your message as you sent it, with the conversation

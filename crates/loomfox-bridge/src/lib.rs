@@ -126,7 +126,7 @@ impl<E: Env> Service<E> {
         let company = self.company(company)?;
         let (written, woke) = actions::post(&self.env, &company, name, text, thread)?;
         let mut called = written.wake.clone();
-        called.extend(written.busy.iter().cloned());
+        called.extend(written.busy.iter().map(|(bot, _)| bot.clone()));
         let names = view::names(&company, &called);
         Ok(Posted { post: view::post_view(written.post), called: names, started: woke.started.len(), failed: [written.failed, woke.failed].concat() })
     }
@@ -151,6 +151,9 @@ impl<E: Env> Service<E> {
         let text = checked_text(text)?;
         let company = self.company(company)?;
         let line = match actions::dm(&self.env, &company, fox, text)? {
+            loomfox_host::summon::DmStart::Run(n) if loomfox_core::mail::waiting_count(&company.path, &loomfox_core::mail::Mailbox::Dispatch(n)) > 0 => {
+                "Sent. The bot reads it when its turn ends, or after you answer what it asks.".to_string()
+            },
             loomfox_host::summon::DmStart::Run(_) => "Sent. The bot is answering.".to_string(),
             loomfox_host::summon::DmStart::Held => "Sent. The bot waits for folder access, which you give on your Mac.".to_string(),
         };

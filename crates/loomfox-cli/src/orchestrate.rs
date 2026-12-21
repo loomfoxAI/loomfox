@@ -126,7 +126,7 @@ pub fn send(
         return Err("Write something: --body, --body-file or --subject.".into());
     }
     let live = crate::agent::live_session_files();
-    let message = Message { to: &to, kind: mail::Kind::Message, subject, body, reply_to: None, task, interrupt };
+    let message = Message { to: &to, kind: mail::Kind::Message, subject, body, reply_to: None, task, interrupt, about: None };
     let sent = orchestrate::send(&here.company, &sender, message, &live)?;
     Ok(sent_out(&here, sent, "Sent", interrupt))
 }

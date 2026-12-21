@@ -16,7 +16,7 @@ use std::time::Duration;
 use loomfox_agents::SessionStatus;
 use loomfox_agents::session;
 use loomfox_core::agents::AgentsFile;
-use loomfox_core::{dispatch, mail, orchestrate};
+use loomfox_core::{dispatch, mail, orchestrate, turn};
 
 use crate::Info;
 use crate::client::Host;
@@ -122,18 +122,18 @@ pub fn may_type_after(info: &Info, turn: Turn, interrupting: bool, quiet: Durati
     // At its agent's folder-trust prompt (the host says so): Enter would answer it, and only you
     // do. The same gate as the host's own hold on typed input there.
     if info.at_trust {
-        return Err("the agent asks you to trust its folder");
+        return Err(AT_TRUST);
     }
     // Asking you something, or saying nothing: never typed over, interrupt or not.
     match turn.status {
-        None => return Err("can't tell what the agent is doing"),
-        Some(SessionStatus::NeedsYou) => return Err("the agent is waiting on you"),
+        None => return Err(UNKNOWN),
+        Some(SessionStatus::NeedsYou) => return Err(ON_YOU),
         Some(SessionStatus::Working) if !interrupting => return Err("the agent is busy"),
         Some(_) => {},
     }
     match info.input_idle_ms {
         None => return Err("can't tell whether someone is typing"),
-        Some(idle) if u128::from(idle) < quiet.as_millis() => return Err("someone is typing"),
+        Some(idle) if u128::from(idle) < quiet.as_millis() => return Err(TYPING),
         Some(_) => {},
     }
     // Typing since the turn ended is a draft at the prompt (or the turn hasn't really ended: a
@@ -207,25 +207,127 @@ pub fn epoch_now() -> u64 {
 /// [`deliver`], typing in only after nobody has typed for `quiet` ([`RETRY_QUIET`] for a tab's
 /// retry).
 pub fn deliver_after(host_dir: &Path, session_file: &Path, interrupt: bool, quiet: Duration) -> Delivery {
+    deliver_how(host_dir, session_file, if interrupt { How::Stop } else { How::Wait }, quiet)
+}
+
+/// What to do about a turn under way when mail waits.
+#[derive(Clone, Copy)]
+enum How<'a> {
+    /// Leave it: the mail waits.
+    Wait,
+    /// Stop it with Esc, whatever it is on.
+    Stop,
+    /// Stop it only when it answers this conversation of yours, and give it that conversation's
+    /// mail alone ([`answer_now`]).
+    Answer(&'a str),
+}
+
+/// How long [`answer_now`] tries again while a session can't be typed into only for a moment.
+const ANSWER_WAIT: Duration = Duration::from_secs(8);
+/// How long after mail was typed in its turn counts as begun, for an agent that says it works.
+const BEGINS_WITHIN: u64 = 5;
+
+const STARTING: &str = "its agent is still starting";
+const NOT_OPEN: &str = "the session isn't open";
+const UNKNOWN: &str = "can't tell what the agent is doing";
+const TYPING: &str = "someone is typing";
+const ON_YOU: &str = "the agent is waiting on you";
+const AT_TRUST: &str = "the agent asks you to trust its folder";
+const NOT_TYPED: &str = "it couldn't be typed in";
+const TAKEN: &str = "other mail is being typed in";
+
+/// Whether mail left waiting for `why` waits on you: its agent asks something, and is never typed
+/// over. Anything else, it reads the mail when its turn ends.
+pub fn waits_on_you(why: &str) -> bool {
+    [ON_YOU, AT_TRUST].contains(&why) || is_asking(why)
+}
+
+/// Your message in `conversation` ([`loomfox_core::turn`]), already in the mail of the run in
+/// `session_file`, is answered now: a turn of that same conversation is stopped (Esc) and the
+/// message typed in, the session and all said before kept. A turn on anything else is never
+/// stopped, nor one of an agent that doesn't say when it works (Codex, or one with no hooks);
+/// those get it when the turn ends. An agent that asks you something is never typed over. This is
+/// the one place that decides it, for every chat.
+pub fn answer_now(host_dir: &Path, session_file: &Path, conversation: &str) -> Delivery {
+    let start = std::time::Instant::now();
+    loop {
+        let delivery = deliver_how(host_dir, session_file, How::Answer(conversation), QUIET_FOR);
+        let passing = matches!(&delivery, Delivery::Waiting(_, why) if [STARTING, NOT_OPEN, UNKNOWN, TYPING, NOT_TYPED, TAKEN].contains(&why.as_ref()));
+        // Codex says nothing before its first turn ends: no use waiting for a word from it.
+        let silent = || !says_working(&session::read(session_file).unwrap_or_default(), session_file);
+        if !passing || start.elapsed() >= ANSWER_WAIT || silent() {
+            return delivery;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+/// How the agent of the session in `session_file` reports, by its start record (a custom agent's
+/// from its globe).
+fn hooks_of(records: &[session::Record], session_file: &Path) -> loomfox_agents::catalog::Hooks {
+    let globe = session_file.ancestors().find(|dir| dir.parent().and_then(Path::file_name) == Some("globes".as_ref()));
+    let file = globe.and_then(|globe| AgentsFile::load(&AgentsFile::path(globe)).ok()).unwrap_or_default();
+    let agent = agent_of(records);
+    loomfox_agents::catalog::agents(&file).into_iter().find(|spec| spec.id == agent).map_or(loomfox_agents::catalog::Hooks::None, |spec| spec.hooks)
+}
+
+/// Whether that agent says when it works, so a turn of its can be told from its prompt.
+fn says_working(records: &[session::Record], session_file: &Path) -> bool {
+    use loomfox_agents::catalog::Hooks;
+    matches!(hooks_of(records, session_file), Hooks::Claude | Hooks::Devin)
+}
+
+/// Whether a turn of `agent` (a built-in agent's id) can be stopped for your message; a custom
+/// one's is told from its session only ([`answer_now`]).
+pub fn stops(agent: &str) -> bool {
+    use loomfox_agents::catalog::Hooks;
+    loomfox_agents::catalog::builtins().iter().any(|spec| spec.id == agent && matches!(spec.hooks, Hooks::Claude | Hooks::Devin))
+}
+
+fn deliver_how(host_dir: &Path, session_file: &Path, how: How, quiet: Duration) -> Delivery {
     let Some((company, run)) = dispatch::by_session_file(session_file) else { return Delivery::Nothing };
     if run.ended.is_some() {
         return Delivery::Nothing;
     }
     let mailbox = mail::Mailbox::Dispatch(run.n);
-    let waiting = mail::waiting(&company, &mailbox).len();
+    let wanted = |mail: &mail::Mail| match how {
+        How::Answer(conversation) => mail.from == loomfox_core::fox::GOD && mail.about.as_deref().map(turn::conversation) == Some(conversation),
+        _ => true,
+    };
+    let waiting = mail::waiting(&company, &mailbox).iter().filter(|mail| wanted(mail)).count();
     if waiting == 0 {
         return Delivery::Nothing;
     }
     let Ok(host) = Host::connect(host_dir) else { return Delivery::Waiting(waiting, "no session host".into()) };
+    // One at a time per session: another's Esc never lands between this one's paste and Enter.
+    let Ok(_typing) = crate::recover::claim_in(&host_dir.join("typing"), session_file, Duration::from_secs(5)) else {
+        host.close();
+        return Delivery::Waiting(waiting, TAKEN.into());
+    };
     let Some(info) = live_session(&host, session_file) else {
-        return Delivery::Waiting(waiting, "the session isn't open".into());
+        host.close();
+        return Delivery::Waiting(waiting, NOT_OPEN.into());
     };
     let records = session::read(session_file).unwrap_or_default();
     if !agent_back(&records, epoch_now()) {
         host.close();
-        return Delivery::Waiting(waiting, "its agent is still starting".into());
+        return Delivery::Waiting(waiting, STARTING.into());
     }
     let mut turn = Turn::of(&records);
+    // Mail typed in whose turn hasn't ended by the agent's own word: Codex never says it works,
+    // and any agent takes a moment to. It is mid-turn, whatever its last status says.
+    let on = turn::of(&company, &run);
+    let reports = says_working(&records, session_file);
+    let begun = !on.about.is_empty() && matches!(turn.status, Some(SessionStatus::Ready | SessionStatus::Idle)) && !on.over(session_file);
+    if begun && (!reports || epoch_now().saturating_sub(on.at) < BEGINS_WITHIN) {
+        turn.status = Some(SessionStatus::Working);
+    }
+    // Whether its turn may be stopped for this mail.
+    let stops = match how {
+        How::Wait => false,
+        How::Stop => true,
+        How::Answer(conversation) => reports && turn.status == Some(SessionStatus::Working) && on.conversations() == [conversation],
+    };
     // Held for a choice on screen (see below): back at the prompt, it's Ready again.
     let held = turn.status == Some(SessionStatus::NeedsYou) && latest_detail(&records).as_deref().is_some_and(is_asking);
     let mut seen: Option<(loomfox_term::Terminal, String)> = None;
@@ -240,13 +342,13 @@ pub fn deliver_after(host_dir: &Path, session_file: &Path, interrupt: bool, quie
         turn = Turn::of(&session::read(session_file).unwrap_or_default());
         seen = Some((terminal, screen));
     }
-    if let Err(reason) = may_type_after(&info, turn, interrupt, quiet) {
+    if let Err(reason) = may_type_after(&info, turn, stops, quiet) {
         host.close();
         return Delivery::Waiting(waiting, reason.into());
     }
     // A choice on screen (a dialog, a menu): never typed into, as Enter would pick an option.
     // The session is Needs you until the screen is back at the prompt; then the mail goes in.
-    let (_terminal, screen) = match seen {
+    let (mut terminal, screen) = match seen {
         Some(seen) => seen,
         None => {
             let Ok(mut terminal) = host.attach(&info) else { return Delivery::Waiting(waiting, "no session host".into()) };
@@ -263,13 +365,42 @@ pub fn deliver_after(host_dir: &Path, session_file: &Path, interrupt: bool, quie
         host.close();
         return Delivery::Waiting(waiting, asking.into());
     }
-    if interrupt {
+    // Taken before Esc: a turn that ends by itself meanwhile finds nothing to hand its agent, so
+    // Esc never stops the turn that reads this mail.
+    let mails = mail::take_where(&company, &mailbox, wanted);
+    if mails.is_empty() {
+        host.close();
+        return Delivery::Nothing;
+    }
+    let back = |why: std::borrow::Cow<'static, str>| {
+        mail::put_back(&company, &mailbox, &mails);
+        host.close();
+        Delivery::Waiting(mails.len(), why)
+    };
+    if stops {
+        let asks = || Turn::of(&session::read(session_file).unwrap_or_default()).status == Some(SessionStatus::NeedsYou);
+        // It began to ask since the checks above: Esc would answer it.
+        if asks() {
+            return back(ON_YOU.into());
+        }
         if host.inject(info.id, b"\x1b").is_err() {
-            return Delivery::Waiting(waiting, "no session host".into());
+            return back("no session host".into());
         }
         std::thread::sleep(Duration::from_millis(500));
+        // A question that came up as it stopped is yours too.
+        if asks() || shows_choice(&settled_text(&mut terminal)) {
+            return back(ON_YOU.into());
+        }
+        match live_session(&host, session_file) {
+            None => return back(NOT_OPEN.into()),
+            Some(info) if info.at_trust => return back(AT_TRUST.into()),
+            Some(_) => {},
+        }
     }
-    let delivery = type_mail(&company, &mailbox, |bytes| host.inject(info.id, bytes).is_ok(), || {
+    let lead = if stops && matches!(how, How::Answer(_)) { STOPPED_FOR } else { "" };
+    let delivery = type_mail(&company, &mailbox, mails, lead, |bytes| host.inject(info.id, bytes).is_ok(), |mails| {
+        // Before Enter: what the agent sends once it has read this is about this.
+        turn::handed(&company, &run, mails);
         std::thread::sleep(Duration::from_millis(50));
         host.inject(info.id, b"\r").is_ok()
     });
@@ -314,34 +445,35 @@ fn latest_detail(records: &[session::Record]) -> Option<String> {
 
 /// Mail as one bracketed paste: its text can hold no control characters (so no paste-end marker
 /// and no Escape), and its line breaks stay inside the paste rather than acting as Enter.
-fn paste_of(mails: &[mail::Mail]) -> Vec<u8> {
+fn paste_of(lead: &str, mails: &[mail::Mail]) -> Vec<u8> {
     let mut bytes = b"\x1b[200~".to_vec();
-    bytes.extend_from_slice(loomfox_term::sanitize_paste(&mail::banners(mails, "loomfox")).as_bytes());
+    bytes.extend_from_slice(loomfox_term::sanitize_paste(&format!("{lead}{}", mail::banners(mails, "loomfox"))).as_bytes());
     bytes.extend_from_slice(b"\x1b[201~");
     bytes
 }
 
-/// Takes `mailbox`'s waiting mail and pastes it in with `paste`, then presses Enter with `enter`
-/// as a separate write. Taken only now, so mail left waiting by an earlier check stays in `new/`
-/// for the next try; and if the paste fails it goes back there, still counted on the tab as
-/// waiting, rather than marked delivered unread. (Once pasted it's delivered: if only the Enter is
+/// What the agent is told first when its turn was stopped for the user's new message.
+const STOPPED_FOR: &str = "The user wrote again while you worked on your answer, so Loomfox stopped your last step. Go by the new message below, and still \
+answer what they asked before if you haven't. Everything said and done so far counts.\n\n";
+
+/// Pastes `mails` (just taken from `mailbox`), after `lead`, with `paste`, then presses Enter with
+/// `enter` as a separate write. If the paste fails they go back to waiting, still counted on the
+/// tab, rather than marked delivered unread. (Once pasted it's delivered: if only the Enter is
 /// lost, the message sits at the prompt for a person to send.)
 fn type_mail(
     company: &Path,
     mailbox: &mail::Mailbox,
+    mails: Vec<mail::Mail>,
+    lead: &str,
     paste: impl FnOnce(&[u8]) -> bool,
-    enter: impl FnOnce() -> bool,
+    enter: impl FnOnce(&[mail::Mail]) -> bool,
 ) -> Delivery {
-    let mails = mail::take(company, mailbox);
-    if mails.is_empty() {
-        return Delivery::Nothing;
-    }
-    if paste(&paste_of(&mails)) {
-        let _ = enter();
+    if paste(&paste_of(lead, &mails)) {
+        let _ = enter(&mails);
         Delivery::Typed(mails.len())
     } else {
         mail::put_back(company, mailbox, &mails);
-        Delivery::Waiting(mails.len(), "it couldn't be typed in".into())
+        Delivery::Waiting(mails.len(), NOT_TYPED.into())
     }
 }
 
@@ -471,19 +603,20 @@ mod tests {
             reply_to: None,
             task: None,
             interrupt: false,
+            about: None,
         };
         post(dir.path(), &mailbox, new()).unwrap();
         post(dir.path(), &mailbox, new()).unwrap();
         // The host goes away while typing: nothing is lost, both still wait.
-        assert_eq!(type_mail(dir.path(), &mailbox, |_| false, || true), Delivery::Waiting(2, "it couldn't be typed in".into()));
+        assert_eq!(type_mail(dir.path(), &mailbox, mail::take(dir.path(), &mailbox), "", |_| false, |_| true), Delivery::Waiting(2, "it couldn't be typed in".into()));
         assert_eq!(waiting(dir.path(), &mailbox).len(), 2);
         assert!(delivered(dir.path(), &mailbox).is_empty());
         // The next try types them in, once.
         let mut typed = Vec::new();
-        assert_eq!(type_mail(dir.path(), &mailbox, |bytes| { typed.extend_from_slice(bytes); true }, || true), Delivery::Typed(2));
+        assert_eq!(type_mail(dir.path(), &mailbox, mail::take(dir.path(), &mailbox), "", |bytes| { typed.extend_from_slice(bytes); true }, |_| true), Delivery::Typed(2));
         assert!(String::from_utf8_lossy(&typed).matches("hello").count() == 2);
         assert!(waiting(dir.path(), &mailbox).is_empty());
-        assert_eq!(type_mail(dir.path(), &mailbox, |_| true, || true), Delivery::Nothing);
+        assert!(mail::take(dir.path(), &mailbox).is_empty(), "once");
     }
 
     #[test]
@@ -501,17 +634,20 @@ mod tests {
             reply_to: None,
             task: None,
             interrupt: false,
+            about: None,
         })
         .unwrap();
         let writes = std::cell::RefCell::new(Vec::<Vec<u8>>::new());
         let delivery = type_mail(
             dir.path(),
             &mailbox,
+            mail::take(dir.path(), &mailbox),
+            "",
             |bytes| {
                 writes.borrow_mut().push(bytes.to_vec());
                 true
             },
-            || {
+            |_| {
                 writes.borrow_mut().push(b"\r".to_vec());
                 true
             },
@@ -669,6 +805,7 @@ mod tests {
                 reply_to: None,
                 task: None,
                 interrupt: false,
+                about: None,
             },
         )
         .unwrap();
@@ -755,6 +892,7 @@ mod tests {
             reply_to: None,
             task: None,
             interrupt: false,
+            about: None,
         };
         let status = |status| append(&file, SessionEvent::Status { status, detail: None }).unwrap();
 

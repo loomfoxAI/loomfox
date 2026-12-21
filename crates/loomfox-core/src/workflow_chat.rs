@@ -62,6 +62,11 @@ pub struct Turn {
     /// `loomfox dm reply` ([`reply_from_run`]); its action block is read by the app.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<u32>,
+    /// The newest message of yours that run had been given when it sent this
+    /// ([`crate::turn::message_key`]): a late answer to an earlier one never passes for the
+    /// answer to a later one. None from before this was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answers: Option<String>,
 }
 
 /// Which agent and model wrote an answer, as a [`Turn`] keeps them.
@@ -489,22 +494,31 @@ pub fn work_prompt(company: &str, name: &str, turns: &[Turn], actions: &str) -> 
 }
 
 /// What the bot's DM session, still open from an earlier message, is handed (as mail) for your
-/// newest message in `turns`: only that message, as it already has the rest, and how to reply.
-/// None when the conversation doesn't end with one of yours.
+/// newest message in `turns`: that message, those of yours before it that nobody answered, and
+/// how to reply. None when the conversation doesn't end with one of yours.
 pub fn follow_up(turns: &[Turn]) -> Option<String> {
     let last = turns.last().filter(|turn| turn.yours())?;
+    let mut open: Vec<String> = turns[..turns.len() - 1].iter().rev().take_while(|turn| turn.yours()).take(PROMPT_TURNS).map(said).collect();
+    open.reverse();
+    let earlier = if open.is_empty() { String::new() } else { format!("\n\nBefore it they wrote, with no answer yet:\n\n{}", open.join("\n\n")) };
     Some(format!(
-        "The user wrote again in your direct conversation:\n\n{}\n\nWork on it with your tools as before, then send your reply to it once, the same way as before (loomfox dm reply, with the block inside that reply if you act).",
+        "The user wrote again in your direct conversation:\n\n{}{earlier}\n\nWork on it with your tools as before, then send your reply to it once, the same way as before (loomfox dm reply, with the block inside that reply if you act).",
         said(last)
     ))
 }
 
 /// The reply of bot `fox`'s run `run` to your message, in `turns` (the conversation now) after
 /// the first `before` (as it was when you sent it): only that bot and that run, and none of the
-/// run's earlier replies, when its session answers again. No run known yet: none.
-pub fn reply_after(turns: Vec<Turn>, before: usize, fox: &str, run: Option<u32>) -> Option<Turn> {
+/// run's earlier replies, when its session answers again. No run known yet: none. `message` is
+/// your message ([`crate::turn::message_key`]): a reply the run sent before it was given that
+/// one answers an earlier one, and isn't this one's.
+pub fn reply_after(turns: Vec<Turn>, before: usize, fox: &str, run: Option<u32>, message: Option<&str>) -> Option<Turn> {
     let run = run?;
-    turns.into_iter().skip(before).find(|turn| turn.by == fox && turn.run == Some(run))
+    let answers = |turn: &Turn| match (turn.answers.as_deref(), message) {
+        (Some(given), Some(message)) => crate::turn::covers(given, message),
+        _ => true,
+    };
+    turns.into_iter().skip(before).find(|turn| turn.by == fox && turn.run == Some(run) && answers(turn))
 }
 
 /// Where the messages that wait for their bot's DM folder are kept: Loomfox's own state, never
@@ -520,6 +534,9 @@ pub struct HeldDm {
     /// What the bot's open DM session would be handed instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub follow_up: Option<String>,
+    /// Your message, as [`crate::turn::message_key`] names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
     /// The access request in Needs you it waits on: only Allow on that one starts it
     /// ([`take_held`]). None until one is filed ([`bind_held`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -628,7 +645,8 @@ pub fn reply_from_run(company: &Path, fox: &str, run: u32, text: &str) -> Result
     if text.is_empty() {
         return Err("The reply is empty.".into());
     }
-    let turn = Turn { ts: crate::time::now(), by: fox.to_string(), text, run: Some(run), ..Turn::default() };
+    let answers = crate::turn::read(company, run).and_then(|turn| turn.message);
+    let turn = Turn { ts: crate::time::now(), by: fox.to_string(), text, run: Some(run), answers, ..Turn::default() };
     append(company, fox, &turn)?;
     Ok(turn)
 }
@@ -704,6 +722,7 @@ pub fn answer(company: &Path, fox: &str, reply: &Reply, by: Option<&WrittenBy>, 
         model: by.map(|by| by.model.clone()),
         acted: crate::chat_actions::act(company, fox, reply.actions.as_deref(), asked),
         run: None,
+        answers: None,
     };
     append(company, fox, &turn)?;
     Ok(turn)
@@ -933,17 +952,17 @@ mod tests {
         reply_from_run(company, "mira", 7, "The cookie expires early.").unwrap();
         say(company, "mira", "Can you fix it?", &[]).unwrap();
         let before = turns(company, "mira").len();
-        assert_eq!(reply_after(turns(company, "mira"), before, "mira", Some(7)), None, "the earlier reply of run 7 isn't this one's");
+        assert_eq!(reply_after(turns(company, "mira"), before, "mira", Some(7), None), None, "the earlier reply of run 7 isn't this one's");
         let follow = follow_up(&turns(company, "mira")).unwrap();
         assert!(follow.contains("Can you fix it?") && !follow.contains("Why does login fail?") && follow.contains("loomfox dm reply"), "{follow}");
         reply_from_run(company, "mira", 7, "Fixed on a branch.").unwrap();
         // Another run's, another bot's, or any while no run is known: never this one's.
         reply_from_run(company, "mira", 9, "From another run.").unwrap();
         append(company, "mira", &Turn { ts: crate::time::now(), by: "nadia".into(), text: "Forged.".into(), run: Some(7), ..Turn::default() }).unwrap();
-        assert_eq!(reply_after(turns(company, "mira"), before, "mira", None), None);
-        assert_eq!(reply_after(turns(company, "mira"), before, "mira", Some(8)), None);
+        assert_eq!(reply_after(turns(company, "mira"), before, "mira", None, None), None);
+        assert_eq!(reply_after(turns(company, "mira"), before, "mira", Some(8), None), None);
         reply_from_run(company, "mira", 7, "Fixed on a branch.").unwrap();
-        assert_eq!(reply_after(turns(company, "mira"), before, "mira", Some(7)).map(|turn| turn.text), Some("Fixed on a branch.".to_string()));
+        assert_eq!(reply_after(turns(company, "mira"), before, "mira", Some(7), None).map(|turn| turn.text), Some("Fixed on a branch.".to_string()));
         assert_eq!(follow_up(&turns(company, "mira")), None, "nothing of yours to answer");
     }
 
@@ -953,7 +972,7 @@ mod tests {
     fn a_held_message_is_kept_apart_and_taken_once() {
         let tmp = tempfile::tempdir().unwrap();
         let company = tmp.path();
-        let held = HeldDm { prompt: "Why does login fail?".into(), follow_up: Some("And now?".into()), request: None };
+        let held = HeldDm { prompt: "Why does login fail?".into(), follow_up: Some("And now?".into()), message: None, request: None };
         keep_held(company, "mira", &held).unwrap();
         assert!(!crate::list_dir(company).iter().any(|entry| entry.name.contains("held")), "nothing in the company's folder");
         // Not yet bound to a request: no Allow starts it, and it is gone.

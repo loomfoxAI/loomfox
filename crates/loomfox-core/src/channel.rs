@@ -1014,6 +1014,7 @@ fn post_full(
                 reply_to: None,
                 task: None,
                 interrupt: false,
+                about: matches!(sender, Sender::You).then(|| crate::turn::channel(&channel.name, &answer_in)),
             };
             if let (Mention::Worker(id), Sender::You) = (&mention, sender) {
                 match going_run(company, id, live) {
@@ -1102,6 +1103,7 @@ pub fn note_to_self(company: &Company, text: &str, live: Live) -> Result<Posted,
                 reply_to: None,
                 task: None,
                 interrupt: false,
+                about: None,
             };
             let outcome = match orchestrate::send(company, &Sender::You, message, live) {
                 Ok(sent) => Outcome::Sent(sent),

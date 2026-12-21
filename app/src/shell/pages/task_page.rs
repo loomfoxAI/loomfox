@@ -399,8 +399,12 @@ fn reply_placeholder(to: Option<&str>, id: &str, review: bool) -> String {
 enum Reaches {
     /// Nothing of the bot's runs: one is woken with it.
     Wakes,
-    /// A run of the bot is mid-turn: it reads it when that turn ends.
+    /// A run of the bot is mid-turn on this task: it stops and answers it.
+    AnswersNow,
+    /// The same, by an agent that can't be stopped: it reads it when that turn ends.
     AtTurnEnd,
+    /// Its run asks you something, which is never typed over: it reads it after your answer.
+    AfterAnswer,
     /// The bot is paused: nothing starts until it is resumed.
     Paused,
     /// The task is To do: nothing starts until you press Start; its run gets the message.
@@ -414,6 +418,8 @@ fn reply_hint(on_you: bool, reassigning: bool, to: Option<&str>, reaches: Reache
         (false, true, _) => t!("task.sending_gives").into_owned(),
         (false, false, Some(name)) => match reaches {
             Reaches::Wakes => t!("task.is_woken", name = name).into_owned(),
+            Reaches::AnswersNow => t!("task.answers_now", name = name).into_owned(),
+            Reaches::AfterAnswer => t!("task.after_answer", name = name).into_owned(),
             Reaches::AtTurnEnd => t!("task.reads_turn_end", name = name).into_owned(),
             Reaches::Paused => t!("task.is_paused", name = name).into_owned(),
             Reaches::AtStart => t!("task.gets_at_start", name = name).into_owned(),
@@ -494,6 +500,8 @@ pub(in crate::shell) enum Delivery {
     Sending,
     /// Its session is mid-turn: it reads the message when that turn ends.
     Queued,
+    /// Its session asks you something: it reads the message after your answer.
+    AfterAnswer,
     /// Its session took the message in; no step yet.
     Received,
     /// Its session works on it since `since`.
@@ -506,11 +514,9 @@ pub(in crate::shell) enum Delivery {
 
 pub(in crate::shell) fn delivery(sent: &TaskSent, chat: &[Message], runs: &[Run]) -> Delivery {
     use crate::host::decided::Reached;
-    if chat.iter().any(|message| message.by == sent.fox && loomfox_core::time::parse_rfc3339(&message.ts).is_some_and(|at| at >= sent.at)) {
-        return Delivery::Answered;
-    }
+    let answered = |from: u64| chat.iter().any(|message| message.by == sent.fox && loomfox_core::time::parse_rfc3339(&message.ts).is_some_and(|at| at >= from));
     if let Some(Reached::Waits(why)) = &sent.kind {
-        return Delivery::Held(why.clone());
+        return if answered(sent.at) { Delivery::Answered } else { Delivery::Held(why.clone()) };
     }
     // Its run since the message: the one woken with it, or the live one it was given to.
     let run = runs
@@ -518,6 +524,11 @@ pub(in crate::shell) fn delivery(sent: &TaskSent, chat: &[Message], runs: &[Run]
         .map(|run| &run.session)
         .filter(|session| session.fox.as_deref() == Some(sent.fox.as_str()) && !session.exited && session.last + 2 >= sent.at)
         .max_by_key(|session| session.started);
+    // What a turn from before your message still says isn't its answer.
+    let earlier = run.is_some_and(|session| session.turn_started.is_some_and(|at| at < sent.at)) && !matches!(sent.kind, Some(Reached::Woken(_)));
+    if !earlier && answered(run.and_then(|session| session.turn_started).unwrap_or(sent.at).max(sent.at)) {
+        return Delivery::Answered;
+    }
     let confirmed = run.filter(|session| session.turn_started.is_some_and(|at| at >= sent.at) || (matches!(sent.kind, Some(Reached::Woken(_))) && session.started >= sent.at));
     match (confirmed, run) {
         (Some(session), _) if session.status.as_deref() == Some("working") => {
@@ -525,6 +536,7 @@ pub(in crate::shell) fn delivery(sent: &TaskSent, chat: &[Message], runs: &[Run]
         },
         (Some(_), _) => Delivery::Received,
         (None, Some(_)) if matches!(sent.kind, Some(Reached::AtTurnEnd)) => Delivery::Queued,
+        (None, Some(_)) if matches!(sent.kind, Some(Reached::Asks)) => Delivery::AfterAnswer,
         _ => Delivery::Sending,
     }
 }
@@ -560,6 +572,7 @@ fn task_reached_words(name: &str, reached: &crate::host::decided::Reached) -> St
     use crate::host::decided::Reached;
     match reached {
         Reached::Typed => t!("task.typed_into", name = name).into_owned(),
+        Reached::Asks => t!("task.after_answer", name = name).into_owned(),
         Reached::AtTurnEnd => t!("task.gets_turn_end", name = name).into_owned(),
         Reached::Woken(_) => t!("task.was_woken", name = name).into_owned(),
         // The start's own words name the bot and the way out ("Mira waits for you to allow its
@@ -2011,6 +2024,7 @@ impl Shell {
         let Some(fox) = data.task.fox.clone() else { return };
         let kind = match kind {
             "queued" => Some(Reached::AtTurnEnd),
+            "asks" => Some(Reached::Asks),
             "typed" => Some(Reached::Typed),
             "woken" => Some(Reached::Woken(0)),
             "held" => Some(Reached::Waits(format!("Mira {}.", crate::host::summon::HELD))),
@@ -2125,15 +2139,19 @@ impl Shell {
                     run.fox.as_deref() == Some(fox.id.as_str()) && run.task_key.as_deref() == Some(task.key.as_str()) && run.reachable && matches!(run.state, TaskState::Working { .. })
                 }) =>
             {
-                Reaches::AtTurnEnd
+                let stops = company.home.runs.iter().any(|run| {
+                    run.fox.as_deref() == Some(fox.id.as_str()) && run.task_key.as_deref() == Some(task.key.as_str()) && run.reachable && matches!(run.state, TaskState::Working { .. }) && crate::host::wake::stops(&run.agent)
+                });
+                if stops { Reaches::AnswersNow } else { Reaches::AtTurnEnd }
             },
-            // Its run waits on a command request mid-turn: it reads the message when that turn ends.
+            // Its run waits on a command request, a permission or a choice mid-turn: never typed over.
             Some(fox)
                 if company.home.runs.iter().any(|run| {
-                    run.fox.as_deref() == Some(fox.id.as_str()) && run.task_key.as_deref() == Some(task.key.as_str()) && run.reachable && waits_on_command(company, run)
+                    run.fox.as_deref() == Some(fox.id.as_str()) && run.task_key.as_deref() == Some(task.key.as_str()) && run.reachable
+                        && (waits_on_command(company, run) || (run.needs_you && matches!(&run.state, TaskState::NeedsYou { question, .. } if !may_type_answer(question))))
                 }) =>
             {
-                Reaches::AtTurnEnd
+                Reaches::AfterAnswer
             },
             _ => Reaches::Wakes,
         };
@@ -4515,6 +4533,59 @@ mod tests {
             assert!(shell.read_with(cx, |shell, _| shell.tp.subs.add.is_none()), "no Add sub-task row");
         }
 
+        /// While the task's bot works on it, Return and Send both send your message.
+        #[gpui::test]
+        fn return_and_send_work_while_the_bot_works(cx: &mut TestAppContext) {
+            let (_dir, root, project, made) = root();
+            let company = root.join("globes/demo/companies/opn");
+            std::fs::create_dir_all(company.join("foxes/mira")).unwrap();
+            std::fs::write(company.join("foxes/mira/fox.toml"), "name = \"Mira\"\nagent = \"claude\"\n").unwrap();
+            let made = task::assign(&project, &made, Some("mira")).unwrap();
+            let made = task::set_status(&project, &made, TaskStatus::Doing).unwrap();
+            let (shell, cx) = open(cx, &root, &made.key);
+            let company = loomfox_core::Company::open(&company).unwrap();
+            for (text, by_return) in [("Use the staging calendar", true), ("And skip Mondays", false)] {
+                shell.update_in(cx, |shell, window, cx| {
+                    // Mira is mid-turn on it, by an agent that can be stopped.
+                    let at = shell.company;
+                    let now = loomfox_core::time::now_secs();
+                    shell.companies[at].home.runs = vec![crate::data::RunView {
+                        file: company.path.join("sessions/mira.jsonl"),
+                        worktree: None,
+                        fox: Some("mira".into()),
+                        project: "forge".into(),
+                        task: Some(made.title.clone()),
+                        task_key: Some(made.key.clone()),
+                        agent: "claude".into(),
+                        started: now - 60,
+                        last: now,
+                        state: loomfox_core::task_state::TaskState::Working { detail: None },
+                        reachable: true,
+                        needs_you: false,
+                        detail: None,
+                        usd: 0.0,
+                        status: Some(TaskStatus::Doing),
+                        session: Default::default(),
+                        open_jobs: Vec::new(),
+                    }];
+                    shell.tp.reply.update(cx, |input, cx| input.prefill(text, cx));
+                    let handle = shell.tp.reply.read(cx).focus_handle(cx);
+                    window.focus(&handle, cx);
+                    cx.notify();
+                });
+                cx.update(|window, _| window.refresh());
+                if by_return {
+                    cx.simulate_keystrokes("enter");
+                } else {
+                    let send = cx.debug_bounds("tp-send").expect("Send");
+                    cx.simulate_click(send.center(), gpui::Modifiers::default());
+                }
+                cx.run_until_parked();
+                assert_eq!(reply_text(&shell, cx), "");
+                assert_eq!(task::chat(&project, &made).iter().rfind(|message| message.by == GOD).map(|message| message.text.clone()).as_deref(), Some(text));
+            }
+        }
+
         /// The same task opened again while you type (a notification, a card's link, a run
         /// following its task) leaves the keys where you type them.
         #[gpui::test]
@@ -4982,6 +5053,8 @@ mod tests {
         assert_eq!(reply_hint(false, false, Some("Nadia"), Reaches::Wakes), "Nadia is woken to answer");
         assert_eq!(reply_hint(false, false, Some("Nadia"), Reaches::AtStart), "Nadia gets it when you press Start");
         assert_eq!(reply_hint(false, false, Some("Nadia"), Reaches::AtTurnEnd), "Nadia reads it when this turn ends");
+        assert_eq!(reply_hint(false, false, Some("Nadia"), Reaches::AnswersNow), "Nadia stops and answers this now");
+        assert_eq!(reply_hint(false, false, Some("Nadia"), Reaches::AfterAnswer), "Nadia is asking you something, and reads this after your answer");
         assert_eq!(reply_hint(false, false, Some("Nadia"), Reaches::Paused), "Nadia is paused; resume to deliver");
         assert_eq!(reply_hint(true, false, Some("Sam"), Reaches::Wakes), "Sending a reply unblocks the task");
         assert_eq!(reply_hint(false, true, Some("Reed"), Reaches::Wakes), "Sending gives the task to them");
@@ -5435,6 +5508,7 @@ mod tests {
         assert_eq!(task_reached_words("Mira", &Reached::Woken(15)), "Mira was woken to answer");
         assert_eq!(task_reached_words("Mira", &Reached::Typed), "Typed into Mira's session on this task");
         assert_eq!(task_reached_words("Mira", &Reached::AtTurnEnd), "Mira gets it when this turn ends");
+        assert_eq!(task_reached_words("Mira", &Reached::Asks), "Mira is asking you something, and reads this after your answer");
         let held = format!("Mira {}.", crate::host::summon::HELD);
         assert_eq!(task_reached_words("Mira", &Reached::Waits(held)), "Mira waits for you to allow its folder in Needs you");
         assert_eq!(task_reached_words("Mira", &Reached::Waits("Mira is paused.".into())), "Mira is paused");
@@ -5470,6 +5544,11 @@ mod tests {
         // Mid-turn: queued until a prompt lands after the send. The working turn is not its turn.
         let busy = run(session(at - 90, Some(at - 20), "working"));
         assert_eq!(delivery(&sent(Some(Reached::AtTurnEnd)), &[], &busy), Delivery::Queued);
+        assert_eq!(delivery(&sent(Some(Reached::Asks)), &[], &busy), Delivery::AfterAnswer);
+        // What the turn it was stopped in still said isn't the answer to it.
+        let said = |after: u64| Message { ts: loomfox_core::time::rfc3339(std::time::UNIX_EPOCH + std::time::Duration::from_secs(at + after)), by: "mira".into(), text: "The earlier answer.".into() };
+        assert_eq!(delivery(&sent(None), &[said(1)], &busy), Delivery::Sending);
+        assert_eq!(delivery(&sent(Some(Reached::Typed)), &[said(1)], &run(session(at - 90, Some(at + 3), "working"))), Delivery::Working { file: "/s/a.jsonl".into(), since: at + 3 });
         // A prompt submitted after the send: received, then working with the steps.
         let got = run(session(at - 90, Some(at + 2), "ready"));
         assert_eq!(delivery(&sent(Some(Reached::AtTurnEnd)), &[], &got), Delivery::Received);

@@ -962,6 +962,7 @@ impl Shell {
             return match delivery(sent_now, &data.chat, &data.runs) {
                 Delivery::Sending => Some(ai::delivery_line(still(CIRCLE_DASHED, dim()), t!("tchat.sending").into_owned(), dim())),
                 Delivery::Queued => Some(ai::delivery_line(still(CLOCK, dim()), t!("task.gets_turn_end", name = name).into_owned(), dim())),
+                Delivery::AfterAnswer => Some(ai::delivery_line(still(CLOCK, dim()), t!("task.after_answer", name = name).into_owned(), dim())),
                 Delivery::Received => {
                     let got = data.runs.iter().filter_map(|run| run.session.turn_started).filter(|at| *at + 2 >= sent).max().unwrap_or(sent);
                     Some(ai::delivery_line(still(CHECK, ok), t!("tchat.got", name = name, at = clock(got, now)).into_owned(), ok))
@@ -1170,6 +1171,7 @@ mod tests {
             reply_to: None,
             task: Some("OPN-4".into()),
             interrupt: false,
+            about: None,
             answered: false,
             at: at.into(),
             file: Default::default(),

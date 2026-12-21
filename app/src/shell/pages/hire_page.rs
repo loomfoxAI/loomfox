@@ -350,6 +350,10 @@ impl Shell {
         let task = cx.background_executor().spawn(async move {
             // Held until the call ends, even when it is dropped: then the copies go.
             let _reading = reading;
+            // A test never runs an agent of the machine's.
+            if cfg!(test) {
+                return Err("no agent runs in a test".into());
+            }
             let (program, path) = agent_program(&command)?;
             hire::run_call(&program, &call, &path, DRAFT_TIMEOUT)
         });
