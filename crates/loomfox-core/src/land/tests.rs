@@ -463,15 +463,31 @@ fn a_branch_that_moves_while_the_page_reads_it_cannot_land() {
         let files = task::diff(&project, &task).unwrap();
         std::fs::write(task.dir.join("later.md"), "unseen\n").unwrap();
         commit_all(&task.dir, "Later");
-        files
+        Ok::<_, String>(files)
     });
-    assert_eq!(files.len(), 1, "the page shows terms.md only");
+    assert_eq!(files.unwrap().len(), 1, "the page shows terms.md only");
     assert_eq!((looked.target.as_deref(), looked.head.as_deref()), (Some("main"), None));
     let before = head(&repo, "main");
     let why = approve(&project, &task, &looked).unwrap_err();
     assert!(why.contains("didn't record which commit you reviewed"), "{why}");
     assert_eq!(head(&repo, "main"), before);
 
-    let (still, _) = seen_around(&project, &task, || ());
+    let (still, _) = seen_around(&project, &task, || Ok::<_, String>(()));
     assert!(still.head.is_some(), "read again with nothing moving, it keeps the head");
+}
+
+/// The bug: the page kept the head it read around the diff even when reading the diff failed,
+/// so Approve could land work the page never showed.
+#[test]
+fn a_page_whose_diff_failed_to_read_cannot_land() {
+    let (_dir, project) = project(true);
+    let repo = project.path.join("repo");
+    let task = reviewed(&project, "Add terms page", "terms.md", "# Terms\n");
+    let (looked, files) = seen_around(&project, &task, || Err::<Vec<git::FileDiff>, String>("git diff failed".into()));
+    assert!(files.is_err());
+    assert_eq!((looked.target.as_deref(), looked.head.as_deref()), (Some("main"), None), "no head without a diff shown");
+    let before = head(&repo, "main");
+    let why = approve(&project, &task, &looked).unwrap_err();
+    assert!(why.contains("didn't record which commit you reviewed"), "{why}");
+    assert_eq!(head(&repo, "main"), before, "nothing landed");
 }

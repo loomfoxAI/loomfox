@@ -1083,22 +1083,163 @@ pub fn tree_of(dir: &Path, rev: &str) -> Result<String, String> {
 /// How long one git call of [`work_tree_id`] may run before it is killed.
 const WORK_TREE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// `path` opened to read, refusing a symlink in its place (it may have been swapped in since
-/// it was looked at).
-fn open_no_follow(path: &Path) -> Result<std::fs::File, String> {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
+/// What a working-tree path is, looked up inside the worktree without following any link.
+enum Beneath {
+    /// Not there, or behind a link or a file in place of one of its folders: git reads that
+    /// path as deleted too.
+    Missing,
+    Dir,
+    /// A link, with its target's bytes.
+    Link(Vec<u8>),
+    /// A file, opened to read, and whether it is executable (from the opened file itself).
+    File(std::fs::File, bool),
+}
+
+/// `rel` (a path git listed, `/`-separated) under `root`, each folder on the way opened without
+/// following a link (`O_NOFOLLOW`, one part at a time from `root`), so a folder swapped for a
+/// link to somewhere outside the worktree is never read through, before or while it is read.
+/// The file's kind and mode come from what was opened, not from a second look at the name.
+#[cfg(unix)]
+fn beneath(root: &Path, rel: &str) -> Result<Beneath, String> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    let shown = || root.join(rel).display().to_string();
+    let fail = |error: std::io::Error| format!("{}: {error}", shown());
+    let name = |part: &str| CString::new(part).map_err(|_| format!("{}: a name with a NUL byte", shown()));
+    // The worktree itself is where it is (its own path may pass through links, as /tmp does).
+    let root = CString::new(root.as_os_str().as_bytes()).map_err(|_| format!("{}: a name with a NUL byte", root.display()))?;
+    // SAFETY: a NUL-terminated path; the descriptor returned is checked, then owned.
+    let fd = unsafe { libc::open(root.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return Err(fail(std::io::Error::last_os_error()));
     }
-    let file = options.open(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    let meta = file.metadata().map_err(|error| format!("{}: {error}", path.display()))?;
+    // SAFETY: `fd` was just opened and nothing else owns it.
+    let mut folder = unsafe { OwnedFd::from_raw_fd(fd) };
+    let parts: Vec<&str> = rel.trim_end_matches('/').split('/').filter(|part| !part.is_empty()).collect();
+    let Some((last, folders)) = parts.split_last() else { return Ok(Beneath::Dir) };
+    if parts.iter().any(|part| *part == "." || *part == "..") {
+        return Err(format!("{}: not a plain path", shown()));
+    }
+    for part in folders {
+        let part = name(part)?;
+        // SAFETY: a valid descriptor and a NUL-terminated name; the result is checked, then owned.
+        let fd = unsafe {
+            libc::openat(folder.as_raw_fd(), part.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        };
+        if fd < 0 {
+            let error = std::io::Error::last_os_error();
+            return match error.raw_os_error() {
+                // Gone, a link (ELOOP) or not a folder (ENOTDIR): its files aren't there.
+                Some(libc::ENOENT | libc::ELOOP | libc::ENOTDIR) => Ok(Beneath::Missing),
+                _ => Err(fail(error)),
+            };
+        }
+        // SAFETY: as above.
+        folder = unsafe { OwnedFd::from_raw_fd(fd) };
+    }
+    let last = name(last)?;
+    // SAFETY: an all-zero `stat` is a valid value for fstatat to fill in.
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid descriptor, a NUL-terminated name and a `stat` to write.
+    if unsafe { libc::fstatat(folder.as_raw_fd(), last.as_ptr(), &mut stat, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+        let error = std::io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(libc::ENOENT | libc::ENOTDIR) => Ok(Beneath::Missing),
+            _ => Err(fail(error)),
+        };
+    }
+    match stat.st_mode & libc::S_IFMT {
+        libc::S_IFDIR => Ok(Beneath::Dir),
+        libc::S_IFLNK => {
+            let mut target = vec![0u8; 4096];
+            loop {
+                // SAFETY: a valid descriptor and name, and a buffer of `target.len()` bytes.
+                let read = unsafe { libc::readlinkat(folder.as_raw_fd(), last.as_ptr(), target.as_mut_ptr().cast(), target.len()) };
+                if read < 0 {
+                    return Err(fail(std::io::Error::last_os_error()));
+                }
+                let read = read as usize;
+                if read < target.len() {
+                    target.truncate(read);
+                    return Ok(Beneath::Link(target));
+                }
+                target.resize(target.len() * 2, 0);
+            }
+        },
+        libc::S_IFREG => {
+            // SAFETY: a valid descriptor and a NUL-terminated name; the result is checked, then owned.
+            let fd = unsafe {
+                libc::openat(folder.as_raw_fd(), last.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            };
+            if fd < 0 {
+                return Err(fail(std::io::Error::last_os_error()));
+            }
+            // SAFETY: as above.
+            let file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+            // Looked at again through what was opened: swapped since, it is refused.
+            let meta = file.metadata().map_err(fail)?;
+            if !meta.is_file() {
+                return Err(format!("{} isn't a file.", shown()));
+            }
+            Ok(Beneath::File(file, crate::platform::runnable(&meta)))
+        },
+        _ => Err(format!("{} isn't a file, folder or link.", shown())),
+    }
+}
+
+/// [`beneath`] where there is no `openat`: each folder on the way is looked at without
+/// following it, and the file is checked again once it is open.
+#[cfg(not(unix))]
+fn beneath(root: &Path, rel: &str) -> Result<Beneath, String> {
+    let shown = || root.join(rel).display().to_string();
+    let fail = |error: std::io::Error| format!("{}: {error}", shown());
+    let parts: Vec<&str> = rel.trim_end_matches('/').split('/').filter(|part| !part.is_empty()).collect();
+    let Some((last, folders)) = parts.split_last() else { return Ok(Beneath::Dir) };
+    if parts.iter().any(|part| *part == "." || *part == "..") {
+        return Err(format!("{}: not a plain path", shown()));
+    }
+    let mut at = root.to_path_buf();
+    for part in folders {
+        at.push(part);
+        match std::fs::symlink_metadata(&at) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {},
+            Ok(_) => return Ok(Beneath::Missing),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Beneath::Missing),
+            Err(error) => return Err(fail(error)),
+        }
+    }
+    at.push(last);
+    let meta = match std::fs::symlink_metadata(&at) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Beneath::Missing),
+        Err(error) => return Err(fail(error)),
+    };
+    if meta.file_type().is_symlink() {
+        let target = std::fs::read_link(&at).map_err(fail)?;
+        return Ok(Beneath::Link(target.as_os_str().as_encoded_bytes().to_vec()));
+    }
+    if meta.is_dir() {
+        return Ok(Beneath::Dir);
+    }
     if !meta.is_file() {
-        return Err(format!("{} isn't a file.", path.display()));
+        return Err(format!("{} isn't a file, folder or link.", shown()));
     }
-    Ok(file)
+    let file = std::fs::File::open(&at).map_err(fail)?;
+    let opened = file.metadata().map_err(fail)?;
+    // Each folder on the way, again: one swapped for a link while it opened is refused.
+    let mut again = root.to_path_buf();
+    for part in folders {
+        again.push(part);
+        if !std::fs::symlink_metadata(&again).is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink()) {
+            return Err(format!("{} moved while it was read.", shown()));
+        }
+    }
+    if !opened.is_file() || !std::fs::symlink_metadata(&at).is_ok_and(|meta| meta.is_file()) {
+        return Err(format!("{} isn't a file.", shown()));
+    }
+    let exec = crate::platform::runnable(&opened);
+    Ok(Beneath::File(file, exec))
 }
 
 /// The id of the tree `dir`'s working tree would commit as now: its tracked files as they are
@@ -1197,38 +1338,33 @@ pub fn work_tree_id(dir: &Path) -> Result<String, String> {
         if gitlinks.contains(path.trim_end_matches('/')) {
             continue;
         }
-        let at = dir.join(path);
-        let meta = match std::fs::symlink_metadata(&at) {
-            Ok(meta) => meta,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                lines.push(format!("0 {}\t{path}", zeros(sha_len)));
-                continue;
+        match beneath(dir, path)? {
+            Beneath::Missing => lines.push(format!("0 {}\t{path}", zeros(sha_len))),
+            Beneath::Dir => {
+                // A repository of its own, not yet added: at its HEAD, as `git add` would take it.
+                let path = path.trim_end_matches('/');
+                let head = head(&dir.join(path)).ok_or_else(|| format!("Couldn't read the HEAD of the repository in {path}."))?;
+                lines.push(format!("160000 {head}\t{path}"));
             },
-            Err(error) => return Err(format!("{}: {error}", at.display())),
-        };
-        if meta.is_dir() {
-            // A repository of its own, not yet added: at its HEAD, as `git add` would take it.
-            let path = path.trim_end_matches('/');
-            let head = head(&dir.join(path)).ok_or_else(|| format!("Couldn't read the HEAD of the repository in {path}."))?;
-            lines.push(format!("160000 {head}\t{path}"));
-        } else if meta.file_type().is_symlink() {
-            let target = std::fs::read_link(&at).map_err(|error| format!("{}: {error}", at.display()))?;
-            let mut held = tempfile::tempfile().map_err(|error| format!("no scratch file: {error}"))?;
-            {
-                use std::io::{Seek, Write};
-                held.write_all(target.as_os_str().as_encoded_bytes()).map_err(|error| error.to_string())?;
-                held.seek(std::io::SeekFrom::Start(0)).map_err(|error| error.to_string())?;
-            }
-            lines.push(format!("120000 {}\t{path}", hash(held)?));
-        } else if meta.is_file() {
-            let mode = match modes.get(path).map(String::as_str) {
-                _ if file_mode => if crate::platform::is_executable(&at) { "100755" } else { "100644" },
-                Some("100755") => "100755",
-                _ => "100644",
-            };
-            lines.push(format!("{mode} {}\t{path}", hash(open_no_follow(&at)?)?));
-        } else {
-            return Err(format!("{} isn't a file, folder or link.", at.display()));
+            Beneath::Link(target) => {
+                let mut held = tempfile::tempfile().map_err(|error| format!("no scratch file: {error}"))?;
+                {
+                    use std::io::{Seek, Write};
+                    held.write_all(&target).map_err(|error| error.to_string())?;
+                    held.seek(std::io::SeekFrom::Start(0)).map_err(|error| error.to_string())?;
+                }
+                lines.push(format!("120000 {}\t{path}", hash(held)?));
+            },
+            Beneath::File(file, exec) => {
+                // As `git add` takes it: the exec bit from disk where git trusts it
+                // (`core.fileMode`), else the mode the index records.
+                let mode = match modes.get(path).map(String::as_str) {
+                    _ if file_mode => if exec { "100755" } else { "100644" },
+                    Some("100755") => "100755",
+                    _ => "100644",
+                };
+                lines.push(format!("{mode} {}\t{path}", hash(file)?));
+            },
         }
     }
     if !lines.is_empty() {
@@ -2621,6 +2757,47 @@ prunable gitdir file points to non-existent location
         let sha = entry.split_whitespace().nth(2).unwrap();
         assert_eq!(run(&repo, &["cat-file", "blob", sha]), "mine\n");
         assert!(fired(&markers).is_empty(), "{:?}", fired(&markers));
+    }
+
+    /// The bug: only a path's last part was opened without following links, so a tracked
+    /// folder swapped for a link to a folder outside the worktree had its outside files read
+    /// as the task's own work.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_swapped_for_a_link_is_never_followed() {
+        let dir = project_with_repo();
+        let repo = dir.path().join("repo");
+        for (path, text) in [("docs/a.md", "plan\n"), ("x/y/b.md", "notes\n")] {
+            std::fs::create_dir_all(repo.join(path).parent().unwrap()).unwrap();
+            std::fs::write(repo.join(path), text).unwrap();
+        }
+        // Ignored once it isn't a folder: git status lists its files as deleted and never the
+        // link itself, so only reading through the link would find anything there.
+        std::fs::write(repo.join(".gitignore"), "/docs\n").unwrap();
+        run(&repo, &["add", "-f", "."]);
+        run(&repo, &["commit", "-qm", "Docs"]);
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        for name in ["a.md", "b.md"] {
+            std::fs::write(outside.join(name), "secret from outside\n").unwrap();
+        }
+        // The top folder, and a folder deeper down, each replaced by a link out.
+        std::fs::remove_dir_all(repo.join("docs")).unwrap();
+        std::os::unix::fs::symlink(&outside, repo.join("docs")).unwrap();
+        std::fs::remove_dir_all(repo.join("x/y")).unwrap();
+        std::os::unix::fs::symlink(&outside, repo.join("x/y")).unwrap();
+
+        let tree = work_tree_id(&repo).unwrap();
+        let listing = run(&repo, &["ls-tree", "-r", "-z", &tree]);
+        let entries: Vec<&str> = listing.split('\0').filter(|entry| !entry.is_empty()).collect();
+        for entry in &entries {
+            let sha = entry.split_whitespace().nth(2).unwrap();
+            assert_ne!(run(&repo, &["cat-file", "-p", sha]), "secret from outside\n", "read through a link: {entry}");
+        }
+        let paths: Vec<&str> = entries.iter().filter_map(|entry| entry.split_once('\t')).map(|(_, path)| path).collect();
+        assert!(!paths.contains(&"docs/a.md") && !paths.contains(&"x/y/b.md"), "behind a link, as deleted: {paths:?}");
+        let link = |path: &str| entries.iter().any(|entry| entry.starts_with("120000 ") && entry.ends_with(&format!("\t{path}")));
+        assert!(link("x/y"), "a link git lists is in the tree as a link: {entries:?}");
     }
 
     #[test]

@@ -182,12 +182,12 @@ pub fn seen(project: &Project, task: &Task) -> Seen {
 }
 
 /// [`seen`] around `read` (the page reading the diff it shows): the head is read before and
-/// after, and if the branch moved meanwhile no head is kept, so Approve can't land work the
-/// page may not have shown.
-pub fn seen_around<T>(project: &Project, task: &Task, read: impl FnOnce() -> T) -> (Seen, T) {
+/// after, and if the branch moved meanwhile, or the diff couldn't be read, no head is kept, so
+/// Approve can't land work the page may not have shown.
+pub fn seen_around<T, E>(project: &Project, task: &Task, read: impl FnOnce() -> Result<T, E>) -> (Seen, Result<T, E>) {
     let mut first = seen(project, task);
     let read = read();
-    if seen(project, task).head != first.head {
+    if read.is_err() || seen(project, task).head != first.head {
         first.head = None;
     }
     (first, read)

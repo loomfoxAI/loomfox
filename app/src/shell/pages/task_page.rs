@@ -1017,8 +1017,12 @@ impl Shell {
             let changed = |item: &Task| -> Option<Vec<loomfox_core::git::FileDiff>> {
                 (item.started() && item.base.is_some() && project.repo().is_some()).then(|| task::diff(&project, item).ok()).flatten()
             };
-            // What Approve is bound to, read around the diff the page shows.
-            let (seen, files) = loomfox_core::land::seen_around(&project, &task, || changed(&task));
+            // What Approve is bound to, read around the diff the page shows: a diff that
+            // couldn't be read binds no head, so Approve can't land what wasn't shown.
+            let (seen, files) = loomfox_core::land::seen_around(&project, &task, || {
+                if task.started() && task.base.is_some() && project.repo().is_some() { task::diff(&project, &task).map(Some) } else { Ok(None) }
+            });
+            let files = files.ok().flatten();
             let report = std::fs::read_to_string(loomfox_core::orchestrate::report_file(&project, &task))
                 .ok()
                 .map(|text| text.trim().to_string())

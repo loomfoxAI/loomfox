@@ -1156,6 +1156,20 @@ pub(crate) fn git_parts(project: &Project, task: &Task) -> Result<(PathBuf, Stri
     Ok((repo, base, branch))
 }
 
+/// Whether merging `task` only marks it Done, with nothing to merge or review: a folder
+/// project's task, or one merged before and moved back out of Done (its branch gone), as
+/// [`merge_reviewed`] does for them.
+pub fn merge_only_marks_done(project: &Project, task: &Task) -> bool {
+    if project.kind != ProjectKind::Code {
+        return true;
+    }
+    if task.pr.is_some() && task.merges_on_github {
+        return false;
+    }
+    let Ok((repo, _, branch)) = git_parts(project, task) else { return false };
+    task.merged_commit.is_some() && !git::has_branch(&repo, &branch)
+}
+
 /// Merges the task into its base and tidies up: refuses while its folder has uncommitted
 /// changes (unless `commit_all`, which commits them with the task title as the message) or when
 /// its branch and base changed the same files; otherwise makes the merge commit "Merge task
