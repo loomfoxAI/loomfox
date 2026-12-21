@@ -200,6 +200,7 @@ fn describe(here: &Here, item: &Approval, record: Option<&approval::command::Com
     if let Some(by) = &item.decide_by {
         text.push_str(&format!("Decide by: {}\n", one_line(by)));
     }
+    text.push_str(&outcome_lines(item));
     if let Some(ask) = item.access.as_ref().filter(|ask| ask.kind == approval::AccessKind::Command) {
         // A command request Loomfox holds no record of now (answered, timed out, or never
         // checkable): what the kept copy says, and nothing to allow.
@@ -257,6 +258,31 @@ fn describe(here: &Here, item: &Approval, record: Option<&approval::command::Com
     text
 }
 
+/// How far your answer got, when it isn't all done, and the tries that came to nothing.
+fn outcome_lines(item: &Approval) -> String {
+    let mut text = String::new();
+    if let Some(outcome) = &item.outcome {
+        let sent = approval::outcome::sent_of(item).map(|(sent, all)| format!(" The message went to {sent} of {all}.")).unwrap_or_default();
+        let line = match item.carried() {
+            approval::Carried::Done => String::new(),
+            approval::Carried::Doing => format!("Your answer is still being carried out.{sent}"),
+            approval::Carried::Failed => format!("Your answer wasn't carried out to the end: {}{sent}", shown_text(&outcome.reason)),
+            approval::Carried::Unknown | approval::Carried::CantCheck => approval::outcome::warning(item).unwrap_or_default(),
+        };
+        if !line.is_empty() {
+            text.push_str(&format!("{line}\n"));
+        }
+        if item.can_retry() {
+            let yes = if item.carried() == approval::Carried::Failed { "" } else { " --yes" };
+            text.push_str(&format!("To try again: loomfox approval retry {}{yes}\n", item.n));
+        }
+    }
+    for each in &item.tries {
+        text.push_str(&format!("Tried {} at {}: {}\n", each.answer.label().to_lowercase(), one_line(&each.at), shown_text(&each.reason)));
+    }
+    text
+}
+
 /// A command request's whole call, from Loomfox's own record: the tool, every line of what it
 /// runs (split on line feeds only, so a lone carriage return shows escaped), the folder (a line
 /// of its own first when it isn't the run's) and the input's other fields.
@@ -288,6 +314,7 @@ fn describe_command(item: &Approval, record: &approval::command::CommandRecord, 
     if let Some(ask) = &item.access {
         text.push_str(&command_call(ask));
     }
+    text.push_str(&outcome_lines(item));
     if item.status != Status::Pending {
         return text;
     }
