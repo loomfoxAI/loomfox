@@ -453,6 +453,11 @@ pub fn launch_agent(
             } else {
                 format!("{}\n\n{}", item.title, item.body.trim())
             };
+            // In a project that lands on main, the bot leaves merging to your approval.
+            let ask = match loomfox_core::land::bot_note(&project) {
+                Some(note) => format!("{ask}\n\n{note}"),
+                None => ask,
+            };
             // Said with the task itself: a worker that only answers in its terminal wakes nobody.
             format!("{ask}\n\n{}", loomfox_core::dispatch::FINISH)
         })

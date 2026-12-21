@@ -17,6 +17,7 @@ use crate::tokens::icons::{ARROW_LEFT, BELL, BOOK_OPEN, BUILDING_2, COPY, FOLDER
 use crate::tokens::theme::Theme;
 use crate::ui::button::{Button, ButtonSize, ButtonVariant};
 use crate::ui::scroll_area::ScrollArea;
+use crate::ui::switch::Switch;
 
 /// The emoji a project's icon can be: a short, plain set rather than a full picker.
 const EMOJI: [&str; 24] = [
@@ -1042,6 +1043,27 @@ impl Shell {
 
         let worktree_setup = self.project_setup_section(ix, theme, cx);
 
+        // Approved work: land on main when you approve, or merge and open pull requests yourself.
+        let land_on_main = project.repo.is_some().then(|| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(probed(
+                    "ps-land",
+                    Switch::new("ps-land", project.land_on_main.is_some())
+                        .label(t!("panel.land_switch"))
+                        .on_toggle(cx.listener(move |this, on: &bool, _, cx| this.set_project_land_on_main(ix, *on, cx))),
+                ))
+                .child(div().text_xs().text_color(theme.muted_foreground).child(if project.land_on_main.is_some() {
+                    "When you approve a task, Loomfox merges its branch into main and pushes main to origin. If it can't, \
+                     the task stays in review and Merge and Open pull request are there in Code mode."
+                } else {
+                    "When you approve a task it is marked done. You merge it or open a pull request yourself in Code mode."
+                }))
+                .into_any_element()
+        });
+
         // Open in: the editor for this project, else the first one found.
         let editors = crate::shell::organisms::projects::installed_editors();
         let chosen_editor = project.editor.clone().or_else(|| editors.first().map(|name| name.to_string()));
@@ -1189,6 +1211,9 @@ impl Shell {
                     ),
                     body,
                 )
+            }))
+            .children(land_on_main.map(|body| {
+                section("Approved work", Some("Bots always work on a branch of their own. This sets what your approval does with it."), body)
             }))
             .child(section("Open in", Some("The editor Open opens this project in."), open_in))
             .children(project.repo.is_some().then(|| {
@@ -1591,6 +1616,14 @@ impl Shell {
             Err(error) => self.projects.setup_error = Some(error),
         }
         self.review_project_setup(ix);
+        cx.notify();
+    }
+
+    /// Land on main when approved, for project `ix`: on, approving a task merges and pushes it.
+    pub(in crate::shell) fn set_project_land_on_main(&mut self, ix: usize, on: bool, cx: &mut Context<Self>) {
+        let Some((company, id)) = self.settings_target(ix) else { return };
+        self.projects.settings_error = loomfox_core::project::set_land_on_main(&company, &id, on).err();
+        self.reload(cx);
         cx.notify();
     }
 

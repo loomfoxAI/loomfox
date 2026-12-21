@@ -51,6 +51,7 @@ pub mod fs;
 pub mod globe_new;
 pub mod hire;
 pub mod import;
+pub mod land;
 pub mod git;
 pub mod github;
 pub mod goal;
@@ -366,6 +367,9 @@ pub struct Project {
     pub icon: Option<project::ProjectIcon>,
     /// `editor = "Zed"`: the app Open in Settings opens it in. None: the first one installed.
     pub editor: Option<String>,
+    /// `land_on_main = true`: approving a task merges its branch into main and pushes main
+    /// ([`land::approve`]). Off: you merge or open a pull request yourself.
+    pub land_on_main: bool,
 }
 
 impl Project {
@@ -392,6 +396,7 @@ impl Project {
             removed: flag("removed"),
             icon: table.get("icon").and_then(project::ProjectIcon::from_toml),
             editor: get("editor").map(str::to_string),
+            land_on_main: flag("land_on_main"),
             id,
             kind,
             path,

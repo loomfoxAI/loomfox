@@ -20,6 +20,7 @@ use crate::tokens::icons::{FILE, GIT_BRANCH, LAYOUT_GRID, LIST_CHECKS, SEARCH, i
 use crate::tokens::theme::Theme;
 use crate::ui::button::{Button, ButtonSize, ButtonVariant};
 use crate::ui::scroll_area::ScrollArea;
+use crate::ui::switch::Switch;
 use crate::ui::tooltip::Tooltip;
 
 /// The tabs: icon and name.
@@ -474,8 +475,40 @@ impl Shell {
             let into = base.as_ref().map(|base| t!("panel.into_base", base = base).to_string());
             let (pr_path, merge_path) = (path.clone(), path.clone());
             let pr = self.tasks.prs.get(&path).map(|pr| pr.summary());
+            // Land on main when approved: the project's setting, with its switch here too.
+            let project = self.current_company().and_then(|company| company.projects.get(row.project).map(|project| (company.path.clone(), project.clone())));
+            // Where it lands is the branch you turned it on for, not the task's own base.
+            let lands = project.as_ref().and_then(|(_, project)| project.land_on_main.clone());
+            // Approved but it couldn't land: why, and Merge and Open pull request as the way on.
+            let held = row
+                .task
+                .as_ref()
+                .and_then(|task| task.blocked.as_ref())
+                .filter(|blocked| loomfox_core::land::held(blocked))
+                .map(|blocked| blocked.reason.clone());
+            let secondary = lands.is_some() && held.is_none();
+            let action = |id: &'static str, label: SharedString| {
+                let button = Button::new(id, label).rounded_full();
+                if secondary {
+                    button.variant(ButtonVariant::Ghost).size(ButtonSize::Sm)
+                } else {
+                    button.variant(ButtonVariant::Outline).full_width().height(px(40.0))
+                }
+            };
             body = body
                 .children(into.map(|into| group_name(into, theme)))
+                .when_some(lands, |this, target| {
+                    this.child(match &held {
+                        Some(why) => crate::shell::pages::onboarding::probed_shrink(
+                            "sc-land-held",
+                            help(why.clone(), theme).flex_1().min_w_0().text_color(brand::apricot()),
+                        ),
+                        None => crate::shell::pages::onboarding::probed_shrink(
+                            "sc-lands",
+                            help(t!("panel.lands_on_approve", base = target).into(), theme).flex_1().min_w_0(),
+                        ),
+                    })
+                })
                 .child(
                     div()
                         .flex()
@@ -488,17 +521,13 @@ impl Shell {
                                 (None, true) => t!("panel.opening_pull_request"),
                                 (None, false) => t!("panel.open_pull_request"),
                             };
-                            let mut button = Button::new("sc-pr", label);
+                            let mut button = action("sc-pr", label.into());
                             if opening {
                                 button = button.leading(crate::shell::glyph_mark(crate::shell::atoms::glyphs::Glyph::Working, 13.0, "sc-pr-busy", theme, cx));
                             }
                             this.child(
-                                div().flex_1().child(
+                                div().when(!secondary, |this| this.flex_1()).child(
                                     button
-                                        .variant(ButtonVariant::Outline)
-                                        .rounded_full()
-                                        .full_width()
-                                        .height(px(40.0))
                                         .disabled(pr.is_some() || self.tasks.pr_busy.is_some())
                                         .on_click(cx.listener(move |this, _, _, cx| this.open_pull_request(pr_path.clone(), cx))),
                                 ),
@@ -506,22 +535,33 @@ impl Shell {
                         })
                         .when(row.task.is_some(), |this| {
                             this.child(
-                                div().flex_1().child(
-                                    Button::new("sc-merge", t!("panel.merge"))
-                                        .variant(ButtonVariant::Outline)
-                                        .rounded_full()
-                                        .full_width()
-                                        .height(px(40.0))
+                                div().when(!secondary, |this| this.flex_1()).child(
+                                    action("sc-merge", t!("panel.merge").into())
                                         .on_click(cx.listener(move |this, _, window, cx| this.open_merge(merge_path.clone(), window, cx))),
                                 ),
                             )
                         }),
                 )
                 .when_some(pr, |this, pr| this.child(help(pr, theme)))
-                .child(help(match &base {
-                    Some(base) => t!("panel.merge_help_base", base = base).into(),
-                    None => t!("panel.merge_help").into(),
-                }, theme));
+                .when(!secondary, |this| {
+                    this.child(help(match &base {
+                        Some(base) => t!("panel.merge_help_base", base = base).into(),
+                        None => t!("panel.merge_help").into(),
+                    }, theme))
+                })
+                .when_some(project.filter(|_| row.task.is_some()), |this, (company, project)| {
+                    let id = project.id.clone();
+                    this.child(div().px_1().pt_2().child(crate::shell::pages::onboarding::probed(
+                        "sc-land",
+                        Switch::new("sc-land", project.land_on_main.is_some()).label(t!("panel.land_switch")).on_toggle(cx.listener(
+                            move |this, on: &bool, _, cx| {
+                                this.right.error = loomfox_core::project::set_land_on_main(&company, &id, *on).err();
+                                this.reload(cx);
+                                cx.notify();
+                            },
+                        )),
+                    )))
+                });
         }
         let right = totals.map(|(added, removed)| format!("+{added} −{removed}"));
         div()

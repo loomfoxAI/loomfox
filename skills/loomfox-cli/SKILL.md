@@ -247,6 +247,11 @@ can reply, and the user sees only what you send this way.
 
 - Merge only after reading `task diff`. If merge reports conflicts, say which files and stop;
   don't force anything.
+- A project can land approved work on main (`land_on_main` in `project show`; your task's
+  prompt says so too). There the user's approval of a task merges its branch into main and
+  pushes main: don't merge it, don't open a pull request with `task pr`, and don't ask for an
+  approval to merge. Commit on your branch and hand it back with `loomfox done`. Only the user
+  turns it on or off (`project land-on-main ID [--off]`).
 - `task discard` refuses uncommitted work; use `--force` only when the user said to drop it.
 - `project remove ID` only takes the project out of Loomfox; its files stay. Add `--trash` only
   when the user asked to delete a project Loomfox made (a folder of their own is never moved).
@@ -264,7 +269,7 @@ can reply, and the user sees only what you send this way.
 
 - `loomfox status`, `loomfox open`, `loomfox setup` (cli, status), `loomfox skills` (install, status): where Loomfox keeps its data, open the app, link the command and install these skills.
 - `loomfox company` (list, show, skill add, skill remove): the companies; one's projects and bots; its skill library.
-- `loomfox project` (list, show, create, rename, hide, unhide, trust, remove) and `loomfox import`: projects, one at a time or many at once (see above).
+- `loomfox project` (list, show, create, rename, hide, unhide, trust, land-on-main, remove) and `loomfox import`: projects, one at a time or many at once (see above).
 - `loomfox worker` (list, show, create, rename, set, soul, skill add, skill remove): bots; `set` changes who one reports to or its monthly budget.
 - `loomfox task` (list, show, ready, create, start, move, assign, block, unblock, parent, order, say, edit, diff, merge, pr, archive, unarchive, delete, discard): a task's whole life; `ready` lists the ones whose waits are done, `pr` opens or shows its pull request, `archive` keeps the branch, `discard` drops it, `delete` moves it to the Trash (its own branch kept as `trash/<id>`; `--keep-subtasks` keeps its sub-tasks as top-level tasks; refused while a session runs on it).
 - `loomfox approval` (request, list, show, answer, approve, decline, request-changes, snooze, folder-access, revoke-folders): bots request and answer; approve, decline, request-changes, snooze and revoke-folders are the user's alone. `folder-access` shows what bots may do in folders unasked.

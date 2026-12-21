@@ -257,6 +257,7 @@ pub fn next_id(company: &Path, name: &str) -> String {
 /// otherwise it is taken out as [`remove`] does without a Trash.
 pub fn undo_add(company: &Path, id: &str) -> Result<(), String> {
     let project = listed_project(company, id)?;
+    let _ = crate::land::record(&project, None);
     let empty = |sub: &str| {
         std::fs::read_dir(project.path.join(sub)).map_or(true, |mut entries| {
             entries.all(|entry| entry.is_ok_and(|entry| entry.file_name() == ".DS_Store"))
@@ -320,6 +321,25 @@ pub fn set_lead(company: &Path, id: &str, lead: Option<&str>) -> Result<Project,
 pub fn set_hidden(company: &Path, id: &str, hidden: bool) -> Result<Project, String> {
     let project = listed_project(company, id)?;
     fox::set_top_level_value(&project.path.join("project.toml"), "hidden", toml::Value::Boolean(hidden))?;
+    Ok(Project::open(project.path))
+}
+
+/// Turns Land on main when approved on or off for project `id` (`land_on_main = true` in its
+/// `project.toml`; off removes the key, so the file reads as it did before).
+pub fn set_land_on_main(company: &Path, id: &str, on: bool) -> Result<Project, String> {
+    let project = listed_project(company, id)?;
+    let file = project.path.join("project.toml");
+    if on {
+        let repo = project.repo().ok_or("Only a project with a git repository can land on main.")?;
+        let target = crate::land::default_target(&repo).ok_or("Loomfox can't tell which branch is this repository's main.")?;
+        // Your choice goes in Loomfox's own state first: project.toml alone (which a bot can
+        // write) never turns it on.
+        crate::land::record(&project, Some(&target))?;
+        fox::set_top_level_value(&file, "land_on_main", toml::Value::Boolean(true))?;
+    } else {
+        crate::land::record(&project, None)?;
+        fox::remove_top_level(&file, "land_on_main")?;
+    }
     Ok(Project::open(project.path))
 }
 
@@ -432,6 +452,8 @@ pub enum Removed {
 /// folder moved there; a project on a folder of the user's own never has that folder moved.
 pub fn remove(company: &Path, id: &str, trash: Option<&Path>) -> Result<Removed, String> {
     let project = listed_project(company, id)?;
+    // Your land-on-main choice goes with it: a project added there later starts off.
+    let _ = crate::land::record(&project, None);
     let Some(trash) = trash else {
         fox::set_top_level_value(&project.path.join("project.toml"), "removed", toml::Value::Boolean(true))?;
         return Ok(Removed::Dropped(Project::open(project.path)));
@@ -579,6 +601,38 @@ pub(crate) mod tests {
         assert_eq!(kept.parent().unwrap().file_name(), site.path.file_name());
         assert!(kept.is_file());
         assert_eq!(set_icon(company, &site.id, None).unwrap().icon, None);
+    }
+
+    #[test]
+    fn land_on_main_is_off_by_default_kept_in_project_toml_and_off_removes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let company = dir.path();
+        let folder = create_project(
+            company,
+            &NewProject { name: "Notes".into(), kind: ProjectKind::Folder, source: Source::Empty, lead: None, trust_hooks: false },
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(set_land_on_main(company, &folder.id, true).unwrap_err().contains("git repository"), "a folder has no main");
+        let site = create_project(
+            company,
+            &NewProject { name: "Site".into(), kind: ProjectKind::Code, source: Source::Init, lead: None, trust_hooks: false },
+            &mut |_| {},
+        )
+        .unwrap();
+        let file = site.path.join("project.toml");
+        let before = std::fs::read_to_string(&file).unwrap();
+        assert!(!site.land_on_main && crate::land::turned_on(&site).is_none(), "off for every project until you turn it on");
+        let on = set_land_on_main(company, &site.id, true).unwrap();
+        assert!(on.land_on_main && Project::open(&site.path).land_on_main);
+        assert!(std::fs::read_to_string(&file).unwrap().contains("land_on_main = true"));
+        let target = crate::land::default_target(&on.repo().unwrap());
+        assert!(target.is_some() && crate::land::turned_on(&on) == target, "and recorded in Loomfox's state, with its branch");
+        assert_eq!(on.name, "Site", "the other keys stay");
+        let off = set_land_on_main(company, &site.id, false).unwrap();
+        assert!(!off.land_on_main && crate::land::turned_on(&off).is_none());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), before, "off reads as the file did before");
+        assert!(set_land_on_main(company, "nope", true).is_err());
     }
 
     use super::*;

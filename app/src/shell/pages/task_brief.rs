@@ -255,16 +255,26 @@ impl Shell {
     /// Reopen once it is done, nothing otherwise (nothing greyed out).
     pub(in crate::shell) fn task_action_slot(&self, status: TaskStatus, cx: &mut Context<Self>) -> Option<AnyElement> {
         match status {
-            TaskStatus::Review => Some(probed(
-                "tp-approve",
-                Button::new("tp-approve", t!("brief.approve_done"))
-                    .size(ButtonSize::Sm)
-                    .rounded_full()
-                    .height(px(30.0))
-                    .padding_x(px(14.0))
-                    .leading(icon(CHECK).size(px(14.0)))
-                    .on_click(cx.listener(|this, _, _, cx| this.approve_review(cx))),
-            )),
+            TaskStatus::Review => {
+                // In a project that lands on main the button says that is what approving does.
+                // It names the branch, read with the task: the one the approval is bound to.
+                let label = match (self.shown_task_lands(), self.tp.landing) {
+                    (Some(base), true) => t!("brief.landing", base = base),
+                    (Some(base), false) => t!("brief.approve_land", base = base),
+                    (None, _) => t!("brief.approve_done"),
+                };
+                Some(probed(
+                    "tp-approve",
+                    Button::new("tp-approve", label)
+                        .size(ButtonSize::Sm)
+                        .rounded_full()
+                        .height(px(30.0))
+                        .padding_x(px(14.0))
+                        .leading(icon(CHECK).size(px(14.0)))
+                        .disabled(self.tp.landing)
+                        .on_click(cx.listener(|this, _, _, cx| this.approve_review(cx))),
+                ))
+            },
             // To do, for a hired bot: Start, as the chat card's.
             TaskStatus::Todo => {
                 let company = self.current_company()?;
@@ -827,6 +837,105 @@ mod tests {
         let company = root.join("globes/demo/companies/opn");
         assert!(loomfox_core::dispatch::list(&loomfox_core::Company::open(&company).unwrap()).is_empty(), "reopening starts no run");
         assert!(shown(cx, "tp-approve"));
+    }
+
+    /// `page_root`'s company with a code project `forge` instead (Land on main when approved
+    /// `on`), and Nadia's task in review with `file` committed on its branch.
+    fn code_root(on: bool, file: &str) -> (tempfile::TempDir, PathBuf, loomfox_core::Project, Task) {
+        let (dir, root, folder, _) = page_root(TaskStatus::Todo);
+        // Loomfox's own state (trust, the recorded land-on-main choice) stays in the test folder.
+        loomfox_core::git::use_trust_file_on_this_thread(dir.path().join("state/trusted-repos.toml"));
+        std::fs::remove_dir_all(&folder.path).unwrap();
+        let company = root.join("globes/demo/companies/opn");
+        let new = loomfox_core::project::NewProject {
+            name: "forge".into(),
+            kind: loomfox_core::project::ProjectKind::Code,
+            source: loomfox_core::project::Source::Init,
+            lead: None,
+            trust_hooks: false,
+        };
+        let project = loomfox_core::project::create_project(&company, &new, &mut |_| {}).unwrap();
+        let project = loomfox_core::project::set_land_on_main(&company, &project.id, on).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["-c", "user.name=Ren", "-c", "user.email=ren@kitsune.studio", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        let made = task::create(&project, &NewTask { title: "Add terms page".into(), fox: Some("nadia".into()), ..NewTask::default() }).unwrap();
+        let made = task::start(&project, &made).unwrap();
+        std::fs::write(made.dir.join(file), "from the task\n").unwrap();
+        git(&made.dir, &["add", "-A"]);
+        git(&made.dir, &["commit", "-qm", "Terms"]);
+        let made = move_to(&project, &made, TaskStatus::Review).unwrap();
+        if file == "README.md" {
+            // Main changed the same file meanwhile: the two can't merge cleanly.
+            let repo = project.path.join("repo");
+            std::fs::write(repo.join(file), "from main\n").unwrap();
+            git(&repo, &["add", "-A"]);
+            git(&repo, &["commit", "-qm", "Main's change"]);
+        }
+        (dir, root, project, made)
+    }
+
+    #[gpui::test]
+    fn in_a_project_that_lands_on_main_approve_says_so_and_lands_it(cx: &mut TestAppContext) {
+        let (_dir, root, project, made) = code_root(true, "terms.md");
+        let (shell, cx) = open_page(cx, &root, &made.key);
+        assert!(shown(cx, "tp-approve"));
+        let target = shell.read_with(cx, |shell, _| shell.shown_task_lands());
+        assert!(target.is_some(), "the button reads Approve & land on {target:?}");
+        click(cx, "tp-approve");
+        cx.run_until_parked();
+        assert_eq!(status_on_disk(&project, &made.key), TaskStatus::Done);
+        assert!(project.path.join("repo/terms.md").is_file(), "merged into main");
+        assert!(!made.dir.exists(), "tidied as Merge does");
+        assert_eq!(shell.read_with(cx, |shell, _| shell.co.error.clone()), None);
+    }
+
+    #[gpui::test]
+    fn when_it_cannot_land_the_task_stays_in_review_and_the_page_says_why(cx: &mut TestAppContext) {
+        let (_dir, root, project, made) = code_root(true, "README.md");
+        let (shell, cx) = open_page(cx, &root, &made.key);
+        click(cx, "tp-approve");
+        cx.run_until_parked();
+        assert_eq!(status_on_disk(&project, &made.key), TaskStatus::Review, "nothing marked done");
+        let error = shell.read_with(cx, |shell, _| shell.co.error.clone()).unwrap_or_default();
+        assert!(error.contains("didn't land on main") && error.contains("README.md"), "{error}");
+        assert!(made.dir.is_dir(), "its folder and branch stay for Merge or a pull request");
+        assert!(shown(cx, "tp-approve"), "approve again once it's fixed");
+    }
+
+    #[gpui::test]
+    fn work_added_after_the_page_was_read_is_not_landed(cx: &mut TestAppContext) {
+        let (_dir, root, project, made) = code_root(true, "terms.md");
+        let (shell, cx) = open_page(cx, &root, &made.key);
+        // The bot commits more after you looked: approving what you saw must not land it.
+        std::fs::write(made.dir.join("later.md"), "unseen\n").unwrap();
+        for args in [&["add", "-A"][..], &["-c", "user.name=Ren", "-c", "user.email=ren@kitsune.studio", "-c", "commit.gpgsign=false", "commit", "-qm", "Later"][..]] {
+            assert!(std::process::Command::new("git").arg("-C").arg(&made.dir).args(args).status().unwrap().success());
+        }
+        click(cx, "tp-approve");
+        cx.run_until_parked();
+        assert_eq!(status_on_disk(&project, &made.key), TaskStatus::Review);
+        let error = shell.read_with(cx, |shell, _| shell.co.error.clone()).unwrap_or_default();
+        assert!(error.contains("changed after you looked"), "{error}");
+        assert!(!project.path.join("repo/terms.md").exists(), "main untouched");
+    }
+
+    #[gpui::test]
+    fn with_land_on_main_off_approve_is_unchanged(cx: &mut TestAppContext) {
+        let (_dir, root, project, made) = code_root(false, "terms.md");
+        let (shell, cx) = open_page(cx, &root, &made.key);
+        assert_eq!(shell.read_with(cx, |shell, _| shell.shown_task_lands()), None, "the button reads Approve & mark done");
+        click(cx, "tp-approve");
+        assert_eq!(status_on_disk(&project, &made.key), TaskStatus::Done);
+        assert!(!project.path.join("repo/terms.md").exists(), "nothing merged: Merge does that");
+        assert!(made.dir.is_dir());
     }
 
     #[gpui::test]

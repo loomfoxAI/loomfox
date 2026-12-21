@@ -102,6 +102,9 @@ pub(in crate::shell) struct TaskPageData {
     pub github: Option<String>,
     /// The order its sub-tasks show in, by id ([`task::subtask_order`]).
     pub subtask_order: Vec<String>,
+    /// Whether Approve lands it on main, where, and its branch's head as read now: what an
+    /// approval from this page is bound to ([`loomfox_core::land::seen`]).
+    pub seen: loomfox_core::land::Seen,
 }
 
 impl TaskPageData {
@@ -130,6 +133,7 @@ impl TaskPageData {
             ahead: None,
             github: None,
             subtask_order: Vec::new(),
+            seen: loomfox_core::land::Seen::default(),
         }
     }
 }
@@ -163,6 +167,8 @@ pub(in crate::shell) struct TaskPageUi {
     pub archiving: bool,
     /// Start was pressed on this To do task and its run is being started.
     pub starting: bool,
+    /// Approve was pressed in a project that lands on main: it is merging and pushing.
+    pub landing: bool,
     pub reply_to_menu: bool,
     /// The + menu of the chat box is open.
     pub attach_menu: bool,
@@ -239,6 +245,7 @@ impl TaskPageUi {
             archive_dirty: None,
             archiving: false,
             starting: false,
+            landing: false,
             reply_to_menu: false,
             attach_menu: false,
             reply_to: None,
@@ -753,9 +760,12 @@ pub(in crate::shell) fn move_to(project: &loomfox_core::Project, task: &Task, st
 }
 
 /// Approve: the task moves to Done as it stands, which logs "done" as `loomfox task move <task>
-/// done` does. Nothing is merged or removed (Code's Merge does that).
-pub(in crate::shell) fn approve(project: &loomfox_core::Project, task: &Task) -> Result<Task, String> {
-    task::set_status(project, task, TaskStatus::Done)
+/// done` does. Nothing is merged or removed (Code's Merge does that), unless the project lands
+/// approved work on main ([`loomfox_core::land::approve`]).
+/// `seen` is what the page showed (whether it lands, where, the commit reviewed); approving
+/// is refused when that no longer holds.
+pub(in crate::shell) fn approve(project: &loomfox_core::Project, task: &Task, seen: &loomfox_core::land::Seen) -> Result<Task, String> {
+    loomfox_core::land::approve(project, task, seen)
 }
 
 /// Whether `text` names `id` as a whole word.
@@ -990,7 +1000,8 @@ impl Shell {
             let changed = |item: &Task| -> Option<Vec<loomfox_core::git::FileDiff>> {
                 (item.started() && item.base.is_some() && project.repo().is_some()).then(|| task::diff(&project, item).ok()).flatten()
             };
-            let files = changed(&task);
+            // What Approve is bound to, read around the diff the page shows.
+            let (seen, files) = loomfox_core::land::seen_around(&project, &task, || changed(&task));
             let report = std::fs::read_to_string(loomfox_core::orchestrate::report_file(&project, &task))
                 .ok()
                 .map(|text| text.trim().to_string())
@@ -1066,6 +1077,7 @@ impl Shell {
                 ahead,
                 github,
                 subtask_order,
+                seen,
             })
         });
         cx.spawn(async move |this, cx| {
@@ -2539,9 +2551,47 @@ impl Shell {
         self.send_task_text(text.trim().to_string(), Vec::new(), None, true, cx);
     }
 
-    /// Approve & mark done: one click, no dialog (Reopen undoes it).
+    /// Approve & mark done: one click, no dialog (Reopen undoes it). In a project that lands on
+    /// main the same click is Approve & land on main: merging and pushing take seconds, so they
+    /// run off the UI thread, the button says so, and a failure shows as the page's error.
     pub(in crate::shell) fn approve_review(&mut self, cx: &mut Context<Self>) {
-        self.change_task(cx, approve);
+        if self.tp.landing {
+            return;
+        }
+        let Some(data) = &self.tp.data else { return };
+        let seen = data.seen.clone();
+        if seen.target.is_none() {
+            self.change_task(cx, move |project, task| approve(project, task, &seen));
+            return;
+        }
+        let Some(company) = self.current_company() else { return };
+        let Some(project) = company.projects.iter().find(|project| project.id == data.project_id) else { return };
+        let (path, key) = (project.path.clone(), data.task.key.clone());
+        self.tp.landing = true;
+        self.co.error = None;
+        cx.notify();
+        let job = cx.background_spawn(async move {
+            let project = loomfox_core::Project::open(path);
+            let task = task::get(&project, &[], &key)?;
+            approve(&project, &task, &seen)
+        });
+        cx.spawn(async move |this, cx| {
+            let landed = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.tp.landing = false;
+                this.co.error = landed.err();
+                this.reload(cx);
+                this.load_task_page(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The branch Approve on the shown task lands it on, as the page read it; None when Approve
+    /// only marks it done ([`loomfox_core::land::seen`]).
+    pub(in crate::shell) fn shown_task_lands(&self) -> Option<String> {
+        self.tp.data.as_ref().and_then(|data| data.seen.target.clone())
     }
 
     /// Start on a To do task's page: its bot's run on it, through the guarded path a chat card's
@@ -4993,7 +5043,7 @@ mod tests {
     #[test]
     fn approve_moves_a_review_to_done_and_logs_it() {
         let (_dir, project, company, made) = review_task();
-        let done = approve(&project, &made).unwrap();
+        let done = approve(&project, &made, &Default::default()).unwrap();
         assert_eq!(done.status, TaskStatus::Done);
         assert_eq!(task::get(&project, &[], &made.key).unwrap().status, TaskStatus::Done);
         let events = loomfox_core::activity::recent(&company, 1);
@@ -5098,7 +5148,7 @@ mod tests {
         assert_eq!(last_event(&company), (verb::REVIEW.to_string(), id.clone(), GOD.to_string()));
 
         // Approve & mark done → Done, then Reopen → back in review (it wakes nobody).
-        let done = approve(&project, &get()).unwrap();
+        let done = approve(&project, &get(), &Default::default()).unwrap();
         assert_eq!(done.status, TaskStatus::Done);
         assert_eq!(page_shows(&root, &made.key), (TaskStatus::Done, TaskState::Done));
         assert_eq!(last_event(&company), (verb::DONE.to_string(), id.clone(), GOD.to_string()));

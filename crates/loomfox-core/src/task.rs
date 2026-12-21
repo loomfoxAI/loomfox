@@ -1176,22 +1176,53 @@ pub fn merge(project: &Project, task: &Task, commit_all: bool) -> Result<Task, T
             git::commit_all(&task.dir, &task.title)?;
         }
     }
-    let label = task.n.map(|n| format!("task {n}")).unwrap_or_else(|| "task".into());
+    let commit = merge_commit(&repo, &base, &branch, task)?;
+    finish_merge(project, task, &repo, &branch, commit)
+}
+
+/// The merge itself, the folder and branch left as they are: the commit "Merge task {n}:
+/// {title}" on the base ([`git::merge_branch`]), or, when the task already records a merge
+/// whose base has its branch (merged here, then a push failed), that merge again, so a second
+/// try never makes a second merge commit.
+pub(crate) fn merge_commit(repo: &Path, base: &str, branch: &str, task: &Task) -> Result<String, TaskError> {
     // A task from origin/main lands on your main.
-    let commit = git::merge_branch(&repo, merge_target(&base), &branch, &format!("Merge {label}: {}", task.title)).map_err(
-        |error| match error {
-            git::MergeError::Conflicts(files) => TaskError::Conflicts(files),
-            git::MergeError::Git(message) => TaskError::Message(message),
-        },
-    )?;
-    if task.started() {
-        git::remove_worktree(&repo, &task.dir, false)?;
+    let target = merge_target(base);
+    let in_target = || git::is_ancestor(repo, &format!("refs/heads/{branch}"), &format!("refs/heads/{target}")) == Some(true);
+    if let Some(commit) = task.merged_commit.clone().filter(|_| in_target()) {
+        return Ok(commit);
     }
-    git::delete_branch(&repo, &branch)?;
+    git::merge_branch(repo, target, branch, &merge_message(task)).map_err(|error| match error {
+        git::MergeError::Conflicts(files) => TaskError::Conflicts(files),
+        git::MergeError::Moved(message) | git::MergeError::Git(message) => TaskError::Message(message),
+    })
+}
+
+/// The message of a task's merge commit: "Merge task 4: Add a terms page".
+pub(crate) fn merge_message(task: &Task) -> String {
+    let label = task.n.map(|n| format!("task {n}")).unwrap_or_else(|| "task".into());
+    format!("Merge {label}: {}", task.title)
+}
+
+/// After [`merge_commit`]: removes the task's folder and branch and marks it Done with the merge
+/// commit. A hold on you ("didn't land on main") goes with it: the work is in its base now.
+pub(crate) fn finish_merge(project: &Project, task: &Task, repo: &Path, branch: &str, commit: String) -> Result<Task, TaskError> {
+    if task.started() {
+        git::remove_worktree(repo, &task.dir, false)?;
+    }
+    git::delete_branch(repo, branch)?;
     Ok(update(project, task, |meta| {
         meta.status = TaskStatus::Done;
         meta.merged_commit = Some(commit);
+        if meta.blocked.as_ref().is_some_and(|blocked| crate::task_state::by_you(&blocked.by)) {
+            meta.blocked = None;
+        }
     })?)
+}
+
+/// Records `commit` as the task's merge without moving it: main has it here, but a step after
+/// the merge (pushing main) didn't happen, so the folder and branch stay for the next try.
+pub(crate) fn set_merged_commit(project: &Project, task: &Task, commit: &str) -> Result<Task, String> {
+    update(project, task, |meta| meta.merged_commit = Some(commit.to_string()))
 }
 
 /// The commits on the task's branch that its base doesn't have; empty when merged, or when
