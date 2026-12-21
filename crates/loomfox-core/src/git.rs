@@ -526,8 +526,16 @@ fn command_in(dir: Option<&Path>, args: &[&str], hooks: Hooks, drivers: &[String
                 // which any program can list. Still command scope, over the repository's own.
                 command.env("GIT_CONFIG_COUNT", "1").env("GIT_CONFIG_KEY_0", "http.proxy").env("GIT_CONFIG_VALUE_0", proxy);
             }
-            command.arg("-c").arg(format!("http.sslCAInfo={ca_info}"));
-            command.arg("-c").arg(format!("http.sslCAPath={}", user.ca_path));
+            // Only what is set: libcurl on stock macOS fails ("error setting certificate verify
+            // locations") when told to load CA certificates from an empty path. Nothing here lets
+            // a repository's own config redirect them, since one that sets any `http.` key or
+            // uses includes is refused before the user's credentials are passed.
+            if !ca_info.is_empty() {
+                command.arg("-c").arg(format!("http.sslCAInfo={ca_info}"));
+            }
+            if !user.ca_path.is_empty() {
+                command.arg("-c").arg(format!("http.sslCAPath={}", user.ca_path));
+            }
             // Tests stand in for github.com with a local server or folder.
             #[cfg(test)]
             if let Some(base) = TEST_STAND_IN.with(|base| base.borrow().clone()) {
@@ -1658,6 +1666,19 @@ pub(crate) mod tests {
         let command = command_in(Some(dir.path()), &["fetch", "origin"], Hooks::Off, &[], Credentials::User(user));
         assert!(command.get_args().any(|arg| arg == "http.proxy="));
         assert!(!command.get_envs().any(|(key, _)| key == "GIT_CONFIG_COUNT"));
+        // No CA certificate setting is passed when the user has none: an empty one makes libcurl
+        // on stock macOS fail with "error setting certificate verify locations".
+        let ca_keys = |command: &Command| {
+            command.get_args().map(|arg| arg.to_string_lossy().into_owned()).filter(|arg| arg.starts_with("http.sslCA")).collect::<Vec<_>>()
+        };
+        assert!(ca_keys(&command).is_empty(), "{:?}", ca_keys(&command));
+        // Each is passed on its own when set.
+        let user = UserRemote { helpers: Vec::new(), proxy: String::new(), ca_info: "/etc/corp-ca.pem".into(), ca_path: String::new() };
+        let command = command_in(Some(dir.path()), &["fetch", "origin"], Hooks::Off, &[], Credentials::User(user));
+        assert_eq!(ca_keys(&command), ["http.sslCAInfo=/etc/corp-ca.pem"]);
+        let user = UserRemote { helpers: Vec::new(), proxy: String::new(), ca_info: String::new(), ca_path: "/etc/corp-certs".into() };
+        let command = command_in(Some(dir.path()), &["fetch", "origin"], Hooks::Off, &[], Credentials::User(user));
+        assert_eq!(ca_keys(&command), ["http.sslCAPath=/etc/corp-certs"]);
     }
 
     thread_local! {
@@ -1776,7 +1797,8 @@ pub(crate) mod tests {
         for pin in ["protocol.http.allow=never", "protocol.file.allow=never", "http.sslVerify=true", "http.extraHeader="] {
             assert!(PIN_TRANSPORT.contains(&pin), "{pin}");
         }
-        // Nothing of the user's own to reach the host by: proxy and CA certificates pinned empty.
+        // Nothing of the user's own to reach the host by: the proxy is pinned empty, and no CA
+        // certificate setting is passed at all (an empty one breaks libcurl on stock macOS).
         let push_args = || {
             let command = command_with(
                 Some(&repo),
@@ -1788,8 +1810,9 @@ pub(crate) mod tests {
             command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>()
         };
         let args = push_args();
-        for pin in ["http.proxy=", "http.sslCAInfo=", "http.sslCAPath="] {
-            assert!(args.iter().any(|arg| arg == pin), "{pin}: {args:?}");
+        assert!(args.iter().any(|arg| arg == "http.proxy="), "{args:?}");
+        for key in ["http.sslCAInfo", "http.sslCAPath"] {
+            assert!(!args.iter().any(|arg| arg.starts_with(&format!("{key}="))), "{key}: {args:?}");
         }
         // The user's own proxy and CA certificates survive, each pinned to their value.
         let settings = std::fs::read_to_string(&global).unwrap();
