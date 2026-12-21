@@ -27,6 +27,9 @@ pub fn dir() -> Option<PathBuf> {
 /// What Settings › Phones says when the key or the phone list can't be trusted.
 pub const TAMPERED: &str = "Phone pairing is turned off because its key files can be read by others or are damaged. Remove all phones to reset.";
 
+/// Added to a failed Remove all phones that didn't turn pairing off either.
+const STILL_PAIRED: &str = "Phones paired before may still be let in.";
+
 /// The private key's file and the paired phones' file, in [`dir`].
 const KEY_FILE: &str = "mac_key";
 const PHONES_FILE: &str = "authorized_phones";
@@ -523,7 +526,7 @@ impl Store {
     pub fn reset(&self) -> Result<(), String> {
         // Marked before waiting for the lock, so pairing is off from here on, and stays off if
         // anything below fails. The one change that takes back a folder others can open.
-        self.locked_in(mark_reset, || {
+        let done = self.locked_in(mark_reset, || {
             // Counted first: a pairing that checks after this sees it, even if the delete fails.
             self.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let done = self.vault.reset();
@@ -534,6 +537,11 @@ impl Store {
                 None => self.seen_here.lock().unwrap_or_else(|poison| poison.into_inner()).clear(),
             }
             done.and(self.sync())
+        });
+        // The mark may be what couldn't be written, so ask rather than assume that pairing is off.
+        done.map_err(|error| match self.list() {
+            Ok(phones) if !phones.is_empty() => format!("{error} {STILL_PAIRED}"),
+            _ => error,
         })
     }
 }
@@ -631,14 +639,21 @@ fn missing(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
 }
 
-/// Turns pairing off in `dir` until a reset succeeds. The folder must be a real one of yours, but
-/// is left as open as it is: made private now, the old files in it would be trusted.
+/// Turns pairing off in `dir` until a reset succeeds. The folder must be a real one of yours. One
+/// opened up to others is left as open as it is: made private now, the old files in it would be
+/// trusted.
 fn mark_reset(dir: &Path) -> Result<(), String> {
     if missing(dir) {
         private_dir(dir)?;
     }
     if !loomfox_host::private_files::own_folder(dir).unwrap_or(false) {
         return Err(format!("{} isn't a folder of yours.", dir.display()));
+    }
+    // Yours alone, but perhaps not for you to write in (0500): then neither the mark nor the
+    // deletes would work, and the old files stay trusted. It is trusted already, so giving
+    // you back your own access trusts nothing new. If that fails, what comes next says so.
+    if loomfox_host::private_files::only_this_user(dir).unwrap_or(false) {
+        let _ = loomfox_host::private_files::prepare_dir(dir);
     }
     // One that can't be written doesn't stop the reset, which tries again ([`Files::reset`]).
     let _ = mark(dir);
@@ -850,6 +865,82 @@ mod tests {
         });
         assert_off(&store);
         std::fs::remove_dir(&stuck).unwrap();
+        assert_reset(&store, &dir, &old);
+    }
+
+    /// Only yours, but you can't write in it: the mark and the deletes would both fail.
+    #[cfg(unix)]
+    #[test]
+    fn a_reset_takes_back_a_private_folder_you_cant_write_in() {
+        use std::os::unix::fs::PermissionsExt;
+        for mode in [0o500, 0o400] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join("bridge");
+            let store = Store::new(dir.clone());
+            let old = store.mac_key().unwrap().public;
+            store.add(&[7u8; 32], "Phone").unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert_reset(&store, &dir, &old);
+            assert!(Store::new(dir.clone()).find(&[7u8; 32]).is_none(), "{mode:o}");
+            assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+    }
+
+    /// The same on Windows: an access list naming only you, but only to read.
+    #[cfg(windows)]
+    #[test]
+    fn a_reset_takes_back_a_private_folder_you_cant_write_in() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("bridge");
+        let store = Store::new(dir.clone());
+        let old = store.mac_key().unwrap().public;
+        store.add(&[7u8; 32], "Phone").unwrap();
+        let user = std::env::var("USERNAME").unwrap();
+        let read_only = std::process::Command::new("icacls").arg(&dir).args(["/inheritance:r", "/grant:r", &format!("{user}:(OI)(CI)RX")]).output().unwrap();
+        assert!(read_only.status.success(), "{}", String::from_utf8_lossy(&read_only.stdout));
+        assert!(std::fs::write(dir.join("probe"), "").is_err(), "can't be written in");
+        assert!(store.find(&[7u8; 32]).is_some(), "still trusted: yours alone");
+        assert_reset(&store, &dir, &old);
+        assert!(Store::new(dir).find(&[7u8; 32]).is_none());
+    }
+
+    #[test]
+    fn a_failed_reset_that_leaves_pairing_on_says_so() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("bridge");
+        let store = Store::new(dir.clone());
+        let old = store.mac_key().unwrap().public;
+        store.add(&[7u8; 32], "Phone").unwrap();
+        // No mark, and no turn at the lock to delete anything.
+        let lock = lock_file(&dir).unwrap();
+        lock.try_lock().unwrap();
+        DISK_FULL.set(true);
+        let error = store.reset().unwrap_err();
+        assert!(store.find(&[7u8; 32]).is_some() && error.ends_with(STILL_PAIRED), "{error}");
+        // With the mark there, pairing is off, and nothing says otherwise.
+        DISK_FULL.set(false);
+        let error = store.reset().unwrap_err();
+        assert!(!error.contains(STILL_PAIRED), "{error}");
+        assert_off(&store);
+        drop(lock);
+        assert_reset(&store, &dir, &old);
+    }
+
+    /// A folder whose permissions can't be given back: locked in Finder, say.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_reset_of_a_locked_folder_says_phones_may_still_be_let_in() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("bridge");
+        let store = Store::new(dir.clone());
+        let old = store.mac_key().unwrap().public;
+        store.add(&[7u8; 32], "Phone").unwrap();
+        let flag = |flag: &str| assert!(std::process::Command::new("/usr/bin/chflags").arg(flag).arg(&dir).status().unwrap().success());
+        flag("uchg");
+        let (reset, found) = (store.reset(), store.find(&[7u8; 32]));
+        flag("nouchg");
+        let error = reset.unwrap_err();
+        assert!(found.is_some() && error.ends_with(STILL_PAIRED), "{error}");
         assert_reset(&store, &dir, &old);
     }
 

@@ -13,7 +13,7 @@ use std::path::Path;
 use std::process::Command;
 use std::ptr;
 
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, LocalFree};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, ERROR_SUCCESS, HANDLE, LocalFree};
 use windows_sys::Win32::Networking::WinSock::{SIO_AF_UNIX_GETPEERPID, SOCKET, WSAIoctl};
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1, SE_FILE_OBJECT,
@@ -389,21 +389,19 @@ fn restrict_to_user(dir: &Path) -> io::Result<()> {
     let owned = unsafe { GetSecurityDescriptorOwner(descriptor, &mut owner, &mut defaulted) } != 0 && !owner.is_null();
     let result = if found && present != 0 && owned {
         let name = wide(dir);
-        // SAFETY: `name` is NUL-terminated and `dacl` lives in `descriptor` until it is freed.
-        let error = unsafe {
-            SetNamedSecurityInfoW(
-                name.as_ptr(),
-                SE_FILE_OBJECT,
-                // Owner and access list at once: a folder another user made (and so owns, able
-                // to change its access list again) is ours afterwards, or refused if it won't
-                // let us take it.
-                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                owner,
-                ptr::null_mut(),
-                dacl,
-                ptr::null(),
-            )
-        };
+        const LIST: u32 = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
+        // SAFETY: `name` is NUL-terminated; `owner` and `dacl` live in `descriptor` until it is
+        // freed.
+        let set = |what| unsafe { SetNamedSecurityInfoW(name.as_ptr(), SE_FILE_OBJECT, what, owner, ptr::null_mut(), dacl, ptr::null()) };
+        // Owner and access list at once: a folder another user made (and so owns, able to
+        // change its access list again) is ours afterwards, or refused if it won't let us take
+        // it.
+        let mut error = set(OWNER_SECURITY_INFORMATION | LIST);
+        // Ours, but its list lets us only read, say: an owner may always change the list, but
+        // needs the list's leave to set the owner, even to itself. The list first, then both.
+        if error == ERROR_ACCESS_DENIED && set(LIST) == ERROR_SUCCESS {
+            error = set(OWNER_SECURITY_INFORMATION | LIST);
+        }
         if error == ERROR_SUCCESS { Ok(()) } else { Err(io::Error::from_raw_os_error(error as i32)) }
     } else {
         Err(io::Error::last_os_error())
@@ -521,6 +519,22 @@ mod tests {
         let file = tmp.path().join("file");
         std::fs::write(&file, "").unwrap();
         assert!(prepare_dir(&file).is_err());
+    }
+
+    #[test]
+    fn a_folder_of_ours_we_may_only_read_is_taken_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("bridge");
+        prepare_dir(&dir).unwrap();
+        std::fs::write(dir.join("old"), "x").unwrap();
+        let user = current_user_string().unwrap();
+        let read_only = Command::new("icacls").arg(&dir).args(["/inheritance:r", "/grant:r", &format!("*{user}:(OI)(CI)RX")]).output().unwrap();
+        assert!(read_only.status.success(), "{}", String::from_utf8_lossy(&read_only.stdout));
+        assert!(std::fs::write(dir.join("new"), "x").is_err(), "{}", dacl_of(&dir).sddl);
+        restrict_to_user(&dir).unwrap();
+        std::fs::write(dir.join("new"), "x").unwrap();
+        std::fs::write(dir.join("old"), "y").unwrap();
+        assert!(only_this_user(&open_any(&dir).unwrap()).unwrap(), "{}", dacl_of(&dir).sddl);
     }
 
     #[test]
