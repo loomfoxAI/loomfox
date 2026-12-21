@@ -2144,6 +2144,12 @@ notice (`dx self-update` would break the match).
   bot's run and its reply lands in the conversation, but the actions a reply proposes (a task, a
   workflow) are taken only in the app.
 
+## Publishing the crates
+
+Publish to crates.io in dependency order, each after the one before it is live:
+`loomfox-core`, `loomfox-term`, `loomfox-agents`, `loomfox-host`, `loomfox-bridge`, then
+`loomfox` (the command, which depends on all of them). The app (`loomfox-app`) isn't published.
+
 ## Later
 
 - **Host-mediated writes for Codex**: `loomfox` in a Codex session would ask the session host
