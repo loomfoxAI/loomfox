@@ -336,7 +336,8 @@ pub(crate) fn patch_in(command: &str) -> Option<&str> {
             return None;
         }
         text
-    } else if let Some(quote) = rest.chars().next().filter(|c| matches!(c, '\'' | '"')) {
+    } else {
+        let quote = rest.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
         let inner = rest[1..].strip_suffix(quote)?;
         // Nothing a shell would read in it: no end of the quote, nothing it fills in.
         let read = |c: char| c == quote || (quote == '"' && matches!(c, '$' | '`' | '\\'));
@@ -344,8 +345,6 @@ pub(crate) fn patch_in(command: &str) -> Option<&str> {
             return None;
         }
         inner
-    } else {
-        return None;
     };
     whole_patch(text)
 }
