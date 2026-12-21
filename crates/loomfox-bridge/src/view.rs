@@ -181,7 +181,7 @@ pub fn needs_of(root: &Path, waiting: &Waiting, _now: u64) -> Vec<NeedView> {
         });
     }
     for run in &waiting.clashes {
-        let who = run.worker.as_deref().map(|id| name_of(id)).unwrap_or_default();
+        let who = run.worker.as_deref().map(&name_of).unwrap_or_default();
         out.push(NeedView::OnMac {
             company: key.clone(),
             company_name: waiting.name.clone(),
