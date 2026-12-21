@@ -535,7 +535,8 @@ pub fn read_until(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool, end
                     let id = result.get("tool_use_id").and_then(Value::as_str).unwrap_or_default();
                     let output = result_text(result.get("content").unwrap_or(&Value::Null));
                     let failed = result.get("is_error").and_then(Value::as_bool) == Some(true);
-                    let denied = failed && output.contains(DENIED);
+                    // Loomfox's own no (too long to show you) is never yours, whatever else it says.
+                    let denied = failed && output.contains(DENIED) && !output.contains(crate::approval::command::TOO_LONG);
                     input_at = at.or(input_at);
                     waiting_on_agent = true;
                     let Some((row, asked_at)) = calls.get(id).copied() else { continue };
@@ -1829,6 +1830,11 @@ More text."#;
         assert_eq!((targets.as_slice(), *state), (&["a.txt".to_string()][..], State::Done));
         assert!(matches!(&trace.items[1], Item::Call { target, state: State::Failed, .. } if target == "big.txt"));
         assert_eq!(trace.meta.len(), trace.items.len());
+        // Said as Claude Code says a no, it is still Loomfox's.
+        let both = format!("{DENIED}. {too_long}");
+        let worded = lines(&[prompt(0, "go"), bash(1, "b1", "cat big"), result(2, "b1", &both, true)]);
+        let trace = read(&worded, &[], false);
+        assert!(matches!(&trace.items[0], Item::Call { ask: None, state: State::Failed, output: Some(_), .. }), "{:?}", trace.items);
         // Any other failure stays the edit's own.
         let failed = lines(&[prompt(0, "go"), write(1, "w1", "a.txt"), result(2, "w1", "EACCES", true)]);
         assert!(matches!(read(&failed, &[], false).items[0], Item::Files { state: State::Failed, .. }));
