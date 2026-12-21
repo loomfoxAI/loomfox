@@ -58,7 +58,7 @@ impl Shell {
         } else {
             (listen::addresses(), loomfox_bridge::proto::PORT)
         };
-        let config = listen::Config { root, dir, addrs, port, pairing: true };
+        let config = listen::Config { root, dir, addrs, port, pairing: true, follow_network: !cfg!(feature = "screenshot") };
         let env = crate::host::AppEnv { no_host: t!("ch.no_host").into() };
         self.phones.listener = Some(Listener::start(config, env)?);
         Ok(())

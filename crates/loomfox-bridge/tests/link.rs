@@ -15,15 +15,23 @@ use loomfox_core::approval;
 use serde_json::{Value, json};
 use tungstenite::Message;
 
-/// One scratch state folder for this test binary: the listener's threads read command records
-/// through `LOOMFOX_STATE_DIR`, never the user's own folder.
+/// One scratch home, state and host folder for this test binary: the listener's threads read
+/// command records through `LOOMFOX_STATE_DIR`, never the user's own folders. (Each fixture's
+/// Loomfox folder is its own, given to the listener directly.)
 fn state() -> &'static Path {
     static STATE: OnceLock<tempfile::TempDir> = OnceLock::new();
     STATE
         .get_or_init(|| {
             let dir = tempfile::tempdir().unwrap();
-            // SAFETY: set once, before any listener thread starts reading it.
-            unsafe { std::env::set_var("LOOMFOX_STATE_DIR", dir.path()) };
+            for sub in ["home", "state", "host"] {
+                std::fs::create_dir_all(dir.path().join(sub)).unwrap();
+            }
+            // SAFETY: set once, before any listener thread starts reading them.
+            unsafe {
+                std::env::set_var("HOME", dir.path().join("home"));
+                std::env::set_var("LOOMFOX_STATE_DIR", dir.path().join("state"));
+                std::env::set_var("LOOMFOX_HOST_DIR", dir.path().join("host"));
+            }
             dir
         })
         .path()
@@ -49,7 +57,7 @@ fn fixture(pairing: bool) -> Fixture {
     std::fs::write(co.join("company.toml"), "name = \"Kitsune Studio\"\n").unwrap();
     loomfox_core::channel::create(&co, &loomfox_core::channel::NewChannel { name: "general".into(), ..Default::default() }).unwrap();
     let dir = tmp.path().join("state/bridge");
-    let listener = Listener::start(Config { root, dir: dir.clone(), addrs: vec!["127.0.0.1".parse().unwrap()], port: 0, pairing }, NoEnv).unwrap();
+    let listener = Listener::start(Config { root, dir: dir.clone(), addrs: vec!["127.0.0.1".parse().unwrap()], port: 0, pairing, follow_network: false }, NoEnv).unwrap();
     Fixture { _tmp: tmp, co, listener, dir }
 }
 
@@ -256,6 +264,17 @@ fn a_used_expired_or_wrong_code_and_an_unknown_phone_are_refused() {
     // A phone that doesn't know this Mac's key can't even finish the handshake.
     std::thread::sleep(Duration::from_millis(8100));
     assert!(connect(&Phone::new(), qr.at, &[7u8; 32], None).is_none());
+}
+
+#[test]
+fn a_code_that_ran_out_pairs_nobody() {
+    let fixture = fixture(true);
+    let (uri, _) = fixture.listener.show_code_for(Duration::from_millis(300)).unwrap();
+    let qr = scan(&uri);
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(!fixture.listener.code_shown());
+    assert!(connect(&Phone::new(), qr.at, &qr.key, Some(&qr.token)).and_then(|mut link| link.ask(json!({ "op": "needs" }))).is_none());
+    assert!(paired(&fixture).is_empty());
 }
 
 #[test]

@@ -99,6 +99,9 @@ messages are used.
   addresses: `fd7a:115c:a1e0::/48`, and 100.64/10 only on Tailscale's own interface (`utun*`,
   `tailscale*`), since that range is also used by carriers' shared NAT. It never binds a public
   address, loopback or `0.0.0.0`. If another Loomfox is already listening, the bind fails.
+  Every 5 seconds the listener looks at the Mac's addresses again: it binds new ones (Wi-Fi
+  joined after launch, a new address, Tailscale coming up) and drops ones that are gone. A
+  code always names the addresses bound when it was shown.
 - **Before a connection proves itself** (the HTTP upgrade and the handshake):
   - at most 32 KiB read, within 10 seconds;
   - WebSocket frames and messages capped at the Noise limit;
@@ -134,11 +137,13 @@ own folder). It is never in the Loomfox folder, which agents can write. The fold
 | Someone on the same network | Connect, replay a captured message 1 | Without the Mac's key (only in the QR code) they can't form a message 1 the Mac accepts. A replay gets the Mac's message 2, but without the ephemeral key no request follows, so nothing is paired or answered. Failures back the address off. |
 | Someone who photographs the QR code | Pair a phone within 10 minutes, before yours | The code works once. Their phone appears in Paired phones, where you sign it out. Show codes only where nobody else can see them. |
 | A stolen, paired phone | The v1 actions until signed out | No terminal, files, settings, folder grants or Always allow. Sign it out in Settings › Phones and it is cut off at once. |
-| A bot's agent on this Mac | Run `loomfox bridge` | It is refused in agent sessions. Even past that check it can't make a pairing code, and it can't sign a phone in. |
+| A bot's agent on this Mac | Run `loomfox bridge`, or read and write files as you | `loomfox bridge` is refused in agent sessions, and even past that check no command makes a pairing code. But agents run as your user: one that can write Loomfox's state folder could add its own key to `phones.json` or read `mac-key.json`. That is the same boundary Loomfox's command records in that folder already rely on (agents aren't meant to reach it), not a new one. |
 | A compromised Mac account | Everything | Out of scope: it has the key files and Loomfox itself. |
 
 Not covered in v1:
 
+- macOS asks whether Loomfox may accept incoming connections the first time it listens. That
+  prompt comes from the firewall, not from Loomfox.
 - Push alerts. The hook for them is `listen` plus `Service::needs`. Alerts will carry only a
   short line ("Mira needs you").
 - Rotating the Mac's key. Delete `mac-key.json` and pair every phone again.

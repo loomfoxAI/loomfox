@@ -36,9 +36,14 @@ pub enum Refused {
 impl Offer {
     /// A new code, lasting [`LIFETIME`] from `now`.
     pub fn new(now: Instant) -> Result<Self, String> {
+        Self::new_for(now, LIFETIME)
+    }
+
+    /// A new code lasting `lifetime` from `now`.
+    pub fn new_for(now: Instant, lifetime: Duration) -> Result<Self, String> {
         let mut token = [0u8; 32];
         getrandom::fill(&mut token).map_err(|error| format!("No randomness for a pairing code: {error}"))?;
-        Ok(Self { token, expires: now + LIFETIME })
+        Ok(Self { token, expires: now + lifetime })
     }
 
     pub fn expires(&self) -> Instant {

@@ -41,7 +41,7 @@ fn serve(root: &std::path::Path) -> Result<Out> {
     if phones.list()?.is_empty() {
         return Err("No phone is paired with this Mac. Pair one in the Loomfox app: Settings › Phones.".into());
     }
-    let config = listen::Config { root: root.to_path_buf(), dir, addrs: listen::addresses(), port: proto::PORT, pairing: false };
+    let config = listen::Config { root: root.to_path_buf(), dir, addrs: listen::addresses(), port: proto::PORT, pairing: false, follow_network: true };
     let listener = listen::Listener::start(config, loomfox_host::actions::HostEnv::new())?;
     let at = listener.bound().iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
     eprintln!("Serving your paired phones at {at}. Ctrl-C stops.");

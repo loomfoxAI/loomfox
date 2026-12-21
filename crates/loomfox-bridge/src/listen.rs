@@ -60,13 +60,19 @@ pub struct Config {
     /// Whether codes may be shown: the app's listener only. `loomfox bridge --listen` serves
     /// phones already paired and never pairs one.
     pub pairing: bool,
+    /// Whether to follow the Mac's addresses as its networks change (joining Wi-Fi after
+    /// launch, a new address, Tailscale coming up): every few seconds new ones are bound and
+    /// gone ones dropped. Off in tests, which bind loopback.
+    pub follow_network: bool,
 }
+
+/// How often a listener that follows the network looks at the Mac's addresses.
+const ADDRESSES_EVERY: Duration = Duration::from_secs(5);
 
 /// A running listener. Dropping it stops it and ends every connection.
 pub struct Listener {
     shared: Arc<Shared>,
-    bound: Vec<SocketAddr>,
-    threads: Vec<std::thread::JoinHandle<()>>,
+    watcher: Option<std::thread::JoinHandle<()>>,
 }
 
 struct Live {
@@ -78,6 +84,11 @@ struct Shared {
     key: MacKey,
     phones: Phones,
     pairing: bool,
+    port: u16,
+    follow_network: bool,
+    /// The addresses listened on now, and their accept loops.
+    bound: Mutex<Vec<SocketAddr>>,
+    accepting: Mutex<Vec<std::thread::JoinHandle<()>>>,
     offer: Mutex<Option<Offer>>,
     live: Mutex<HashMap<[u8; 32], Vec<Live>>>,
     stop: AtomicBool,
@@ -91,8 +102,9 @@ struct Shared {
 }
 
 impl Listener {
-    /// Binds `config.addrs` and starts serving. Fails when none can be bound (another Loomfox
-    /// is listening already, or there is no LAN or Tailscale address).
+    /// Binds `config.addrs` and starts serving. Fails when none can be bound: another Loomfox
+    /// is listening already, or (unless it follows the network, and waits for one) there is no
+    /// LAN or Tailscale address.
     pub fn start<E: Env + Send + Sync + 'static>(config: Config, env: E) -> Result<Self, String> {
         let key = MacKey::load_or_make(&config.dir)?;
         let phones = Phones::in_dir(&config.dir);
@@ -102,6 +114,10 @@ impl Listener {
             key,
             phones,
             pairing: config.pairing,
+            port: config.port,
+            follow_network: config.follow_network,
+            bound: Mutex::new(Vec::new()),
+            accepting: Mutex::new(Vec::new()),
             offer: Mutex::new(None),
             live: Mutex::new(HashMap::new()),
             stop: AtomicBool::new(false),
@@ -112,36 +128,23 @@ impl Listener {
             acting: Mutex::new(()),
             answer: Box::new(move |request| proto::answer(&service, request)),
         });
-        let mut listeners = Vec::new();
-        let mut errors = Vec::new();
-        for ip in &config.addrs {
-            match TcpListener::bind(SocketAddr::new(*ip, config.port)) {
-                Ok(listener) => listeners.push(listener),
-                Err(error) => errors.push(format!("{ip}: {error}")),
-            }
-        }
-        if listeners.is_empty() {
+        let errors: Vec<String> = config.addrs.iter().filter_map(|ip| bind(&shared, *ip).err().map(|error| format!("{ip}: {error}"))).collect();
+        if shared.bound_now().is_empty() && (!errors.is_empty() || !config.follow_network) {
+            shared.stop.store(true, Ordering::SeqCst);
             return Err(if errors.is_empty() {
                 "This Mac has no Wi-Fi or Tailscale address for a phone to reach.".into()
             } else {
                 format!("Loomfox couldn't listen for your phone ({}).", errors.join("; "))
             });
         }
-        let bound = listeners.iter().filter_map(|listener| listener.local_addr().ok()).collect();
-        let mut threads = Vec::new();
-        for listener in listeners {
-            listener.set_nonblocking(true).map_err(|error| error.to_string())?;
-            let shared = shared.clone();
-            threads.push(std::thread::spawn(move || accept_loop(&shared, &listener)));
-        }
-        let watcher = shared.clone();
-        threads.push(std::thread::spawn(move || watch_phones(&watcher)));
-        Ok(Self { shared, bound, threads })
+        let watching = shared.clone();
+        let watcher = Some(std::thread::spawn(move || watch(&watching)));
+        Ok(Self { shared, watcher })
     }
 
-    /// The addresses it listens on.
-    pub fn bound(&self) -> &[SocketAddr] {
-        &self.bound
+    /// The addresses it listens on now.
+    pub fn bound(&self) -> Vec<SocketAddr> {
+        self.shared.bound_now()
     }
 
     /// The Mac's public key, hex (what a phone pins).
@@ -151,11 +154,21 @@ impl Listener {
 
     /// Shows a new code (replacing any shown): the QR code's text and when it runs out.
     pub fn show_code(&self) -> Result<(String, Instant), String> {
+        self.show_code_for(pairing::LIFETIME)
+    }
+
+    /// [`Listener::show_code`] with a code that lasts `lifetime` (tests: one that runs out).
+    #[doc(hidden)]
+    pub fn show_code_for(&self, lifetime: Duration) -> Result<(String, Instant), String> {
         if !self.shared.pairing {
             return Err("Pair a phone from Settings › Phones in the Loomfox app.".into());
         }
-        let offer = Offer::new(Instant::now())?;
-        let uri = offer.uri(&self.shared.key.public, &self.bound);
+        let bound = self.shared.bound_now();
+        if bound.is_empty() {
+            return Err("This Mac has no Wi-Fi or Tailscale address for a phone to reach. Join a network, then show a code.".into());
+        }
+        let offer = Offer::new_for(Instant::now(), lifetime)?;
+        let uri = offer.uri(&self.shared.key.public, &bound);
         let expires = offer.expires();
         *self.shared.offer.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(offer);
         Ok((uri, expires))
@@ -198,13 +211,33 @@ impl Drop for Listener {
         for key in all {
             self.shared.cut(&key);
         }
-        for thread in self.threads.drain(..) {
+        if let Some(watcher) = self.watcher.take() {
+            let _ = watcher.join();
+        }
+        let accepting: Vec<_> = self.shared.accepting.lock().unwrap_or_else(|poison| poison.into_inner()).drain(..).collect();
+        for thread in accepting {
             let _ = thread.join();
         }
     }
 }
 
+/// Listens on `ip` too.
+fn bind(shared: &Arc<Shared>, ip: IpAddr) -> std::io::Result<()> {
+    let listener = TcpListener::bind(SocketAddr::new(ip, shared.port))?;
+    listener.set_nonblocking(true)?;
+    let at = listener.local_addr()?;
+    shared.bound.lock().unwrap_or_else(|poison| poison.into_inner()).push(at);
+    let accepting = shared.clone();
+    let thread = std::thread::spawn(move || accept_loop(&accepting, &listener, at));
+    shared.accepting.lock().unwrap_or_else(|poison| poison.into_inner()).push(thread);
+    Ok(())
+}
+
 impl Shared {
+    fn bound_now(&self) -> Vec<SocketAddr> {
+        self.bound.lock().unwrap_or_else(|poison| poison.into_inner()).clone()
+    }
+
     /// Ends every connection of the phone with `key`.
     fn cut(&self, key: &[u8; 32]) {
         let gone = self.live.lock().unwrap_or_else(|poison| poison.into_inner()).remove(key).unwrap_or_default();
@@ -238,8 +271,9 @@ impl Shared {
     }
 }
 
-fn accept_loop(shared: &Arc<Shared>, listener: &TcpListener) {
-    while !shared.stop.load(Ordering::SeqCst) {
+fn accept_loop(shared: &Arc<Shared>, listener: &TcpListener, at: SocketAddr) {
+    // Until stopped, or until its address is gone from the Mac.
+    while !shared.stop.load(Ordering::SeqCst) && shared.bound_now().contains(&at) {
         match listener.accept() {
             Ok((stream, peer)) => {
                 let ip = peer.ip();
@@ -270,11 +304,18 @@ fn accept_loop(shared: &Arc<Shared>, listener: &TcpListener) {
     }
 }
 
-fn watch_phones(shared: &Arc<Shared>) {
+/// Cuts off phones signed out elsewhere and, when it follows the network, keeps the bound
+/// addresses in step with the Mac's.
+fn watch(shared: &Arc<Shared>) {
     let mut last = Instant::now();
+    let mut looked = Instant::now();
     while !shared.stop.load(Ordering::SeqCst) {
         // Short sleeps, so stopping never waits long.
         std::thread::sleep(Duration::from_millis(50));
+        if shared.follow_network && looked.elapsed() >= ADDRESSES_EVERY {
+            looked = Instant::now();
+            follow(shared);
+        }
         if last.elapsed() < WATCH_EVERY {
             continue;
         }
@@ -289,6 +330,18 @@ fn watch_phones(shared: &Arc<Shared>) {
             }
         }
     }
+}
+
+/// Binds the Mac's new addresses and drops the ones it no longer has.
+fn follow(shared: &Arc<Shared>) {
+    let now = addresses();
+    shared.bound.lock().unwrap_or_else(|poison| poison.into_inner()).retain(|at| now.contains(&at.ip()));
+    let bound: Vec<IpAddr> = shared.bound_now().iter().map(SocketAddr::ip).collect();
+    for ip in now.into_iter().filter(|ip| !bound.contains(ip)) {
+        let _ = bind(shared, ip);
+    }
+    // Loops whose address went have ended: let them go.
+    shared.accepting.lock().unwrap_or_else(|poison| poison.into_inner()).retain(|thread| !thread.is_finished());
 }
 
 /// A TCP stream that, until lifted, refuses to read more than a budget or past a deadline.
@@ -488,7 +541,9 @@ pub fn addresses() -> Vec<IpAddr> {
         .filter(|interface| !interface.is_loopback())
         .filter_map(|interface| {
             let ip = interface.ip();
-            let tailscale_if = interface.name.starts_with("utun") || interface.name.starts_with("tailscale");
+            // Windows names it "Tailscale".
+            let name = interface.name.to_lowercase();
+            let tailscale_if = name.starts_with("utun") || name.starts_with("tailscale");
             let ok = match ip {
                 IpAddr::V4(v4) if v4.is_private() => true,
                 IpAddr::V4(_) => is_tailscale(ip) && tailscale_if,
