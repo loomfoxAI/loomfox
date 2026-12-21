@@ -44,6 +44,21 @@ pub fn file_id(path: &Path) -> Option<i64> {
     sys::file_id(path)
 }
 
+/// `path`, a file or a folder, opened to read without following a link.
+pub fn open_any(path: &Path) -> io::Result<std::fs::File> {
+    sys::open_any(path)
+}
+
+/// Whether `path` still names the open `file`: not deleted since, nor another put in its place. A
+/// lock on `file` keeps others out only while it does.
+pub fn still_at(file: &std::fs::File, path: &Path) -> io::Result<bool> {
+    match sys::open_any(path) {
+        Ok(there) => Ok(sys::identity(file)? == sys::identity(&there)?),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 /// Whether a process with this id is running now (a pid can be reused, so only as good as
 /// the pid is fresh). Zero never is.
 pub fn process_alive(pid: u32) -> bool {

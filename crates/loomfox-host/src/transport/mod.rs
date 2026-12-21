@@ -64,15 +64,6 @@ pub fn own_folder(path: &Path) -> io::Result<bool> {
     Ok(folder.metadata()?.is_dir() && sys::owned(&folder)?)
 }
 
-/// Whether `path` still names the open `file`: not deleted since, nor another put in its place.
-pub fn still_at(file: &File, path: &Path) -> io::Result<bool> {
-    match sys::open_any(path) {
-        Ok(there) => Ok(sys::identity(file)? == sys::identity(&there)?),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error),
-    }
-}
-
 /// Renames `from` onto `to`, replacing it. [`sync_dir`] then makes it last.
 pub fn replace(from: &Path, to: &Path) -> io::Result<()> {
     sys::replace(from, to)

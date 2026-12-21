@@ -489,12 +489,14 @@ pub fn expired(item: &Approval, now: u64) -> bool {
 /// stores the rule before it lets the call through. A request already answered, timed out or
 /// gone can't be answered again.
 pub fn answer_command(company: &Path, n: u32, answer: CommandAnswer, shown_hash: &str) -> Result<Approval, String> {
+    // Held to the end, so what the bot is told is what the request shows.
+    let _lock = super::lock(&super::dir(company))?;
     let current = super::get(company, &n.to_string())?;
     command_of(&current).ok_or("This isn't a request to run a command.")?;
     if current.status != Status::Pending {
         return Err(match current.decision_note.as_deref() {
             Some(note) => format!("This request was already answered: {note}"),
-            None => "This request was already answered.".into(),
+            None => format!("This request was already answered: {}.", current.status.label().to_lowercase()),
         });
     }
     if expired(&current, time::now_secs()) {
@@ -511,7 +513,6 @@ pub fn answer_command(company: &Path, n: u32, answer: CommandAnswer, shown_hash:
                 if !record.can_always() {
                     return Err("Always allow is only for one plain command run in the bot's own folder. Allow it once or deny it.".into());
                 }
-                super::command_rules::add_rule(company, &record.fox, &record.cwd, &record.target)?;
                 (Status::Approved, ALWAYS_ALLOWED)
             } else {
                 (Status::Approved, ALLOWED_ONCE)
@@ -519,17 +520,31 @@ pub fn answer_command(company: &Path, n: u32, answer: CommandAnswer, shown_hash:
         },
         CommandAnswer::Deny => (Status::Declined, DENIED),
     };
-    if let Some(record) = &record {
-        let file = answer_file(company, n, &record.session).ok_or("No folder for Loomfox's own settings: set HOME.")?;
-        let answer = serde_json::json!({ "n": n, "session": record.session, "hash": record.hash, "allow": status == Status::Approved });
-        write_private(&file, &answer)?;
-    }
-    update(&current, |meta| {
+    // Saved first: the bot is only ever told what the request already says.
+    let saved = super::update_locked(&current, |meta| {
         meta.status = status;
         meta.decision_note = Some(note.into());
         meta.decided_at = Some(time::now());
         meta.snoozed_until = None;
-    })
+    })?;
+    let tell = || {
+        let Some(record) = &record else { return Ok(()) };
+        if note == ALWAYS_ALLOWED {
+            super::command_rules::add_rule(company, &record.fox, &record.cwd, &record.target)?;
+        }
+        let file = answer_file(company, n, &record.session).ok_or("No folder for Loomfox's own settings: set HOME.")?;
+        write_private(&file, &serde_json::json!({ "n": n, "session": record.session, "hash": record.hash, "allow": status == Status::Approved }))
+    };
+    if let Err(why) = tell() {
+        // The bot heard nothing, so nothing was answered.
+        super::update_locked(&saved, |meta| {
+            meta.status = Status::Pending;
+            meta.decision_note = None;
+            meta.decided_at = None;
+        })?;
+        return Err(why);
+    }
+    Ok(saved)
 }
 
 /// Your answer to request `n`, as the hook may trust it: only from Loomfox's own state folder,
@@ -578,7 +593,7 @@ pub fn timed_out_note(minutes: u64) -> String {
     format!("{TIMED_OUT} {minutes} {unit}, so the bot was told no.")
 }
 
-/// Nobody answered in time: denied, saying so.
+/// Nobody answered in time: denied, saying so. One answered meanwhile is left as it is.
 pub fn expire_command(item: &Approval, minutes: u64) -> Result<Approval, String> {
     update(item, |meta| {
         if meta.status == Status::Pending {
@@ -594,9 +609,12 @@ pub fn close_session_commands(company: &Path, session: &str) {
     for item in list(company).into_iter().filter(|item| item.status == Status::Pending) {
         if command_of(&item).is_some() && record(company, item.n).is_some_and(|record| record.session == session) {
             let _ = update(&item, |meta| {
-                meta.status = Status::Declined;
-                meta.decision_note = Some(GONE.into());
-                meta.decided_at = Some(time::now());
+                // Answered meanwhile: your answer stays.
+                if meta.status == Status::Pending {
+                    meta.status = Status::Declined;
+                    meta.decision_note = Some(GONE.into());
+                    meta.decided_at = Some(time::now());
+                }
             });
             forget(company, item.n);
         }

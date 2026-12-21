@@ -329,7 +329,10 @@ pub fn fire(company: &Company, id: &str, plan: &Plan, trash: &Path, claude_json:
     fired.moved_to = target;
     // Its grants go with it. What couldn't be taken back is kept in the record and said.
     fired.revoke_failed = revoke_all(&company.path, id, &fired.grants, claude_json);
-    crate::approval::drop_access_requests(&company.path, id);
+    // It is gone either way: a request of its that stays open can be set aside by hand.
+    if let Err(error) = crate::approval::drop_access_requests(&company.path, id) {
+        eprintln!("loomfox: could not close its access requests: {error}");
+    }
     crate::activity::append(&company.path, &crate::activity::Event::new(crate::activity::verb::REMOVED).fox(Some(id)));
     // The record keeps its id taken; a failure to write it doesn't undo the firing.
     let _ = save_record(&company.path, &fired);
