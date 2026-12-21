@@ -129,13 +129,38 @@ impl Env {
     }
 }
 
+#[test]
+fn tests_never_use_your_home_folder() {
+    loomfox_testenv::assert_isolated();
+}
+
+/// A stub agent that outlives its host (it ignores the hang-up) goes with its test, passed or not.
+#[cfg(unix)]
+#[test]
+fn a_tests_stubs_end_with_it() {
+    let env = Env::new();
+    env.stub("claude", "trap '' HUP\nwhile :; do sleep 1; done");
+    let stub = std::cell::RefCell::new(Process::new(env.stubs.join("claude")).spawn().unwrap());
+    assert!(stub.borrow_mut().try_wait().unwrap().is_none());
+    drop(env);
+    wait_until("the stub to go", || stub.borrow_mut().try_wait().unwrap().is_some());
+}
+
 impl Drop for Env {
+    /// Runs when the test fails too.
     fn drop(&mut self) {
         // This test's session host, and nothing else.
         if let Some(pid) =
             std::fs::read_to_string(self.host.join("host.pid")).ok().and_then(|pid| pid.trim().parse::<i32>().ok())
         {
             let _ = Process::new("kill").arg(pid.to_string()).status();
+        }
+        // Its stub agents: what runs a file of this test's own stubs folder. One whose host was
+        // killed has no other end.
+        #[cfg(unix)]
+        {
+            let stubs = format!("{}/", self.stubs.display()).replace('.', "[.]");
+            let _ = Process::new("pkill").args(["-KILL", "-f", &stubs]).status();
         }
     }
 }

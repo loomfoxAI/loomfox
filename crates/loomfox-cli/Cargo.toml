@@ -29,6 +29,7 @@ serde_json = "1"
 toml = "0.8"
 
 [dev-dependencies]
+loomfox-testenv.workspace = true
 assert_cmd = "2"
 tempfile = "3"
 

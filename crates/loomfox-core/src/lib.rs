@@ -833,3 +833,17 @@ mod tests {
         assert_eq!(initials(""), "");
     }
 }
+
+#[cfg(test)]
+mod testenv {
+    #[test]
+    fn tests_never_use_your_home_folder() {
+        loomfox_testenv::assert_temporary([
+            crate::platform::home().map(std::path::PathBuf::from),
+            crate::platform::state_dir(),
+            crate::Loomfox::default_root(),
+            crate::skills::home(),
+            crate::git::state_file("launch-dirs.json"),
+        ]);
+    }
+}

@@ -608,3 +608,9 @@ fn stopping_during_a_pairing_pairs_nothing() {
         assert!(store.list().unwrap().is_empty(), "{point}: nothing paired");
     }
 }
+
+#[test]
+fn tests_never_use_your_home_folder() {
+    state();
+    loomfox_testenv::assert_temporary([loomfox_host::dir(), loomfox_host::shims::dir()]);
+}

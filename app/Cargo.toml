@@ -62,6 +62,7 @@ screenshot = ["gpui/test-support", "gpui_platform/test-support"]
 hot-reload = ["gpui/hot-reload", "dep:log"]
 
 [dev-dependencies]
+loomfox-testenv.workspace = true
 tempfile = "3"
 # TestAppContext, to click a button and read the clipboard.
 gpui = { workspace = true, features = ["test-support"] }
