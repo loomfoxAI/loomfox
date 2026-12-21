@@ -26,7 +26,7 @@ use windows_sys::Win32::Security::{
     TOKEN_QUERY, TOKEN_USER, TokenIntegrityLevel, TokenIsAppContainer, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
 };
 use windows_sys::Win32::System::Threading::{
     CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS, GetCurrentProcess, OpenProcess, OpenProcessToken,
@@ -89,6 +89,18 @@ pub fn replace(from: &Path, to: &Path) -> io::Result<()> {
         return Ok(());
     }
     fs::rename(from, to)
+}
+
+/// What tells one file from another: its volume and its 128-bit file id.
+pub fn identity(file: &File) -> io::Result<(u64, [u8; 16])> {
+    // SAFETY: a plain struct of numbers, for which all zeroes is a value.
+    let mut id: FILE_ID_INFO = unsafe { std::mem::zeroed() };
+    // SAFETY: the handle is open for the call, and `id` is sized for the class asked.
+    let ok = unsafe { GetFileInformationByHandleEx(file.as_raw_handle(), FileIdInfo, (&mut id as *mut FILE_ID_INFO).cast(), size_of::<FILE_ID_INFO>() as u32) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((id.VolumeSerialNumber, id.FileId.Identifier))
 }
 
 pub fn owned(file: &File) -> io::Result<bool> {

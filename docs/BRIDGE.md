@@ -133,7 +133,7 @@ Loomfox's private state folder:
 |---|---|---|
 | `mac_key` | `~/.ssh/id_ed25519` | this computer's Noise private key (Curve25519), hex |
 | `authorized_phones` | `~/.ssh/authorized_keys` | one line per paired phone: its public key, when it was paired, its name |
-| `phones.lock` | | held while the two files change, so two changes never lose one another |
+| `phones.lock` | | held while the two files change, so two changes never lose one another. A lock counts only while the file at this path is the one locked |
 | `reset_pending` | | there while Remove all phones is under way. If that fails, it stays, and while it is there pairing is off |
 | `seen.json` | | when each phone last connected, and over what. Only shown, never trusted, so a routine connection doesn't rewrite the list |
 
@@ -216,7 +216,13 @@ Smaller limits, also left as they are:
 - **A folder others could write to has a gap during Remove all phones.** The folder is made
   private just before `reset_pending` is put back. Another user who puts your old files back and
   deletes the mark at that moment is only caught by the second round of deletes. If Loomfox stops
-  right there, the old files are trusted.
+  right there, the old files are trusted. That user can also delete `phones.lock`, so a second
+  Loomfox gets a lock of its own. Remove all phones checks for that once the folder is private,
+  and waits for the other to finish before the second round of deletes. If it can't get the lock
+  in time it fails, and pairing stays off.
+- **A `bridge/` you can't even open (0400) becomes trusted before it is emptied.** Pairing is off
+  there until Remove all phones gives you back access. If that then fails or stops partway, the
+  phones paired before may be let in.
 - **Some leftovers make Remove all phones fail every time.** Examples are a folder where one of
   the bridge's files should be, a `phones.lock` that is a link or that another user holds locked,
   or a `bridge/` whose permissions you can't change back. Pairing stays off if `reset_pending`
