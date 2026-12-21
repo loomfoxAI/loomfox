@@ -1,0 +1,6 @@
+[toolchain]
+# GPUI 0.3 needs Rust 1.100.
+channel = "1.100.0"
+profile = "minimal"
+components = ["clippy", "rustfmt"]
+targets = ["aarch64-apple-ios", "aarch64-apple-ios-sim"]
