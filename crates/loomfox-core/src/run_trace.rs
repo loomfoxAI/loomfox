@@ -437,6 +437,10 @@ pub fn prompts(session_text: &str) -> Vec<(Prompt, Option<u64>)> {
 /// What Claude Code writes as the result of a tool call you said no to.
 const DENIED: &str = "The user doesn't want to proceed with this tool use";
 
+/// What Claude Code writes in the transcript when its turn is cut short with Esc (also "… for
+/// tool use]").
+const CUT_SHORT: &str = "[Request interrupted by user";
+
 /// Tools that only read, folded together.
 const READS: [&str; 4] = ["Read", "Grep", "Glob", "LS"];
 /// Tools that change files, folded together.
@@ -506,6 +510,12 @@ pub fn read_until(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool, end
             Some("user") => {
                 let parts = content.as_array().cloned().unwrap_or_default();
                 let results: Vec<&Value> = parts.iter().filter(|part| part.get("type").and_then(Value::as_str) == Some("tool_result")).collect();
+                // Esc, or a new message sent over its turn: that turn is over. A note of Claude
+                // Code's own, never an input or a turn: what you send next begins one.
+                if results.is_empty() && result_text(content).trim_start().starts_with(CUT_SHORT) {
+                    (waiting_on_agent, answered) = (false, true);
+                    continue;
+                }
                 // A meta line (a hook's note, a command's caveat) is not an input to answer.
                 let meta = value.get("isMeta").and_then(Value::as_bool) == Some(true);
                 if results.is_empty() && !meta {
@@ -1410,6 +1420,29 @@ fn prompt_words(detail: &str) -> (String, String) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A turn cut short (Esc, or your next message over it): Claude Code's note of it begins no
+    /// turn and leaves nothing thinking, and your next message begins its own, whether or not the
+    /// first had got anywhere. Its steps are never listed under the second.
+    #[test]
+    fn a_message_over_a_turn_begins_its_own() {
+        let ts = |secs: u32| format!("2026-12-08T10:00:{secs:02}.000Z");
+        let cut = |secs: u32| json!({"type": "user", "timestamp": ts(secs), "message": {"content": [{"type": "text", "text": "[Request interrupted by user for tool use]"}]}});
+        let call = |secs: u32, id: &str, command: &str| json!({"type": "assistant", "timestamp": ts(secs), "message": {"content": [{"type": "tool_use", "id": id, "name": "Bash", "input": {"command": command}}]}});
+        let ask = |secs: u32, text: &str| json!({"type": "user", "timestamp": ts(secs), "message": {"content": text}});
+        let text = |lines: &[Value]| lines.iter().map(|line| format!("{line}\n")).collect::<String>();
+        let first = [ask(1, "List the folder"), call(2, "t1", "ls"), cut(10)];
+        let stopped = read(&text(&first), &[], true);
+        assert_eq!(stopped.turns.len(), 1);
+        assert!(!matches!(stopped.items.last(), Some(Item::Thinking { .. })), "{:?}", stopped.items);
+        let both = read(&text(&[&first[..], &[ask(11, "Read the notes"), call(12, "t2", "cat notes.md")]].concat()), &[], true);
+        assert_eq!(both.turns, [1, 11].map(|secs| crate::time::parse_rfc3339(&ts(secs)).unwrap()));
+        let second: Vec<&str> = both.turn_items(1).filter_map(|(_, item, _)| if let Item::Call { target, .. } = item { Some(target.as_str()) } else { None }).collect();
+        assert_eq!(second, ["cat notes.md"]);
+        // Cut short before it did anything.
+        let early = read(&text(&[ask(1, "List the folder"), cut(2), ask(3, "Read the notes")]), &[], true);
+        assert_eq!(early.turns.len(), 2);
+    }
 
     /// Only the agent's final message of the turn that replied: never a prompt, a tool's input
     /// or result, its thinking, text before its last call, or a subagent's records (any of which

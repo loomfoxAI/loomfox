@@ -3344,7 +3344,11 @@ impl Shell {
                 let run = item.session.as_ref().and_then(|id| company.home.runs.iter().find(|run| run.session.id == *id));
                 let state = chat::waking(item.talking, item.since, run.and_then(|run| run.detail.as_deref()), now);
                 let words = chat::waking_words(&state, &place);
-                // Its agent waits on a command request: it says so, with the request a click away.
+                // Its run's trace, once its agent has done something it records.
+                let dispatch = company.home.dispatches.iter().find(|run| run.n == item.n);
+                let trace = dispatch.map(crate::shell::organisms::run_trace::trace_of).unwrap_or_default();
+                // Its agent waits on a command request: it says so, with the request a click away,
+                // under the steps that led to it.
                 if let Some(run) = run.filter(|run| crate::shell::pages::task_page::waits_on_command(company, run))
                     && let Some(asked) = loomfox_core::approval::command::waiting_for(&company.home.approvals, &item.worker, &run.file, now)
                 {
@@ -3352,29 +3356,30 @@ impl Shell {
                     let command = asked.access.as_ref().map(|ask| loomfox_core::approval::command::first_line(&ask.target)).unwrap_or_default();
                     let open = crate::shell::pages::approval_detail::link_text("ch-held-open", t!("dm.held_open"))
                         .on_click(cx.listener(move |this, _, _, cx| this.go(crate::shell::templates::companies::Page::Approval(n), cx)));
-                    let line = div()
+                    let held = div()
                         .flex()
                         .flex_wrap()
                         .items_center()
                         .gap(px(10.0))
                         .text_sm()
                         .child(div().text_color(theme.muted_foreground).child(t!("dm.held_cmd", command = command).into_owned()))
-                        .child(probed(format!("{key}-held"), open))
-                        .into_any_element();
+                        .child(probed(format!("{key}-held"), open));
+                    let steps = dispatch.and_then(|dispatch| self.trace_view(company, dispatch, &crate::shell::organisms::run_trace::before_asked(trace), &key, theme, cx));
+                    let line = div().flex().flex_col().gap(px(6.0)).children(steps).child(held).into_any_element();
                     return probed(key, chat::bot_row(face, name, line, theme));
                 }
-                // Its run's trace, once its agent has done something it records: the trace and
-                // "Working for 3m · step 3 of 4" with Stop, in place of the one live line.
-                let dispatch = company.home.dispatches.iter().find(|run| run.n == item.n);
-                let trace = dispatch.map(crate::shell::organisms::run_trace::trace_of).unwrap_or_default();
+                // The trace and "Working for 3m · step 3 of 4" with Stop, or what its agent asks
+                // you, in place of the one live line.
+                let question = dispatch.and_then(|dispatch| self.question_card(company, dispatch, &trace, &format!("{key}-ask"), theme, cx));
                 // Its turn over: never "Thinking" or "Working" again, trace or not.
                 let worked = dispatch.is_some_and(|run| matches!(crate::shell::organisms::run_trace::turn_of(run), crate::data::Turn::Worked { .. }));
-                if let Some(dispatch) = dispatch.filter(|_| !trace.is_empty() || worked) {
+                if let Some(dispatch) = dispatch.filter(|_| !trace.is_empty() || worked || question.is_some()) {
                     let pill = self.context_pill(&trace, &key, theme);
                     let line = div()
                         .flex()
                         .flex_col()
                         .children(self.trace_view(company, dispatch, &trace, &key, theme, cx))
+                        .children(question)
                         .children(self.turn_card(&trace, dispatch, &key, theme, cx));
                     return probed(key, chat::bot_row_with(face, name, pill, line, theme));
                 }
@@ -5487,6 +5492,42 @@ mod tests {
             cx.run_until_parked();
             assert_eq!(posts(&company), ["First", "Queued in Opensource"]);
             assert!(posts(&other).is_empty(), "nothing went to the company shown");
+        }
+
+        /// What a woken bot's agent asks with no request to answer shows in the channel, never only
+        /// a line that says it works.
+        #[gpui::test]
+        fn a_woken_bots_question_shows_in_the_channel(cx: &mut TestAppContext) {
+            let (_dir, root, company) = root();
+            let (shell, cx) = open(cx, &root);
+            shell.update_in(cx, |shell, _, cx| {
+                let now = loomfox_core::time::now_secs();
+                shell.ch.reading = vec![Reading {
+                    channel: "general".into(),
+                    thread: "t".into(),
+                    post: "t".into(),
+                    worker: "reed".into(),
+                    n: 7,
+                    since: now - 38,
+                    talking: true,
+                    session: None,
+                    given: None,
+                }];
+                let view = shell.companies.iter_mut().find(|each| each.path == company).unwrap();
+                view.home.dispatches = vec![crate::data::DispatchView {
+                    n: 7,
+                    worker: Some("reed".into()),
+                    channel: Some("general".into()),
+                    live: true,
+                    session: Some(Default::default()),
+                    state: Some(loomfox_core::task_state::TaskState::NeedsYou { question: "Allow Bash: date -u?".into(), since: now }),
+                    ..Default::default()
+                }];
+                cx.notify();
+            });
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("ch-waking-main-reed-ask-confirm").is_some());
         }
 
         /// Reed asks in #general to run `target`: the card his agent's hook files there.

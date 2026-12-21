@@ -1,16 +1,19 @@
 //! A direct message conversation, as the AI Elements board draws it: your messages as bubbles at
 //! the end of the column with "Answered in 12s" under them, each answer as a Message (portrait,
 //! name, role, when) with Copy, Good, Bad and Retry under it (always on the newest answer, on
-//! hover elsewhere). A DM call keeps no transcript Loomfox reads, so an answer has no trace rows.
+//! hover elsewhere). While a bot works, its row shows its steps as they come and what it asks
+//! you, as a channel's does; the answer keeps them folded to one line above it. The lead's
+//! drafting is a call with no session: it has no steps.
 
 use gpui::{AnyElement, App, Context, SharedString, div, prelude::*, px};
 
 use loomfox_core::activity::{self, verb};
+use loomfox_core::run_trace::{Item, State, Trace};
 use loomfox_core::workflow_chat::Turn;
 
 use super::model::{self, Action};
 use super::trace as ai;
-use crate::data::FoxView;
+use crate::data::{CompanyView, DispatchView, FoxView};
 use crate::shell::Shell;
 use crate::shell::atoms::arrive::{self, Arrivals, Entry};
 use crate::shell::molecules::foxes::LinkLook;
@@ -27,6 +30,20 @@ pub(in crate::shell) fn dm_events(company: &std::path::Path, fox: &str) -> Vec<a
         .collect();
     events.reverse();
     events
+}
+
+/// The turn of `trace` a DM's answer on its way is worked out in, asked for at `asked`: the last
+/// one, once it began after that. Its session may have answered you before, and those steps are
+/// over their own answers. With your message still `waiting` for the turn before it to end, that
+/// turn.
+fn current_turn(trace: &Trace, asked: Option<u64>, waiting: bool) -> Option<usize> {
+    let last = trace.turns.len().checked_sub(1)?;
+    (waiting || asked.is_none_or(|asked| trace.turns[last] >= asked)).then_some(last)
+}
+
+/// Whether `item` is something its agent did, not only that it thinks now.
+fn is_step(item: &Item) -> bool {
+    !matches!(item, Item::Thinking { state: State::Running, .. })
 }
 
 /// The key of the row that stands for a DM's answer on its way (see [`Shell::dm_busy_row`]).
@@ -49,9 +66,11 @@ impl Shell {
 
     /// The answer on its way, shaped as the answer will be (the bot's face and name over its
     /// words) so the answer takes its place without a jump: "Thinking · 12s" ("Drafting" for
-    /// the lead) with its live line. While its run waits for your OK to work in its DM folder,
-    /// it says so instead, with the request in Needs you a click away. A bot's answer (not the
-    /// lead's draft, a call with no session) has Stop, and Esc beside it.
+    /// the lead) with its live line until its first step, then this turn's steps as they come
+    /// over "Working for 38s", or over what its agent asks you (a command with Allow once).
+    /// While its run waits for your OK to work in its DM folder, it says so instead, with the
+    /// request in Needs you a click away. A bot's answer (not the lead's draft, a call with no
+    /// session) has Stop, and Esc beside it.
     pub(in crate::shell) fn dm_busy_row(&self, bot: &FoxView, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let dm = &self.direct;
         let held = self
@@ -61,18 +80,7 @@ impl Shell {
             return self.dm_held_row(bot, n, t!("dm.held", who = bot.name.clone()).into_owned(), theme, cx);
         }
         let now = loomfox_core::time::now_secs();
-        // Its agent waits on a command request: it says so, never "Thinking".
-        let asked = self.current_company().and_then(|company| {
-            let open = loomfox_core::Company::open(&company.path)?;
-            let live = loomfox_core::workflow_chat::dm_runs(&open, &dm.fox).into_iter().rev().find(|run| run.ended.is_none())?;
-            loomfox_core::approval::command::waiting_for(&company.home.approvals, &dm.fox, &live.session_file, now).map(|item| (item.n, item.access.as_ref().map(|ask| loomfox_core::approval::command::first_line(&ask.target)).unwrap_or_default()))
-        });
         let waits = dm.waits_words(&bot.name);
-        if let Some((n, command)) = asked {
-            let words = t!("dm.held_cmd", command = command).into_owned();
-            let words = waits.map_or(words.clone(), |waits| format!("{words}. {waits}"));
-            return self.dm_held_row(bot, n, words, theme, cx);
-        }
         let secs = now.saturating_sub(dm.busy_since.unwrap_or(now));
         let verb = if self.direct_drafting() { "dm.drafting" } else { "dm.thinking" };
         let words = t!(verb, time = crate::shell::molecules::chat::short_elapsed(secs)).into_owned();
@@ -90,19 +98,63 @@ impl Shell {
                 })),
             ))
         });
-        let line = div()
-            .min_h(px(22.75))
-            .flex()
-            .items_center()
-            .gap(px(10.0))
-            .text_size(px(14.0))
-            .font_features(crate::tokens::fonts::numeric())
-            .child(crate::shell::molecules::chat::live_line(&format!("dm-busy-{}", bot.id), words, theme, cx))
-            .children(stop)
-            .into_any_element();
+        let live = self.current_company().filter(|_| !self.direct_drafting()).and_then(|company| Some((company, self.dm_live_run(company)?)));
+        let mut body: Vec<AnyElement> = Vec::new();
+        let mut asks = false;
+        let mut working = None;
+        if let Some((company, run)) = live {
+            let trace = crate::shell::organisms::run_trace::trace_of(run);
+            let request = self.asked_command(company, run, now);
+            let trace = if request.is_some() { crate::shell::organisms::run_trace::before_asked(trace) } else { trace };
+            let turn = current_turn(&trace, dm.busy_since, waits.is_some());
+            let key = format!("dm-run-{}-{}", run.n, turn.unwrap_or_default());
+            if turn.is_some_and(|turn| trace.turn_items(turn).any(|(_, item, _)| is_step(item))) {
+                body.extend(self.trace_view_of(company, run, &trace, turn, None, &key, theme, cx));
+                working = match crate::shell::organisms::run_trace::turn_of(run) {
+                    crate::data::Turn::Working { since } => Some((trace.clone(), turn.map_or(since, |turn| trace.turns[turn]), key.clone())),
+                    _ => None,
+                };
+            }
+            // What its agent asks you, answered right here when it is a command request.
+            let ask = match request {
+                Some(item) => Some(probed("dm-asks", self.approval_card(company, item, now, theme, cx))),
+                None => self.question_card(company, run, &trace, &format!("{key}-ask"), theme, cx).map(|card| probed("dm-asks", card)),
+            };
+            asks = ask.is_some();
+            body.extend(ask);
+        }
+        let line = match working.filter(|_| !asks) {
+            Some((trace, since, key)) => self.working_line(&trace, since, stop.map(IntoElement::into_any_element), &key, theme, cx),
+            None => div()
+                .min_h(px(22.75))
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .text_size(px(14.0))
+                .font_features(crate::tokens::fonts::numeric())
+                // It waits on you, not the other way round: Stop alone.
+                .children((!asks).then(|| crate::shell::molecules::chat::live_line(&format!("dm-busy-{}", bot.id), words, theme, cx)))
+                .children(stop)
+                .into_any_element(),
+        };
+        body.push(line);
         // Your last message isn't with the bot yet: why, so it never looks lost.
         let waits = waits.map(|words| probed("dm-waits", div().text_size(px(13.0)).text_color(theme.muted_foreground).child(words)));
-        probed("dm-busy", self.bot_message("dm-busy-row", head, std::iter::once(line).chain(waits).collect()))
+        body.extend(waits);
+        probed("dm-busy", self.bot_message("dm-busy-row", head, body))
+    }
+
+    /// The run that answers the shown conversation now: its bot's latest live one.
+    fn dm_live_run<'a>(&self, company: &'a CompanyView) -> Option<&'a DispatchView> {
+        company.home.dispatches.iter().filter(|run| run.direct() && run.live && run.worker.as_deref() == Some(self.direct.fox.as_str())).max_by_key(|run| run.n)
+    }
+
+    /// The runs that answered in the shown conversation, by number, each with its trace.
+    pub(in crate::shell) fn dm_answer_runs(&self) -> std::collections::HashMap<u32, (DispatchView, Trace)> {
+        let answered: std::collections::HashSet<u32> = self.direct.turns.iter().filter(|turn| !turn.yours()).filter_map(|turn| turn.run).collect();
+        let Some(company) = self.current_company().filter(|_| !answered.is_empty()) else { return Default::default() };
+        let runs = company.home.dispatches.iter().filter(|run| run.direct() && answered.contains(&run.n));
+        runs.map(|run| (run.n, (run.clone(), crate::shell::organisms::run_trace::trace_of(run)))).filter(|(_, (_, trace))| !trace.is_empty()).collect()
     }
 
     /// For screenshots: the open DM's answer on its way, for 12s (nothing runs).
@@ -156,8 +208,10 @@ impl Shell {
         probed("dm-busy", self.bot_message("dm-busy-row", head, vec![line]))
     }
 
-    /// Turn `ix` of the conversation with `bot`: your bubble, or the bot's Message.
-    pub(in crate::shell) fn dm_turn(&self, bot: &FoxView, ix: usize, extra: Vec<AnyElement>, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    /// Turn `ix` of the conversation with `bot`: your bubble, or the bot's Message, under the
+    /// folded steps of the turn of `run` it came in.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::shell) fn dm_turn(&self, bot: &FoxView, ix: usize, run: Option<&(DispatchView, Trace)>, extra: Vec<AnyElement>, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let dm = &self.direct;
         let turn = &dm.turns[ix];
         let now = loomfox_core::time::now_secs();
@@ -200,7 +254,11 @@ impl Shell {
         let role = bot.role.as_deref().map(crate::shell::organisms::workflow_chat::role_label);
         let head = ai::message_head_by(face, name, role, wrote, at(turn).map(|when| clock(when, now)));
         let latest = !dm.turns[ix + 1..].iter().any(|later| !later.yours()) && dm.busy.is_none();
-        let mut body = vec![ai::answer(div().flex().flex_col().gap_2().child(text).children(files).into_any_element())];
+        let mut body: Vec<AnyElement> = match (run, self.current_company()) {
+            (Some((run, trace)), Some(company)) => self.answer_trace(company, run, trace, at(turn), false, None, &format!("dm-trace-{ix}"), theme, cx),
+            _ => Vec::new(),
+        };
+        body.push(ai::answer(div().flex().flex_col().gap_2().child(text).children(files).into_any_element()));
         body.extend(extra);
         body.push(self.dm_actions(bot, ix, &key, latest, theme, cx));
         // Shrinkable, so the answer wraps inside the column instead of running under the draft.

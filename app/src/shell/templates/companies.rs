@@ -1382,6 +1382,15 @@ impl Shell {
                     // Stay in Companies: the task's page shows the question; the live session is in Code.
                     match run.task_key.clone() {
                         Some(key) => self.open_task_page(&run.project, &key, window, cx),
+                        // A chat's run in no project: its chat shows what it asks.
+                        None if run.project.is_empty() => {
+                            let channel = self.current_company().and_then(|company| company.home.dispatch_of(&run.file)?.channel.clone());
+                            match (channel, run.fox.clone()) {
+                                (Some(channel), _) => self.open_channel(&channel, cx),
+                                (None, Some(fox)) => self.open_direct(fox, cx),
+                                (None, None) => {},
+                            }
+                        },
                         None => self.open_project_page(&run.project.clone(), cx),
                     }
                 }

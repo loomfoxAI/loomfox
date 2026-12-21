@@ -288,6 +288,21 @@ impl SessionView {
     }
 }
 
+impl HomeView {
+    /// The dispatch run whose session is `file`.
+    pub fn dispatch_of(&self, file: &std::path::Path) -> Option<&DispatchView> {
+        self.dispatches.iter().find(|run| run.session.as_ref().is_some_and(|session| session.file == file))
+    }
+}
+
+impl DispatchView {
+    /// Whether it answers your direct messages to its bot ([`loomfox_core::workflow_chat::is_dm_run`]):
+    /// of the runs listed, the only ones with no task, channel or project.
+    pub fn direct(&self) -> bool {
+        self.task.is_none() && self.channel.is_none() && self.project.is_empty()
+    }
+}
+
 impl RunView {
     /// An agent's program is on it: counted in "N running".
     pub fn running(&self, now: u64) -> bool {
@@ -1225,8 +1240,13 @@ fn home(
         }
     }
     let latest: HashMap<(String, String), &usage::Session> = latest.into_iter().map(|(key, (session, _))| (key, session)).collect();
+    // Your direct messages' runs: of no task and no project, but they run, are stopped and ask
+    // you things as any other does.
+    let mut direct = usage::direct_sessions(company);
+    direct.iter_mut().for_each(note_turn);
     let runs = sessions
         .iter()
+        .chain(&direct)
         .filter_map(|session| {
             if !task_state::linked(session) {
                 return None;
@@ -1313,9 +1333,9 @@ fn home(
     let channel_runs = channel_runs(company, dispatched, &sessions);
     let dispatches = dispatched
         .iter()
-        .filter(|run| run.channel.is_some() || run.by.as_deref().is_some_and(|by| by != loomfox_core::fox::GOD))
+        .filter(|run| run.channel.is_some() || run.by.as_deref().is_some_and(|by| by != loomfox_core::fox::GOD) || loomfox_core::workflow_chat::is_dm_run(company, run))
         .map(|run| {
-            let session = sessions.iter().find(|session| session.file == run.session_file).cloned();
+            let session = sessions.iter().chain(&direct).find(|session| session.file == run.session_file).cloned();
             let ended = run.ended.as_deref().and_then(loomfox_core::time::parse_rfc3339);
             let live = ended.is_none() && session.as_ref().is_some_and(|session| !session.exited) && !matches!(liveness(&run.session_file), Liveness::Gone | Liveness::Unreachable);
             let facts = session.as_ref().map(facts);

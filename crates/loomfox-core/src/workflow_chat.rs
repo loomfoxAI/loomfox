@@ -630,6 +630,12 @@ pub fn is_dm_run(company: &Path, run: &crate::dispatch::Run) -> bool {
     run.task.is_none() && run.channel.is_none() && run.project.is_empty() && run.session_file.parent().is_some_and(|parent| parent == sessions || real(parent) == real(&sessions))
 }
 
+/// Whether `run` answers in a chat: a channel's thread, or your direct messages. What it has to
+/// ask you, it asks there.
+pub fn is_chat_run(company: &Path, run: &crate::dispatch::Run) -> bool {
+    run.worker.is_some() && run.task.is_none() && (run.channel.is_some() || is_dm_run(company, run))
+}
+
 /// The runs for your direct messages to `fox`, oldest first ([`is_dm_run`]).
 pub fn dm_runs(company: &crate::Company, fox: &str) -> Vec<crate::dispatch::Run> {
     crate::dispatch::list(company).into_iter().filter(|run| run.worker.as_deref() == Some(fox) && is_dm_run(&company.path, run)).collect()

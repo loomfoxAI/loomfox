@@ -1225,6 +1225,8 @@ impl Shell {
         let dm = &self.direct;
         let last = dm.turns.len().saturating_sub(1);
         let (arrivals, keys) = self.dm_arrivals(narrow, cx);
+        // The runs that answered here with their steps, each read once however many it answered.
+        let runs = self.dm_answer_runs();
         let mut rows: Vec<AnyElement> = dm
             .turns
             .iter()
@@ -1258,7 +1260,7 @@ impl Shell {
                             .into_any_element(),
                     );
                 }
-                arrivals.row(&keys[ix], self.dm_turn(lead, ix, extra, theme, cx))
+                arrivals.row(&keys[ix], self.dm_turn(lead, ix, turn.run.and_then(|n| runs.get(&n)), extra, theme, cx))
             })
             .collect();
         // Loomfox's budget warning, among the turns at the time the bot passed its alert.
@@ -1286,7 +1288,7 @@ impl Shell {
         };
         let status = match (&dm.busy, &dm.error) {
             // The answer on its way shows in the conversation, as its last row.
-            (Some(_), _) => None,
+            (Some(_), _) if self.co.error.is_none() || narrow => None,
             (None, Some(error)) => Some(probed(
                 "dm-error",
                 div()
@@ -1307,6 +1309,10 @@ impl Shell {
                 Ok(id) => probed("dm-tasked", div().text_sm().text_color(theme.muted_foreground).child(t!("dm.made_task", id = id).into_owned())),
                 Err(why) => probed("dm-task-error", div().text_sm().text_color(theme.destructive).child(why)),
             }),
+            // Why Allow on a request here did nothing (beside a channel, its page shows this).
+            _ if !narrow && self.co.error.is_some() => {
+                self.co.error.clone().map(|why| probed("dm-refused", div().text_sm().text_color(brand::fox_orange()).child(why)))
+            },
             // Why a `/name` wasn't run (beside a channel, its page shows this).
             _ if !narrow => self.ch.notice.clone().map(|notice| probed("dm-notice", div().text_sm().text_color(brand::fox_orange()).child(notice))),
             _ => None,
@@ -2441,6 +2447,204 @@ mod tests {
             assert_eq!(shell.read_with(cx, |shell, cx| shell.direct.input.text.read(cx).text().to_string()), "Make the tasks and start them");
             assert!(shell.read_with(cx, |shell, _| shell.direct.input.files.is_empty()), "a turn from disk attaches no files");
             assert_eq!(shell.read_with(cx, |shell, _| shell.direct.error.clone()).as_deref(), Some("Attach the files again to resend"));
+        }
+
+        /// A run of Reed's for your messages in the DM: its session file and transcript, as its
+        /// hooks and its agent write them, seconds ago.
+        struct Steps {
+            company: std::path::PathBuf,
+            session: std::path::PathBuf,
+            transcript: std::path::PathBuf,
+            n: u32,
+        }
+
+        fn stamp(ago: u64) -> String {
+            loomfox_core::time::rfc3339(std::time::UNIX_EPOCH + std::time::Duration::from_secs(loomfox_core::time::now_secs() - ago))
+        }
+
+        impl Steps {
+            fn start(dir: &std::path::Path, company: &std::path::Path, ago: u64) -> Self {
+                let folder = workflow_chat::folder(company, "reed");
+                std::fs::create_dir_all(folder.sessions_dir()).unwrap();
+                let session = folder.sessions_dir().join("2026-12-21-100000-aaa111.jsonl");
+                let run = loomfox_core::dispatch::start(company, loomfox_core::dispatch::NewRun {
+                    project: &folder,
+                    task: None,
+                    worker: Some("reed".into()),
+                    by: Some("GOD".into()),
+                    goal: None,
+                    channel: None,
+                    agent: "claude".into(),
+                    session_id: "2026-12-21-100000-aaa111".into(),
+                    session_file: session.clone(),
+                })
+                .unwrap();
+                let steps = Self { company: company.to_path_buf(), session, transcript: dir.join("transcript.jsonl"), n: run.n };
+                steps.add(&steps.session, serde_json::json!({"ts": stamp(ago), "event": "start", "agent": "claude", "fox": "reed"}));
+                steps.add(&steps.session, serde_json::json!({"ts": stamp(ago), "event": "transcript", "path": steps.transcript}));
+                steps
+            }
+
+            fn add(&self, file: &std::path::Path, line: serde_json::Value) {
+                use std::io::Write;
+                let mut file = std::fs::OpenOptions::new().create(true).append(true).open(file).unwrap();
+                writeln!(file, "{line}").unwrap();
+            }
+
+            fn status(&self, ago: u64, status: &str, detail: &str) {
+                self.add(&self.session, serde_json::json!({"ts": stamp(ago), "event": "status", "status": status, "detail": detail}));
+            }
+
+            fn prompt(&self, ago: u64, text: &str) {
+                self.status(ago, "working", "UserPromptSubmit");
+                self.add(&self.transcript, serde_json::json!({"type": "user", "timestamp": stamp(ago), "message": {"content": text}}));
+            }
+
+            fn call(&self, ago: u64, id: &str, command: &str) {
+                self.status(ago, "working", "PreToolUse");
+                self.add(&self.transcript, serde_json::json!({"type": "assistant", "timestamp": stamp(ago), "message": {"content": [{"type": "tool_use", "id": id, "name": "Bash", "input": {"command": command}}]}}));
+            }
+
+            fn result(&self, ago: u64, id: &str) {
+                self.add(&self.transcript, serde_json::json!({"type": "user", "timestamp": stamp(ago), "message": {"content": [{"type": "tool_result", "tool_use_id": id, "content": "done"}]}}));
+            }
+
+            fn say(&self, ago: u64, by: &str, text: &str) {
+                let run = (by != "GOD").then_some(self.n);
+                let turn = Turn { ts: stamp(ago), by: by.into(), text: text.into(), run, ..Turn::default() };
+                self.add(&workflow_chat::dir(&self.company, "reed").join("messages.jsonl"), serde_json::to_value(turn).unwrap());
+            }
+        }
+
+        fn redraw(shell: &gpui::Entity<Shell>, cx: &mut gpui::VisualTestContext) {
+            shell.update_in(cx, |shell, _, cx| {
+                shell.reload_now(cx);
+                shell.direct.turns = workflow_chat::turns(&shell.direct.company, "reed");
+                cx.notify();
+            });
+            cx.run_until_parked();
+        }
+
+        /// The report: a bot at work in a DM only ever said "Thinking". Its steps show as they
+        /// come, with Stop, and stay folded above its answer.
+        #[gpui::test]
+        fn a_bot_at_work_in_a_dm_shows_its_steps(cx: &mut TestAppContext) {
+            let (dir, company, shell, cx) = open_dm(cx, "reed");
+            let steps = Steps::start(dir.path(), &company, 30);
+            steps.say(31, "GOD", "What is in the folder?");
+            steps.prompt(30, "What is in the folder?");
+            thinking(&shell, cx, "");
+            redraw(&shell, cx);
+            assert!(cx.debug_bounds("dm-busy").is_some() && cx.debug_bounds("dm-stop").is_some());
+            assert!(cx.debug_bounds("dm-run-1-0-0").is_none(), "nothing done yet: Thinking");
+            steps.call(20, "t1", "ls notes");
+            redraw(&shell, cx);
+            assert!(cx.debug_bounds("dm-run-1-0-0").is_some(), "its first step, while it runs");
+            assert!(cx.debug_bounds("dm-stop").is_some(), "Stop on the working line");
+            steps.result(15, "t1");
+            steps.call(14, "t2", "cat notes/plan.md");
+            redraw(&shell, cx);
+            assert!(cx.debug_bounds("dm-run-1-0-1").is_some(), "the next, as it comes");
+            steps.result(10, "t2");
+            steps.say(5, "reed", "Two notes and a plan.");
+            steps.status(4, "ready", "Stop");
+            shell.update(cx, |shell, _| (shell.direct.busy, shell.direct.busy_since) = (None, None));
+            redraw(&shell, cx);
+            assert!(cx.debug_bounds("dm-busy").is_none());
+            let folded = cx.debug_bounds("dm-trace-1").expect("its steps, folded over the answer");
+            assert!(folded.top() < cx.debug_bounds("dm-turn-1").unwrap().bottom());
+            assert!(cx.debug_bounds("dm-trace-1-0").is_none(), "folded");
+            cx.simulate_click(folded.center(), gpui::Modifiers::default());
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("dm-trace-1-0").is_some() && cx.debug_bounds("dm-trace-1-1").is_some(), "both steps");
+        }
+
+        /// A second message to a session that already answered one shows only its own steps, live
+        /// and once answered.
+        #[gpui::test]
+        fn a_second_message_shows_only_its_own_steps(cx: &mut TestAppContext) {
+            let (dir, company, shell, cx) = open_dm(cx, "reed");
+            let steps = Steps::start(dir.path(), &company, 90);
+            steps.say(91, "GOD", "What is in the folder?");
+            steps.prompt(90, "What is in the folder?");
+            steps.call(85, "t1", "ls notes");
+            steps.result(84, "t1");
+            steps.say(80, "reed", "Two notes.");
+            steps.status(79, "ready", "Stop");
+            steps.say(39, "GOD", "And the plan?");
+            thinking(&shell, cx, "");
+            redraw(&shell, cx);
+            assert!(cx.debug_bounds("dm-run-1-0-0").is_none() && cx.debug_bounds("dm-busy").is_some(), "the first answer's steps are not this one's");
+            steps.prompt(37, "And the plan?");
+            steps.call(30, "t2", "cat notes/plan.md");
+            redraw(&shell, cx);
+            // Items are numbered over the session: this turn's is the second.
+            assert!(cx.debug_bounds("dm-run-1-1-1").is_some() && cx.debug_bounds("dm-run-1-1-0").is_none());
+        }
+
+        /// Reed's agent asks to run a command: what it wants to run shows in the DM with Allow
+        /// once, under the steps that led to it, and Allow there answers it.
+        #[gpui::test]
+        fn a_permission_request_is_asked_and_answered_in_the_dm(cx: &mut TestAppContext) {
+            use loomfox_core::approval::command::{NewCommandAsk, ask_command, waiting_detail};
+            let (dir, company, shell, cx) = open_dm(cx, "reed");
+            loomfox_core::git::use_trust_file_on_this_thread(dir.path().join("state/trusted-repos.toml"));
+            let steps = Steps::start(dir.path(), &company, 30);
+            steps.say(31, "GOD", "Publish it");
+            steps.prompt(30, "Publish it");
+            steps.call(25, "t0", "git log -1");
+            steps.result(24, "t0");
+            steps.call(20, "t1", "git push origin main");
+            steps.status(19, "needs_you", &waiting_detail("git push origin main"));
+            let new = NewCommandAsk {
+                fox: "reed".into(),
+                name: "Reed".into(),
+                agent: "Claude Code".into(),
+                tool: "Bash".into(),
+                input: serde_json::json!({ "command": "git push origin main" }),
+                target: "git push origin main".into(),
+                cwd_usual: true,
+                session: Some(steps.session.to_string_lossy().into_owned()),
+                wait_secs: 600,
+                ..Default::default()
+            };
+            let n = ask_command(&company, &new).unwrap().n;
+            thinking(&shell, cx, "");
+            redraw(&shell, cx);
+            assert!(cx.debug_bounds("dm-asks").is_some() && cx.debug_bounds("ch-approval-command-1").is_some(), "what it wants to run");
+            assert!(cx.debug_bounds("dm-run-1-0-0").is_some(), "under its steps");
+            assert!(cx.debug_bounds("dm-run-1-0-1").is_none(), "what it asks for isn't shown as running");
+            let allow = cx.debug_bounds("ch-approval-approve-1").expect("Allow once");
+            cx.simulate_click(allow.center(), gpui::Modifiers::default());
+            cx.run_until_parked();
+            assert_eq!(loomfox_core::approval::get(&company, &n.to_string()).unwrap().status, loomfox_core::approval::Status::Approved);
+            assert!(cx.debug_bounds("dm-asks").is_none(), "asked no more");
+        }
+
+        /// A question Loomfox has no request for (its agent asks in its own terminal) shows in the
+        /// DM and in Needs you, whose Answer opens the DM; never a button that leads nowhere.
+        #[gpui::test]
+        fn a_question_with_no_request_still_shows_in_the_dm(cx: &mut TestAppContext) {
+            let (dir, company, shell, cx) = open_dm(cx, "reed");
+            let steps = Steps::start(dir.path(), &company, 30);
+            steps.say(31, "GOD", "Tidy up");
+            steps.prompt(30, "Tidy up");
+            steps.status(20, "needs_you", "Claude needs your permission to use Bash");
+            thinking(&shell, cx, "");
+            redraw(&shell, cx);
+            assert!(cx.debug_bounds("dm-asks").is_some());
+            assert!(cx.debug_bounds("dm-run-1-0-ask-answer").is_none(), "no way to open its terminal from here");
+            assert!(cx.debug_bounds("dm-stop").is_some());
+            shell.update_in(cx, |shell, window, cx| {
+                let company = shell.current_company().unwrap();
+                let run = crate::shell::templates::companies::needs(company, loomfox_core::time::now_secs())
+                    .into_iter()
+                    .find_map(|need| if let crate::shell::templates::companies::Need::Question(run) = need { Some(run.clone()) } else { None })
+                    .expect("in Needs you too");
+                shell.go(crate::shell::templates::companies::Page::Inbox, cx);
+                shell.need_action(crate::shell::templates::companies::NeedAction::Answer(run), window, cx);
+                assert_eq!(shell.co.page, crate::shell::templates::companies::Page::Direct("reed".into()));
+            });
         }
 
         /// While a DM's run waits for your OK to work in the bot's DM folder, its line says so

@@ -2348,6 +2348,8 @@ turn.bad: "나쁜 답"
 turn.retry: "다시 시도"
 turn.secs: "%{s}초"
 turn.starting: "시작하는 중 · %{place} 읽는 중"
+turn.asks_hidden: "에이전트가 자체 터미널에서 묻고 있어 여기서는 답할 수 없습니다. 중지를 누르면 이번 차례가 끝납니다."
+turn.asks_you: "확인할 질문이 있습니다"
 turn.thinking: "생각하는 중 · %{time}"
 turn.working_for: "%{time}째 작업 중"
 
