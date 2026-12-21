@@ -431,7 +431,11 @@ fn approval_row(company: &CompanyView, item: &Approval, parts: NeedParts, now: u
     let task_id = task.and_then(|task| task.id.clone().or_else(|| Some(task.key.clone())));
     let wait = asked_at.map(|at| crate::i18n::age(now.saturating_sub(at))).unwrap_or_default();
     let command = access.is_some_and(|ask| ask.kind == loomfox_core::approval::AccessKind::Command);
-    let (primary, secondary) = if command && crate::shell::templates::companies::command_to_read(item) {
+    // Your answer stopped short: its page says how far it got, and has Try again.
+    let unfinished = item.can_retry();
+    let (primary, secondary) = if unfinished {
+        (btn(t!("needs.open"), Act::Do(NeedAction::ReadFirst(item.n))), None)
+    } else if command && crate::shell::templates::companies::command_to_read(item) {
         (btn(t!("needs.read_first"), Act::Do(NeedAction::ReadFirst(item.n))), Some(btn(t!("needs.deny"), Act::Decide(item.n, Status::Declined))))
     } else if command {
         (btn(t!("needs.allow_once"), Act::Decide(item.n, Status::Approved)), Some(btn(t!("needs.deny"), Act::Decide(item.n, Status::Declined))))
@@ -443,12 +447,15 @@ fn approval_row(company: &CompanyView, item: &Approval, parts: NeedParts, now: u
         (btn(parts.action, Act::Decide(item.n, Status::Approved)), Some(btn(t!("needs.decline"), Act::Decide(item.n, Status::Declined))))
     };
     let head = match access {
+        _ if unfinished => t!("needs.head_unfinished", who = who).into_owned(),
         Some(_) if many => t!("needs.head_access_many", who = who).into_owned(),
         Some(_) => t!("needs.head_access", who = who).into_owned(),
         None if item.kind == Kind::Decision && !loomfox_core::decided::starts_task(item) && item.mail.is_none() => t!("needs.head_asks", who = who).into_owned(),
         None => approval_phrase(item, &who),
     };
-    let body = if !item.summary.trim().is_empty() {
+    let body = if let Some(line) = crate::shell::pages::approval_detail::carried_line(item).filter(|_| unfinished) {
+        line
+    } else if !item.summary.trim().is_empty() {
         item.summary.trim().to_string()
     } else if let Some(ask) = access {
         ask.why.clone()
@@ -503,6 +510,7 @@ fn approval_row(company: &CompanyView, item: &Approval, parts: NeedParts, now: u
             None => t!("needs.next_step", who = who).into_owned(),
         },
         (None, Some(name)) if loomfox_core::decided::starts_task(item) => t!("needs.run_idle", who = name).into_owned(),
+        _ if unfinished => t!("needs.unfinished_held").into_owned() + ".",
         _ => held.clone() + ".",
     });
     let behind = match (access, task_id.as_deref()) {

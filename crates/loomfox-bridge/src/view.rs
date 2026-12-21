@@ -56,7 +56,8 @@ pub enum NeedView {
     /// A bot's message to you: a question to answer, or a message to reply to.
     Message { company: String, company_name: String, id: String, from: String, kind: String, subject: String, body: String, task: Option<String>, at: String },
     /// Anything else waiting on you: decided on the Mac. `what` is an approval's kind, or
-    /// `budget` (a bot at its budget's stop, `n` 0) or `memory` (run `n`'s memory clashes).
+    /// `unfinished` (your answer stopped short: tried again on the Mac only), or `budget` (a bot
+    /// at its budget's stop, `n` 0) or `memory` (run `n`'s memory clashes).
     OnMac { company: String, company_name: String, n: u32, what: String, title: String, from: String, asked: String },
 }
 
@@ -244,7 +245,7 @@ fn on_mac(company: &str, company_name: &str, item: &Approval, name_of: &dyn Fn(&
         company: company.to_string(),
         company_name: company_name.to_string(),
         n: item.n,
-        what: item.kind.as_str().to_string(),
+        what: if item.can_retry() { "unfinished".into() } else { item.kind.as_str().to_string() },
         title: item.title.clone(),
         from: name_of(&item.requested_by),
         asked: item.created.clone(),

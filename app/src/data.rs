@@ -805,7 +805,7 @@ pub fn globes(root: Option<&std::path::Path>) -> Vec<GlobeView> {
                 .sum();
             let waiting = companies
                 .iter()
-                .map(|company| approval::list(&company.path).iter().filter(|item| item.waiting(now)).count())
+                .map(|company| approval::list(&company.path).iter().filter(|item| item.needs_you(now)).count())
                 .sum();
             GlobeView {
                 name: globe.name(),

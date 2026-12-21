@@ -136,6 +136,12 @@ impl Approval {
     pub fn can_retry(&self) -> bool {
         self.unfinished() && self.kind != Kind::Access
     }
+
+    /// Whether it is yours to look at now: it waits for your answer, or your answer stopped
+    /// short and is yours to try again.
+    pub fn needs_you(&self, now: u64) -> bool {
+        self.waiting(now) || self.can_retry()
+    }
 }
 
 /// Stops the program at `point`, for the tests that kill it there. Not in a release build.
