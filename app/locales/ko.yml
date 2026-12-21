@@ -2713,6 +2713,7 @@ tasks.panel_waits: "기다리는 작업"
 tasks.panel_sessions: "세션"
 tasks.panel_subtasks: "하위 작업"
 tasks.panel_activity: "활동"
+tasks.preview: "작업"
 tasks.delete: "삭제"
 
 check.open_needs: "확인 필요 열기"

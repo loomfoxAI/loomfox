@@ -385,7 +385,7 @@ impl Shell {
                 row = row.child(probed(
                     format!("{key}-open-{n}"),
                     Button::new(gpui::SharedString::from(format!("{key}-open-{n}")), t!("chat.open").to_string()).variant(ButtonVariant::Ghost).size(ButtonSize::Xs).on_click(cx.listener(
-                        move |this, _, window, cx| this.open_task_by_ref(&project, &id, window, cx),
+                        move |this, _, window, cx| this.chat_task(Some(&project), &id, window, cx),
                     )),
                 ));
                 let (stop, start_button) = row_buttons(item, start, live);

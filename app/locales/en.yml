@@ -2708,6 +2708,7 @@ tasks.panel_waits: "Waits on"
 tasks.panel_sessions: "Sessions"
 tasks.panel_subtasks: "Sub-tasks"
 tasks.panel_activity: "Activity"
+tasks.preview: "Task"
 tasks.delete: "Delete"
 
 check.open_needs: "Open Needs you"
