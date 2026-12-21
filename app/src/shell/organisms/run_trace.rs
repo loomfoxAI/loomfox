@@ -171,6 +171,34 @@ fn short_path(path: &str, worktree: Option<&std::path::Path>) -> String {
         .unwrap_or_else(|| path.to_string())
 }
 
+/// What a call waiting for your OK names, and whether that is outside the project (`worktree`): a
+/// path in it as it is there; anything else whole, never cut to a name that could pass for one
+/// of its own files. Shown with what doesn't print as itself escaped
+/// ([`crate::commands::shown`]).
+fn asked_target(target: &str, worktree: Option<&std::path::Path>) -> (String, bool) {
+    use std::path::{Component, Path, PathBuf};
+    let Some(worktree) = worktree.filter(|_| !target.trim().is_empty()) else { return (target.to_string(), false) };
+    // macOS names one folder both /tmp and /private/tmp.
+    let plain = |path: &Path| path.strip_prefix("/private").map(|rest| Path::new("/").join(rest)).unwrap_or_else(|_| path.to_path_buf());
+    // `..` and `.` taken away by name, as the file system would follow them (`~` is no folder here).
+    let mut full = PathBuf::new();
+    for part in plain(&worktree.join(target)).components() {
+        match part {
+            Component::ParentDir => {
+                full.pop();
+            },
+            Component::CurDir => {},
+            part => full.push(part),
+        }
+    }
+    match full.strip_prefix(plain(worktree)) {
+        Ok(rest) if !target.starts_with('~') && !rest.as_os_str().is_empty() => (rest.display().to_string(), false),
+        // The project's folder itself.
+        Ok(_) if !target.starts_with('~') => (target.to_string(), false),
+        _ => (target.to_string(), true),
+    }
+}
+
 /// The byte ranges of a failed command's lines that say what went wrong (an error, a failed
 /// test, a missing command), for red; every line when none says.
 pub(in crate::shell) fn error_lines(text: &str) -> Vec<std::ops::Range<usize>> {
@@ -562,10 +590,23 @@ impl Shell {
                 }
                 let shown = if command { target.trim().to_string() } else { format!("{tool} {}", short_path(target, worktree)).trim_end().to_string() };
                 if *ask == Some(Ask::Waiting) && *state == State::Running {
-                    out.push(self.confirmation(company, run, if command { "Run" } else { "Allow" }, &format!("{shown}?"), key, theme, cx));
+                    let (asked, outside) = if command { (shown.clone(), false) } else { asked_target(target, worktree) };
+                    let asked = if command { asked } else { format!("{tool} {asked}").trim_end().to_string() };
+                    out.push(self.confirmation(company, run, if command { "Run" } else { "Allow" }, &crate::commands::shown(&format!("{asked}?")), outside, key, theme, cx));
                     return out;
                 }
-                let (label, shown, dim) = crate::shell::organisms::ai::model::call_words(tool, &shown, *state, *ask, took(*secs));
+                let refused = crate::shell::organisms::ai::model::refused(*state, output.as_deref());
+                let (label, shown, dim) = match refused {
+                    Some(_) => ("Asked to run".to_string(), Some(shown.clone()), Some(t!("turn.refused_by_loomfox").into_owned())),
+                    None => crate::shell::organisms::ai::model::call_words(tool, &shown, *state, *ask, took(*secs)),
+                };
+                // Why, under it, from the start.
+                if refused.is_some() {
+                    let mark = icon(CIRCLE_X).size(px(14.0)).text_color(theme.muted_foreground).into_any_element();
+                    out.push(self.trace_row(key, false, false, mark, State::Done, words(label, shown, dim), theme, cx));
+                    out.push(Self::trace_nest(vec![probed(format!("{key}-refused"), self.trace_note(format!("{key}-why"), t!("turn.refused_too_long").into_owned(), theme, false))]));
+                    return out;
+                }
                 let mark_icon = if *state == State::Failed { CIRCLE_X } else { SQUARE_TERMINAL };
                 let mark = match (state, ask) {
                     (_, Some(Ask::Denied | Ask::Unanswered)) => icon(CIRCLE_X).size(px(14.0)).text_color(theme.muted_foreground).into_any_element(),
@@ -721,7 +762,8 @@ impl Shell {
     /// in its own session, and Loomfox never answers for you: Answer opens where you answer it
     /// (as Needs you does), which lists it too.
     #[allow(clippy::too_many_arguments)]
-    fn confirmation(&self, company: &CompanyView, run: &DispatchView, verb: &'static str, what: &str, key: &str, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    /// `outside`: what it names is outside the project, which is said under it.
+    fn confirmation(&self, company: &CompanyView, run: &DispatchView, verb: &'static str, what: &str, outside: bool, key: &str, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let who = run.worker.as_deref().and_then(|id| company.profile(id)).map(|fox| fox.name.clone()).unwrap_or_default();
         let place = company.projects.iter().find(|project| project.id == run.project).map(|project| project.name.clone()).unwrap_or_else(|| run.project.clone());
         // Answered in its own terminal, opened over the chat. Without it (this app doesn't show
@@ -793,6 +835,7 @@ impl Shell {
                                     StyledText::new(SharedString::from(what.to_string())),
                                 ))),
                         )
+                        .children(outside.then(|| probed(format!("{key}-outside"), div().mt_0p5().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(brand::fox_orange()).child(t!("turn.outside_project").into_owned()))))
                         .child(div().mt_0p5().text_xs().text_color(theme.muted_foreground).child(line))
                         .children(answer.map(|answer| div().mt(px(10.0)).flex().gap_2().child(answer))),
                 )
@@ -812,7 +855,7 @@ impl Shell {
         }
         let asked = crate::shell::organisms::markdown::plain_line(question);
         let asked = if asked.is_empty() { t!("turn.asks_you").into_owned() } else { asked };
-        Some(self.confirmation(company, run, "", &asked, key, theme, cx))
+        Some(self.confirmation(company, run, "", &asked, false, key, theme, cx))
     }
 
     /// The command request in Needs you `run`'s agent waits on.
@@ -1165,6 +1208,23 @@ mod tests {
         cx.simulate_click(point(gpui::px(12.0), gpui::px(8.0)), gpui::Modifiers::default());
         let copied = cx.read_from_clipboard().and_then(|item| item.text());
         assert_eq!(copied.as_deref(), Some("$ cat missing.json\nExit code 1\ncat: missing.json: No such file or directory"));
+    }
+
+    /// What a call waiting for you names: inside the project, the path in it; anywhere else, the
+    /// whole path, marked as outside.
+    #[test]
+    fn a_target_outside_the_project_is_asked_about_in_full() {
+        let project = Some(std::path::Path::new("/tmp/wt/shop"));
+        assert_eq!(asked_target("/tmp/wt/shop/src/app.rs", project), ("src/app.rs".to_string(), false));
+        assert_eq!(asked_target("/private/tmp/wt/shop/src/app.rs", project), ("src/app.rs".to_string(), false));
+        assert_eq!(asked_target("src/app.rs", project), ("src/app.rs".to_string(), false));
+        for outside in ["/Users/me/.ssh/config", "/tmp/wt/shop-other/a.rs", "/tmp/wt/shop/../../../etc/hosts", "../secrets.env", "~/.zshrc"] {
+            assert_eq!(asked_target(outside, project), (outside.to_string(), true), "{outside}");
+        }
+        assert_eq!(asked_target("/tmp/wt/shop", project), ("/tmp/wt/shop".to_string(), false));
+        // With no project folder known, nothing is shortened or said to be outside.
+        assert_eq!(asked_target("/Users/me/.ssh/config", None), ("/Users/me/.ssh/config".to_string(), false));
+        assert_eq!(asked_target("", project), (String::new(), false));
     }
 
     #[test]

@@ -474,6 +474,8 @@ pub fn read_until(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool, end
     let mut trace = Trace::default();
     // Each call's row, by its id; and when it was asked for.
     let mut calls: HashMap<String, (usize, u64)> = HashMap::new();
+    // What each quiet call (a read, an edit) named, for one refused without asking you.
+    let mut quiet: HashMap<String, (String, String)> = HashMap::new();
     // How many calls of each files row wait for their result.
     let mut open_files: HashMap<usize, usize> = HashMap::new();
     let mut plan_at: Option<usize> = None;
@@ -563,9 +565,37 @@ pub fn read_until(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool, end
                                 }
                             }
                         },
-                        Some(Item::Files { state, .. }) => {
+                        Some(Item::Files { state, targets, .. }) => {
                             let left = open_files.entry(row).or_default();
                             *left = left.saturating_sub(1);
+                            // Refused by Loomfox without asking you: a row of its own that says
+                            // so, as a command's would; the edits row keeps the rest.
+                            if let Some((tool, target)) = quiet.get(id).filter(|_| failed && output.contains(crate::approval::command::TOO_LONG)).cloned() {
+                                let alone = targets.len() == 1 && targets[0] == target && *left == 0;
+                                let refused = Item::Call {
+                                    id: id.to_string(),
+                                    tool,
+                                    target: target.clone(),
+                                    description: None,
+                                    secs,
+                                    output: Some(output.clone()),
+                                    state: State::Failed,
+                                    ask: None,
+                                    tests: None,
+                                    log: None,
+                                    exit: None,
+                                };
+                                if alone {
+                                    trace.items[row] = refused;
+                                } else {
+                                    targets.retain(|other| *other != target);
+                                    if *state == State::Running && *left == 0 {
+                                        *state = State::Done;
+                                    }
+                                    trace.items.push(refused);
+                                }
+                                continue;
+                            }
                             if failed && !denied {
                                 *state = State::Failed;
                             } else if *state == State::Running && *left == 0 {
@@ -688,6 +718,7 @@ pub fn read_until(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool, end
                                 None
                             };
                             if let Some(verb) = verb {
+                                quiet.insert(id.clone(), (tool.clone(), target.clone()));
                                 if let Some(Item::Files { verb: last, targets, state }) = trace.items.last_mut()
                                     && *last == verb
                                     && *state != State::Failed
@@ -1778,6 +1809,29 @@ More text."#;
 
     fn status(secs: u32, status: &str, detail: &str) -> String {
         json!({"ts": at(secs), "event": "status", "status": status, "detail": detail}).to_string()
+    }
+
+    /// An edit Loomfox refused without asking you (too long to show whole) gets a row of its own
+    /// that keeps why; the edits beside it stay as they were.
+    #[test]
+    fn an_edit_refused_as_too_long_keeps_why() {
+        let write = |secs, id: &str, path: &str| call(secs, id, "Write", json!({"file_path": path, "content": "x"}));
+        let too_long = crate::approval::command::TOO_LONG;
+        let alone = lines(&[prompt(0, "go"), write(1, "w1", "big.txt"), result(2, "w1", too_long, true)]);
+        let trace = read(&alone, &[], false);
+        assert_eq!(trace.items.len(), 1, "{:?}", trace.items);
+        let Item::Call { tool, target, state, output, .. } = &trace.items[0] else { panic!("{:?}", trace.items) };
+        assert_eq!((tool.as_str(), target.as_str(), *state, output.as_deref()), ("Write", "big.txt", State::Failed, Some(too_long)));
+        // Beside another edit in the same row.
+        let both = lines(&[prompt(0, "go"), write(1, "w1", "a.txt"), write(1, "w2", "big.txt"), result(2, "w1", "done", false), result(2, "w2", too_long, true)]);
+        let trace = read(&both, &[], false);
+        let Item::Files { targets, state, .. } = &trace.items[0] else { panic!("{:?}", trace.items) };
+        assert_eq!((targets.as_slice(), *state), (&["a.txt".to_string()][..], State::Done));
+        assert!(matches!(&trace.items[1], Item::Call { target, state: State::Failed, .. } if target == "big.txt"));
+        assert_eq!(trace.meta.len(), trace.items.len());
+        // Any other failure stays the edit's own.
+        let failed = lines(&[prompt(0, "go"), write(1, "w1", "a.txt"), result(2, "w1", "EACCES", true)]);
+        assert!(matches!(read(&failed, &[], false).items[0], Item::Files { state: State::Failed, .. }));
     }
 
     #[test]

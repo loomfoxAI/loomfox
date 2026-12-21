@@ -37,6 +37,10 @@ pub const GONE: &str = "The agent stopped waiting for this.";
 /// The most a request may hold for you to read; a longer call is denied without asking.
 pub const MAX_TARGET: usize = 64 * 1024;
 
+/// Why a call too long to show you whole is refused without asking you: the agent is told so,
+/// and the chat finds it in the call's result and shows it as refused, with this reason.
+pub const TOO_LONG: &str = "This call is too long for the person to read in Needs you, so Loomfox said no. Split it into smaller steps.";
+
 /// How long a command request waits for you before its hook denies it: 9 minutes, under
 /// the 10 the hook is given ([`WAIT_SECS`] < the hook's timeout).
 pub const WAIT_SECS: u64 = 9 * 60;

@@ -116,7 +116,7 @@ pub const PERMISSION_WAIT: Duration = Duration::from_secs(loomfox_core::approval
 const MAX_STDIN: u64 = 1 << 20;
 
 /// Why a call that can't be shown whole is refused.
-const TOO_LONG: &str = "This call is too long for the person to read in Needs you, so Loomfox said no. Split it into smaller steps.";
+const TOO_LONG: &str = loomfox_core::approval::command::TOO_LONG;
 
 /// A bot's agent asks permission (Claude Code's PermissionRequest hook, `payload` its stdin): the
 /// request goes to Needs you as an Access item and this waits, up to `wait`, for your answer,
