@@ -5,6 +5,7 @@
 //!
 //! The bound: two resets, one pairing, one phone paired before and one new one. The steps are
 //! those of [`Store::reset`] and [`Store::add`]; change them here when they change there.
+//! `docs/BRIDGE.md` says in plain words what this checks.
 //!
 //! Not modelled: power loss, the network and the encryption; a `bridge/` that isn't there yet or
 //! isn't yours; damaged files (they read as [`Read::Tampered`]); signing out one phone.
@@ -126,8 +127,6 @@ struct State {
     /// Who holds the lock file there now. One that another user deleted is still held by
     /// whoever locked it, but that keeps nobody else out.
     lock: Option<Who>,
-    /// Who was waiting for a lock file that another user then deleted ([`Bug::WaiterTrusts`]).
-    waited: [bool; 3],
     /// The documented gap: this reset made the folder private just after another user had deleted
     /// its mark and put old files back. Until the mark is back or those files are gone.
     gap: Option<Who>,
@@ -183,8 +182,6 @@ enum Bug {
     NotTakenBack,
     /// A reset doesn't look whether the lock file it holds is still there.
     NoRelock,
-    /// Whoever waited for a lock file takes it, though it was deleted meanwhile.
-    WaiterTrusts,
 }
 
 #[derive(Clone)]
@@ -211,7 +208,6 @@ impl Model for Pairs {
             key: Some(Key::Old),
             list: OLD,
             lock: None,
-            waited: [false; 3],
             gap: None,
             a: reset,
             b: if self.second { reset } else { off },
@@ -257,12 +253,7 @@ impl Model for Pairs {
             Action::OtherDeletesMark => s.mark = false,
             Action::OtherPutsKeyBack => s.key = Some(Key::Old),
             Action::OtherPutsListBack => s.list = OLD,
-            Action::OtherDeletesLock => {
-                s.lock = None;
-                if self.bug == Bug::WaiterTrusts {
-                    s.waited = [s.a.at == At::Lock, s.b.at == At::Lock, s.p.at == At::Lock];
-                }
-            },
+            Action::OtherDeletesLock => s.lock = None,
             Action::Step(who, at, outcome) => {
                 self.reached[outcome as usize].fetch_or(1 << at as u8, Ordering::Relaxed);
                 if outcome == Outcome::Stops {
@@ -346,7 +337,7 @@ impl Pairs {
             At::WriteKey => change(s.key != s.p.key),
             // Waits while another holds it, and gives up after a while. One that can't be opened
             // fails at once.
-            At::Lock => (s.folder.enter && (s.lock.is_none() || s.waited[who as usize]), !s.folder.enter || s.lock.is_some_and(|holder| holder != who) || self.faults),
+            At::Lock => (s.folder.enter && s.lock.is_none(), !s.folder.enter || s.lock.is_some_and(|holder| holder != who) || self.faults),
             At::Relock => (s.lock.is_none_or(|holder| holder == who), s.lock != Some(who) && (s.lock.is_some() || self.faults)),
             At::TakeBack => (true, self.faults && !s.folder.others),
             At::Sweep | At::SweepAgain | At::MakePrivate | At::Flush | At::Leave => (true, self.faults),
@@ -358,7 +349,6 @@ impl Pairs {
     fn remove_all(&self, s: &mut State, who: Who, at: At, works: bool) {
         let (mut folder, mut mark, mut key, mut list, mut lock) = (s.folder, s.mark, s.key, s.list, s.lock);
         let mut gap = s.gap;
-        let waited = std::mem::take(&mut s.waited[who as usize]);
         let r = s.reset(who);
         r.failed |= !works && !matches!(at, At::TakeBack | At::MarkFirst | At::MarkLocked | At::MarkPrivate);
         r.at = match at {
@@ -383,9 +373,7 @@ impl Pairs {
             At::Lock => {
                 if works {
                     (r.key, r.list) = (key, list);
-                    if !waited {
-                        lock = Some(who);
-                    }
+                    lock = Some(who);
                     if self.bug == Bug::MarkedOnce { At::DeleteKey } else { At::MarkLocked }
                 } else {
                     r.says = !r.marked && self.bug != Bug::Silent;
@@ -445,9 +433,7 @@ fn pair(s: &mut State, at: At, works: bool, bug: Bug) {
     let next = match at {
         At::Ready => if s.folder.others { At::Stopped } else { At::Lock },
         At::Lock if works => {
-            if !std::mem::take(&mut s.waited[Who::Pairing as usize]) {
-                s.lock = Some(Who::Pairing);
-            }
+            s.lock = Some(Who::Pairing);
             At::ReadFolder
         },
         At::ReadFolder => if s.folder.others { At::Stopped } else { At::ReadMark },
@@ -519,9 +505,15 @@ fn assert_reached(reached: &[AtomicU64; 3]) {
     }
 }
 
+/// A line in the log of a passing run too, which hides what tests print.
+fn report(line: &str) {
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), format!("pairing model: {line}\n").as_bytes());
+}
+
 #[test]
 fn the_rules_hold_in_every_order_and_with_every_failure() {
     let reached: Arc<[AtomicU64; 3]> = Default::default();
+    let start = std::time::Instant::now();
     let mut states = 0;
     for folder in FOLDERS {
         let (count, broken) = broken(Pairs { reached: reached.clone(), ..pairs(folder) });
@@ -529,7 +521,7 @@ fn the_rules_hold_in_every_order_and_with_every_failure() {
         states += count;
     }
     assert_reached(&reached);
-    println!("{states} states");
+    report(&format!("{states} states visited in {:?}", start.elapsed()));
     assert!(states > 200_000, "only {states} states: something is never explored");
 }
 
@@ -563,6 +555,7 @@ fn the_rules_catch_the_mistakes_made_before() {
         (Bug::MarkedOnce, PRIVATE, "B"),
         (Bug::Silent, PRIVATE, "B"),
         (Bug::KeyFirst, PRIVATE, "D"),
+        (Bug::NoRelock, OPEN_TO_CHANGE, "C"),
     ] {
         let (_, broken) = broken(Pairs { bug, ..pairs(folder) });
         let rules: Vec<_> = broken.iter().map(|(rule, _)| *rule).collect();
@@ -729,19 +722,19 @@ fn replay(model: &Pairs, path: &[Action]) {
     };
     let pairing = Store::new(dir.clone());
     let actors = [reset(true), reset(model.second), model.pairing.then(|| Actor::start(move || pairing.add(&[8u8; 32], "New").map(|_| ())))];
-    let arrived = |actor: &Actor, at: At, path: &[Action]| match actor.wait() {
+    let arrived = |actor: &Actor, (at, says): (At, bool), path: &[Action]| match actor.wait() {
         Some(Event::At(step)) => assert!(at < At::Done && at.step() == step, "store.rs is at {step:?}, the model at {at:?}, after {path:?}"),
         Some(Event::Ended(result)) => match at {
             At::Done => assert_eq!(result, Ok(()), "after {path:?}"),
-            At::Error => assert!(result.is_err(), "after {path:?}"),
+            At::Error => assert_eq!(result.unwrap_err().ends_with(STILL_PAIRED), says, "whether it says phones may still be let in, after {path:?}"),
             _ => assert_eq!(at, At::Stopped, "store.rs ended with {result:?}, after {path:?}"),
         }
         None => assert_eq!(at, At::Stopped, "after {path:?}"),
     };
     let at = |s: &State, who: Who| match who {
-        Who::A => s.a.at,
-        Who::B => s.b.at,
-        Who::Pairing => s.p.at,
+        Who::A => (s.a.at, s.a.says),
+        Who::B => (s.b.at, s.b.says),
+        Who::Pairing => (s.p.at, false),
     };
     for who in [Who::A, Who::B, Who::Pairing] {
         if let Some(actor) = &actors[who as usize] {
@@ -755,17 +748,15 @@ fn replay(model: &Pairs, path: &[Action]) {
             Action::OtherDeletesMark => std::fs::remove_file(dir.join(RESET_FILE)).unwrap(),
             Action::OtherPutsKeyBack => write_private(&dir.join(KEY_FILE), &real.key).unwrap(),
             Action::OtherPutsListBack => write_private(&dir.join(PHONES_FILE), &real.list).unwrap(),
-            Action::OtherDeletesLock => std::fs::remove_file(dir.join("phones.lock")).unwrap(),
+            Action::OtherDeletesLock => std::fs::remove_file(dir.join(LOCK_FILE)).unwrap(),
             Action::Step(who, step, outcome) => {
                 let actor = actors[who as usize].as_ref().unwrap();
                 let fails = outcome == Outcome::Fails;
                 // The folder or the lock makes it fail by itself, or is made to here.
                 let writes = matches!(step.step(), Step::Mark | Step::DeleteKey | Step::DeleteList | Step::Unmark | Step::WriteList | Step::WriteKey);
                 let shut = fails && writes && cfg!(unix);
-                let held = (fails && step == At::Lock && s.folder.enter && s.lock.is_none()).then(|| {
-                    let lock = lock_file(&dir).unwrap();
-                    lock.try_lock().unwrap();
-                    lock
+                let held = (fails && matches!(step, At::Lock | At::Relock) && s.folder.enter && s.lock.is_none()).then(|| {
+                    Lock::take(&dir).unwrap()
                 });
                 if shut {
                     real.set(Folder { write: false, ..s.folder });
@@ -774,7 +765,7 @@ fn replay(model: &Pairs, path: &[Action]) {
                     .go
                     .send(match outcome {
                         Outcome::Stops => Go::Stop,
-                        Outcome::Fails if !shut && step != At::Lock => Go::Fail,
+                        Outcome::Fails if !shut && !matches!(step, At::Lock | At::Relock) => Go::Fail,
                         _ => Go::On,
                     })
                     .unwrap();
@@ -858,17 +849,6 @@ fn the_store_does_what_the_model_says() {
             });
         }
     });
-    println!("{} paths replayed in {:?}", runs.len(), start.elapsed());
+    report(&format!("{} paths replayed in {:?}", runs.len(), start.elapsed()));
     assert_reached(&reached);
-}
-
-#[test]
-fn tmp_lock() {
-    for bug in [Bug::None, Bug::NoRelock, Bug::WaiterTrusts, Bug::Silent] {
-        for folder in FOLDERS {
-            let (count, broken) = broken(Pairs { bug, ..pairs(folder) });
-            println!("TMP {bug:?} {:o}: {count} states {:?}", mode(folder), broken.iter().map(|(rule, path)| (*rule, path.len())).collect::<Vec<_>>());
-            if bug == Bug::None { for (rule, path) in broken { println!("   {rule}: {path:?}"); } }
-        }
-    }
 }
