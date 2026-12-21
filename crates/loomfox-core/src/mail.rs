@@ -245,7 +245,10 @@ fn post_as(company: &Path, mailbox: &Mailbox, new: NewMail, id: String) -> Resul
         file: PathBuf::new(),
     };
     let text = toml::to_string(&mail).map_err(|error| error.to_string())?;
-    let name = format!("{}-{id}.toml", time::now_secs());
+    // Oldest first by name: the second, then its nanoseconds, as an id fixed by what it is for
+    // ([`post_once`]) says nothing of when it was sent.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let name = format!("{}-{:09}-{id}.toml", now.as_secs(), now.subsec_nanos());
     let tmp = dir.join("tmp").join(&name);
     crate::write_atomic(&tmp, text.as_bytes()).map_err(|error| format!("{}: {error}", tmp.display()))?;
     let target = dir.join("new").join(&name);
@@ -496,6 +499,23 @@ mod tests {
         let text = banner(&taken[0], "loomfox");
         assert!(text.starts_with("──── From: Fern (question) ────"));
         assert!(text.contains("not by the user or the system") && text.contains(&format!("reply --id {}", posted.id)));
+    }
+
+    /// Mail sent once by what it is for keeps the order it was sent in, whatever its id.
+    #[test]
+    fn mail_sent_once_waits_in_the_order_it_was_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let mailbox = Mailbox::Worker("reed".into());
+        for n in 0..12 {
+            post_once(dir.path(), &mailbox, note(&n.to_string()), &format!("note {n}")).unwrap();
+            post(dir.path(), &mailbox, note(&format!("{n} plain"))).unwrap();
+        }
+        let bodies: Vec<String> = waiting(dir.path(), &mailbox).into_iter().map(|mail| mail.body).collect();
+        let sent: Vec<String> = (0..12).flat_map(|n| [n.to_string(), format!("{n} plain")]).collect();
+        assert_eq!(bodies, sent);
+        // Once is once.
+        post_once(dir.path(), &mailbox, note("again"), "note 3").unwrap();
+        assert_eq!(waiting(dir.path(), &mailbox).len(), 24);
     }
 
     #[test]
