@@ -15,6 +15,10 @@
 //! through [`loomfox_host::actions`] as [`Caller::Phone`], which refuses lasting grants on its
 //! own. The network link (pairing, encryption) is built on top of this, never around it.
 
+pub mod listen;
+pub mod pairing;
+pub mod proto;
+pub mod store;
 pub mod view;
 
 use std::path::{Path, PathBuf};
