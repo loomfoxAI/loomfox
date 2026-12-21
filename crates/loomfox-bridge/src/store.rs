@@ -24,6 +24,9 @@ pub fn dir() -> Option<PathBuf> {
 /// Loomfox app can read. The app keeps it in the macOS Keychain; tests use [`TestKeystore`].
 pub trait Keystore: Send + Sync {
     fn secret(&self) -> Result<[u8; 32], String>;
+
+    /// Asks again after a failure, when you act (Show code).
+    fn retry(&self) {}
 }
 
 /// A fixed secret held in memory, for tests and screenshot runs.
@@ -132,7 +135,7 @@ impl Phones {
             if self.genuine(&phone)? {
                 out.push(phone);
             } else {
-                eprintln!("loomfox bridge: ignored a paired phone Loomfox didn't write ({})", crate::store::short(&phone.key));
+                log_ignored(&phone.key);
             }
         }
         Ok(out)
@@ -195,6 +198,17 @@ impl Phones {
 
     fn save(&self, phones: &[Phone]) -> Result<(), String> {
         write_private(&self.file, &serde_json::to_string_pretty(phones).map_err(|error| error.to_string())?)
+    }
+}
+
+/// Logs an entry without a valid MAC, once per key per run (the list is re-read twice a
+/// second).
+fn log_ignored(key: &str) {
+    static LOGGED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut logged = LOGGED.lock().unwrap_or_else(|poison| poison.into_inner());
+    if !logged.iter().any(|each| each == key) && logged.len() < 64 {
+        logged.push(key.to_string());
+        eprintln!("loomfox bridge: ignored a paired phone Loomfox didn't write ({})", short(key));
     }
 }
 

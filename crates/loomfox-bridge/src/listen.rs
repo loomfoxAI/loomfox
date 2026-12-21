@@ -43,7 +43,9 @@ pub const IDLE: Duration = Duration::from_secs(10 * 60);
 pub const BURST: usize = 60;
 pub const BURST_WINDOW: Duration = Duration::from_secs(10);
 
-/// Connections at once from one phone.
+/// Connections at once from one phone. A new one past this ends the phone's oldest: a phone
+/// moving between Wi-Fi and Tailscale leaves connections behind that would otherwise lock it
+/// out until they idle out.
 pub const MAX_PER_PHONE: usize = 2;
 
 /// The longest an address waits after failing, doubling from a second.
@@ -518,14 +520,15 @@ fn serve(shared: &Shared, stream: TcpStream, peer: SocketAddr, id: u64, proven: 
         return Err("stopped".into());
     }
     {
-        // At most MAX_PER_PHONE connections each, and none while it is over its requests.
-        let mut live = shared.live.lock().unwrap_or_else(|poison| poison.into_inner());
-        let mine = live.entry(phone).or_default();
-        if mine.len() >= MAX_PER_PHONE {
-            return Err("too many connections from this phone".into());
-        }
+        // None while it is over its requests; at most MAX_PER_PHONE each, newest kept.
         if !shared.allow_request(&phone) {
             return Err("too many requests".into());
+        }
+        let mut live = shared.live.lock().unwrap_or_else(|poison| poison.into_inner());
+        let mine = live.entry(phone).or_default();
+        while mine.len() >= MAX_PER_PHONE {
+            let oldest = mine.remove(0);
+            let _ = oldest.stream.shutdown(Shutdown::Both);
         }
         mine.push(Live { id, stream: control });
     }

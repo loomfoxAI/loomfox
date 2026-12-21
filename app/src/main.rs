@@ -207,7 +207,7 @@ fn open_main_window(cx: &mut App) -> gpui::WindowHandle<shell::Shell> {
             let shell = cx.new(|cx| shell::Shell::new(data::root(), mono, window, cx));
             // Phones paired before: their link starts with the app. Never in a screenshot run.
             if !cfg!(feature = "screenshot") {
-                shell.update(cx, |shell, _| shell.start_phone_link_if_paired());
+                shell.update(cx, |shell, cx| shell.start_phone_link_if_paired(cx));
             }
             let closing = shell.downgrade();
             window.on_window_should_close(cx, move |window, cx| {

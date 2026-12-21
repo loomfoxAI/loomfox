@@ -532,13 +532,15 @@ fn stopping_ends_connections_still_in_their_handshake() {
 fn a_phone_gets_two_connections_and_one_budget_of_requests() {
     let fixture = fixture();
     let phone = Phone::new();
-    let (mut first, qr) = pair(&fixture, &phone);
+    let (mut oldest, qr) = pair(&fixture, &phone);
+    let mut first = connect(&phone, qr.at, &qr.key, None).unwrap();
+    assert!(first.ask(json!({ "op": "companies" })).is_some());
+    // A third (the phone moved networks) ends the oldest, not itself.
     let mut second = connect(&phone, qr.at, &qr.key, None).unwrap();
     assert!(second.ask(json!({ "op": "companies" })).is_some());
-    // A third at once is refused.
-    assert!(connect(&phone, qr.at, &qr.key, None).and_then(|mut link| link.ask(json!({ "op": "companies" }))).is_none());
-    // Requests count over both connections: 60 in ten seconds, then the link ends.
-    let mut answered = 2;
+    assert!(oldest.ask(json!({ "op": "companies" })).is_none(), "the oldest was let go");
+    // Requests count over all its connections: 60 in ten seconds, then the link ends.
+    let mut answered = 3;
     for ix in 0.. {
         let link = if ix % 2 == 0 { &mut first } else { &mut second };
         if link.ask(json!({ "op": "companies" })).is_none() {

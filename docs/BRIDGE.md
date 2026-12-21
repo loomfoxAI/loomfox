@@ -116,9 +116,10 @@ messages are used.
   - each request is checked against the paired list again, after taking the action lock that
     Sign out also takes, so once Sign out returns no action from that phone can start;
   - one phone action runs at a time;
-  - at most 2 connections per phone, and at most 60 requests per 10 seconds per phone over all
-    its connections (reconnecting doesn't reset it). Going over ends the connection, and the
-    address waits;
+  - at most 2 connections per phone: a new one ends that phone's oldest, so a phone moving
+    between Wi-Fi and Tailscale isn't locked out by the connections it left behind;
+  - at most 60 requests per 10 seconds per phone over all its connections (reconnecting doesn't
+    reset it). Going over ends the connection, and the address waits;
   - a connection idle for 10 minutes is closed.
 - **Sign out.** Sign out removes the phone's key and shuts its open connections at once. A
   watcher re-reads the list twice a second, so a phone signed out by another Loomfox process
@@ -127,12 +128,18 @@ messages are used.
 ## What's kept on the Mac
 
 - **The bridge's secret** is 32 random bytes in the macOS Keychain (service "Loomfox bridge").
-  The app makes it the first time it pairs a phone. Because the app created the item, the
-  item's access list trusts only that app, by its code signature. Another program running as
-  you, a bot's shell included, can't read it unless macOS asks you first. The app reads it
-  once per run. Only "no such item" makes a new one. Any other Keychain error (refused,
+  The app makes it the first time it pairs a phone. When the app creates the item, the item's
+  access list trusts only that app, by its code signature, so another program running as you
+  can't read it unless macOS asks you first. The app reads it once per run, off the UI thread
+  at launch. Only "no such item" makes a new one. Any other Keychain error (refused,
   cancelled, a build signed differently) stops the phone link and makes nothing new, because
-  a new secret would make every pairing look forged.
+  a new secret would make every pairing look forged. That error is kept until you press Show
+  code again, so a refused read isn't asked again on every redraw.
+  **Open:** the app doesn't yet check who made an item it finds. A program running as you
+  could create the item before the app ever does, with a secret it knows and access for any
+  app. The app would then use that secret, and the program could write valid phone entries.
+  The fixes are the data-protection keychain with the app's access group, or refusing an item
+  whose access list isn't this app alone.
 - **The Mac's static key** is derived from that secret (HMAC-SHA256), so it is never written to
   disk, and no file holds a key that could stand in for the Mac.
 - **`phones.json`** (0600, in `bridge/` in Loomfox's state folder, which is 0700) holds the
@@ -154,7 +161,7 @@ messages are used.
 | Someone on the same network | Connect, replay a captured message 1 | Without the Mac's key (only in the QR code) they can't form a message 1 the Mac accepts. A replay gets the Mac's message 2, but without the ephemeral key no request follows, so nothing is paired or answered. Failures back the address off. |
 | Someone who photographs the QR code | Pair a phone within 10 minutes, before yours | The code works once. Their phone appears in Paired phones, where you sign it out. Show codes only where nobody else can see them. |
 | A stolen, paired phone | The v1 actions until signed out | No terminal, files, settings, folder grants or Always allow. Sign it out in Settings › Phones and it is cut off at once. |
-| A bot's agent on this Mac | Run `loomfox`, or read and write files as you | No command listens for phones or makes a pairing code. An entry it writes into `phones.json` has no valid MAC, so it is ignored. The Mac's key isn't on disk to read. It can't get the secret from the Keychain without a macOS prompt naming the program. What it can still do: put back an older copy of `phones.json`. That brings back a phone you signed out, if that phone's owner still has its key, and the phone then shows up again in Paired phones. It can also delete the list, which signs every phone out. |
+| A bot's agent on this Mac | Run `loomfox`, or read and write files as you | No command listens for phones or makes a pairing code. An entry it writes into `phones.json` has no valid MAC, so it is ignored. The Mac's key isn't on disk to read. It can't read the secret from an item the app made without a macOS prompt naming the program (but see the open point under "What's kept on the Mac": an item it plants before the app makes one). What it can still do: put back an older copy of `phones.json`. That brings back a phone you signed out, if that phone's owner still has its key, and the phone then shows up again in Paired phones. It can also delete the list, which signs every phone out. |
 | A compromised Mac account | Everything | Out of scope: it can approve the Keychain prompt, and it has Loomfox itself. |
 
 Not covered in v1:

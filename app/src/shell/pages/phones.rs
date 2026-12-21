@@ -58,12 +58,21 @@ fn phone_store() -> Option<(std::path::PathBuf, Arc<dyn store::Keystore>)> {
 }
 
 impl Shell {
-    /// At launch: serves the phones already paired, if any. Nothing listens otherwise.
-    pub(crate) fn start_phone_link_if_paired(&mut self) {
+    /// At launch: serves the phones already paired, if any. Nothing listens otherwise. The
+    /// list (and so the Keychain, which may ask you) is read off the UI thread; the link then
+    /// starts with the secret already read.
+    pub(crate) fn start_phone_link_if_paired(&mut self, cx: &mut Context<Self>) {
         let Some((dir, keystore)) = phone_store() else { return };
-        if Phones::in_dir(&dir, keystore).list().is_ok_and(|phones| !phones.is_empty()) {
-            self.phones.error = self.start_phone_link().err();
-        }
+        let reading = cx.background_executor().spawn(async move { Phones::in_dir(&dir, keystore).list().is_ok_and(|phones| !phones.is_empty()) });
+        cx.spawn(async move |this, cx| {
+            if reading.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.phones.error = this.start_phone_link().err();
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     fn start_phone_link(&mut self) -> Result<(), String> {
@@ -95,6 +104,10 @@ impl Shell {
     /// Show code / Show new code.
     pub(in crate::shell) fn show_phone_code(&mut self, cx: &mut Context<Self>) {
         self.phones.error = None;
+        // You asked again: a Keychain read refused before may ask once more.
+        if let Some((_, keystore)) = phone_store() {
+            keystore.retry();
+        }
         let shown = self.start_phone_link().and_then(|()| {
             let listener = self.phones.listener.as_ref().ok_or("No link")?;
             let (uri, expires) = listener.show_code()?;

@@ -1,8 +1,9 @@
-//! The bridge's secret in the macOS Keychain. The item is made by the Loomfox app, so its
-//! access list trusts that app (by its code signature) alone: another program running as you,
-//! a bot's shell included, can't read it without macOS asking you first.
+//! The bridge's secret in the macOS Keychain. When the Loomfox app makes the item, its access
+//! list trusts that app (by its code signature) alone: another program running as you can't
+//! read it without macOS asking you first. (An item some other program made before the app did
+//! is read as it is; see docs/BRIDGE.md.)
 
-use std::sync::OnceLock;
+use std::sync::Mutex;
 
 use crate::store::Keystore;
 
@@ -12,22 +13,39 @@ const ACCOUNT: &str = "phones";
 const NOT_FOUND: i32 = -25300;
 
 /// The secret, read once per run: every request checks the paired phones, and asking the
-/// Keychain each time could ask you each time.
+/// Keychain each time could ask you each time. A failure (you said no, a build signed
+/// differently) is kept too, until [`Keychain::retry`] (you press Show code again), so a
+/// refused read isn't asked again on every redraw.
 #[derive(Default)]
 pub struct Keychain {
-    secret: OnceLock<[u8; 32]>,
+    secret: Mutex<Option<Result<[u8; 32], String>>>,
+}
+
+impl Keychain {
+    /// Forgets a failed read, so the next one asks the Keychain again.
+    pub fn retry(&self) {
+        let mut secret = self.secret.lock().unwrap_or_else(|poison| poison.into_inner());
+        if secret.as_ref().is_some_and(Result::is_err) {
+            *secret = None;
+        }
+    }
 }
 
 impl Keystore for Keychain {
     fn secret(&self) -> Result<[u8; 32], String> {
-        if let Some(secret) = self.secret.get() {
-            return Ok(*secret);
-        }
-        let secret = read_or_make(
-            || security_framework::passwords::get_generic_password(SERVICE, ACCOUNT).map_err(|error| error.code()),
-            |bytes| security_framework::passwords::set_generic_password(SERVICE, ACCOUNT, bytes).map_err(|error| error.code()),
-        )?;
-        Ok(*self.secret.get_or_init(|| secret))
+        let mut secret = self.secret.lock().unwrap_or_else(|poison| poison.into_inner());
+        secret
+            .get_or_insert_with(|| {
+                read_or_make(
+                    || security_framework::passwords::get_generic_password(SERVICE, ACCOUNT).map_err(|error| error.code()),
+                    |bytes| security_framework::passwords::set_generic_password(SERVICE, ACCOUNT, bytes).map_err(|error| error.code()),
+                )
+            })
+            .clone()
+    }
+
+    fn retry(&self) {
+        Keychain::retry(self);
     }
 }
 
