@@ -218,11 +218,11 @@ Smaller limits, also left as they are:
   private just before `reset_pending` is put back. Another user who puts your old files back and
   deletes the mark at that moment is only caught by the second round of deletes. If Loomfox stops
   right there, the old files are trusted. The same goes if the mark and those deletes both fail,
-  and a pairing that read the old files in the meantime can write them back until it is done. Remove
-  all phones then fails, and says that old phones may still be let in. That user can also delete `phones.lock`, so a second
-  Loomfox gets a lock of its own. Remove all phones checks for that once the folder is private,
-  and waits for the other to finish before the second round of deletes. If it can't get the lock
-  in time it fails, and pairing stays off.
+  and a pairing that read the old files in the meantime can write them back until it is done.
+  Remove all phones then fails, and says that old phones may still be let in. That user can also
+  delete `phones.lock`, so a second Loomfox gets a lock of its own. Remove all phones checks for
+  that once the folder is private, and waits for the other to finish before the second round of
+  deletes. If it can't get the lock in time it fails, and pairing stays off.
 - **A `bridge/` you can't even open (0400) becomes trusted before it is emptied.** Pairing is off
   there until Remove all phones gives you back access. If that then fails or stops partway, the
   phones paired before may be let in.
@@ -243,6 +243,31 @@ Not covered in v1:
 - Rotating the Mac's key while keeping the phones. Remove all phones gives the Mac a new key, and
   every phone then pairs again.
 - Session questions read from a terminal, which are answered on the Mac.
+
+## How Remove all phones is checked
+
+A test tries every order in which these can take their steps: two copies of Loomfox removing all
+phones, a third pairing a phone, and another user changing the folder where its permissions allow
+that. Every step that can fail also fails, and each copy also stops at any point. It starts from
+six sets of permissions on `bridge/` (0700, 0500, 0400, 0755, 0555 and 0777), with one phone
+already paired.
+
+It checks four rules:
+
+- old files in a folder that was opened up to others are never trusted again;
+- when Remove all phones reports an error, no old phone is let in, or the error says one may be;
+- when it reports success, no old phone is left;
+- a new key is never saved beside an old phone list.
+
+The one exception is the gap described above, in a folder others could write to.
+
+The test checks a model of the steps (`crates/loomfox-bridge/src/store_model.rs`), not the code
+itself. So a second test runs several hundred of the model's paths on real files and fails when
+the two differ: all six permissions on macOS and Linux, only a private folder on Windows. When the
+steps change in `store.rs`, change the model too.
+
+Not checked: power loss, the network, the encryption, damaged files, signing out a single phone,
+a `bridge/` that is missing or not yours, and more copies of Loomfox or phones than above.
 
 ## Compared with Orca
 
