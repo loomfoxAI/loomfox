@@ -23,12 +23,32 @@ pub fn prepare_dir(dir: &Path) -> io::Result<()> {
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
 }
 
-pub fn only_this_user(path: &Path) -> io::Result<bool> {
+/// A link in the path's place fails the open (ELOOP), and a pipe put there can't hang it.
+pub fn no_follow(options: &mut OpenOptions) {
+    options.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+}
+
+/// `path`, a file or a folder, opened without following a link.
+pub fn open_any(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    no_follow(options.read(true));
+    options.open(path)
+}
+
+pub fn is_plain(file: &File) -> io::Result<bool> {
+    Ok(file.metadata()?.is_file())
+}
+
+pub fn only_this_user(file: &File) -> io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
-    let meta = fs::symlink_metadata(path)?;
+    let meta = file.metadata()?;
     // SAFETY: geteuid has no preconditions.
     let uid = unsafe { libc::geteuid() };
-    Ok(!meta.file_type().is_symlink() && meta.uid() == uid && meta.mode() & 0o077 == 0)
+    Ok(meta.uid() == uid && meta.mode() & 0o077 == 0)
+}
+
+pub fn sync_dir(dir: &Path) -> io::Result<()> {
+    open_any(dir)?.sync_all()
 }
 
 pub fn try_lock(lock: &Path) -> io::Result<Option<File>> {

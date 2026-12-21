@@ -6,7 +6,8 @@ use std::ffi::c_void;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::io::AsRawSocket;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::{AsRawHandle, AsRawSocket};
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
@@ -24,6 +25,7 @@ use windows_sys::Win32::Security::{
     PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL,
     TOKEN_QUERY, TOKEN_USER, TokenIntegrityLevel, TokenIsAppContainer, TokenUser,
 };
+use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT};
 use windows_sys::Win32::System::Threading::{
     CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS, GetCurrentProcess, OpenProcess, OpenProcessToken,
     PROCESS_QUERY_LIMITED_INFORMATION,
@@ -51,25 +53,48 @@ pub fn prepare_dir(dir: &Path) -> io::Result<()> {
 /// access list name.
 const ALSO_ADMITTED: [&str; 2] = ["S-1-5-18", "S-1-5-32-544"];
 
-pub fn only_this_user(path: &Path) -> io::Result<bool> {
-    use windows_sys::Win32::Security::Authorization::GetNamedSecurityInfoW;
+/// A link (or any other reparse point) in the path's place is opened itself, never followed;
+/// [`is_plain`] and [`only_this_user`] then refuse it.
+pub fn no_follow(options: &mut OpenOptions) {
+    options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+}
+
+/// `path`, a file or a folder, opened without following a link.
+pub fn open_any(path: &Path) -> io::Result<File> {
+    OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS).open(path)
+}
+
+fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+pub fn is_plain(file: &File) -> io::Result<bool> {
+    let meta = file.metadata()?;
+    Ok(meta.is_file() && !is_reparse_point(&meta))
+}
+
+/// Flushing a folder needs it opened for writing.
+pub fn sync_dir(dir: &Path) -> io::Result<()> {
+    OpenOptions::new().read(true).write(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS).open(dir)?.sync_all()
+}
+
+pub fn only_this_user(file: &File) -> io::Result<bool> {
+    use windows_sys::Win32::Security::Authorization::GetSecurityInfo;
     use windows_sys::Win32::Security::{ACCESS_ALLOWED_ACE, ACE_HEADER, ACL_SIZE_INFORMATION, AclSizeInformation, GetAce, GetAclInformation};
     const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
     const ACCESS_DENIED_ACE_TYPE: u8 = 1;
-    let meta = fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() {
+    if is_reparse_point(&file.metadata()?) {
         return Ok(false);
     }
     let user = current_user_string().ok_or_else(io::Error::last_os_error)?;
-    let name = wide(path);
     let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
     let mut owner: PSID = ptr::null_mut();
     let mut dacl: *mut ACL = ptr::null_mut();
-    // SAFETY: `name` is NUL-terminated; `owner` and `dacl` point into `descriptor`, which is
-    // freed with LocalFree below.
+    // SAFETY: the handle is open for the call (opened to read, so its security can be read);
+    // `owner` and `dacl` point into `descriptor`, which is freed with LocalFree below.
     let error = unsafe {
-        GetNamedSecurityInfoW(
-            name.as_ptr(),
+        GetSecurityInfo(
+            file.as_raw_handle(),
             SE_FILE_OBJECT,
             OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
             &mut owner,
@@ -124,7 +149,7 @@ pub fn only_this_user(path: &Path) -> io::Result<bool> {
             }
         })
     })();
-    // SAFETY: made by GetNamedSecurityInfoW above.
+    // SAFETY: made by GetSecurityInfo above.
     unsafe { LocalFree(descriptor) };
     Ok(checked)
 }
@@ -480,8 +505,21 @@ mod tests {
         prepare_dir(&dir).unwrap();
         let file = dir.join("mac_key");
         std::fs::write(&file, "x").unwrap();
-        assert!(only_this_user(&dir).unwrap());
-        assert!(only_this_user(&file).unwrap());
+        let ours = |path: &Path| only_this_user(&open_any(path).unwrap()).unwrap();
+        assert!(ours(&dir));
+        assert!(ours(&file));
+        assert!(super::super::open_private(&file).is_ok());
+        sync_dir(&dir).unwrap();
+        // A junction to the folder (no privilege needed) is the link itself, so refused; so is a
+        // link to the file, where this user may make one.
+        let junction = tmp.path().join("junction");
+        assert!(Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&junction).arg(&dir).output().unwrap().status.success());
+        assert!(!ours(&junction));
+        let link = dir.join("link");
+        match std::os::windows::fs::symlink_file(&file, &link) {
+            Ok(()) => assert!(super::super::open_private(&link).is_err()),
+            Err(error) => eprintln!("no file link made here: {error}"),
+        }
         // Everyone (WD) may read it now: refused, as OpenSSH refuses such a key.
         let user = current_user_string().unwrap();
         let sddl: Vec<u16> = format!("D:P(A;;FA;;;{user})(A;;FR;;;WD)").encode_utf16().chain(Some(0)).collect();
@@ -496,7 +534,8 @@ mod tests {
         };
         unsafe { LocalFree(descriptor) };
         assert_eq!(error, ERROR_SUCCESS);
-        assert!(!only_this_user(&file).unwrap(), "{}", dacl_of(&file).sddl);
+        assert!(!ours(&file), "{}", dacl_of(&file).sddl);
+        assert!(super::super::open_private(&file).is_err());
     }
 
     #[test]

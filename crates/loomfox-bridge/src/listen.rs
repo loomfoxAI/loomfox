@@ -216,11 +216,12 @@ impl Listener {
     pub fn sign_out(&self, key: &str) -> Result<bool, String> {
         let _pairing = self.shared.pairing.lock().unwrap_or_else(|poison| poison.into_inner());
         let _acting = self.shared.acting.lock().unwrap_or_else(|poison| poison.into_inner());
-        let removed = self.shared.phones.remove(key)?;
+        // Its links end even when the change fails or may not last.
+        let removed = self.shared.phones.remove(key);
         if let Some(key) = store::unhex32(key) {
             self.shared.cut(&key);
         }
-        Ok(removed)
+        removed
     }
 
     /// Remove all phones: every phone is signed out and cut off, the record (tampered or not)
@@ -229,12 +230,12 @@ impl Listener {
         let _pairing = self.shared.pairing.lock().unwrap_or_else(|poison| poison.into_inner());
         let _acting = self.shared.acting.lock().unwrap_or_else(|poison| poison.into_inner());
         self.cancel_code();
-        self.shared.phones.reset()?;
+        let reset = self.shared.phones.reset();
         let all: Vec<[u8; 32]> = self.shared.live.lock().unwrap_or_else(|poison| poison.into_inner()).keys().copied().collect();
         for key in all {
             self.shared.cut(&key);
         }
-        Ok(())
+        reset
     }
 
     /// The keys (hex) of the phones connected now.

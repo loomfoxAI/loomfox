@@ -165,17 +165,20 @@ impl Files {
     /// `name`'s lines that aren't blank or comments. None when there is no file; an error when
     /// it isn't a plain file of yours alone, or is too big.
     fn lines(&self, name: &str) -> Result<Option<Vec<String>>, ()> {
-        let file = self.dir.join(name);
-        if std::fs::symlink_metadata(&file).is_ok_and(|meta| meta.len() > FILE_MAX) {
-            return Err(());
-        }
-        let text = read_private(&file).map_err(|_| ())?;
+        let text = read_private(&self.dir.join(name), FILE_MAX).map_err(|_| ())?;
         Ok(text.map(|text| text.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#')).map(String::from).collect()))
     }
 }
 
 impl Vault for Files {
     fn read(&self) -> Result<Read, String> {
+        // The folder first, as for a change: one others can open vouches for nothing in it.
+        if std::fs::symlink_metadata(&self.dir).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) {
+            return Ok(Read::Missing);
+        }
+        if !loomfox_host::private_files::only_this_user(&self.dir).unwrap_or(false) {
+            return Ok(Read::Tampered);
+        }
         let Ok(key) = self.lines(KEY_FILE) else { return Ok(Read::Tampered) };
         // No key yet: a new one is made, with no phones (any old list goes with the old key).
         let Some(key) = key else { return Ok(Read::Missing) };
@@ -207,20 +210,19 @@ impl Vault for Files {
         // The list first: a new key is never written beside an old list.
         write_private(&self.dir.join(PHONES_FILE), &phones)?;
         let key = format!("# Loomfox phone link: this computer's private key. Keep it to yourself.\n{}\n", kept.mac_private);
-        if read_private(&self.dir.join(KEY_FILE)).ok().flatten().as_deref() != Some(key.as_str()) {
+        if read_private(&self.dir.join(KEY_FILE), FILE_MAX).ok().flatten().as_deref() != Some(key.as_str()) {
             write_private(&self.dir.join(KEY_FILE), &key)?;
         }
         Ok(())
     }
 
     fn reset(&self) -> Result<(), String> {
+        // Every step is tried, whatever fails before it.
+        let mut done = Ok(());
         for name in [KEY_FILE, PHONES_FILE] {
-            match std::fs::remove_file(self.dir.join(name)) {
-                Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(format!("{}: {error}", self.dir.join(name).display())),
-                _ => {},
-            }
+            done = done.and(remove(&self.dir.join(name)));
         }
-        Ok(())
+        done.and(sweep(&self.dir))
     }
 }
 
@@ -270,11 +272,17 @@ impl Store {
 
     /// Holds the bridge's lock file (shared by every Loomfox process) and this store's own
     /// lock while `run` reads and writes, so no change is lost to another made meanwhile.
+    /// A folder others can open is refused ([`TAMPERED`]), like the files in it.
     fn locked<T>(&self, run: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        self.locked_in(private_dir, run)
+    }
+
+    /// [`Store::locked`], with the folder made ready by `ready`.
+    fn locked_in<T>(&self, ready: impl FnOnce(&Path) -> Result<(), String>, run: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
         let _changing = self.changing.lock().unwrap_or_else(|poison| poison.into_inner());
         let Some(dir) = &self.dir else { return run() };
-        private_dir(dir)?;
-        let lock = platform::open_private(&dir.join("phones.lock")).map_err(|error| format!("{}: {error}", dir.display()))?;
+        ready(dir)?;
+        let lock = lock_file(dir)?;
         // Waits at most LOCK_WAIT, so a stuck holder can't freeze a caller for good.
         let deadline = std::time::Instant::now() + LOCK_WAIT;
         loop {
@@ -299,10 +307,7 @@ impl Store {
         let Some(file) = self.seen_file() else {
             return self.seen_here.lock().unwrap_or_else(|poison| poison.into_inner()).clone();
         };
-        if std::fs::symlink_metadata(&file).is_ok_and(|meta| meta.len() > SEEN_MAX) {
-            return HashMap::new();
-        }
-        read_private(&file).ok().flatten().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
+        read_private(&file, SEEN_MAX).ok().flatten().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
     }
 
     /// The record, None when there is none yet. A record that can't be read is [`TAMPERED`]:
@@ -327,7 +332,16 @@ impl Store {
 
     /// Reads, changes and writes the record. `change` gets the record (a new one, with a new
     /// key, if there is none, and whether it is new) and says whether to write it.
+    ///
+    /// Written means renamed into place. A folder that then can't be flushed is no error here: a
+    /// power loss could only undo a new key or a pairing, and that phone pairs again.
+    /// [`Store::remove`] and [`Store::reset`], whose loss would let a phone back in, do report it.
     fn change<T>(&self, change: impl FnOnce(&mut Kept, bool) -> (T, bool)) -> Result<T, String> {
+        self.change_synced(change).map(|(out, _)| out)
+    }
+
+    /// [`Store::change`], with whether the change will also last through a power loss.
+    fn change_synced<T>(&self, change: impl FnOnce(&mut Kept, bool) -> (T, bool)) -> Result<(T, Result<(), String>), String> {
         self.locked(|| {
             let (mut kept, new) = match self.load()? {
                 Some(kept) => (kept, false),
@@ -338,11 +352,27 @@ impl Store {
                 },
             };
             let (out, write) = change(&mut kept, new);
+            let mut synced = Ok(());
             if write {
                 self.save(&kept)?;
+                synced = self.sync();
             }
-            Ok(out)
+            Ok((out, synced))
         })
+    }
+
+    /// Makes the renames and deletes in the folder last through a power loss.
+    fn sync(&self) -> Result<(), String> {
+        let Some(dir) = &self.dir else { return Ok(()) };
+        loomfox_host::private_files::sync_dir(dir).map_err(|error| format!("{}: changed, but a power loss could undo it: {error}", dir.display()))
+    }
+
+    /// At launch: deletes the scratch files a crash left behind (one can hold the private key).
+    /// Makes nothing, and leaves a folder it can't trust to Remove all phones.
+    pub fn tidy(&self) {
+        if let Some(dir) = self.dir.as_ref().filter(|dir| dir.exists()) {
+            let _ = self.locked(|| sweep(dir).and(self.sync()));
+        }
     }
 
     /// How the record stands.
@@ -405,7 +435,7 @@ impl Store {
 
     /// Signs out the phone with key `key` (hex). True when it was paired.
     pub fn remove(&self, key: &str) -> Result<bool, String> {
-        let removed = self.change(|kept, _| {
+        let (removed, synced) = self.change_synced(|kept, _| {
             let before = kept.phones.len();
             kept.phones.retain(|each| each.key != key);
             let removed = kept.phones.len() != before;
@@ -421,12 +451,17 @@ impl Store {
                 Ok(())
             });
         }
-        Ok(removed)
+        synced.map(|()| removed)
     }
 
     fn put_seen(&self, seen: HashMap<String, Seen>) -> Result<(), String> {
         match self.seen_file() {
-            Some(file) => write_private(&file, &serde_json::to_string_pretty(&seen).map_err(|error| error.to_string())?),
+            Some(file) => {
+                write_private(&file, &serde_json::to_string_pretty(&seen).map_err(|error| error.to_string())?)?;
+                // Only shown, so one lost to a power loss is no error.
+                let _ = self.sync();
+                Ok(())
+            },
             None => {
                 *self.seen_here.lock().unwrap_or_else(|poison| poison.into_inner()) = seen;
                 Ok(())
@@ -453,24 +488,27 @@ impl Store {
     /// Remove all phones: deletes the key and the list (tampered or not), like changing a host
     /// key. The next pairing makes a new key, so every phone must pair again.
     pub fn reset(&self) -> Result<(), String> {
-        self.locked(|| {
+        // The one change that takes back a folder others can open: nothing in it is kept.
+        let take_back = |dir: &Path| loomfox_host::private_files::prepare_dir(dir).map_err(|error| format!("{}: {error}", dir.display()));
+        self.locked_in(take_back, || {
             // Counted first: a pairing that checks after this sees it, even if the delete fails.
             self.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            self.vault.reset()?;
+            let done = self.vault.reset();
             match self.seen_file() {
                 Some(file) => {
                     let _ = std::fs::remove_file(file);
                 },
                 None => self.seen_here.lock().unwrap_or_else(|poison| poison.into_inner()).clear(),
             }
-            Ok(())
+            done.and(self.sync())
         })
     }
 }
 
-/// A phone's name as shown: one line, at most 40 characters, no control characters.
+/// A phone's name as shown: one line, at most 40 characters, with no control characters and none
+/// that print as nothing or reorder the text around them (zero-width, bidi overrides).
 pub fn clean_name(name: &str) -> String {
-    let name: String = name.chars().filter(|c| !c.is_control()).take(40).collect();
+    let name: String = name.chars().filter(|c| !c.is_control() && !loomfox_core::visible::invisible(*c)).take(40).collect();
     let name = name.trim();
     if name.is_empty() { "Phone".into() } else { name.to_string() }
 }
@@ -479,8 +517,9 @@ pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// 32 bytes from exactly 64 lowercase hex digits, as [`hex`] writes them.
 pub fn unhex32(text: &str) -> Option<[u8; 32]> {
-    if text.len() != 64 || !text.is_ascii() {
+    if text.len() != 64 || !text.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) {
         return None;
     }
     let mut out = [0u8; 32];
@@ -490,99 +529,100 @@ pub fn unhex32(text: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-/// `file`'s text, None when there is no file. Refused when it is a link, isn't yours or
-/// anyone else can read it (as OpenSSH refuses such a key).
-fn read_private(file: &Path) -> Result<Option<String>, String> {
-    let meta = match std::fs::symlink_metadata(file) {
-        Ok(meta) => meta,
+/// `file`'s text, None when there is no file. Refused when it is a link, isn't yours, anyone
+/// else can read it (as OpenSSH refuses such a key) or it is over `max` bytes. All of it is asked
+/// of the opened file, so one swapped in meanwhile isn't read.
+fn read_private(file: &Path, max: u64) -> Result<Option<String>, String> {
+    use std::io::Read as _;
+    let opened = match loomfox_host::private_files::open_private(file) {
+        Ok(opened) => opened,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(format!("{}: {error}", file.display())),
     };
-    if !meta.file_type().is_file() {
-        return Err(format!("{} isn't a plain file.", file.display()));
+    let mut text = String::new();
+    opened.take(max + 1).read_to_string(&mut text).map_err(|error| format!("{}: {error}", file.display()))?;
+    if text.len() as u64 > max {
+        return Err(format!("{} is too big.", file.display()));
     }
-    if !loomfox_host::private_files::only_this_user(file).unwrap_or(false) {
-        return Err(format!("{} can be read by others: Loomfox won't use it.", file.display()));
-    }
-    // Opened without following a link, so one swapped in after the checks isn't read.
-    platform::read_no_follow(file).map(Some).map_err(|error| format!("{}: {error}", file.display()))
+    Ok(Some(text))
 }
 
-/// Writes `text` to `file` atomically, readable by you alone, in a folder only you can open.
-fn write_private(file: &Path, text: &str) -> Result<(), String> {
-    let dir = file.parent().ok_or("No folder.")?;
-    private_dir(dir)?;
+/// A number no other scratch name of this process has.
+fn next() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = dir.join(format!(".{}.{}.{n}.tmp", file.file_name().and_then(|name| name.to_str()).unwrap_or("file"), std::process::id()));
-    platform::write_new_private(&tmp, text.as_bytes()).map_err(|error| format!("{}: {error}", tmp.display()))?;
-    std::fs::rename(&tmp, file).map_err(|error| {
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Writes `text` to `file` atomically, readable by you alone. The caller holds the lock (which
+/// checked the folder) and flushes the folder afterwards ([`Store::sync`]).
+fn write_private(file: &Path, text: &str) -> Result<(), String> {
+    use std::io::Write as _;
+    let name = file.file_name().and_then(|name| name.to_str()).unwrap_or("file");
+    let tmp = file.with_file_name(format!(".{name}.{}.{}.tmp", std::process::id(), next()));
+    let written = loomfox_host::private_files::open_plain(&tmp, std::fs::OpenOptions::new().write(true).create_new(true)).and_then(|mut out| {
+        out.write_all(text.as_bytes())?;
+        out.sync_all()
+    });
+    written.and_then(|()| std::fs::rename(&tmp, file)).map_err(|error| {
         let _ = std::fs::remove_file(&tmp);
         format!("{}: {error}", file.display())
     })
 }
 
-/// Makes `dir` if needed, yours alone (0700; on Windows an access list naming only you), and
-/// refuses one that isn't a real folder of yours.
+fn remove(file: &Path) -> Result<(), String> {
+    match std::fs::remove_file(file) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(format!("{}: {error}", file.display())),
+        _ => Ok(()),
+    }
+}
+
+/// Deletes the scratch files [`write_private`] left in `dir` when Loomfox stopped partway. The
+/// caller holds the lock, so none is still being written.
+fn sweep(dir: &Path) -> Result<(), String> {
+    let mut done = Ok(());
+    for entry in std::fs::read_dir(dir).map_err(|error| format!("{}: {error}", dir.display()))? {
+        let entry = entry.map_err(|error| format!("{}: {error}", dir.display()))?;
+        let name = entry.file_name();
+        let ours = name.to_str().is_some_and(|name| {
+            name.ends_with(".tmp") && [KEY_FILE, PHONES_FILE, "seen.json"].iter().any(|file| name.strip_prefix('.').and_then(|name| name.strip_prefix(file)).is_some_and(|rest| rest.starts_with('.')))
+        });
+        if ours {
+            done = done.and(remove(&entry.path()));
+        }
+    }
+    done
+}
+
+/// The lock file in `dir`, made if there is none.
+fn lock_file(dir: &Path) -> Result<std::fs::File, String> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    loomfox_host::private_files::open_plain(&dir.join("phones.lock"), &mut options).map_err(|error| format!("{}: {error}", dir.display()))
+}
+
+/// Makes `dir` if there is none, yours alone (0700; on Windows an access list naming only you).
+/// One that is there already must be yours alone as it stands: others may have been in it, so it
+/// is refused ([`TAMPERED`]), not mended.
 fn private_dir(dir: &Path) -> Result<(), String> {
-    loomfox_host::private_files::prepare_dir(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+    if std::fs::symlink_metadata(dir).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) {
+        // Made aside and renamed, so another Loomfox never sees it half made. When another made
+        // it first, the rename fails and theirs is checked below. The lock file goes in before,
+        // because a rename may replace a folder that is still empty.
+        let aside = dir.with_file_name(format!(".bridge.{}.{}.tmp", std::process::id(), next()));
+        loomfox_host::private_files::prepare_dir(&aside).map_err(|error| format!("{}: {error}", aside.display()))?;
+        drop(lock_file(&aside)?);
+        if let Err(error) = std::fs::rename(&aside, dir) {
+            let _ = std::fs::remove_dir_all(&aside);
+            if !dir.exists() {
+                return Err(format!("{}: {error}", dir.display()));
+            }
+        }
+    }
     if !loomfox_host::private_files::only_this_user(dir).unwrap_or(false) {
-        return Err(format!("{} can be opened by others: Loomfox won't use it.", dir.display()));
+        return Err(TAMPERED.into());
     }
     Ok(())
 }
-
-/// Opening files without following links, made readable by you alone.
-mod platform {
-    use std::io::Write;
-    use std::path::Path;
-
-    /// Opens never follow a link in the file's place.
-    #[cfg(unix)]
-    fn no_follow(options: &mut std::fs::OpenOptions) {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-
-    #[cfg(not(unix))]
-    fn no_follow(_options: &mut std::fs::OpenOptions) {}
-
-    /// `file` opened for locking, made readable by you alone if new.
-    pub fn open_private(file: &Path) -> std::io::Result<std::fs::File> {
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true).write(true).create(true).truncate(false);
-        no_follow(&mut options);
-        let opened = options.open(file)?;
-        if !opened.metadata()?.file_type().is_file() {
-            return Err(std::io::Error::other("isn't a plain file"));
-        }
-        Ok(opened)
-    }
-
-    pub fn read_no_follow(file: &Path) -> std::io::Result<String> {
-        use std::io::Read;
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true);
-        no_follow(&mut options);
-        let mut opened = options.open(file)?;
-        if !opened.metadata()?.file_type().is_file() {
-            return Err(std::io::Error::other("isn't a plain file"));
-        }
-        let mut text = String::new();
-        opened.read_to_string(&mut text)?;
-        Ok(text)
-    }
-
-    pub fn write_new_private(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        no_follow(&mut options);
-        let mut out = options.open(file)?;
-        out.write_all(bytes)?;
-        out.sync_all()
-    }
-}
-
 
 #[cfg(test)]
 mod tests {
@@ -648,12 +688,76 @@ mod tests {
         let (_, phones) = files(&dir);
         write_private(&dir.join(PHONES_FILE), &format!("{phones}not a phone\n")).unwrap();
         assert_eq!(store.list().unwrap_err(), TAMPERED);
-        // A folder opened up to others is made yours alone again by the next change. The files'
-        // own checks are what refuse a key.
+        // A folder others can open: off for reading and changing alike, and never mended on the
+        // quiet. Only Remove all phones takes it back.
         store.reset().unwrap();
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         store.add(&[8u8; 32], "Other").unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(store.find(&[8u8; 32]).is_none(), "fails closed");
+        assert_eq!(store.state().unwrap(), State::Tampered);
+        assert_eq!(store.add(&[9u8; 32], "Third").unwrap_err(), TAMPERED);
+        assert_eq!(store.mac_key().unwrap_err(), TAMPERED);
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o755);
+        store.reset().unwrap();
         assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        store.add(&[9u8; 32], "Third").unwrap();
+        // A link to the real key, or in the folder's place, is refused too.
+        std::fs::rename(dir.join(KEY_FILE), tmp.path().join("key")).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("key"), dir.join(KEY_FILE)).unwrap();
+        assert!(store.find(&[9u8; 32]).is_none());
+        store.reset().unwrap();
+        store.add(&[9u8; 32], "Third").unwrap();
+        std::fs::rename(&dir, tmp.path().join("moved")).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("moved"), &dir).unwrap();
+        assert!(store.find(&[9u8; 32]).is_none());
+        assert_eq!(store.add(&[8u8; 32], "Other").unwrap_err(), TAMPERED);
+    }
+
+    #[test]
+    fn a_file_over_the_cap_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("bridge");
+        let store = Store::new(dir.clone());
+        store.add(&[7u8; 32], "Phone").unwrap();
+        let (_, phones) = files(&dir);
+        let padded = |len: u64| format!("{phones}#{}", "x".repeat(len as usize - phones.len() - 1));
+        write_private(&dir.join(PHONES_FILE), &padded(FILE_MAX)).unwrap();
+        assert!(store.find(&[7u8; 32]).is_some());
+        write_private(&dir.join(PHONES_FILE), &padded(FILE_MAX + 1)).unwrap();
+        assert!(store.find(&[7u8; 32]).is_none());
+        assert_eq!(store.state().unwrap(), State::Tampered);
+    }
+
+    #[test]
+    fn scratch_files_a_crash_left_go_at_launch_and_on_reset() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("bridge");
+        let store = Store::new(dir.clone());
+        store.tidy();
+        assert!(!dir.exists(), "tidying makes nothing");
+        store.add(&[7u8; 32], "Phone").unwrap();
+        let left = [".mac_key.1.0.tmp", ".authorized_phones.1.1.tmp", ".seen.json.1.2.tmp"].map(|name| dir.join(name));
+        let leave = || left.iter().for_each(|file| std::fs::write(file, "secret").unwrap());
+        let gone = || left.iter().all(|file| !file.exists());
+        std::fs::write(dir.join("notes.tmp"), "not ours").unwrap();
+        leave();
+        store.tidy();
+        assert!(gone());
+        assert!(store.find(&[7u8; 32]).is_some(), "the phones stay");
+        leave();
+        store.reset().unwrap();
+        assert!(gone());
+        assert!(dir.join("notes.tmp").exists());
+    }
+
+    #[test]
+    fn hex_is_64_lowercase_digits_and_names_show_as_they_read() {
+        assert_eq!(unhex32(&"0a".repeat(32)), Some([10u8; 32]));
+        for bad in ["0A".repeat(32), "+a".repeat(32), "0a".repeat(31), "0a".repeat(33), format!("{} ", "0a".repeat(31) + "0")] {
+            assert!(unhex32(&bad).is_none(), "{bad}");
+        }
+        assert_eq!(clean_name("\u{202e}Ren\u{200b}'s\u{2066} \u{feff}iPhone\u{7}"), "Ren's iPhone");
+        assert_eq!(clean_name("\u{200b}\u{202e}"), "Phone");
     }
 
     #[cfg(unix)]
@@ -719,6 +823,21 @@ mod tests {
         assert_eq!(stores[0].list().unwrap().len(), 50);
     }
 
+
+    #[test]
+    fn two_stores_making_the_folder_at_once_share_one() {
+        for _ in 0..100 {
+            let tmp = tempfile::tempdir().unwrap();
+            let stores: Vec<_> = (0..4).map(|_| Store::new(tmp.path().join("bridge"))).collect();
+            let start = std::sync::Barrier::new(stores.len());
+            let keys: Vec<[u8; 32]> = std::thread::scope(|scope| {
+                let made: Vec<_> = stores.iter().map(|store| scope.spawn(|| { start.wait(); store.mac_key().unwrap().public })).collect();
+                made.into_iter().map(|key| key.join().unwrap()).collect()
+            });
+            assert!(keys.iter().all(|key| *key == keys[0]));
+            assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1, "no folder left aside");
+        }
+    }
 
     #[test]
     fn the_macs_key_is_made_once_and_works_in_a_handshake() {

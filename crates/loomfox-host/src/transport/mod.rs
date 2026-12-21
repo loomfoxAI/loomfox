@@ -4,7 +4,7 @@
 //! too (Windows 10 1803 and later, through `uds_windows`), in a folder whose access list names
 //! only this user, and compares the peer process's user SID with ours.
 
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::Path;
 use std::process::Command;
@@ -31,8 +31,36 @@ pub fn prepare_dir(dir: &Path) -> io::Result<()> {
 /// private key: on Unix owned by this user with no group or other permissions; on Windows owned
 /// by this user (or SYSTEM or Administrators), with an access list that allows only this user,
 /// SYSTEM and Administrators.
+/// The check is made on what was opened, never following a link, not on the path.
 pub fn only_this_user(path: &Path) -> io::Result<bool> {
-    sys::only_this_user(path)
+    sys::only_this_user(&sys::open_any(path)?)
+}
+
+/// Opens `path` as `options` say, never following a link and refusing anything but a plain
+/// file. A file it makes is this user's alone (0600; on Windows, what its folder's access list
+/// says).
+pub fn open_plain(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
+    sys::no_follow(options);
+    let file = options.open(path)?;
+    if !sys::is_plain(&file)? {
+        return Err(io::Error::other("isn't a plain file"));
+    }
+    Ok(file)
+}
+
+/// Opens `path` to read if it is a plain file of this user's alone ([`only_this_user`], asked of
+/// the opened file, so one swapped in afterwards is never the one read).
+pub fn open_private(path: &Path) -> io::Result<File> {
+    let file = open_plain(path, OpenOptions::new().read(true))?;
+    if !sys::only_this_user(&file)? {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "others can read it, or it isn't yours"));
+    }
+    Ok(file)
+}
+
+/// Makes the renames and deletes in `dir` last through a power loss.
+pub fn sync_dir(dir: &Path) -> io::Result<()> {
+    sys::sync_dir(dir)
 }
 
 /// Takes `lock` for this process's lifetime (it is released when the process exits). `None`

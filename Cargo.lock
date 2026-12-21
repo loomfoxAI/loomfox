@@ -4197,7 +4197,6 @@ dependencies = [
  "curve25519-dalek",
  "getrandom 0.3.4",
  "if-addrs",
- "libc",
  "loomfox-core",
  "loomfox-host",
  "qrcode",

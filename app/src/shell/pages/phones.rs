@@ -75,6 +75,7 @@ impl Shell {
             let started = cx
                 .background_executor()
                 .spawn(async move {
+                    store.tidy();
                     match store.list() {
                         Ok(phones) if !phones.is_empty() => Some(starting()),
                         _ => None,

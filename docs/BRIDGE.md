@@ -142,13 +142,19 @@ The phone pins the Mac's public key from the QR code, the way `known_hosts` pins
 The two trust files are checked on every read, the way OpenSSH checks a private key, and
 refused when they fail:
 
-- the folder must be a real folder of yours. Each change sets it back to 0700, or on Windows to
-  an access list that names only you. Reads check the files, not the folder;
+- the folder must be a real folder (never a link) of yours that nobody else can open: 0700, or
+  on Windows an access list like the files' below. Reads and changes both check it. One opened
+  up to others is refused, not mended, until you use Remove all phones;
 - each file is a plain file (never a link) that you own and nobody else can read. On Unix
   that means no group or other permissions. On Windows the owner and every entry in the access
-  list must be you, SYSTEM or Administrators, as OpenSSH for Windows requires. Files are
-  opened with `O_NOFOLLOW` (on Unix), and new ones are written to a scratch name and renamed
-  into place.
+  list must be you, SYSTEM or Administrators, as OpenSSH for Windows requires. Links
+  are never followed (`O_NOFOLLOW`, or `FILE_FLAG_OPEN_REPARSE_POINT` on Windows), the owner and
+  permissions are read from the opened file rather than its path, and at most 256 KB is read.
+
+New files are written to a scratch name, flushed and renamed into place, and the folder is
+flushed after each change, so a sign-out or Remove all phones survives a power loss. If that
+last flush fails, Settings › Phones says so. Scratch files left by a crash are deleted at the
+next launch and by Remove all phones.
 
 A key or list that fails the checks, or doesn't parse, turns pairing off. It is never read as
 "no phones". Settings › Phones then offers Remove all phones. Deleting a phone's line from
@@ -183,6 +189,16 @@ it keeps to these rules:
   `authorized_phones` put back beside the new key brings nobody back, because those phones
   pinned the old key. Putting back the old `mac_key` as well undoes the rotation; that is the
   accepted limit above. This is the answer to a suspected break-in, like changing a host key.
+
+Two smaller limits, also left as they are:
+
+- **macOS extended access lists aren't checked.** A 0600 file can still be opened to someone
+  else with `chmod +a`, which only you or an administrator can do. OpenSSH doesn't check them
+  either.
+- **Remove all phones stops a pairing in progress only in the same Loomfox.** The count of
+  resets that a pairing checks before it writes is kept per process. If a second copy of the app
+  removes all phones while the first is in the middle of a pairing, that phone can still be
+  added. It shows in Paired phones, where you can sign it out.
 
 Not covered in v1:
 
