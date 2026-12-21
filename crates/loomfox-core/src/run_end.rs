@@ -202,6 +202,15 @@ pub fn hand_back(company: &Path, run: &Run) {
     }
 }
 
+/// Mail was just put in the box of dispatch `n`. If its session ended meanwhile, its mail was
+/// handed back before this one came: this goes the same way now, so none waits for a program
+/// that is gone. (A run that only reported, [`How::Done`], still runs, and gets its mail.)
+pub fn posted(company: &Company, n: u32) {
+    if let Some(run) = dispatch::get(company, n).filter(|run| exit_line(&run.session_file).is_some()) {
+        hand_back(&company.path, &run);
+    }
+}
+
 /// The session files whose programs run: the session host's live sessions and the app's own
 /// terminals. Paths are kept and compared canonically, so a root reached through a symlink
 /// (`/var` and `/private/var`) is one root.
