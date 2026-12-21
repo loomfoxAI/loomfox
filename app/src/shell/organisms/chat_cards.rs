@@ -301,6 +301,7 @@ impl Shell {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.ch.proposal = Some(n);
+                            this.ch.task_draft = None;
                             cx.notify();
                         })),
                 );
@@ -318,6 +319,7 @@ impl Shell {
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.ch.proposal = Some(n);
+                            this.ch.task_draft = None;
                         cx.notify();
                     }))
                     .child(fox_avatar(&hire.name, fox.and_then(|fox| fox.portrait.as_ref()), 34.0))

@@ -924,6 +924,7 @@ impl Shell {
                 let _ = shot.update(cx, |this, cx| this.reply_screenshot(cx));
             }),
             None,
+            None,
         );
         let chips = crate::shell::molecules::composer::chips(
             probe,

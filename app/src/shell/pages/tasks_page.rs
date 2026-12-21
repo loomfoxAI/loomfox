@@ -25,6 +25,7 @@ use crate::tokens::icons::{
     CHECK, CHEVRON_DOWN, ELLIPSIS, FOLDER, GIT_PULL_REQUEST, LINK, LIST, MINUS, PLUS, SEARCH, SQUARE_CHECK, SQUARE_KANBAN, icon,
 };
 use crate::tokens::theme::Theme;
+use crate::ui::button::{Button, ButtonSize, ButtonVariant};
 use crate::ui::dropdown_menu::{DropdownMenu, MenuItem};
 use crate::ui::input::TextInput;
 use crate::ui::popover::{Align, Side};
@@ -2088,59 +2089,33 @@ impl Shell {
         let box_frame = || div().p(px(14.0)).rounded(px(12.0)).border_1().border_color(hex(0x2a2a2d)).bg(hex(0x121214));
         let project = self.tk.new_project.as_ref().and_then(|id| company.projects.iter().find(|project| &project.id == id));
         let bot = self.tk.new_bot.as_ref().and_then(|id| company.profile(id)).or_else(|| default_bot(company));
-        let mut project_menu = DropdownMenu::new("tasks-new-project", self.tk.menu == Some(Menu::NewProject))
-            .side(Side::Bottom)
-            .align(Align::Start)
-            .width(px(200.0))
-            .trigger(probed(
-                "tasks-new-project",
-                pill("tasks-new-project-trigger", false, theme)
-                    .py(px(4.0))
-                    .text_size(px(12.5))
-                    .child(icon(FOLDER).size(px(12.0)).text_color(theme.muted_foreground))
-                    .child(project.map_or(t!("tasks.no_project").into_owned(), |project| project.name.clone()))
-                    .child(icon(CHEVRON_DOWN).size(px(11.0)).text_color(theme.muted_foreground)),
-            ))
-            .on_open_change(cx.listener(|this, open: &bool, _, cx| {
-                this.tk.menu = open.then_some(Menu::NewProject);
-                cx.notify();
-            }));
-        if company.projects.is_empty() {
-            project_menu = project_menu.label(t!("tasks.no_projects"));
-        }
-        for each in company.projects.iter().filter(|project| !project.hidden) {
-            let id = each.id.clone();
-            project_menu = project_menu.item(MenuItem::new(each.name.clone()).radio(project.is_some_and(|p| p.id == each.id)).on_select(cx.listener(move |this, _, _, cx| {
-                this.tk.new_project = Some(id.clone());
+        let project_menu = project_picker(
+            "tasks-new-project",
+            self.tk.menu == Some(Menu::NewProject),
+            company,
+            project.map(|project| project.id.as_str()),
+            |this, open, _| this.tk.menu = open.then_some(Menu::NewProject),
+            std::rc::Rc::new(|this: &mut Shell, id: Option<String>, _: &mut Context<Shell>| {
+                this.tk.new_project = id;
                 this.tk.menu = None;
-                cx.notify();
-            })));
-        }
-        let mut bot_menu = DropdownMenu::new("tasks-new-bot", self.tk.menu == Some(Menu::NewBot))
-            .side(Side::Bottom)
-            .align(Align::Start)
-            .width(px(200.0))
-            .trigger(probed(
-                "tasks-new-bot",
-                pill("tasks-new-bot-trigger", false, theme)
-                    .py(px(4.0))
-                    .text_size(px(12.5))
-                    .children(bot.map(|fox| fox_badge(&fox.name, fox.portrait.as_ref(), 14.0)))
-                    .child(bot.map_or(t!("tasks.no_bot").into_owned(), |fox| fox.name.clone()))
-                    .child(icon(CHEVRON_DOWN).size(px(11.0)).text_color(theme.muted_foreground)),
-            ))
-            .on_open_change(cx.listener(|this, open: &bool, _, cx| {
-                this.tk.menu = open.then_some(Menu::NewBot);
-                cx.notify();
-            }));
-        for fox in hired.iter().filter(|fox| fox.blocked.is_none()) {
-            let id = fox.id.clone();
-            bot_menu = bot_menu.item(MenuItem::new(fox.name.clone()).radio(bot.is_some_and(|b| b.id == fox.id)).on_select(cx.listener(move |this, _, _, cx| {
-                this.tk.new_bot = Some(id.clone());
+            }),
+            theme,
+            cx,
+        );
+        let bot_menu = bot_picker(
+            "tasks-new-bot",
+            self.tk.menu == Some(Menu::NewBot),
+            company,
+            bot,
+            false,
+            |this, open, _| this.tk.menu = open.then_some(Menu::NewBot),
+            std::rc::Rc::new(|this: &mut Shell, id: Option<String>, _: &mut Context<Shell>| {
+                this.tk.new_bot = id;
                 this.tk.menu = None;
-                cx.notify();
-            })));
-        }
+            }),
+            theme,
+            cx,
+        );
         let orange_button = |id: &'static str, label: SharedString, keys: &'static str| {
             div()
                 .id(id)
@@ -2312,6 +2287,134 @@ impl Shell {
             )
             .into_any_element()
     }
+}
+
+/// The task panel's width beside a chat: the workflow draft's there.
+const CHAT_PANEL_W: f32 = 400.0;
+
+/// A panel at the right of a DM or channel, framed as the workflow draft is there: a bar with
+/// its name and Close, then `body`, on the panel colour. `id` names it and its Close
+/// (`{id}-close`) for tests and screenshots.
+pub(in crate::shell) fn chat_panel(
+    id: &'static str,
+    name: String,
+    close: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+    body: AnyElement,
+    theme: &Theme,
+) -> AnyElement {
+    let close_id = format!("{id}-close");
+    let bar = div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_between()
+        .px_4()
+        .py_3()
+        .border_b_1()
+        .border_color(theme.border)
+        .child(div().font_weight(FontWeight::SEMIBOLD).child(name))
+        .child(probed(close_id.clone(), Button::new(SharedString::from(close_id), t!("dm.close").to_string()).variant(ButtonVariant::Ghost).size(ButtonSize::Xs).on_click(close)));
+    probed(
+        id,
+        div().id(id).flex_none().w(px(CHAT_PANEL_W)).h_full().flex().flex_col().border_l_1().border_color(theme.border).bg(brand::panel()).child(bar).child(body),
+    )
+}
+
+/// What a project or bot picker does with a pick (a project id; a bot id, `None` for you).
+pub(in crate::shell) type Pick = std::rc::Rc<dyn Fn(&mut Shell, Option<String>, &mut Context<Shell>)>;
+
+/// The project pill of a task form: the project picked and a menu of the company's projects.
+/// `id` names the menu and its trigger (`{id}`); `open` and `on_open` keep the menu's state.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::shell) fn project_picker(
+    id: &'static str,
+    open: bool,
+    company: &CompanyView,
+    picked: Option<&str>,
+    on_open: impl Fn(&mut Shell, bool, &mut Context<Shell>) + 'static,
+    pick: Pick,
+    theme: &Theme,
+    cx: &mut Context<Shell>,
+) -> DropdownMenu {
+    let project = picked.and_then(|id| company.projects.iter().find(|project| project.id == id));
+    let mut menu = DropdownMenu::new(id, open)
+        .side(Side::Bottom)
+        .align(Align::Start)
+        .width(px(200.0))
+        .trigger(probed(
+            id,
+            pill(SharedString::from(format!("{id}-trigger")), false, theme)
+                .py(px(4.0))
+                .text_size(px(12.5))
+                .child(icon(FOLDER).size(px(12.0)).text_color(theme.muted_foreground))
+                .child(project.map_or(t!("tasks.no_project").into_owned(), |project| project.name.clone()))
+                .child(icon(CHEVRON_DOWN).size(px(11.0)).text_color(theme.muted_foreground)),
+        ))
+        .on_open_change(cx.listener(move |this, open: &bool, _, cx| {
+            on_open(this, *open, cx);
+            cx.notify();
+        }));
+    if company.projects.is_empty() {
+        menu = menu.label(t!("tasks.no_projects"));
+    }
+    for each in company.projects.iter().filter(|project| !project.hidden) {
+        let (id, pick) = (each.id.clone(), pick.clone());
+        menu = menu.item(MenuItem::new(each.name.clone()).radio(project.is_some_and(|p| p.id == each.id)).on_select(cx.listener(move |this, _, _, cx| {
+            pick(this, Some(id.clone()), cx);
+            cx.notify();
+        })));
+    }
+    menu
+}
+
+/// The bot pill of a task form: who gets it, and a menu of the hired bots (first You, when
+/// `you` lets the task be yours). `None` picked shows You when `you`, else No bot.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::shell) fn bot_picker(
+    id: &'static str,
+    open: bool,
+    company: &CompanyView,
+    picked: Option<&FoxView>,
+    you: bool,
+    on_open: impl Fn(&mut Shell, bool, &mut Context<Shell>) + 'static,
+    pick: Pick,
+    theme: &Theme,
+    cx: &mut Context<Shell>,
+) -> DropdownMenu {
+    let none = if you { t!("common.you").into_owned() } else { t!("tasks.no_bot").into_owned() };
+    let mut menu = DropdownMenu::new(id, open)
+        .side(Side::Bottom)
+        .align(Align::Start)
+        .width(px(200.0))
+        .trigger(probed(
+            id,
+            pill(SharedString::from(format!("{id}-trigger")), false, theme)
+                .py(px(4.0))
+                .text_size(px(12.5))
+                .children(picked.map(|fox| fox_badge(&fox.name, fox.portrait.as_ref(), 14.0)))
+                .when(picked.is_none() && you, |this| this.child(you_avatar(14.0, theme)))
+                .child(picked.map_or(none, |fox| fox.name.clone()))
+                .child(icon(CHEVRON_DOWN).size(px(11.0)).text_color(theme.muted_foreground)),
+        ))
+        .on_open_change(cx.listener(move |this, open: &bool, _, cx| {
+            on_open(this, *open, cx);
+            cx.notify();
+        }));
+    if you {
+        let pick = pick.clone();
+        menu = menu.item(MenuItem::new(t!("common.you").into_owned()).radio(picked.is_none()).on_select(cx.listener(move |this, _, _, cx| {
+            pick(this, None, cx);
+            cx.notify();
+        })));
+    }
+    for fox in company.profiles.iter().filter(|fox| !fox.pending && fox.blocked.is_none()) {
+        let (id, pick) = (fox.id.clone(), pick.clone());
+        menu = menu.item(MenuItem::new(fox.name.clone()).radio(picked.is_some_and(|b| b.id == fox.id)).on_select(cx.listener(move |this, _, _, cx| {
+            pick(this, Some(id.clone()), cx);
+            cx.notify();
+        })));
+    }
+    menu
 }
 
 /// A task status's shape, as the list's groups draw it.

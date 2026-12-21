@@ -269,6 +269,8 @@ pub(in crate::shell) struct ChannelUi {
     pub pending_seq: u64,
     /// The hire proposal whose Details is open beside the stream, by approval number.
     pub proposal: Option<u32>,
+    /// A new task being drafted at the right of a DM, channel or your notes.
+    pub task_draft: Option<crate::shell::organisms::chat_task_draft::TaskDraft>,
     /// The stream's scroll (your notes' too) and the thread's: they follow what arrives while
     /// you are at the bottom, and go down to your own posts.
     pub scroll: ChatScroll,
@@ -351,6 +353,7 @@ impl ChannelUi {
             pending: Vec::new(),
             pending_seq: 0,
             proposal: None,
+            task_draft: None,
             scroll: ChatScroll::default(),
             thread_scroll: ChatScroll::default(),
             opened: (String::new(), 0),
@@ -616,6 +619,7 @@ impl Shell {
         if self.ch.data.as_ref().is_none_or(|data| data.name != name) {
             self.ch.data = None;
             self.ch.thread = None;
+            self.ch.task_draft = None;
             self.ch.notice = None;
             self.ch.heads_up = None;
             // A project's channel opens with who is in it at the right.
@@ -645,6 +649,7 @@ impl Shell {
         if self.ch.data.as_ref().is_none_or(|data| data.name != NOTES) {
             self.ch.data = None;
             self.ch.thread = None;
+            self.ch.task_draft = None;
             self.ch.notice = None;
             self.ch.heads_up = None;
         }
@@ -2299,6 +2304,7 @@ impl Shell {
                 move |this: &mut Shell, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Shell>| {
                     cx.stop_propagation();
                     this.ch.thread = Some(root.clone());
+                    this.ch.task_draft = None;
                     this.direct.side = None;
                     cx.notify();
                 }
@@ -2466,6 +2472,7 @@ impl Shell {
         let panel = self
             .proposal_panel(company, theme, cx)
             .or(side)
+            .or_else(|| self.chat_task_draft_panel(company, theme, cx))
             .or_else(|| {
                 self.ch.thread.clone().and_then(|root| {
                     let first = posts.iter().find(|post| post.id == root)?;
@@ -3179,8 +3186,7 @@ impl Shell {
         let ready = self.ch.data.as_ref().is_some_and(|data| data.name == NOTES);
         let shown: Vec<&Post> = posts.iter().collect();
         let frame = if ready { self.list_frame(&self.ch.scroll, NOTES, &shown, NOTES, None, pinned_n, cx) } else { Frame::default() };
-        div()
-            .relative()
+        let column = div()
             .flex_1()
             .min_w_0()
             .h_full()
@@ -3210,7 +3216,16 @@ impl Shell {
                     .gap_2()
                     .children(self.ch.notice.clone().map(|notice| probed("ch-notice", div().text_xs().text_color(brand::fox_orange()).child(notice))))
                     .child(self.channel_composer(company, false, &t!("ch.notes_composer"), theme, cx)),
-            )
+            );
+        // A task drafted or touched here sits at the right, as in a channel.
+        div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .child(column)
+            .children(self.chat_task_draft_panel(company, theme, cx))
             .children(self.attach_preview(theme, cx))
             .children(self.picture_view(theme, cx))
             .into_any_element()
@@ -3225,7 +3240,7 @@ impl Shell {
         let link = |probe: String, label: String| action_chip(SharedString::from(probe), theme).child(label);
         let task = probed(
             format!("nt-task-{key}"),
-            link(format!("nt-task-{key}"), t!("ch.make_task").to_string()).on_click(cx.listener(move |this, _, _, cx| this.task_from_note(&made, cx))),
+            link(format!("nt-task-{key}"), t!("ch.make_task").to_string()).on_click(cx.listener(move |this, _, window, cx| this.task_from_note(&made, window, cx))),
         );
         div()
             .flex()
@@ -3251,71 +3266,26 @@ impl Shell {
             .into_any_element()
     }
 
-    /// Make a task: a queued task for you (no bot) in the first project, its title the note's
-    /// first line and its description the whole note. Loomfox notes it under the note, which
-    /// shows it as a task card.
-    fn task_from_note(&mut self, note: &Post, cx: &mut Context<Self>) {
-        let Some(company) = self.current_company() else { return };
-        let Some(project) = self.listed_projects().first().and_then(|ix| company.projects.get(*ix)) else {
-            self.ch.notice = Some(t!("ch.add_project_first").to_string());
-            cx.notify();
-            return;
-        };
-        let (project_path, company_path) = (project.path.clone(), company.path.clone());
-        let title: String = note.text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default().chars().take(80).collect();
-        let new = loomfox_core::task::NewTask { title, body: note.text.trim().to_string(), ..Default::default() };
+    /// Make a task: the draft beside your notes, for you in the first project, its title the
+    /// note's first line and what it is for the whole note. Once made, Loomfox notes it under
+    /// the note, which shows it as a task card.
+    pub(in crate::shell) fn task_from_note(&mut self, note: &Post, window: &mut Window, cx: &mut Context<Self>) {
         // A skill's answer: under the note it answers.
         let root = note.thread.clone().unwrap_or_else(|| note.id.clone());
-        let job = cx.background_executor().spawn(async move {
-            let made = loomfox_core::task::create(&loomfox_core::Project::open(project_path), &new)?;
-            let id = made.id.clone().unwrap_or_else(|| made.key.clone());
-            channel::note(&channel::notes(&company_path), &root, &t!("ch.made_from_note", id = id))?;
-            Ok::<_, String>(())
-        });
-        cx.spawn(async move |this, cx| {
-            let result = job.await;
-            let _ = this.update(cx, |this, cx| {
-                this.ch.notice = result.err();
-                this.reload(cx);
-                this.load_channel(cx);
-                cx.notify();
-            });
-        })
-        .detach();
+        self.open_task_draft(crate::shell::organisms::chat_task_draft::DraftFrom::Note { root }, &note.text, None, None, window, cx);
     }
 
-    /// Make this a task, for a bot's answer in channel `channel`: a queued task for you in the
-    /// channel's project (the first project when it has none), its title the answer's first
-    /// line and its description the whole answer. Loomfox notes it in the answer's thread.
-    pub(in crate::shell) fn task_from_answer(&mut self, channel: &str, answer: &Post, cx: &mut Context<Self>) {
+    /// Make this a task, for a bot's answer in channel `channel`: the draft beside the channel,
+    /// for you in the channel's project (the first project when it has none), its title the
+    /// answer's first line and what it is for the whole answer. Once made, Loomfox notes it in
+    /// the answer's thread.
+    pub(in crate::shell) fn task_from_answer(&mut self, channel: &str, answer: &Post, window: &mut Window, cx: &mut Context<Self>) {
         let Some(company) = self.current_company() else { return };
-        let Some(item) = company.channels.iter().find(|item| item.name == channel).cloned() else { return };
-        let own = item.project.as_deref().and_then(|id| company.projects.iter().find(|project| project.id == id));
-        let Some(project) = own.or_else(|| self.listed_projects().first().and_then(|ix| company.projects.get(*ix))) else {
-            self.ch.notice = Some(t!("ch.add_project_first").to_string());
-            cx.notify();
-            return;
-        };
-        let project_path = project.path.clone();
-        let title: String = answer.text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default().chars().take(80).collect();
-        let new = loomfox_core::task::NewTask { title, body: answer.text.trim().to_string(), ..Default::default() };
+        let Some(item) = company.channels.iter().find(|item| item.name == channel) else { return };
+        let project = item.project.clone().filter(|id| company.projects.iter().any(|project| &project.id == id));
         let root = answer.thread.clone().unwrap_or_else(|| answer.id.clone());
-        let job = cx.background_executor().spawn(async move {
-            let made = loomfox_core::task::create(&loomfox_core::Project::open(project_path), &new)?;
-            let id = made.id.clone().unwrap_or_else(|| made.key.clone());
-            channel::note(&item, &root, &t!("ch.made_from_answer", id = id))?;
-            Ok::<_, String>(())
-        });
-        cx.spawn(async move |this, cx| {
-            let result = job.await;
-            let _ = this.update(cx, |this, cx| {
-                this.ch.notice = result.err();
-                this.reload(cx);
-                this.load_channel(cx);
-                cx.notify();
-            });
-        })
-        .detach();
+        let from = crate::shell::organisms::chat_task_draft::DraftFrom::Answer { channel: channel.to_string(), root };
+        self.open_task_draft(from, &answer.text, project, None, window, cx);
     }
 
     /// [`busy_line`] under the box it was posted from (the thread's, or the channel's).
@@ -3717,6 +3687,7 @@ impl Shell {
     pub(crate) fn screenshot_thread(&mut self, id: String, cx: &mut Context<Self>) {
         self.ch.panel = None;
         self.ch.thread = Some(id);
+        self.ch.task_draft = None;
         cx.notify();
     }
 
@@ -4027,6 +3998,7 @@ impl Shell {
                 .children(footer)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.ch.thread = Some(root.clone());
+                    this.ch.task_draft = None;
                     cx.notify();
                 }))
         } else {
@@ -4082,6 +4054,7 @@ impl Shell {
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.ch.thread = Some(root.clone());
+                    this.ch.task_draft = None;
                     cx.notify();
                 }))
         };
@@ -4287,6 +4260,7 @@ impl Shell {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
                         this.ch.thread = Some(root.clone());
+                    this.ch.task_draft = None;
                         this.direct.side = None;
                         let handle = this.ch.reply.focus_handle(cx);
                         window.focus(&handle, cx);
@@ -4685,6 +4659,7 @@ impl Shell {
             })
         };
         let mention_input = input.clone();
+        let draft_input = input.clone();
         let attach = crate::shell::molecules::composer::attach_menu(
             place,
             self.ch.attach_menu == Some(in_thread),
@@ -4721,6 +4696,12 @@ impl Shell {
                 let handle = mention_input.focus_handle(cx);
                 window.focus(&handle, cx);
                 cx.notify();
+            }))),
+            // New task: drafted at the right from what the box holds (it stays in the box).
+            Some(act(Box::new(move |this, window, cx| {
+                this.ch.attach_menu = None;
+                let typed = draft_input.read(cx).text().to_string();
+                this.draft_from_box(typed, None, window, cx);
             }))),
         );
         // The mic starts the system's dictation into this box: speak, and the words (Korean
