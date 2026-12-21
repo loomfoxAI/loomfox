@@ -5,10 +5,11 @@ connectors stay on the Mac. The phone connects straight to the Mac, over the sam
 Tailscale. There is no relay and no Loomfox server in between. This page covers the protocol
 (version 1) and the threat model.
 
-Code: `crates/loomfox-bridge` (`proto`, `pairing`, `store`, `listen`, `Service`), the
-phone-facing actions in `crates/loomfox-host/src/actions.rs` (`Caller::Phone`), Settings ›
-Phones in `app/src/shell/pages/phones.rs`, and `loomfox bridge --listen` in
-`crates/loomfox-cli/src/bridge.rs`.
+Code: `crates/loomfox-bridge` (`proto`, `pairing`, `store`, `keychain`, `listen`, `Service`),
+the phone-facing actions in `crates/loomfox-host/src/actions.rs` (`Caller::Phone`), and
+Settings › Phones in `app/src/shell/pages/phones.rs`. Only the app listens for phones, and only
+while it runs. No command starts a listener. A listener that runs without the app could come
+later as a separate signed helper.
 
 ## What a phone can do
 
@@ -56,20 +57,21 @@ only calls the same functions the desktop calls.
    its name and the token, encrypted to the Mac key it read from the QR code.
 4. The Mac pairs the phone only when the phone's first request arrives after the handshake.
    That request proves the phone holds the handshake's ephemeral key, so a replayed first
-   message pairs nothing. The Mac then checks the token again (in constant time), burns it and
-   stores the phone's public key.
+   message pairs nothing. The token check at the handshake only reads the code and changes
+   nothing. Then, holding the code's lock, the Mac checks that it hasn't stopped, checks the
+   token again (in constant time), burns it and stores the phone. That way two phones can't
+   both use one code, and no phone is paired after the listener stops.
 
-Codes are made only by the app. `loomfox bridge --listen` serves phones that are already paired
-and never shows or accepts a code. So an agent that got past the CLI's agent check
-(`LOOMFOX_SESSION`) still couldn't pair a phone of its own.
+Only the app makes codes, and only the app listens. No command shows or accepts a code.
 
 What makes a code stop working:
 
 | Event | Result |
 |---|---|
-| A wrong token | The code shown is cancelled, and you show a new one |
+| A wrong token | Refused, and that address waits (see below). The code shown keeps working: it is 32 random bytes, so guessing gets nowhere, and cancelling it would let anyone on the Wi-Fi stop you pairing |
 | A token after 10 minutes, or after the code is used, cancelled or replaced | Refused |
-| Two phones racing with one code | The first phone's first request wins |
+| Two phones racing with one code | The first to burn it is paired; the other gets no answer |
+| The listener stopping (Settings closed, app quitting) | The code is cleared, and connections still in their handshake are closed |
 
 ## Wire format
 
@@ -92,9 +94,9 @@ messages are used.
 ## The listener
 
 - **Off by default.** The app starts it at launch only when a phone is paired, or when you
-  show a code. It stops when the last phone is signed out and no code is shown.
-  `loomfox bridge --listen` refuses to start with no phone paired, and stops when the last one
-  is signed out.
+  show a code. It stops when the last phone is signed out and no code is shown, and when the
+  app quits. Phone pairing is offered on macOS only for now. On Windows and Linux the page
+  says so and nothing listens.
 - **Where it binds.** Private LAN IPv4 addresses (10/8, 172.16/12, 192.168/16) and Tailscale
   addresses: `fd7a:115c:a1e0::/48`, and 100.64/10 only on Tailscale's own interface (`utun*`,
   `tailscale*`), since that range is also used by carriers' shared NAT. It never binds a public
@@ -111,9 +113,12 @@ messages are used.
   An unknown key, a missing or wrong token, a key that isn't for this Mac, and a request in
   pieces all end the connection with no answer and no app data.
 - **After it has proved itself:**
-  - each request is checked against the paired list again;
+  - each request is checked against the paired list again, after taking the action lock that
+    Sign out also takes, so once Sign out returns no action from that phone can start;
   - one phone action runs at a time;
-  - at most 60 requests per 10 seconds;
+  - at most 2 connections per phone, and at most 60 requests per 10 seconds per phone over all
+    its connections (reconnecting doesn't reset it). Going over ends the connection, and the
+    address waits;
   - a connection idle for 10 minutes is closed.
 - **Sign out.** Sign out removes the phone's key and shuts its open connections at once. A
   watcher re-reads the list twice a second, so a phone signed out by another Loomfox process
@@ -121,14 +126,26 @@ messages are used.
 
 ## What's kept on the Mac
 
-Everything lives in `bridge/` in Loomfox's state folder (`LOOMFOX_STATE_DIR`, else the app's
-own folder). It is never in the Loomfox folder, which agents can write. The folder is 0700.
-
-- `mac-key.json` (0600) holds the Mac's static key pair. It is made the first time the listener
-  starts. A key file that others can read is refused.
-- `phones.json` (0600) holds the paired phones: public key, name, when paired, when last seen
-  and over what. Writes take `phones.lock`, so no writer puts back a phone that another writer
-  signed out. A list that can't be read is an error, never treated as "no phones".
+- **The bridge's secret** is 32 random bytes in the macOS Keychain (service "Loomfox bridge").
+  The app makes it the first time it pairs a phone. Because the app created the item, the
+  item's access list trusts only that app, by its code signature. Another program running as
+  you, a bot's shell included, can't read it unless macOS asks you first. The app reads it
+  once per run. Only "no such item" makes a new one. Any other Keychain error (refused,
+  cancelled, a build signed differently) stops the phone link and makes nothing new, because
+  a new secret would make every pairing look forged.
+- **The Mac's static key** is derived from that secret (HMAC-SHA256), so it is never written to
+  disk, and no file holds a key that could stand in for the Mac.
+- **`phones.json`** (0600, in `bridge/` in Loomfox's state folder, which is 0700) holds the
+  paired phones: public key, name, when paired, when last seen and over what. Each entry
+  carries an HMAC-SHA256 over its key, name and pairing time, keyed from the bridge's secret.
+  An entry without a valid MAC is ignored, logged, and dropped at the next write. That covers
+  an entry planted by something else, an entry with a changed name or key, and an entry
+  written under another secret. Writes take `phones.lock`, so no writer puts back a phone that
+  another writer signed out. A list that can't be read is an error, never treated as
+  "no phones".
+- **The state folder** a release app uses is always its own platform folder.
+  `LOOMFOX_STATE_DIR` counts only in debug builds and tests. Screenshot builds use their
+  scratch folder and a made-up secret, never the Keychain.
 
 ## Threat model
 
@@ -137,8 +154,8 @@ own folder). It is never in the Loomfox folder, which agents can write. The fold
 | Someone on the same network | Connect, replay a captured message 1 | Without the Mac's key (only in the QR code) they can't form a message 1 the Mac accepts. A replay gets the Mac's message 2, but without the ephemeral key no request follows, so nothing is paired or answered. Failures back the address off. |
 | Someone who photographs the QR code | Pair a phone within 10 minutes, before yours | The code works once. Their phone appears in Paired phones, where you sign it out. Show codes only where nobody else can see them. |
 | A stolen, paired phone | The v1 actions until signed out | No terminal, files, settings, folder grants or Always allow. Sign it out in Settings › Phones and it is cut off at once. |
-| A bot's agent on this Mac | Run `loomfox bridge`, or read and write files as you | `loomfox bridge` is refused in agent sessions, and even past that check no command makes a pairing code. But agents run as your user: one that can write Loomfox's state folder could add its own key to `phones.json` or read `mac-key.json`. That is the same boundary Loomfox's command records in that folder already rely on (agents aren't meant to reach it), not a new one. |
-| A compromised Mac account | Everything | Out of scope: it has the key files and Loomfox itself. |
+| A bot's agent on this Mac | Run `loomfox`, or read and write files as you | No command listens for phones or makes a pairing code. An entry it writes into `phones.json` has no valid MAC, so it is ignored. The Mac's key isn't on disk to read. It can't get the secret from the Keychain without a macOS prompt naming the program. What it can still do: put back an older copy of `phones.json`. That brings back a phone you signed out, if that phone's owner still has its key, and the phone then shows up again in Paired phones. It can also delete the list, which signs every phone out. |
+| A compromised Mac account | Everything | Out of scope: it can approve the Keychain prompt, and it has Loomfox itself. |
 
 Not covered in v1:
 
@@ -146,7 +163,10 @@ Not covered in v1:
   prompt comes from the firewall, not from Loomfox.
 - Push alerts. The hook for them is `listen` plus `Service::needs`. Alerts will carry only a
   short line ("Mira needs you").
-- Rotating the Mac's key. Delete `mac-key.json` and pair every phone again.
+- Rotating the Mac's key. Delete the "Loomfox bridge" Keychain item and pair every phone
+  again.
+- Rollback of `phones.json` (see the threat model). A counter kept in the Keychain beside the
+  secret would catch it.
 - Session questions read from a terminal, which are answered on the Mac.
 
 ## Compared with Orca

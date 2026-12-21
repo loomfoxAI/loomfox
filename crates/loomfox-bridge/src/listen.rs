@@ -5,7 +5,10 @@
 //! the Mac proves the key the phone pinned), then the phone's first request. Only that first
 //! request, which a replayed handshake can't produce, makes the connection count: a new phone
 //! is paired then (its code burned), and a known one is let in. Until then nothing is read or
-//! changed, and anything wrong ends the connection with no answer.
+//! changed (a wrong code doesn't even cancel the one shown), and anything wrong ends the
+//! connection with no answer.
+//!
+//! Only the app listens, and only while it runs: no command starts a listener.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -19,9 +22,9 @@ use loomfox_host::actions::Env;
 use tungstenite::Message;
 use tungstenite::protocol::WebSocketConfig;
 
-use crate::pairing::{self, Offer, Refused};
+use crate::pairing::{self, Offer};
 use crate::proto::{self, Hello, Reply};
-use crate::store::{self, MacKey, Phones};
+use crate::store::{self, Keystore, MacKey, Phones};
 use crate::Service;
 
 /// Connections at once, and of those, ones not yet past the handshake.
@@ -36,9 +39,12 @@ pub const PROVE_WITHIN: Duration = Duration::from_secs(10);
 /// A connected phone with nothing to ask for this long is let go (it reconnects).
 pub const IDLE: Duration = Duration::from_secs(10 * 60);
 
-/// Requests a phone may make in [`BURST_WINDOW`].
+/// Requests a phone may make in [`BURST_WINDOW`], over all its connections together.
 pub const BURST: usize = 60;
 pub const BURST_WINDOW: Duration = Duration::from_secs(10);
+
+/// Connections at once from one phone.
+pub const MAX_PER_PHONE: usize = 2;
 
 /// The longest an address waits after failing, doubling from a second.
 pub const MAX_BACKOFF: Duration = Duration::from_secs(5 * 60);
@@ -48,22 +54,34 @@ pub const MAX_BACKOFF: Duration = Duration::from_secs(5 * 60);
 const WATCH_EVERY: Duration = Duration::from_millis(500);
 
 /// What to listen with.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Config {
     /// The folder of globes.
     pub root: PathBuf,
-    /// Where the Mac's key and the paired phones are kept ([`store::dir`]).
+    /// Where the paired phones are kept ([`store::dir`]).
     pub dir: PathBuf,
+    /// The bridge's secret: the Mac's key and what vouches for each paired phone.
+    pub keystore: Arc<dyn Keystore>,
     /// The addresses to bind ([`addresses`]).
     pub addrs: Vec<IpAddr>,
     pub port: u16,
-    /// Whether codes may be shown: the app's listener only. `loomfox bridge --listen` serves
-    /// phones already paired and never pairs one.
-    pub pairing: bool,
     /// Whether to follow the Mac's addresses as its networks change (joining Wi-Fi after
     /// launch, a new address, Tailscale coming up): every few seconds new ones are bound and
     /// gone ones dropped. Off in tests, which bind loopback.
     pub follow_network: bool,
+    /// Tests only: called at named points of a connection ("pair", "act") so a test can make
+    /// something happen right there.
+    #[doc(hidden)]
+    pub pause: Option<Pause>,
+}
+
+#[doc(hidden)]
+pub type Pause = Arc<dyn Fn(&str) + Send + Sync>;
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config").field("root", &self.root).field("dir", &self.dir).field("addrs", &self.addrs).field("port", &self.port).finish_non_exhaustive()
+    }
 }
 
 /// How often a listener that follows the network looks at the Mac's addresses.
@@ -83,7 +101,6 @@ struct Live {
 struct Shared {
     key: MacKey,
     phones: Phones,
-    pairing: bool,
     port: u16,
     follow_network: bool,
     /// The addresses listened on now, and their accept loops.
@@ -91,13 +108,19 @@ struct Shared {
     accepting: Mutex<Vec<std::thread::JoinHandle<()>>>,
     offer: Mutex<Option<Offer>>,
     live: Mutex<HashMap<[u8; 32], Vec<Live>>>,
+    /// Connections not yet proven, so stopping can end them too.
+    pending: Mutex<HashMap<u64, TcpStream>>,
+    /// Each phone's recent requests, over all its connections.
+    recent: Mutex<HashMap<[u8; 32], std::collections::VecDeque<Instant>>>,
+    /// Set (with the offer cleared) under the offer's lock, so no phone is paired after.
     stop: AtomicBool,
     connections: AtomicUsize,
     unproven: AtomicUsize,
     next_id: AtomicU64,
     backoff: Mutex<HashMap<IpAddr, (u32, Instant)>>,
-    /// One phone action at a time.
+    /// One phone action at a time, and none while a phone is being signed out.
     acting: Mutex<()>,
+    pause: Option<Pause>,
     answer: Box<dyn Fn(proto::Request) -> Result<serde_json::Value, String> + Send + Sync>,
 }
 
@@ -106,26 +129,28 @@ impl Listener {
     /// is listening already, or (unless it follows the network, and waits for one) there is no
     /// LAN or Tailscale address.
     pub fn start<E: Env + Send + Sync + 'static>(config: Config, env: E) -> Result<Self, String> {
-        let key = MacKey::load_or_make(&config.dir)?;
-        let phones = Phones::in_dir(&config.dir);
+        let key = MacKey::from(config.keystore.as_ref())?;
+        let phones = Phones::in_dir(&config.dir, config.keystore.clone());
         phones.list()?;
         let service = Service::new(config.root.clone(), env);
         let shared = Arc::new(Shared {
             key,
             phones,
-            pairing: config.pairing,
             port: config.port,
             follow_network: config.follow_network,
             bound: Mutex::new(Vec::new()),
             accepting: Mutex::new(Vec::new()),
             offer: Mutex::new(None),
             live: Mutex::new(HashMap::new()),
+            pending: Mutex::new(HashMap::new()),
+            recent: Mutex::new(HashMap::new()),
             stop: AtomicBool::new(false),
             connections: AtomicUsize::new(0),
             unproven: AtomicUsize::new(0),
             next_id: AtomicU64::new(0),
             backoff: Mutex::new(HashMap::new()),
             acting: Mutex::new(()),
+            pause: config.pause,
             answer: Box::new(move |request| proto::answer(&service, request)),
         });
         let errors: Vec<String> = config.addrs.iter().filter_map(|ip| bind(&shared, *ip).err().map(|error| format!("{ip}: {error}"))).collect();
@@ -160,9 +185,6 @@ impl Listener {
     /// [`Listener::show_code`] with a code that lasts `lifetime` (tests: one that runs out).
     #[doc(hidden)]
     pub fn show_code_for(&self, lifetime: Duration) -> Result<(String, Instant), String> {
-        if !self.shared.pairing {
-            return Err("Pair a phone from Settings › Phones in the Loomfox app.".into());
-        }
         let bound = self.shared.bound_now();
         if bound.is_empty() {
             return Err("This Mac has no Wi-Fi or Tailscale address for a phone to reach. Join a network, then show a code.".into());
@@ -185,7 +207,9 @@ impl Listener {
     }
 
     /// Signs out the phone with key `key` (hex): it is forgotten and its connections end now.
+    /// Waits for an action it is taking to finish, and none starts after.
     pub fn sign_out(&self, key: &str) -> Result<bool, String> {
+        let _acting = self.shared.acting.lock().unwrap_or_else(|poison| poison.into_inner());
         let removed = self.shared.phones.remove(key)?;
         if let Some(key) = store::unhex32(key) {
             self.shared.cut(&key);
@@ -206,7 +230,15 @@ impl Listener {
 
 impl Drop for Listener {
     fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::SeqCst);
+        {
+            let mut offer = self.shared.offer.lock().unwrap_or_else(|poison| poison.into_inner());
+            *offer = None;
+            self.shared.stop.store(true, Ordering::SeqCst);
+        }
+        let pending: Vec<TcpStream> = self.shared.pending.lock().unwrap_or_else(|poison| poison.into_inner()).drain().map(|(_, stream)| stream).collect();
+        for stream in pending {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
         let all: Vec<[u8; 32]> = self.shared.live.lock().unwrap_or_else(|poison| poison.into_inner()).keys().copied().collect();
         for key in all {
             self.shared.cut(&key);
@@ -256,6 +288,29 @@ impl Shared {
         }
     }
 
+    fn pause(&self, at: &str) {
+        if let Some(pause) = &self.pause {
+            pause(at);
+        }
+    }
+
+    /// Counts a request from `phone`: false when it has made too many lately (over all its
+    /// connections, so reconnecting doesn't reset it).
+    fn allow_request(&self, phone: &[u8; 32]) -> bool {
+        let now = Instant::now();
+        let mut recent = self.recent.lock().unwrap_or_else(|poison| poison.into_inner());
+        recent.retain(|_, times| times.back().is_some_and(|at| now.duration_since(*at) <= BURST_WINDOW));
+        let times = recent.entry(*phone).or_default();
+        while times.front().is_some_and(|at| now.duration_since(*at) > BURST_WINDOW) {
+            times.pop_front();
+        }
+        if times.len() >= BURST {
+            return false;
+        }
+        times.push_back(now);
+        true
+    }
+
     fn waiting(&self, ip: IpAddr) -> bool {
         self.backoff.lock().unwrap_or_else(|poison| poison.into_inner()).get(&ip).is_some_and(|(_, until)| Instant::now() < *until)
     }
@@ -284,12 +339,19 @@ fn accept_loop(shared: &Arc<Shared>, listener: &TcpListener, at: SocketAddr) {
                     let _ = stream.shutdown(Shutdown::Both);
                     continue;
                 }
+                let Ok(control) = stream.try_clone() else { continue };
                 shared.connections.fetch_add(1, Ordering::SeqCst);
                 shared.unproven.fetch_add(1, Ordering::SeqCst);
+                let id = shared.next_id.fetch_add(1, Ordering::SeqCst);
+                shared.pending.lock().unwrap_or_else(|poison| poison.into_inner()).insert(id, control);
                 let shared = shared.clone();
                 std::thread::spawn(move || {
                     let mut proven = false;
-                    if serve(&shared, stream, peer, &mut proven).is_err() && !proven {
+                    // Stopped while it was being accepted: Drop may have looked at `pending`
+                    // before it was added.
+                    let result = if shared.stop.load(Ordering::SeqCst) { Err("stopped".into()) } else { serve(&shared, stream, peer, id, &mut proven) };
+                    shared.pending.lock().unwrap_or_else(|poison| poison.into_inner()).remove(&id);
+                    if result.is_err() && !proven {
                         shared.failed(ip);
                     }
                     if !proven {
@@ -396,7 +458,7 @@ enum Who {
     Pairing(String),
 }
 
-fn serve(shared: &Shared, stream: TcpStream, peer: SocketAddr, proven: &mut bool) -> Result<(), String> {
+fn serve(shared: &Shared, stream: TcpStream, peer: SocketAddr, id: u64, proven: &mut bool) -> Result<(), String> {
     // Accepted from a non-blocking listener, it is non-blocking itself on macOS.
     stream.set_nonblocking(false).map_err(|error| error.to_string())?;
     let _ = stream.set_nodelay(true);
@@ -420,16 +482,15 @@ fn serve(shared: &Shared, stream: TcpStream, peer: SocketAddr, proven: &mut bool
     let n = noise.read_message(&first, &mut buf).map_err(|_| "not for this Mac")?;
     let hello: Hello = serde_json::from_slice(&buf[..n]).map_err(|_| "no hello")?;
     let phone: [u8; 32] = noise.get_remote_static().and_then(|key| key.try_into().ok()).ok_or("no phone key")?;
+    // Only looked at here, never changed: a wrong code (a guess, a griefer on the Wi-Fi)
+    // leaves the code shown working, and costs its address a wait.
     let who = if shared.phones.find(&phone).is_some() {
         Who::Paired
     } else {
-        let token = hello.token.clone().filter(|_| shared.pairing).ok_or("an unknown phone")?;
-        let mut offer = shared.offer.lock().unwrap_or_else(|poison| poison.into_inner());
-        match pairing::check(&mut offer, &token, Instant::now()) {
-            Ok(()) => Who::Pairing(token),
-            Err(Refused::Wrong) => return Err("a wrong code (cancelled)".into()),
-            Err(_) => return Err("no code".into()),
-        }
+        let token = hello.token.clone().ok_or("an unknown phone")?;
+        let offer = shared.offer.lock().unwrap_or_else(|poison| poison.into_inner());
+        pairing::check(&offer, &token, Instant::now()).map_err(|refused| format!("{refused:?}"))?;
+        Who::Pairing(token)
     };
 
     // The second: e, ee, se. Then the phone must send a request, which only the holder of the
@@ -440,53 +501,67 @@ fn serve(shared: &Shared, stream: TcpStream, peer: SocketAddr, proven: &mut bool
     let mut request = read_request(&mut socket, &mut noise, &mut buf)?;
 
     if let Who::Pairing(token) = who {
-        let burned = pairing::burn(&mut shared.offer.lock().unwrap_or_else(|poison| poison.into_inner()), &token, Instant::now());
-        if !burned {
+        shared.pause("pair");
+        // Stop check, burn and pairing under one hold of the offer's lock (Drop clears the
+        // offer and sets `stop` under it too): two phones with the same code can't both be
+        // paired, and none is paired once the listener has stopped.
+        let mut offer = shared.offer.lock().unwrap_or_else(|poison| poison.into_inner());
+        if shared.stop.load(Ordering::SeqCst) {
+            return Err("stopped".into());
+        }
+        if !pairing::burn(&mut offer, &token, Instant::now()) {
             return Err("the code was used or cancelled meanwhile".into());
         }
         shared.phones.add(&phone, &hello.name)?;
     }
+    if shared.stop.load(Ordering::SeqCst) {
+        return Err("stopped".into());
+    }
+    {
+        // At most MAX_PER_PHONE connections each, and none while it is over its requests.
+        let mut live = shared.live.lock().unwrap_or_else(|poison| poison.into_inner());
+        let mine = live.entry(phone).or_default();
+        if mine.len() >= MAX_PER_PHONE {
+            return Err("too many connections from this phone".into());
+        }
+        if !shared.allow_request(&phone) {
+            return Err("too many requests".into());
+        }
+        mine.push(Live { id, stream: control });
+    }
     *proven = true;
     shared.unproven.fetch_sub(1, Ordering::SeqCst);
+    shared.pending.lock().unwrap_or_else(|poison| poison.into_inner()).remove(&id);
     socket.get_mut().budget = None;
-    socket.get_ref().stream.set_read_timeout(Some(IDLE)).map_err(|error| error.to_string())?;
-    let id = shared.next_id.fetch_add(1, Ordering::SeqCst);
-    shared.live.lock().unwrap_or_else(|poison| poison.into_inner()).entry(phone).or_default().push(Live { id, stream: control });
-    shared.phones.seen(&phone, via(peer.ip()));
-
-    let mut recent: std::collections::VecDeque<Instant> = std::collections::VecDeque::new();
-    let result = loop {
-        // Signed out (here or elsewhere) since: no more answers.
-        if shared.phones.find(&phone).is_none() || shared.stop.load(Ordering::SeqCst) {
-            break Ok(());
+    let result = (|| {
+        socket.get_ref().stream.set_read_timeout(Some(IDLE)).map_err(|error| error.to_string())?;
+        shared.phones.seen(&phone, via(peer.ip()));
+        let mut first = true;
+        loop {
+            if !std::mem::take(&mut first) && !shared.allow_request(&phone) {
+                return Err("too many requests".to_string());
+            }
+            let (call, asked) = request;
+            let reply = match asked {
+                Ok(asked) => {
+                    shared.pause("act");
+                    // Under the lock sign_out takes, then checked: a phone signed out (here or
+                    // elsewhere) or a listener stopped since the request came gets no answer.
+                    let _acting = shared.acting.lock().unwrap_or_else(|poison| poison.into_inner());
+                    if shared.stop.load(Ordering::SeqCst) || shared.phones.find(&phone).is_none() {
+                        return Ok(());
+                    }
+                    match (shared.answer)(asked) {
+                        Ok(value) => Reply::ok(call, value),
+                        Err(error) => Reply::error(call, error),
+                    }
+                },
+                Err(error) => Reply::error(call, error),
+            };
+            send_reply(&mut socket, &mut noise, &mut buf, &reply)?;
+            request = read_request(&mut socket, &mut noise, &mut buf)?;
         }
-        let now = Instant::now();
-        recent.push_back(now);
-        while recent.front().is_some_and(|at| now.duration_since(*at) > BURST_WINDOW) {
-            recent.pop_front();
-        }
-        if recent.len() > BURST {
-            break Err("too many requests".to_string());
-        }
-        let (id, asked) = request;
-        let reply = match asked {
-            Ok(asked) => {
-                let _acting = shared.acting.lock().unwrap_or_else(|poison| poison.into_inner());
-                match (shared.answer)(asked) {
-                    Ok(value) => Reply::ok(id, value),
-                    Err(error) => Reply::error(id, error),
-                }
-            },
-            Err(error) => Reply::error(id, error),
-        };
-        if let Err(error) = send_reply(&mut socket, &mut noise, &mut buf, &reply) {
-            break Err(error);
-        }
-        request = match read_request(&mut socket, &mut noise, &mut buf) {
-            Ok(request) => request,
-            Err(error) => break Err(error),
-        };
-    };
+    })();
     shared.forget(&phone, id);
     let _ = socket.close(None);
     result.or(Ok(()))

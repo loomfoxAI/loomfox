@@ -180,10 +180,9 @@ pub enum Command {
         #[command(subcommand)]
         command: DmCommand,
     },
-    /// The bridge your phone connects to: what waits on you across all your companies, read
-    /// from this Mac. For people only; an agent's session is refused. It has no network
-    /// listener yet: it prints the list each time it changes. Hidden from agent-context and
-    /// help: it is for people, and refused to agents.
+    /// What your phone is shown: what waits on you across all your companies, read from this
+    /// Mac and printed each time it changes. It never listens for a phone (only the app does).
+    /// Hidden from agent-context and help: it is for people, and refused to agents.
     #[command(hide = true)]
     Bridge {
         /// Print the list once and stop.
@@ -192,10 +191,6 @@ pub enum Command {
         /// Seconds between reads while it watches.
         #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u64).range(1..=3600))]
         every: u64,
-        /// Serve the phones already paired with this Mac over Wi-Fi and Tailscale (port 7468)
-        /// until stopped or the last one is signed out. Phones are paired only in the app.
-        #[arg(long, conflicts_with = "once")]
-        listen: bool,
     },
     /// Worktrees nobody needs any more: what each cleanup rule matches, and clearing them.
     Cleanup {

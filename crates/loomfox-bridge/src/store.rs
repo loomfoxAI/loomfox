@@ -1,18 +1,48 @@
-//! What the bridge keeps on the Mac, in Loomfox's own state folder (`LOOMFOX_STATE_DIR`, else
-//! the app's), never in the Loomfox folder an agent can write: the Mac's static key and the
-//! phones paired with it. Both are readable by you alone (0600, in a 0700 folder).
+//! What the bridge keeps on the Mac: the phones paired with it, in Loomfox's own state folder
+//! (never the Loomfox folder an agent can write), readable by you alone (0600, in a 0700
+//! folder). Bots run as you, so the file alone isn't trusted: every entry carries a MAC keyed
+//! by a secret only the Loomfox app can read ([`Keystore`]: the macOS Keychain), and entries
+//! without a valid one are ignored. The Mac's own Noise key is derived from that secret too,
+//! so it is never written to disk.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
+use sha2::Sha256;
 
-/// The bridge's folder: `bridge` in the state folder.
+/// The bridge's folder: `bridge` in the state folder. `LOOMFOX_STATE_DIR` counts only in debug
+/// builds and tests; a release app always uses its own state folder, so nothing that can set
+/// its environment can point it at a list of phones of its own.
 pub fn dir() -> Option<PathBuf> {
-    let state = std::env::var_os("LOOMFOX_STATE_DIR").filter(|dir| !dir.is_empty()).map(PathBuf::from).or_else(loomfox_core::platform::state_dir)?;
-    Some(state.join("bridge"))
+    let from_env = cfg!(debug_assertions).then(|| std::env::var_os("LOOMFOX_STATE_DIR")).flatten().filter(|dir| !dir.is_empty()).map(PathBuf::from);
+    Some(from_env.or_else(loomfox_core::platform::state_dir)?.join("bridge"))
 }
 
-/// The Mac's static key pair (Curve25519), made the first time it is needed.
+/// Where the bridge's secret lives: 32 random bytes, made the first time, that only the
+/// Loomfox app can read. The app keeps it in the macOS Keychain; tests use [`TestKeystore`].
+pub trait Keystore: Send + Sync {
+    fn secret(&self) -> Result<[u8; 32], String>;
+}
+
+/// A fixed secret held in memory, for tests and screenshot runs.
+#[doc(hidden)]
+pub struct TestKeystore(pub [u8; 32]);
+
+impl Keystore for TestKeystore {
+    fn secret(&self) -> Result<[u8; 32], String> {
+        Ok(self.0)
+    }
+}
+
+fn derive(secret: &[u8; 32], label: &[u8]) -> [u8; 32] {
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(secret).expect("HMAC takes any key length");
+    mac.update(label);
+    mac.finalize().into_bytes().into()
+}
+
+/// The Mac's static key pair (Curve25519), derived from the bridge's secret.
 #[derive(Clone)]
 pub struct MacKey {
     pub private: [u8; 32],
@@ -25,26 +55,10 @@ impl std::fmt::Debug for MacKey {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-struct KeyFile {
-    private: String,
-    public: String,
-}
-
 impl MacKey {
-    /// The key kept in `dir`, else a new one written there.
-    pub fn load_or_make(dir: &Path) -> Result<Self, String> {
-        let file = dir.join("mac-key.json");
-        if let Some(text) = read_private(&file)? {
-            let kept: KeyFile = serde_json::from_str(&text).map_err(|_| "The bridge's key file can't be read.".to_string())?;
-            let private = unhex32(&kept.private).ok_or("The bridge's key file can't be read.")?;
-            let public = unhex32(&kept.public).ok_or("The bridge's key file can't be read.")?;
-            return Ok(Self { private, public });
-        }
-        let pair = snow::Builder::new(crate::proto::NOISE.parse().map_err(|_| "Noise pattern")?).generate_keypair().map_err(|error| error.to_string())?;
-        let private: [u8; 32] = pair.private.as_slice().try_into().map_err(|_| "key length")?;
-        let public: [u8; 32] = pair.public.as_slice().try_into().map_err(|_| "key length")?;
-        write_private(&file, &serde_json::to_string(&KeyFile { private: hex(&private), public: hex(&public) }).map_err(|error| error.to_string())?)?;
+    pub fn from(keystore: &dyn Keystore) -> Result<Self, String> {
+        let private = derive(&keystore.secret()?, b"loomfox-bridge/noise-static");
+        let public = curve25519_dalek::MontgomeryPoint::mul_base_clamped(private).to_bytes();
         Ok(Self { private, public })
     }
 }
@@ -58,31 +72,70 @@ pub struct Phone {
     pub name: String,
     /// When it was paired (RFC 3339).
     pub paired: String,
-    /// When it last connected (RFC 3339), and over what ("Wi-Fi", "Tailscale").
+    /// When it last connected (RFC 3339), and over what ("Wi-Fi", "Tailscale"). Not covered by
+    /// the MAC: only what is shown changes with them.
     #[serde(default)]
     pub seen: String,
     #[serde(default)]
     pub via: String,
+    /// HMAC-SHA256 over the key, name and pairing time, hex.
+    #[serde(default)]
+    pub mac: String,
 }
 
 /// The phones paired with this Mac, kept in `phones.json`.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Phones {
     file: PathBuf,
+    keystore: Arc<dyn Keystore>,
+}
+
+impl std::fmt::Debug for Phones {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Phones").field("file", &self.file).finish_non_exhaustive()
+    }
 }
 
 impl Phones {
-    pub fn in_dir(dir: &Path) -> Self {
-        Self { file: dir.join("phones.json") }
+    pub fn in_dir(dir: &Path, keystore: Arc<dyn Keystore>) -> Self {
+        Self { file: dir.join("phones.json"), keystore }
     }
 
-    /// Every paired phone. A file that can't be read is an error, never "no phones": that
-    /// would let a write afterwards drop every pairing.
-    pub fn list(&self) -> Result<Vec<Phone>, String> {
-        match read_private(&self.file)? {
-            Some(text) => serde_json::from_str(&text).map_err(|_| "The list of paired phones can't be read.".to_string()),
-            None => Ok(Vec::new()),
+    fn mac_of(&self, phone: &Phone) -> Result<Hmac<Sha256>, String> {
+        let key = derive(&self.keystore.secret()?, b"loomfox-bridge/phones");
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&key).map_err(|error| error.to_string())?;
+        for field in [&phone.key, &phone.name, &phone.paired] {
+            mac.update(&(field.len() as u64).to_be_bytes());
+            mac.update(field.as_bytes());
         }
+        Ok(mac)
+    }
+
+    fn signed(&self, mut phone: Phone) -> Result<Phone, String> {
+        phone.mac = hex(&self.mac_of(&phone)?.finalize().into_bytes());
+        Ok(phone)
+    }
+
+    fn genuine(&self, phone: &Phone) -> Result<bool, String> {
+        let Some(given) = unhex32(&phone.mac) else { return Ok(false) };
+        Ok(self.mac_of(phone)?.verify_slice(&given).is_ok())
+    }
+
+    /// Every paired phone Loomfox itself wrote. One without a valid MAC (planted or changed by
+    /// something else) is left out and logged. A file that can't be read, or no secret, is an
+    /// error, never "no phones": that would let a write afterwards drop every pairing.
+    pub fn list(&self) -> Result<Vec<Phone>, String> {
+        let Some(text) = read_private(&self.file)? else { return Ok(Vec::new()) };
+        let all: Vec<Phone> = serde_json::from_str(&text).map_err(|_| "The list of paired phones can't be read.".to_string())?;
+        let mut out = Vec::new();
+        for phone in all {
+            if self.genuine(&phone)? {
+                out.push(phone);
+            } else {
+                eprintln!("loomfox bridge: ignored a paired phone Loomfox didn't write ({})", crate::store::short(&phone.key));
+            }
+        }
+        Ok(out)
     }
 
     /// The phone with static key `key`, if it is paired.
@@ -92,7 +145,8 @@ impl Phones {
     }
 
     /// Holds the list's lock (shared by every thread and process that writes it) while `change`
-    /// reads and rewrites it, so no write puts back a phone another one signed out.
+    /// reads and rewrites it, so no write puts back a phone another one signed out. Entries
+    /// that aren't genuine are dropped by the rewrite.
     fn change<T>(&self, change: impl FnOnce(&mut Vec<Phone>) -> Result<(T, bool), String>) -> Result<T, String> {
         let dir = self.file.parent().ok_or("No folder.")?;
         platform::private_dir(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
@@ -109,13 +163,11 @@ impl Phones {
 
     /// Pairs the phone with `key`: added, or its name updated if it was paired already.
     pub fn add(&self, key: &[u8; 32], name: &str) -> Result<Phone, String> {
-        let key = hex(key);
-        let name = clean_name(name);
+        let phone = self.signed(Phone { key: hex(key), name: clean_name(name), paired: loomfox_core::time::now(), seen: String::new(), via: String::new(), mac: String::new() })?;
         self.change(|phones| {
-        let phone = Phone { key: key.clone(), name, paired: loomfox_core::time::now(), seen: String::new(), via: String::new() };
-        phones.retain(|each| each.key != key);
-        phones.push(phone.clone());
-        Ok((phone, true))
+            phones.retain(|each| each.key != phone.key);
+            phones.push(phone.clone());
+            Ok((phone.clone(), true))
         })
     }
 
@@ -144,6 +196,11 @@ impl Phones {
     fn save(&self, phones: &[Phone]) -> Result<(), String> {
         write_private(&self.file, &serde_json::to_string_pretty(phones).map_err(|error| error.to_string())?)
     }
+}
+
+/// The first 8 hex digits of a key, for logs.
+pub fn short(key: &str) -> String {
+    key.chars().filter(char::is_ascii_hexdigit).take(8).collect()
 }
 
 /// A phone's name as shown: one line, at most 40 characters, no control characters.
@@ -257,30 +314,72 @@ mod platform {
 mod tests {
     use super::*;
 
+    fn keystore(byte: u8) -> Arc<dyn Keystore> {
+        Arc::new(TestKeystore([byte; 32]))
+    }
+
     #[test]
-    fn the_key_is_made_once_and_kept_private() {
+    fn the_macs_key_comes_from_the_secret_and_nothing_is_written() {
+        let one = MacKey::from(&TestKeystore([1; 32])).unwrap();
+        assert_eq!(one.public, MacKey::from(&TestKeystore([1; 32])).unwrap().public);
+        assert_ne!(one.public, MacKey::from(&TestKeystore([2; 32])).unwrap().public);
+        assert!(!format!("{one:?}").contains(&hex(&one.private)));
+        // It is a real key pair: a Noise handshake with it works.
+        let builder = || snow::Builder::new(crate::proto::NOISE.parse().unwrap());
+        let phone = builder().generate_keypair().unwrap();
+        let mut init = builder().local_private_key(&phone.private).unwrap().remote_public_key(&one.public).unwrap().build_initiator().unwrap();
+        let mut resp = builder().local_private_key(&one.private).unwrap().build_responder().unwrap();
+        let mut buf = [0u8; 256];
+        let mut out = [0u8; 256];
+        let n = init.write_message(b"hi", &mut buf).unwrap();
+        let read = resp.read_message(&buf[..n], &mut out).unwrap();
+        assert_eq!(&out[..read], b"hi");
+    }
+
+    #[test]
+    fn a_planted_or_changed_phone_is_ignored() {
         let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("bridge");
-        let first = MacKey::load_or_make(&dir).unwrap();
-        let again = MacKey::load_or_make(&dir).unwrap();
-        assert_eq!(first.public, again.public);
-        assert_eq!(first.private, again.private);
-        assert!(!format!("{first:?}").contains(&hex(&first.private)));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(dir.join("mac-key.json")).unwrap().permissions().mode() & 0o777, 0o600);
-            assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
-            // Opened up to others: refused, never used.
-            std::fs::set_permissions(dir.join("mac-key.json"), std::fs::Permissions::from_mode(0o644)).unwrap();
-            assert!(MacKey::load_or_make(&dir).is_err());
-        }
+        let phones = Phones::in_dir(tmp.path(), keystore(3));
+        phones.add(&[7u8; 32], "iPhone").unwrap();
+        assert_eq!(phones.list().unwrap().len(), 1);
+        let file = tmp.path().join("phones.json");
+        let mut all: Vec<Phone> = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let write = |all: &[Phone]| {
+            std::fs::write(&file, serde_json::to_string(all).unwrap()).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+        };
+        // Planted: an agent's own key, with no MAC or a made-up one.
+        let planted = Phone { key: hex(&[8u8; 32]), name: "Mine".into(), paired: "2026-12-21T00:00:00Z".into(), seen: String::new(), via: String::new(), mac: String::new() };
+        all.push(planted.clone());
+        all.push(Phone { mac: hex(&[0u8; 32]), ..planted.clone() });
+        write(&all);
+        assert_eq!(phones.list().unwrap().iter().map(|phone| phone.name.as_str()).collect::<Vec<_>>(), vec!["iPhone"]);
+        assert!(phones.find(&[8u8; 32]).is_none());
+        // Changed: a renamed phone, or a real MAC moved onto another key.
+        let mut renamed = all[0].clone();
+        renamed.name = "Renamed".into();
+        let mut moved = all[0].clone();
+        moved.key = hex(&[9u8; 32]);
+        write(&[renamed, moved]);
+        assert!(phones.list().unwrap().is_empty());
+        // Signed with another Mac's secret.
+        let other = Phones::in_dir(tmp.path(), keystore(4));
+        other.add(&[7u8; 32], "iPhone").unwrap();
+        assert!(phones.list().unwrap().is_empty());
+        // What was shown is still right: seen and via don't count.
+        phones.add(&[7u8; 32], "iPhone").unwrap();
+        phones.seen(&[7u8; 32], "Tailscale");
+        assert_eq!(phones.find(&[7u8; 32]).unwrap().via, "Tailscale");
     }
 
     #[test]
     fn phones_are_added_seen_and_signed_out() {
         let tmp = tempfile::tempdir().unwrap();
-        let phones = Phones::in_dir(tmp.path());
+        let phones = Phones::in_dir(tmp.path(), keystore(1));
         let key = [7u8; 32];
         assert!(phones.find(&key).is_none());
         phones.add(&key, "Ren's\niPhone").unwrap();

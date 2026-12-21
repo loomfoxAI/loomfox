@@ -37,11 +37,31 @@ pub(in crate::shell) struct PhonesUi {
 /// The QR code's side, in points.
 const QR_SIDE: f32 = 174.0;
 
+/// Where the paired phones are kept and the secret that vouches for them. A release app uses
+/// only its own state folder and the Keychain item it made. A screenshot run uses its scratch
+/// state folder and a made-up secret, never this Mac's. None where pairing isn't offered yet
+/// (not a Mac): it fails closed.
+fn phone_store() -> Option<(std::path::PathBuf, Arc<dyn store::Keystore>)> {
+    if cfg!(feature = "screenshot") {
+        let dir = std::env::var_os("LOOMFOX_STATE_DIR").filter(|dir| !dir.is_empty())?;
+        return Some((std::path::PathBuf::from(dir).join("bridge"), Arc::new(store::TestKeystore([7; 32]))));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // One per run, so the Keychain is asked once.
+        static KEYCHAIN: std::sync::OnceLock<Arc<loomfox_bridge::keychain::Keychain>> = std::sync::OnceLock::new();
+        let keychain: Arc<dyn store::Keystore> = KEYCHAIN.get_or_init(Default::default).clone();
+        Some((store::dir()?, keychain))
+    }
+    #[cfg(not(target_os = "macos"))]
+    None
+}
+
 impl Shell {
     /// At launch: serves the phones already paired, if any. Nothing listens otherwise.
     pub(crate) fn start_phone_link_if_paired(&mut self) {
-        let Some(dir) = store::dir() else { return };
-        if Phones::in_dir(&dir).list().is_ok_and(|phones| !phones.is_empty()) {
+        let Some((dir, keystore)) = phone_store() else { return };
+        if Phones::in_dir(&dir, keystore).list().is_ok_and(|phones| !phones.is_empty()) {
             self.phones.error = self.start_phone_link().err();
         }
     }
@@ -50,7 +70,7 @@ impl Shell {
         if self.phones.listener.is_some() {
             return Ok(());
         }
-        let dir = store::dir().ok_or("Loomfox's state folder can't be found.")?;
+        let (dir, keystore) = phone_store().ok_or_else(|| t!("phones.mac_only").to_string())?;
         let root = self.root.clone().ok_or("There is no Loomfox folder yet.")?;
         // A screenshot run listens on loopback only, never on this Mac's network.
         let (addrs, port) = if cfg!(feature = "screenshot") {
@@ -58,7 +78,7 @@ impl Shell {
         } else {
             (listen::addresses(), loomfox_bridge::proto::PORT)
         };
-        let config = listen::Config { root, dir, addrs, port, pairing: true, follow_network: !cfg!(feature = "screenshot") };
+        let config = listen::Config { root, dir, keystore, addrs, port, follow_network: !cfg!(feature = "screenshot"), pause: None };
         let env = crate::host::AppEnv { no_host: t!("ch.no_host").into() };
         self.phones.listener = Some(Listener::start(config, env)?);
         Ok(())
@@ -105,7 +125,7 @@ impl Shell {
         self.phones.error = None;
         let signed_out = match &self.phones.listener {
             Some(listener) => listener.sign_out(&key),
-            None => store::dir().ok_or_else(|| "Loomfox's state folder can't be found.".to_string()).and_then(|dir| Phones::in_dir(&dir).remove(&key)),
+            None => phone_store().ok_or_else(|| t!("phones.mac_only").to_string()).and_then(|(dir, keystore)| Phones::in_dir(&dir, keystore).remove(&key)),
         };
         if let Err(error) = signed_out {
             self.phones.error = Some(error);
@@ -171,10 +191,15 @@ impl Shell {
                         .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child(t!("phones.pair_title").to_string()))
                         .child(div().text_sm().text_color(theme.muted_foreground).child(t!("phones.pair_line").to_string())),
                 )
-                .child(probed(
-                    "phones-show-code",
-                    Button::new("phones-show-code", t!("phones.show_code").to_string()).on_click(cx.listener(|this, _, _, cx| this.show_phone_code(cx))),
-                )),
+                .map(|card| {
+                    if phone_store().is_none() {
+                        return card.child(div().text_sm().text_color(theme.muted_foreground).child(t!("phones.mac_only").to_string()));
+                    }
+                    card.child(probed(
+                        "phones-show-code",
+                        Button::new("phones-show-code", t!("phones.show_code").to_string()).on_click(cx.listener(|this, _, _, cx| this.show_phone_code(cx))),
+                    ))
+                }),
             Some(code) => {
                 let left = code.expires.saturating_duration_since(Instant::now()).as_secs();
                 let expires = t!("phones.expires", time = format!("{}:{:02}", left / 60, left % 60)).to_string();
@@ -233,10 +258,9 @@ impl Shell {
         let error = self.phones.error.clone().map(|error| div().text_sm().text_color(theme.destructive).child(error));
 
         // The phones paired with this Mac.
-        let dir = store::dir();
         let phones: Result<Vec<Phone>, String> = match &self.phones.listener {
             Some(listener) => listener.phones(),
-            None => dir.as_deref().map(|dir| Phones::in_dir(dir).list()).unwrap_or_else(|| Ok(Vec::new())),
+            None => phone_store().map(|(dir, keystore)| Phones::in_dir(&dir, keystore).list()).unwrap_or_else(|| Ok(Vec::new())),
         };
         let connected = self.phones.listener.as_ref().map(Listener::connected).unwrap_or_default();
         let now = loomfox_core::time::now_secs();

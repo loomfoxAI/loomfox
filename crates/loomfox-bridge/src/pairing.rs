@@ -29,7 +29,8 @@ pub enum Refused {
     NoCode,
     /// The code ran out.
     Expired,
-    /// Not the code shown: it is cancelled, so the next try needs a new one.
+    /// Not the code shown. The code shown stays: it is 32 random bytes, so guessing gets
+    /// nowhere, and cancelling it would let anyone on the network stop you pairing.
     Wrong,
 }
 
@@ -62,18 +63,16 @@ impl Offer {
     }
 }
 
-/// Checks `token` (as the phone sent it) against the code in `offer` at `now`. A wrong token
-/// cancels the code. A right one leaves it in place: it is burned only once the phone has
-/// proved the connection is live ([`burn`]), so a replayed first message burns nothing.
-pub fn check(offer: &mut Option<Offer>, token: &str, now: Instant) -> Result<(), Refused> {
+/// Checks `token` (as the phone sent it) against the code in `offer` at `now`, changing
+/// nothing: the code is burned only once the phone has proved the connection is live
+/// ([`burn`]), so neither a replayed first message nor a wrong guess uses it up.
+pub fn check(offer: &Option<Offer>, token: &str, now: Instant) -> Result<(), Refused> {
     let Some(shown) = offer.as_ref() else { return Err(Refused::NoCode) };
     if now >= shown.expires {
-        *offer = None;
         return Err(Refused::Expired);
     }
     let given = unb64url(token).unwrap_or_default();
     if given.len() != 32 || !bool::from(given.as_slice().ct_eq(&shown.token)) {
-        *offer = None;
         return Err(Refused::Wrong);
     }
     Ok(())
@@ -160,28 +159,27 @@ mod tests {
         assert_eq!(unb64url(&token).unwrap(), offer.token.to_vec());
         let mut shown = Some(offer);
         // Checking (a first message, perhaps replayed) leaves it; burning uses it up.
-        assert_eq!(check(&mut shown, &token, now), Ok(()));
-        assert_eq!(check(&mut shown, &token, now), Ok(()));
+        assert_eq!(check(&shown, &token, now), Ok(()));
+        assert_eq!(check(&shown, &token, now), Ok(()));
         assert!(burn(&mut shown, &token, now));
         assert!(!burn(&mut shown, &token, now));
-        assert_eq!(check(&mut shown, &token, now), Err(Refused::NoCode));
+        assert_eq!(check(&shown, &token, now), Err(Refused::NoCode));
 
         let mut late = Some(Offer::new(now).unwrap());
         let token = late.as_ref().unwrap().token_text();
-        assert_eq!(check(&mut late, &token, now + LIFETIME), Err(Refused::Expired));
-        assert!(late.is_none());
+        assert_eq!(check(&late, &token, now + LIFETIME), Err(Refused::Expired));
+        assert!(!burn(&mut late, &token, now + LIFETIME));
     }
 
     #[test]
-    fn a_wrong_token_cancels_the_code() {
+    fn a_wrong_token_is_refused_and_the_code_still_works() {
         let now = Instant::now();
         let mut shown = Some(Offer::new(now).unwrap());
         let right = shown.as_ref().unwrap().token_text();
-        assert_eq!(check(&mut shown, &b64url(&[0u8; 32]), now), Err(Refused::Wrong));
-        assert_eq!(check(&mut shown, &right, now), Err(Refused::NoCode));
-        let mut shown = Some(Offer::new(now).unwrap());
-        assert_eq!(check(&mut shown, "not base64!", now), Err(Refused::Wrong));
-        assert!(shown.is_none());
+        assert_eq!(check(&shown, &b64url(&[0u8; 32]), now), Err(Refused::Wrong));
+        assert_eq!(check(&shown, "not base64!", now), Err(Refused::Wrong));
+        assert!(!burn(&mut shown, &b64url(&[0u8; 32]), now));
+        assert!(burn(&mut shown, &right, now));
     }
 
     #[test]
