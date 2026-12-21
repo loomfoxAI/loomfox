@@ -574,7 +574,9 @@ the worker's box (its next run gets it; mail sent to `dispatch:N` after it ended
 to what it asked, go the same way), and runs `workflow_run::reconcile`, which fails (or,
 for `closed`, stops) the step at once; only `done` keeps the minute's grace. It is idempotent: a
 run already ended keeps its end. Callers: the host when a program exits or is killed
-(`closed` when an app killed it), the app when a tab closes, when a tab's own program exits or
+(`closed` when an app killed it; once per session, and always before the session stops being
+listed as running, since one neither listed nor ended reads as lost with its host and would be
+resumed: `server::record_end`), the app when a tab closes, when a tab's own program exits or
 the app quits, when the host it ran in went away, and when a launch fails; `loomfox done`;
 and `run_end::reconcile`, which ends a run whose session file has an exit line, whose session
 file is gone, or (given the host's live list) whose program isn't running, after a 30 s launch

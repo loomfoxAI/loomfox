@@ -77,6 +77,9 @@ struct Session {
     active: Option<u64>,
     /// Closed by the app: forget it once the program is gone.
     killed: bool,
+    /// Whether its end is on file ([`record_end`]): written once, by whoever ends it first, and
+    /// always before it stops being listed as running.
+    ended: Arc<Mutex<bool>>,
     /// Claude Code's "trust this folder" prompt was seen and recorded as Needs you.
     trust_asked: bool,
     /// Its trust prompt's Needs you is the latest word: the first answer you type ([`answers_prompt`])
@@ -484,6 +487,7 @@ fn spawn(state: &Shared, client: u64, sender: &Sender<Frame>, token: u64, reques
             watchers: vec![(client, sender.clone())],
             active: Some(client),
             killed: false,
+            ended: Arc::default(),
             trust_asked: false,
             trust_pending: false,
             held: Vec::new(),
@@ -690,9 +694,25 @@ fn record_exit(state: &Shared, id: u64, exit: PtyExit, reader: std::thread::Join
     while !reader.is_finished() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
-    let (pty, session_file, skills, killed, stopping, at_trust) = {
+    // Its end is on file before anyone is told it exited: a session neither running nor ended
+    // reads as lost with its host, and would be resumed, or mailed, though it is over.
+    let how = {
+        let state = lock(state);
+        let Some(session) = state.sessions.get(&id) else { return };
+        let how = if session.killed {
+            loomfox_core::run_end::How::Closed
+        } else if state.stopping {
+            loomfox_core::run_end::How::HostLost
+        } else {
+            loomfox_core::run_end::How::Exited(code)
+        };
+        session_file(session).map(|file| (file, session.ended.clone(), how))
+    };
+    if let Some((file, ended, how)) = how {
+        record_end(&file, &ended, how);
+    }
+    let (pty, session_file, skills, at_trust) = {
         let mut state = lock(state);
-        let stopping = state.stopping;
         let Some(session) = state.sessions.get_mut(&id) else { return };
         let killed = session.killed;
         // Ended by itself at a trust prompt nobody answered, woken by a channel post: where.
@@ -702,31 +722,16 @@ fn record_exit(state: &Shared, id: u64, exit: PtyExit, reader: std::thread::Join
         session.input = None;
         let exited = json!({ "code": code });
         session.watchers.retain(|(_, watcher)| watcher.send(Frame::json(kind::EXITED, id, &exited)).is_ok());
-        let file = session.info.meta["session"].as_str().map(PathBuf::from);
+        let file = session_file(session);
         let pty = session.pty.take();
         if session.killed {
             state.sessions.remove(&id);
         }
-        (pty, file, state.skills.clone(), killed, stopping, at_trust)
+        (pty, file, state.skills.clone(), at_trust)
     };
     // Dropping the PTY closes it (the program is already reaped).
     drop(pty);
     if let Some(path) = session_file {
-        // The exit line and the dispatch's end, together: an app closed it, the host was
-        // stopped under it, or it exited.
-        // Killed for a reason already on file (its folder went): that stands. Only an app's
-        // Close says "closed", and it writes so before it kills.
-        let said = killed.then(|| loomfox_core::run_end::exit_line(&path)).flatten();
-        let how = if let Some((code, how)) = said {
-            loomfox_core::run_end::How::from_line(code, how.as_deref())
-        } else if killed {
-            loomfox_core::run_end::How::Closed
-        } else if stopping {
-            loomfox_core::run_end::How::HostLost
-        } else {
-            loomfox_core::run_end::How::Exited(code)
-        };
-        loomfox_core::run_end::end_session(&path, how);
         if let Some((Some(channel), Some(thread))) = &at_trust {
             crate::summon::trust_stop_note(&path, channel, thread);
         }
@@ -739,9 +744,36 @@ fn record_exit(state: &Shared, id: u64, exit: PtyExit, reader: std::thread::Join
     }
 }
 
+fn session_file(session: &Session) -> Option<PathBuf> {
+    session.info.meta["session"].as_str().map(PathBuf::from)
+}
+
+/// Puts a session's end on file, once: its exit line and its run's end, as `how`, unless it was
+/// ended for a reason already there (an app's Close, its folder gone), which stands. What
+/// couldn't be written is tried again when its program exits.
+fn record_end(file: &Path, ended: &Mutex<bool>, how: loomfox_core::run_end::How) {
+    use loomfox_core::run_end::{How, end_session, exit_line};
+    let mut ended = ended.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if *ended {
+        return;
+    }
+    let how = exit_line(file).map_or(how, |(code, said)| How::from_line(code, said.as_deref()));
+    end_session(file, how);
+    *ended = exit_line(file).is_some();
+}
+
 /// Ends a session: hangs up on a running program (then kills it if it stays), or forgets an
-/// exited one.
+/// exited one. Its end is on file first: from here on it isn't listed, though its program may
+/// take until [`KILL_GRACE`] to go.
 fn kill(state: &Shared, id: u64) {
+    let running = {
+        let state = lock(state);
+        let Some(session) = state.sessions.get(&id) else { return };
+        session.info.exited.is_none().then(|| session_file(session).map(|file| (file, session.ended.clone()))).flatten()
+    };
+    if let Some((file, ended)) = running {
+        record_end(&file, &ended, loomfox_core::run_end::How::Closed);
+    }
     let process = {
         let mut state = lock(state);
         let Some(session) = state.sessions.get_mut(&id) else { return };
