@@ -198,12 +198,13 @@ pub fn bridge_permission(session: &Path, payload: &Value, wait: Duration, poll: 
         }
         if start.elapsed() >= wait {
             let minutes = wait.as_secs().div_ceil(60);
+            // Closed first, so no answer can come after this looks for one.
+            let _ = command::expire_command(&item, minutes);
             // Answered just as it timed out: that answer stands.
             if let Some(allow) = command::private_decision(&company, item.n, &session_key, &hash) {
                 command::forget(&company, item.n);
                 return Some(permission_output(allow, if allow { "" } else { "The person said no to this." }));
             }
-            let _ = command::expire_command(&item, minutes);
             command::forget(&company, item.n);
             return Some(permission_output(false, &command::timed_out_note(minutes)));
         }
@@ -730,6 +731,38 @@ mod tests {
             static STATE: tempfile::TempDir = tempfile::tempdir().unwrap();
         }
         STATE.with(|dir| dir.path().join("trusted-repos.toml"))
+    }
+
+    /// You answer at the very moment the request times out: the bot is told what the request says.
+    #[test]
+    fn an_answer_as_it_times_out_is_told_as_the_request_says() {
+        use loomfox_core::approval::{self, CommandAnswer, Status};
+        let (_dir, company, session) = bot_run();
+        loomfox_core::git::use_trust_file_on_this_thread(state_file());
+        for round in 0..4 {
+            let (state, co) = (state_file(), company.clone());
+            let answering = std::thread::spawn(move || {
+                loomfox_core::git::use_trust_file_on_this_thread(state);
+                let item = loop {
+                    let filed = approval::list(&co).into_iter().find(|item| item.status == Status::Pending && approval::command::record(&co, item.n).is_some());
+                    match filed {
+                        Some(item) => break item,
+                        None => std::thread::sleep(Duration::from_millis(5)),
+                    }
+                };
+                let hash = approval::command::record(&co, item.n).unwrap().hash;
+                // Its time runs out while this holds the lock; then both want it.
+                let held = loomfox_core::record_lock::RecordLock::take(&approval::dir(&co), "An approval").unwrap();
+                std::thread::sleep(Duration::from_millis(400));
+                drop(held);
+                let _ = approval::answer_command(&co, item.n, CommandAnswer::Once, &hash);
+                item.n
+            });
+            let told = bridge_permission(&session, &push(), Duration::from_millis(200), Duration::from_millis(20)).unwrap();
+            let n = answering.join().unwrap();
+            let says = approval::get(&company, &n.to_string()).unwrap();
+            assert_eq!(told.contains("\"allow\""), says.status == Status::Approved, "round {round}: {told} {:?}", says.decision_note);
+        }
     }
 
     #[test]

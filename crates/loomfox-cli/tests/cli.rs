@@ -1253,6 +1253,99 @@ fn approving_a_command_request_from_the_cli_allows_it_once_for_the_waiting_hook(
     assert_eq!(approval::get(&company, &other.n.to_string()).unwrap().status, approval::Status::Declined);
 }
 
+/// Commands run at the same moment on one approval: the first answer stands, the other is told,
+/// and a small edit beside them loses nothing. One that can't get at the approval in time says so
+/// and writes nothing.
+#[test]
+fn answers_from_two_commands_at_once_leave_the_first() {
+    use loomfox_core::approval::{self, NewApproval, Status};
+    let env = Env::new();
+    let state = env.home.join("state");
+    loomfox_core::git::use_trust_file_on_this_thread(state.join("trusted-repos.toml"));
+    let company = env.company();
+    let file = |title: String| approval::create(&company, &NewApproval { kind: approval::Kind::Publish, title, requested_by: "ren".into(), ..NewApproval::default() }).unwrap();
+    let start = |args: &[&str]| {
+        let mut command = env.cmd(args);
+        command.env("LOOMFOX_STATE_DIR", &state);
+        std::thread::spawn(move || command.output().unwrap())
+    };
+    for round in 0..8 {
+        let item = file(format!("Post {round}"));
+        let n = item.n.to_string();
+        let [yes, no] = [start(&["approval", "approve", &n]), start(&["approval", "decline", &n])];
+        for _ in 0..5 {
+            approval::mark_asked(&item, "kit").unwrap();
+        }
+        let [yes, no] = [yes, no].map(|run| run.join().unwrap());
+        assert!(yes.status.success() != no.status.success(), "round {round}: {yes:?} {no:?}");
+        let lost = String::from_utf8_lossy(if yes.status.success() { &no.stderr } else { &yes.stderr }).into_owned();
+        assert!(lost.contains("already decided"), "round {round}: {lost}");
+        let now = approval::get(&company, &n).unwrap();
+        assert_eq!((now.status == Status::Approved, now.asked.as_deref()), (yes.status.success(), Some("kit")), "round {round}");
+    }
+    let item = file("Held".into());
+    let held = loomfox_core::record_lock::RecordLock::take(&approval::dir(&company), "An approval").unwrap();
+    let out = start(&["approval", "approve", &item.n.to_string()]).join().unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && said.contains("is being changed elsewhere in Loomfox, so nothing was saved. Try again."), "{said}");
+    drop(held);
+    assert_eq!(approval::get(&company, &item.n.to_string()).unwrap().status, Status::Pending);
+}
+
+/// A bot's session, started through the host, uses the same locks as this process: while this
+/// holds one, the bot's own `loomfox` can't edit, with the default state folder and with
+/// `LOOMFOX_STATE_DIR`.
+#[cfg(unix)]
+#[test]
+fn a_session_the_host_started_uses_the_same_locks() {
+    use loomfox_core::approval::{self, NewApproval};
+    for given in [false, true] {
+        let env = Env::new();
+        let state = if given { env.home.join("state") } else { env.home.join("Library/Application Support/Loomfox") };
+        loomfox_core::git::use_trust_file_on_this_thread(state.join("trusted-repos.toml"));
+        env.stub(
+            "aider",
+            "while read line; do \"$LOOMFOX_TEST_CLI\" approval answer 1 \"$line\" 2>&1 | cut -c1-60; echo \"state: ${LOOMFOX_STATE_DIR:-$HOME}\" | tail -c 24; echo \"end: $line\"; done",
+        );
+        let run = |args: &[&str]| {
+            let mut command = env.cmd(args);
+            if given {
+                command.env("LOOMFOX_STATE_DIR", &state);
+            }
+            let out = command.output().unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        run(&["project", "create", "--name", "Booking"]);
+        let company = env.company();
+        let item = approval::create(&company, &NewApproval { kind: approval::Kind::Publish, title: "Post".into(), requested_by: "ren".into(), ..NewApproval::default() }).unwrap();
+        approval::ask(&item, "GOD", "Local or remote?").unwrap();
+        let held = loomfox_core::record_lock::RecordLock::take(&approval::dir(&company), "An approval").unwrap();
+        run(&["agent", "launch", "--project", "booking", "--agent", "aider", "--prompt", "first"]);
+        let screen = |text: &str| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                let screen = run(&["agent", "read", "1"]);
+                if screen.contains(text) || std::time::Instant::now() > deadline {
+                    return screen;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        };
+        let shown = screen("end: first");
+        assert!(shown.contains("is being changed elsewhere"), "{shown}");
+        assert!(shown.contains(if given { "/home/state" } else { "/home" }), "{shown}");
+        let answer = || approval::get(&company, "1").unwrap().questions[0].answer.clone();
+        assert_eq!(answer(), None);
+        assert!(state.join("locks/00.lock").is_file() && state.join("locks/63.lock").is_file(), "the host made them all");
+        drop(held);
+        run(&["agent", "send", "1", "second"]);
+        run(&["agent", "keys", "1", "enter"]);
+        let shown = screen("end: second");
+        assert_eq!(answer().as_deref(), Some("second"), "{shown}");
+    }
+}
+
 /// `approval show` prints a command request only from Loomfox's own record: a kind the agent
 /// rewrote in the company folder doesn't hide it, names and folders can't start lines of their
 /// own, and a lone carriage return shows escaped.

@@ -265,6 +265,17 @@ Reads the `~/loomfox` folder described in `~/loomfox/README.md`:
     first paragraph of its SOUL.md with Open soul.md, skills, connectors, then Not now (snooze
     a day, not decline: declining trashes the pending bot) and Hire. Nothing is shown that the
     approval and the pending bot's folder don't hold.
+  - Every change to an approval is made with its company's lock held (`record_lock::RecordLock`): the file
+    is read, checked, changed and replaced by one writer at a time, among the app, the host and
+    every `loomfox` command. The first answer stands and a later one is refused, so a new change
+    checks what it depends on inside `approval::edit`, never on a copy read before. A change that
+    can't get the lock in 5 seconds (a tenth of one on the app's drawing thread) writes nothing and
+    says so. The locks are a fixed set of files in Loomfox's state folder (`locks/`), made by the
+    app and the host and opened only to read, so a sandboxed bot can lock them. Two records can
+    share one, so no thread takes a second (debug builds stop on it). What a decision does by itself
+    (a hire, a connector) is done with the lock held, just before the answer is saved: if it fails
+    you are told why, and the request still waits. An approval's file changed by hand in an editor isn't locked:
+    a change of Loomfox's at that moment can replace yours.
   - What follows a decision is one path for the app (approval page, chat cards, Approve plan)
     and `loomfox approval approve|request-changes|decline`: `decided::follow_up` (core) writes
     it, `loomfox_host::decided::start` starts its runs. An approved plan step (a kickoff's

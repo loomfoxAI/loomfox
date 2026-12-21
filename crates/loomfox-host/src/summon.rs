@@ -66,6 +66,14 @@ pub fn project_for(company: &Company, channel: &Channel) -> Project {
     }
 }
 
+/// A start goes ahead though the request that asked for its folder couldn't be closed: that one
+/// stays in Needs you, to answer again.
+pub fn closed(requests: Result<Vec<approval::Approval>, String>) {
+    if let Err(error) = requests {
+        eprintln!("loomfox: could not close the folder request: {error}");
+    }
+}
+
 /// What a run of `worker` in `place` needs so its agent starts without a trust prompt, which
 /// Loomfox never answers. A project's run: nothing here; [`start`] checks the folder it runs in
 /// ([`project_trust`]) and holds the run until you allow it. A run
@@ -506,7 +514,7 @@ pub fn may_resume(
     match trusted {
         Ok(args) => {
             if !place.id.is_empty() {
-                approval::project_folder_allowed(&company.path, worker, &place.id, &target);
+                closed(approval::project_folder_allowed(&company.path, worker, &place.id, &target));
             }
             Ok(args)
         },
@@ -584,7 +592,7 @@ pub fn start(host: &Arc<Host>, company: &Company, spec: AgentSpec, start: Start)
     } else {
         match project_trust(claude_json, company, project, &folder, worker, &spec) {
             Ok(args) => {
-                approval::project_allowed(&company.path, worker, &project.id);
+                closed(approval::project_allowed(&company.path, worker, &project.id));
                 args
             },
             Err(Why::NeedsOk) => {
@@ -930,7 +938,7 @@ pub fn answer_all(
             })?;
             // Allowed (here or another way): an item asking for it is answered.
             if place.id.is_empty() {
-                approval::folder_allowed(&company.path, Some(worker), &folder);
+                closed(approval::folder_allowed(&company.path, Some(worker), &folder));
             }
             spec.args.splice(0..0, first);
             if got.is_none() {
@@ -1052,7 +1060,7 @@ pub fn allow_folder(
         folder_trust::trust_claude_for(&company.path, std::slice::from_ref(&ask.fox), &scope, claude_json, path)?;
     }
     if let Some(project) = &ask.project {
-        approval::project_allowed(&company.path, &ask.fox, project);
+        approval::project_allowed(&company.path, &ask.fox, project)?;
     }
     let company = Company::open(&company.path).ok_or("The company's folder is gone.")?;
     let host = host();
@@ -1198,14 +1206,15 @@ fn allow_folder_for_bots(
         folder_trust::trust_claude_for(&company.path, &names, folder_trust::CHANNELS, claude_json, path)?;
     }
     match scope {
-        Scope::Everyone => approval::folder_allowed(&company.path, None, &ask.target),
+        Scope::Everyone => {
+            approval::folder_allowed(&company.path, None, &ask.target)?;
+        },
         Scope::Folder(_) | Scope::Bots(_) => {
             for waiter in &bots {
-                approval::folder_allowed(&company.path, Some(&waiter.fox), &ask.target);
+                approval::folder_allowed(&company.path, Some(&waiter.fox), &ask.target)?;
             }
-            Vec::new()
         },
-    };
+    }
     let company = Company::open(&company.path).ok_or("The company's folder is gone.")?;
     let host = host();
     // Stopped at the prompt: ended (it never started its conversation, so there is nothing to
