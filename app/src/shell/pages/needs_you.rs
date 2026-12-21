@@ -454,7 +454,7 @@ fn approval_row(company: &CompanyView, item: &Approval, parts: NeedParts, now: u
         None if item.kind == Kind::Decision && !loomfox_core::decided::starts_task(item) && item.mail.is_none() => t!("needs.head_asks", who = who).into_owned(),
         None => approval_phrase(item, &who),
     };
-    let body = if let Some(line) = crate::shell::pages::approval_detail::carried_line(item).filter(|_| unfinished) {
+    let body = if let Some(line) = crate::shell::pages::approval_detail::carried_line(item, &|handle| crate::shell::pages::approval_detail::mailbox_owner(company, handle)).filter(|_| unfinished) {
         line
     } else if !item.summary.trim().is_empty() {
         item.summary.trim().to_string()
