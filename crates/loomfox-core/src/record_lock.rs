@@ -205,6 +205,9 @@ mod tests {
             assert!(RecordLock::take(&record, "An approval").is_err());
         }
         assert!(started.elapsed() > CLICK || again.elapsed() < Duration::from_millis(500), "{:?}", again.elapsed());
+        // Said, as `RecordLock` says it: a program another test starts may hold a copy of the
+        // file for a moment after it is closed.
+        held.unlock().unwrap();
         drop(held);
         drop(RecordLock::take(&record, "An approval").unwrap());
         drop(RecordLock::take(&record, "An approval").unwrap());
