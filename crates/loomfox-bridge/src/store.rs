@@ -47,6 +47,47 @@ const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// A bigger seen.json is ignored (it is only shown).
 const SEEN_MAX: u64 = 64 * 1024;
 
+/// A step of Remove all phones or of pairing. `store_model.rs` checks every order these can happen
+/// in: when a step is added, moved or removed here, the model must change with it. Its test runs
+/// real changes step by step through [`step`], and fails when the two differ.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    TakeBack,
+    Mark,
+    Lock,
+    DeleteKey,
+    DeleteList,
+    Sweep,
+    Decide,
+    MakePrivate,
+    Relock,
+    Flush,
+    Unmark,
+    Leave,
+    ReadFolder,
+    ReadMark,
+    ReadKey,
+    ReadList,
+    Ready,
+    WriteList,
+    WriteKey,
+}
+
+/// Called right before each [`Step`]. Does nothing outside tests.
+#[cfg(not(test))]
+fn step(_: Step) -> Result<(), String> {
+    Ok(())
+}
+#[cfg(test)]
+use model::step;
+
+#[cfg(not(test))]
+fn lock_wait() -> std::time::Duration {
+    LOCK_WAIT
+}
+#[cfg(test)]
+use model::lock_wait;
+
 /// What a [`Vault`] holds now.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub enum Read {
@@ -184,24 +225,27 @@ impl Files {
 impl Files {
     /// Deletes the key, the list and any scratch files. Every one is tried, whatever fails.
     fn clear(&self) -> Result<(), String> {
-        let done = remove(&self.dir.join(KEY_FILE));
-        let done = done.and(remove(&self.dir.join(PHONES_FILE)));
-        done.and(sweep(&self.dir))
+        let done = step(Step::DeleteKey).and_then(|()| remove(&self.dir.join(KEY_FILE)));
+        let done = done.and(step(Step::DeleteList).and_then(|()| remove(&self.dir.join(PHONES_FILE))));
+        done.and(step(Step::Sweep).and_then(|()| sweep(&self.dir)))
     }
 }
 
 impl Vault for Files {
     fn read(&self) -> Result<Read, String> {
         // The folder first, as for a change: one others can open vouches for nothing in it.
+        step(Step::ReadFolder)?;
         if missing(&self.dir) {
             return Ok(Read::Missing);
         }
         if !loomfox_host::private_files::only_this_user(&self.dir).unwrap_or(false) {
             return Ok(Read::Tampered);
         }
+        step(Step::ReadMark)?;
         if !missing(&self.dir.join(RESET_FILE)) {
             return Ok(Read::Tampered);
         }
+        step(Step::ReadKey)?;
         let Ok(key) = self.lines(KEY_FILE) else { return Ok(Read::Tampered) };
         // No key yet: a new one is made, with no phones (any old list goes with the old key).
         let Some(key) = key else { return Ok(Read::Missing) };
@@ -209,6 +253,7 @@ impl Vault for Files {
         if unhex32(mac_private).is_none() {
             return Ok(Read::Tampered);
         }
+        step(Step::ReadList)?;
         let Ok(lines) = self.lines(PHONES_FILE) else { return Ok(Read::Tampered) };
         let mut phones = Vec::new();
         for line in lines.unwrap_or_default() {
@@ -231,8 +276,10 @@ impl Vault for Files {
             phones.push_str(&format!("{} {} {}\n", phone.key, phone.paired, clean_name(&phone.name)));
         }
         // The list first: a new key is never written beside an old list.
+        step(Step::WriteList)?;
         write_private(&self.dir.join(PHONES_FILE), &phones)?;
         let key = format!("# Loomfox phone link: this computer's private key. Keep it to yourself.\n{}\n", kept.mac_private);
+        step(Step::WriteKey)?;
         if read_private(&self.dir.join(KEY_FILE), FILE_MAX).ok().flatten().as_deref() != Some(key.as_str()) {
             write_private(&self.dir.join(KEY_FILE), &key)?;
         }
@@ -251,11 +298,13 @@ impl Vault for Files {
             Ok(()) => error,
             Err(mark) => format!("{error}; {mark}"),
         })?;
+        step(Step::Decide)?;
         if marked.is_err() && !loomfox_host::private_files::only_this_user(&self.dir).unwrap_or(false) {
             // The old files are gone, but nothing would keep pairing off if they were put back
             // while the folder is made private. Left open to others, it does so itself.
             return Ok(());
         }
+        step(Step::MakePrivate)?;
         loomfox_host::private_files::prepare_dir(&self.dir).map_err(|error| format!("{}: {error}", self.dir.display()))?;
         // Until now others may have been able to take the mark away or put old files back.
         left.set(mark(&self.dir).is_ok());
@@ -269,7 +318,8 @@ impl Vault for Files {
         self.clear()?;
         // The deletes reach the disk before the mark goes. A failed flush is reported, but
         // doesn't keep pairing off: the files are gone.
-        let synced = loomfox_host::private_files::sync_dir(&self.dir).map_err(|error| format!("{}: {error}", self.dir.display()));
+        let synced = step(Step::Flush).and_then(|()| loomfox_host::private_files::sync_dir(&self.dir).map_err(|error| format!("{}: {error}", self.dir.display())));
+        step(Step::Unmark)?;
         remove(&self.dir.join(RESET_FILE))?;
         synced
     }
@@ -331,6 +381,7 @@ impl Store {
         let _changing = self.changing.lock().unwrap_or_else(|poison| poison.into_inner());
         let Some(dir) = &self.dir else { return run(None) };
         ready(dir)?;
+        step(Step::Lock)?;
         run(Some(&mut Lock::take(dir)?))
     }
 
@@ -522,7 +573,8 @@ impl Store {
     }
 
     /// Remove all phones: deletes the key and the list (tampered or not), like changing a host
-    /// key. The next pairing makes a new key, so every phone must pair again.
+    /// key. The next pairing makes a new key, so every phone must pair again. Its steps, and
+    /// those of [`Store::add`], are modelled in `store_model.rs`, which must change with them.
     pub fn reset(&self) -> Result<(), String> {
         // Marked before waiting for the lock, so pairing is off from here on, and stays off if
         // anything below fails. The one change that takes back a folder others can open.
@@ -537,7 +589,7 @@ impl Store {
                 },
                 None => self.seen_here.lock().unwrap_or_else(|poison| poison.into_inner()).clear(),
             }
-            done.and(self.sync())
+            done.and(step(Step::Leave).and_then(|()| self.sync()))
         });
         // Said whatever the files look like now: a pairing under way may yet write old phones back.
         done.map_err(|error| if marked.get() { error } else { format!("{error} {STILL_PAIRED}") })
@@ -650,7 +702,8 @@ fn mark_reset(dir: &Path, marked: &Cell<bool>) -> Result<(), String> {
     // Yours alone, but perhaps not for you to write in (0500): then neither the mark nor the
     // deletes would work, and the old files stay trusted. It is trusted already, so giving
     // you back your own access trusts nothing new. If that fails, what comes next says so.
-    if loomfox_host::private_files::only_this_user(dir).unwrap_or(false) {
+    let take_back = step(Step::TakeBack).is_ok();
+    if take_back && loomfox_host::private_files::only_this_user(dir).unwrap_or(false) {
         let _ = loomfox_host::private_files::prepare_dir(dir);
     }
     // One that can't be written doesn't stop the reset, which tries again ([`Files::reset`]).
@@ -662,6 +715,7 @@ fn mark_reset(dir: &Path, marked: &Cell<bool>) -> Result<(), String> {
 
 /// Puts [`RESET_FILE`] in `dir`. Whatever is there already serves.
 fn mark(dir: &Path) -> Result<(), String> {
+    step(Step::Mark)?;
     #[cfg(test)]
     if tests::DISK_FULL.get() {
         return Err("the disk is full (test)".into());
@@ -684,7 +738,7 @@ impl Lock {
     /// Waits at most [`LOCK_WAIT`], so a stuck holder can't freeze a caller for good. The file is
     /// opened again for each try, and only one still there once locked counts.
     fn take(dir: &Path) -> Result<Self, String> {
-        let deadline = std::time::Instant::now() + LOCK_WAIT;
+        let deadline = std::time::Instant::now() + lock_wait();
         let failed = |error: std::io::Error| format!("{}: {error}", dir.display());
         loop {
             let file = lock_file(dir)?;
@@ -703,6 +757,7 @@ impl Lock {
     /// Takes the lock file there now, if this one isn't it any more. This one is let go first:
     /// nobody holds one while waiting for another, so two can't wait for each other.
     fn keep(&mut self) -> Result<(), String> {
+        step(Step::Relock)?;
         if self.file.as_ref().is_some_and(|file| still_locked(file, &self.dir).unwrap_or(false)) {
             return Ok(());
         }
@@ -727,6 +782,7 @@ fn lock_file(dir: &Path) -> Result<std::fs::File, String> {
 /// One that is there already must be yours alone as it stands: others may have been in it, so it
 /// is refused ([`TAMPERED`]), not mended.
 fn private_dir(dir: &Path) -> Result<(), String> {
+    step(Step::Ready)?;
     if missing(dir) {
         // Made aside and renamed, so another Loomfox never sees it half made. When another made
         // it first, the rename fails and theirs is checked below. The lock file goes in before,
@@ -746,6 +802,10 @@ fn private_dir(dir: &Path) -> Result<(), String> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "store_model.rs"]
+mod model;
 
 #[cfg(test)]
 mod tests {
