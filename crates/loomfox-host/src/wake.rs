@@ -51,14 +51,32 @@ pub fn asking_detail(agent: &str, session_file: &Path) -> String {
     }
 }
 
-/// Whether `detail` is one [`asking_detail`] wrote.
+/// What a session with a list open that isn't a question says it needs.
+const LIST_OPEN: &str = "A list is open in its terminal";
+
+/// What a session at the choice on `screen` says it needs: [`asking_detail`], but never for
+/// Claude Code's list of earlier messages, which asks nothing.
+pub fn choice_detail(agent: &str, session_file: &Path, screen: &str) -> String {
+    if shows_rewind(screen) { LIST_OPEN.into() } else { asking_detail(agent, session_file) }
+}
+
+/// Whether `detail` is one [`choice_detail`] wrote.
 pub fn is_asking(detail: &str) -> bool {
-    detail.ends_with(ASKING_SUFFIX) || detail == CODEX_ASKING
+    detail.ends_with(ASKING_SUFFIX) || detail == CODEX_ASKING || detail == LIST_OPEN
+}
+
+/// Whether `screen` shows Claude Code's list of earlier messages to go back to, which a second Esc
+/// at its prompt opens.
+fn shows_rewind(screen: &str) -> bool {
+    let frame: &[char] = &['│', '┃', '║', '╭', '╮', '╰', '╯', '─', '━', '|', ' '];
+    let lines: Vec<&str> = screen.lines().map(|line| line.trim_matches(frame).trim()).filter(|line| !line.is_empty()).collect();
+    let last = lines.last().is_some_and(|line| line.contains("Esc to exit") || line.contains("Esc to cancel"));
+    last && lines.contains(&"Rewind")
 }
 
 /// Whether `screen` (a terminal's text) shows a choice the agent is waiting on: numbered options
-/// under a selection marker, "Enter to confirm", or "Do you want…" over numbered options. Only the
-/// bottom of the screen counts, so a numbered list in an answer above doesn't.
+/// under a selection marker, "Enter to confirm", or "Do you want…" over numbered options, or
+/// Claude Code's list of earlier messages. Only the bottom of the screen counts, so a numbered list in an answer above doesn't.
 pub fn shows_choice(screen: &str) -> bool {
     // A boxed dialog's frame (`│ ❯ 1. Yes`) isn't part of its lines.
     let frame: &[char] = &['│', '┃', '║', '╭', '╮', '╰', '╯', '─', '━', '|', ' '];
@@ -73,7 +91,7 @@ pub fn shows_choice(screen: &str) -> bool {
     let options = bottom.iter().filter(|line| numbered(line)).count() >= 2;
     let confirm = bottom.iter().any(|line| line.contains("Enter to confirm"));
     let asks = bottom.iter().any(|line| line.contains("Do you want"));
-    (picked && options) || confirm || (asks && options)
+    (picked && options) || confirm || (asks && options) || shows_rewind(screen)
 }
 
 /// What happened to a session's mail.
@@ -235,6 +253,22 @@ const ON_YOU: &str = "the agent is waiting on you";
 const AT_TRUST: &str = "the agent asks you to trust its folder";
 const NOT_TYPED: &str = "it couldn't be typed in";
 const TAKEN: &str = "other mail is being typed in";
+const BEGINNING: &str = "it is only just reading your last message";
+
+/// The status detail of a session whose turn Loomfox stopped for a message that couldn't go in
+/// yet. Claude Code's Stop hook doesn't run for a turn stopped with Esc, so nothing else would say
+/// that it is back at its prompt; the host keeps trying such a session ([`stopped`]).
+pub const STOPPED: &str = "Stopped for a new message";
+
+/// Whether the session was left [`STOPPED`] and its agent has said nothing since (a list on its
+/// screen that Loomfox noted isn't its word).
+pub fn stopped(records: &[session::Record]) -> bool {
+    let details = records.iter().rev().filter_map(|record| match &record.event {
+        session::SessionEvent::Status { detail, .. } => Some(detail.as_deref()),
+        _ => None,
+    });
+    details.into_iter().find(|detail| !detail.is_some_and(is_asking)) == Some(Some(STOPPED))
+}
 
 /// Whether mail left waiting for `why` waits on you: its agent asks something, and is never typed
 /// over. Anything else, it reads the mail when its turn ends.
@@ -252,7 +286,7 @@ pub fn answer_now(host_dir: &Path, session_file: &Path, conversation: &str) -> D
     let start = std::time::Instant::now();
     loop {
         let delivery = deliver_how(host_dir, session_file, How::Answer(conversation), QUIET_FOR);
-        let passing = matches!(&delivery, Delivery::Waiting(_, why) if [STARTING, NOT_OPEN, UNKNOWN, TYPING, NOT_TYPED, TAKEN].contains(&why.as_ref()));
+        let passing = matches!(&delivery, Delivery::Waiting(_, why) if [STARTING, NOT_OPEN, UNKNOWN, TYPING, NOT_TYPED, TAKEN, BEGINNING].contains(&why.as_ref()));
         // Codex says nothing before its first turn ends: no use waiting for a word from it.
         let silent = || !says_working(&session::read(session_file).unwrap_or_default(), session_file);
         if !passing || start.elapsed() >= ANSWER_WAIT || silent() {
@@ -318,9 +352,18 @@ fn deliver_how(host_dir: &Path, session_file: &Path, how: How, quiet: Duration) 
     // and any agent takes a moment to. It is mid-turn, whatever its last status says.
     let on = turn::of(&company, &run);
     let reports = says_working(&records, session_file);
-    let begun = !on.about.is_empty() && matches!(turn.status, Some(SessionStatus::Ready | SessionStatus::Idle)) && !on.over(session_file);
-    if begun && (!reports || epoch_now().saturating_sub(on.at) < BEGINS_WITHIN) {
+    if !on.about.is_empty() && !reports && matches!(turn.status, Some(SessionStatus::Ready | SessionStatus::Idle)) && !on.over(session_file) {
         turn.status = Some(SessionStatus::Working);
+    }
+    // An agent that says it works, silent since: it hasn't taken that mail up yet, and may still be
+    // at its prompt, where a second Esc opens its list of earlier messages. Its last status (Working
+    // too, when its turn was stopped) is from before. Silent for good: it is at its prompt.
+    if !on.about.is_empty() && reports && matches!(turn.status, Some(SessionStatus::Working | SessionStatus::Ready | SessionStatus::Idle)) && !on.heard(session_file) {
+        if epoch_now().saturating_sub(on.at) < BEGINS_WITHIN {
+            host.close();
+            return Delivery::Waiting(waiting, BEGINNING.into());
+        }
+        turn.status = Some(SessionStatus::Ready);
     }
     // Whether its turn may be stopped for this mail.
     let stops = match how {
@@ -336,9 +379,10 @@ fn deliver_how(host_dir: &Path, session_file: &Path, how: How, quiet: Duration) 
         let screen = settled_text(&mut terminal);
         if shows_choice(&screen) {
             host.close();
-            return Delivery::Waiting(waiting, asking_detail(agent_of(&records), session_file).into());
+            return Delivery::Waiting(waiting, choice_detail(agent_of(&records), session_file, &screen).into());
         }
-        let _ = session::append(session_file, session::SessionEvent::Status { status: SessionStatus::Ready, detail: None });
+        let detail = stopped(&records).then(|| STOPPED.to_string());
+        let _ = session::append(session_file, session::SessionEvent::Status { status: SessionStatus::Ready, detail });
         turn = Turn::of(&session::read(session_file).unwrap_or_default());
         seen = Some((terminal, screen));
     }
@@ -357,7 +401,7 @@ fn deliver_how(host_dir: &Path, session_file: &Path, how: How, quiet: Duration) 
         },
     };
     if shows_choice(&screen) {
-        let asking = asking_detail(agent_of(&records), session_file);
+        let asking = choice_detail(agent_of(&records), session_file, &screen);
         let _ = session::append(session_file, session::SessionEvent::Status {
             status: SessionStatus::NeedsYou,
             detail: Some(asking.clone()),
@@ -378,7 +422,11 @@ fn deliver_how(host_dir: &Path, session_file: &Path, how: How, quiet: Duration) 
         Delivery::Waiting(mails.len(), why)
     };
     if stops {
-        let asks = || Turn::of(&session::read(session_file).unwrap_or_default()).status == Some(SessionStatus::NeedsYou);
+        // By its own word, not Loomfox's for a list on its screen.
+        let asks = || {
+            let records = session::read(session_file).unwrap_or_default();
+            Turn::of(&records).status == Some(SessionStatus::NeedsYou) && !latest_detail(&records).as_deref().is_some_and(is_asking)
+        };
         // It began to ask since the checks above: Esc would answer it.
         if asks() {
             return back(ON_YOU.into());
@@ -388,25 +436,57 @@ fn deliver_how(host_dir: &Path, session_file: &Path, how: How, quiet: Duration) 
         }
         std::thread::sleep(Duration::from_millis(500));
         // A question that came up as it stopped is yours too.
-        if asks() || shows_choice(&settled_text(&mut terminal)) {
+        if asks() {
             return back(ON_YOU.into());
         }
+        let mut screen = settled_text(&mut terminal);
+        // The Esc itself opened the list of earlier messages (the turn was over already): closed
+        // again. Nothing is asked there, and only that list is ever closed.
+        if shows_rewind(&screen) && host.inject(info.id, b"\x1b").is_ok() {
+            std::thread::sleep(Duration::from_millis(300));
+            screen = settled_text(&mut terminal);
+        }
+        if shows_choice(&screen) {
+            // The agent didn't say it asks, so neither does Loomfox. Back at the prompt, the
+            // session is as it was before the list: stopped, with this message to read.
+            say_stopped(session_file);
+            let _ = session::append(session_file, session::SessionEvent::Status { status: SessionStatus::NeedsYou, detail: Some(LIST_OPEN.into()) });
+            return back(LIST_OPEN.into());
+        }
         match live_session(&host, session_file) {
-            None => return back(NOT_OPEN.into()),
-            Some(info) if info.at_trust => return back(AT_TRUST.into()),
+            None => {
+                say_stopped(session_file);
+                return back(NOT_OPEN.into());
+            },
+            Some(info) if info.at_trust => {
+                say_stopped(session_file);
+                return back(AT_TRUST.into());
+            },
             Some(_) => {},
         }
     }
-    let lead = if stops && matches!(how, How::Answer(_)) { STOPPED_FOR } else { "" };
+    let lead = if stops && matches!(how, How::Answer(_)) || stopped(&records) { STOPPED_FOR } else { "" };
     let delivery = type_mail(&company, &mailbox, mails, lead, |bytes| host.inject(info.id, bytes).is_ok(), |mails| {
         // Before Enter: what the agent sends once it has read this is about this.
         turn::handed(&company, &run, mails);
         std::thread::sleep(Duration::from_millis(50));
         host.inject(info.id, b"\r").is_ok()
     });
+    if stops && matches!(delivery, Delivery::Waiting(..)) {
+        say_stopped(session_file);
+    }
     std::thread::sleep(Duration::from_millis(100));
     host.close();
     delivery
+}
+
+/// Records that the session's turn was stopped and its message still waits ([`STOPPED`]).
+fn say_stopped(session_file: &Path) {
+    let ended = |record: &session::Record| matches!(record.event, session::SessionEvent::Exit { .. });
+    if session::read(session_file).unwrap_or_default().iter().any(ended) {
+        return;
+    }
+    let _ = session::append(session_file, session::SessionEvent::Status { status: SessionStatus::Ready, detail: Some(STOPPED.into()) });
 }
 
 /// The terminal's text once it has stopped drawing (at most about a second).

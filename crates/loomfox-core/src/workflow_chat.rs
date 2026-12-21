@@ -465,6 +465,12 @@ pub fn reads_like_a_workflow(text: &str) -> bool {
     })
 }
 
+/// The command that sends the reply to your last message in `turns`, naming that message, so a
+/// reply still on its way when you write again is never taken for the next one's.
+fn reply_command(turns: &[Turn]) -> String {
+    crate::turn::message_key(turns).map_or("loomfox dm reply".into(), |key| format!("loomfox dm reply --answers {key}"))
+}
+
 /// What a bot's run is told when you message it directly: the conversation, to do the work
 /// itself with its own tools, and to send the result back with `loomfox dm reply`. `actions`
 /// is what it may do from the chat ([`crate::chat_actions::section`]), per role.
@@ -475,6 +481,7 @@ pub fn work_prompt(company: &str, name: &str, turns: &[Turn], actions: &str) -> 
         talk.push(format!("(Earlier, {skip} messages left out.)"));
     }
     talk.extend(turns.iter().skip(skip).map(|turn| format!("{}: {}", if turn.yours() { "User" } else { name }, said(turn))));
+    let command = reply_command(turns);
     format!(
         "You are {name}, a bot in the company {company}, in a direct conversation with the user (who runs the company).\n\n\
          {actions}\n\n\
@@ -482,10 +489,10 @@ pub fn work_prompt(company: &str, name: &str, turns: &[Turn], actions: &str) -> 
          a branch or worktree, never straight onto main.\n\n\
          The conversation:\n<conversation>\n{}\n</conversation>\n\n\
          When you are done, send your reply to the user's last message once, briefly:\n\
-         loomfox dm reply --body \"…\"\n\
+         {command} --body \"…\"\n\
          The user sees only what you send that way. When you act, the block goes inside that reply, at its end, never \
          only in your last words: write the whole reply, block included, to a file and send it with \
-         loomfox dm reply --body-file <file>. The app does what the block asks and shows how it went in its own card \
+         {command} --body-file <file>. The app does what the block asks and shows how it went in its own card \
          under your reply, so never say a task was made or started, or a page opened: say what you asked for \
          (\"I've asked for two tasks: …\"). Nothing starts until the user presses Start (unless they asked you to start \
          it), so never say you will start it (\"I'll start both\"): say \"Press Start when you're ready.\"",
@@ -502,8 +509,9 @@ pub fn follow_up(turns: &[Turn]) -> Option<String> {
     open.reverse();
     let earlier = if open.is_empty() { String::new() } else { format!("\n\nBefore it they wrote, with no answer yet:\n\n{}", open.join("\n\n")) };
     Some(format!(
-        "The user wrote again in your direct conversation:\n\n{}{earlier}\n\nWork on it with your tools as before, then send your reply to it once, the same way as before (loomfox dm reply, with the block inside that reply if you act).",
-        said(last)
+        "The user wrote again in your direct conversation:\n\n{}{earlier}\n\nWork on it with your tools as before, then send your reply to it once, with the block inside that reply if you act:\n{} --body \"…\" (or --body-file <file>)\n--answers names this message: use it as written here, not the one from before.",
+        said(last),
+        reply_command(turns)
     ))
 }
 
@@ -660,12 +668,13 @@ pub fn held_by<'a>(company: &Path, fox: &str, items: impl IntoIterator<Item = &'
 
 /// Writes down the reply bot `fox`'s run `run` sent (`loomfox dm reply`): as written, block
 /// and all, never acted on here. The app reads the block, against your message it kept.
-pub fn reply_from_run(company: &Path, fox: &str, run: u32, text: &str) -> Result<Turn, String> {
+/// `named` is the message its command says it answers ([`crate::turn::Turn::answered`]).
+pub fn reply_from_run(company: &Path, fox: &str, run: u32, text: &str, named: Option<&str>) -> Result<Turn, String> {
     let text: String = text.trim().chars().take(MAX_MESSAGE).collect();
     if text.is_empty() {
         return Err("The reply is empty.".into());
     }
-    let answers = crate::turn::read(company, run).and_then(|turn| turn.message);
+    let answers = crate::turn::read(company, run).and_then(|turn| turn.answered(named));
     let turn = Turn { ts: crate::time::now(), by: fox.to_string(), text, run: Some(run), answers, ..Turn::default() };
     append(company, fox, &turn)?;
     Ok(turn)
@@ -955,17 +964,18 @@ mod tests {
         let company = tmp.path();
         say(company, "mira", "Find out why the login fails", &[]).unwrap();
         let prompt = work_prompt("Kitsune Studio", "Mira", &turns(company, "mira"), "ACTIONS-SECTION");
+        let key = crate::turn::message_key(&turns(company, "mira")).unwrap();
         assert!(prompt.contains("User: Find out why the login fails") && prompt.contains("ACTIONS-SECTION"), "{prompt}");
-        assert!(prompt.contains("loomfox dm reply --body") && prompt.contains("Use your tools") && prompt.contains("never straight onto main"), "{prompt}");
+        assert!(prompt.contains(&format!("loomfox dm reply --answers {key} --body \"")) && prompt.contains("Use your tools") && prompt.contains("never straight onto main"), "{prompt}");
         assert!(!prompt.contains("no tools") && !prompt.contains("don't run commands"), "{prompt}");
         // The block goes inside the reply, sent from a file; and the bot never claims what the app's card says.
-        assert!(prompt.contains("the block goes inside that reply") && prompt.contains("loomfox dm reply --body-file <file>"), "{prompt}");
+        assert!(prompt.contains("the block goes inside that reply") && prompt.contains(&format!("loomfox dm reply --answers {key} --body-file <file>")), "{prompt}");
         assert!(prompt.contains("never say a task was made or started"), "{prompt}");
         assert!(prompt.contains("Nothing starts until the user presses Start") && prompt.contains("never say you will start it") && prompt.contains("Press Start when you're ready."), "{prompt}");
-        let turn = reply_from_run(company, "mira", 7, " The session cookie expires early. ").unwrap();
+        let turn = reply_from_run(company, "mira", 7, " The session cookie expires early. ", None).unwrap();
         assert_eq!((turn.by.as_str(), turn.text.as_str(), turn.run, turn.acted.as_ref()), ("mira", "The session cookie expires early.", Some(7), None));
         assert_eq!(turns(company, "mira").last(), Some(&turn));
-        assert!(reply_from_run(company, "mira", 7, "  ").is_err());
+        assert!(reply_from_run(company, "mira", 7, "  ", None).is_err());
     }
 
     /// A DM session answers message after message: only a reply after the one you sent counts,
@@ -975,19 +985,20 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let company = tmp.path();
         say(company, "mira", "Why does login fail?", &[]).unwrap();
-        reply_from_run(company, "mira", 7, "The cookie expires early.").unwrap();
+        reply_from_run(company, "mira", 7, "The cookie expires early.", None).unwrap();
         say(company, "mira", "Can you fix it?", &[]).unwrap();
         let before = turns(company, "mira").len();
         assert_eq!(reply_after(turns(company, "mira"), before, "mira", Some(7), None), None, "the earlier reply of run 7 isn't this one's");
         let follow = follow_up(&turns(company, "mira")).unwrap();
-        assert!(follow.contains("Can you fix it?") && !follow.contains("Why does login fail?") && follow.contains("loomfox dm reply"), "{follow}");
-        reply_from_run(company, "mira", 7, "Fixed on a branch.").unwrap();
+        let key = crate::turn::message_key(&turns(company, "mira")).unwrap();
+        assert!(follow.contains("Can you fix it?") && !follow.contains("Why does login fail?") && follow.contains(&format!("loomfox dm reply --answers {key} --body")), "{follow}");
+        reply_from_run(company, "mira", 7, "Fixed on a branch.", None).unwrap();
         // Another run's, another bot's, or any while no run is known: never this one's.
-        reply_from_run(company, "mira", 9, "From another run.").unwrap();
+        reply_from_run(company, "mira", 9, "From another run.", None).unwrap();
         append(company, "mira", &Turn { ts: crate::time::now(), by: "nadia".into(), text: "Forged.".into(), run: Some(7), ..Turn::default() }).unwrap();
         assert_eq!(reply_after(turns(company, "mira"), before, "mira", None, None), None);
         assert_eq!(reply_after(turns(company, "mira"), before, "mira", Some(8), None), None);
-        reply_from_run(company, "mira", 7, "Fixed on a branch.").unwrap();
+        reply_from_run(company, "mira", 7, "Fixed on a branch.", None).unwrap();
         assert_eq!(reply_after(turns(company, "mira"), before, "mira", Some(7), None).map(|turn| turn.text), Some("Fixed on a branch.".to_string()));
         assert_eq!(follow_up(&turns(company, "mira")), None, "nothing of yours to answer");
     }
@@ -1007,7 +1018,7 @@ mod tests {
         assert!(!may_act(company, "mira", &reply(None), Some(&first)), "no key");
         assert!(!may_act(company, "mira", &reply(None), None), "nothing known of either");
         // The bot's own reply, once written, changes nothing; your next message does.
-        reply_from_run(company, "mira", 7, "On it.").unwrap();
+        reply_from_run(company, "mira", 7, "On it.", None).unwrap();
         assert!(may_act(company, "mira", &reply(Some(&first)), Some(&first)));
         say(company, "mira", "Wait, not that", &[]).unwrap();
         assert!(!may_act(company, "mira", &reply(Some(&first)), Some(&first)));
