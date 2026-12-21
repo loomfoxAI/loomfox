@@ -214,7 +214,7 @@ impl Offer {
                 .map(|fox| (fox.id, fox.name, fox.role.unwrap_or_default()))
                 .collect(),
             projects: company.projects().into_iter().map(|project| project.id).collect(),
-            channels: crate::channel::list(&company.path).into_iter().map(|channel| channel.name).collect(),
+            channels: crate::channel::open(&company.path).into_iter().map(|channel| channel.name).collect(),
         }
     }
 

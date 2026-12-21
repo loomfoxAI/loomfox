@@ -32,7 +32,7 @@ pub fn arrivals(company: &Company) -> BTreeMap<String, Vec<u64>> {
             out.entry(key).or_default().push(at);
         }
     };
-    for item in channel::list(&company.path) {
+    for item in channel::open(&company.path) {
         for post in channel::posts(&item) {
             if post.by != GOD && post.by != LOOMFOX {
                 add(channel_key(&item.name), &post.ts);

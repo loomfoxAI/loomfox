@@ -1373,6 +1373,34 @@ mod tests {
         }
     }
 
+    /// A deleted channel's folder trust doesn't come back with its name: trust Loomfox wrote for
+    /// the path, written back into Claude Code's file after the delete (as a restore of the file
+    /// would), doesn't stand for a channel made again with the same name. Its bot asks first.
+    #[test]
+    fn a_channel_made_again_after_a_delete_needs_a_fresh_ok() {
+        let tmp = tempfile::tempdir().unwrap();
+        let company = tmp.path().join("companies/co");
+        std::fs::create_dir_all(company.join("foxes/fern")).unwrap();
+        std::fs::write(company.join("foxes/fern/fox.toml"), "name = \"Fern\"\nreports_to = \"GOD\"\n").unwrap();
+        std::fs::write(company.join("company.toml"), "name = \"Co\"\n").unwrap();
+        let claude_json = tmp.path().join(".claude.json");
+        std::fs::write(&claude_json, "{\"projects\": {}}\n").unwrap();
+        let open = Company::open(&company).unwrap();
+        let new = channel::NewChannel { name: "launch".into(), members: vec!["fern".into()], ..Default::default() };
+        let made = channel::create(&company, &new).unwrap();
+        folder_trust::grant_folder(&company, "fern", &made.dir, &claude_json, true).unwrap();
+        let spec = loomfox_agents::catalog::builtins().into_iter().find(|spec| spec.id == "claude").unwrap();
+        assert_eq!(trust_for(&claude_json, &open, &made.folder(), "fern", &spec), Ok(Vec::new()), "granted: it runs");
+
+        let archived = channel::archive(&made).unwrap();
+        channel::delete(&open, &archived, Some(claude_json.as_path())).unwrap();
+        let again = channel::create(&company, &new).unwrap();
+        folder_trust::trust_claude(&claude_json, &again.dir).unwrap();
+        assert!(folder_trust::claude_trusted(&claude_json, &again.dir), "the trust is back in Claude Code's file");
+        let open = Company::open(&company).unwrap();
+        assert_eq!(trust_for(&claude_json, &open, &again.folder(), "fern", &spec), Err(Why::NeedsOk));
+    }
+
     fn fixture() -> (tempfile::TempDir, Arc<Host>, Company) {
         let tmp = tempfile::Builder::new().prefix("lfs").tempdir_in(short_tmp()).unwrap();
         // Loomfox's own state (launch folders, held DMs) in the test's folder, never the user's.

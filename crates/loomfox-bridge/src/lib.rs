@@ -109,7 +109,7 @@ impl<E: Env> Service<E> {
     /// The company's channels.
     pub fn channels(&self, company: &str) -> Result<Vec<ChannelView>, String> {
         let company = self.company(company)?;
-        Ok(loomfox_core::channel::list(&company.path).into_iter().map(|channel| ChannelView { name: channel.name, purpose: channel.purpose }).collect())
+        Ok(loomfox_core::channel::open(&company.path).into_iter().map(|channel| ChannelView { name: channel.name, purpose: channel.purpose }).collect())
     }
 
     /// The last `limit` posts of channel `name` (at most [`MAX_READ`]), oldest first.

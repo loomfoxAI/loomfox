@@ -2395,11 +2395,38 @@ impl Shell {
     }
 }
 
+/// Where the task panel sits: beside the Tasks board, or beside a DM or channel (where a task
+/// you touch opens at the right instead of leaving the chat).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::shell) enum PanelPlace {
+    Tasks,
+    Chat,
+}
+
+impl PanelPlace {
+    fn prefix(self) -> &'static str {
+        match self {
+            PanelPlace::Tasks => "tasks-panel",
+            PanelPlace::Chat => "chat-task",
+        }
+    }
+
+    fn menu_open(self, shell: &Shell) -> bool {
+        match self {
+            PanelPlace::Tasks => shell.tk.menu == Some(Menu::PanelStatus),
+            PanelPlace::Chat => shell.ch.task_menu,
+        }
+    }
+}
+
+/// The task panel's width beside a chat: the workflow draft's there.
+const CHAT_PANEL_W: f32 = 400.0;
+
 /// How many of a task's latest events the side panel lists; Open task shows them all.
 const PANEL_EVENTS: usize = 4;
 
 /// A task status's shape, as the list's groups draw it.
-fn status_glyph(status: TaskStatus) -> Glyph {
+pub(in crate::shell) fn status_glyph(status: TaskStatus) -> Glyph {
     match status {
         TaskStatus::Todo => Glyph::Queued,
         TaskStatus::Doing => Glyph::Working,
@@ -2415,6 +2442,13 @@ impl Shell {
     /// sessions, sub-tasks, pull request, what it waits on) and its latest activity. Only what
     /// it has: an empty part is left out.
     fn tasks_panel(&self, company: &CompanyView, item: &Item, now: u64, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        self.task_preview(PanelPlace::Tasks, company, item, now, theme, cx)
+    }
+
+    /// The task panel, beside the Tasks board or beside a chat (see [`PanelPlace`]).
+    pub(in crate::shell) fn task_preview(&self, place: PanelPlace, company: &CompanyView, item: &Item, now: u64, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let p = place.prefix();
+        let sel = |part: &str| format!("{p}-{part}");
         let task = item.task;
         let uid = item.uid();
         let heading = |words: String| div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(hex(0xf6f5f4)).child(words);
@@ -2425,9 +2459,9 @@ impl Shell {
         let title = {
             let (project, key) = (project.clone(), key.clone());
             probed(
-                "tasks-panel-title",
+                sel("title"),
                 div()
-                    .id("tasks-panel-title")
+                    .id(sel("title"))
                     .flex_1()
                     .min_w_0()
                     .text_size(px(18.0))
@@ -2464,48 +2498,54 @@ impl Shell {
             .gap_x(px(10.0))
             .gap_y(px(6.0))
             .text_size(px(13.0))
-            .child(probed("tasks-panel-status", crate::shell::molecules::task_state::glyph_word(status_glyph(task.status), status_title(task.status), "tasks-panel-status", theme, cx)))
+            .child(probed(sel("status"), crate::shell::molecules::task_state::glyph_word(status_glyph(task.status), status_title(task.status), sel("status"), theme, cx)))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(6.0))
-                    .children(self.tasks_face(format!("tasks-panel-face-{uid}"), company, item.fox(), 18.0, theme, cx))
+                    .children(self.tasks_face(format!("{p}-face-{uid}"), company, item.fox(), 18.0, theme, cx))
                     .child(who_name),
             );
-        let line = state_line(&item.state, Self::tasks_line_words(company, item, now), "tasks-panel-line", now, theme, cx);
+        let line = state_line(&item.state, Self::tasks_line_words(company, item, now), sel("line"), now, theme, cx);
         let standing = div().flex().flex_col().gap(px(8.0)).child(status).child(div().text_size(px(13.0)).child(line));
 
         let open_it = {
             let (project, key) = (project.clone(), key.clone());
             probed(
-                "tasks-panel-open",
-                Button::new("tasks-panel-open", t!("tasks.open_task").to_string())
+                sel("open"),
+                Button::new(sel("open"), t!("tasks.open_task").to_string())
                     .size(ButtonSize::Sm)
                     .rounded_full()
                     .on_click(cx.listener(move |this, _, window, cx| this.open_task_page(&project, &key, window, cx))),
             )
         };
         let status_menu = [TaskStatus::Todo, TaskStatus::Doing, TaskStatus::Review, TaskStatus::Done].into_iter().filter(|status| *status != task.status).fold(
-            DropdownMenu::new("tasks-panel-status-menu", self.tk.menu == Some(Menu::PanelStatus))
+            DropdownMenu::new(sel("status-menu"), place.menu_open(self))
                 .side(Side::Bottom)
                 .align(Align::Start)
                 .width(px(160.0))
                 .trigger(probed(
-                    "tasks-panel-move",
-                    Button::new("tasks-panel-move", t!("tasks.status").to_string())
+                    sel("move"),
+                    Button::new(sel("move"), t!("tasks.status").to_string())
                         .variant(ButtonVariant::Outline)
                         .size(ButtonSize::Sm)
                         .rounded_full()
                         .trailing(icon(CHEVRON_DOWN).size(px(12.0)).text_color(theme.muted_foreground)),
                 ))
-                .on_open_change(cx.listener(|this, open: &bool, _, cx| {
-                    this.tk.menu = open.then_some(Menu::PanelStatus);
+                .on_open_change(cx.listener(move |this, open: &bool, _, cx| {
+                    match place {
+                        PanelPlace::Tasks => this.tk.menu = open.then_some(Menu::PanelStatus),
+                        PanelPlace::Chat => this.ch.task_menu = *open,
+                    }
                     cx.notify();
                 })),
             |menu, status| {
                 let uid = uid.clone();
-                menu.item(MenuItem::new(status_title(status)).on_select(cx.listener(move |this, _, _, cx| this.tasks_apply(vec![uid.clone()], Bulk::Status(status), false, cx))))
+                menu.item(MenuItem::new(status_title(status)).on_select(cx.listener(move |this, _, _, cx| {
+                    this.ch.task_menu = false;
+                    this.tasks_apply(vec![uid.clone()], Bulk::Status(status), false, cx);
+                })))
             },
         );
         let actions = div().flex().flex_wrap().gap(px(8.0)).child(open_it).child(status_menu);
@@ -2517,7 +2557,7 @@ impl Shell {
         // What it is for.
         let about = task.body.trim();
         if !about.is_empty() {
-            body.push(probed("tasks-panel-about", div().text_size(px(13.0)).line_height(px(19.0)).text_color(theme.foreground).line_clamp(8).child(about.to_string())));
+            body.push(probed(sel("about"), div().text_size(px(13.0)).line_height(px(19.0)).text_color(theme.foreground).line_clamp(8).child(about.to_string())));
         }
 
         // What it links to: goal, labels, pull request, what it waits on, what it cost.
@@ -2542,7 +2582,7 @@ impl Shell {
         }
         if !facts.is_empty() {
             body.push(probed(
-                "tasks-panel-facts",
+                sel("facts"),
                 div().flex().flex_col().gap(px(8.0)).children(facts.into_iter().map(|(name, value)| {
                     div()
                         .flex()
@@ -2573,7 +2613,7 @@ impl Shell {
                 let agent = self.agent_label(&open.session.agent);
                 let glyph = Glyph::of(&open.state);
                 probed(
-                    format!("tasks-panel-session-{ix}"),
+                    format!("{p}-session-{ix}"),
                     div()
                         .flex()
                         .items_center()
@@ -2585,7 +2625,7 @@ impl Shell {
                         .child(crate::shell::atoms::logos::agent_glyph(&open.session.agent, &agent, 14.0))
                         .child(div().min_w_0().truncate().text_color(theme.muted_foreground).child(agent))
                         .child(div().flex_1())
-                        .child(div().text_size(px(12.5)).child(crate::shell::molecules::task_state::glyph_word(glyph, glyph.word(), format!("tasks-panel-session-{ix}"), theme, cx))),
+                        .child(div().text_size(px(12.5)).child(crate::shell::molecules::task_state::glyph_word(glyph, glyph.word(), format!("{p}-session-{ix}"), theme, cx))),
                 )
             });
             body.push(div().flex().flex_col().gap(px(10.0)).child(heading(t!("tasks.panel_sessions").into_owned())).children(rows).into_any_element());
@@ -2603,12 +2643,12 @@ impl Shell {
                         .gap(px(8.0))
                         .min_w_0()
                         .text_size(px(13.0))
-                        .child(crate::shell::glyph_mark(status_glyph(child.status), 12.0, format!("tasks-panel-sub-{ix}"), theme, cx))
+                        .child(crate::shell::glyph_mark(status_glyph(child.status), 12.0, format!("{p}-sub-{ix}"), theme, cx))
                         .child(crate::shell::atoms::task_key::task_key(child.id.clone().unwrap_or_else(|| format!("#{}", child.key)), px(12.0)).text_color(theme.muted_foreground))
                         .child(div().flex_1().min_w_0().truncate().child(child.title.clone()))
                 });
                 body.push(probed(
-                    "tasks-panel-subtasks",
+                    sel("subtasks"),
                     div()
                         .flex()
                         .flex_col()
@@ -2640,25 +2680,56 @@ impl Shell {
             if body.len() > 4 {
                 body.push(rule());
             }
-            body.push(probed("tasks-panel-activity", div().flex().flex_col().gap(px(8.0)).child(heading(t!("tasks.panel_activity").into_owned())).children(rows)));
+            body.push(probed(sel("activity"), div().flex().flex_col().gap(px(8.0)).child(heading(t!("tasks.panel_activity").into_owned())).children(rows)));
         }
 
-        probed(
-            "tasks-panel",
-            div()
-                .id("tasks-panel")
-                .flex_none()
-                .w(px(PANEL_W))
-                .h_full()
-                .overflow_y_scroll()
-                .border_l_1()
-                .border_color(hex(0x303032))
-                .p(px(PANEL_PAD))
-                .flex()
-                .flex_col()
-                .gap(px(CARD_GAP))
-                .children(body),
-        )
+        let scroll = div()
+            .flex_1()
+            .min_h_0()
+            .p(px(PANEL_PAD))
+            .flex()
+            .flex_col()
+            .gap(px(CARD_GAP))
+            .children(body);
+        match place {
+            PanelPlace::Tasks => probed(p, scroll.id(p).overflow_y_scroll().flex_none().w(px(PANEL_W)).h_full().border_l_1().border_color(hex(0x303032))),
+            // Beside a chat, framed as the workflow draft is there: a bar with Close, the panel colour.
+            PanelPlace::Chat => {
+                let bar = div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_4()
+                    .py_3()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(t!("tasks.preview").to_string()))
+                    .child(probed(
+                        sel("close"),
+                        Button::new(sel("close"), t!("dm.close").to_string()).variant(ButtonVariant::Ghost).size(ButtonSize::Xs).on_click(cx.listener(|this, _, _, cx| {
+                            this.ch.task_preview = None;
+                            this.ch.task_menu = false;
+                            cx.notify();
+                        })),
+                    ));
+                probed(
+                    p,
+                    div()
+                        .id(p)
+                        .flex_none()
+                        .w(px(CHAT_PANEL_W))
+                        .h_full()
+                        .flex()
+                        .flex_col()
+                        .border_l_1()
+                        .border_color(theme.border)
+                        .bg(brand::panel())
+                        .child(bar)
+                        .child(scroll.id(sel("scroll")).overflow_y_scroll()),
+                )
+            },
+        }
     }
 }
 

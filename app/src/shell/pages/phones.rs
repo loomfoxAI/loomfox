@@ -37,23 +37,25 @@ pub(in crate::shell) struct PhonesUi {
 /// The QR code's side, in points.
 const QR_SIDE: f32 = 174.0;
 
-/// Where the Mac's key and the paired phones are kept, one per run. On a Mac running a build
-/// signed with a Developer ID: one Keychain item that app makes for itself. An unsigned build or
-/// a screenshot run keeps them in memory only (gone at quit), never in this Mac's Keychain.
-/// None where pairing isn't offered yet (not a Mac): it fails closed.
+/// Where the bridge's secret and the paired phones are kept, one per run: a Keychain item in a
+/// build signed with a Developer ID; memory (gone at quit) in an unsigned build or a screenshot
+/// run, which never touch this Mac's Keychain. The lock file and `seen.json` live in the
+/// private state folder. None where pairing isn't offered yet (not a Mac): it fails closed.
 fn phone_store() -> Option<Arc<Store>> {
     static STORE: std::sync::OnceLock<Option<Arc<Store>>> = std::sync::OnceLock::new();
     STORE
         .get_or_init(|| {
             #[cfg(target_os = "macos")]
             {
-                let team = if cfg!(feature = "screenshot") { None } else { loomfox_bridge::keychain::team() };
-                // A screenshot run can show the changed-item state (LOOMFOX_SCREENSHOT_PHONES=tampered).
+                let dir = store::dir()?;
+                // A screenshot run can show the unreadable-record state (LOOMFOX_SCREENSHOT_PHONES=tampered).
                 let tampered = cfg!(feature = "screenshot") && std::env::var("LOOMFOX_SCREENSHOT_PHONES").is_ok_and(|phones| phones == "tampered");
-                Some(match team {
-                    Some(team) => Store::new(loomfox_bridge::keychain::Keychain::new(team)),
-                    None if tampered => Store::new(store::MemoryVault::holding(store::Read::Tampered)),
-                    None => Store::new(store::MemoryVault::default()),
+                Some(if !cfg!(feature = "screenshot") && loomfox_bridge::keychain::signed() {
+                    Store::new(loomfox_bridge::keychain::Keychain, dir)
+                } else if tampered {
+                    Store::new(store::MemoryVault::holding(store::Read::Tampered), dir)
+                } else {
+                    Store::new(store::MemoryVault::default(), dir)
                 })
             }
             #[cfg(not(target_os = "macos"))]

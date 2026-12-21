@@ -283,6 +283,8 @@ pub(in crate::shell) enum Page {
     Discovery,
     /// Every event in the company's activity log (Home's Full log →).
     Activity,
+    /// Archived channels: read-only, unarchived or deleted from here.
+    Archived,
 }
 
 /// How a Companies page meets the page inset ([`PAGE_X`]).
@@ -317,7 +319,8 @@ impl Page {
             | Page::Storefront
             | Page::Project(_)
             | Page::Discovery
-            | Page::Activity => PageFrame::Body,
+            | Page::Activity
+            | Page::Archived => PageFrame::Body,
             Page::Tasks | Page::Inbox | Page::Workflow => PageFrame::Rows,
             Page::Task | Page::Channel(_) | Page::Notes | Page::Direct(_) | Page::Approval(_) | Page::Reply(_) => PageFrame::Panes,
         }
@@ -344,6 +347,7 @@ impl Page {
             Page::Direct(id) => format!("direct:{id}"),
             Page::Project(id) => format!("project:{id}"),
             Page::Activity => "activity".into(),
+            Page::Archived => "archived".into(),
             Page::Approval(_) | Page::Reply(_) | Page::Workflow | Page::Task | Page::Discovery => return None,
         })
     }
@@ -369,6 +373,7 @@ impl Page {
             "direct" if company.profile(arg).is_some() => Page::Direct(arg.into()),
             "project" if company.projects.iter().any(|project| project.id == arg) => Page::Project(arg.into()),
             "activity" => Page::Activity,
+            "archived" if !company.archived_channels.is_empty() => Page::Archived,
             _ => Page::Home,
         }
     }
@@ -690,6 +695,7 @@ impl Shell {
             Page::Project(id) => self.company_project_page(company, id, theme, cx),
             Page::Discovery => self.discovery_page(company, theme, cx),
             Page::Activity => self.activity_page(company, theme),
+            Page::Archived => self.archived_page(company, theme, cx),
         };
         div()
             .flex_1()
@@ -708,6 +714,7 @@ impl Shell {
             .child(self.profile_dialog(theme, cx))
             .child(self.new_worktree_dialog(theme, cx))
             .child(self.new_channel_dialog(theme, cx))
+            .child(self.task_channel_dialog(theme, cx))
             .child(self.new_project_dialog(theme, cx))
             .child(self.clone_sheet(theme, cx))
             .child(self.empty_sheet(theme, cx))
@@ -938,6 +945,7 @@ impl Shell {
             .child(section(t!("co.channels").into()))
             .child(div().pt_3().child(self.new_channel_button(theme, cx)));
         let new_channel = self.new_channel_row(theme, cx);
+        let archived = self.archived_row(company, theme, cx);
         let projects_heading = div()
             .flex()
             .items_center()
@@ -995,6 +1003,7 @@ impl Shell {
                         .child(nav("tasks", SQUARE_CHECK, t!("co.tasks").into(), Page::Tasks, open_tasks, cx))
                         .child(channels_heading)
                         .children(channels)
+                        .children(archived)
                         .child(new_channel)
                         .child(section(t!("co.direct").into()))
                         .child(self.notes_row(company, theme, cx))
@@ -2701,6 +2710,7 @@ mod tests {
         let mut company = CompanyView::default();
         company.profiles.push(FoxView { id: "wren".into(), ..FoxView::default() });
         company.channels.push(loomfox_core::channel::Channel { name: "general".into(), ..Default::default() });
+        company.archived_channels.push(loomfox_core::channel::Channel { name: "old-launch".into(), archived: Some("2026-12-20T09:00:00Z".into()), ..Default::default() });
         let pages = [
             Page::Inbox,
             Page::Home,
@@ -2717,6 +2727,7 @@ mod tests {
             Page::Notes,
             Page::Direct("wren".into()),
             Page::Activity,
+            Page::Archived,
         ];
         for page in pages {
             let key = page.key().expect("a page with a place");
@@ -2725,6 +2736,9 @@ mod tests {
         for gone in ["worker:old", "channel:old", "direct:old", "project:old", "skill:old", "nonsense", ""] {
             assert_eq!(Page::from_key(gone, &company), Page::Home, "{gone}");
         }
+        // Archived comes back only while a channel is archived: once the last is deleted, Home.
+        company.archived_channels.clear();
+        assert_eq!(Page::from_key("archived", &company), Page::Home);
         assert_eq!(Page::Approval(3).key(), None);
         assert_eq!(Page::Task.key(), None, "a task is kept with its project and key by the shell");
     }
