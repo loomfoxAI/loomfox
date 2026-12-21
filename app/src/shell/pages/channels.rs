@@ -5595,6 +5595,10 @@ mod tests {
             assert!(cx.debug_bounds("ch-waking-main-reed-0-diff").unwrap().size.height > small, "it grows as more is changed");
             made(80, "e2");
             show(cx, run(false, loomfox_core::task_state::TaskState::Done), false, &[("p1", 70)]);
+            // Once the new post has come in: a click as its entrance ends is lost.
+            std::thread::sleep(changes::paced(motion::ENTER * 2));
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
             let changed = cx.debug_bounds("ch-trace-post-p1-changed").expect("what it changed stays");
             assert!(cx.debug_bounds("ch-trace-post-p1-changed-diff").is_none(), "folded");
             // On its words: the rest of the line is the post's, which opens its thread.
