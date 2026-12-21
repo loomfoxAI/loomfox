@@ -11,6 +11,7 @@
 
 mod agent;
 mod approval;
+mod bridge;
 mod browser;
 mod cleanup;
 mod cli;
@@ -156,6 +157,7 @@ fn run(cli: Cli) -> Result<Out> {
         Command::Skills { command } => context::skills(command),
         Command::Devin { command } => devin::devin(&global, command),
         Command::Setup { command } => context::setup(command),
+        Command::Bridge { once, every } => bridge::bridge(&global, once, every),
         Command::Cleanup { command } => cleanup::cleanup(command),
         Command::Import { from, dir, pick, no_sessions, dry_run } => import::import(&global, &from, dir, &pick, !no_sessions, dry_run),
         Command::Goal { command } => orchestrate::goal(&global, command),

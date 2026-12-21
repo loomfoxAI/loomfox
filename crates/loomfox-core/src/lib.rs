@@ -39,6 +39,7 @@ pub mod dispatch;
 pub mod finance;
 pub mod fire;
 pub mod mail;
+pub mod needs;
 pub mod orchestrate;
 pub mod platform;
 pub mod company_new;

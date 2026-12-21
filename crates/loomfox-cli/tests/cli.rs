@@ -4308,3 +4308,48 @@ exec sleep 60
     let waiting = loomfox_core::mail::waiting(&company.path, &loomfox_core::mail::Mailbox::Dispatch(n as u32));
     assert_eq!(waiting.len(), 1, "it waits in the run's mail");
 }
+
+/// `loomfox bridge --once` lists what waits on you in every company, as the phone is shown it:
+/// a command request with the call and its hash (from Loomfox's own record), anything else as
+/// decided on the Mac. Inside a bot's agent session it refuses to run at all: an agent serving
+/// your phone could answer its own requests.
+#[test]
+fn the_bridge_lists_what_waits_and_never_runs_for_an_agent() {
+    use loomfox_core::approval::{self, command};
+    let env = Env::new();
+    let state = env.home.join("state");
+    loomfox_core::git::use_trust_file_on_this_thread(state.join("trusted-repos.toml"));
+    let session_path = session_file(&env, "claude", "ren");
+    let company = env.company();
+    let filed = approval::ask_command(&company, &command::NewCommandAsk {
+        fox: "ren".into(),
+        name: "Ren".into(),
+        agent: "Claude Code".into(),
+        tool: "Bash".into(),
+        input: serde_json::json!({ "command": "git push origin task/2" }),
+        target: "git push origin task/2".into(),
+        cwd: "/x".into(),
+        session: Some(session_path.to_string_lossy().into_owned()),
+        wait_secs: 600,
+        ..command::NewCommandAsk::default()
+    })
+    .unwrap();
+    let hash = command::record(&company, filed.n).unwrap().hash;
+    approval::create(&company, &approval::NewApproval { kind: approval::Kind::Publish, title: "Publish the post".into(), requested_by: "kit".into(), ..Default::default() }).unwrap();
+    let out = env.cmd(&["--json", "bridge", "--once"]).env("LOOMFOX_STATE_DIR", &state).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let needs = json["needs"].as_array().unwrap();
+    assert_eq!(needs.len(), 2, "{json}");
+    assert_eq!(needs[0]["type"], "command");
+    assert_eq!(needs[0]["company"], "demo/kitsune_studio");
+    assert_eq!(needs[0]["call"], "git push origin task/2");
+    assert_eq!(needs[0]["hash"].as_str(), Some(hash.as_str()));
+    assert_eq!((needs[0]["cwd"].as_str(), needs[0]["cwd_usual"].as_bool()), (Some("/x"), Some(false)));
+    assert_eq!(needs[1]["type"], "on_mac");
+    assert_eq!(needs[1]["from"], "Kit Tanaka");
+    assert!(!String::from_utf8_lossy(&out.stdout).contains(env.root.to_str().unwrap()), "the Loomfox folder's paths stay on the Mac");
+    let as_agent = env.cmd(&["bridge", "--once"]).env("LOOMFOX_STATE_DIR", &state).env("LOOMFOX_SESSION", &session_path).env("LOOMFOX_FOX", "ren").output().unwrap();
+    assert_eq!(as_agent.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&as_agent.stderr).contains("not a bot's agent"));
+}

@@ -19,6 +19,7 @@
 pub mod browser;
 pub mod simulator;
 pub mod client;
+pub mod actions;
 pub mod decided;
 pub mod launch;
 pub mod recover;

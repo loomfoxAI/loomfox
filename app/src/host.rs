@@ -36,3 +36,24 @@ pub fn generation() -> u64 {
 pub fn probe() -> Option<u32> {
     link()?.probe()
 }
+
+/// What the shared actions ([`loomfox_host::actions`]) need, from the app: its link to the
+/// host (never one it starts itself), the host's folder and the sessions running now.
+/// `no_host` is what to say when there is no host to start a run with.
+pub struct AppEnv {
+    pub no_host: String,
+}
+
+impl loomfox_host::actions::Env for AppEnv {
+    fn host(&self) -> Result<std::sync::Arc<loomfox_host::client::Host>, String> {
+        shared().ok_or_else(|| self.no_host.clone())
+    }
+
+    fn host_dir(&self) -> Option<std::path::PathBuf> {
+        loomfox_host::dir()
+    }
+
+    fn live(&self) -> Vec<std::path::PathBuf> {
+        crate::shell::live_session_files()
+    }
+}
