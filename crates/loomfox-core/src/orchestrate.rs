@@ -288,6 +288,9 @@ fn send_to(company: &Company, sender: &Sender, message: Message, live: Live, fre
                 interrupt: message.interrupt,
             },
         )?;
+        if let Mailbox::Dispatch(n) = &mailbox {
+            crate::run_end::posted(company, *n);
+        }
         posted.push((mailbox, mail));
     }
     Ok(Sent::Posted(posted))

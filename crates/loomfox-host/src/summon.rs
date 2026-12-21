@@ -1680,6 +1680,25 @@ mod tests {
         assert!(k != n && k != m, "{k}");
     }
 
+    /// You stop a bot's DM session and write again at once, its program still going away: your
+    /// message starts a fresh run. It never goes to the stopped one.
+    #[cfg(unix)]
+    #[test]
+    fn a_direct_message_right_after_stop_starts_a_fresh_run() {
+        let (tmp, host, company) = fixture();
+        let claude_json = tmp.path().join("claude.json");
+        let slow = AgentSpec { args: vec!["-c".into(), "trap '' HUP; echo up; while :; do sleep 0.1; done".into()], ..stub() };
+        let DmStart::Run(n) = dm_wake(&host, &company, "fern", "one".into(), Some("one".into()), slow.clone(), &claude_json, None).unwrap() else { panic!("held") };
+        std::thread::sleep(Duration::from_millis(500));
+        let info = host.list().unwrap().remove(0);
+        host.kill_session(info.id).unwrap();
+        let DmStart::Run(m) = dm_wake(&host, &company, "fern", "two".into(), Some("two".into()), slow, &claude_json, None).unwrap() else { panic!("held") };
+        assert_ne!(m, n, "a fresh run, not the stopped one");
+        assert!(loomfox_core::platform::process_alive(info.pid), "the stopped one still goes: the gap this is about");
+        assert_eq!(dispatch::get(&company, n).unwrap().ended_how.as_deref(), Some("closed"));
+        assert!(loomfox_core::mail::waiting(&company.path, &loomfox_core::mail::Mailbox::Dispatch(n)).is_empty());
+    }
+
     /// The grant at hire (`trust_folders`) covers the bot's DM folder: its DM starts with
     /// Claude Code's record written, no question. Without it, nothing starts: an access request
     /// asks you, and Allow there runs your message (made from the conversation as it stands).
