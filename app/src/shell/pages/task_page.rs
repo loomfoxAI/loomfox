@@ -4655,6 +4655,52 @@ mod tests {
             assert!(cx.debug_bounds("tp-asks").is_some() && cx.debug_bounds("ch-approval-command-1").is_none(), "a question with no request");
         }
 
+        /// The task's chat shows a live edit's lines, folds them once it answered, and says what
+        /// the turn changed.
+        #[gpui::test]
+        fn a_bots_edits_show_their_lines_in_the_task_chat(cx: &mut TestAppContext) {
+            let (dir, root, project, made) = root();
+            let company = root.join("globes/demo/companies/opn");
+            std::fs::create_dir_all(company.join("foxes/mira")).unwrap();
+            std::fs::write(company.join("foxes/mira/fox.toml"), "name = \"Mira\"\nagent = \"claude\"\n").unwrap();
+            let made = task::assign(&project, &made, Some("mira")).unwrap();
+            let made = task::set_status(&project, &made, TaskStatus::Doing).unwrap();
+            let stamp = |ago: u64| loomfox_core::time::rfc3339(std::time::UNIX_EPOCH + std::time::Duration::from_secs(loomfox_core::time::now_secs() - ago));
+            std::fs::create_dir_all(project.sessions_dir()).unwrap();
+            let (session, transcript) = (project.sessions_dir().join("2026-12-21-100000-aaa111.jsonl"), dir.path().join("transcript.jsonl"));
+            let write = |file: &std::path::Path, lines: &[serde_json::Value]| {
+                use std::io::Write;
+                let mut file = std::fs::OpenOptions::new().create(true).append(true).open(file).unwrap();
+                lines.iter().for_each(|line| writeln!(file, "{line}").unwrap());
+            };
+            write(&transcript, &[
+                serde_json::json!({"type": "user", "timestamp": stamp(30), "message": {"content": "Do it"}}),
+                serde_json::json!({"type": "assistant", "timestamp": stamp(25), "message": {"content": [{"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": "src/a.rs", "old_string": "a", "new_string": "b"}}]}}),
+            ]);
+            write(&session, &[
+                serde_json::json!({"ts": stamp(30), "event": "start", "agent": "claude", "fox": "mira", "task": made.key}),
+                serde_json::json!({"ts": stamp(30), "event": "transcript", "path": transcript}),
+                serde_json::json!({"ts": stamp(25), "event": "status", "status": "working", "detail": "PreToolUse"}),
+            ]);
+            let (shell, cx) = open(cx, &root, &made.key);
+            let redraw = |cx: &mut gpui::VisualTestContext| {
+                shell.update_in(cx, |shell, _, cx| {
+                    shell.reload_now(cx);
+                    shell.load_task_page(cx);
+                    cx.notify();
+                });
+                cx.run_until_parked();
+            };
+            redraw(cx);
+            assert!(cx.debug_bounds("tp-t0-0-0-diff").is_some(), "open while the edit runs");
+            assert!(cx.debug_bounds("tp-t0-0-changed").is_none(), "its step says it");
+            write(&transcript, &[serde_json::json!({"type": "user", "timestamp": stamp(20), "message": {"content": [{"type": "tool_result", "tool_use_id": "e1", "content": "ok"}]}})]);
+            write(&session, &[serde_json::json!({"ts": stamp(10), "event": "status", "status": "ready", "detail": "Stop"})]);
+            redraw(cx);
+            assert!(cx.debug_bounds("tp-t0-0-0-diff").is_none(), "folded once its turn is over");
+            assert!(cx.debug_bounds("tp-t0-0-changed").is_some(), "what the turn changed");
+        }
+
         /// The same task opened again while you type (a notification, a card's link, a run
         /// following its task) leaves the keys where you type them.
         #[gpui::test]

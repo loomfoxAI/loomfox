@@ -1,0 +1,377 @@
+//! What a run's edit calls changed, file by file, as the lines a chat shows under them: from the
+//! patch in a Claude Code edit's result when there is one (its real line numbers), else from what
+//! the call sent, and from Codex's `apply_patch` text. Only the first [`KEPT_LINES`] lines of a
+//! call's change to a file are kept, never a whole file.
+
+use std::sync::Arc;
+
+use serde_json::Value;
+
+use crate::review::{DiffLine, Hunk, LineKind};
+use crate::run_trace::State;
+
+/// The lines kept of one change; the rest are only counted ([`FileChange::cut`]).
+pub const KEPT_LINES: usize = 400;
+/// The lines kept of one run's changes, its newest first.
+const KEPT_IN_RUN: usize = 4_000;
+/// A longer line is cut here.
+const LINE_CHARS: usize = 500;
+/// Two texts whose lines multiply to more than this aren't matched line by line: what differs
+/// between their common start and end reads as removed, then added.
+const MATCH_CELLS: usize = 100_000;
+/// Unchanged lines kept on each side of a change read from two texts.
+const CONTEXT: usize = 3;
+
+/// What happened to the file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChangeKind {
+    Added,
+    Edited,
+    /// Written whole, with no word yet on whether it was there before.
+    Written,
+    Deleted,
+    /// Renamed, from this path.
+    Moved(String),
+}
+
+/// One call's change to one file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileChange {
+    /// The call that made it.
+    pub id: String,
+    /// The file as the call names it (its new name when it was renamed).
+    pub path: String,
+    pub kind: ChangeKind,
+    pub added: usize,
+    pub removed: usize,
+    /// Its lines, at most [`KEPT_LINES`]; numbered only when the agent's record says where.
+    pub hunks: Vec<Hunk>,
+    /// How many more lines it has than `hunks` keeps.
+    pub cut: usize,
+    /// It holds bytes that aren't text: no lines to show.
+    pub binary: bool,
+    /// Done once it was really made.
+    pub state: State,
+    /// You said no to it (then it was never made, whatever `state` says).
+    pub denied: bool,
+}
+
+impl FileChange {
+    fn new(id: &str, path: &str, kind: ChangeKind) -> Self {
+        FileChange {
+            id: id.to_string(),
+            path: path.to_string(),
+            kind,
+            added: 0,
+            removed: 0,
+            hunks: Vec::new(),
+            cut: 0,
+            binary: false,
+            state: State::Running,
+            denied: false,
+        }
+    }
+
+    /// Whether the file was changed: not while the call runs, nor when it failed, stopped or was
+    /// denied.
+    pub fn made(&self) -> bool {
+        self.state == State::Done && !self.denied
+    }
+
+    /// Whether it shows as a change: made, or being made.
+    pub fn shows(&self) -> bool {
+        self.made() || self.state == State::Running
+    }
+
+    /// Why it changed nothing, in plain text for Copy; None when it did or still may.
+    pub fn unmade(&self) -> Option<&'static str> {
+        match self.state {
+            _ if self.denied => Some("denied by you"),
+            State::Failed => Some("failed"),
+            State::Stopped => Some("stopped"),
+            State::Running | State::Done => None,
+        }
+    }
+
+    /// The lines it keeps.
+    pub fn kept(&self) -> usize {
+        self.hunks.iter().map(|hunk| hunk.lines.len()).sum()
+    }
+
+    fn hunk(&mut self, header: String) {
+        self.hunks.push(Hunk { header, lines: Vec::new() });
+    }
+
+    /// Counts a line, and keeps it while there is room.
+    fn push(&mut self, kind: LineKind, old: Option<u32>, new: Option<u32>, text: &str) {
+        match kind {
+            LineKind::Added => self.added += 1,
+            LineKind::Removed => self.removed += 1,
+            LineKind::Context => {},
+        }
+        self.binary |= text.contains('\0');
+        if self.cut > 0 || self.kept() >= KEPT_LINES {
+            self.cut += 1;
+            return;
+        }
+        let text = match text.char_indices().nth(LINE_CHARS) {
+            Some((end, _)) => format!("{}…", &text[..end]),
+            None => text.to_string(),
+        };
+        if self.hunks.is_empty() {
+            self.hunk(String::new());
+        }
+        if let Some(hunk) = self.hunks.last_mut() {
+            hunk.lines.push(DiffLine { kind, old, new, text: text.replace('\t', "    ") });
+        }
+    }
+
+    /// Adds what differs between two texts, as a hunk of its own.
+    fn diff(&mut self, before: &str, after: &str) {
+        let lines = line_diff(before, after);
+        if lines.iter().any(|(kind, _)| *kind != LineKind::Context) {
+            self.hunk(String::new());
+            for (kind, text) in lines {
+                self.push(kind, None, None, text);
+            }
+        }
+    }
+
+    /// Done being read: no line of a binary file, no empty hunk.
+    fn finished(mut self) -> Self {
+        if self.binary {
+            (self.hunks, self.cut, self.added, self.removed) = (Vec::new(), 0, 0, 0);
+        }
+        self.hunks.retain(|hunk| !hunk.lines.is_empty());
+        self
+    }
+
+    /// Drops its lines, keeping how many there were.
+    fn forget(&mut self) {
+        self.cut += self.kept();
+        self.hunks = Vec::new();
+    }
+}
+
+/// `before` and `after` line by line: what both start and end with (its nearest [`CONTEXT`]
+/// lines), and between them the longest run of lines both have, with what went and what came.
+fn line_diff<'a>(before: &'a str, after: &'a str) -> Vec<(LineKind, &'a str)> {
+    let (a, b): (Vec<&str>, Vec<&str>) = (before.lines().collect(), after.lines().collect());
+    let head = a.iter().zip(&b).take_while(|(a, b)| a == b).count();
+    let tail = a[head..].iter().rev().zip(b[head..].iter().rev()).take_while(|(a, b)| a == b).count();
+    let (old, new) = (&a[head..a.len() - tail], &b[head..b.len() - tail]);
+    let mut out: Vec<(LineKind, &str)> = a[head.saturating_sub(CONTEXT)..head].iter().map(|line| (LineKind::Context, *line)).collect();
+    if old.len().saturating_mul(new.len()) > MATCH_CELLS {
+        out.extend(old.iter().map(|line| (LineKind::Removed, *line)));
+        out.extend(new.iter().map(|line| (LineKind::Added, *line)));
+    } else {
+        let mut same = vec![vec![0u32; new.len() + 1]; old.len() + 1];
+        for i in (0..old.len()).rev() {
+            for j in (0..new.len()).rev() {
+                same[i][j] = if old[i] == new[j] { same[i + 1][j + 1] + 1 } else { same[i + 1][j].max(same[i][j + 1]) };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < old.len() || j < new.len() {
+            if i < old.len() && j < new.len() && old[i] == new[j] {
+                out.push((LineKind::Context, old[i]));
+                (i, j) = (i + 1, j + 1);
+            } else if i < old.len() && (j == new.len() || same[i + 1][j] >= same[i][j + 1]) {
+                out.push((LineKind::Removed, old[i]));
+                i += 1;
+            } else {
+                out.push((LineKind::Added, new[j]));
+                j += 1;
+            }
+        }
+    }
+    let end = a.len() - tail;
+    out.extend(a[end..].iter().take(CONTEXT).map(|line| (LineKind::Context, *line)));
+    out
+}
+
+fn str_of<'a>(value: &'a Value, key: &str) -> &'a str {
+    value.get(key).and_then(Value::as_str).unwrap_or_default()
+}
+
+/// A Claude Code edit call's change (`Edit`, `MultiEdit`, `Write`, `NotebookEdit`), from what the
+/// call sent.
+pub(crate) fn sent(id: &str, tool: &str, path: &str, input: &Value) -> FileChange {
+    let mut change = FileChange::new(id, path, if tool == "Write" { ChangeKind::Written } else { ChangeKind::Edited });
+    match tool {
+        "Edit" => change.diff(str_of(input, "old_string"), str_of(input, "new_string")),
+        "MultiEdit" => {
+            for edit in input.get("edits").and_then(Value::as_array).into_iter().flatten() {
+                change.diff(str_of(edit, "old_string"), str_of(edit, "new_string"));
+            }
+        },
+        "Write" => change.whole(str_of(input, "content")),
+        // The cell's new text; what it held before isn't in the call.
+        _ => change.diff("", str_of(input, "new_source")),
+    }
+    change.finished()
+}
+
+impl FileChange {
+    /// A file's whole text, every line of it new.
+    fn whole(&mut self, content: &str) {
+        for (n, line) in content.lines().enumerate() {
+            self.push(LineKind::Added, None, u32::try_from(n + 1).ok(), line);
+        }
+    }
+}
+
+/// `change` once its call was made: with the lines of the patch its result (`toolUseResult`)
+/// carries, when it does, and whether the file is new (`said`, the result's text, tells it when
+/// nothing else does).
+pub(crate) fn made(change: &FileChange, result: Option<&Value>, said: &str) -> FileChange {
+    let mut done = change.clone();
+    done.state = State::Done;
+    if done.kind == ChangeKind::Written {
+        done.kind = match result.map(|result| str_of(result, "type")) {
+            Some("create") => ChangeKind::Added,
+            Some("update") => ChangeKind::Edited,
+            _ if said.contains("created") => ChangeKind::Added,
+            _ => ChangeKind::Edited,
+        };
+    }
+    let hunks = result.and_then(|result| result.get("structuredPatch")).and_then(Value::as_array).filter(|hunks| !hunks.is_empty());
+    let Some(hunks) = hunks else { return done };
+    let mut patched = FileChange { kind: done.kind, state: State::Done, ..FileChange::new(&change.id, &change.path, ChangeKind::Edited) };
+    for hunk in hunks {
+        let start = |key: &str| hunk.get(key).and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).unwrap_or(1);
+        let (mut old, mut new) = (start("oldStart"), start("newStart"));
+        patched.hunk(String::new());
+        for line in hunk.get("lines").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+            patched.marked(line, Some((&mut old, &mut new)));
+        }
+    }
+    patched.finished()
+}
+
+impl FileChange {
+    /// A patch's line, by its first character; `at` is where the old and new sides are, when the
+    /// patch says. Anything else (`\ No newline at end of file`) is no line of the file.
+    fn marked(&mut self, line: &str, at: Option<(&mut u32, &mut u32)>) {
+        let (kind, text) = match line.chars().next() {
+            Some('+') => (LineKind::Added, &line[1..]),
+            Some('-') => (LineKind::Removed, &line[1..]),
+            Some(' ') => (LineKind::Context, &line[1..]),
+            None => (LineKind::Context, line),
+            Some(_) => return,
+        };
+        let (mut old, mut new) = (None, None);
+        if let Some((from, to)) = at {
+            if kind != LineKind::Added {
+                old = Some(*from);
+                *from = from.saturating_add(1);
+            }
+            if kind != LineKind::Removed {
+                new = Some(*to);
+                *to = to.saturating_add(1);
+            }
+        }
+        self.push(kind, old, new, text);
+    }
+}
+
+/// The changes a Codex `apply_patch` text makes, one per file. It says no line numbers, and
+/// nothing of what a deleted file held.
+pub(crate) fn patch(id: &str, text: &str) -> Vec<FileChange> {
+    let mut out: Vec<FileChange> = Vec::new();
+    for line in text.lines() {
+        let begins = [("*** Add File: ", ChangeKind::Added), ("*** Update File: ", ChangeKind::Edited), ("*** Delete File: ", ChangeKind::Deleted)]
+            .into_iter()
+            .find_map(|(mark, kind)| line.strip_prefix(mark).map(|path| (path.trim(), kind)));
+        if let Some((path, kind)) = begins {
+            out.push(FileChange::new(id, path, kind));
+            continue;
+        }
+        let Some(change) = out.last_mut() else { continue };
+        if let Some(to) = line.strip_prefix("*** Move to: ") {
+            change.kind = ChangeKind::Moved(std::mem::replace(&mut change.path, to.trim().to_string()));
+        } else if let Some(place) = line.strip_prefix("@@") {
+            change.hunk(place.trim().to_string());
+        } else if change.kind != ChangeKind::Deleted {
+            change.marked(line, None);
+        }
+    }
+    out.into_iter().map(FileChange::finished).collect()
+}
+
+/// The `apply_patch` text a Codex shell command hands over (`apply_patch <<'EOF' …`), when that is
+/// what the command is.
+pub(crate) fn patch_in(command: &str) -> Option<&str> {
+    let command = command.trim_start();
+    let begins = command.starts_with("apply_patch").then(|| command.find("*** Begin Patch")).flatten()?;
+    let text = &command[begins..];
+    Some(text.find("\n*** End Patch").map_or(text, |end| &text[..end]))
+}
+
+/// How Codex's `apply_patch` went, from its output: made only when it says so, by its exit code
+/// or in words. The second is whether you said no.
+pub(crate) fn patch_went(output: &str, exit: Option<i64>) -> (State, bool) {
+    let said = output.to_lowercase();
+    let denied = said.contains("rejected by user") || said.contains("rejected by the user");
+    let made = !denied && exit.map_or_else(|| said.contains("success") || said.trim() == "done!", |code| code == 0);
+    (if made { State::Done } else { State::Failed }, denied)
+}
+
+/// Keeps the lines of `changes` (a run's, oldest first) within what one run may hold: the newest
+/// keep theirs.
+pub(crate) fn trim<'a>(changes: impl DoubleEndedIterator<Item = &'a mut Arc<FileChange>>) {
+    let mut room = KEPT_IN_RUN;
+    for change in changes.rev() {
+        let kept = change.kept();
+        // What was never made shows no lines.
+        if kept > room || change.unmade().is_some() {
+            Arc::make_mut(change).forget();
+        } else {
+            room -= kept;
+        }
+    }
+}
+
+/// What a file went through: every change to it, in order, under the name it has now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChangedFile {
+    pub path: String,
+    pub kind: ChangeKind,
+    pub added: usize,
+    pub removed: usize,
+    pub changes: Vec<Arc<FileChange>>,
+}
+
+/// `changes` by file, the one changed last at the end; what failed, stopped or was denied left out.
+pub fn by_file<'a>(changes: impl IntoIterator<Item = &'a Arc<FileChange>>) -> Vec<ChangedFile> {
+    let mut out: Vec<ChangedFile> = Vec::new();
+    for change in changes.into_iter().filter(|change| change.shows()) {
+        let was = match &change.kind {
+            ChangeKind::Moved(from) => from,
+            _ => &change.path,
+        };
+        match out.iter().position(|file| file.path == *was).map(|at| out.remove(at)) {
+            Some(mut file) => {
+                file.kind = match (&file.kind, &change.kind) {
+                    (ChangeKind::Added, kind) if *kind != ChangeKind::Deleted => ChangeKind::Added,
+                    (ChangeKind::Deleted, kind) if *kind != ChangeKind::Deleted => ChangeKind::Edited,
+                    (ChangeKind::Moved(from), ChangeKind::Edited | ChangeKind::Written | ChangeKind::Moved(_)) => ChangeKind::Moved(from.clone()),
+                    (_, kind) => kind.clone(),
+                };
+                file.path = change.path.clone();
+                file.added += change.added;
+                file.removed += change.removed;
+                file.changes.push(change.clone());
+                out.push(file);
+            },
+            None => out.push(ChangedFile {
+                path: change.path.clone(),
+                kind: change.kind.clone(),
+                added: change.added,
+                removed: change.removed,
+                changes: vec![change.clone()],
+            }),
+        }
+    }
+    out
+}

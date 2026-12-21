@@ -19,6 +19,7 @@ use loomfox_core::mail::Mail;
 use loomfox_core::run_trace::{Item, PlanState, State, Trace};
 use loomfox_core::task::Message;
 
+use super::changes::newest_edit;
 use super::model::{self, AccessShown, Action, Row};
 use super::trace::{self as ai, dim, words};
 use crate::data::{CompanyView, DispatchView, Turn};
@@ -486,6 +487,11 @@ impl Shell {
                 body.push(ai::kids(inner));
             }
         }
+        if !running {
+            // What the turn changed, whether or not its steps are opened.
+            let worktree = view.session.as_ref().and_then(|session| session.worktree.clone());
+            body.extend(self.changed_rows(&trace.changed(Some(turn.turn)), worktree.as_deref(), false, &key, theme, cx));
+        }
         if last_of_run {
             let card = match request {
                 Some(item) => Some(self.approval_card(company, item, now, theme, cx)),
@@ -727,11 +733,10 @@ impl Shell {
         let mut rows: Vec<(u64, Vec<AnyElement>)> = Vec::new();
         let received = icon(INBOX).size(px(14.0)).text_color(gpui::rgb(0xAAA9AD)).into_any_element();
         rows.push((turn.start, vec![self.ai_line(&format!("{key}-recv"), false, false, received, State::Done, words(t!("tchat.received"), None, Some(clock(turn.start, now))), false, cx)]));
+        // While it works, what it changed last shows its lines.
+        let newest = running.then(|| newest_edit(trace, Some(turn.turn))).flatten();
         let item_rows = |this: &Self, ix: usize, cx: &mut Context<Self>| -> Vec<AnyElement> {
-            let item = &trace.items[ix];
-            // A row its run left running when the turn is over says it stopped.
-            let lines = trace.meta.get(ix).and_then(|meta| meta.lines);
-            this.trace_item(company, view, item, lines, &format!("{key}-{ix}"), worktree.as_deref(), theme, cx)
+            this.trace_item(company, view, &trace.items[ix], newest == Some(ix), &format!("{key}-{ix}"), worktree.as_deref(), theme, cx)
         };
         for row in model::rows(trace, turn.turn) {
             match row {

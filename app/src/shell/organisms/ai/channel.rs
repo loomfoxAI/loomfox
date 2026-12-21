@@ -105,6 +105,12 @@ impl Shell {
         if open && let Some(rows) = self.trace_view_of(company, run, trace, line.turn, copied, key, theme, cx) {
             out.push(ai::kids(vec![rows]));
         }
+        // The files its turn changed stay named with its steps folded; while it works, opened
+        // steps say it already.
+        if !(working && open) {
+            let worktree = run.session.as_ref().and_then(|session| session.worktree.clone());
+            out.extend(self.changed_rows(&trace.changed(line.turn), worktree.as_deref(), working, key, theme, cx));
+        }
         out
     }
 

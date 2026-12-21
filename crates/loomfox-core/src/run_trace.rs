@@ -16,9 +16,11 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde_json::Value;
 
+use crate::run_diff::{self, ChangedFile, FileChange};
 use crate::time;
 
 /// Where a step stands.
@@ -115,7 +117,13 @@ pub enum Item {
         exit: Option<i32>,
     },
     /// Calls in a row that only read or only changed files, as one line: "Read 3 files".
-    Files { verb: FilesVerb, targets: Vec<String>, state: State },
+    Files {
+        verb: FilesVerb,
+        targets: Vec<String>,
+        state: State,
+        /// What its edits changed, a call and a file at a time (empty for files it only read).
+        changes: Vec<Arc<FileChange>>,
+    },
     /// The agent's plan as it last wrote it.
     Plan { steps: Vec<PlanStep> },
     /// The pages it used, in the order it used them.
@@ -193,9 +201,10 @@ impl Item {
                 let head = secs.map_or("Thought".to_string(), |secs| format!("Thought for {secs}s"));
                 if text.trim().is_empty() { head } else { format!("{head}\n{text}") }
             },
-            Item::Files { verb, targets, .. } => {
+            Item::Files { verb, targets, changes, .. } => {
                 let head = if *verb == FilesVerb::Read { "Read" } else { "Edited" };
-                std::iter::once(head.to_string()).chain(targets.iter().map(|target| format!("  {target}"))).collect::<Vec<_>>().join("\n")
+                let unmade = |target: &str| unmade(changes, target).map(|how| format!(" ({how})")).unwrap_or_default();
+                std::iter::once(head.to_string()).chain(targets.iter().map(|target| format!("  {target}{}", unmade(target)))).collect::<Vec<_>>().join("\n")
             },
             Item::Plan { steps } => std::iter::once("Plan".to_string())
                 .chain(steps.iter().map(|step| {
@@ -310,33 +319,48 @@ fn fill_meta(trace: &mut Trace, at: Option<u64>, turn: usize, step: Option<usize
     }
 }
 
-/// The lines an edit adds and removes: what differs between `before` and `after` once the lines
-/// both start and end with are set aside.
-fn changed_lines(before: &str, after: &str) -> (usize, usize) {
-    let (old, new): (Vec<&str>, Vec<&str>) = (before.lines().collect(), after.lines().collect());
-    let head = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
-    let tail = old[head..].iter().rev().zip(new[head..].iter().rev()).take_while(|(a, b)| a == b).count();
-    (new.len() - head - tail, old.len() - head - tail)
+/// Whether the last row is part of turn `turn` (a row with no [`Meta`] yet began just now): a
+/// files row takes in more calls of its own turn only.
+fn last_in(trace: &Trace, turn: usize) -> bool {
+    trace.items.len().checked_sub(1).and_then(|last| trace.meta.get(last)).is_none_or(|meta| meta.turn == turn)
 }
 
-/// What an edit call (`Edit`, `MultiEdit`, `Write`) adds and removes.
-fn edit_lines(tool: &str, input: &Value) -> (usize, usize) {
-    let text = |value: &Value, key: &str| value.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
-    match tool {
-        "Edit" => changed_lines(&text(input, "old_string"), &text(input, "new_string")),
-        "MultiEdit" => input.get("edits").and_then(Value::as_array).into_iter().flatten().fold((0, 0), |(added, removed), edit| {
-            let (a, r) = changed_lines(&text(edit, "old_string"), &text(edit, "new_string"));
-            (added + a, removed + r)
-        }),
-        "Write" => (text(input, "content").lines().count(), 0),
-        _ => (0, 0),
+/// Why nothing came of the edits to `target`, when nothing did: how the last of them ended.
+pub fn unmade(changes: &[Arc<FileChange>], target: &str) -> Option<&'static str> {
+    let of = || changes.iter().filter(|change| change.path == target);
+    if of().any(|change| change.shows()) { None } else { of().next_back().and_then(|change| change.unmade()) }
+}
+
+/// Each edits row's lines, counted from the edits that were or are being made, and the changes'
+/// own lines kept within bounds: once the trace is settled.
+fn count_edits(trace: &mut Trace) {
+    for (item, meta) in trace.items.iter().zip(&mut trace.meta) {
+        if let Item::Files { verb: FilesVerb::Edit, changes, .. } = item {
+            let made = changes.iter().filter(|change| change.shows());
+            meta.lines = Some(made.fold((0, 0), |(added, removed), change| (added + change.added, removed + change.removed)));
+        }
     }
+    let changes = trace.items.iter_mut().filter_map(|item| match item {
+        Item::Files { changes, .. } => Some(changes),
+        _ => None,
+    });
+    run_diff::trim(changes.flatten());
 }
 
 impl Trace {
     /// The items of turn `turn`, with their place in [`Trace::items`].
     pub fn turn_items(&self, turn: usize) -> impl Iterator<Item = (usize, &Item, &Meta)> {
         self.items.iter().zip(&self.meta).enumerate().filter(move |(_, (_, meta))| meta.turn == turn).map(|(ix, (item, meta))| (ix, item, meta))
+    }
+
+    /// Every change the edits of turn `turn` (of the whole run when None) made or are making, by
+    /// file.
+    pub fn changed(&self, turn: Option<usize>) -> Vec<ChangedFile> {
+        let of = |ix: usize| turn.is_none_or(|turn| self.meta.get(ix).is_some_and(|meta| meta.turn == turn));
+        run_diff::by_file(self.items.iter().enumerate().filter(|(ix, _)| of(*ix)).flat_map(|(_, item)| match item {
+            Item::Files { changes, .. } => changes.as_slice(),
+            _ => &[],
+        }))
     }
 
     /// The plan turn `turn` last wrote, when it wrote one.
@@ -485,8 +509,6 @@ pub fn read_until(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool, end
     // The turn under way, the plan step in progress in it, whether the agent answered since its
     // prompt (a prompt after that starts the next turn), and when the last record was written.
     let (mut turn, mut step, mut answered, mut line_at) = (0usize, None::<usize>, false, None::<u64>);
-    // The lines each edits row's calls added and removed, by row.
-    let mut edits: HashMap<usize, (usize, usize)> = HashMap::new();
     for line in text.lines() {
         // Rows added by the last record began then, in the turn and step it was in.
         fill_meta(&mut trace, line_at, turn, step);
@@ -529,6 +551,8 @@ pub fn read_until(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool, end
                         (step, answered, plan_at, sources_at) = (None, false, None, None);
                     }
                 }
+                // It tells of one call only: with more results in the record, it isn't there.
+                let patch = value.get("toolUseResult").filter(|_| results.len() == 1);
                 for result in results {
                     let id = result.get("tool_use_id").and_then(Value::as_str).unwrap_or_default();
                     let output = result_text(result.get("content").unwrap_or(&Value::Null));
@@ -563,7 +587,14 @@ pub fn read_until(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool, end
                                 }
                             }
                         },
-                        Some(Item::Files { state, .. }) => {
+                        Some(Item::Files { state, changes, .. }) => {
+                            if let Some(change) = changes.iter_mut().find(|change| change.id == id) {
+                                *change = Arc::new(if failed {
+                                    FileChange { state: if denied { State::Done } else { State::Failed }, denied, ..(**change).clone() }
+                                } else {
+                                    run_diff::made(change, patch, &output)
+                                });
+                            }
                             let left = open_files.entry(row).or_default();
                             *left = left.saturating_sub(1);
                             if failed && !denied {
@@ -688,24 +719,23 @@ pub fn read_until(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool, end
                                 None
                             };
                             if let Some(verb) = verb {
-                                if let Some(Item::Files { verb: last, targets, state }) = trace.items.last_mut()
+                                let change = (verb == FilesVerb::Edit).then(|| Arc::new(run_diff::sent(&id, &tool, &target, input)));
+                                let same_turn = last_in(&trace, turn);
+                                if let Some(Item::Files { verb: last, targets, state, changes }) = trace.items.last_mut()
+                                    && same_turn
                                     && *last == verb
                                     && *state != State::Failed
                                 {
+                                    changes.extend(change);
                                     if !targets.contains(&target) {
                                         targets.push(target);
                                     }
                                     *state = State::Running;
                                 } else {
-                                    trace.items.push(Item::Files { verb, targets: vec![target], state: State::Running });
+                                    trace.items.push(Item::Files { verb, targets: vec![target], state: State::Running, changes: change.into_iter().collect() });
                                 }
                                 let row = trace.items.len() - 1;
                                 *open_files.entry(row).or_default() += 1;
-                                if verb == FilesVerb::Edit {
-                                    let (added, removed) = edit_lines(&tool, input);
-                                    let lines = edits.entry(row).or_default();
-                                    *lines = (lines.0 + added, lines.1 + removed);
-                                }
                                 calls.insert(id, (row, asked));
                                 continue;
                             }
@@ -721,11 +751,6 @@ pub fn read_until(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool, end
         }
     }
     fill_meta(&mut trace, line_at, turn, step);
-    for (row, lines) in edits {
-        if let Some(meta) = trace.meta.get_mut(row) {
-            meta.lines = Some(lines);
-        }
-    }
     // Permission prompts: each to the call it was about, the latest one asked before it.
     for (prompt, _answered) in prompts {
         let call = trace.items.iter().enumerate().rev().find_map(|(row, item)| match item {
@@ -781,6 +806,7 @@ pub fn read_until(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool, end
     trace.meta.retain(|_| kept.next().copied().unwrap_or(true));
     settle(&mut trace, Settle { live, ended, waiting_on_agent, input_at, last_at: line_at });
     fill_meta(&mut trace, input_at.or(line_at), turn, step);
+    count_edits(&mut trace);
     trace
 }
 
@@ -829,7 +855,13 @@ fn settle(trace: &mut Trace, end: Settle) {
                 *ask = Ask::Unanswered;
                 *state = State::Stopped;
             },
-            Item::Call { state, .. } | Item::Files { state, .. } if *state == State::Running => *state = State::Stopped,
+            Item::Call { state, .. } if *state == State::Running => *state = State::Stopped,
+            Item::Files { state, changes, .. } if *state == State::Running => {
+                *state = State::Stopped;
+                for change in changes.iter_mut().filter(|change| change.state == State::Running) {
+                    Arc::make_mut(change).state = State::Stopped;
+                }
+            },
             _ => {},
         }
     }
@@ -868,26 +900,33 @@ impl Cache {
     /// run's (`transcripts` is its rollout, [`read_codex`]; a rollout that doesn't read is no
     /// trace).
     pub fn read(&mut self, transcripts: &[PathBuf], session_file: &Path, live: bool, codex: bool) -> Trace {
+        // A live trace's thinking clock moves without the files changing.
+        let thinks = |trace: &Trace| trace.items.iter().any(|item| matches!(item, Item::Thinking { state: State::Running, .. }));
+        let key = (session_file.to_path_buf(), live);
+        if self.known.get(&key).is_some_and(|(_, trace)| thinks(trace)) {
+            self.known.remove(&key);
+        }
+        self.kept(transcripts, session_file, live, codex).clone()
+    }
+
+    /// [`read`](Self::read) without a copy, and with its thinking clock as it was last read.
+    pub fn kept(&mut self, transcripts: &[PathBuf], session_file: &Path, live: bool, codex: bool) -> &Trace {
         let sizes: Vec<u64> = std::iter::once(session_file)
             .chain(transcripts.iter().map(PathBuf::as_path))
             .map(|path| std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0))
             .collect();
-        let key = (session_file.to_path_buf(), live);
-        if let Some((known, trace)) = self.known.get(&key)
-            && *known == sizes
-            // A live trace's thinking clock moves without the files changing.
-            && !trace.items.iter().any(|item| matches!(item, Item::Thinking { state: State::Running, .. }))
-        {
-            return trace.clone();
+        let known = self.known.entry((session_file.to_path_buf(), live)).or_default();
+        // Empty until it is first read: there is always a size for the session file.
+        if known.0 != sizes {
+            let trace = if codex {
+                let ended = crate::read_regular(session_file).and_then(|session| turn_end(&session));
+                transcripts.first().and_then(|rollout| crate::read_regular(rollout)).and_then(|text| read_codex_until(&text, live, ended)).unwrap_or_default()
+            } else {
+                read_run(transcripts, session_file, live)
+            };
+            *known = (sizes, trace);
         }
-        let trace = if codex {
-            let ended = crate::read_regular(session_file).and_then(|session| turn_end(&session));
-            transcripts.first().and_then(|rollout| crate::read_regular(rollout)).and_then(|text| read_codex_until(&text, live, ended)).unwrap_or_default()
-        } else {
-            read_run(transcripts, session_file, live)
-        };
-        self.known.insert(key, (sizes, trace.clone()));
-        trace
+        &known.1
     }
 }
 
@@ -961,16 +1000,6 @@ fn codex_output(output: &Value) -> (String, Option<i64>, Option<u64>) {
         }
     }
     (text, None, None)
-}
-
-/// The files an `apply_patch` call changes: its `*** Add File:` / `Update File:` / `Delete File:`
-/// lines.
-fn patch_files(patch: &str) -> Vec<String> {
-    patch
-        .lines()
-        .filter_map(|line| ["*** Add File: ", "*** Update File: ", "*** Delete File: "].iter().find_map(|mark| line.strip_prefix(mark)))
-        .map(|path| path.trim().to_string())
-        .collect()
 }
 
 /// Reads a Codex run's rollout (JSONL: `{"timestamp", "type", "payload"}`) into a trace: its
@@ -1116,27 +1145,33 @@ pub fn read_codex_until(text: &str, live: bool, ended: Option<u64>) -> Option<Tr
                             calls.insert(id, (usize::MAX, asked));
                             continue;
                         }
-                        if name == "apply_patch" {
-                            let patch = payload.get("input").and_then(Value::as_str).map(str::to_string).or_else(|| text_of(&args, "input").map(str::to_string)).unwrap_or_default();
-                            let files = patch_files(&patch);
-                            if let Some(Item::Files { verb: FilesVerb::Edit, targets, state }) = trace.items.last_mut()
-                                && *state != State::Failed
-                            {
-                                for file in files {
-                                    if !targets.contains(&file) {
-                                        targets.push(file);
+                        let command = codex_command(&args);
+                        let patch = if name == "apply_patch" {
+                            Some(payload.get("input").and_then(Value::as_str).or_else(|| text_of(&args, "input")).unwrap_or_default())
+                        } else {
+                            // Codex takes a shell call of it for the same tool.
+                            command.as_deref().and_then(run_diff::patch_in)
+                        };
+                        if let Some(patch) = patch {
+                            let made = run_diff::patch(&id, patch).into_iter().map(Arc::new);
+                            if !matches!(trace.items.last(), Some(Item::Files { verb: FilesVerb::Edit, state, .. }) if *state != State::Failed && last_in(&trace, turn)) {
+                                trace.items.push(Item::Files { verb: FilesVerb::Edit, targets: Vec::new(), state: State::Running, changes: Vec::new() });
+                            }
+                            if let Some(Item::Files { targets, state, changes, .. }) = trace.items.last_mut() {
+                                for change in made {
+                                    if !targets.contains(&change.path) {
+                                        targets.push(change.path.clone());
                                     }
+                                    changes.push(change);
                                 }
                                 *state = State::Running;
-                            } else {
-                                trace.items.push(Item::Files { verb: FilesVerb::Edit, targets: files, state: State::Running });
                             }
                             let row = trace.items.len() - 1;
                             *open_files.entry(row).or_default() += 1;
                             calls.insert(id, (row, asked));
                             continue;
                         }
-                        let (tool, target) = match codex_command(&args) {
+                        let (tool, target) = match command {
                             Some(command) if matches!(name, "shell" | "shell_command" | "exec_command" | "local_shell" | "container.exec") || what == Some("local_shell_call") => {
                                 ("Bash".to_string(), command)
                             },
@@ -1148,7 +1183,8 @@ pub fn read_codex_until(text: &str, live: bool, ended: Option<u64>) -> Option<Tr
                     Some("function_call_output" | "custom_tool_call_output") => {
                         input_at = at.or(input_at);
                         waiting_on_agent = true;
-                        let Some((row, asked_at)) = payload.get("call_id").and_then(Value::as_str).and_then(|id| calls.get(id).copied()) else { continue };
+                        let id = payload.get("call_id").and_then(Value::as_str).unwrap_or_default();
+                        let Some((row, asked_at)) = calls.get(id).copied() else { continue };
                         let (output, exit, took) = codex_output(payload.get("output").unwrap_or(&Value::Null));
                         let failed = exit.is_some_and(|code| code != 0);
                         match trace.items.get_mut(row) {
@@ -1160,10 +1196,15 @@ pub fn read_codex_until(text: &str, live: bool, ended: Option<u64>) -> Option<Tr
                                 *code = exit.and_then(|code| i32::try_from(code).ok());
                                 *tests = (tool == "Bash").then(|| crate::test_output::parse(&output)).flatten();
                             },
-                            Some(Item::Files { state, .. }) => {
+                            Some(Item::Files { state, changes, .. }) => {
+                                let (went, denied) = run_diff::patch_went(&output, exit);
+                                for change in changes.iter_mut().filter(|change| change.id == id) {
+                                    let change = Arc::make_mut(change);
+                                    (change.state, change.denied) = (went, denied);
+                                }
                                 let left = open_files.entry(row).or_default();
                                 *left = left.saturating_sub(1);
-                                if failed {
+                                if went == State::Failed && !denied {
                                     *state = State::Failed;
                                 } else if *state == State::Running && *left == 0 {
                                     *state = State::Done;
@@ -1184,6 +1225,7 @@ pub fn read_codex_until(text: &str, live: bool, ended: Option<u64>) -> Option<Tr
     fill_meta(&mut trace, line_at, turn, step);
     settle(&mut trace, Settle { live, ended, waiting_on_agent, input_at, last_at: line_at });
     fill_meta(&mut trace, input_at.or(line_at), turn, step);
+    count_edits(&mut trace);
     Some(trace)
 }
 
@@ -1608,8 +1650,6 @@ mod tests {
         assert!(matches!(trace.items.as_slice(), [Item::Files { verb: FilesVerb::Edit, .. }]), "{:?}", trace.items);
         // b, c → B1, B2, B3 is +3 −2; x → x, y, z is +2 −0.
         assert_eq!(trace.meta[0].lines, Some((5, 2)));
-        assert_eq!(changed_lines("same", "same"), (0, 0));
-        assert_eq!(edit_lines("Write", &json!({"content": "one\ntwo"})), (2, 0));
     }
 
     #[test]
@@ -1750,10 +1790,11 @@ mod tests {
             result(4, "e1", "ok", false),
         ]);
         let trace = read(&text, &[], false);
-        assert_eq!(trace.items, [
-            Item::Files { verb: FilesVerb::Read, targets: vec!["src/cart.ts".into(), "balance".into()], state: State::Done },
-            Item::Files { verb: FilesVerb::Edit, targets: vec!["src/cart.ts".into()], state: State::Done },
-        ]);
+        let [Item::Files { verb: FilesVerb::Read, targets: read, state: State::Done, changes: none }, Item::Files { verb: FilesVerb::Edit, targets: edited, state: State::Done, changes }] = trace.items.as_slice() else {
+            panic!("{:?}", trace.items)
+        };
+        assert_eq!((read.as_slice(), edited.as_slice()), (["src/cart.ts".to_string(), "balance".to_string()].as_slice(), ["src/cart.ts".to_string()].as_slice()));
+        assert_eq!((none.len(), changes.len()), (0, 1));
     }
 
     #[test]
@@ -1918,12 +1959,212 @@ More text."#;
         assert_eq!(trace.model.as_deref(), Some("gpt-made-up"), "the model its turn context names, with no usage yet");
         assert!(matches!(&trace.items[0], Item::Thinking { secs: Some(3), text, state: State::Done } if text == "**Plan** the cards first"));
         assert_eq!(trace.progress(), Some((1, 2, Some(2))));
-        assert!(matches!(&trace.items[2], Item::Files { verb: FilesVerb::Edit, targets, state: State::Done } if *targets == ["src/cards.rs", "src/refund.rs"]));
+        assert!(matches!(&trace.items[2], Item::Files { verb: FilesVerb::Edit, targets, state: State::Done, .. } if *targets == ["src/cards.rs", "src/refund.rs"]));
         let Item::Call { tool, target, secs, state, tests, .. } = &trace.items[3] else { panic!("{:?}", trace.items[3]) };
         assert_eq!((tool.as_str(), target.as_str(), *secs, *state), ("Bash", "cargo test", Some(2), State::Failed));
         assert_eq!(tests.as_ref().map(|run| run.failed), Some(1));
         let context = trace.context.unwrap();
         assert_eq!((context.used(), context.window, context.percent()), (30400, Some(272000), Some(12)));
+    }
+
+    /// A tool's result with the structured one Claude Code keeps beside it.
+    fn result_with(secs: u32, id: &str, output: &str, with: Value) -> String {
+        let mut record: Value = serde_json::from_str(&result(secs, id, output, false)).unwrap();
+        record["toolUseResult"] = with;
+        record.to_string()
+    }
+
+    /// A change's lines as a patch writes them, each with its number on the new side (else the
+    /// old one) when it has one.
+    fn shown(changes: &[Arc<FileChange>]) -> Vec<String> {
+        use crate::review::LineKind;
+        let lines = changes.iter().flat_map(|change| &change.hunks).flat_map(|hunk| &hunk.lines);
+        lines
+            .map(|line| {
+                let mark = match line.kind {
+                    LineKind::Added => '+',
+                    LineKind::Removed => '-',
+                    LineKind::Context => ' ',
+                };
+                format!("{}{mark}{}", line.new.or(line.old).map(|n| n.to_string()).unwrap_or_default(), line.text)
+            })
+            .collect()
+    }
+
+    fn changes_of(item: &Item) -> &[Arc<FileChange>] {
+        let Item::Files { changes, .. } = item else { panic!("{item:?}") };
+        changes
+    }
+
+    #[test]
+    fn an_edit_shows_its_lines_while_it_runs_and_the_patchs_once_made() {
+        let edit = call(1, "e1", "Edit", json!({"file_path": "/w/a.rs", "old_string": "one\ntwo", "new_string": "one\n\t2"}));
+        let live = read(&lines(&[prompt(0, "fix"), edit.clone()]), &[], true);
+        assert_eq!(live.items[0].state(), State::Running);
+        assert_eq!(shown(changes_of(&live.items[0])), [" one", "-two", "+    2"]);
+        assert_eq!((live.meta[0].lines, live.changed(Some(0)).len()), (Some((1, 1)), 1));
+        let patch = json!({"filePath": "/w/a.rs", "originalFile": null, "structuredPatch": [
+            {"oldStart": 41, "oldLines": 2, "newStart": 41, "newLines": 2, "lines": [" one", "-two", "+2", "\\ No newline at end of file"]},
+            {"oldStart": 90, "oldLines": 1, "newStart": 90, "newLines": 2, "lines": [" end", "+more"]}]});
+        let done = read(&lines(&[prompt(0, "fix"), edit, result_with(2, "e1", "ok", patch)]), &[], false);
+        assert_eq!(shown(changes_of(&done.items[0])), ["41 one", "42-two", "42+2", "90 end", "91+more"], "its own line numbers");
+        assert_eq!(done.meta[0].lines, Some((2, 1)));
+    }
+
+    #[test]
+    fn a_record_with_two_results_gives_neither_the_others_patch() {
+        let one = |id: &str, file: &str| call(1, id, "Edit", json!({"file_path": file, "old_string": "a", "new_string": file}));
+        let mut both: Value = serde_json::from_str(&result(2, "e1", "ok", false)).unwrap();
+        let second: Value = serde_json::from_str(&result(2, "e2", "ok", false)).unwrap();
+        both["message"]["content"].as_array_mut().unwrap().push(second["message"]["content"][0].clone());
+        both["toolUseResult"] = json!({"structuredPatch": [{"oldStart": 1, "newStart": 1, "lines": ["+wrong"]}]});
+        let trace = read(&lines(&[prompt(0, "go"), one("e1", "a.rs"), one("e2", "b.rs"), both.to_string()]), &[], false);
+        assert_eq!(shown(changes_of(&trace.items[0])), ["-a", "+a.rs", "-a", "+b.rs"]);
+    }
+
+    #[test]
+    fn a_written_file_is_new_or_changed_as_its_result_says() {
+        use crate::run_diff::ChangeKind;
+        let write = |id: &str, file: &str| call(1, id, "Write", json!({"file_path": file, "content": "x\ny\n"}));
+        let live = read(&lines(&[prompt(0, "go"), write("w1", "a.md")]), &[], true);
+        assert_eq!(changes_of(&live.items[0])[0].kind, ChangeKind::Written, "nothing says yet whether it was there");
+        let trace = read(
+            &lines(&[
+                prompt(0, "go"),
+                write("w1", "a.md"),
+                result_with(2, "w1", "File created successfully at: a.md", json!({"type": "create", "structuredPatch": []})),
+                write("w2", "b.md"),
+                result_with(2, "w2", "updated", json!({"type": "update", "structuredPatch": [{"oldStart": 1, "newStart": 1, "lines": [" x", "-z", "+y"]}]})),
+                write("w3", "c.md"),
+                result(2, "w3", "File created successfully at: c.md", false),
+            ]),
+            &[],
+            false,
+        );
+        let changed = trace.changed(None);
+        let said: Vec<_> = changed.iter().map(|file| (file.path.as_str(), file.kind.clone(), file.added, file.removed)).collect();
+        assert_eq!(said, [("a.md", ChangeKind::Added, 2, 0), ("b.md", ChangeKind::Edited, 1, 1), ("c.md", ChangeKind::Added, 2, 0)]);
+        assert_eq!(shown(&changed[0].changes), ["1+x", "2+y"]);
+    }
+
+    #[test]
+    fn a_failed_denied_or_stopped_edit_changed_nothing() {
+        let edit = |id: &str, file: &str| call(1, id, "Edit", json!({"file_path": file, "old_string": "a", "new_string": "b"}));
+        let failed = read(&lines(&[prompt(0, "go"), edit("e1", "a.rs"), result(2, "e1", "<tool_use_error>File has not been read yet.", true)]), &[], false);
+        let denied = read(&lines(&[prompt(0, "go"), edit("e1", "a.rs"), result(2, "e1", DENIED, true)]), &[], false);
+        let stopped = read(&lines(&[prompt(0, "go"), edit("e1", "a.rs")]), &[], false);
+        for (trace, state, how) in [(&failed, State::Failed, "failed"), (&denied, State::Done, "denied by you"), (&stopped, State::Stopped, "stopped")] {
+            let Item::Files { targets, changes, state: is, .. } = &trace.items[0] else { panic!() };
+            assert_eq!(*is, state, "{how}");
+            assert_eq!(unmade(changes, &targets[0]), Some(how));
+            assert_eq!(trace.meta[0].lines, Some((0, 0)), "{how}: no line counts as changed");
+            assert_eq!(trace.changed(None), [], "{how}: no file was changed");
+            assert_eq!(shown(changes), Vec::<String>::new(), "{how}");
+            assert!(trace.items[0].log().contains(how), "{}", trace.items[0].log());
+        }
+    }
+
+    #[test]
+    fn a_denied_edit_among_made_ones_leaves_only_theirs() {
+        let edit = |id: &str, file: &str| call(1, id, "Edit", json!({"file_path": file, "old_string": "a", "new_string": "b"}));
+        let text = lines(&[prompt(0, "go"), edit("e1", "a.rs"), result(2, "e1", "ok", false), edit("e2", "b.rs"), result(3, "e2", DENIED, true)]);
+        // Its prompt, still open, puts a row of its own after the edits.
+        let asked = [(Prompt { at: 0, detail: "Allow Edit: b.rs?".into() }, None)];
+        let trace = read(&text, &asked, false);
+        assert_eq!(trace.meta[0].lines, Some((1, 1)));
+        assert_eq!(trace.changed(None).iter().map(|file| file.path.as_str()).collect::<Vec<_>>(), ["a.rs"]);
+        let waiting = read(&lines(&[prompt(0, "go"), edit("e1", "a.rs"), bash(2, "t1", "ls")]), &asked, true);
+        assert!(matches!(waiting.items.as_slice(), [Item::Files { .. }, Item::Call { .. }, Item::Call { .. }]), "{:?}", waiting.items);
+        assert_eq!(waiting.meta.iter().map(|meta| meta.lines).collect::<Vec<_>>(), [Some((1, 1)), None, None], "each row keeps its own");
+    }
+
+    #[test]
+    fn several_edits_to_a_file_are_one_changed_file_of_their_turn() {
+        let edit = |secs: u32, id: &str, new: &str| call(secs, id, "Edit", json!({"file_path": "a.rs", "old_string": "a", "new_string": new}));
+        let text = lines(&[
+            prompt(0, "go"),
+            edit(1, "e1", "b"),
+            result(2, "e1", "ok", false),
+            bash(3, "t1", "cargo test"),
+            result(4, "t1", "ok", false),
+            edit(5, "e2", "b\nc"),
+            result(6, "e2", "ok", false),
+            prompt(7, "again"),
+            edit(8, "e3", "d"),
+            result(9, "e3", "ok", false),
+        ]);
+        let trace = read(&text, &[], false);
+        let first = trace.changed(Some(0));
+        assert_eq!(first.len(), 1);
+        assert_eq!((first[0].changes.len(), first[0].added, first[0].removed), (2, 3, 2));
+        assert_eq!(trace.changed(Some(1))[0].added, 1);
+    }
+
+    #[test]
+    fn a_big_change_is_counted_whole_and_kept_in_part() {
+        use crate::run_diff::KEPT_LINES;
+        let big: String = (0..50_000).map(|n| format!("line {n}\n")).collect();
+        let write = |n: u32| call(n, &format!("w{n}"), "Write", json!({"file_path": format!("f{n}"), "content": big}));
+        let done = |n: u32| result(n, &format!("w{n}"), "File created successfully", false);
+        let text = lines(&(1..=12).flat_map(|n| [write(n), done(n)]).collect::<Vec<_>>());
+        let trace = read(&text, &[], false);
+        let changes = changes_of(&trace.items[0]);
+        let last = changes.last().unwrap();
+        assert_eq!((last.added, last.kept(), last.cut), (50_000, KEPT_LINES, 50_000 - KEPT_LINES));
+        assert!(changes.iter().map(|change| change.kept()).sum::<usize>() <= 4_000, "one run keeps so much and no more");
+        assert_eq!((changes[0].added, changes[0].kept(), changes[0].cut), (50_000, 0, 50_000), "the oldest lose theirs first");
+        // Two long texts with nothing in common don't take a line-by-line match.
+        let other = big.replace("line", "row");
+        let text = lines(&[call(1, "e1", "Edit", json!({"file_path": "a", "old_string": big, "new_string": other}))]);
+        assert_eq!(read(&text, &[], true).meta[0].lines, Some((50_000, 50_000)));
+    }
+
+    #[test]
+    fn a_binary_file_has_no_lines() {
+        let trace = read(&lines(&[call(1, "w1", "Write", json!({"file_path": "a.bin", "content": "a\u{0}b\nc"})), result(2, "w1", "File created", false)]), &[], false);
+        let change = &changes_of(&trace.items[0])[0];
+        assert!(change.binary && change.made());
+        assert_eq!((change.kept(), change.added), (0, 0));
+    }
+
+    #[test]
+    fn a_codex_patch_reads_as_the_files_it_changed() {
+        use crate::run_diff::ChangeKind;
+        let patch = "*** Begin Patch\n*** Update File: src/a.rs\n@@ fn main\n keep\n-old\n+new\n*** Update File: src/b.rs\n*** Move to: src/c.rs\n@@\n-b\n+c\n*** Add File: d.md\n+hello\n*** Delete File: gone.txt\n*** End Patch";
+        let ask = codex(6, "response_item", json!({"type": "custom_tool_call", "name": "apply_patch", "input": patch, "call_id": "e1"}));
+        let said = |output: &str| codex(7, "response_item", json!({"type": "custom_tool_call_output", "call_id": "e1", "output": output}));
+        let trace = |more: Vec<String>, live: bool| {
+            let mut text = codex_start();
+            text.push(ask.clone());
+            text.extend(more);
+            read_codex(&lines(&text), live).unwrap()
+        };
+        let live = trace(vec![], true);
+        assert_eq!(live.changed(None).len(), 4, "shown as soon as it is recorded");
+        let done = trace(vec![said("Success. Updated the following files:\nM src/a.rs")], false);
+        let row = done.items.iter().position(|item| matches!(item, Item::Files { .. })).unwrap();
+        assert_eq!(done.meta[row].lines, Some((3, 2)));
+        let files = done.changed(None);
+        let kinds: Vec<_> = files.iter().map(|file| (file.path.as_str(), file.kind.clone())).collect();
+        assert_eq!(kinds, [("src/a.rs", ChangeKind::Edited), ("src/c.rs", ChangeKind::Moved("src/b.rs".into())), ("d.md", ChangeKind::Added), ("gone.txt", ChangeKind::Deleted)]);
+        assert_eq!(shown(&files[0].changes), [" keep", "-old", "+new"]);
+        assert_eq!(files[0].changes[0].hunks[0].header, "fn main");
+        for (output, denied) in [("apply_patch verification failed: Failed to find expected lines in src/a.rs", false), ("patch rejected by user", true)] {
+            let failed = trace(vec![said(output)], false);
+            assert_eq!(failed.changed(None), [], "{output}");
+            assert_eq!(failed.meta[row].lines, Some((0, 0)), "{output}");
+            assert_eq!(changes_of(&failed.items[row])[0].denied, denied);
+        }
+    }
+
+    #[test]
+    fn a_codex_patch_sent_through_the_shell_is_an_edit() {
+        let mut text = codex_start();
+        text.push(codex_shell(3, "c1", "apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: a.md\n+hi\n*** End Patch\nEOF"));
+        text.push(codex_output(4, "c1", "Success. Updated the following files:\nA a.md", 0));
+        let trace = read_codex(&lines(&text), false).unwrap();
+        assert_eq!(shown(changes_of(&trace.items[0])), ["+hi"]);
+        assert_eq!(trace.items[0].state(), State::Done);
     }
 
     #[test]
