@@ -1194,6 +1194,10 @@ pub enum DmCommand {
         /// Read the reply from this file (`-` for stdin).
         #[arg(long, value_name = "FILE")]
         body_file: Option<PathBuf>,
+        /// The message it answers, as the command you were given names it. Without it, what the
+        /// reply asks for may only be offered to the user.
+        #[arg(long, value_name = "MESSAGE")]
+        answers: Option<String>,
     },
 }
 

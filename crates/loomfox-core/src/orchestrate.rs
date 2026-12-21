@@ -217,6 +217,8 @@ pub struct Message<'a> {
     pub reply_to: Option<String>,
     pub task: Option<String>,
     pub interrupt: bool,
+    /// Which of your conversations it belongs to ([`crate::turn`]).
+    pub about: Option<String>,
 }
 
 pub fn send(company: &Company, sender: &Sender, message: Message, live: Live) -> Result<Sent, String> {
@@ -286,6 +288,7 @@ fn send_to(company: &Company, sender: &Sender, message: Message, live: Live, fre
                 reply_to: message.reply_to.clone(),
                 task: message.task.clone(),
                 interrupt: message.interrupt,
+                about: message.about.clone(),
             },
         )?;
         if let Mailbox::Dispatch(n) = &mailbox {
@@ -320,6 +323,7 @@ pub fn send_held(company: &Company, held: &crate::approval::HeldMail, live: Live
                 reply_to: held.reply_to.clone(),
                 task: held.task.clone(),
                 interrupt: false,
+                about: None,
             },
         )?;
     }
@@ -347,7 +351,7 @@ pub fn ask(company: &Company, run: &Run, subject: String, body: String, live: Li
     send(
         company,
         &Sender::Run(Box::new(run.clone())),
-        Message { to: &to, kind: Kind::Question, subject, body, reply_to: None, task: run.task.clone(), interrupt: false },
+        Message { to: &to, kind: Kind::Question, subject, body, reply_to: None, task: run.task.clone(), interrupt: false, about: None },
         live,
     )
 }
@@ -376,7 +380,10 @@ pub fn reply(company: &Company, sender: &Sender, id: &str, body: String, live: L
             || me.worker.as_ref().is_some_and(|worker| mail::is_in(&company.path, &original, &Mailbox::Worker(worker.clone())))
     });
     let free = (mine && !original.answered).then(|| Mailbox::parse(&to)).flatten();
-    let message = Message { to: &to, kind: Kind::Reply, subject, body, reply_to: Some(original.id.clone()), task: original.task.clone(), interrupt: false };
+    // Yours goes on with what its run was started for.
+    let about = to.strip_prefix("dispatch:").filter(|_| matches!(sender, Sender::You)).and_then(|n| dispatch::get(company, n.parse().ok()?));
+    let about = about.map(|run| crate::turn::of(&company.path, &run).home);
+    let message = Message { to: &to, kind: Kind::Reply, subject, body, reply_to: Some(original.id.clone()), task: original.task.clone(), interrupt: false, about };
     let sent = send_to(company, sender, message, live, free.as_ref())?;
     if free.is_some() && matches!(sent, Sent::Posted(_)) {
         mail::mark_answered(&original)?;
@@ -480,7 +487,7 @@ pub fn done(company: &Company, run: &mut Run, report: Option<&Path>, live: Live)
     send(
         company,
         &Sender::Run(Box::new(run.clone())),
-        Message { to: &to, kind: Kind::Done, subject, body, reply_to: None, task: run.task.clone(), interrupt: false },
+        Message { to: &to, kind: Kind::Done, subject, body, reply_to: None, task: run.task.clone(), interrupt: false, about: None },
         live,
     )?;
     Ok(Done { task: run.task.clone(), report: kept, memory, sent_to: to, workflow: None })
@@ -506,7 +513,11 @@ pub fn take_at_turn_end(session_file: &Path) -> Option<(Run, Vec<Mail>)> {
         return None;
     }
     let mails = mail::take(&company, &Mailbox::Dispatch(run.n));
-    (!mails.is_empty()).then_some((run, mails))
+    if mails.is_empty() {
+        return None;
+    }
+    crate::turn::handed(&company, &run, &mails);
+    Some((run, mails))
 }
 
 /// Mail waiting for a session's run (the tab's "N messages waiting").
@@ -598,7 +609,7 @@ mod tests {
     }
 
     fn note<'a>(to: &'a str, body: &str) -> Message<'a> {
-        Message { to, kind: Kind::Message, subject: "s".into(), body: body.into(), reply_to: None, task: None, interrupt: false }
+        Message { to, kind: Kind::Message, subject: "s".into(), body: body.into(), reply_to: None, task: None, interrupt: false, about: None }
     }
 
     #[test]
@@ -679,6 +690,7 @@ mod tests {
                 reply_to: None,
                 task: None,
                 interrupt: false,
+                about: None,
             },
         )
         .unwrap();
@@ -704,6 +716,7 @@ mod tests {
                 reply_to: None,
                 task: None,
                 interrupt: false,
+                about: None,
             },
         )
         .unwrap();

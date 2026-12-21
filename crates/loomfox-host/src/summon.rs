@@ -18,7 +18,7 @@ use loomfox_core::agents::{AgentsFile, FolderTrust};
 use loomfox_core::folder_trust;
 use loomfox_core::channel::{self, Channel, Post};
 use loomfox_core::project::ProjectKind;
-use loomfox_core::{Company, Project, approval, dispatch};
+use loomfox_core::{Company, Project, approval, dispatch, turn};
 use loomfox_term::GridSize;
 
 use crate::client::Host;
@@ -275,6 +275,7 @@ pub fn wake(host: &Arc<Host>, company: &Company, channel: &Channel, post: &Post,
         channel: Some(&channel.name),
         thread: Some(post.thread.clone().unwrap_or_else(|| post.id.clone())),
         post: Some(post.id.clone()),
+        message: None,
         claude_json,
     })
 }
@@ -297,6 +298,10 @@ pub enum DmStart {
 /// still open, that one gets `follow_up` (your new message, [`loomfox_core::workflow_chat::follow_up`])
 /// as mail instead, so one session per bot answers its DMs rather than one per message;
 /// `skip` is a session file not to reuse (one being ended). It replies with `loomfox dm reply`.
+/// `message` is your message ([`loomfox_core::turn::message_key`]). While that session works on an
+/// earlier one, that turn is stopped for it ([`crate::wake::answer_now`]); one still on its way in
+/// or being answered isn't given twice. One at a time per bot, so two messages sent one after the
+/// other never start two runs.
 #[allow(clippy::too_many_arguments)]
 pub fn dm_wake(
     host: &Arc<Host>,
@@ -304,10 +309,12 @@ pub fn dm_wake(
     worker: &str,
     prompt: String,
     follow_up: Option<String>,
+    message: Option<String>,
     spec: AgentSpec,
     claude_json: &Path,
     skip: Option<&str>,
 ) -> Result<DmStart, String> {
+    let one = crate::recover::claim_in(&host.dir.join("direct"), &loomfox_core::workflow_chat::dir(&company.path, worker), Duration::from_secs(60))?;
     if let Some(why) = refusal(company, worker) {
         return Err(why);
     }
@@ -326,11 +333,14 @@ pub fn dm_wake(
                 // Handed to its open session: nothing kept for an Allow to start again.
                 loomfox_core::workflow_chat::drop_held(&company.path, worker);
                 let from = wake_sender(company, Some(loomfox_core::fox::GOD), None, None);
-                return crate::recover::mail_run(host, company, &run, from, "Direct message".to_string(), text).map(DmStart::Run);
+                hand_dm(company, &run, from, text, message.as_deref())?;
+                drop(one);
+                crate::wake::answer_now(&host.dir, &run.session_file, turn::DM);
+                return Ok(DmStart::Run(run.n));
             }
             // A fresh run may still stop at its agent's question: Allow on the request that files
             // ([`trust_prompt_seen`]) then starts it again with this, kept where no bot writes.
-            loomfox_core::workflow_chat::keep_held(&company.path, worker, &loomfox_core::workflow_chat::HeldDm { prompt: prompt.clone(), follow_up, request: None })?;
+            loomfox_core::workflow_chat::keep_held(&company.path, worker, &loomfox_core::workflow_chat::HeldDm { prompt: prompt.clone(), follow_up, message: message.clone(), request: None })?;
             spec.args.splice(0..0, first);
         },
         Err(Why::NeedsOk) => {
@@ -345,7 +355,7 @@ pub fn dm_wake(
             let item = approval::ask_folder(&company.path, &approval::NewAccessRequest { ask, name, channel: None })?;
             // What Allow on this request starts the run with: your message as sent, kept where no
             // bot writes.
-            if let Err(error) = loomfox_core::workflow_chat::keep_held(&company.path, worker, &loomfox_core::workflow_chat::HeldDm { prompt, follow_up, request: Some(item.n) }) {
+            if let Err(error) = loomfox_core::workflow_chat::keep_held(&company.path, worker, &loomfox_core::workflow_chat::HeldDm { prompt, follow_up, message, request: Some(item.n) }) {
                 loomfox_core::workflow_chat::drop_held(&company.path, worker);
                 return Err(error);
             }
@@ -365,6 +375,7 @@ pub fn dm_wake(
         channel: None,
         thread: None,
         post: None,
+        message,
         claude_json,
     })
     .map(DmStart::Run)
@@ -372,6 +383,36 @@ pub fn dm_wake(
         // It didn't start: nothing kept for an Allow to start later.
         loomfox_core::workflow_chat::drop_held(&company.path, worker);
     })
+}
+
+/// Puts your direct message `text` in the mail of `run`, the bot's open DM session, unless it
+/// already waits there, is what the run is answering now, or went in with a later one.
+fn hand_dm(company: &Company, run: &dispatch::Run, from: (String, String), text: String, message: Option<&str>) -> Result<(), String> {
+    let to = loomfox_core::mail::Mailbox::Dispatch(run.n);
+    let about = message.map_or(turn::DM.to_string(), turn::dm_message);
+    let on = turn::of(&company.path, run);
+    if let Some(message) = message {
+        let given = on.message.as_deref().is_some_and(|given| turn::covers(given, message) && (given != message || !on.over(&run.session_file)));
+        let waits = |mail: &loomfox_core::mail::Mail| mail.about.as_deref().and_then(|about| about.strip_prefix(turn::DM)?.strip_prefix('@')).is_some_and(|waiting| turn::covers(waiting, message));
+        if given || loomfox_core::mail::waiting(&company.path, &to).iter().any(waits) {
+            return Ok(());
+        }
+    }
+    let new = loomfox_core::mail::NewMail {
+        from: from.0,
+        from_name: from.1,
+        to: to.handle(),
+        kind: loomfox_core::mail::Kind::Message,
+        subject: "Direct message".to_string(),
+        body: text,
+        reply_to: None,
+        task: None,
+        interrupt: false,
+        about: Some(about),
+    };
+    loomfox_core::mail::post(&company.path, &to, new)?;
+    loomfox_core::run_end::posted(company, run.n);
+    Ok(())
 }
 
 /// The bot's DM run whose session the host runs now, past its agent's trust prompt and not
@@ -430,6 +471,8 @@ pub struct Start<'a> {
     pub thread: Option<String>,
     /// That post: what the bot is woken for again once you allow its folder.
     pub post: Option<String>,
+    /// Your direct message it answers ([`loomfox_core::turn::message_key`]).
+    pub message: Option<String>,
     /// Claude Code's state file, where its record of the run's folder is checked
     /// ([`project_trust`]).
     pub claude_json: &'a Path,
@@ -516,7 +559,7 @@ fn wake_sender(company: &Company, by: Option<&str>, channel: Option<&str>, post:
 /// before the prompt, a dispatch record, Loomfox's hooks and env. Returns the run's number, or
 /// why it couldn't start (nothing is left running or recorded as live).
 pub fn start(host: &Arc<Host>, company: &Company, spec: AgentSpec, start: Start) -> Result<u32, String> {
-    let Start { project, worker, prompt, task, by, goal, channel, thread, post, claude_json } = start;
+    let Start { project, worker, prompt, task, by, goal, channel, thread, post, message, claude_json } = start;
     let folder: PathBuf = match task {
         Some(task) => task.dir.clone(),
         None if project.kind == ProjectKind::Code => project.repo().ok_or_else(|| format!("{} has no repository.", project.name))?,
@@ -596,7 +639,15 @@ pub fn start(host: &Arc<Host>, company: &Company, spec: AgentSpec, start: Start)
         let gate = |spec: &AgentSpec, folder: &Path| may_resume(claude_json, company, &run, spec, folder, held, channel);
         match crate::recover::resume_run(host, company, &run, gate) {
             // Resumed, or running again by now (another resumed it meanwhile): it gets this as mail.
-            Ok(()) | Err(crate::recover::NotResumed::Live) => return crate::recover::mail_run(host, company, &run, from, subject, prompt),
+            Ok(()) | Err(crate::recover::NotResumed::Live) => {
+                let about = match (channel, &thread, task, &message) {
+                    (Some(channel), Some(thread), ..) => Some(turn::channel(channel, thread)),
+                    (None, _, Some(_), _) => Some(turn::of(&company.path, &run).home),
+                    (None, _, None, Some(message)) => Some(turn::dm_message(message)),
+                    _ => None,
+                };
+                return crate::recover::mail_run(host, company, &run, from, subject, prompt, about);
+            },
             // Held by a gate, or the resume went wrong on the way (it may still wait): never a
             // second run beside it.
             Err(crate::recover::NotResumed::Held(why) | crate::recover::NotResumed::Failed(why)) => return Err(why),
@@ -634,6 +685,7 @@ pub fn start(host: &Arc<Host>, company: &Company, spec: AgentSpec, start: Start)
             session_file: file.path.clone(),
         },
     )?;
+    turn::begin(&company.path, &run, thread.as_deref(), message);
     // Where it runs, kept in Loomfox's own state: what a command request is checked against.
     if let Err(error) = dispatch::record_launch_dir(&file.path, &folder) {
         eprintln!("loomfox: {error}");
@@ -745,6 +797,7 @@ pub fn step(
             channel: None,
             thread: None,
             post: None,
+            message: None,
             claude_json: &claude_json,
         })
     })();
@@ -1080,6 +1133,7 @@ fn start_held(host: Result<Arc<Host>, String>, globe: &Path, company: &Company, 
                 channel,
                 thread: ask.thread.clone(),
                 post: None,
+                message: None,
                 claude_json,
             })
         })();
@@ -1239,7 +1293,7 @@ fn rerun_dm(host: &Result<Arc<Host>, String>, globe: &Path, company: &Company, f
     let started = (|| {
         let spec = agent_of(globe, company, fox).map_err(|why| Refusal { name: name.clone(), why }.line())?;
         let host = host.clone()?;
-        dm_wake(&host, company, fox, held.prompt, held.follow_up, spec, claude_json, stuck)
+        dm_wake(&host, company, fox, held.prompt, held.follow_up, held.message, spec, claude_json, stuck)
     })();
     match started {
         Ok(DmStart::Run(n)) => {
@@ -1332,6 +1386,7 @@ fn leave_message(company: &Company, channel: &Channel, post: &Post, worker: &str
         reply_to: None,
         task: None,
         interrupt: false,
+        about: None,
     };
     let _ = loomfox_core::orchestrate::send(company, &loomfox_core::orchestrate::Sender::You, message, &[]);
 }
@@ -1502,6 +1557,7 @@ mod tests {
             channel: None,
             thread: None,
             post: None,
+            message: None,
             claude_json: &claude_json,
         };
         // Held before anything starts: one macOS request, nothing running.
@@ -1549,6 +1605,7 @@ mod tests {
             channel: None,
             thread: None,
             post: None,
+            message: None,
             claude_json: &claude_json,
         };
         // Held before anything starts: no session, nothing written, one access request.
@@ -1649,13 +1706,13 @@ mod tests {
         let (_tmp, host, company) = fixture();
         let claude_json = _tmp.path().join("claude.json");
         let prompt = loomfox_core::workflow_chat::work_prompt("Co", "Fern", &[], "");
-        let DmStart::Run(n) = dm_wake(&host, &company, "fern", prompt.clone(), None, stub(), &claude_json, None).unwrap() else { panic!("held") };
+        let DmStart::Run(n) = dm_wake(&host, &company, "fern", prompt.clone(), None, None, stub(), &claude_json, None).unwrap() else { panic!("held") };
         let run = dispatch::get(&company, n).unwrap();
         assert_eq!((run.worker.as_deref(), run.task.as_deref(), run.channel.as_deref()), (Some("fern"), None, None));
         assert!(loomfox_core::workflow_chat::is_dm_run(&company.path, &run));
         assert!(live_files(&host).len() == 1, "Fern's agent runs");
-        assert_eq!(dm_wake(&host, &company, "wren", prompt.clone(), None, stub(), &claude_json, None).unwrap_err(), "Wren is paused · over budget");
-        assert!(dm_wake(&host, &company, "ghost", prompt, None, stub(), &claude_json, None).is_err());
+        assert_eq!(dm_wake(&host, &company, "wren", prompt.clone(), None, None, stub(), &claude_json, None).unwrap_err(), "Wren is paused · over budget");
+        assert!(dm_wake(&host, &company, "ghost", prompt, None, None, stub(), &claude_json, None).is_err());
         assert_eq!(dispatch::list(&company).len(), 1, "only Fern's run");
     }
 
@@ -1671,8 +1728,8 @@ mod tests {
         let (_tmp, host, company) = fixture();
         let claude_json = _tmp.path().join("claude.json");
         let prompt = loomfox_core::workflow_chat::work_prompt("Co", "Fern", &[], "");
-        let DmStart::Run(n) = dm_wake(&host, &company, "fern", prompt.clone(), Some("first".into()), stub(), &claude_json, None).unwrap() else { panic!("held") };
-        let again = dm_wake(&host, &company, "fern", prompt.clone(), Some("And the title?".into()), stub(), &claude_json, None).unwrap();
+        let DmStart::Run(n) = dm_wake(&host, &company, "fern", prompt.clone(), Some("first".into()), None, stub(), &claude_json, None).unwrap() else { panic!("held") };
+        let again = dm_wake(&host, &company, "fern", prompt.clone(), Some("And the title?".into()), None, stub(), &claude_json, None).unwrap();
         assert_eq!(again, DmStart::Run(n), "the same run answers");
         assert_eq!(loomfox_core::workflow_chat::take_held(&company.path, "fern", 0), None);
         loomfox_core::workflow_chat::bind_held(&company.path, "fern", 5).unwrap();
@@ -1681,11 +1738,11 @@ mod tests {
         assert_eq!(live_files(&host).len(), 1);
         // That session being ended: a fresh one.
         let file = dispatch::get(&company, n).unwrap().session_file.to_string_lossy().into_owned();
-        let DmStart::Run(m) = dm_wake(&host, &company, "fern", prompt.clone(), Some("again".into()), stub(), &claude_json, Some(&file)).unwrap() else { panic!("held") };
+        let DmStart::Run(m) = dm_wake(&host, &company, "fern", prompt.clone(), Some("again".into()), None, stub(), &claude_json, Some(&file)).unwrap() else { panic!("held") };
         assert_ne!(m, n);
         // Another agent picked for the bot since: a fresh session on it, never the old one.
         let other = AgentSpec { id: "other".into(), ..stub() };
-        let DmStart::Run(k) = dm_wake(&host, &company, "fern", prompt, Some("and now?".into()), other, &claude_json, None).unwrap() else { panic!("held") };
+        let DmStart::Run(k) = dm_wake(&host, &company, "fern", prompt, Some("and now?".into()), None, other, &claude_json, None).unwrap() else { panic!("held") };
         assert!(k != n && k != m, "{k}");
     }
 
@@ -1697,11 +1754,11 @@ mod tests {
         let (tmp, host, company) = fixture();
         let claude_json = tmp.path().join("claude.json");
         let slow = AgentSpec { args: vec!["-c".into(), "trap '' HUP; echo up; while :; do sleep 0.1; done".into()], ..stub() };
-        let DmStart::Run(n) = dm_wake(&host, &company, "fern", "one".into(), Some("one".into()), slow.clone(), &claude_json, None).unwrap() else { panic!("held") };
+        let DmStart::Run(n) = dm_wake(&host, &company, "fern", "one".into(), Some("one".into()), None, slow.clone(), &claude_json, None).unwrap() else { panic!("held") };
         std::thread::sleep(Duration::from_millis(500));
         let info = host.list().unwrap().remove(0);
         host.kill_session(info.id).unwrap();
-        let DmStart::Run(m) = dm_wake(&host, &company, "fern", "two".into(), Some("two".into()), slow, &claude_json, None).unwrap() else { panic!("held") };
+        let DmStart::Run(m) = dm_wake(&host, &company, "fern", "two".into(), Some("two".into()), None, slow, &claude_json, None).unwrap() else { panic!("held") };
         assert_ne!(m, n, "a fresh run, not the stopped one");
         assert!(loomfox_core::platform::process_alive(info.pid), "the stopped one still goes: the gap this is about");
         assert_eq!(dispatch::get(&company, n).unwrap().ended_how.as_deref(), Some("closed"));
@@ -1722,7 +1779,7 @@ mod tests {
         // Not allowed: held, and asked about in Needs you.
         loomfox_core::workflow_chat::say(&company.path, "fern", "Why does login fail?", &[]).unwrap();
         let prompt = "KEPT-PROMPT".to_string();
-        assert_eq!(dm_wake(&host, &company, "fern", prompt.clone(), None, trusting.clone(), &claude_json, None), Ok(DmStart::Held));
+        assert_eq!(dm_wake(&host, &company, "fern", prompt.clone(), None, None, trusting.clone(), &claude_json, None), Ok(DmStart::Held));
         assert!(dispatch::list(&company).is_empty() && live_files(&host).is_empty(), "nothing started");
         let items = approval::list(&company.path);
         let held = loomfox_core::workflow_chat::held_by(&company.path, "fern", &items).expect("asked in Needs you").clone();
@@ -1733,7 +1790,7 @@ mod tests {
         // Not now dropped the kept message: an Allow on the old request now replays nothing.
         let (woken, _) = rerun_dm(&Err("no host".into()), tmp.path(), &company, "fern", held.n, &claude_json, None);
         assert!(matches!(woken, Woken::Waiting(line) if line.ends_with("Send your message again.")));
-        assert_eq!(dm_wake(&host, &company, "fern", prompt.clone(), None, trusting.clone(), &claude_json, None), Ok(DmStart::Held));
+        assert_eq!(dm_wake(&host, &company, "fern", prompt.clone(), None, None, trusting.clone(), &claude_json, None), Ok(DmStart::Held));
         let held = approval::get(&company.path, &held.n.to_string()).unwrap();
         assert_eq!(held.status, approval::Status::Pending, "asked again");
         // A bot's run writes a message of yours into the conversation's file meanwhile.
@@ -1766,7 +1823,7 @@ mod tests {
         folder_trust::grant(&company.path, "reed", &claude_json).unwrap();
         let company = Company::open(&company.path).unwrap();
         let reed_dm = loomfox_core::workflow_chat::dir(&company.path, "reed");
-        assert!(matches!(dm_wake(&host, &company, "reed", prompt, None, trusting, &claude_json, None), Ok(DmStart::Run(_))));
+        assert!(matches!(dm_wake(&host, &company, "reed", prompt, None, None, trusting, &claude_json, None), Ok(DmStart::Run(_))));
         assert!(folder_trust::claude_trusted(&claude_json, &reed_dm));
     }
 
@@ -1781,13 +1838,13 @@ mod tests {
         let trusting = AgentSpec { caps: &CLAUDE_TRUST, ..stub() };
         folder_trust::grant(&company.path, "reed", &claude_json).unwrap();
         let company = Company::open(&company.path).unwrap();
-        let DmStart::Run(n) = dm_wake(&host, &company, "reed", "first".into(), Some("first".into()), trusting.clone(), &claude_json, None).unwrap() else { panic!("held") };
+        let DmStart::Run(n) = dm_wake(&host, &company, "reed", "first".into(), Some("first".into()), None, trusting.clone(), &claude_json, None).unwrap() else { panic!("held") };
         // Its DM run's session is Reed's, so its spend counts toward Reed (`loomfox usage`, budgets).
         let dm_sessions = loomfox_core::workflow_chat::dir(&company.path, "reed").join("sessions");
         assert!(loomfox_core::usage::spend_sessions(&company.path).iter().any(|session| session.fox.as_deref() == Some("reed") && session.file.parent() == Some(dm_sessions.as_path())));
         folder_trust::revoke_bot(&company.path, "reed", &claude_json).unwrap();
         let company = Company::open(&company.path).unwrap();
-        assert_eq!(dm_wake(&host, &company, "reed", "second".into(), Some("second".into()), trusting, &claude_json, None), Ok(DmStart::Held));
+        assert_eq!(dm_wake(&host, &company, "reed", "second".into(), Some("second".into()), None, trusting, &claude_json, None), Ok(DmStart::Held));
         assert!(loomfox_core::mail::waiting(&company.path, &loomfox_core::mail::Mailbox::Dispatch(n)).is_empty(), "nothing mailed into it");
         assert!(loomfox_core::workflow_chat::held_by(&company.path, "reed", &approval::list(&company.path)).is_some());
     }
@@ -1819,6 +1876,7 @@ mod tests {
             reply_to: None,
             task: None,
             interrupt: false,
+            about: None,
         };
         loomfox_core::orchestrate::send(&company, &Sender::You, other, &[]).unwrap();
         // A post with no @-mention goes to every bot.
@@ -2194,7 +2252,7 @@ mod tests {
         let sleeper = AgentSpec { args: vec!["-c".into(), "sleep 30".into()], ..stub() };
         let home = company.projects().into_iter().find(|candidate| candidate.id == project).unwrap();
         let found = loomfox_core::task::start(&home, &loomfox_core::orchestrate::find_task(&home, &[], &task).unwrap()).unwrap();
-        let start_with = Start { project: &home, worker: &worker, prompt, task: Some(&found), by: None, goal: None, channel: None, thread: None, post: None, claude_json: &company.path.join("claude.json") };
+        let start_with = Start { project: &home, worker: &worker, prompt, task: Some(&found), by: None, goal: None, channel: None, thread: None, post: None, message: None, claude_json: &company.path.join("claude.json") };
         let n = start(&host, &company, sleeper, start_with).unwrap();
         workflow_run::record_dispatch(&mut run, n).unwrap();
         let file = dispatch::get(&company, n).unwrap().session_file;
@@ -2230,5 +2288,569 @@ mod tests {
         // A linked channel uses its project, whatever its goal.
         let linked = channel::create(&company.path, &NewChannel { name: "blogging".into(), goal: Some(goal.n), project: Some("blog".into()), ..Default::default() }).unwrap();
         assert_eq!(project_for(&company, &linked).id, "blog");
+    }
+
+    /// Your message while a bot works, for every chat, on a real host with a stand-in agent that
+    /// keeps every byte typed into it. Its statuses are written as its hooks would.
+    #[cfg(unix)]
+    mod while_it_works {
+        use super::*;
+        use crate::decided::Reached;
+        use crate::wake::{self, Delivery};
+        use loomfox_agents::SessionStatus::{self, NeedsYou, Ready, Working};
+        use loomfox_agents::session::{SessionEvent, append};
+        use loomfox_core::mail::{Mailbox, waiting};
+        use loomfox_core::workflow_chat::{follow_up, reply_after, reply_from_run, say, turns, work_prompt};
+
+        /// An agent known as `id` (whose hooks Loomfox then goes by) that shows `screen` and keeps
+        /// what is typed in `keys`.
+        fn agent(id: &str, keys: &Path, screen: &str) -> AgentSpec {
+            let script = format!("printf '{screen}'; stty raw -echo; exec cat >> \"$KEYS\"");
+            AgentSpec { id: id.into(), args: vec!["-c".into(), script], env: vec![("KEYS".into(), keys.to_string_lossy().into_owned())], ..stub() }
+        }
+
+        fn says(run: &dispatch::Run, status: SessionStatus) {
+            append(&run.session_file, SessionEvent::Status { status, detail: None }).unwrap();
+        }
+
+        /// What was typed after the run's first prompt: Esc as `<esc>`, a paste as its text, Enter
+        /// as `<enter>`.
+        fn typed(keys: &Path) -> String {
+            // Once the agent has taken in all it was sent: nothing more for a moment.
+            let mut text = String::new();
+            for _ in 0..20 {
+                std::thread::sleep(Duration::from_millis(200));
+                let now = String::from_utf8_lossy(&std::fs::read(keys).unwrap_or_default()).into_owned();
+                if now == text {
+                    break;
+                }
+                text = now;
+            }
+            let text = text.replace("\x1b[200~\r\r", "<paste>").replace("\x1b[200~", "<paste>").replace("\x1b[201~\r", "</paste><enter>").replace('\x1b', "<esc>");
+            text.split_once("<enter>").map(|(_, rest)| rest.to_string()).expect("its first prompt")
+        }
+
+        /// Your message `text` to Fern, as every DM box sends it.
+        fn dm(tmp: &Path, host: &Arc<Host>, company: &Company, spec: &AgentSpec, text: &str) -> dispatch::Run {
+            say(&company.path, "fern", text, &[]).unwrap();
+            ask(tmp, host, company, spec)
+        }
+
+        fn ask(tmp: &Path, host: &Arc<Host>, company: &Company, spec: &AgentSpec) -> dispatch::Run {
+            let turns = turns(&company.path, "fern");
+            let started = dm_wake(host, company, "fern", work_prompt("Co", "Fern", &turns, ""), follow_up(&turns), turn::message_key(&turns), spec.clone(), &tmp.join("claude.json"), None);
+            let DmStart::Run(n) = started.unwrap() else { panic!("held") };
+            dispatch::get(company, n).unwrap()
+        }
+
+        fn left(company: &Company, run: &dispatch::Run) -> usize {
+            waiting(&company.path, &Mailbox::Dispatch(run.n)).len()
+        }
+
+        fn task_run(tmp: &Path, host: &Arc<Host>, company: &Company, spec: &AgentSpec) -> dispatch::Run {
+            let project = company.projects().into_iter().find(|project| project.id == "shop").unwrap();
+            let new = loomfox_core::task::NewTask { title: "Rank".into(), fox: Some("fern".into()), ..Default::default() };
+            let task = loomfox_core::task::create(&project, &new).unwrap();
+            let task = loomfox_core::task::get(&project, &["fern".to_string()], &task.key).unwrap();
+            let start = Start {
+                project: &project,
+                worker: "fern",
+                prompt: "Do it".into(),
+                task: Some(&task),
+                by: None,
+                goal: None,
+                channel: None,
+                thread: None,
+                post: None,
+                message: None,
+                claude_json: &tmp.join("claude.json"),
+            };
+            let spec = AgentSpec { caps: &loomfox_core::agents::NONE, ..spec.clone() };
+            dispatch::get(company, super::super::start(host, company, spec, start).unwrap()).unwrap()
+        }
+
+        /// The turn answering your direct chat is stopped for your new message, in the same
+        /// session; the answer it still sent is never the new message's; two sent one after the
+        /// other are both kept, in order, once each.
+        #[test]
+        fn a_direct_message_stops_the_turn_answering_the_last() {
+            let (tmp, host, company) = fixture();
+            let keys = tmp.path().join("keys");
+            let spec = claude(&keys, true, &[]);
+            let run = dm(tmp.path(), &host, &company, &spec, "message-one");
+            says(&run, Working);
+            let same = dm(tmp.path(), &host, &company, &spec, "message-two");
+            assert_eq!(same.n, run.n, "the same session answers");
+            let text = typed(&keys);
+            assert!(text.starts_with("<esc><paste>The user wrote again"), "{text}");
+            assert!(text.contains("message-two") && text.contains("message-one") && text.ends_with("</paste><enter>"), "{text}");
+            assert_eq!(left(&company, &run), 0);
+            // One more, straight after it took that up: its turn is stopped too.
+            says(&run, Working);
+            dm(tmp.path(), &host, &company, &spec, "message-three");
+            let text = typed(&keys);
+            assert_eq!((text.matches("<esc>").count(), text.matches("<enter>").count()), (2, 2), "{text}");
+            assert!(text.rfind("message-three") > text.find("message-two"), "{text}");
+            // Asked again about what it is on: not given twice.
+            ask(tmp.path(), &host, &company, &spec);
+            assert_eq!(typed(&keys), text);
+            assert_eq!(dispatch::list(&company).len(), 1, "never a second run");
+        }
+
+        /// An ordinary message and its answer: the run is told which message it is on as it
+        /// starts, and again when its open session is handed the next, so each reply names exactly
+        /// that message and may act.
+        #[test]
+        fn a_reply_names_exactly_the_message_it_answers() {
+            let (tmp, host, company) = fixture();
+            let spec = claude(&tmp.path().join("keys"), true, &[]);
+            for text in ["message-one", "message-two"] {
+                let run = dm(tmp.path(), &host, &company, &spec, text);
+                let message = turn::message_key(&turns(&company.path, "fern"));
+                let reply = reply_from_run(&company.path, "fern", run.n, "Done.", message.as_deref()).unwrap();
+                assert_eq!(reply.answers, message, "{text}");
+                assert!(loomfox_core::workflow_chat::may_act(&company.path, "fern", &reply, message.as_deref()), "{text}");
+                says(&run, Ready);
+            }
+        }
+
+        /// A reply is the answer to the newest message its run had been given when it sent it.
+        #[test]
+        fn a_late_answer_is_never_the_new_messages() {
+            let (tmp, host, company) = fixture();
+            let keys = tmp.path().join("keys");
+            let spec = claude(&keys, true, &[]);
+            let run = dm(tmp.path(), &host, &company, &spec, "message-one");
+            says(&run, Working);
+            let first = turn::message_key(&turns(&company.path, "fern"));
+            say(&company.path, "fern", "message-two", &[]).unwrap();
+            let now = turns(&company.path, "fern");
+            let (before, second) = (now.len(), turn::message_key(&now).unwrap());
+            reply_from_run(&company.path, "fern", run.n, "late, about one", first.as_deref()).unwrap();
+            let found = || reply_after(turns(&company.path, "fern"), before, "fern", Some(run.n), Some(&second)).map(|turn| turn.text);
+            assert_eq!(found(), None);
+            hand_dm(&company, &run, ("GOD".into(), "You".into()), "message-two".into(), Some(&second)).unwrap();
+            assert_eq!(wake::answer_now(&host.dir, &run.session_file, turn::DM), Delivery::Typed(1));
+            assert_eq!(found(), None, "still the old one's");
+            // Its command, slow, outlived the stopped turn: run only now, it still names message one.
+            let slow = reply_from_run(&company.path, "fern", run.n, "slow, about one", first.as_deref()).unwrap();
+            assert_eq!((slow.answers.clone(), found()), (first, None));
+            let may = |reply: &loomfox_core::workflow_chat::Turn| loomfox_core::workflow_chat::may_act(&company.path, "fern", reply, Some(&second));
+            assert!(!may(&slow));
+            // One that names none could be either's, and one naming a message never given is no better:
+            // what they ask for is only offered.
+            for named in [None, Some("2099-01-01T00:00:00Z#9")] {
+                let unsure = reply_from_run(&company.path, "fern", run.n, "whose?", named).unwrap();
+                assert_eq!((unsure.answers.as_deref(), may(&unsure)), (None, false));
+            }
+            let reply = reply_from_run(&company.path, "fern", run.n, "about two", Some(&second)).unwrap();
+            assert!(may(&reply));
+        }
+
+        /// A stand-in for Claude Code 2.1.353, as it was seen to behave: it draws its prompt box
+        /// and keeps what is typed in `keys`, and each prompt it is sent in `keys`.prompts. Esc
+        /// stops its turn without a word from its Stop hook; one that has `written` nothing yet
+        /// gets its prompt put back in the box, where a paste is joined onto it. `after[n]` is
+        /// drawn over it at its nth lone Esc, until the next one.
+        fn claude(keys: &Path, written: bool, after: &[&str]) -> AgentSpec {
+            let script = r#"$| = 1; my ($written, @after) = @ARGV; my ($box, $on, $said, $over) = ("", "", "", "");
+                system("stty raw -echo");
+                sub show { my $rule = "\xe2\x94\x80" x 78; my $text = "$said\n$rule\n\xe2\x9d\xaf " . $box . "\n$rule\n  auto mode on (shift+tab to cycle)" . ($on ne "" ? " - esc to interrupt" : "");
+                    $text = $over if $over ne ""; $text =~ s/\r/\n/g; $text =~ s/\n/\r\n/g; print "\e[2J\e[H$text"; }
+                show();
+                my $got = "";
+                while (sysread(STDIN, my $new, 65536)) {
+                    open(my $keys, ">>", $ENV{KEYS}); print $keys $new; close $keys;
+                    $got .= $new;
+                    while ($got ne "") {
+                        last if $got =~ /^\e\[200~/ && $got !~ /\e\[201~/; # The rest of the paste is still to come.
+                        if ($got =~ s/^\e\[200~(.*?)\e\[201~//s) { $box .= $1; }
+                        elsif ($got =~ s/^\r//) { open(my $sent, ">>", "$ENV{KEYS}.prompts"); print $sent "$box\0"; close $sent; ($on, $box) = ($box, ""); $said = "One, two" if $written; }
+                        elsif ($got =~ s/^\e(?!\[)//) {
+                            $box = $on if $on ne "" && !$written;
+                            $said = "Interrupted" if $on ne "";
+                            $on = ""; $over = @after ? shift @after : "";
+                        }
+                        else { $box .= substr($got, 0, 1, ""); }
+                    }
+                    show();
+                }"#;
+            let args = ["-e", script, if written { "1" } else { "" }].iter().chain(after).map(|arg| arg.to_string()).collect();
+            AgentSpec { id: "claude".into(), command: "/usr/bin/perl".into(), args, env: vec![("KEYS".into(), keys.to_string_lossy().into_owned())], ..stub() }
+        }
+
+        /// Each prompt [`claude`] was sent.
+        fn prompts(keys: &Path) -> Vec<String> {
+            let text = std::fs::read_to_string(format!("{}.prompts", keys.display())).unwrap_or_default();
+            text.split_terminator('\0').map(|prompt| prompt.replace('\r', "\n")).collect()
+        }
+
+        const REWIND: &str = "  Rewind\n  Restore the code and/or conversation to the point before…\n    Reply with only: OK\n    No code changes\n  ❯ (current)\n  ↑/↓ to navigate · enter to continue · esc to cancel\n";
+        const MENU: &str = "  Teach auto mode about your environment?\n  ❯ 1. Yes\n    2. Not now\n    3. Don't show again\n  enter to confirm · esc to cancel\n────────────────────────────────\n❯ \n────────────────────────────────\n  ⏵⏵ auto mode on (shift+tab to cycle) · ← 1 agent\n";
+
+        /// Waits until the last thing typed is an Esc.
+        fn wait_for_esc(keys: &Path) {
+            let start = std::time::Instant::now();
+            while !std::fs::read(keys).unwrap_or_default().ends_with(b"\x1b") {
+                assert!(start.elapsed() < Duration::from_secs(20), "no Esc");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        /// Mail from another bot to `run`.
+        fn from_nadia(company: &Company, run: &dispatch::Run, body: &str) {
+            let mail = loomfox_core::mail::NewMail {
+                from: "worker:nadia".into(),
+                from_name: "Nadia".into(),
+                to: format!("dispatch:{}", run.n),
+                kind: loomfox_core::mail::Kind::Message,
+                subject: "Colour".into(),
+                body: body.into(),
+                reply_to: None,
+                task: None,
+                interrupt: false,
+                about: None,
+            };
+            loomfox_core::mail::post(&company.path, &Mailbox::Dispatch(run.n), mail).unwrap();
+        }
+
+        /// Stopped before it has written anything, Claude Code puts the prompt it was on back in its
+        /// box: that one is sent again, once, and the new message stays apart from it.
+        #[test]
+        fn a_prompt_put_back_in_the_box_stays_apart_from_the_new_message() {
+            let (tmp, host, company) = fixture();
+            let keys = tmp.path().join("keys");
+            let spec = claude(&keys, false, &[]);
+            let run = dm(tmp.path(), &host, &company, &spec, "1. message-one\n2. and this");
+            says(&run, Working);
+            dm(tmp.path(), &host, &company, &spec, "message-two");
+            let (text, prompts) = (typed(&keys), prompts(&keys));
+            assert_eq!((text.matches("<esc>").count(), prompts.len(), left(&company, &run)), (1, 2, 0), "{text}");
+            let new = prompts[1].strip_prefix(prompts[0].as_str()).expect("the first is still there, whole");
+            assert!(new.starts_with("\n\nThe user wrote again") && new.contains("message-two"), "{new}");
+        }
+
+        /// You type in its terminal just as its turn is stopped: nothing is typed over that, nothing
+        /// is cleared, and the message still waits.
+        #[test]
+        fn a_draft_started_as_the_turn_stops_is_left_alone() {
+            let (tmp, host, company) = fixture();
+            let keys = tmp.path().join("keys");
+            let spec = claude(&keys, false, &[]);
+            let run = dm(tmp.path(), &host, &company, &spec, "message-one");
+            says(&run, Working);
+            let info = host.list().unwrap().into_iter().find(|info| info.exited.is_none()).unwrap();
+            let you = Host::connect(&host.dir).unwrap();
+            let terminal = you.attach(&info).unwrap();
+            let typing = std::thread::spawn({
+                let keys = keys.clone();
+                move || {
+                    wait_for_esc(&keys);
+                    terminal.write(b"hey".to_vec());
+                    terminal
+                }
+            });
+            say(&company.path, "fern", "message-two", &[]).unwrap();
+            hand_dm(&company, &run, ("GOD".into(), "You".into()), "message-two".into(), None).unwrap();
+            assert!(matches!(wake::answer_now(&host.dir, &run.session_file, turn::DM), Delivery::Waiting(1, _)));
+            let _terminal = typing.join().unwrap();
+            // Past the host's own tries, and once your keys are quiet.
+            std::thread::sleep(wake::QUIET_FOR + Duration::from_millis(3_500));
+            assert_eq!((typed(&keys).as_str(), prompts(&keys).len(), left(&company, &run)), ("<esc>hey", 1, 1));
+            assert!(matches!(wake::answer_now(&host.dir, &run.session_file, turn::DM), Delivery::Waiting(1, why) if why == "someone has started a message"));
+        }
+
+        /// Your message never goes in with another bot's mail under it, and only it is said to be
+        /// yours: the bot's waits for its turn.
+        #[test]
+        fn your_message_goes_in_without_another_bots_mail() {
+            let (tmp, host, company) = fixture();
+            let keys = tmp.path().join("keys");
+            let spec = claude(&keys, true, &[MENU]);
+            let run = dm(tmp.path(), &host, &company, &spec, "message-one");
+            says(&run, Working);
+            from_nadia(&company, &run, "go with blue");
+            // Stopped, but a menu is open: both wait, and the host types them in later.
+            dm(tmp.path(), &host, &company, &spec, "message-two");
+            assert_eq!(left(&company, &run), 2);
+            let info = host.list().unwrap().into_iter().find(|info| info.exited.is_none()).unwrap();
+            host.inject(info.id, b"\x1b").unwrap();
+            let start = std::time::Instant::now();
+            while prompts(&keys).len() < 2 && start.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let yours = &prompts(&keys)[1];
+            assert!(yours.contains("The user wrote again while you worked") && yours.contains("message-two") && !yours.contains("go with blue"), "{yours}");
+            assert_eq!(left(&company, &run), 1);
+            says(&run, Working);
+            says(&run, Ready);
+            assert_eq!(wake::deliver(&host.dir, &run.session_file, false), Delivery::Typed(1));
+            let theirs = &prompts(&keys)[2];
+            assert!(theirs.contains("go with blue") && !theirs.contains("The user wrote again") && !theirs.contains("was stopped"), "{theirs}");
+        }
+
+        /// A turn another bot stops isn't said to be stopped by you, and its mail stays apart from
+        /// a prompt of yours that was put back.
+        #[test]
+        fn a_bots_interrupt_is_never_said_to_be_yours() {
+            let (tmp, host, company) = fixture();
+            let keys = tmp.path().join("keys");
+            let run = dm(tmp.path(), &host, &company, &claude(&keys, false, &[]), "message-one");
+            says(&run, Working);
+            from_nadia(&company, &run, "go with blue");
+            std::thread::sleep(wake::QUIET_FOR);
+            assert_eq!(wake::deliver(&host.dir, &run.session_file, true), Delivery::Typed(1));
+            let prompts = prompts(&keys);
+            let new = prompts[1].strip_prefix(prompts[0].as_str()).unwrap();
+            assert!(new.starts_with("\n\nYour last step was stopped") && new.contains("From: Nadia") && !new.contains("The user wrote again"), "{new}");
+        }
+
+        /// A question that comes up just as the turn stops, and that the Esc closes: with its agent
+        /// at the prompt and no word to come, the message still goes in.
+        #[test]
+        fn a_question_the_esc_closed_doesnt_hold_the_message() {
+            let (tmp, host, company) = fixture();
+            let keys = tmp.path().join("keys");
+            let spec = claude(&keys, true, &[]);
+            let run = dm(tmp.path(), &host, &company, &spec, "message-one");
+            says(&run, Working);
+            let asks = std::thread::spawn({
+                let (keys, file) = (keys.clone(), run.session_file.clone());
+                move || {
+                    wait_for_esc(&keys);
+                    append(&file, SessionEvent::Status { status: NeedsYou, detail: Some("Permission to run a command".into()) }).unwrap();
+                }
+            });
+            dm(tmp.path(), &host, &company, &spec, "message-two");
+            asks.join().unwrap();
+            let start = std::time::Instant::now();
+            while left(&company, &run) > 0 && start.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            assert_eq!((typed(&keys).matches("<esc>").count(), prompts(&keys).len()), (1, 2));
+        }
+
+        /// A message that couldn't go in after Esc never leaves the session "working" for good:
+        /// it is noted as stopped, not said to ask you something, gets no second Esc, and the
+        /// host types the message in once the screen is back at the prompt.
+        #[test]
+        fn a_stopped_turn_with_no_word_from_its_agent_still_gets_the_message() {
+            let (tmp, host, company) = fixture();
+            let keys = tmp.path().join("keys");
+            let run = dm(tmp.path(), &host, &company, &claude(&keys, true, &[MENU]), "message-one");
+            says(&run, Working);
+            dm(tmp.path(), &host, &company, &claude(&keys, true, &[MENU]), "message-two");
+            assert_eq!((typed(&keys).as_str(), left(&company, &run)), ("<esc>", 1));
+            let records = loomfox_agents::session::read(&run.session_file).unwrap();
+            assert!(wake::stopped(&records), "{records:?}");
+            let last = format!("{:?}", records.last().unwrap());
+            assert!(last.contains("A list is open") && !last.contains("asking"), "{last}");
+            // Tried again while it is open: no second Esc.
+            for _ in 0..2 {
+                assert!(matches!(wake::answer_now(&host.dir, &run.session_file, turn::DM), Delivery::Waiting(1, _)));
+            }
+            assert_eq!(typed(&keys), "<esc>");
+            // You close it in its terminal; nobody asks again but the host.
+            let info = host.list().unwrap().into_iter().find(|info| info.exited.is_none()).unwrap();
+            host.inject(info.id, b"\x1b").unwrap();
+            let start = std::time::Instant::now();
+            while left(&company, &run) > 0 && start.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            let text = typed(&keys);
+            assert!(text.starts_with("<esc><esc><paste>The user wrote again while you worked") && text.contains("message-two") && text.ends_with("<enter>"), "{text}");
+            assert_eq!(text.matches("<esc>").count(), 2, "Loomfox's one and yours: {text}");
+        }
+
+        /// Esc on a turn that was over already can open Claude Code's list of earlier messages:
+        /// closed again, and the message goes in.
+        #[test]
+        fn the_list_an_esc_opened_is_closed_again() {
+            let (tmp, host, company) = fixture();
+            let keys = tmp.path().join("keys");
+            let spec = claude(&keys, true, &[REWIND]);
+            let run = dm(tmp.path(), &host, &company, &spec, "message-one");
+            says(&run, Working);
+            dm(tmp.path(), &host, &company, &spec, "message-two");
+            let text = typed(&keys);
+            assert!(text.starts_with("<esc><esc><paste>") && text.contains("message-two") && text.matches("<enter>").count() == 1, "{text}");
+            assert_eq!(left(&company, &run), 0);
+        }
+
+        /// Its agent goes away as it is stopped: the message, taken for it, waits for the bot's next
+        /// run, never in the box of the run that ended.
+        #[test]
+        fn a_message_for_a_run_that_ends_on_esc_goes_to_the_bots_next_run() {
+            let (tmp, host, company) = fixture();
+            let script = r#"stty raw -echo; exec perl -e '$| = 1; print "\e[?2004h"; while (sysread STDIN, my $keys, 4096) { exit if $keys eq "\e" }'"#;
+            let quits = AgentSpec { id: "claude".into(), args: vec!["-c".into(), script.into()], ..stub() };
+            let run = dm(tmp.path(), &host, &company, &quits, "message-one");
+            says(&run, Working);
+            dm(tmp.path(), &host, &company, &quits, "message-two");
+            assert!(dispatch::get(&company, run.n).unwrap().ended.is_some());
+            assert_eq!(left(&company, &run), 0, "none waits for a program that is gone");
+            let waiting = loomfox_core::mail::waiting(&company.path, &loomfox_core::mail::Mailbox::Worker("fern".into()));
+            assert_eq!(waiting.len(), 1, "{waiting:?}");
+        }
+
+        /// Two messages one right after the other: the second sends no Esc while the agent hasn't
+        /// taken the first up, as it may still be at its prompt.
+        #[test]
+        fn a_second_quick_message_sends_no_esc_to_a_prompt() {
+            let (tmp, host, company) = fixture();
+            let keys = tmp.path().join("keys");
+            let spec = claude(&keys, true, &[]);
+            let run = dm(tmp.path(), &host, &company, &spec, "message-one");
+            says(&run, Working);
+            dm(tmp.path(), &host, &company, &spec, "message-two");
+            // Not a word from the agent on message two.
+            dm(tmp.path(), &host, &company, &spec, "message-three");
+            let text = typed(&keys);
+            assert_eq!((text.matches("<esc>").count(), text.matches("<enter>").count(), left(&company, &run)), (1, 2, 0), "{text}");
+        }
+
+        /// Two messages at once with no session open: one run, and the second is its mail.
+        #[test]
+        fn two_quick_messages_start_one_run() {
+            let (tmp, host, company) = fixture();
+            let spec = claude(&tmp.path().join("keys"), true, &[]);
+            std::thread::scope(|scope| {
+                for text in ["message-one", "message-two"] {
+                    say(&company.path, "fern", text, &[]).unwrap();
+                    let turns = turns(&company.path, "fern");
+                    let (host, company, spec, json) = (&host, &company, spec.clone(), tmp.path().join("claude.json"));
+                    // This thread's own state folder, as each test thread has.
+                    let state = tmp.path().join("state/trusted-repos.toml");
+                    scope.spawn(move || {
+                        loomfox_core::git::use_trust_file_on_this_thread(state);
+                        dm_wake(host, company, "fern", "go".into(), follow_up(&turns), turn::message_key(&turns), spec, &json, None).unwrap()
+                    });
+                }
+            });
+            assert_eq!(dispatch::list(&company).len(), 1);
+            assert_eq!(live_files(&host).len(), 1);
+        }
+
+        /// Asking you something, or silent: nothing is typed, no Esc; the message is kept and
+        /// goes in once you have answered.
+        #[test]
+        fn a_question_to_you_is_never_typed_over() {
+            let (tmp, host, company) = fixture();
+            let keys = tmp.path().join("keys");
+            let spec = claude(&keys, true, &[]);
+            let run = dm(tmp.path(), &host, &company, &spec, "message-one");
+            // Not a word from it yet.
+            dm(tmp.path(), &host, &company, &spec, "message-two");
+            assert_eq!((typed(&keys).as_str(), left(&company, &run)), ("", 1));
+            says(&run, NeedsYou);
+            dm(tmp.path(), &host, &company, &spec, "message-three");
+            assert_eq!((typed(&keys).as_str(), left(&company, &run)), ("", 2));
+            let Delivery::Waiting(2, why) = wake::answer_now(&host.dir, &run.session_file, turn::DM) else { panic!("typed") };
+            assert!(wake::waits_on_you(&why), "{why}");
+            // You answered: it works again, and both go in, in order, in one paste.
+            says(&run, Working);
+            assert_eq!(wake::answer_now(&host.dir, &run.session_file, turn::DM), Delivery::Typed(2));
+            let text = typed(&keys);
+            assert!(text.find("message-two") < text.rfind("message-three") && text.matches("<enter>").count() == 1, "{text}");
+        }
+
+        /// A dialog on its screen, whatever its status says: no Esc, no Enter.
+        #[test]
+        fn a_dialog_on_screen_is_never_typed_over() {
+            let (tmp, host, company) = fixture();
+            let keys = tmp.path().join("keys");
+            let spec = agent("claude", &keys, " Do you want to proceed?\\n > 1. Yes\\n   2. No\\n");
+            let run = dm(tmp.path(), &host, &company, &spec, "message-one");
+            says(&run, Working);
+            dm(tmp.path(), &host, &company, &spec, "message-two");
+            assert_eq!((typed(&keys).as_str(), left(&company, &run)), ("", 1));
+        }
+
+        /// The bot's other work goes on: its DM session on a channel's post, a task's run called
+        /// from a channel, a channel run asked from another thread.
+        #[test]
+        fn a_turn_on_something_else_is_never_stopped() {
+            let (tmp, host, company) = fixture();
+            let keys = tmp.path().join("keys");
+            let spec = claude(&keys, true, &[]);
+            let run = task_run(tmp.path(), &host, &company, &spec);
+            says(&run, Working);
+            let channel = channel::create(&company.path, &NewChannel { name: "launch".into(), ..Default::default() }).unwrap();
+            let live = live_files(&host);
+            let posted = channel::post(&company, &channel, &loomfox_core::orchestrate::Sender::You, "@fern how is it going?", None, &live).unwrap();
+            let busy = vec![("fern".to_string(), run.n)];
+            std::thread::sleep(wake::QUIET_FOR);
+            let reached = crate::actions::answer_busy(Some(&host.dir), &company, &channel, &posted.post, &busy);
+            assert_eq!(reached[0].2, Delivery::Waiting(1, "the agent is busy".into()));
+            assert_eq!(typed(&keys), "");
+            // Its turn ends: it reads the post. That turn is the thread's, so your next word in the
+            // thread stops it, and one in the task's chat doesn't.
+            let (_, mails) = loomfox_core::orchestrate::take_at_turn_end(&run.session_file).unwrap();
+            assert_eq!(mails.len(), 1);
+            says(&run, Working);
+            let project = company.projects().into_iter().find(|project| project.id == "shop").unwrap();
+            let task = loomfox_core::task::get(&project, &["fern".to_string()], run.task.as_deref().unwrap()).unwrap();
+            let reach = loomfox_core::decided::task_message(&company, &project, &task, "and the tests?", &[], &live).unwrap();
+            assert_eq!(reach.runs, [run.n]);
+            let reach = |reach| crate::decided::reach(|| Err("no".into()), Some(&host.dir), &tmp.path().join("claude.json"), &company, reach, |_| Err("no".into()));
+            assert_eq!(reach(loomfox_core::decided::Reach { runs: vec![run.n], ..Default::default() }), Reached::AtTurnEnd);
+            assert_eq!(typed(&keys), "");
+            let again = channel::post(&company, &channel, &loomfox_core::orchestrate::Sender::You, "@fern never mind", Some(&posted.post.id), &live).unwrap();
+            let reached = crate::actions::answer_busy(Some(&host.dir), &company, &channel, &again.post, &busy);
+            assert_eq!(reached[0].2, Delivery::Typed(1), "only the thread's own mail");
+            let text = typed(&keys);
+            assert!(text.starts_with("<esc><paste>") && text.contains("never mind") && !text.contains("and the tests?"), "{text}");
+            assert_eq!(left(&company, &run), 1, "the task's message waits for the turn's end");
+        }
+
+        /// The task's chat, and a reply to a message its run sent you, stop the task's own turn.
+        #[test]
+        fn a_task_message_stops_the_tasks_turn() {
+            let (tmp, host, company) = fixture();
+            let keys = tmp.path().join("keys");
+            let run = task_run(tmp.path(), &host, &company, &claude(&keys, true, &[]));
+            says(&run, Working);
+            std::thread::sleep(wake::QUIET_FOR);
+            let live = live_files(&host);
+            let project = company.projects().into_iter().find(|project| project.id == "shop").unwrap();
+            let task = loomfox_core::task::get(&project, &["fern".to_string()], run.task.as_deref().unwrap()).unwrap();
+            let reach = |reach| crate::decided::reach(|| Err("no".into()), Some(&host.dir), &tmp.path().join("claude.json"), &company, reach, |_| Err("no".into()));
+            assert_eq!(reach(loomfox_core::decided::task_message(&company, &project, &task, "use-csv", &[], &live).unwrap()), Reached::Typed);
+            assert!(typed(&keys).starts_with("<esc><paste>") && typed(&keys).contains("use-csv"));
+            let asked = loomfox_core::orchestrate::Message { to: "GOD", kind: loomfox_core::mail::Kind::Message, subject: "Colour".into(), body: "I'll go with blue.".into(), reply_to: None, task: run.task.clone(), interrupt: false, about: None };
+            let sender = loomfox_core::orchestrate::Sender::Run(Box::new(run.clone()));
+            loomfox_core::orchestrate::send(&company, &sender, asked, &live).unwrap();
+            let id = waiting(&company.path, &Mailbox::God)[0].id.clone();
+            says(&run, Working);
+            assert_eq!(reach(loomfox_core::decided::reply_from_you(&company, &id, "no, green", &[], &live).unwrap()), Reached::Typed);
+            let text = typed(&keys);
+            assert!(text.contains("no, green") && text.matches("<esc>").count() == 2, "{text}");
+            // It asks you: your next word waits for your answer, and is said to.
+            says(&run, NeedsYou);
+            assert_eq!(reach(loomfox_core::decided::task_message(&company, &project, &task, "hurry", &[], &live).unwrap()), Reached::Asks);
+            assert_eq!(typed(&keys), text);
+        }
+
+        /// Codex never says it works, so its turn is never stopped: your message goes in when it
+        /// says the turn ended, and not into the middle of a later turn either.
+        #[test]
+        fn codex_gets_it_at_the_end_of_its_turn() {
+            let (tmp, host, company) = fixture();
+            let keys = tmp.path().join("keys");
+            let spec = agent("codex", &keys, "ready");
+            let run = dm(tmp.path(), &host, &company, &spec, "message-one");
+            dm(tmp.path(), &host, &company, &spec, "message-two");
+            assert_eq!((typed(&keys).as_str(), left(&company, &run)), ("", 1));
+            says(&run, Ready);
+            std::thread::sleep(wake::QUIET_FOR);
+            assert_eq!(wake::deliver(&host.dir, &run.session_file, false), Delivery::Typed(1));
+            // Now on message two, though its last word is still that it was ready.
+            let text = typed(&keys);
+            dm(tmp.path(), &host, &company, &spec, "message-three");
+            assert_eq!((typed(&keys), left(&company, &run)), (text.clone(), 1));
+            says(&run, Ready);
+            assert_eq!(wake::deliver(&host.dir, &run.session_file, false), Delivery::Typed(1));
+            assert!(typed(&keys).contains("message-three") && !typed(&keys).contains("<esc>"));
+        }
     }
 }

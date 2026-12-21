@@ -153,6 +153,7 @@ mod tests {
             reply_to: None,
             task: task.map(str::to_string),
             interrupt: false,
+            about: None,
             answered: false,
             at: "2026-12-13T02:25:16Z".into(),
             file: Default::default(),

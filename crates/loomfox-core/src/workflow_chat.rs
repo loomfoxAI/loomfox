@@ -62,6 +62,11 @@ pub struct Turn {
     /// `loomfox dm reply` ([`reply_from_run`]); its action block is read by the app.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<u32>,
+    /// The newest message of yours that run had been given when it sent this
+    /// ([`crate::turn::message_key`]): a late answer to an earlier one never passes for the
+    /// answer to a later one. None from before this was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answers: Option<String>,
 }
 
 /// Which agent and model wrote an answer, as a [`Turn`] keeps them.
@@ -460,6 +465,12 @@ pub fn reads_like_a_workflow(text: &str) -> bool {
     })
 }
 
+/// The command that sends the reply to your last message in `turns`, naming that message, so a
+/// reply still on its way when you write again is never taken for the next one's.
+fn reply_command(turns: &[Turn]) -> String {
+    crate::turn::message_key(turns).map_or("loomfox dm reply".into(), |key| format!("loomfox dm reply --answers {key}"))
+}
+
 /// What a bot's run is told when you message it directly: the conversation, to do the work
 /// itself with its own tools, and to send the result back with `loomfox dm reply`. `actions`
 /// is what it may do from the chat ([`crate::chat_actions::section`]), per role.
@@ -470,6 +481,7 @@ pub fn work_prompt(company: &str, name: &str, turns: &[Turn], actions: &str) -> 
         talk.push(format!("(Earlier, {skip} messages left out.)"));
     }
     talk.extend(turns.iter().skip(skip).map(|turn| format!("{}: {}", if turn.yours() { "User" } else { name }, said(turn))));
+    let command = reply_command(turns);
     format!(
         "You are {name}, a bot in the company {company}, in a direct conversation with the user (who runs the company).\n\n\
          {actions}\n\n\
@@ -477,10 +489,10 @@ pub fn work_prompt(company: &str, name: &str, turns: &[Turn], actions: &str) -> 
          a branch or worktree, never straight onto main.\n\n\
          The conversation:\n<conversation>\n{}\n</conversation>\n\n\
          When you are done, send your reply to the user's last message once, briefly:\n\
-         loomfox dm reply --body \"…\"\n\
+         {command} --body \"…\"\n\
          The user sees only what you send that way. When you act, the block goes inside that reply, at its end, never \
          only in your last words: write the whole reply, block included, to a file and send it with \
-         loomfox dm reply --body-file <file>. The app does what the block asks and shows how it went in its own card \
+         {command} --body-file <file>. The app does what the block asks and shows how it went in its own card \
          under your reply, so never say a task was made or started, or a page opened: say what you asked for \
          (\"I've asked for two tasks: …\"). Nothing starts until the user presses Start (unless they asked you to start \
          it), so never say you will start it (\"I'll start both\"): say \"Press Start when you're ready.\"",
@@ -489,22 +501,46 @@ pub fn work_prompt(company: &str, name: &str, turns: &[Turn], actions: &str) -> 
 }
 
 /// What the bot's DM session, still open from an earlier message, is handed (as mail) for your
-/// newest message in `turns`: only that message, as it already has the rest, and how to reply.
-/// None when the conversation doesn't end with one of yours.
+/// newest message in `turns`: that message, those of yours before it that nobody answered, and
+/// how to reply. None when the conversation doesn't end with one of yours.
 pub fn follow_up(turns: &[Turn]) -> Option<String> {
     let last = turns.last().filter(|turn| turn.yours())?;
+    let mut open: Vec<String> = turns[..turns.len() - 1].iter().rev().take_while(|turn| turn.yours()).take(PROMPT_TURNS).map(said).collect();
+    open.reverse();
+    let earlier = if open.is_empty() { String::new() } else { format!("\n\nBefore it they wrote, with no answer yet:\n\n{}", open.join("\n\n")) };
     Some(format!(
-        "The user wrote again in your direct conversation:\n\n{}\n\nWork on it with your tools as before, then send your reply to it once, the same way as before (loomfox dm reply, with the block inside that reply if you act).",
-        said(last)
+        "The user wrote again in your direct conversation:\n\n{}{earlier}\n\nWork on it with your tools as before, then send your reply to it once, with the block inside that reply if you act:\n{} --body \"…\" (or --body-file <file>)\n--answers names this message: use it as written here, not the one from before.",
+        said(last),
+        reply_command(turns)
     ))
 }
 
 /// The reply of bot `fox`'s run `run` to your message, in `turns` (the conversation now) after
 /// the first `before` (as it was when you sent it): only that bot and that run, and none of the
-/// run's earlier replies, when its session answers again. No run known yet: none.
-pub fn reply_after(turns: Vec<Turn>, before: usize, fox: &str, run: Option<u32>) -> Option<Turn> {
+/// run's earlier replies, when its session answers again. No run known yet: none. `message` is
+/// your message ([`crate::turn::message_key`]): a reply the run sent before it was given that
+/// one answers an earlier one, and isn't this one's.
+pub fn reply_after(turns: Vec<Turn>, before: usize, fox: &str, run: Option<u32>, message: Option<&str>) -> Option<Turn> {
     let run = run?;
-    turns.into_iter().skip(before).find(|turn| turn.by == fox && turn.run == Some(run))
+    let answers = |turn: &Turn| match (turn.answers.as_deref(), message) {
+        (Some(given), Some(message)) => crate::turn::covers(given, message),
+        _ => true,
+    };
+    turns.into_iter().skip(before).find(|turn| turn.by == fox && turn.run == Some(run) && answers(turn))
+}
+
+/// Whether what bot `fox`'s reply `reply` asks for may be done without asking you: only when it
+/// answers exactly your message `message` ([`crate::turn::message_key`]), the one its actions are
+/// checked against, and you have written nothing since, by the conversation as it is saved. A
+/// reply to a newer message, or that doesn't say which (no key), only proposes
+/// ([`crate::chat_actions::propose`]).
+pub fn may_act(company: &Path, fox: &str, reply: &Turn, message: Option<&str>) -> bool {
+    reply.answers.as_deref() == message && is_newest(company, fox, message)
+}
+
+/// Whether `message` is the last you wrote to bot `fox`, by the saved conversation.
+fn is_newest(company: &Path, fox: &str, message: Option<&str>) -> bool {
+    message.is_some() && crate::turn::message_key(&turns(company, fox)).as_deref() == message
 }
 
 /// Where the messages that wait for their bot's DM folder are kept: Loomfox's own state, never
@@ -520,6 +556,9 @@ pub struct HeldDm {
     /// What the bot's open DM session would be handed instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub follow_up: Option<String>,
+    /// Your message, as [`crate::turn::message_key`] names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
     /// The access request in Needs you it waits on: only Allow on that one starts it
     /// ([`take_held`]). None until one is filed ([`bind_held`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -623,12 +662,14 @@ pub fn held_by<'a>(company: &Path, fox: &str, items: impl IntoIterator<Item = &'
 
 /// Writes down the reply bot `fox`'s run `run` sent (`loomfox dm reply`): as written, block
 /// and all, never acted on here. The app reads the block, against your message it kept.
-pub fn reply_from_run(company: &Path, fox: &str, run: u32, text: &str) -> Result<Turn, String> {
+/// `named` is the message its command says it answers ([`crate::turn::Turn::answered`]).
+pub fn reply_from_run(company: &Path, fox: &str, run: u32, text: &str, named: Option<&str>) -> Result<Turn, String> {
     let text: String = text.trim().chars().take(MAX_MESSAGE).collect();
     if text.is_empty() {
         return Err("The reply is empty.".into());
     }
-    let turn = Turn { ts: crate::time::now(), by: fox.to_string(), text, run: Some(run), ..Turn::default() };
+    let answers = crate::turn::read(company, run).and_then(|turn| turn.answered(named));
+    let turn = Turn { ts: crate::time::now(), by: fox.to_string(), text, run: Some(run), answers, ..Turn::default() };
     append(company, fox, &turn)?;
     Ok(turn)
 }
@@ -675,7 +716,9 @@ pub fn answer_text(company: &Path, fox: &str, reply: &str, by: Option<&WrittenBy
 }
 
 /// Writes the worker's reply down, and its draft (keeping the one before when it gave none).
-pub fn answer(company: &Path, fox: &str, reply: &Reply, by: Option<&WrittenBy>, asked: &str) -> Result<Turn, String> {
+/// `asked` is your message it answers and `message` that message's key: once you have written
+/// another, what the reply asks for is only proposed.
+pub fn answer(company: &Path, fox: &str, reply: &Reply, by: Option<&WrittenBy>, asked: &str, message: Option<&str>) -> Result<Turn, String> {
     let mut drafted = false;
     if let Some(draft) = &reply.draft {
         // Once Create saved the draft, it carries that workflow's id; a later reply keeps it, so
@@ -702,8 +745,13 @@ pub fn answer(company: &Path, fox: &str, reply: &Reply, by: Option<&WrittenBy>, 
         files: Vec::new(),
         agent: by.map(|by| by.agent.clone()),
         model: by.map(|by| by.model.clone()),
-        acted: crate::chat_actions::act(company, fox, reply.actions.as_deref(), asked),
+        acted: if is_newest(company, fox, message) {
+            crate::chat_actions::act(company, fox, reply.actions.as_deref(), asked)
+        } else {
+            crate::chat_actions::propose(company, fox, reply.actions.as_deref(), asked)
+        },
         run: None,
+        answers: None,
     };
     append(company, fox, &turn)?;
     Ok(turn)
@@ -790,7 +838,7 @@ mod tests {
         let company = dir.path();
         let by = WrittenBy { agent: "codex".into(), model: String::new() };
         answer_text(company, "ren", "Done.", Some(&by), "").unwrap();
-        answer(company, "ren", &parse_reply(r#"{"reply": "Anything else?"}"#, &offer()).unwrap(), Some(&WrittenBy { agent: "claude".into(), model: "haiku".into() }), "").unwrap();
+        answer(company, "ren", &parse_reply(r#"{"reply": "Anything else?"}"#, &offer()).unwrap(), Some(&WrittenBy { agent: "claude".into(), model: "haiku".into() }), "", None).unwrap();
         let read = turns(company, "ren");
         assert_eq!((read[0].agent.as_deref(), read[0].model.as_deref()), (Some("codex"), Some("")));
         assert_eq!((read[1].agent.as_deref(), read[1].model.as_deref()), (Some("claude"), Some("haiku")));
@@ -879,7 +927,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(reply.draft_error, None);
-        let turn = answer(company, "reed", &reply, None, "").unwrap();
+        let turn = answer(company, "reed", &reply, None, "", None).unwrap();
         assert!(turn.drafted && !turn.yours());
         let all = turns(company, "reed");
         assert_eq!(all.len(), 2);
@@ -890,12 +938,12 @@ mod tests {
         assert!(text.contains("User: Every Monday, fix the top complaint.") && text.contains("Reed: Drafted.") && text.contains("Top complaint"), "{text}");
         assert!(text.contains("ren (Ren, backend)") && text.contains("one of booking"), "{text}");
         // A reply with no draft keeps the one before.
-        answer(company, "reed", &parse_reply(r#"{"reply": "Anything else?"}"#, &offer()).unwrap(), None, "").unwrap();
+        answer(company, "reed", &parse_reply(r#"{"reply": "Anything else?"}"#, &offer()).unwrap(), None, "", None).unwrap();
         assert_eq!(draft(company, "reed").unwrap().name, "Top complaint");
         // Once saved as a workflow, the draft keeps its id through later replies.
         let saved = Workflow { id: "top-complaint".into(), ..draft(company, "reed").unwrap() };
         save_draft(company, "reed", &saved).unwrap();
-        answer(company, "reed", &reply, None, "").unwrap();
+        answer(company, "reed", &reply, None, "", None).unwrap();
         assert_eq!(draft(company, "reed").unwrap().id, "top-complaint");
         clear(company, "reed").unwrap();
         assert!(turns(company, "reed").is_empty() && draft(company, "reed").is_none());
@@ -910,17 +958,18 @@ mod tests {
         let company = tmp.path();
         say(company, "mira", "Find out why the login fails", &[]).unwrap();
         let prompt = work_prompt("Kitsune Studio", "Mira", &turns(company, "mira"), "ACTIONS-SECTION");
+        let key = crate::turn::message_key(&turns(company, "mira")).unwrap();
         assert!(prompt.contains("User: Find out why the login fails") && prompt.contains("ACTIONS-SECTION"), "{prompt}");
-        assert!(prompt.contains("loomfox dm reply --body") && prompt.contains("Use your tools") && prompt.contains("never straight onto main"), "{prompt}");
+        assert!(prompt.contains(&format!("loomfox dm reply --answers {key} --body \"")) && prompt.contains("Use your tools") && prompt.contains("never straight onto main"), "{prompt}");
         assert!(!prompt.contains("no tools") && !prompt.contains("don't run commands"), "{prompt}");
         // The block goes inside the reply, sent from a file; and the bot never claims what the app's card says.
-        assert!(prompt.contains("the block goes inside that reply") && prompt.contains("loomfox dm reply --body-file <file>"), "{prompt}");
+        assert!(prompt.contains("the block goes inside that reply") && prompt.contains(&format!("loomfox dm reply --answers {key} --body-file <file>")), "{prompt}");
         assert!(prompt.contains("never say a task was made or started"), "{prompt}");
         assert!(prompt.contains("Nothing starts until the user presses Start") && prompt.contains("never say you will start it") && prompt.contains("Press Start when you're ready."), "{prompt}");
-        let turn = reply_from_run(company, "mira", 7, " The session cookie expires early. ").unwrap();
+        let turn = reply_from_run(company, "mira", 7, " The session cookie expires early. ", None).unwrap();
         assert_eq!((turn.by.as_str(), turn.text.as_str(), turn.run, turn.acted.as_ref()), ("mira", "The session cookie expires early.", Some(7), None));
         assert_eq!(turns(company, "mira").last(), Some(&turn));
-        assert!(reply_from_run(company, "mira", 7, "  ").is_err());
+        assert!(reply_from_run(company, "mira", 7, "  ", None).is_err());
     }
 
     /// A DM session answers message after message: only a reply after the one you sent counts,
@@ -930,21 +979,45 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let company = tmp.path();
         say(company, "mira", "Why does login fail?", &[]).unwrap();
-        reply_from_run(company, "mira", 7, "The cookie expires early.").unwrap();
+        reply_from_run(company, "mira", 7, "The cookie expires early.", None).unwrap();
         say(company, "mira", "Can you fix it?", &[]).unwrap();
         let before = turns(company, "mira").len();
-        assert_eq!(reply_after(turns(company, "mira"), before, "mira", Some(7)), None, "the earlier reply of run 7 isn't this one's");
+        assert_eq!(reply_after(turns(company, "mira"), before, "mira", Some(7), None), None, "the earlier reply of run 7 isn't this one's");
         let follow = follow_up(&turns(company, "mira")).unwrap();
-        assert!(follow.contains("Can you fix it?") && !follow.contains("Why does login fail?") && follow.contains("loomfox dm reply"), "{follow}");
-        reply_from_run(company, "mira", 7, "Fixed on a branch.").unwrap();
+        let key = crate::turn::message_key(&turns(company, "mira")).unwrap();
+        assert!(follow.contains("Can you fix it?") && !follow.contains("Why does login fail?") && follow.contains(&format!("loomfox dm reply --answers {key} --body")), "{follow}");
+        reply_from_run(company, "mira", 7, "Fixed on a branch.", None).unwrap();
         // Another run's, another bot's, or any while no run is known: never this one's.
-        reply_from_run(company, "mira", 9, "From another run.").unwrap();
+        reply_from_run(company, "mira", 9, "From another run.", None).unwrap();
         append(company, "mira", &Turn { ts: crate::time::now(), by: "nadia".into(), text: "Forged.".into(), run: Some(7), ..Turn::default() }).unwrap();
-        assert_eq!(reply_after(turns(company, "mira"), before, "mira", None), None);
-        assert_eq!(reply_after(turns(company, "mira"), before, "mira", Some(8)), None);
-        reply_from_run(company, "mira", 7, "Fixed on a branch.").unwrap();
-        assert_eq!(reply_after(turns(company, "mira"), before, "mira", Some(7)).map(|turn| turn.text), Some("Fixed on a branch.".to_string()));
+        assert_eq!(reply_after(turns(company, "mira"), before, "mira", None, None), None);
+        assert_eq!(reply_after(turns(company, "mira"), before, "mira", Some(8), None), None);
+        reply_from_run(company, "mira", 7, "Fixed on a branch.", None).unwrap();
+        assert_eq!(reply_after(turns(company, "mira"), before, "mira", Some(7), None).map(|turn| turn.text), Some("Fixed on a branch.".to_string()));
         assert_eq!(follow_up(&turns(company, "mira")), None, "nothing of yours to answer");
+    }
+
+    /// Only a reply to exactly your last message acts, by what is saved: not one with an older or
+    /// a newer key, or none, nor once you have written again.
+    #[test]
+    fn only_a_reply_to_your_last_message_may_act() {
+        let tmp = tempfile::tempdir().unwrap();
+        let company = tmp.path();
+        say(company, "mira", "Make a task for it", &[]).unwrap();
+        let first = crate::turn::message_key(&turns(company, "mira")).unwrap();
+        let reply = |answers: Option<&str>| Turn { answers: answers.map(str::to_string), ..Turn::default() };
+        assert!(may_act(company, "mira", &reply(Some(&first)), Some(&first)));
+        assert!(!may_act(company, "mira", &reply(Some("2000-01-01T00:00:00Z#0")), Some(&first)), "older");
+        assert!(!may_act(company, "mira", &reply(Some("2099-01-01T00:00:00Z#2")), Some(&first)), "newer");
+        assert!(!may_act(company, "mira", &reply(None), Some(&first)), "no key");
+        assert!(!may_act(company, "mira", &reply(None), None), "nothing known of either");
+        // The bot's own reply, once written, changes nothing; your next message does.
+        reply_from_run(company, "mira", 7, "On it.", None).unwrap();
+        assert!(may_act(company, "mira", &reply(Some(&first)), Some(&first)));
+        say(company, "mira", "Wait, not that", &[]).unwrap();
+        assert!(!may_act(company, "mira", &reply(Some(&first)), Some(&first)));
+        let second = crate::turn::message_key(&turns(company, "mira")).unwrap();
+        assert!(may_act(company, "mira", &reply(Some(&second)), Some(&second)));
     }
 
     /// Your held message is kept in Loomfox's own state, per company and bot, and taken once;
@@ -953,7 +1026,7 @@ mod tests {
     fn a_held_message_is_kept_apart_and_taken_once() {
         let tmp = tempfile::tempdir().unwrap();
         let company = tmp.path();
-        let held = HeldDm { prompt: "Why does login fail?".into(), follow_up: Some("And now?".into()), request: None };
+        let held = HeldDm { prompt: "Why does login fail?".into(), follow_up: Some("And now?".into()), message: None, request: None };
         keep_held(company, "mira", &held).unwrap();
         assert!(!crate::list_dir(company).iter().any(|entry| entry.name.contains("held")), "nothing in the company's folder");
         // Not yet bound to a request: no Allow starts it, and it is gone.
@@ -1059,8 +1132,8 @@ mod tests {
         let company = tmp.path();
         let json = r#"{"reply": "Drafted.", "draft": {"name": "Top complaint", "budget_per_run": 5, "steps": [{"title": "Fix", "rule": "", "who": {"kind": "worker", "id": "ren"}}]}}"#;
         let reply = parse_reply(json, &offer()).unwrap();
-        assert!(answer(company, "reed", &reply, None, "").unwrap().drafted);
+        assert!(answer(company, "reed", &reply, None, "", None).unwrap().drafted);
         let again = parse_reply(&json.replace("Drafted.", "I can't do that here."), &offer()).unwrap();
-        assert!(!answer(company, "reed", &again, None, "").unwrap().drafted);
+        assert!(!answer(company, "reed", &again, None, "", None).unwrap().drafted);
     }
 }

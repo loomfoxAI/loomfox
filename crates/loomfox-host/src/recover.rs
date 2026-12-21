@@ -367,7 +367,8 @@ fn build(host_dir: &Path, file: &Path, spec: AgentSpec, cwd: PathBuf, env: HashM
 /// Puts `subject` and `body` in the mailbox of `run` (just resumed, or running), from `from`
 /// (a handle and the name people see: never you for text you didn't write), and types it in
 /// once its agent is back at its prompt (else at the end of its next turn, as any mail).
-pub fn mail_run(host: &Host, company: &loomfox_core::Company, run: &loomfox_core::dispatch::Run, from: (String, String), subject: String, body: String) -> Result<u32, String> {
+/// `about` is your conversation it belongs to ([`loomfox_core::turn`]).
+pub fn mail_run(host: &Host, company: &loomfox_core::Company, run: &loomfox_core::dispatch::Run, from: (String, String), subject: String, body: String, about: Option<String>) -> Result<u32, String> {
     let to = loomfox_core::mail::Mailbox::Dispatch(run.n);
     let new = loomfox_core::mail::NewMail {
         from: from.0,
@@ -379,6 +380,7 @@ pub fn mail_run(host: &Host, company: &loomfox_core::Company, run: &loomfox_core
         reply_to: None,
         task: None,
         interrupt: false,
+        about,
     };
     loomfox_core::mail::post(&company.path, &to, new)?;
     loomfox_core::run_end::posted(company, run.n);
@@ -473,9 +475,13 @@ const STALE_CLAIM: std::time::Duration = std::time::Duration::from_secs(7 * 24 *
 /// most `wait` for another to let go (none: the app's click, never held up), then says
 /// [`BUSY`]. Locks of sessions untouched for [`STALE_CLAIM`] are cleared on the way.
 fn claim(host_dir: &Path, file: &Path, wait: std::time::Duration) -> Result<std::fs::File, String> {
-    let dir = host_dir.join("resuming");
-    std::fs::create_dir_all(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
-    clear_stale_claims(&dir);
+    claim_in(&host_dir.join("resuming"), file, wait)
+}
+
+/// [`claim`] with the locks kept in `dir`: one folder per thing that must happen one at a time.
+pub(crate) fn claim_in(dir: &Path, file: &Path, wait: std::time::Duration) -> Result<std::fs::File, String> {
+    std::fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+    clear_stale_claims(dir);
     let name = file.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
     let path = dir.join(format!("{name}.lock"));
     let deadline = std::time::Instant::now() + wait;

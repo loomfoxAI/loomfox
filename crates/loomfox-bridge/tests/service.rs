@@ -89,6 +89,7 @@ fn question(co: &Path) -> mail::Mail {
         reply_to: None,
         task: None,
         interrupt: false,
+        about: None,
     })
     .unwrap()
 }

@@ -16,7 +16,6 @@ use loomfox_core::Company;
 
 use crate::client::Host;
 use crate::summon::{self, Start};
-use crate::wake::Delivery;
 
 /// What started: the assignee's run on its task, and the run that woke the one who asked.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -76,9 +75,12 @@ pub fn start(
 /// How mail you sent a bot reached it ([`reach`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Reached {
-    /// Typed into its session, which sat idle at its prompt.
+    /// Typed into its session: at its prompt, or its turn on the same conversation stopped for it.
     Typed,
-    /// Its session is mid-turn: it reads the mail when the turn ends.
+    /// Its session asks you something, which is never typed over: it reads the mail after your
+    /// answer.
+    Asks,
+    /// Its session is on something else, or can't be stopped: it reads the mail when the turn ends.
     AtTurnEnd,
     /// Its session is at its prompt with something you typed and haven't sent: it reads the mail
     /// once that is sent or cleared.
@@ -90,7 +92,8 @@ pub enum Reached {
 }
 
 /// Reaches the bot mail of yours went to ([`loomfox_core::decided::ask`], `reply_from_you`):
-/// typed into its idle live sessions (`host_dir`'s), or a run started with it when none is
+/// answered now by the run it is about ([`crate::wake::answer_now`]) and typed into its idle live
+/// sessions (`host_dir`'s), or a run started with it when none is
 /// live, the way a decision wakes the one who asked. `host` is asked for only to start a run.
 pub fn reach(
     host: impl FnOnce() -> Result<Arc<Host>, String>,
@@ -101,13 +104,17 @@ pub fn reach(
     agent: impl Fn(&str) -> Result<AgentSpec, String>,
 ) -> Reached {
     if !reach.runs.is_empty() {
-        let each = host_dir.map(|dir| crate::wake::deliver_each(dir, company, false, None)).unwrap_or_default();
-        let resumed = host_dir.map(|dir| crate::recover::resume_held(dir, company)).unwrap_or_default();
-        let files: Vec<_> = reach.runs.iter().filter_map(|n| loomfox_core::dispatch::get(company, *n)).map(|run| run.session_file).collect();
-        let any = |wanted: &dyn Fn(&Delivery) -> bool| each.iter().any(|(file, delivery)| files.contains(file) && wanted(delivery));
-        return if any(&|delivery| matches!(delivery, Delivery::Typed(_))) || files.iter().any(|file| resumed.contains(file)) {
+        let runs: Vec<_> = reach.runs.iter().filter_map(|n| loomfox_core::dispatch::get(company, *n)).collect();
+        let Some(dir) = host_dir else { return Reached::AtTurnEnd };
+        let now: Vec<_> = runs.iter().map(|run| crate::wake::answer_now(dir, &run.session_file, &loomfox_core::turn::of(&company.path, run).home)).collect();
+        let typed = crate::wake::deliver_all(dir, &company.path, false);
+        // Handed over by its own turn's end meanwhile counts too: nothing of it waits.
+        let read = |run: &loomfox_core::dispatch::Run| typed.contains(&run.session_file) || loomfox_core::orchestrate::waiting_for_session(&run.session_file) == 0;
+        return if now.iter().any(|delivery| matches!(delivery, crate::wake::Delivery::Typed(_))) || runs.iter().any(read) {
             Reached::Typed
-        } else if any(&|delivery| matches!(delivery, Delivery::Waiting(_, why) if *why == crate::wake::DRAFT)) {
+        } else if now.iter().any(|delivery| matches!(delivery, crate::wake::Delivery::Waiting(_, why) if crate::wake::waits_on_you(why))) {
+            Reached::Asks
+        } else if now.iter().any(|delivery| matches!(delivery, crate::wake::Delivery::Waiting(_, why) if why == crate::wake::DRAFT)) {
             Reached::AfterDraft
         } else {
             Reached::AtTurnEnd
@@ -183,6 +190,7 @@ fn start_work(
         channel: work.channel.as_deref(),
         thread: None,
         post: None,
+        message: None,
         claude_json,
     })
 }
@@ -213,6 +221,7 @@ fn start_wake(
         channel: wake.channel.as_deref(),
         thread: None,
         post: None,
+        message: None,
         claude_json,
     })
 }
