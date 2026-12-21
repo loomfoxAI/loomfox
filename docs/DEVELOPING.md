@@ -2183,7 +2183,7 @@ notice (`dx self-update` would break the match).
 - **Phone bridge** (`crates/loomfox-bridge`, `loomfox bridge`, Settings › Phones; see
   [BRIDGE.md](BRIDGE.md)): phones pair in the app and connect over Wi-Fi or Tailscale on port
   7468; there is no phone app or push alert yet. `loomfox bridge` prints what waits on you each
-  time it changes (`--once` once); only the app listens for phones, and only on macOS for now. The list covers what is read from the folder
+  time it changes (`--once` once); only the app listens for phones, on macOS, Windows and Linux. The list covers what is read from the folder
   (approvals, messages to you, bots at their budget's stop and clashing memory, the last two to
   settle on the Mac); a session's question read from its terminal and failed Setup tabs show only
   in the app, and a session's question is answered there (it is typed into the terminal, which a

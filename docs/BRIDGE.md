@@ -95,8 +95,7 @@ messages are used.
 
 - **Off by default.** The app starts it at launch only when a phone is paired, or when you
   show a code. It stops when the last phone is signed out and no code is shown, and when the
-  app quits. Phone pairing is offered on macOS only for now. On Windows and Linux the page
-  says so and nothing listens.
+  app quits. Phone pairing is offered on macOS, Windows and Linux.
 - **Where it binds.** Private LAN IPv4 addresses (10/8, 172.16/12, 192.168/16) and Tailscale
   addresses: `fd7a:115c:a1e0::/48`, and 100.64/10 only on Tailscale's own interface (`utun*`,
   `tailscale*`), since that range is also used by carriers' shared NAT. It never binds a public
@@ -154,12 +153,14 @@ refused when they fail:
 
 New files are written to a scratch name, flushed and renamed into place, and the folder is
 flushed after each change, so a sign-out or Remove all phones survives a power loss. If that
-last flush fails, Settings › Phones says so. Scratch files left by a crash are deleted at the
+last flush fails for a sign-out or Remove all phones, Settings › Phones says so. Scratch files left by a crash are deleted at the
 next launch and by Remove all phones.
 
 Remove all phones turns pairing off first, by writing `reset_pending`. It then deletes the key and
 the list, and only then makes the folder private again, so old files in a folder that was opened
-up are never trusted because a reset stopped halfway. The mark goes last.
+up are never trusted because a reset stopped halfway. The mark goes last. If the mark can't be
+written (a full disk), the files are deleted all the same, and a folder that was opened up is left
+that way, so pairing stays off until you try again.
 
 A key or list that fails the checks, or doesn't parse, turns pairing off. It is never read as
 "no phones". Settings › Phones then offers Remove all phones. Deleting a phone's line from
@@ -195,7 +196,7 @@ it keeps to these rules:
   pinned the old key. Putting back the old `mac_key` as well undoes the rotation; that is the
   accepted limit above. This is the answer to a suspected break-in, like changing a host key.
 
-Two smaller limits, also left as they are:
+Smaller limits, also left as they are:
 
 - **macOS extended access lists aren't checked.** A 0600 file can still be opened to someone
   else with `chmod +a`, which only you or an administrator can do. OpenSSH doesn't check them
@@ -204,6 +205,18 @@ Two smaller limits, also left as they are:
   resets that a pairing checks before it writes is kept per process. If a second copy of the app
   removes all phones while the first is in the middle of a pairing, that phone can still be
   added. It shows in Paired phones, where you can sign it out.
+- **The parent folder isn't checked.** If another user can write to Loomfox's state folder, they
+  can swap in an older `bridge/` of yours, with the phones it had then.
+- **A folder others could write to has a gap during Remove all phones.** The folder is made
+  private just before `reset_pending` is put back. Another user who puts your old files back and
+  deletes the mark at that moment is only caught by the second round of deletes. If Loomfox stops
+  right there, the old files are trusted.
+- **Some leftovers make Remove all phones fail every time.** Examples are a folder where one of
+  the bridge's files should be, a `phones.lock` that is a link or that another user holds locked,
+  or a `bridge/` you can't write to yourself. Pairing stays off, and you must remove the `bridge/`
+  folder by hand.
+- **A crash while `bridge/` is first made can leave a `.bridge.<number>.<number>.tmp` folder**
+  beside it, and nothing deletes it. It holds only an empty lock file, no key.
 
 Not covered in v1:
 

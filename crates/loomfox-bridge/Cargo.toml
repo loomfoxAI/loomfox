@@ -1,6 +1,6 @@
 [package]
 name = "loomfox-bridge"
-description = "Loomfox's bridge for your phone: what waits on you across your companies, and the few answers a phone may give, served from your Mac."
+description = "Loomfox's bridge for your phone: what waits on you across your companies, and the few answers a phone may give, served from your computer."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

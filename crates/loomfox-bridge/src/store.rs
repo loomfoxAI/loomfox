@@ -234,10 +234,22 @@ impl Vault for Files {
     /// Runs under the lock, with the reset marked ([`mark_reset`]). The folder is made private
     /// only once the old files are gone: stopped anywhere, it reads as [`Read::Tampered`].
     fn reset(&self) -> Result<(), String> {
-        self.clear()?;
+        // Marked again now the lock is held: another Loomfox's reset may have finished and taken
+        // the mark away meanwhile. One that can't be written (a full disk) doesn't stop the
+        // deletes, which are what matters.
+        let marked = mark(&self.dir);
+        self.clear().map_err(|error| match &marked {
+            Ok(()) => error,
+            Err(mark) => format!("{error}; {mark}"),
+        })?;
+        if marked.is_err() && !loomfox_host::private_files::only_this_user(&self.dir).unwrap_or(false) {
+            // The old files are gone, but nothing would keep pairing off if they were put back
+            // while the folder is made private. Left open to others, it does so itself.
+            return Ok(());
+        }
         loomfox_host::private_files::prepare_dir(&self.dir).map_err(|error| format!("{}: {error}", self.dir.display()))?;
         // Until now others may have been able to take the mark away or put old files back.
-        mark(&self.dir)?;
+        let _ = mark(&self.dir);
         self.clear()?;
         // The deletes reach the disk before the mark goes. A failed flush is reported, but
         // doesn't keep pairing off: the files are gone.
@@ -628,7 +640,8 @@ fn mark_reset(dir: &Path) -> Result<(), String> {
     if !loomfox_host::private_files::own_folder(dir).unwrap_or(false) {
         return Err(format!("{} isn't a folder of yours.", dir.display()));
     }
-    mark(dir)?;
+    // One that can't be written doesn't stop the reset, which tries again ([`Files::reset`]).
+    let _ = mark(dir);
     // Lasts through a power loss where it can; the reset itself reports a failed flush.
     let _ = loomfox_host::private_files::sync_dir(dir);
     Ok(())
@@ -636,6 +649,10 @@ fn mark_reset(dir: &Path) -> Result<(), String> {
 
 /// Puts [`RESET_FILE`] in `dir`. Whatever is there already serves.
 fn mark(dir: &Path) -> Result<(), String> {
+    #[cfg(test)]
+    if tests::DISK_FULL.get() {
+        return Err("the disk is full (test)".into());
+    }
     let file = dir.join(RESET_FILE);
     match loomfox_host::private_files::open_plain(&file, std::fs::OpenOptions::new().write(true).create_new(true)) {
         Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => Err(format!("{}: {error}", file.display())),
@@ -761,6 +778,79 @@ mod tests {
         std::os::unix::fs::symlink(tmp.path().join("moved"), &dir).unwrap();
         assert!(store.find(&[9u8; 32]).is_none());
         assert_eq!(store.add(&[8u8; 32], "Other").unwrap_err(), TAMPERED);
+    }
+
+    thread_local! {
+        /// Makes [`mark`] fail on this thread, as a full disk does while deletes still work.
+        pub(super) static DISK_FULL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[test]
+    fn a_reset_whose_mark_cant_be_written_still_deletes_the_old_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("bridge");
+        let store = Store::new(dir.clone());
+        let pair = || {
+            let old = store.mac_key().unwrap().public;
+            store.add(&[7u8; 32], "Phone").unwrap();
+            old
+        };
+        let gone = || !dir.join(KEY_FILE).exists() && !dir.join(PHONES_FILE).exists() && store.find(&[7u8; 32]).is_none();
+        // A private folder: the reset is whole.
+        let old = pair();
+        DISK_FULL.set(true);
+        store.reset().unwrap();
+        assert!(gone());
+        assert_eq!(store.state().unwrap(), State::Ready);
+        assert_ne!(store.mac_key().unwrap().public, old);
+        // A delete fails too: the error says both.
+        pair();
+        let stuck = dir.join(".mac_key.1.0.tmp");
+        std::fs::create_dir(&stuck).unwrap();
+        let error = store.reset().unwrap_err();
+        assert!(error.contains("the disk is full") && error.contains(".mac_key.1.0.tmp"), "{error}");
+        assert!(store.find(&[7u8; 32]).is_none());
+        std::fs::remove_dir(&stuck).unwrap();
+        // One opened up to others: emptied, but left as it is, so pairing stays off until a reset
+        // that can leave its mark.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let old = pair();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            store.reset().unwrap();
+            assert!(gone());
+            assert_off(&store);
+            assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o755);
+            DISK_FULL.set(false);
+            assert_reset(&store, &dir, &old);
+        }
+    }
+
+    #[test]
+    fn a_reset_marks_again_once_it_holds_the_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("bridge");
+        let store = Store::new(dir.clone());
+        store.add(&[7u8; 32], "Phone").unwrap();
+        let old = store.mac_key().unwrap().public;
+        let stuck = dir.join(".mac_key.1.0.tmp");
+        std::thread::scope(|scope| {
+            let lock = lock_file(&dir).unwrap();
+            lock.try_lock().unwrap();
+            let waiting = scope.spawn(|| store.reset());
+            while missing(&dir.join(RESET_FILE)) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            // Another Loomfox's reset ends here: it takes the mark both share.
+            remove(&dir.join(RESET_FILE)).unwrap();
+            std::fs::create_dir(&stuck).unwrap();
+            drop(lock);
+            assert!(waiting.join().unwrap().is_err());
+        });
+        assert_off(&store);
+        std::fs::remove_dir(&stuck).unwrap();
+        assert_reset(&store, &dir, &old);
     }
 
     /// Pairing is off, and phone 7 (paired before) isn't let in.

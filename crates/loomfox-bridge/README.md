@@ -1,8 +1,8 @@
 # loomfox-bridge
 
-The bridge between [Loomfox](https://loomfox.si) on your Mac and the Loomfox phone app.
+The bridge between [Loomfox](https://loomfox.si) on your computer and the Loomfox phone app.
 
-Your phone is a remote control: your bots, their files, memory and connectors stay on the Mac.
+Your phone is a remote control: your bots, their files, memory and connectors stay on your computer.
 This crate is what the phone may see and do there: what waits on you across all your companies,
 an answer to a command request (Allow once or Decline) or to a bot's message, a post in a channel
 or a DM, and read-only tasks. Nothing else: no terminals, no files, no settings. It also holds
