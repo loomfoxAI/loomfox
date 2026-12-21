@@ -5,7 +5,8 @@ Linux; "the Mac" below). Bots, files, memory and connectors stay there. The phon
 Tailscale. There is no relay and no Loomfox server in between. This page covers the protocol
 (version 1) and the threat model.
 
-Code: `crates/loomfox-bridge` (`proto`, `pairing`, `store`, `listen`, `Service`),
+Code: `crates/loomfox-bridge` (`pairing`, `store`, `listen`, `Service`), `crates/loomfox-link`
+(the wire format both ends share, the pairing code and the phone's client),
 the phone-facing actions in `crates/loomfox-host/src/actions.rs` (`Caller::Phone`), and
 Settings › Phones in `app/src/shell/pages/phones.rs`. Only the app listens for phones, and only
 while it runs. No command starts a listener. A listener that runs without the app could come

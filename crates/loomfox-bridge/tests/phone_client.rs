@@ -1,0 +1,108 @@
+//! The phone apps' own client (`loomfox-link`) against the real listener on 127.0.0.1: it pairs
+//! with a code, connects again with no code, and tells a used, expired or replaced code and a
+//! computer it can't reach apart, which is what the phone's pairing screens show. Fixtures only.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use loomfox_bridge::listen::{Config, Listener};
+use loomfox_bridge::proto::Request;
+use loomfox_bridge::{NoEnv, store};
+use loomfox_link::{Failure, Keys, Link, PairCode};
+
+/// A scratch home, state and host folder for this test binary, so the listener's threads never
+/// read the user's own folders.
+fn state() -> &'static Path {
+    static STATE: OnceLock<tempfile::TempDir> = OnceLock::new();
+    STATE
+        .get_or_init(|| {
+            let dir = tempfile::tempdir().unwrap();
+            for sub in ["home", "state", "host"] {
+                std::fs::create_dir_all(dir.path().join(sub)).unwrap();
+            }
+            // SAFETY: set once, before any listener thread starts reading them.
+            unsafe {
+                std::env::set_var("HOME", dir.path().join("home"));
+                std::env::set_var("LOOMFOX_STATE_DIR", dir.path().join("state"));
+                std::env::set_var("LOOMFOX_HOST_DIR", dir.path().join("host"));
+            }
+            dir
+        })
+        .path()
+}
+
+struct Fixture {
+    _tmp: tempfile::TempDir,
+    listener: Listener,
+    store: Arc<store::Store>,
+}
+
+fn fixture() -> Fixture {
+    state();
+    let tmp = tempfile::tempdir().unwrap();
+    let root: PathBuf = tmp.path().join("loomfox");
+    let co = root.join("globes/me/companies/kitsune");
+    let fox = co.join("foxes/mira");
+    std::fs::create_dir_all(&fox).unwrap();
+    std::fs::write(fox.join("fox.toml"), "name = \"Mira\"\nreports_to = \"GOD\"\n").unwrap();
+    std::fs::write(co.join("company.toml"), "name = \"Kitsune Studio\"\n").unwrap();
+    let store = store::Store::new(tmp.path().join("state/bridge"));
+    let config = Config { root, store: store.clone(), addrs: vec!["127.0.0.1".parse().unwrap()], port: 0, follow_network: false, pause: None };
+    let listener = Listener::start(config, NoEnv).unwrap();
+    Fixture { _tmp: tmp, listener, store }
+}
+
+fn code(fixture: &Fixture) -> PairCode {
+    PairCode::parse(&fixture.listener.show_code().unwrap().0).unwrap()
+}
+
+#[test]
+fn the_phone_client_pairs_then_connects_with_no_code() {
+    let fixture = fixture();
+    let keys = Keys::generate().unwrap();
+    let code = code(&fixture);
+    assert_eq!(code.mac_key, store::unhex32(&fixture.listener.mac_key()).unwrap());
+    let (link, companies) = Link::pair(&code, &keys, "Test iPhone").unwrap();
+    assert!(companies.as_array().is_some_and(|all| !all.is_empty()), "{companies}");
+    let phones = fixture.store.list().unwrap();
+    assert_eq!((phones.len(), phones[0].key.as_str(), phones[0].name.as_str()), (1, store::hex(&keys.public).as_str(), "Test iPhone"));
+    drop(link);
+
+    let mut again = Link::connect(&code.addrs, &code.mac_key, &keys, "Test iPhone").unwrap();
+    assert!(again.call(Request::Needs {}).unwrap().is_array());
+    // A request the computer turns down comes back as words, and the link stays up.
+    assert!(matches!(again.call(Request::Tasks { company: "me/nowhere".into() }), Err(loomfox_link::CallError::Declined(_))));
+    assert!(again.call(Request::Companies {}).is_ok());
+}
+
+#[test]
+fn used_expired_and_replaced_codes_are_refused() {
+    let fixture = fixture();
+    let used = code(&fixture);
+    Link::pair(&used, &Keys::generate().unwrap(), "First").unwrap();
+    assert_eq!(Link::pair(&used, &Keys::generate().unwrap(), "Second").err(), Some(Failure::Refused));
+
+    let replaced = code(&fixture);
+    let _shown = code(&fixture);
+    assert_eq!(Link::pair(&replaced, &Keys::generate().unwrap(), "Third").err(), Some(Failure::Refused));
+
+    let fixture = self::fixture();
+    let expired = PairCode::parse(&fixture.listener.show_code_for(Duration::from_millis(1)).unwrap().0).unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    assert_eq!(Link::pair(&expired, &Keys::generate().unwrap(), "Late").err(), Some(Failure::Refused));
+    assert_eq!(fixture.store.list().unwrap().len(), 0);
+
+    // A phone this computer doesn't know, with no code.
+    let fixture = self::fixture();
+    let code = code(&fixture);
+    assert_eq!(Link::connect(&code.addrs, &code.mac_key, &Keys::generate().unwrap(), "Stranger").err(), Some(Failure::Refused));
+}
+
+#[test]
+fn a_computer_that_stopped_listening_is_unreachable() {
+    let fixture = fixture();
+    let code = code(&fixture);
+    drop(fixture);
+    assert_eq!(Link::pair(&code, &Keys::generate().unwrap(), "Test iPhone").err(), Some(Failure::Unreachable));
+}

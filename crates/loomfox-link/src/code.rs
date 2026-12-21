@@ -1,0 +1,112 @@
+//! The pairing code a phone scans: `loomfox://pair?v=1&key=<hex>&token=<base64url>&at=<addr:port,…>`.
+
+use std::net::SocketAddr;
+
+/// What a pairing code says: the computer's public key (pinned from now on, like `known_hosts`),
+/// the one-time token, and the addresses it listens on.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PairCode {
+    pub mac_key: [u8; 32],
+    pub token: String,
+    pub addrs: Vec<SocketAddr>,
+}
+
+impl std::fmt::Debug for PairCode {
+    // The token pairs a phone: never in logs.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PairCode").field("mac_key", &hex(&self.mac_key)).field("addrs", &self.addrs).finish_non_exhaustive()
+    }
+}
+
+/// Why a scanned code isn't a Loomfox pairing code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BadCode {
+    /// Some other QR code (a web address, a Wi-Fi code).
+    NotLoomfox,
+    /// A Loomfox code from a newer version, which this app can't speak.
+    NewerVersion,
+    /// A Loomfox code with a part missing or garbled.
+    Garbled,
+}
+
+impl PairCode {
+    pub fn parse(text: &str) -> Result<Self, BadCode> {
+        let query = text.trim().strip_prefix("loomfox://pair?").ok_or(BadCode::NotLoomfox)?;
+        let get = |name: &str| query.split('&').find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='));
+        if get("v") != Some("1") {
+            return Err(if get("v").is_some() { BadCode::NewerVersion } else { BadCode::Garbled });
+        }
+        let mac_key = get("key").and_then(unhex32).ok_or(BadCode::Garbled)?;
+        let token = get("token").filter(|token| !token.is_empty() && token.len() <= 64 && token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')).ok_or(BadCode::Garbled)?;
+        let at = unpercent(get("at").ok_or(BadCode::Garbled)?).ok_or(BadCode::Garbled)?;
+        let addrs = at.split(',').map(str::parse).collect::<Result<Vec<SocketAddr>, _>>().map_err(|_| BadCode::Garbled)?;
+        if addrs.is_empty() {
+            return Err(BadCode::Garbled);
+        }
+        Ok(Self { mac_key, token: token.to_string(), addrs })
+    }
+}
+
+/// `bytes` as lowercase hex.
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// 64 hex digits as 32 bytes.
+pub fn unhex32(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 64 || !text.is_ascii() {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (ix, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&text[ix * 2..ix * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+fn unpercent(text: &str) -> Option<String> {
+    let mut out = Vec::new();
+    let mut bytes = text.bytes();
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            let pair = [bytes.next()?, bytes.next()?];
+            out.push(u8::from_str_radix(std::str::from_utf8(&pair).ok()?, 16).ok()?);
+        } else {
+            out.push(byte);
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_a_code_the_mac_shows() {
+        let key = "01".repeat(32);
+        let text = format!("loomfox://pair?v=1&key={key}&token=abc-_9&at=192.168.1.20%3A7468%2C%5Bfd7a%3A115c%3Aa1e0%3A%3A1%5D%3A7468");
+        let code = PairCode::parse(&text).unwrap();
+        assert_eq!(code.mac_key, [1u8; 32]);
+        assert_eq!(code.token, "abc-_9");
+        assert_eq!(code.addrs, vec!["192.168.1.20:7468".parse().unwrap(), "[fd7a:115c:a1e0::1]:7468".parse().unwrap()]);
+        assert!(!format!("{code:?}").contains("abc-_9"), "the token stays out of logs");
+    }
+
+    #[test]
+    fn other_codes_are_told_apart() {
+        let key = "01".repeat(32);
+        assert_eq!(PairCode::parse("https://loomfox.si"), Err(BadCode::NotLoomfox));
+        assert_eq!(PairCode::parse(&format!("loomfox://pair?v=2&key={key}&token=a&at=1.2.3.4%3A1")), Err(BadCode::NewerVersion));
+        for garbled in [
+            format!("loomfox://pair?key={key}&token=a&at=1.2.3.4%3A1"),
+            "loomfox://pair?v=1&key=00&token=a&at=1.2.3.4%3A1".to_string(),
+            format!("loomfox://pair?v=1&key={key}&token=&at=1.2.3.4%3A1"),
+            format!("loomfox://pair?v=1&key={key}&token=a b&at=1.2.3.4%3A1"),
+            format!("loomfox://pair?v=1&key={key}&token=a"),
+            format!("loomfox://pair?v=1&key={key}&token=a&at=nowhere"),
+        ] {
+            assert_eq!(PairCode::parse(&garbled), Err(BadCode::Garbled), "{garbled}");
+        }
+    }
+}

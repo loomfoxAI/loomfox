@@ -4247,6 +4247,7 @@ dependencies = [
  "if-addrs",
  "loomfox-core",
  "loomfox-host",
+ "loomfox-link",
  "loomfox-testenv",
  "qrcode",
  "serde",
@@ -4292,6 +4293,16 @@ dependencies = [
  "tempfile",
  "uds_windows",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "loomfox-link"
+version = "0.1.6"
+dependencies = [
+ "serde",
+ "serde_json",
+ "snow",
+ "tungstenite",
 ]
 
 [[package]]
