@@ -365,7 +365,7 @@ impl Shell {
                     },
                     Some(Target::Task(id)) => {
                         let id = id.clone();
-                        let _ = shell.update(cx, |this, cx| this.chat_task(None, &id, window, cx));
+                        let _ = shell.update(cx, |this, cx| this.open_task_id(&id, window, cx));
                     },
                     None => {},
                 }),
