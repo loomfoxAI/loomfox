@@ -1254,7 +1254,9 @@ impl Render for TerminalView {
             None => t!("term.exited_signal").into_owned(),
         });
         // Waiting to resume, it shows what it last showed and how to go on.
-        let exit_line = resume_line.or(exit_line).or_else(|| self.mail_behind_draft());
+        let exit_line = resume_line.or(exit_line);
+        // Yours to act on: in the waiting orange the chat's line has, not the dim exit grey.
+        let draft_line = exit_line.is_none().then(|| self.mail_behind_draft()).flatten();
         // In the UI font, over the empty grid: Loomfox's words while the agent comes up.
         let starting = (self.starting && exit.is_none()).then(|| {
             let theme = crate::tokens::theme::ActiveTheme::theme(&**cx).clone();
@@ -1306,6 +1308,22 @@ impl Render for TerminalView {
                         .text_color(hsla(self.palette.ansi[8]))
                         .child(line),
                 )
+            })
+            .when_some(draft_line, |this, line| {
+                this.child(crate::shell::pages::onboarding::probed(
+                    "term-mail-waits",
+                    div()
+                        .flex_none()
+                        .w_full()
+                        .px(px(PADDING_X))
+                        .py(px(6.0))
+                        .border_t_1()
+                        .border_color(hsla(self.palette.ansi[0]))
+                        .font_family(crate::tokens::fonts::SANS)
+                        .text_size(px(13.0))
+                        .text_color(crate::tokens::brand::fox_orange())
+                        .child(line),
+                ))
             })
             .children(starting)
     }
