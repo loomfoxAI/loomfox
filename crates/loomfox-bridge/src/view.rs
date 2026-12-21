@@ -55,7 +55,8 @@ pub enum NeedView {
     Folder { company: String, company_name: String, n: u32, bots: Vec<String>, agent: String, title: String, place: String, folder: String, why: String, asked: String },
     /// A bot's message to you: a question to answer, or a message to reply to.
     Message { company: String, company_name: String, id: String, from: String, kind: String, subject: String, body: String, task: Option<String>, at: String },
-    /// Anything else waiting on you: decided on the Mac.
+    /// Anything else waiting on you: decided on the Mac. `what` is an approval's kind, or
+    /// `budget` (a bot at its budget's stop, `n` 0) or `memory` (run `n`'s memory clashes).
     OnMac { company: String, company_name: String, n: u32, what: String, title: String, from: String, asked: String },
 }
 
@@ -167,6 +168,30 @@ pub fn needs_of(root: &Path, waiting: &Waiting, _now: u64) -> Vec<NeedView> {
     };
     let mut out: Vec<NeedView> = waiting.approvals.iter().map(|item| approval_view(&key, &waiting.name, &waiting.company, item, &name_of)).collect();
     out.extend(waiting.mail.iter().map(|mail| mail_view(&key, &waiting.name, mail)));
+    // A budget at its stop and clashing memory are settled on the Mac.
+    for fox in &waiting.budgets {
+        out.push(NeedView::OnMac {
+            company: key.clone(),
+            company_name: waiting.name.clone(),
+            n: 0,
+            what: "budget".into(),
+            title: format!("{} is at the budget limit", fox.name),
+            from: fox.name.clone(),
+            asked: String::new(),
+        });
+    }
+    for run in &waiting.clashes {
+        let who = run.worker.as_deref().map(|id| name_of(id)).unwrap_or_default();
+        out.push(NeedView::OnMac {
+            company: key.clone(),
+            company_name: waiting.name.clone(),
+            n: run.n,
+            what: "memory".into(),
+            title: format!("{who}'s memory changes clash with another run's"),
+            from: who,
+            asked: String::new(),
+        });
+    }
     out
 }
 

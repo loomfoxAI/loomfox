@@ -1,9 +1,10 @@
 //! What waits on you, read from the Loomfox folder alone: the approvals waiting for your
 //! decision and the messages bots sent you, in each company and across all of them.
 //!
-//! The app's Needs you list adds what only it can see (a session's question read from its
-//! terminal, failed Setup tabs, budgets at a hard stop); the parts read from the folder are
-//! chosen here, so the app and `loomfox bridge` (the phone's link) agree on them.
+//! The app's Needs you list adds what only it can see (a session's question, which takes the
+//! session host's word on whether its program still runs, and failed Setup tabs); the parts
+//! read from the folder are chosen here, so the app and `loomfox bridge` (the phone's link)
+//! agree on them.
 
 use std::path::{Path, PathBuf};
 
@@ -43,11 +44,15 @@ pub struct Waiting {
     pub name: String,
     pub approvals: Vec<Approval>,
     pub mail: Vec<Mail>,
+    /// Bots their budget stops (Pause or Ask me first, at the limit): you raise it or allow more.
+    pub budgets: Vec<crate::Fox>,
+    /// Runs whose memory changes clash with another run's: you settle them.
+    pub clashes: Vec<crate::dispatch::Run>,
 }
 
 impl Waiting {
     pub fn is_empty(&self) -> bool {
-        self.approvals.is_empty() && self.mail.is_empty()
+        self.approvals.is_empty() && self.mail.is_empty() && self.budgets.is_empty() && self.clashes.is_empty()
     }
 }
 
@@ -57,7 +62,9 @@ pub fn waiting(company: &Company, now: u64) -> Waiting {
     let box_mail = mail::waiting(&company.path, &Mailbox::God);
     let mail = mail_waiting(&approvals, &box_mail).into_iter().cloned().collect();
     let approvals = approvals_waiting(&approvals, now).into_iter().cloned().collect();
-    Waiting { company: company.path.clone(), name: company.name.clone(), approvals, mail }
+    let budgets = company.foxes().into_iter().filter(|fox| !fox.pending && fox.budget.is_some_and(|budget| budget.stops())).collect();
+    let clashes = crate::dispatch::conflicts(company);
+    Waiting { company: company.path.clone(), name: company.name.clone(), approvals, mail, budgets, clashes }
 }
 
 /// What waits on you in every company of every globe under `root`, the companies in the
@@ -117,6 +124,22 @@ mod tests {
         let names: Vec<(&str, Vec<&str>)> = all.iter().map(|each| (each.name.as_str(), each.approvals.iter().map(|item| item.title.as_str()).collect())).collect();
         assert_eq!(names, vec![("acme", vec!["Publish the post", "Publish the page"]), ("beta", vec!["Ship it again"])]);
         assert_eq!(all[0].approvals[0].n, first.n);
+    }
+
+    #[test]
+    fn a_bot_at_its_budgets_stop_waits_on_you() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = company(tmp.path(), "me", "acme");
+        let company = Company::open(&a).unwrap();
+        assert!(waiting(&company, crate::time::now_secs()).is_empty());
+        std::fs::write(a.join("foxes/fern/fox.toml"), "name = \"Fern\"\nreports_to = \"GOD\"\n[budget]\nmonthly_usd = 1.0\n").unwrap();
+        let line = r#"{"fox":"fern","session":"s","model":"m","input":0,"output":0,"cache_write":0,"cache_read":0,"usd":2.5}"#;
+        let file = crate::usage::month_file(&a, &crate::usage::this_month());
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, format!("{line}\n")).unwrap();
+        let now = waiting(&company, crate::time::now_secs());
+        assert_eq!(now.budgets.iter().map(|fox| fox.id.as_str()).collect::<Vec<_>>(), vec!["fern"]);
+        assert!(!now.is_empty());
     }
 
     #[test]

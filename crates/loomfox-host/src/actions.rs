@@ -446,14 +446,19 @@ mod tests {
     #[test]
     fn the_desk_decides_an_approval_and_its_follow_up_is_worked_out() {
         let (_tmp, company) = fixture();
-        let item = approval::create(&company.path, &NewApproval { kind: Kind::Publish, title: "Publish the post".into(), requested_by: "fern".into(), ..Default::default() }).unwrap();
+        channel::create(&company.path, &NewChannel { name: "general".into(), ..Default::default() }).unwrap();
+        let item = approval::create(&company.path, &NewApproval { kind: Kind::Publish, title: "Publish the post".into(), requested_by: "fern".into(), channel: Some("general".into()), ..Default::default() }).unwrap();
         assert!(decide(&NoHost, &company, &item, Status::Approved, None, None, Caller::Phone).is_err());
-        let decided = decide(&NoHost, &company, &item, Status::Approved, None, None, Caller::Desktop).unwrap();
-        assert_eq!(decided.approval.status, Status::Approved);
-        // Nothing can start without a host: the approval says why.
+        assert_eq!(approval::get(&company.path, &item.n.to_string()).unwrap().status, Status::Pending);
+        let decided = decide(&NoHost, &company, &item, Status::Declined, Some("Not this week"), None, Caller::Desktop).unwrap();
+        assert_eq!(decided.approval.status, Status::Declined);
+        // Fern, who asked, is told; she can't be woken here (no folder access, no host), and the
+        // approval says why.
+        assert!(decided.follow.wake.as_ref().is_some_and(|wake| wake.fox == "fern"), "{:?}", decided.follow);
         let (after, started) = start_follow_up(&NoHost, &company, decided.follow);
         assert_eq!(started, Started::default());
-        assert!(after.not_started.is_none() || after.not_started.as_deref().is_some_and(|why| why.contains("no host")));
+        assert!(after.not_started.as_deref().is_some_and(|why| why.contains("Fern")), "{:?}", after.not_started);
+        assert_eq!(after.told.as_deref(), Some("fern"));
     }
 
     #[test]
