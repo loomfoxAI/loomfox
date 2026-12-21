@@ -16,6 +16,7 @@ use loomfox_core::Company;
 
 use crate::client::Host;
 use crate::summon::{self, Start};
+use crate::wake::Delivery;
 
 /// What started: the assignee's run on its task, and the run that woke the one who asked.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -79,6 +80,9 @@ pub enum Reached {
     Typed,
     /// Its session is mid-turn: it reads the mail when the turn ends.
     AtTurnEnd,
+    /// Its session is at its prompt with something you typed and haven't sent: it reads the mail
+    /// once that is sent or cleared.
+    AfterDraft,
     /// No run of it was live: this run was started with it.
     Woken(u32),
     /// Nothing started (why); the mail waits for its next run.
@@ -97,9 +101,17 @@ pub fn reach(
     agent: impl Fn(&str) -> Result<AgentSpec, String>,
 ) -> Reached {
     if !reach.runs.is_empty() {
-        let typed = host_dir.map(|dir| crate::wake::deliver_all(dir, &company.path, false)).unwrap_or_default();
+        let each = host_dir.map(|dir| crate::wake::deliver_each(dir, company, false, None)).unwrap_or_default();
+        let resumed = host_dir.map(|dir| crate::recover::resume_held(dir, company)).unwrap_or_default();
         let files: Vec<_> = reach.runs.iter().filter_map(|n| loomfox_core::dispatch::get(company, *n)).map(|run| run.session_file).collect();
-        return if files.iter().any(|file| typed.contains(file)) { Reached::Typed } else { Reached::AtTurnEnd };
+        let any = |wanted: &dyn Fn(&Delivery) -> bool| each.iter().any(|(file, delivery)| files.contains(file) && wanted(delivery));
+        return if any(&|delivery| matches!(delivery, Delivery::Typed(_))) || files.iter().any(|file| resumed.contains(file)) {
+            Reached::Typed
+        } else if any(&|delivery| matches!(delivery, Delivery::Waiting(_, why) if *why == crate::wake::DRAFT)) {
+            Reached::AfterDraft
+        } else {
+            Reached::AtTurnEnd
+        };
     }
     match (reach.wake, reach.why) {
         (Some(wake), _) => {

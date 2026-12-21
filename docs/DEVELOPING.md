@@ -1532,7 +1532,7 @@ The screenshot run also understands these variables:
   sending there (`!<text>`: not sent); neither runs or posts anything.
   `LOOMFOX_SCREENSHOT_DM_BUSY=1` shows the open DM's answer on its way (12s), with Stop and
   its Esc hint; nothing runs.
-  `LOOMFOX_SCREENSHOT_TASK_SENT=<sending|queued|woken|typed|held>:<epoch>` shows the shown task's chat as
+  `LOOMFOX_SCREENSHOT_TASK_SENT=<sending|queued|draft|woken|typed|held>:<epoch>` shows the shown task's chat as
   after Send to its bot at that time; the row under your message follows its session's own
   signals (`typed`) and writes nothing.
   `LOOMFOX_SCREENSHOT_COMPOSER=<text>` types that text into the box of the page shown (a task's chat,
@@ -1789,6 +1789,11 @@ notice (`dx self-update` would break the match).
     answered. Loomfox never answers it. The key you answer it with isn't taken for a draft at the
     prompt, and going back to Ready isn't a turn's end, so mail then goes in unless you have
     started typing.
+  - Text you typed and haven't sent holds mail however long ago you typed it, also from while the
+    agent worked. The host keeps track (`Info::draft`, `sent_ms`), and the screen settles it: an
+    empty prompt means you deleted it (`wake::prompt_is_empty`, for Claude Code and Codex). When it
+    can't be told, the mail waits. The session says so in a line at its bottom, and so does the
+    line under a message you sent the bot.
   - Codex hand-offs wait for your approval: Codex's sandbox asks before a `loomfox` command
     writes outside the repository (a task, a report), and that shows as "Codex asks to run a
     command. Open the session to answer." Routing those writes through the host is planned.

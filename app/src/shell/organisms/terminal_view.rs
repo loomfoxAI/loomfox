@@ -70,6 +70,8 @@ struct Session {
     /// Messages from other agents waiting for this one (a dispatch's mailbox), and when that was
     /// last looked at. The looking happens off the UI thread, one check at a time.
     waiting: usize,
+    /// It waits for what you typed and haven't sent.
+    behind_draft: bool,
     mail_checked: Option<Instant>,
     watch: std::sync::Arc<std::sync::Mutex<loomfox_core::dispatch::MailWatch>>,
     checking: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -84,6 +86,7 @@ fn followed(path: PathBuf) -> Session {
         detail: None,
         folder_gone: false,
         waiting: 0,
+        behind_draft: false,
         mail_checked: None,
         watch: Default::default(),
         checking: Default::default(),
@@ -657,24 +660,28 @@ impl TerminalView {
             let check = cx.background_executor().spawn(async move {
                 let count = || watch.lock().map(|mut watch| watch.waiting(&path)).unwrap_or(0);
                 let mut waiting = count();
+                let mut behind_draft = false;
                 if waiting > 0
                     && between_turns
                     && let Some(dir) = crate::host::dir()
-                    && let crate::host::wake::Delivery::Typed(_) =
-                        crate::host::wake::deliver_after(&dir, &path, false, crate::host::wake::RETRY_QUIET)
                 {
-                    waiting = count();
+                    match crate::host::wake::deliver_after(&dir, &path, false, crate::host::wake::RETRY_QUIET) {
+                        crate::host::wake::Delivery::Typed(_) => waiting = count(),
+                        crate::host::wake::Delivery::Waiting(_, why) => behind_draft = why == crate::host::wake::DRAFT,
+                        crate::host::wake::Delivery::Nothing => {},
+                    }
                 }
                 checking.store(false, Ordering::Release);
-                waiting
+                (waiting, behind_draft)
             });
             cx.spawn(async move |this, cx| {
-                let waiting = check.await;
+                let (waiting, behind_draft) = check.await;
                 let _ = this.update(cx, |view, cx| {
                     if let Some(session) = &mut view.session
-                        && session.waiting != waiting
+                        && (session.waiting, session.behind_draft) != (waiting, behind_draft)
                     {
                         session.waiting = waiting;
+                        session.behind_draft = behind_draft;
                         cx.notify();
                     }
                 });
@@ -716,6 +723,11 @@ impl TerminalView {
     /// nobody is typing, else at the end of its turn.
     pub fn waiting_mail(&self) -> usize {
         self.session.as_ref().map_or(0, |session| session.waiting)
+    }
+
+    /// What to say while mail waits for what you typed here and haven't sent.
+    fn mail_behind_draft(&self) -> Option<String> {
+        self.session.as_ref().filter(|session| session.behind_draft && session.waiting > 0).map(|session| crate::i18n::count(session.waiting, "term.mail_waits"))
     }
 
     pub fn launch(&self) -> &Launch {
@@ -1231,7 +1243,7 @@ impl Render for TerminalView {
             None => t!("term.exited_signal").into_owned(),
         });
         // Waiting to resume, it shows what it last showed and how to go on.
-        let exit_line = resume_line.or(exit_line);
+        let exit_line = resume_line.or(exit_line).or_else(|| self.mail_behind_draft());
         // In the UI font, over the empty grid: Loomfox's words while the agent comes up.
         let starting = (self.starting && exit.is_none()).then(|| {
             let theme = crate::tokens::theme::ActiveTheme::theme(&**cx).clone();
