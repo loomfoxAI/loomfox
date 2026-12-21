@@ -828,6 +828,9 @@ fn paths(model: &Pairs) -> Vec<Vec<Action>> {
 #[test]
 fn the_store_does_what_the_model_says() {
     let reached: Arc<[AtomicU64; 3]> = Default::default();
+    // What a full search of the same models reaches: a private folder alone (Windows) leaves out
+    // what only another user can bring about.
+    let wanted: Arc<[AtomicU64; 3]> = Default::default();
     let start = std::time::Instant::now();
     let mut runs = Vec::new();
     for folder in FOLDERS.into_iter().filter(|folder| cfg!(unix) || *folder == PRIVATE) {
@@ -835,6 +838,7 @@ fn the_store_does_what_the_model_says() {
         let alone = Pairs { second: false, pairing: false, ..pairs(folder) };
         let together = [PRIVATE, OPEN_TO_CHANGE].contains(&folder).then(|| pairs(folder));
         for model in std::iter::once(alone).chain(together) {
+            broken(Pairs { reached: wanted.clone(), ..model.clone() });
             let model = Pairs { reached: reached.clone(), ..model };
             runs.extend(paths(&Pairs { reached: Default::default(), ..model.clone() }).into_iter().map(|path| (model.clone(), path)));
         }
@@ -850,5 +854,8 @@ fn the_store_does_what_the_model_says() {
         }
     });
     report(&format!("{} paths replayed in {:?}", runs.len(), start.elapsed()));
-    assert_reached(&reached);
+    for (outcome, (got, want)) in [Outcome::Works, Outcome::Fails, Outcome::Stops].iter().zip(reached.iter().zip(wanted.iter())) {
+        let (got, want) = (got.load(Ordering::Relaxed), want.load(Ordering::Relaxed));
+        assert_eq!(got, want, "{outcome:?}: the steps replayed (bits, in the order of `At`): {got:b}, wanted {want:b}");
+    }
 }
