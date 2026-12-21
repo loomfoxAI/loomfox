@@ -418,6 +418,10 @@ fn deliver_how(host_dir: &Path, session_file: &Path, how: How, quiet: Duration) 
     }
     let back = |why: std::borrow::Cow<'static, str>| {
         mail::put_back(&company, &mailbox, &mails);
+        // Its session may have ended meanwhile: then its bot's next run gets this.
+        if let Some(company) = loomfox_core::Company::open(&company) {
+            loomfox_core::run_end::posted(&company, run.n);
+        }
         host.close();
         Delivery::Waiting(mails.len(), why)
     };
