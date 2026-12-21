@@ -32,13 +32,21 @@ pub(in crate::shell) struct PhonesUi {
     code: Option<Code>,
     error: Option<String>,
     ticking: bool,
+    /// The paired phones as last read off the UI thread (the read takes the lock file and the
+    /// Keychain), and when; the page redraws from this and rereads it every few seconds.
+    listed: Option<Result<Vec<Phone>, String>>,
+    listed_at: std::cell::Cell<Option<Instant>>,
+    listing: std::cell::Cell<bool>,
 }
+
+/// How long the paired-phone list shown is reused before it is read again.
+const LISTED_FOR: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// The QR code's side, in points.
 const QR_SIDE: f32 = 174.0;
 
 /// Where the bridge's secret and the paired phones are kept, one per run: a Keychain item in a
-/// build signed with a Developer ID; memory (gone at quit) in an unsigned build or a screenshot
+/// build signed with a team ID; memory (gone at quit) in an unsigned build or a screenshot
 /// run, which never touch this Mac's Keychain. The lock file and `seen.json` live in the
 /// private state folder. None where pairing isn't offered yet (not a Mac): it fails closed.
 fn phone_store() -> Option<Arc<Store>> {
@@ -103,6 +111,29 @@ impl Shell {
         Ok(())
     }
 
+    /// Rereads the paired phones on the background executor (once at a time), then redraws.
+    fn refresh_phones(&self, cx: &mut Context<Self>) {
+        let Some(store) = phone_store() else { return };
+        if self.phones.listing.replace(true) {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let listed = cx.background_executor().spawn(async move { store.list() }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.phones.listed = Some(listed);
+                this.phones.listed_at.set(Some(Instant::now()));
+                this.phones.listing.set(false);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Makes the next draw reread the paired phones.
+    fn phones_changed(&mut self) {
+        self.phones.listed_at.set(None);
+    }
+
     /// Stops the link when no phone is paired and no code is shown.
     fn stop_phone_link_if_idle(&mut self) {
         let idle = self.phones.code.is_none() && self.phones.listener.as_ref().is_some_and(|listener| listener.phones().is_ok_and(|phones| phones.is_empty()));
@@ -150,6 +181,7 @@ impl Shell {
             self.phones.error = Some(error);
         }
         self.stop_phone_link_if_idle();
+        self.phones_changed();
         cx.notify();
     }
 
@@ -165,6 +197,8 @@ impl Shell {
         if let Err(error) = reset {
             self.phones.error = Some(error);
         }
+        self.phones.listed = None;
+        self.phones_changed();
         cx.notify();
     }
 
@@ -184,6 +218,8 @@ impl Shell {
                         this.phones.code = None;
                         this.stop_phone_link_if_idle();
                     }
+                    // A phone that pairs with the code shown joins the list.
+                    this.phones_changed();
                     let going = this.phones.code.is_some();
                     this.phones.ticking = going;
                     cx.notify();
@@ -199,6 +235,10 @@ impl Shell {
 
     /// Settings › Phones.
     pub(in crate::shell) fn phones_page(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        if self.phones.listed_at.get().is_none_or(|at| at.elapsed() >= LISTED_FOR) {
+            self.refresh_phones(cx);
+        }
+        let tampered = matches!(&self.phones.listed, Some(Err(error)) if error == store::TAMPERED);
         let card = || div().flex().items_center().gap(px(28.0)).px(px(24.0)).py(px(22.0)).rounded_lg().border_1().border_color(theme.border).bg(brand::panel_raised());
         let pair = match &self.phones.code {
             None => card()
@@ -223,17 +263,17 @@ impl Shell {
                         .flex_col()
                         .gap_1()
                         .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child(t!("phones.pair_title").to_string()))
-                        .child(div().text_sm().text_color(theme.muted_foreground).child(if phone_store().and_then(|store| store.state().ok()) == Some(State::Tampered) {
+                        .child(div().text_sm().text_color(theme.muted_foreground).child(if tampered {
                             t!("phones.tampered").to_string()
                         } else {
                             t!("phones.pair_line").to_string()
                         })),
                 )
                 .map(|card| {
-                    let Some(store) = phone_store() else {
+                    if phone_store().is_none() {
                         return card.child(div().text_sm().text_color(theme.muted_foreground).child(t!("phones.mac_only").to_string()));
-                    };
-                    if store.state().ok() == Some(State::Tampered) {
+                    }
+                    if tampered {
                         return card.child(probed(
                             "phones-reset",
                             Button::new("phones-reset", t!("phones.reset").to_string()).variant(ButtonVariant::Outline).on_click(cx.listener(|this, _, _, cx| this.reset_phones(cx))),
@@ -302,10 +342,7 @@ impl Shell {
         let error = self.phones.error.clone().map(|error| div().text_sm().text_color(theme.destructive).child(error));
 
         // The phones paired with this Mac.
-        let phones: Result<Vec<Phone>, String> = match &self.phones.listener {
-            Some(listener) => listener.phones(),
-            None => phone_store().map(|store| store.list()).unwrap_or_else(|| Ok(Vec::new())),
-        };
+        let phones: Result<Vec<Phone>, String> = self.phones.listed.clone().unwrap_or_else(|| Ok(Vec::new()));
         let connected = self.phones.listener.as_ref().map(Listener::connected).unwrap_or_default();
         let now = loomfox_core::time::now_secs();
         let rows: Vec<AnyElement> = match phones {
@@ -407,7 +444,8 @@ fn phone_line(phone: &Phone, connected: bool, now: u64) -> String {
         t!("time.month_day", month = t!(format!("time.month_{month}")), day = day).to_string()
     });
     let mut parts = vec![t!("phones.paired_on", date = paired.unwrap_or_default()).to_string()];
-    if !phone.via.is_empty() {
+    // seen.json isn't trusted: only the two words the bridge writes are shown.
+    if matches!(phone.via.as_str(), "Wi-Fi" | "Tailscale") {
         parts.push(phone.via.clone());
     }
     if connected {

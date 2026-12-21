@@ -14,7 +14,7 @@ const ACCOUNT: &str = "phones";
 /// `errSecItemNotFound`.
 const NOT_FOUND: i32 = -25300;
 
-/// The item in your login Keychain. Only builds signed with a Developer ID use it ([`signed`]);
+/// The item in your login Keychain. Only builds signed with a team ID use it ([`signed`]);
 /// others keep the record in memory.
 #[derive(Default)]
 pub struct Keychain;
@@ -40,7 +40,8 @@ impl Vault for Keychain {
     }
 }
 
-/// Whether this app is signed with a Developer ID (its signature names a team). An unsigned
+/// Whether this app's signature names a team (a Developer ID or Apple Development certificate;
+/// the signature's validity isn't checked here). An unsigned
 /// build never uses the Keychain: every rebuild would be a new program to it.
 pub fn signed() -> bool {
     use core_foundation::base::{CFType, TCFType};

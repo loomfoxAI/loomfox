@@ -4,8 +4,8 @@
 //! A connection goes: WebSocket upgrade, Noise IK handshake (the phone proves its static key,
 //! the Mac proves the key the phone pinned), then the phone's first request. Only that first
 //! request, which a replayed handshake can't produce, makes the connection count: a new phone
-//! is paired then (its code burned), and a known one is let in. Until then nothing is read or
-//! changed (a wrong code doesn't even cancel the one shown), and anything wrong ends the
+//! is paired then (its code burned), and a known one is let in. Until then nothing is changed
+//! (a wrong code doesn't even cancel the one shown), and anything wrong ends the
 //! connection with no answer.
 //!
 //! Only the app listens, and only while it runs: no command starts a listener.
@@ -198,7 +198,13 @@ impl Listener {
 
     /// Whether a code is shown and still works.
     pub fn code_shown(&self) -> bool {
-        self.shared.offer.lock().unwrap_or_else(|poison| poison.into_inner()).as_ref().is_some_and(|offer| offer.expires() > Instant::now())
+        // Never waits: while the lock is held the code is being shown, cancelled or used, and
+        // the next tick tells.
+        match self.shared.offer.try_lock() {
+            Ok(offer) => offer.as_ref().is_some_and(|offer| offer.expires() > Instant::now()),
+            Err(std::sync::TryLockError::Poisoned(poison)) => poison.into_inner().as_ref().is_some_and(|offer| offer.expires() > Instant::now()),
+            Err(std::sync::TryLockError::WouldBlock) => true,
+        }
     }
 
     /// Signs out the phone with key `key` (hex): it is forgotten and its connections end now.
@@ -497,17 +503,25 @@ fn serve(shared: &Shared, stream: TcpStream, peer: SocketAddr, id: u64, proven: 
 
     if let Who::Pairing(token) = who {
         shared.pause("pair");
-        // Stop check, burn and pairing under one hold of the offer's lock (Drop clears the
-        // offer and sets `stop` under it too): two phones with the same code can't both be
-        // paired, and none is paired once the listener has stopped.
-        let mut offer = shared.offer.lock().unwrap_or_else(|poison| poison.into_inner());
+        // Stop check and burn under one hold of the offer's lock (Drop clears the offer and
+        // sets `stop` under it too): two phones with the same code can't both be paired.
+        {
+            let mut offer = shared.offer.lock().unwrap_or_else(|poison| poison.into_inner());
+            if shared.stop.load(Ordering::SeqCst) {
+                return Err("stopped".into());
+            }
+            if !pairing::burn(&mut offer, &token, Instant::now()) {
+                return Err("the code was used or cancelled meanwhile".into());
+            }
+        }
+        // Stored outside that lock (the lock file and the Keychain can be slow, and the app
+        // reads the offer every second). A listener that stopped meanwhile takes it back, so
+        // none stays paired once the listener has stopped.
+        shared.phones.add(&phone, &hello.name)?;
         if shared.stop.load(Ordering::SeqCst) {
+            let _ = shared.phones.remove(&store::hex(&phone));
             return Err("stopped".into());
         }
-        if !pairing::burn(&mut offer, &token, Instant::now()) {
-            return Err("the code was used or cancelled meanwhile".into());
-        }
-        shared.phones.add(&phone, &hello.name)?;
     }
     if shared.stop.load(Ordering::SeqCst) {
         return Err("stopped".into());

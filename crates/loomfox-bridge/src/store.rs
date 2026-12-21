@@ -1,5 +1,5 @@
 //! What the bridge keeps: its secret (the Mac's static Noise key is derived from it) and the
-//! phones paired with it, as one record in a [`Vault`]. A build signed with a Developer ID keeps
+//! phones paired with it, as one record in a [`Vault`]. A build signed with a team ID keeps
 //! it in a Keychain item ([`crate::keychain`]); an unsigned build, tests and screenshot runs keep
 //! it in memory. Changes are serialised by a lock file in Loomfox's private state folder, and
 //! when each phone last connected is kept beside it in `seen.json` (not trusted: only shown), so
@@ -27,8 +27,13 @@ pub fn dir() -> Option<PathBuf> {
 /// What Settings › Phones says when the item isn't one Loomfox made for itself.
 pub const TAMPERED: &str = "Phone pairing is turned off because Loomfox can't read its paired phones in the Keychain. Remove all phones to reset.";
 
+/// How long a change waits for another Loomfox's change before giving up.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// A bigger seen.json is ignored (it is only shown).
+const SEEN_MAX: u64 = 64 * 1024;
+
 /// What a [`Vault`] holds now.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub enum Read {
     /// Nothing yet: made on first use.
     #[default]
@@ -78,6 +83,17 @@ impl Vault for MemoryVault {
     fn reset(&self) -> Result<(), String> {
         *self.kept.lock().unwrap_or_else(|poison| poison.into_inner()) = Read::Missing;
         Ok(())
+    }
+}
+
+/// Never prints the record: it holds the secret the Mac's key comes from.
+impl std::fmt::Debug for Read {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Read::Missing => f.write_str("Missing"),
+            Read::Tampered => f.write_str("Tampered"),
+            Read::Kept(bytes) => write!(f, "Kept(<{} bytes>)", bytes.len()),
+        }
     }
 }
 
@@ -172,7 +188,16 @@ impl Store {
         let _changing = self.changing.lock().unwrap_or_else(|poison| poison.into_inner());
         platform::private_dir(&self.dir).map_err(|error| format!("{}: {error}", self.dir.display()))?;
         let lock = platform::open_private(&self.dir.join("phones.lock")).map_err(|error| format!("{}: {error}", self.dir.display()))?;
-        lock.lock().map_err(|error| format!("{}: {error}", self.dir.display()))?;
+        // Waits at most LOCK_WAIT, so a stuck holder can't freeze a caller for good.
+        let deadline = std::time::Instant::now() + LOCK_WAIT;
+        loop {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(20)),
+                Err(std::fs::TryLockError::WouldBlock) => return Err(format!("{}: another Loomfox is changing the paired phones.", self.dir.display())),
+                Err(std::fs::TryLockError::Error(error)) => return Err(format!("{}: {error}", self.dir.display())),
+            }
+        }
         let out = run();
         drop(lock);
         out
@@ -184,6 +209,9 @@ impl Store {
 
     /// `seen.json`: shown only, so one that can't be read is just empty.
     fn seen_all(&self) -> HashMap<String, Seen> {
+        if std::fs::symlink_metadata(self.seen_file()).is_ok_and(|meta| meta.len() > SEEN_MAX) {
+            return HashMap::new();
+        }
         read_private(&self.seen_file()).ok().flatten().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
     }
 
@@ -255,8 +283,9 @@ impl Store {
 
     /// The phone with static key `key`, if it is paired.
     pub fn find(&self, key: &[u8; 32]) -> Option<Phone> {
+        // The record alone: seen.json is never read on the way to authorising a phone.
         let key = hex(key);
-        self.list().ok()?.into_iter().find(|phone| phone.key == key)
+        self.load().ok()??.phones.into_iter().find(|phone| phone.key == key)
     }
 
     /// Pairs the phone with `key`: added, or its name updated if it was paired already.
@@ -492,7 +521,7 @@ mod tests {
         let before = vault.read().unwrap();
         // A connection is noted beside the record, never in it.
         store.seen(&key, "Wi-Fi");
-        assert_eq!(store.find(&key).unwrap().via, "Wi-Fi");
+        assert_eq!(store.list().unwrap()[0].via, "Wi-Fi");
         assert_eq!(vault.read().unwrap(), before);
         assert!(store.remove(&hex(&key)).unwrap());
         assert!(!store.remove(&hex(&key)).unwrap());
