@@ -4352,4 +4352,9 @@ fn the_bridge_lists_what_waits_and_never_runs_for_an_agent() {
     let as_agent = env.cmd(&["bridge", "--once"]).env("LOOMFOX_STATE_DIR", &state).env("LOOMFOX_SESSION", &session_path).env("LOOMFOX_FOX", "ren").output().unwrap();
     assert_eq!(as_agent.status.code(), Some(3));
     assert!(String::from_utf8_lossy(&as_agent.stderr).contains("not a bot's agent"));
+    // Serving phones needs one paired in the app first; this never listens or pairs one.
+    let listen = env.cmd(&["bridge", "--listen"]).env("LOOMFOX_STATE_DIR", &state).output().unwrap();
+    assert_eq!(listen.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&listen.stderr).contains("Settings › Phones"), "{}", String::from_utf8_lossy(&listen.stderr));
+    assert!(!state.join("bridge/phones.json").exists());
 }

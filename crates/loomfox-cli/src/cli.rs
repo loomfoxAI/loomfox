@@ -192,6 +192,10 @@ pub enum Command {
         /// Seconds between reads while it watches.
         #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u64).range(1..=3600))]
         every: u64,
+        /// Serve the phones already paired with this Mac over Wi-Fi and Tailscale (port 7468)
+        /// until stopped or the last one is signed out. Phones are paired only in the app.
+        #[arg(long, conflicts_with = "once")]
+        listen: bool,
     },
     /// Worktrees nobody needs any more: what each cleanup rule matches, and clearing them.
     Cleanup {
