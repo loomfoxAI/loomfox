@@ -846,3 +846,11 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod testenv {
+    #[test]
+    fn tests_never_use_your_home_folder() {
+        loomfox_testenv::assert_temporary([crate::dir(), crate::data_root(), crate::shims::dir(), loomfox_core::platform::state_dir()]);
+    }
+}
