@@ -1974,10 +1974,12 @@ mod tests {
         delete(&company, &gone, Some(&claude_json)).unwrap();
         assert!(!trusted(), "Claude Code's trust is taken back");
         assert!(crate::folder_trust::folder_grants(&company.path).iter().all(|grant| grant.folder != key), "no grant left");
-        assert!(crate::folder_trust::written(&company.path).iter().all(|entry| entry.folder != key), "no ledger entry left");
+        let entries: Vec<_> = crate::folder_trust::written(&company.path).into_iter().filter(|entry| entry.folder == key).collect();
+        assert!(!entries.is_empty() && entries.iter().all(|entry| entry.bots.is_empty() && !entry.pending_revoke), "the entry stays, standing on no bot: {entries:?}");
 
         let again = create(&company.path, &new(&gone.name, &["fern"])).unwrap();
         assert!(!crate::folder_trust::granted(&company, "fern", &again.dir), "the new channel starts ungranted");
+        assert!(crate::folder_trust::loomfox_wrote(&company.path, &again.dir), "Loomfox still knows it wrote trust for that path");
         assert!(!again.dir.join("sessions").exists(), "and with no runs");
     }
 
