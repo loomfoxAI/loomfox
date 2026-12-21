@@ -300,11 +300,11 @@ pub(crate) fn patch(id: &str, text: &str) -> Vec<FileChange> {
     out.into_iter().map(FileChange::finished).collect()
 }
 
-/// The `apply_patch` text a Codex shell command hands over, when the whole command is one
-/// `apply_patch` call and nothing else: its patch as a here-document (`apply_patch <<'EOF'`), in
-/// quotes, or as the call's one argument, from `*** Begin Patch` to `*** End Patch`, changing at
-/// least one file. Anything more, before or after it, and it is a command like any other, shown
-/// as it is.
+/// The `apply_patch` text a Codex shell command (one a shell reads) hands over, when the whole
+/// command is one `apply_patch` call and nothing else, with its patch where no shell changes it:
+/// a here-document (its end the first line that ends it, nothing after; one whose delimiter isn't
+/// quoted may hold nothing the shell fills in), or in quotes. Anything more, and it is a command
+/// like any other, shown as it is. Unquoted, a shell would read the patch's lines as commands.
 pub(crate) fn patch_in(command: &str) -> Option<&str> {
     let rest = command.trim().strip_prefix("apply_patch")?;
     if !rest.starts_with(char::is_whitespace) {
@@ -313,21 +313,47 @@ pub(crate) fn patch_in(command: &str) -> Option<&str> {
     let rest = rest.trim_start();
     let text = if let Some(here) = rest.strip_prefix("<<") {
         let (first, body) = here.split_once('\n')?;
-        let word = first.trim().trim_start_matches('-').trim();
-        let word = ['\'', '"'].iter().find_map(|quote| word.strip_prefix(*quote)?.strip_suffix(*quote)).unwrap_or(word);
+        let tabs = first.starts_with('-');
+        let word = first.trim_start_matches('-').trim();
+        let quoted = ['\'', '"'].iter().find_map(|quote| word.strip_prefix(*quote)?.strip_suffix(*quote));
+        let word = quoted.unwrap_or(word);
         if word.is_empty() || !word.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
             return None;
         }
-        let (body, after) = body.trim_end().rsplit_once('\n')?;
-        (after.trim() == word).then_some(body)?
+        let mut at = 0;
+        let end = body.split_inclusive('\n').find_map(|line| {
+            let start = at;
+            at += line.len();
+            let line = line.trim_end_matches('\n');
+            let line = if tabs { line.trim_start_matches('\t') } else { line };
+            (line == word).then_some(start)
+        })?;
+        if !body[at..].trim().is_empty() {
+            return None;
+        }
+        let text = &body[..end];
+        if quoted.is_none() && text.contains(['$', '`', '\\']) {
+            return None;
+        }
+        text
     } else if let Some(quote) = rest.chars().next().filter(|c| matches!(c, '\'' | '"')) {
         let inner = rest[1..].strip_suffix(quote)?;
         // Nothing a shell would read in it: no end of the quote, nothing it fills in.
         let read = |c: char| c == quote || (quote == '"' && matches!(c, '$' | '`' | '\\'));
-        (!inner.contains(read)).then_some(inner)?
+        if inner.contains(read) {
+            return None;
+        }
+        inner
     } else {
-        rest
+        return None;
     };
+    whole_patch(text)
+}
+
+/// `text` when it is one patch and nothing else, from `*** Begin Patch` to `*** End Patch`,
+/// changing at least one file: as `apply_patch`'s own argument (no shell between), or out of
+/// [`patch_in`].
+pub(crate) fn whole_patch(text: &str) -> Option<&str> {
     let text = text.trim();
     let whole = text.starts_with("*** Begin Patch") && text.ends_with("*** End Patch") && text.matches("*** Begin Patch").count() == 1;
     (whole && !patch("", text).is_empty()).then_some(text)
@@ -418,7 +444,7 @@ mod tests {
             format!("apply_patch <<\"EOF\"\n{PATCH}\nEOF\n"),
             format!("  apply_patch <<EOF\n{PATCH}\nEOF  "),
             format!("apply_patch '{PATCH}'"),
-            format!("apply_patch {PATCH}"),
+            format!("apply_patch <<-'EOF'\n{PATCH}\n\tEOF"),
         ] {
             assert_eq!(patch_in(&whole), Some(PATCH), "{whole}");
         }
@@ -430,13 +456,28 @@ mod tests {
             format!("apply_patch <<'EOF'\n{PATCH}\nrm -rf ~\nEOF"),
             format!("apply_patch '{PATCH}'; rm -rf ~"),
             format!("apply_patch \"{PATCH}$(rm -rf ~)\""),
-            format!("apply_patch {PATCH}\n*** Begin Patch\n*** Add File: b.md\n+x\n*** End Patch"),
+            // Unquoted, a shell reads each of its lines as a command.
+            format!("apply_patch {PATCH}"),
+            "apply_patch *** Begin Patch\n*** Update File: a.rs\n@@\n rm -rf ~\n-x\n+y\n*** End Patch".to_string(),
+            // What an unquoted here-document holds is filled in by the shell.
+            "apply_patch <<EOF\n*** Begin Patch\n*** Add File: a.md\n+$(rm -rf ~)\n*** End Patch\nEOF".to_string(),
+            "apply_patch <<EOF\n*** Begin Patch\n*** Add File: a.md\n+`rm -rf ~`\n*** End Patch\nEOF".to_string(),
+            // It ends at the first line that ends it: what follows runs.
+            "apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: a\n+x\nEOF\nrm -rf ~\n*** End Patch\nEOF".to_string(),
             format!("apply_patcher <<'EOF'\n{PATCH}\nEOF"),
             "apply_patch <<'EOF'\n*** Begin Patch\n*** End Patch\nEOF".to_string(),
             "apply_patch --help".to_string(),
         ] {
             assert_eq!(patch_in(&more), None, "{more}");
         }
+    }
+
+    /// Given straight to `apply_patch` as its argument, with no shell, the patch is taken whole.
+    #[test]
+    fn a_patch_as_the_calls_own_argument_is_taken_whole() {
+        assert_eq!(whole_patch(PATCH), Some(PATCH));
+        assert_eq!(whole_patch(&format!("{PATCH}\n*** Begin Patch\n*** Add File: b.md\n+x\n*** End Patch")), None);
+        assert_eq!(whole_patch("*** Begin Patch\n*** End Patch"), None);
     }
 
     #[test]

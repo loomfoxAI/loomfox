@@ -1181,8 +1181,13 @@ pub fn read_codex_until(text: &str, live: bool, ended: Option<u64>) -> Option<Tr
                         let patch = if name == "apply_patch" {
                             Some(payload.get("input").and_then(Value::as_str).or_else(|| text_of(&args, "input")).unwrap_or_default())
                         } else {
-                            // Codex takes a shell call of it for the same tool.
-                            command.as_deref().and_then(run_diff::patch_in)
+                            // Codex takes a shell call of it for the same tool: straight to
+                            // apply_patch as its argument, or read by a shell.
+                            let parts: Option<Vec<&str>> = args.get("command").and_then(Value::as_array).map(|parts| parts.iter().filter_map(Value::as_str).collect());
+                            match parts.as_deref() {
+                                Some(["apply_patch", text]) => run_diff::whole_patch(text),
+                                _ => command.as_deref().and_then(run_diff::patch_in),
+                            }
                         };
                         if let Some(patch) = patch {
                             let made = run_diff::patch(&id, patch).into_iter().map(Arc::new);
@@ -2230,6 +2235,18 @@ More text."#;
         let trace = read_codex(&lines(&text), false).unwrap();
         assert_eq!(shown(changes_of(&trace.items[0])), ["+hi"]);
         assert_eq!(trace.items[0].state(), State::Done);
+        // Given straight to apply_patch, with no shell: an edit too.
+        let mut text = codex_start();
+        let args = json!({"command": ["apply_patch", "*** Begin Patch\n*** Add File: a.md\n+hi\n*** End Patch"], "workdir": "/work/shop"}).to_string();
+        text.push(codex(3, "response_item", json!({"type": "function_call", "name": "shell", "arguments": args, "call_id": "c1"})));
+        let trace = read_codex(&lines(&text), false).unwrap();
+        assert_eq!(changes_of(&trace.items[0]).iter().map(|change| change.path.as_str()).collect::<Vec<_>>(), ["a.md"], "{:?}", trace.items);
+        // The same text read by a shell runs each line: a command.
+        let mut text = codex_start();
+        let bare = "apply_patch *** Begin Patch\n*** Update File: a.rs\n@@\n rm -rf ~\n-x\n+y\n*** End Patch";
+        text.push(codex_shell(3, "c1", bare));
+        let trace = read_codex(&lines(&text), false).unwrap();
+        assert!(matches!(&trace.items[0], Item::Call { tool, .. } if tool == "Bash"), "{:?}", trace.items);
         // Anything more in the command: shown as the command it is.
         let mut text = codex_start();
         let more = "apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: a.md\n+hi\n*** End Patch\nEOF\nrm -rf ~";
