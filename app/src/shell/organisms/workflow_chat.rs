@@ -2773,6 +2773,17 @@ mod tests {
             cx.simulate_keystrokes("escape");
             cx.run_until_parked();
             assert!(shell.read_with(cx, |shell, _| shell.direct.busy.is_some()), "Esc there stops nothing");
+            // A list left open there, which only its terminal can close: the same.
+            shell.update_in(cx, |shell, _, _| shell.co.run_terminal = None);
+            steps.status(10, "working", "PreToolUse");
+            steps.status(5, "needs_you", "A list is open in its terminal");
+            redraw(&shell, cx);
+            assert!(cx.debug_bounds("dm-busy-line").is_none(), "never Thinking while a list waits on you");
+            assert!(cx.debug_bounds("run-terminal-view").is_none(), "closed");
+            let answer = ["dm-run-1-0-0-answer", "dm-run-1-0-ask-answer"].into_iter().find_map(|key| cx.debug_bounds(key)).expect("Answer");
+            cx.simulate_click(answer.center(), gpui::Modifiers::default());
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("run-terminal-view").is_some(), "its terminal again");
         }
 
         /// A question Loomfox has no request for (its agent asks in its own terminal) shows in the

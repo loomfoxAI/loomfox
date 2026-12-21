@@ -753,7 +753,7 @@ impl Shell {
         let answer = (terminal.is_some() || waiting.is_some()).then(|| {
             probed(
                 format!("{key}-answer"),
-                Button::new(SharedString::from(format!("{key}-answer")), "Answer")
+                Button::new(SharedString::from(format!("{key}-answer")), t!("needs.answer").into_owned())
                     .variant(ButtonVariant::Outline)
                     .size(ButtonSize::Sm)
                     .rounded_full()
