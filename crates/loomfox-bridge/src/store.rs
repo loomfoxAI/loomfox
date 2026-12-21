@@ -408,34 +408,48 @@ mod platform {
     pub fn private_dir(dir: &Path) -> std::io::Result<()> {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        // A link put where the folder goes is refused, never followed.
+        if !std::fs::symlink_metadata(dir)?.file_type().is_dir() {
+            return Err(std::io::Error::other("isn't a plain folder"));
+        }
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
     }
 
     #[cfg(not(unix))]
     pub fn private_dir(dir: &Path) -> std::io::Result<()> {
-        std::fs::create_dir_all(dir)
+        std::fs::create_dir_all(dir)?;
+        if !std::fs::symlink_metadata(dir)?.file_type().is_dir() {
+            return Err(std::io::Error::other("isn't a plain folder"));
+        }
+        Ok(())
     }
+
+    /// Opens never follow a link in the file's place.
+    #[cfg(unix)]
+    fn no_follow(options: &mut std::fs::OpenOptions) {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+
+    #[cfg(not(unix))]
+    fn no_follow(_options: &mut std::fs::OpenOptions) {}
 
     /// `file` opened for locking, made readable by you alone if new.
     pub fn open_private(file: &Path) -> std::io::Result<std::fs::File> {
         let mut options = std::fs::OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+        no_follow(&mut options);
+        let opened = options.open(file)?;
+        if !opened.metadata()?.file_type().is_file() {
+            return Err(std::io::Error::other("isn't a plain file"));
         }
-        options.open(file)
+        Ok(opened)
     }
 
     pub fn write_new_private(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
+        no_follow(&mut options);
         let mut out = options.open(file)?;
         out.write_all(bytes)?;
         out.sync_all()
@@ -457,6 +471,44 @@ mod tests {
         fn reset(&self) -> Result<(), String> {
             self.0.reset()
         }
+    }
+
+    #[test]
+    fn the_secret_never_prints() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = Arc::new(MemoryVault::default());
+        let store = Store::new(Shared(vault.clone()), tmp.path().join("bridge"));
+        let key = store.mac_key().unwrap();
+        let Read::Kept(bytes) = vault.read().unwrap() else { panic!("no record") };
+        let kept: Kept = serde_json::from_slice(&bytes).unwrap();
+        let printed = format!("{:?} {:?} {key:?}", vault.read().unwrap(), Read::Kept(bytes.clone()));
+        assert!(!printed.contains(&kept.secret), "{printed}");
+        assert!(!printed.contains(&hex(&key.private)), "{printed}");
+        assert!(printed.contains(&format!("Kept(<{} bytes>)", bytes.len())));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_place_of_the_lock_or_seen_file_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("bridge");
+        let store = Store::new(MemoryVault::default(), dir.clone());
+        let key = [9u8; 32];
+        store.add(&key, "Phone").unwrap();
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::write(&elsewhere, "{}").unwrap();
+        // seen.json as a link: not read, and a connection replaces the link rather than
+        // writing through it.
+        std::os::unix::fs::symlink(&elsewhere, dir.join("seen.json")).unwrap();
+        assert_eq!(store.list().unwrap()[0].via, "");
+        store.seen(&key, "Wi-Fi");
+        assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "{}");
+        assert!(std::fs::symlink_metadata(dir.join("seen.json")).unwrap().file_type().is_file());
+        // The lock file as a link: changes are refused.
+        std::fs::remove_file(dir.join("phones.lock")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, dir.join("phones.lock")).unwrap();
+        assert!(store.add(&[8u8; 32], "Other").is_err());
+        assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "{}");
     }
 
     #[test]

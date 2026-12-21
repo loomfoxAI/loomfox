@@ -130,7 +130,7 @@ messages are used.
 The bridge keeps one record: a 32-byte secret and the paired phones (key, name, when paired).
 The Mac's static Noise key is derived from the secret (HMAC-SHA256), so no key file exists.
 
-- **A build signed with a team ID** (its signature names a team; Loomfox releases use a Developer ID) keeps the record in one generic password in the login
+- **A build signed with a team ID** keeps the record in one generic password in the login
   Keychain (service "Loomfox bridge", account "phones").
 - **An unsigned build, a screenshot run and the tests** keep it in memory only, so phones
   paired there are gone when the app quits. They never touch the Keychain.
@@ -168,10 +168,17 @@ replays. Locally the bridge keeps to three rules:
 - No trust material sits in a plain file.
 
 This limit will be closed before the phone app ships, by moving the record to the
-data-protection keychain, locked to the signed app. No phone app exists yet, so in practice
-no one pairs a phone today. The limit still holds for signed builds now: any client that speaks
-this protocol can pair with a code you show, and a program running as you can add a phone to the
-item directly, which starts the listener at the app's next launch.
+data-protection keychain, locked to the signed app. Until then, two things are true for signed
+builds:
+
+- Anyone who speaks this protocol can pair while a code is shown. There is no phone app yet, but
+  the protocol is documented here.
+- A program running as you can write its own phone into the Keychain item. The app then starts
+  the listener at its next launch, and that program can connect.
+
+Which builds use the Keychain is decided by whether the app's signature names a team. Any team
+counts, and the signature's validity isn't checked. Pinning Loomfox's own team comes with the
+move to the data-protection keychain.
 
 Not covered in v1:
 

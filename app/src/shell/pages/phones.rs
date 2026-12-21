@@ -28,8 +28,11 @@ struct Code {
 /// Settings › Phones' state.
 #[derive(Default)]
 pub(in crate::shell) struct PhonesUi {
-    listener: Option<Listener>,
+    /// Shared with the background tasks that sign out, reset or start it.
+    listener: Option<Arc<Listener>>,
     code: Option<Code>,
+    /// A sign-out, reset or start is running off the UI thread.
+    busy: bool,
     error: Option<String>,
     ticking: bool,
     /// The paired phones as last read off the UI thread (the read takes the lock file and the
@@ -73,16 +76,24 @@ fn phone_store() -> Option<Arc<Store>> {
 }
 
 impl Shell {
-    /// At launch: serves the phones already paired, if any. Nothing listens otherwise. The
-    /// list (and so the Keychain, which may ask you) is read off the UI thread; the link then
-    /// starts with the secret already read.
+    /// At launch: serves the phones already paired, if any. Nothing listens otherwise. All of
+    /// it (the lock file, and the Keychain, which may ask you) runs off the UI thread.
     pub(crate) fn start_phone_link_if_paired(&mut self, cx: &mut Context<Self>) {
         let Some(store) = phone_store() else { return };
-        let reading = cx.background_executor().spawn(async move { store.list().is_ok_and(|phones| !phones.is_empty()) });
+        let Some(starting) = self.phone_link_starter() else { return };
         cx.spawn(async move |this, cx| {
-            if reading.await {
+            let started = cx
+                .background_executor()
+                .spawn(async move {
+                    match store.list() {
+                        Ok(phones) if !phones.is_empty() => Some(starting()),
+                        _ => None,
+                    }
+                })
+                .await;
+            if let Some(started) = started {
                 let _ = this.update(cx, |this, cx| {
-                    this.phones.error = this.start_phone_link().err();
+                    this.phones.error = this.keep_phone_link(started).err();
                     cx.notify();
                 });
             }
@@ -90,25 +101,41 @@ impl Shell {
         .detach();
     }
 
-    fn start_phone_link(&mut self) -> Result<(), String> {
+    /// What starts the link, to be run off the UI thread: None while one runs already or
+    /// there is nowhere to keep phones.
+    fn phone_link_starter(&self) -> Option<impl FnOnce() -> Result<Listener, String> + Send + 'static> {
         if self.phones.listener.is_some() {
-            return Ok(());
+            return None;
         }
-        let store = phone_store().ok_or_else(|| t!("phones.mac_only").to_string())?;
-        if store.state()? == State::Tampered {
-            return Err(t!("phones.tampered").to_string());
+        let store = phone_store()?;
+        let root = self.root.clone();
+        let no_host: String = t!("ch.no_host").into();
+        let tampered = t!("phones.tampered").to_string();
+        Some(move || {
+            if store.state()? == State::Tampered {
+                return Err(tampered);
+            }
+            let root = root.ok_or("There is no Loomfox folder yet.")?;
+            // A screenshot run listens on loopback only, never on this Mac's network.
+            let (addrs, port) = if cfg!(feature = "screenshot") {
+                (vec![std::net::IpAddr::from([127, 0, 0, 1])], 0)
+            } else {
+                (listen::addresses(), loomfox_bridge::proto::PORT)
+            };
+            let config = listen::Config { root, store, addrs, port, follow_network: !cfg!(feature = "screenshot"), pause: None };
+            Listener::start(config, crate::host::AppEnv { no_host })
+        })
+    }
+
+    /// Keeps a link started off the UI thread, unless one started meanwhile (the new one
+    /// then stops as it drops).
+    fn keep_phone_link(&mut self, started: Result<Listener, String>) -> Result<Arc<Listener>, String> {
+        if let Some(listener) = &self.phones.listener {
+            return Ok(listener.clone());
         }
-        let root = self.root.clone().ok_or("There is no Loomfox folder yet.")?;
-        // A screenshot run listens on loopback only, never on this Mac's network.
-        let (addrs, port) = if cfg!(feature = "screenshot") {
-            (vec![std::net::IpAddr::from([127, 0, 0, 1])], 0)
-        } else {
-            (listen::addresses(), loomfox_bridge::proto::PORT)
-        };
-        let config = listen::Config { root, store, addrs, port, follow_network: !cfg!(feature = "screenshot"), pause: None };
-        let env = crate::host::AppEnv { no_host: t!("ch.no_host").into() };
-        self.phones.listener = Some(Listener::start(config, env)?);
-        Ok(())
+        let listener = Arc::new(started?);
+        self.phones.listener = Some(listener.clone());
+        Ok(listener)
     }
 
     /// Rereads the paired phones on the background executor (once at a time), then redraws.
@@ -134,32 +161,58 @@ impl Shell {
         self.phones.listed_at.set(None);
     }
 
-    /// Stops the link when no phone is paired and no code is shown.
+    /// Stops the link when no phone is paired and no code is shown, going by the list last
+    /// read (an unknown list keeps it).
     fn stop_phone_link_if_idle(&mut self) {
-        let idle = self.phones.code.is_none() && self.phones.listener.as_ref().is_some_and(|listener| listener.phones().is_ok_and(|phones| phones.is_empty()));
-        if idle {
+        let empty = matches!(&self.phones.listed, Some(Ok(phones)) if phones.is_empty());
+        if self.phones.code.is_none() && empty {
             self.phones.listener = None;
         }
     }
 
-    /// Show code / Show new code.
+    /// Show code / Show new code. Starting the link reads the Keychain, so it runs off the UI
+    /// thread; the code itself is made from the key the link already holds.
     pub(in crate::shell) fn show_phone_code(&mut self, cx: &mut Context<Self>) {
-        self.phones.error = None;
-        let shown = self.start_phone_link().and_then(|()| {
-            let listener = self.phones.listener.as_ref().ok_or("No link")?;
-            let (uri, expires) = listener.show_code()?;
-            let (width, dark) = loomfox_bridge::pairing::qr(&uri)?;
-            Ok(Code { width, dark: Arc::new(dark), expires })
-        });
-        match shown {
-            Ok(code) => self.phones.code = Some(code),
-            Err(error) => {
-                self.phones.error = Some(error);
-                self.stop_phone_link_if_idle();
-            },
+        if self.phones.busy {
+            return;
         }
-        self.tick_phones(cx);
-        cx.notify();
+        self.phones.error = None;
+        let starting = self.phone_link_starter();
+        let running = self.phones.listener.clone();
+        if phone_store().is_none() {
+            self.phones.error = Some(t!("phones.mac_only").to_string());
+            cx.notify();
+            return;
+        }
+        self.phones.busy = true;
+        cx.spawn(async move |this, cx| {
+            let started = match starting {
+                Some(starting) => Some(cx.background_executor().spawn(async move { starting() }).await),
+                None => None,
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.phones.busy = false;
+                let shown = match started {
+                    Some(started) => this.keep_phone_link(started),
+                    None => running.ok_or_else(|| "No link".to_string()),
+                }
+                .and_then(|listener| {
+                    let (uri, expires) = listener.show_code()?;
+                    let (width, dark) = loomfox_bridge::pairing::qr(&uri)?;
+                    Ok(Code { width, dark: Arc::new(dark), expires })
+                });
+                match shown {
+                    Ok(code) => this.phones.code = Some(code),
+                    Err(error) => {
+                        this.phones.error = Some(error);
+                        this.stop_phone_link_if_idle();
+                    },
+                }
+                this.tick_phones(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(in crate::shell) fn cancel_phone_code(&mut self, cx: &mut Context<Self>) {
@@ -171,35 +224,75 @@ impl Shell {
         cx.notify();
     }
 
+    /// Signs a phone out off the UI thread (it waits for an action the phone is taking, and
+    /// for the lock file), then rereads the list and stops the link if none is left.
     fn sign_out_phone(&mut self, key: String, cx: &mut Context<Self>) {
-        self.phones.error = None;
-        let signed_out = match &self.phones.listener {
-            Some(listener) => listener.sign_out(&key),
-            None => phone_store().ok_or_else(|| t!("phones.mac_only").to_string()).and_then(|store| store.remove(&key)),
-        };
-        if let Err(error) = signed_out {
-            self.phones.error = Some(error);
+        let Some(store) = phone_store() else { return };
+        if self.phones.busy {
+            return;
         }
-        self.stop_phone_link_if_idle();
-        self.phones_changed();
-        cx.notify();
+        self.phones.error = None;
+        self.phones.busy = true;
+        let listener = self.phones.listener.clone();
+        cx.spawn(async move |this, cx| {
+            let (signed_out, listed) = cx
+                .background_executor()
+                .spawn(async move {
+                    let signed_out = match &listener {
+                        Some(listener) => listener.sign_out(&key),
+                        None => store.remove(&key),
+                    };
+                    (signed_out, store.list())
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.phones.busy = false;
+                if let Err(error) = signed_out {
+                    this.phones.error = Some(error);
+                }
+                this.phones.listed = Some(listed);
+                this.phones.listed_at.set(Some(Instant::now()));
+                this.stop_phone_link_if_idle();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
-    /// Remove all phones: signs every phone out and deletes the Keychain item (Loomfox's or a
-    /// changed one); the next pairing makes a new one with a new Mac key.
+    /// Remove all phones: signs every phone out and deletes the Keychain item, off the UI
+    /// thread; the next pairing makes a new secret, so a new Mac key.
     fn reset_phones(&mut self, cx: &mut Context<Self>) {
+        let Some(store) = phone_store() else { return };
+        if self.phones.busy {
+            return;
+        }
         self.phones.error = None;
         self.phones.code = None;
-        let reset = match self.phones.listener.take() {
-            Some(listener) => listener.reset(),
-            None => phone_store().ok_or_else(|| t!("phones.mac_only").to_string()).and_then(|store| store.reset()),
-        };
-        if let Err(error) = reset {
-            self.phones.error = Some(error);
-        }
-        self.phones.listed = None;
-        self.phones_changed();
-        cx.notify();
+        self.phones.busy = true;
+        let listener = self.phones.listener.take();
+        cx.spawn(async move |this, cx| {
+            let (reset, listed) = cx
+                .background_executor()
+                .spawn(async move {
+                    let reset = match &listener {
+                        Some(listener) => listener.reset(),
+                        None => store.reset(),
+                    };
+                    drop(listener);
+                    (reset, store.list())
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.phones.busy = false;
+                if let Err(error) = reset {
+                    this.phones.error = Some(error);
+                }
+                this.phones.listed = Some(listed);
+                this.phones.listed_at.set(Some(Instant::now()));
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Redraws every second while a code is shown (its countdown, and the phone joining the list
@@ -213,7 +306,7 @@ impl Shell {
             loop {
                 cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
                 let going = this.update(cx, |this, cx| {
-                    let live = this.phones.listener.as_ref().is_some_and(Listener::code_shown);
+                    let live = this.phones.listener.as_ref().is_some_and(|listener| listener.code_shown());
                     if !live && this.phones.code.is_some() {
                         this.phones.code = None;
                         this.stop_phone_link_if_idle();
@@ -343,7 +436,7 @@ impl Shell {
 
         // The phones paired with this Mac.
         let phones: Result<Vec<Phone>, String> = self.phones.listed.clone().unwrap_or_else(|| Ok(Vec::new()));
-        let connected = self.phones.listener.as_ref().map(Listener::connected).unwrap_or_default();
+        let connected = self.phones.listener.as_ref().map(|listener| listener.connected()).unwrap_or_default();
         let now = loomfox_core::time::now_secs();
         let rows: Vec<AnyElement> = match phones {
             Err(error) if error == store::TAMPERED => vec![div().px_4().py(px(13.0)).text_sm().text_color(theme.muted_foreground).child(t!("phones.none").to_string()).into_any_element()],
@@ -444,9 +537,9 @@ fn phone_line(phone: &Phone, connected: bool, now: u64) -> String {
         t!("time.month_day", month = t!(format!("time.month_{month}")), day = day).to_string()
     });
     let mut parts = vec![t!("phones.paired_on", date = paired.unwrap_or_default()).to_string()];
-    // seen.json isn't trusted: only the two words the bridge writes are shown.
+    // seen.json isn't trusted: only the two words the bridge writes are shown, escaped.
     if matches!(phone.via.as_str(), "Wi-Fi" | "Tailscale") {
-        parts.push(phone.via.clone());
+        parts.push(loomfox_core::visible::escaped(&phone.via));
     }
     if connected {
         parts.push(t!("phones.seen_now").to_string());
