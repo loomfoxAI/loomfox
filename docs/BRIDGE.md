@@ -139,10 +139,11 @@ Loomfox's private state folder:
 
 The phone pins the Mac's public key from the QR code, the way `known_hosts` pins a server.
 
-Every file is checked the way OpenSSH checks a private key, and refused when it fails:
+The two trust files are checked on every read, the way OpenSSH checks a private key, and
+refused when they fail:
 
-- the folder is a real folder of yours. It is made 0700, or on Windows given an access list
-  that names only you;
+- the folder must be a real folder of yours. Each change sets it back to 0700, or on Windows to
+  an access list that names only you. Reads check the files, not the folder;
 - each file is a plain file (never a link) that you own and nobody else can read. On Unix
   that means no group or other permissions. On Windows the owner and every entry in the access
   list must be you, SYSTEM or Administrators, as OpenSSH for Windows requires. Files are

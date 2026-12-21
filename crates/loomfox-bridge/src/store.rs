@@ -648,17 +648,12 @@ mod tests {
         let (_, phones) = files(&dir);
         write_private(&dir.join(PHONES_FILE), &format!("{phones}not a phone\n")).unwrap();
         assert_eq!(store.list().unwrap_err(), TAMPERED);
-        // A world-readable folder is refused too.
+        // A folder opened up to others is made yours alone again by the next change. The files'
+        // own checks are what refuse a key.
         store.reset().unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(only_dir_refused(&dir));
-    }
-
-    /// Whether the folder check refuses `dir` as it is now (prepare_dir would fix the mode, so
-    /// the check itself is asked).
-    #[cfg(unix)]
-    fn only_dir_refused(dir: &Path) -> bool {
-        !loomfox_host::private_files::only_this_user(dir).unwrap()
+        store.add(&[8u8; 32], "Other").unwrap();
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
     }
 
     #[cfg(unix)]
