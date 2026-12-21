@@ -313,7 +313,6 @@ impl Shell {
         self.direct.asked = None;
         self.direct_hint(cx);
         self.direct.side = None;
-        self.ch.task_preview = None;
         self.ch.task_draft = None;
         self.ch.notice = None;
         self.load_skills();
@@ -329,7 +328,6 @@ impl Shell {
         }
         self.direct_load(&lead.0);
         self.ch.thread = None;
-        self.ch.task_preview = None;
         self.ch.task_draft = None;
         self.direct.side = Some(channel);
         let text = strip_mention(&text, &lead.0, &lead.1);

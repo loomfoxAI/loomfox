@@ -124,8 +124,8 @@ impl Shell {
                     .min_h_0()
                     .flex()
                     .child(self.direct_chat(lead, false, theme, cx))
-                    // A task drafted or touched in the chat takes the workflow draft's place until you close it.
-                    .child(self.chat_right_panel(company, theme, cx).unwrap_or_else(|| {
+                    // A task being drafted takes the workflow draft's place until you close it.
+                    .child(self.chat_task_draft_panel(company, theme, cx).unwrap_or_else(|| {
                         div()
                             .flex_none()
                             .w(px(440.0))
@@ -161,7 +161,7 @@ impl Shell {
             .flex()
             .flex_col()
             .child(header)
-            .child(div().flex_1().min_h_0().flex().child(self.direct_chat(worker, false, theme, cx)).children(self.chat_right_panel(company, theme, cx)))
+            .child(div().flex_1().min_h_0().flex().child(self.direct_chat(worker, false, theme, cx)).children(self.chat_task_draft_panel(company, theme, cx)))
             .into_any_element()
     }
 

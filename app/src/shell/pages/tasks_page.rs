@@ -19,8 +19,7 @@ use crate::shell::molecules::foxes::{LinkLook, fox_badge, you_avatar};
 use crate::shell::molecules::task_state::{glyph_word, state_line};
 use crate::shell::organisms::home_work::{holds, row_state, task_run};
 use crate::shell::pages::onboarding::probed;
-use crate::shell::organisms::org_side::PANEL_W;
-use crate::shell::templates::companies::{CARD_GAP, PAGE_X, PANEL_PAD, and_list};
+use crate::shell::templates::companies::{PAGE_X, and_list};
 use crate::tokens::brand;
 use crate::tokens::icons::{
     CHECK, CHEVRON_DOWN, ELLIPSIS, FOLDER, GIT_PULL_REQUEST, LINK, LIST, MINUS, PLUS, SEARCH, SQUARE_CHECK, SQUARE_KANBAN, icon,
@@ -497,8 +496,6 @@ pub(in crate::shell) enum Menu {
     Status,
     NewProject,
     NewBot,
-    /// The side panel's Status.
-    PanelStatus,
 }
 
 pub(in crate::shell) struct TasksUi {
@@ -522,11 +519,6 @@ pub(in crate::shell) struct TasksUi {
     /// Ask the lead to plan: the box, and the company it was filled in for.
     pub plan: Entity<TextInput>,
     pub plan_for: Option<PathBuf>,
-    /// The side panel is drawn this frame: the board and list make room for it.
-    pub panel_shown: std::cell::Cell<bool>,
-    /// The card or row a single click just picked: a double-click opens it, wherever its
-    /// second click lands once the board made room for the panel.
-    pub clicked: Option<String>,
 }
 
 impl TasksUi {
@@ -550,8 +542,6 @@ impl TasksUi {
             new_bot: None,
             plan,
             plan_for: None,
-            panel_shown: std::cell::Cell::new(false),
-            clicked: None,
         }
     }
 }
@@ -759,8 +749,6 @@ impl Shell {
             "escape" if self.tk.menu.is_some() => self.tk.menu = None,
             "escape" if self.tk.item_menu.is_some() => self.tk.item_menu = None,
             "escape" if !self.tk.sel.picked.is_empty() => self.tk.sel.clear(),
-            // Closes the side panel.
-            "escape" if self.tk.sel.focus.is_some() => self.tk.sel.focus = None,
             _ => return,
         }
         cx.stop_propagation();
@@ -778,18 +766,11 @@ impl Shell {
     /// Does `bulk` to the picked tasks off the UI thread, then reloads. Archive refuses while a
     /// session runs in one of them.
     fn tasks_bulk(&mut self, bulk: Bulk, cx: &mut Context<Self>) {
-        let uids = self.tk.sel.picked.clone();
-        self.tasks_apply(uids, bulk, true, cx);
-    }
-
-    /// Does `bulk` to the tasks `uids` (the picked ones, or the side panel's one); `clear` lets
-    /// the picks go once it worked.
-    fn tasks_apply(&mut self, uids: Vec<String>, bulk: Bulk, clear: bool, cx: &mut Context<Self>) {
         self.tk.menu = None;
         let Some(company) = self.current_company() else { return };
         let now = loomfox_core::time::now_secs();
         let all = items(company, now);
-        let picked: Vec<&Item> = all.iter().filter(|item| uids.contains(&item.uid())).collect();
+        let picked: Vec<&Item> = all.iter().filter(|item| self.tk.sel.picked.contains(&item.uid())).collect();
         if picked.is_empty() || self.tk.busy {
             return;
         }
@@ -814,9 +795,7 @@ impl Shell {
             let _ = this.update(cx, |this, cx| {
                 this.tk.busy = false;
                 if failed.is_empty() {
-                    if clear {
-                        this.tk.sel.clear();
-                    }
+                    this.tk.sel.clear();
                 } else {
                     this.tk.error = Some(failed.join(" · "));
                 }
@@ -892,11 +871,6 @@ impl Shell {
         let totals = counts(&all, now);
         let empty = all.iter().all(|item| item.hidden());
         let shown: Vec<&Item> = all.iter().filter(|item| admits(&options, item, &query)).collect();
-        // The task picked beside the board, drawn before it so the board knows to make room.
-        let panel = if empty { None } else { self.tasks_panel_uid(company, now, cx) }
-            .and_then(|uid| shown.iter().find(|item| item.uid() == uid).copied())
-            .map(|item| self.tasks_panel(company, item, now, theme, cx));
-        self.tk.panel_shown.set(panel.is_some());
         let body = if empty {
             self.tasks_empty(company, theme, cx)
         } else if options.layout == TasksLayout::List {
@@ -910,53 +884,23 @@ impl Shell {
             .id("tasks-page")
             .track_focus(&self.tk.focus)
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| this.tasks_key(event, window, cx)))
-            .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+            .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, window, cx| {
                 // A click on the page (not in a box) gives its keys back.
                 if !this.tasks_typing(window, cx) {
                     window.focus(&this.tk.focus, cx);
                 }
-                // A double-click opens the task its first click picked: the panel opened between
-                // the two clicks, so the second may land on another card, a gap or the panel.
-                let first = this.tk.clicked.take();
-                if event.click_count >= 2
-                    && let Some((project, key)) = first.as_deref().and_then(|uid| uid.split_once('/'))
-                {
-                    let (project, key) = (project.to_string(), key.to_string());
-                    this.open_task_page(&project, &key, window, cx);
-                }
             }))
             .flex_1()
             .min_h_0()
-            .min_w_0()
             .flex()
-            // The panel runs the page's full height, beside the header, the filters and the board.
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    // Nothing here draws under the panel.
-                    .overflow_hidden()
-                    .flex()
-                    .flex_col()
-                    .child(self.tasks_top(company, &totals, &options, empty, theme, cx))
-                    .child(self.tasks_filters(company, &all, &totals, &options, empty, theme, cx))
-                    .when_some(self.tk.error.clone(), |this, error| {
-                        this.child(div().px(px(PAGE_X)).pb_2().text_sm().text_color(theme.destructive).child(error))
-                    })
-                    .child(div().flex_1().min_h_0().flex().flex_col().border_t_1().border_color(theme.border).child(body)),
-            )
-            .children(panel)
+            .flex_col()
+            .child(self.tasks_top(company, &totals, &options, empty, theme, cx))
+            .child(self.tasks_filters(company, &all, &totals, &options, empty, theme, cx))
+            .when_some(self.tk.error.clone(), |this, error| {
+                this.child(div().px(px(PAGE_X)).pb_2().text_sm().text_color(theme.destructive).child(error))
+            })
+            .child(div().flex_1().min_h_0().flex().flex_col().border_t_1().border_color(theme.border).child(body))
             .into_any_element()
-    }
-
-    /// The task the side panel shows: the one picked by a click or J/K, while it is shown and at
-    /// most one task is picked for the bulk bar.
-    fn tasks_panel_uid(&self, company: &CompanyView, now: u64, cx: &gpui::App) -> Option<String> {
-        let focus = self.tk.sel.focus.clone()?;
-        let order = self.tasks_order(company, now, cx);
-        let picked = self.tk.sel.picked.iter().filter(|uid| order.contains(uid)).count();
-        (picked <= 1 && order.contains(&focus)).then_some(focus)
     }
 
     /// "Tasks", the counts, search, Board / List and + Task.
@@ -1072,9 +1016,6 @@ impl Shell {
             .flex()
             .items_center()
             .gap_3()
-            // A narrow page (beside the side panel) wraps the search and buttons under the title.
-            .flex_wrap()
-            .gap_y(px(8.0))
             .px(px(PAGE_X))
             .pt(px(14.0))
             .pb(px(10.0))
@@ -1234,8 +1175,6 @@ impl Shell {
             .flex()
             .items_center()
             .gap(px(6.0))
-            .flex_wrap()
-            .gap_y(px(8.0))
             .px(px(PAGE_X))
             .pb(px(12.0))
             .when(empty, |this| this.opacity(0.45))
@@ -1438,6 +1377,7 @@ impl Shell {
                         .children(pr),
                 )
         };
+        let (project, task_key, uid_click) = (item.project.to_string(), item.task.key.clone(), item.uid());
         probed(
             format!("tasks-card-{}", item.label()),
             div()
@@ -1449,46 +1389,19 @@ impl Shell {
                 .rounded(px(10.0))
                 .border_1()
                 .border_color(if focused { brand::fox_orange().opacity(0.8) } else if item.needs_you { brand::fox_orange().opacity(0.45) } else { hex(0x2a2a2d) })
-                .bg(if focused { hex(0x1f1610) } else if item.needs_you { hex(0x1d1610) } else { hex(0x141416) })
+                .bg(if item.needs_you { hex(0x1d1610) } else { hex(0x141416) })
                 .when(item.hidden(), |this| this.opacity(0.55))
                 .cursor_pointer()
                 .hover(|this| this.border_color(hex(0x3a3a3d)))
                 .child(body)
                 .on_mouse_down(gpui::MouseButton::Right, self.tasks_right_click(uid.clone(), cx))
-                .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| this.tasks_click(&uid, event, window, cx))),
+                .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| this.tasks_click(&uid_click, &project, &task_key, event, window, cx))),
         )
-    }
-
-    /// A click on a card or row: picks it for the side panel (again: lets it go), ⇧ picks a
-    /// range, ⌘ adds it to the picks, a double-click opens the task.
-    fn tasks_click(&mut self, uid: &str, event: &gpui::ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let mods = event.modifiers();
-        // The page's mouse-down opened it already (see `tasks_page`).
-        if event.click_count() >= 2 {
-            let _ = window;
-            return;
-        }
-        if mods.shift {
-            let now = loomfox_core::time::now_secs();
-            let Some(order) = self.current_company().map(|company| self.tasks_order(company, now, cx)) else { return };
-            self.tk.sel.extend(&order, uid);
-        } else if mods.platform || mods.control {
-            self.tk.sel.toggle(uid);
-        } else if self.tk.sel.focus.as_deref() == Some(uid) {
-            self.tk.sel.focus = None;
-        } else {
-            self.tk.sel.focus = Some(uid.to_string());
-        }
-        self.tk.menu = None;
-        self.tk.clicked = Some(uid.to_string());
-        cx.notify();
     }
 
     /// The board: a column per group (status, project or goal), Done narrow and folded.
     fn tasks_board(&self, company: &CompanyView, shown: &[&Item], options: &TasksOptions, now: u64, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let place = company.path.display().to_string();
-        // Beside the side panel the columns may get narrower, so the board still fits.
-        let (column_min, done_w, done_open_w) = if self.tk.panel_shown.get() { (BOARD_COL_NARROW, 120.0, 200.0) } else { (BOARD_COL_MIN, 170.0, 260.0) };
         let mut columns: Vec<AnyElement> = Vec::new();
         for group in groups(company, shown, options.group, false) {
             let done = group.status == Some(TaskStatus::Done);
@@ -1523,8 +1436,8 @@ impl Shell {
             };
             columns.push(
                 div()
-                    .when(done, |this| this.w(px(if self.tk.done_open { done_open_w } else { done_w })).flex_none())
-                    .when(!done, |this| this.flex_1().min_w(px(column_min)))
+                    .when(done, |this| this.w(px(if self.tk.done_open { 260.0 } else { 170.0 })).flex_none())
+                    .when(!done, |this| this.flex_1().min_w(px(240.0)))
                     .flex()
                     .flex_col()
                     .child(head)
@@ -1614,10 +1527,6 @@ pub(in crate::shell) fn default_bot(company: &CompanyView) -> Option<&FoxView> {
     hired().find(|fox| Some(&fox.id) != lead.as_ref()).or_else(|| hired().next())
 }
 
-/// The narrowest a board column gets, and beside the side panel.
-const BOARD_COL_MIN: f32 = 240.0;
-const BOARD_COL_NARROW: f32 = 120.0;
-
 /// The list's columns, past the box and the title.
 const ID_W: f32 = 64.0;
 const WHO_W: f32 = 230.0;
@@ -1633,8 +1542,6 @@ impl Shell {
     fn tasks_list(&self, company: &CompanyView, shown: &[&Item], options: &TasksOptions, now: u64, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let place = company.path.display().to_string();
         let order = std::rc::Rc::new(self.tasks_order(company, now, cx));
-        // Beside the side panel, which shows them, Project, Goal, Labels and Cost step aside.
-        let narrow = self.tk.panel_shown.get();
         let cell = |w: f32| div().w(px(w)).flex_none().min_w_0();
         let head = div()
             .flex()
@@ -1651,13 +1558,11 @@ impl Shell {
             .child(cell(ID_W).child(t!("tasks.col_id")))
             .child(div().flex_1().min_w_0().child(t!("tasks.col_title")))
             .child(cell(WHO_W).child(t!("tasks.col_assignee")))
-            .when(!narrow, |this| {
-                this.child(cell(PROJECT_W).child(t!("appr.project")))
-                    .child(cell(GOAL_W).child(t!("tasks.goal")))
-                    .child(cell(LABELS_W).child(t!("tasks.col_labels")))
-            })
+            .child(cell(PROJECT_W).child(t!("appr.project")))
+            .child(cell(GOAL_W).child(t!("tasks.goal")))
+            .child(cell(LABELS_W).child(t!("tasks.col_labels")))
             .child(cell(UPDATED_W).child(t!("tasks.col_updated")))
-            .when(!narrow, |this| this.child(cell(COST_W).flex().justify_end().child(t!("tasks.col_cost"))))
+            .child(cell(COST_W).flex().justify_end().child(t!("tasks.col_cost")))
             // Over the rows' ⋯.
             .child(div().w(px(22.0)).flex_none());
         let mut body = div().w_full().flex().flex_col().child(head);
@@ -1758,13 +1663,11 @@ impl Shell {
             .into_any_element()
     }
 
-    /// A list row; a click shows it in the side panel (a double-click opens it), ⇧-click picks a
-    /// range, the box picks the row.
+    /// A list row; a click opens the task, ⇧-click picks a range, ⌘-click or the box picks the row.
     fn tasks_row(&self, company: &CompanyView, item: &Item, now: u64, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let uid = item.uid();
         let picked = self.tk.sel.picked.contains(&uid);
         let focused = self.tk.sel.focus.as_deref() == Some(uid.as_str());
-        let narrow = self.tk.panel_shown.get();
         let cell = |w: f32| div().w(px(w)).flex_none().min_w_0().truncate();
         let tick = {
             let uid = uid.clone();
@@ -1830,6 +1733,7 @@ impl Shell {
         // A bot's messages to you about the task, unread: they count here, not on its DM.
         let unread = crate::shell::templates::companies::unread_badge(crate::shell::organisms::task_mail::unread(company, item.task), format!("tasks-unread-{}", item.label()), cx);
         let cost = company.home.spend_by_task.get(&(item.project.to_string(), item.task.key.clone())).copied().flatten();
+        let (project, task_key, again) = (item.project.to_string(), item.task.key.clone(), uid.clone());
         let group = SharedString::from(format!("tasks-row-group-{uid}"));
         let more = self.tasks_item_menu(&format!("row-{uid}"), item, group.clone(), theme, cx);
         probed(
@@ -1858,15 +1762,13 @@ impl Shell {
                 .child(cell(ID_W).child(crate::shell::atoms::task_key::task_key(item.label(), px(12.0)).text_color(theme.muted_foreground)))
                 .child(div().flex_1().min_w_0().overflow_hidden().flex().items_center().gap(px(8.0)).child(div().flex_shrink(1.0).min_w_0().overflow_hidden().truncate().child(item.task.title.clone())).children(tag).children(unread))
                 .child(who)
-                .when(!narrow, |this| {
-                    this.child(div().w(px(PROJECT_W)).flex_none().min_w_0().child(chip(theme).child(icon(FOLDER).size(px(11.0)).text_color(theme.muted_foreground)).child(item.project_name.to_string())))
-                        .child(cell(GOAL_W).text_size(px(13.0)).text_color(theme.muted_foreground).child(goal))
-                        .child(div().w(px(LABELS_W)).flex_none().min_w_0().flex().gap_1().children(
-                            item.task.labels.first().map(|label| chip(theme).border_1().border_color(hex(0x303032)).bg(gpui::transparent_black()).child(label.clone())),
-                        ))
-                })
+                .child(div().w(px(PROJECT_W)).flex_none().min_w_0().child(chip(theme).child(icon(FOLDER).size(px(11.0)).text_color(theme.muted_foreground)).child(item.project_name.to_string())))
+                .child(cell(GOAL_W).text_size(px(13.0)).text_color(theme.muted_foreground).child(goal))
+                .child(div().w(px(LABELS_W)).flex_none().min_w_0().flex().gap_1().children(
+                    item.task.labels.first().map(|label| chip(theme).border_1().border_color(hex(0x303032)).bg(gpui::transparent_black()).child(label.clone())),
+                ))
                 .child(cell(UPDATED_W).font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).text_size(px(11.5)).text_color(theme.muted_foreground).child(if item.updated == 0 { "–".to_string() } else { short_ago(item.updated, now) }))
-                .when(!narrow, |this| this.child(
+                .child(
                     div()
                         .w(px(COST_W))
                         .flex_none()
@@ -1876,11 +1778,29 @@ impl Shell {
                         .text_size(px(12.5))
                         .text_color(if cost.is_some() { theme.foreground } else { theme.muted_foreground })
                         .child(cost.map_or("–".to_string(), crate::shell::pages::bots::money)),
-                ))
+                )
                 .child(more)
                 .on_mouse_down(gpui::MouseButton::Right, self.tasks_right_click(uid.clone(), cx))
-                .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| this.tasks_click(&uid, event, window, cx))),
+                .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| this.tasks_click(&again, &project, &task_key, event, window, cx))),
         )
+    }
+
+    /// A click on a card or row: ⇧ picks the range to it, ⌘ (Ctrl) picks or unpicks it, and a
+    /// plain click opens the task's page.
+    fn tasks_click(&mut self, uid: &str, project: &str, key: &str, event: &gpui::ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let modifiers = event.modifiers();
+        if modifiers.shift {
+            let now = loomfox_core::time::now_secs();
+            let Some(company) = self.current_company() else { return };
+            let order = self.tasks_order(company, now, cx);
+            self.tk.sel.extend(&order, uid);
+            cx.notify();
+        } else if modifiers.secondary(cx) {
+            self.tk.sel.toggle(uid);
+            cx.notify();
+        } else {
+            self.open_task_page(project, key, window, cx);
+        }
     }
 
     /// "2 selected  OPN-6, FRG-4  Reassign A  Status S  Archive E  Delete ⌫  Clear Esc".
@@ -2369,30 +2289,6 @@ impl Shell {
     }
 }
 
-/// Where the task panel sits: beside the Tasks board, or beside a DM or channel (where a task
-/// you touch opens at the right instead of leaving the chat).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::shell) enum PanelPlace {
-    Tasks,
-    Chat,
-}
-
-impl PanelPlace {
-    fn prefix(self) -> &'static str {
-        match self {
-            PanelPlace::Tasks => "tasks-panel",
-            PanelPlace::Chat => "chat-task",
-        }
-    }
-
-    fn menu_open(self, shell: &Shell) -> bool {
-        match self {
-            PanelPlace::Tasks => shell.tk.menu == Some(Menu::PanelStatus),
-            PanelPlace::Chat => shell.ch.task_menu,
-        }
-    }
-}
-
 /// The task panel's width beside a chat: the workflow draft's there.
 const CHAT_PANEL_W: f32 = 400.0;
 
@@ -2521,9 +2417,6 @@ pub(in crate::shell) fn bot_picker(
     menu
 }
 
-/// How many of a task's latest events the side panel lists; Open task shows them all.
-const PANEL_EVENTS: usize = 4;
-
 /// A task status's shape, as the list's groups draw it.
 pub(in crate::shell) fn status_glyph(status: TaskStatus) -> Glyph {
     match status {
@@ -2532,279 +2425,6 @@ pub(in crate::shell) fn status_glyph(status: TaskStatus) -> Glyph {
         TaskStatus::Review => Glyph::Review,
         TaskStatus::Done => Glyph::Done,
         TaskStatus::Discarded => Glyph::Stopped,
-    }
-}
-
-impl Shell {
-    /// The picked task beside the board, like the Workflows panel: its title, where it stands
-    /// and who has it, Open task and Status, then what it is for and what it links to (its
-    /// sessions, sub-tasks, pull request, what it waits on) and its latest activity. Only what
-    /// it has: an empty part is left out.
-    fn tasks_panel(&self, company: &CompanyView, item: &Item, now: u64, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        self.task_preview(PanelPlace::Tasks, company, item, now, theme, cx)
-    }
-
-    /// The task panel, beside the Tasks board or beside a chat (see [`PanelPlace`]).
-    pub(in crate::shell) fn task_preview(&self, place: PanelPlace, company: &CompanyView, item: &Item, now: u64, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let p = place.prefix();
-        let sel = |part: &str| format!("{p}-{part}");
-        let task = item.task;
-        let uid = item.uid();
-        let heading = |words: String| div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(hex(0xf6f5f4)).child(words);
-        let muted = |words: String| div().text_size(px(13.0)).text_color(theme.muted_foreground).child(words);
-        let (project, key) = (item.project.to_string(), task.key.clone());
-
-        // In a row (as `probed` lays it out) the title only wraps when it may shrink to the panel.
-        let title = {
-            let (project, key) = (project.clone(), key.clone());
-            probed(
-                sel("title"),
-                div()
-                    .id(sel("title"))
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(18.0))
-                    .line_height(px(24.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(brand::cream())
-                    .cursor_pointer()
-                    .hover(|this| this.text_color(brand::apricot()))
-                    .child(task.title.clone())
-                    .on_click(cx.listener(move |this, _, window, cx| this.open_task_page(&project, &key, window, cx))),
-            )
-        };
-        let id_line = div()
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .min_w_0()
-            .text_size(px(13.0))
-            .text_color(theme.muted_foreground)
-            .child(crate::shell::atoms::task_key::task_key(item.label(), px(13.0)))
-            .child("·")
-            .child(div().min_w_0().truncate().child(item.project_name.to_string()));
-        let head = div().flex().flex_col().gap(px(4.0)).child(title).child(id_line);
-
-        // Its status and who has it, then the line every card shows: what it does right now.
-        let who_name = match item.fox() {
-            Some(id) if id != GOD => company.fox_name(id),
-            _ => t!("common.you").into_owned(),
-        };
-        let status = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_x(px(10.0))
-            .gap_y(px(6.0))
-            .text_size(px(13.0))
-            .child(probed(sel("status"), crate::shell::molecules::task_state::glyph_word(status_glyph(task.status), status_title(task.status), sel("status"), theme, cx)))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .children(self.tasks_face(format!("{p}-face-{uid}"), company, item.fox(), 18.0, theme, cx))
-                    .child(who_name),
-            );
-        let line = state_line(&item.state, Self::tasks_line_words(company, item, now), sel("line"), now, theme, cx);
-        let standing = div().flex().flex_col().gap(px(8.0)).child(status).child(div().text_size(px(13.0)).child(line));
-
-        let open_it = {
-            let (project, key) = (project.clone(), key.clone());
-            probed(
-                sel("open"),
-                Button::new(sel("open"), t!("tasks.open_task").to_string())
-                    .size(ButtonSize::Sm)
-                    .rounded_full()
-                    .on_click(cx.listener(move |this, _, window, cx| this.open_task_page(&project, &key, window, cx))),
-            )
-        };
-        let status_menu = [TaskStatus::Todo, TaskStatus::Doing, TaskStatus::Review, TaskStatus::Done].into_iter().filter(|status| *status != task.status).fold(
-            DropdownMenu::new(sel("status-menu"), place.menu_open(self))
-                .side(Side::Bottom)
-                .align(Align::Start)
-                .width(px(160.0))
-                .trigger(probed(
-                    sel("move"),
-                    Button::new(sel("move"), t!("tasks.status").to_string())
-                        .variant(ButtonVariant::Outline)
-                        .size(ButtonSize::Sm)
-                        .rounded_full()
-                        .trailing(icon(CHEVRON_DOWN).size(px(12.0)).text_color(theme.muted_foreground)),
-                ))
-                .on_open_change(cx.listener(move |this, open: &bool, _, cx| {
-                    match place {
-                        PanelPlace::Tasks => this.tk.menu = open.then_some(Menu::PanelStatus),
-                        PanelPlace::Chat => this.ch.task_menu = *open,
-                    }
-                    cx.notify();
-                })),
-            |menu, status| {
-                let uid = uid.clone();
-                menu.item(MenuItem::new(status_title(status)).on_select(cx.listener(move |this, _, _, cx| {
-                    this.ch.task_menu = false;
-                    this.tasks_apply(vec![uid.clone()], Bulk::Status(status), false, cx);
-                })))
-            },
-        );
-        let actions = div().flex().flex_wrap().gap(px(8.0)).child(open_it).child(status_menu);
-
-        let rule = || div().h(px(1.0)).flex_none().bg(hex(0x303032)).into_any_element();
-        // Head, standing, actions and the rule under them: the four parts every panel has.
-        let mut body: Vec<AnyElement> = vec![head.into_any_element(), standing.into_any_element(), actions.into_any_element(), rule()];
-
-        // What it is for.
-        let about = task.body.trim();
-        if !about.is_empty() {
-            body.push(probed(sel("about"), div().text_size(px(13.0)).line_height(px(19.0)).text_color(theme.foreground).line_clamp(8).child(about.to_string())));
-        }
-
-        // What it links to: goal, labels, pull request, what it waits on, what it cost.
-        let mut facts: Vec<(String, AnyElement)> = Vec::new();
-        if let Some(goal) = task.goal.and_then(|n| company.home.goals.iter().find(|goal| goal.n == n)) {
-            facts.push((t!("tasks.goal").into_owned(), div().min_w_0().truncate().child(goal.title.clone()).into_any_element()));
-        }
-        if let Some((words, color)) = self.tasks_pr(item, theme) {
-            facts.push((
-                t!("tasks.panel_pr").into_owned(),
-                div().flex().items_center().gap(px(5.0)).text_color(color).child(icon(GIT_PULL_REQUEST).size(px(12.0)).text_color(color)).child(words).into_any_element(),
-            ));
-        }
-        if !item.open_deps.is_empty() {
-            facts.push((t!("tasks.panel_waits").into_owned(), div().text_color(brand::fox_orange()).child(item.open_deps.join(", ")).into_any_element()));
-        }
-        if !task.labels.is_empty() {
-            facts.push((t!("tasks.col_labels").into_owned(), div().min_w_0().truncate().child(task.labels.join(", ")).into_any_element()));
-        }
-        if let Some(cost) = company.home.spend_by_task.get(&(item.project.to_string(), task.key.clone())).copied().flatten().filter(|cost| *cost > 0.0) {
-            facts.push((t!("tasks.col_cost").into_owned(), div().font_features(crate::tokens::fonts::numeric()).child(crate::shell::pages::bots::money(cost)).into_any_element()));
-        }
-        if !facts.is_empty() {
-            body.push(probed(
-                sel("facts"),
-                div().flex().flex_col().gap(px(8.0)).children(facts.into_iter().map(|(name, value)| {
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(12.0))
-                        .text_size(px(13.0))
-                        .child(div().w(px(84.0)).flex_none().text_color(theme.muted_foreground).child(name))
-                        .child(div().flex_1().min_w_0().child(value))
-                })),
-            ));
-        }
-
-        // Its session terminals, each with where it stands.
-        let sessions: Vec<&crate::data::SessionView> =
-            company.home.sessions.iter().filter(|open| open.session.project == item.project && open.session.task.as_deref() == Some(task.key.as_str())).collect();
-        if !sessions.is_empty() {
-            let rows = sessions.iter().enumerate().map(|(ix, open)| {
-                let fox = open.session.fox.as_deref().filter(|fox| *fox != GOD);
-                let profile = fox.and_then(|fox| company.profile(fox));
-                let name = match fox {
-                    Some(fox) => profile.map(|profile| profile.name.clone()).unwrap_or_else(|| fox.to_string()),
-                    None => t!("common.you").into_owned(),
-                };
-                let face = match profile {
-                    Some(profile) => crate::shell::molecules::foxes::fox_avatar(&profile.name, profile.portrait.as_ref(), 18.0),
-                    None => you_avatar(18.0, theme),
-                };
-                let agent = self.agent_label(&open.session.agent);
-                let glyph = Glyph::of(&open.state);
-                probed(
-                    format!("{p}-session-{ix}"),
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(7.0))
-                        .min_w_0()
-                        .text_size(px(13.0))
-                        .child(face)
-                        .child(div().flex_none().font_weight(FontWeight::MEDIUM).child(name))
-                        .child(crate::shell::atoms::logos::agent_glyph(&open.session.agent, &agent, 14.0))
-                        .child(div().min_w_0().truncate().text_color(theme.muted_foreground).child(agent))
-                        .child(div().flex_1())
-                        .child(div().text_size(px(12.5)).child(crate::shell::molecules::task_state::glyph_word(glyph, glyph.word(), format!("{p}-session-{ix}"), theme, cx))),
-                )
-            });
-            body.push(div().flex().flex_col().gap(px(10.0)).child(heading(t!("tasks.panel_sessions").into_owned())).children(rows).into_any_element());
-        }
-
-        // Its sub-tasks, each with its status.
-        if let Some(id) = task.id.as_deref() {
-            let children: Vec<&TaskRow> = company.task_rows().filter_map(|row| row.task.as_ref()).filter(|child| child.parent.as_deref() == Some(id) && !child.archived).collect();
-            if !children.is_empty() {
-                let done = children.iter().filter(|child| child.status == TaskStatus::Done).count();
-                let rows = children.iter().enumerate().map(|(ix, child)| {
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .min_w_0()
-                        .text_size(px(13.0))
-                        .child(crate::shell::glyph_mark(status_glyph(child.status), 12.0, format!("{p}-sub-{ix}"), theme, cx))
-                        .child(crate::shell::atoms::task_key::task_key(child.id.clone().unwrap_or_else(|| format!("#{}", child.key)), px(12.0)).text_color(theme.muted_foreground))
-                        .child(div().flex_1().min_w_0().truncate().child(child.title.clone()))
-                });
-                body.push(probed(
-                    sel("subtasks"),
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.0))
-                        .child(div().flex().items_center().gap(px(8.0)).child(heading(t!("tasks.panel_subtasks").into_owned())).child(muted(format!("{done}/{}", children.len())).font_features(crate::tokens::fonts::numeric())))
-                        .children(rows),
-                ));
-            }
-        }
-
-        // The latest of what happened to it.
-        let tag = task.id.clone().or_else(|| task.n.map(|n| n.to_string()));
-        let events: Vec<&loomfox_core::activity::Event> = company.home.feed.iter().filter(|event| tag.is_some() && event.task == tag).take(PANEL_EVENTS).collect();
-        if !events.is_empty() {
-            let name_of = |id: &str| if id == GOD || id == "you" { t!("common.you").into_owned() } else { company.fox_name(id) };
-            let rows = events.iter().map(|event| {
-                let (pre, id, post) = crate::shell::organisms::home_work::event_words(event, &name_of);
-                let words = format!("{pre}{}{post}", id.unwrap_or_default());
-                let when = loomfox_core::time::parse_rfc3339(&event.ts).map(|then| loomfox_core::time::ago(then, now)).unwrap_or_default();
-                div()
-                    .flex()
-                    .items_baseline()
-                    .gap(px(10.0))
-                    .text_size(px(13.0))
-                    .child(div().flex_1().min_w_0().child(words))
-                    .child(div().flex_none().text_xs().font_features(crate::tokens::fonts::numeric()).text_color(theme.muted_foreground).child(when))
-            });
-            // Under the parts above it, a rule; right under the actions' rule, none.
-            if body.len() > 4 {
-                body.push(rule());
-            }
-            body.push(probed(sel("activity"), div().flex().flex_col().gap(px(8.0)).child(heading(t!("tasks.panel_activity").into_owned())).children(rows)));
-        }
-
-        let scroll = div()
-            .flex_1()
-            .min_h_0()
-            .p(px(PANEL_PAD))
-            .flex()
-            .flex_col()
-            .gap(px(CARD_GAP))
-            .children(body);
-        match place {
-            PanelPlace::Tasks => probed(p, scroll.id(p).overflow_y_scroll().flex_none().w(px(PANEL_W)).h_full().border_l_1().border_color(hex(0x303032))),
-            // Beside a chat, framed as the workflow draft is there: a bar with Close, the panel colour.
-            PanelPlace::Chat => chat_panel(
-                p,
-                t!("tasks.preview").to_string(),
-                cx.listener(|this, _, _, cx| {
-                    this.ch.task_preview = None;
-                    this.ch.task_menu = false;
-                    cx.notify();
-                }),
-                scroll.id(sel("scroll")).overflow_y_scroll().into_any_element(),
-                theme,
-            ),
-        }
     }
 }
 
@@ -3128,192 +2748,5 @@ mod tests {
         assert_eq!(plan_answers(&company, &general, "@Reed plan our first week").as_deref(), Some("Reed answers"));
         let with = CompanyView { channels: vec![Channel { name: "contribution".into(), ..Channel::default() }, Channel { name: "general".into(), ..Channel::default() }], ..CompanyView::default() };
         assert_eq!(plan_channel(&with).map(|channel| channel.name.as_str()), Some("general"));
-    }
-
-    mod panel {
-        use super::super::*;
-        use crate::shell::templates::companies::Page;
-        use gpui::{Modifiers, TestAppContext, VisualTestContext};
-        use loomfox_core::task::{self, NewTask};
-
-        const TITLE: &str = "Write the PR-readiness checklist for the forge release, long enough to wrap";
-
-        /// A company with Nadia and Theo, a folder project and three tasks: Nadia's OPN-1 (with
-        /// a description), Theo's OPN-2 and OPN-3, a sub-task of OPN-1.
-        fn root() -> (tempfile::TempDir, std::path::PathBuf) {
-            let dir = tempfile::tempdir().unwrap();
-            let root = dir.path().join("loomfox");
-            let company = root.join("globes/demo/companies/opn");
-            let folder = company.join("projects/forge");
-            std::fs::create_dir_all(&folder).unwrap();
-            std::fs::write(root.join("globes/demo/globe.toml"), "name = \"demo\"\n").unwrap();
-            std::fs::write(company.join("company.toml"), "name = \"Opensource\"\nprefix = \"OPN\"\n").unwrap();
-            for (id, name) in [("nadia", "Nadia"), ("theo", "Theo")] {
-                std::fs::create_dir_all(company.join(format!("foxes/{id}/memories"))).unwrap();
-                std::fs::write(company.join(format!("foxes/{id}/fox.toml")), format!("name = \"{name}\"\nrole = \"\"\nreports_to = \"GOD\"\nmodel = \"\"\n")).unwrap();
-            }
-            std::fs::write(folder.join("project.toml"), "name = \"forge\"\nkind = \"folder\"\n").unwrap();
-            let project = loomfox_core::Project::open(folder);
-            let by = Some(GOD.to_string());
-            task::create(&project, &NewTask { title: TITLE.into(), body: "What a PR needs before review.".into(), fox: Some("nadia".into()), by: by.clone(), ..NewTask::default() }).unwrap();
-            task::create(&project, &NewTask { title: "Tidy the docs".into(), fox: Some("theo".into()), by: by.clone(), ..NewTask::default() }).unwrap();
-            task::create(&project, &NewTask { title: "List the checks".into(), fox: Some("theo".into()), parent: Some("OPN-1".into()), by, ..NewTask::default() }).unwrap();
-            (dir, root)
-        }
-
-        fn open(cx: &mut TestAppContext, root: std::path::PathBuf) -> (gpui::Entity<Shell>, &mut VisualTestContext) {
-            cx.update(crate::tokens::theme::init);
-            let (shell, cx) = cx.add_window_view(move |window, cx| Shell::new(Some(root), "Menlo".into(), window, cx));
-            shell.update_in(cx, |shell, window, cx| {
-                shell.set_mode(crate::shell::COMPANIES_MODE, window, cx);
-                shell.go(Page::Tasks, cx);
-            });
-            cx.run_until_parked();
-            (shell, cx)
-        }
-
-        fn click(cx: &mut VisualTestContext, name: &'static str, modifiers: Modifiers) {
-            let bounds = cx.debug_bounds(name).unwrap_or_else(|| panic!("{name} is drawn"));
-            cx.simulate_click(bounds.center(), modifiers);
-            cx.run_until_parked();
-        }
-
-        fn shown(cx: &mut VisualTestContext, name: &'static str) -> bool {
-            cx.run_until_parked();
-            cx.debug_bounds(name).is_some()
-        }
-
-        /// The page shown, and the task the task page shows (its key).
-        fn page(shell: &gpui::Entity<Shell>, cx: &mut VisualTestContext) -> (Page, Option<String>) {
-            shell.read_with(cx, |shell, _| (shell.co.page.clone(), shell.tp.target.as_ref().map(|(_, key)| key.clone())))
-        }
-
-        /// No panel until a card is clicked; then it shows that task, its title wrapped inside
-        /// the panel, with Open task, Status and its sub-task. A second click closes it.
-        #[gpui::test]
-        fn a_click_shows_the_task_beside_the_board_and_again_closes_it(cx: &mut TestAppContext) {
-            let (_dir, root) = root();
-            let (shell, cx) = open(cx, root);
-            assert!(!shown(cx, "tasks-panel"), "nothing picked, no panel");
-            click(cx, "tasks-card-OPN-1", Modifiers::default());
-            assert_eq!(page(&shell, cx).0, Page::Tasks, "one click doesn't open the task");
-            let panel = cx.debug_bounds("tasks-panel").expect("the panel beside the board");
-            let title = cx.debug_bounds("tasks-panel-title").expect("its title");
-            assert!(title.right() <= panel.right() && title.left() >= panel.left(), "the title wraps inside the panel: {title:?} in {panel:?}");
-            assert!(title.size.height > gpui::px(30.0), "a long title takes more than one line");
-            for part in ["tasks-panel-open", "tasks-panel-move", "tasks-panel-about", "tasks-panel-subtasks"] {
-                assert!(cx.debug_bounds(part).is_some(), "{part} shown");
-            }
-            assert!(cx.debug_bounds("tasks-panel-session-0").is_none(), "no sessions, no Sessions");
-            click(cx, "tasks-card-OPN-1", Modifiers::default());
-            assert!(!shown(cx, "tasks-panel"), "clicking the picked card again closes it");
-        }
-
-        /// Open task, Enter and a double-click each open the task's page; Esc closes the panel.
-        #[gpui::test]
-        fn open_task_enter_and_double_click_open_the_page_and_esc_closes(cx: &mut TestAppContext) {
-            let (_dir, root) = root();
-            let (shell, cx) = open(cx, root);
-            click(cx, "tasks-card-OPN-2", Modifiers::default());
-            cx.simulate_keystrokes("escape");
-            assert!(!shown(cx, "tasks-panel"), "Esc closes it");
-
-            click(cx, "tasks-card-OPN-2", Modifiers::default());
-            cx.simulate_keystrokes("enter");
-            cx.run_until_parked();
-            assert_eq!(page(&shell, cx), (Page::Task, Some("2".into())), "Enter opens it");
-
-            shell.update_in(cx, |shell, _, cx| shell.go(Page::Tasks, cx));
-            cx.run_until_parked();
-            shell.update_in(cx, |shell, _, cx| {
-                shell.tk.sel.focus = None;
-                cx.notify();
-            });
-            // A double-click: the second click lands where the first did, though the board made room.
-            let at = cx.debug_bounds("tasks-card-OPN-1").expect("the card").center();
-            for count in [1, 2] {
-                cx.simulate_event(gpui::MouseDownEvent { position: at, button: gpui::MouseButton::Left, modifiers: Modifiers::none(), click_count: count, first_mouse: false });
-                cx.simulate_event(gpui::MouseUpEvent { position: at, button: gpui::MouseButton::Left, modifiers: Modifiers::none(), click_count: count });
-                cx.run_until_parked();
-            }
-            assert_eq!(page(&shell, cx), (Page::Task, Some("1".into())), "the double-click opens OPN-1");
-
-            shell.update_in(cx, |shell, _, cx| shell.go(Page::Tasks, cx));
-            click(cx, "tasks-card-OPN-2", Modifiers::default());
-            click(cx, "tasks-panel-open", Modifiers::default());
-            assert_eq!(page(&shell, cx), (Page::Task, Some("2".into())), "Open task opens it");
-        }
-
-        /// J/K move the pick and the panel follows; with two tasks picked the panel steps aside
-        /// for the bulk bar.
-        #[gpui::test]
-        fn keys_move_the_panel_and_two_picks_hide_it(cx: &mut TestAppContext) {
-            let (_dir, root) = root();
-            let (shell, cx) = open(cx, root);
-            click(cx, "tasks-card-OPN-1", Modifiers::default());
-            let first = shell.read_with(cx, |shell, _| shell.tk.sel.focus.clone());
-            // OPN-1 may sit at either end of the order (tasks made in the same second): one of
-            // J and K moves off it.
-            cx.simulate_keystrokes("j");
-            if shell.read_with(cx, |shell, _| shell.tk.sel.focus.clone()) == first {
-                cx.simulate_keystrokes("k");
-            }
-            let next = shell.read_with(cx, |shell, _| shell.tk.sel.focus.clone());
-            assert_ne!(first, next, "J or K moves the pick");
-            assert!(shown(cx, "tasks-panel"), "the panel follows");
-            shell.update_in(cx, |shell, _, cx| {
-                shell.tk.sel.picked = vec!["forge/1".into(), "forge/2".into()];
-                cx.notify();
-            });
-            assert!(!shown(cx, "tasks-panel"), "two picked: the bulk bar's, no panel");
-        }
-
-        /// At 1280 wide, a double-click on a card in the right-hand column opens that task, though
-        /// the panel the first click opened now sits where the second click lands.
-        #[gpui::test]
-        fn a_double_click_at_1280_opens_the_task_its_first_click_picked(cx: &mut TestAppContext) {
-            let (_dir, root) = root();
-            let (shell, cx) = open(cx, root);
-            cx.simulate_resize(gpui::size(gpui::px(1280.0), gpui::px(820.0)));
-            // OPN-2 to Review: the rightmost open column.
-            shell.update_in(cx, |shell, _, cx| shell.tasks_apply(vec!["forge/2".into()], Bulk::Status(TaskStatus::Review), false, cx));
-            for _ in 0..50 {
-                cx.run_until_parked();
-                if shell.read_with(cx, |shell, _| !shell.tk.busy) {
-                    break;
-                }
-            }
-            cx.run_until_parked();
-            let panel_free = cx.debug_bounds("tasks-card-OPN-2").expect("the card");
-            let at = panel_free.center();
-            for count in [1, 2] {
-                cx.simulate_event(gpui::MouseDownEvent { position: at, button: gpui::MouseButton::Left, modifiers: Modifiers::none(), click_count: count, first_mouse: false });
-                cx.simulate_event(gpui::MouseUpEvent { position: at, button: gpui::MouseButton::Left, modifiers: Modifiers::none(), click_count: count });
-                cx.run_until_parked();
-            }
-            assert_eq!(page(&shell, cx), (Page::Task, Some("2".into())), "the double-click opens OPN-2");
-        }
-
-        /// At 1280 wide the board and the list make room: nothing runs under the panel.
-        #[gpui::test]
-        fn the_board_and_list_fit_beside_the_panel_at_1280(cx: &mut TestAppContext) {
-            let (_dir, root) = root();
-            let (shell, cx) = open(cx, root);
-            cx.simulate_resize(gpui::size(gpui::px(1280.0), gpui::px(820.0)));
-            click(cx, "tasks-card-OPN-1", Modifiers::default());
-            let panel = cx.debug_bounds("tasks-panel").expect("the panel");
-            for card in ["tasks-card-OPN-1", "tasks-card-OPN-2", "tasks-card-OPN-3"] {
-                let bounds = cx.debug_bounds(card).unwrap_or_else(|| panic!("{card}"));
-                assert!(bounds.right() <= panel.left(), "{card} clear of the panel: {bounds:?} vs {panel:?}");
-            }
-            shell.update_in(cx, |shell, _, cx| shell.update_company_ui(|ui| ui.tasks.layout = TasksLayout::List, cx));
-
-            cx.run_until_parked();
-            let panel = cx.debug_bounds("tasks-panel").expect("the panel beside the list");
-            for more in ["tasks-more-OPN-1", "tasks-more-OPN-2"] {
-                let bounds = cx.debug_bounds(more).unwrap_or_else(|| panic!("{more}"));
-                assert!(bounds.right() <= panel.left(), "the row's ⋯ is clear of the panel: {bounds:?} vs {panel:?}");
-            }
-        }
     }
 }

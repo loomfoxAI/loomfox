@@ -269,11 +269,6 @@ pub(in crate::shell) struct ChannelUi {
     pub pending_seq: u64,
     /// The hire proposal whose Details is open beside the stream, by approval number.
     pub proposal: Option<u32>,
-    /// The task open at the right of a DM or channel (its project and key): a task you touch
-    /// in a chat opens there, the chat staying in view.
-    pub task_preview: Option<(String, String)>,
-    /// Its Status menu is open.
-    pub task_menu: bool,
     /// A new task being drafted at the right of a DM, channel or your notes.
     pub task_draft: Option<crate::shell::organisms::chat_task_draft::TaskDraft>,
     /// The stream's scroll (your notes' too) and the thread's: they follow what arrives while
@@ -358,8 +353,6 @@ impl ChannelUi {
             pending: Vec::new(),
             pending_seq: 0,
             proposal: None,
-            task_preview: None,
-            task_menu: false,
             task_draft: None,
             scroll: ChatScroll::default(),
             thread_scroll: ChatScroll::default(),
@@ -626,7 +619,6 @@ impl Shell {
         if self.ch.data.as_ref().is_none_or(|data| data.name != name) {
             self.ch.data = None;
             self.ch.thread = None;
-            self.ch.task_preview = None;
             self.ch.task_draft = None;
             self.ch.notice = None;
             self.ch.heads_up = None;
@@ -657,7 +649,6 @@ impl Shell {
         if self.ch.data.as_ref().is_none_or(|data| data.name != NOTES) {
             self.ch.data = None;
             self.ch.thread = None;
-            self.ch.task_preview = None;
             self.ch.task_draft = None;
             self.ch.notice = None;
             self.ch.heads_up = None;
@@ -2313,7 +2304,6 @@ impl Shell {
                 move |this: &mut Shell, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Shell>| {
                     cx.stop_propagation();
                     this.ch.thread = Some(root.clone());
-                    this.ch.task_preview = None;
                     this.ch.task_draft = None;
                     this.direct.side = None;
                     cx.notify();
@@ -2482,7 +2472,7 @@ impl Shell {
         let panel = self
             .proposal_panel(company, theme, cx)
             .or(side)
-            .or_else(|| self.chat_right_panel(company, theme, cx))
+            .or_else(|| self.chat_task_draft_panel(company, theme, cx))
             .or_else(|| {
                 self.ch.thread.clone().and_then(|root| {
                     let first = posts.iter().find(|post| post.id == root)?;
@@ -2755,7 +2745,7 @@ impl Shell {
                         .child(crate::shell::atoms::task_key::task_key(id.clone(), px(12.0)).text_color(theme.muted_foreground))
                         .child(div().flex_1().min_w_0().text_sm().truncate().child(task.title.clone()))
                         .child(task_badge(company, task, format!("ch-panel-task-{ix}"), theme, cx))
-                        .on_click(cx.listener(move |this, _, window, cx| this.chat_task(None, &id, window, cx))),
+                        .on_click(cx.listener(move |this, _, window, cx| this.open_task_id(&id, window, cx))),
                 )
             })
             .collect();
@@ -3235,7 +3225,7 @@ impl Shell {
             .h_full()
             .flex()
             .child(column)
-            .children(self.chat_right_panel(company, theme, cx))
+            .children(self.chat_task_draft_panel(company, theme, cx))
             .children(self.attach_preview(theme, cx))
             .children(self.picture_view(theme, cx))
             .into_any_element()
@@ -3697,7 +3687,6 @@ impl Shell {
     pub(crate) fn screenshot_thread(&mut self, id: String, cx: &mut Context<Self>) {
         self.ch.panel = None;
         self.ch.thread = Some(id);
-        self.ch.task_preview = None;
         self.ch.task_draft = None;
         cx.notify();
     }
@@ -4009,7 +3998,6 @@ impl Shell {
                 .children(footer)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.ch.thread = Some(root.clone());
-                    this.ch.task_preview = None;
                     this.ch.task_draft = None;
                     cx.notify();
                 }))
@@ -4066,7 +4054,6 @@ impl Shell {
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.ch.thread = Some(root.clone());
-                    this.ch.task_preview = None;
                     this.ch.task_draft = None;
                     cx.notify();
                 }))
@@ -4188,7 +4175,7 @@ impl Shell {
                     .rounded_full()
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
-                        this.chat_task(None, &open, window, cx);
+                        this.open_task_id(&open, window, cx);
                     })),
             ))
             .children(diff);
@@ -4273,7 +4260,6 @@ impl Shell {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
                         this.ch.thread = Some(root.clone());
-                    this.ch.task_preview = None;
                     this.ch.task_draft = None;
                         this.direct.side = None;
                         let handle = this.ch.reply.focus_handle(cx);

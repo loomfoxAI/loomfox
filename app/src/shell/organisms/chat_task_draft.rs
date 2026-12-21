@@ -84,7 +84,6 @@ impl Shell {
         window.focus(&title.focus_handle(cx), cx);
         self.ch.task_draft = Some(TaskDraft { from, company: company_path, title, body, project, fox, menu: None, busy: false, error: None, _submit: submit });
         // One thing at the right at a time.
-        self.ch.task_preview = None;
         self.ch.thread = None;
         self.ch.proposal = None;
         self.direct.side = None;
@@ -104,7 +103,8 @@ impl Shell {
     }
 
     /// Create task: makes the task as drafted, then does what its start asks (a note under the
-    /// post it came from; the lead's workflow draft goes), and shows the made task instead.
+    /// post it came from; the lead's workflow draft goes), and closes. The made task's link in
+    /// that note opens its page.
     pub(in crate::shell) fn create_task_draft(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(company) = self.current_company() else { return };
         let Some(draft) = self.ch.task_draft.as_ref() else { return };
@@ -136,7 +136,7 @@ impl Shell {
             return;
         }
         let Some(project) = company.projects.iter().find(|project| Some(&project.id) == draft.project.as_ref()) else { return };
-        let (project_id, project_path, company_path) = (project.id.clone(), project.path.clone(), company.path.clone());
+        let (project_path, company_path) = (project.path.clone(), company.path.clone());
         let from = draft.from.clone();
         let channel = match &from {
             DraftFrom::Answer { channel, .. } => company.channels.iter().find(|item| &item.name == channel).cloned(),
@@ -169,13 +169,13 @@ impl Shell {
                 },
                 DraftFrom::Dm { .. } | DraftFrom::Blank => {},
             }
-            Ok::<_, String>((made.key.clone(), id, from))
+            Ok::<_, String>((id, from))
         });
         cx.spawn(async move |this, cx| {
             let made = job.await;
             let _ = this.update(cx, |this, cx| {
                 match made {
-                    Ok((key, id, from)) => {
+                    Ok((id, from)) => {
                         if let DraftFrom::Dm { lead } = &from {
                             this.direct.making = false;
                             let dropped = if this.direct.fox == *lead {
@@ -188,8 +188,8 @@ impl Shell {
                                 this.direct_hint(cx);
                             }
                         }
+                        // The draft closes; the chat keeps the note, whose link opens the task.
                         this.ch.task_draft = None;
-                        this.ch.task_preview = Some((project_id, key));
                     },
                     Err(why) => {
                         this.direct.making = false;
@@ -305,11 +305,6 @@ impl Shell {
             theme,
         ))
     }
-
-    /// What sits at the right of a DM: a task being drafted, else the task open there.
-    pub(in crate::shell) fn chat_right_panel(&self, company: &CompanyView, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
-        self.chat_task_draft_panel(company, theme, cx).or_else(|| self.chat_task_panel(company, theme, cx))
-    }
 }
 
 #[cfg(test)]
@@ -424,8 +419,8 @@ mod tests {
         let noted = channel::posts(&channel::get(&company, "general").unwrap()).into_iter().any(|post| post.thread.as_deref() == Some("p1") && post.text.contains(&id));
         assert!(noted, "Loomfox notes it in the answer's thread");
         assert!(!shown(cx, "chat-draft"), "the draft goes");
-        assert!(shown(cx, "chat-task"), "the made task shows in its place");
-        assert_eq!(shell.read_with(cx, |shell, _| shell.ch.task_preview.clone()), Some(("forge".into(), made[0].key.clone())));
+        assert!(!shown(cx, "chat-task"), "no task panel takes its place");
+        assert_eq!(shell.read_with(cx, |shell, _| shell.co.page.clone()), Page::Channel("general".into()), "the chat stays");
     }
 
     /// A draft opened in one company is never made in another: switching companies closes it,
@@ -555,7 +550,7 @@ mod tests {
     }
 
     /// Make it a task instead in a DM drafts it for that bot, beside the conversation; Create
-    /// task makes it for the bot and the DM says it was made.
+    /// task makes it for the bot, closes, and the DM says it was made.
     #[gpui::test]
     fn a_dm_drafts_it_for_its_bot(cx: &mut TestAppContext) {
         let (_dir, root, company) = root();
@@ -570,6 +565,7 @@ mod tests {
         click(cx, "chat-draft-create");
         let made = tasks(&company);
         assert_eq!((made[0].title.as_str(), made[0].fox.as_deref()), ("Send the weekly numbers every Monday", Some("nadia")));
-        assert!(shown(cx, "chat-task"), "the made task shows beside the DM");
+        assert!(!shown(cx, "chat-draft") && !shown(cx, "chat-task"), "the draft closes, no task panel in its place");
+        assert_eq!(shell.read_with(cx, |shell, _| shell.direct.tasked.clone()), Some(Ok(made[0].id.clone().unwrap())), "the DM says it was made");
     }
 }
