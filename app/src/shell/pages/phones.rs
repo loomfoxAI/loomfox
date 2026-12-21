@@ -50,23 +50,23 @@ const QR_SIDE: f32 = 174.0;
 
 /// Where the bridge's secret and the paired phones are kept, one per run: a Keychain item in a
 /// build signed with a team ID; memory (gone at quit) in an unsigned build or a screenshot
-/// run, which never touch this Mac's Keychain. The lock file and `seen.json` live in the
-/// private state folder. None where pairing isn't offered yet (not a Mac): it fails closed.
+/// run, which never touch this Mac's Keychain or its disk. With the Keychain, the lock file and
+/// `seen.json` live in the private state folder. None where pairing isn't offered yet (not a Mac): it fails closed.
 fn phone_store() -> Option<Arc<Store>> {
     static STORE: std::sync::OnceLock<Option<Arc<Store>>> = std::sync::OnceLock::new();
     STORE
         .get_or_init(|| {
             #[cfg(target_os = "macos")]
             {
-                let dir = store::dir()?;
                 // A screenshot run can show the unreadable-record state (LOOMFOX_SCREENSHOT_PHONES=tampered).
                 let tampered = cfg!(feature = "screenshot") && std::env::var("LOOMFOX_SCREENSHOT_PHONES").is_ok_and(|phones| phones == "tampered");
                 Some(if !cfg!(feature = "screenshot") && loomfox_bridge::keychain::signed() {
-                    Store::new(loomfox_bridge::keychain::Keychain, dir)
+                    Store::new(loomfox_bridge::keychain::Keychain, store::dir()?)
                 } else if tampered {
-                    Store::new(store::MemoryVault::holding(store::Read::Tampered), dir)
+                    Store::in_memory(store::MemoryVault::holding(store::Read::Tampered))
                 } else {
-                    Store::new(store::MemoryVault::default(), dir)
+                    // Nothing on disk at all: no lock file, no seen.json.
+                    Store::in_memory(store::MemoryVault::default())
                 })
             }
             #[cfg(not(target_os = "macos"))]
