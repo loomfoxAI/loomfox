@@ -74,7 +74,7 @@ pub(in crate::shell) fn needs_order(company: &CompanyView, current: &NeedItem, n
 /// A bot's plain reply to a question you asked on an approval: it is kept with the approval
 /// (whose row shows it), never a message of its own.
 pub(in crate::shell) fn answers_question(company: &CompanyView, mail: &Mail) -> bool {
-    matches!(loomfox_core::approval::about_mail(&company.home.approvals, mail), Some((_, Some(_))))
+    loomfox_core::needs::answers_question(&company.home.approvals, mail)
 }
 
 /// A bot's turn now, from its runs' sessions (#121's [`crate::data::DispatchView::turn`]):

@@ -3832,6 +3832,7 @@ dependencies = [
  "clap",
  "libc",
  "loomfox-agents",
+ "loomfox-bridge",
  "loomfox-core",
  "loomfox-host",
  "loomfox-term",
@@ -3889,6 +3890,17 @@ dependencies = [
  "tray-icon",
  "url",
  "wry",
+]
+
+[[package]]
+name = "loomfox-bridge"
+version = "0.1.6"
+dependencies = [
+ "loomfox-core",
+ "loomfox-host",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

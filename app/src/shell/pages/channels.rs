@@ -15,7 +15,6 @@ use crate::shell::organisms::selectable_text::{self, TextSelection};
 use loomfox_agents::catalog::AgentSpec;
 use loomfox_core::channel::{self, Channel, NewChannel, Outcome, Post, Unmentioned};
 use loomfox_core::fox::GOD;
-use loomfox_core::orchestrate::{Sender, Sent};
 use loomfox_host::summon::{self, Woken};
 
 use crate::shell::Shell;
@@ -1352,28 +1351,13 @@ impl Shell {
                 return Ok::<_, String>(Written { key, post: posted.post, failed, busy: Vec::new(), wake: None });
             }
             let item = channel::get(&company_path, &key).ok_or_else(|| t!("ch.channel_gone", name = key).into_owned())?;
-            let posted = channel::post(&company, &item, &Sender::You, &text, thread.as_deref(), &live)?;
-            let mut failed = Vec::new();
-            for id in &asked {
-                if let Err(error) = loomfox_core::orchestrate::reply(&company, &Sender::You, id, text.clone(), &live) {
-                    failed.push(error);
-                }
-            }
-            // Your mention of a bot mid-run went to that run: it reads it between steps.
-            let mut busy = Vec::new();
-            let mut wake = Vec::new();
-            for call in posted.calls {
-                if let (channel::Mention::Worker(id), Outcome::Sent(Sent::Posted(_))) = (&call.mention, &call.outcome) {
-                    busy.push(id.clone());
-                }
-                match call.outcome {
-                    Outcome::Wake(worker) => wake.push(worker),
-                    Outcome::Failed(error) => failed.push(error),
-                    Outcome::Sent(_) => {},
-                }
-            }
-            let wake = (!asked.is_empty() || !wake.is_empty()).then(|| Wake { globe, company, item, post: posted.post.clone(), workers: wake, replied: !asked.is_empty() });
-            Ok(Written { key, post: posted.post, failed, busy, wake })
+            // Written as from the phone ([`crate::host::actions::write_post`]): your mention of a
+            // bot mid-run went to that run, which reads it between steps (`busy`).
+            let env = crate::host::AppEnv { no_host: t!("ch.no_host").to_string() };
+            let written = crate::host::actions::write_post(&env, &company, &item, &text, thread.as_deref(), &asked)?;
+            let wake = (written.replied || !written.wake.is_empty())
+                .then(|| Wake { globe, company, item, post: written.post.clone(), workers: written.wake, replied: written.replied });
+            Ok(Written { key, post: written.post, failed: written.failed, busy: written.busy, wake })
         });
         cx.spawn(async move |this, cx| {
             let result = job.await;
@@ -1452,27 +1436,12 @@ impl Shell {
     fn wake_for_post(&mut self, key: String, in_thread: bool, wake: Wake, cx: &mut Context<Self>) {
         let job = cx.background_executor().spawn(async move {
             let Wake { globe, company, item, post, workers, replied } = wake;
-            if replied && let Some(dir) = crate::host::dir() {
-                crate::host::wake::deliver_all(&dir, &company.path, false);
-            }
-            let mut woke = Vec::new();
-            let mut failed = Vec::new();
-            if !workers.is_empty() {
-                let host = || crate::host::shared().ok_or_else(|| t!("ch.no_host").to_string());
-                // Those that can't be woken get the post as mail, and one note in the thread
-                // says why for all of them; it is shown under the composer too.
-                let claude_json = loomfox_core::folder_trust::user_claude_json().unwrap_or_default();
-                let answered = summon::answer_all(host, &globe, &company, &item, &post, &workers, &claude_json);
-                woke.extend(answered.each.into_iter().filter_map(|(worker, woken)| match woken {
-                    Woken::Started(n) => Some((worker, n)),
-                    Woken::Waiting(_) => None,
-                }));
-                failed.extend(answered.notes);
-            }
-            // A post to every bot can fail the same way for each: say it once.
-            let mut seen = std::collections::HashSet::new();
-            failed.retain(|line| seen.insert(line.clone()));
-            (post, woke, failed)
+            // Those that can't be woken get the post as mail, and one note in the thread says
+            // why for all of them (once, should each fail the same way); it is shown under the
+            // composer too.
+            let env = crate::host::AppEnv { no_host: t!("ch.no_host").to_string() };
+            let woke = crate::host::actions::wake_post(&env, &globe, &company, &item, &post, &workers, replied);
+            (post, woke.started, woke.failed)
         });
         cx.spawn(async move |this, cx| {
             let (post, woke, failed) = job.await;

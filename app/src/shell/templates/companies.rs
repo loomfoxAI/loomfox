@@ -617,9 +617,8 @@ impl Need<'_> {
 /// What waits on you, approvals first (oldest first), then questions, then budgets at a hard stop.
 pub(in crate::shell) fn needs(company: &CompanyView, now: u64) -> Vec<Need<'_>> {
     let mut out: Vec<Need> = Vec::new();
-    let mut waiting: Vec<&Approval> = company.home.approvals.iter().filter(|item| item.waiting(now)).collect();
-    waiting.sort_by_key(|item| item.n);
-    out.extend(waiting.into_iter().map(Need::Approval));
+    // The parts read from the folder, as `loomfox bridge` lists them for the phone.
+    out.extend(loomfox_core::needs::approvals_waiting(&company.home.approvals, now).into_iter().map(Need::Approval));
     // A bot's session at its agent's folder-trust question is its Folder access item above.
     let trust_item = |run: &RunView| {
         run.fox.as_deref().is_some_and(|fox| fox != loomfox_core::fox::GOD)
@@ -630,7 +629,7 @@ pub(in crate::shell) fn needs(company: &CompanyView, now: u64) -> Vec<Need<'_>> 
     let command_item = |run: &RunView| crate::shell::pages::task_page::waits_on_command(company, run);
     out.extend(company.home.runs.iter().filter(|run| run.needs_you && !trust_item(run) && !command_item(run)).map(Need::Question));
     // A plain reply to a question you asked on an approval shows on that approval's row.
-    out.extend(company.home.mail.iter().filter(|mail| !crate::shell::pages::reply_page::answers_question(company, mail)).map(Need::Mail));
+    out.extend(loomfox_core::needs::mail_waiting(&company.home.approvals, &company.home.mail).into_iter().map(Need::Mail));
     out.extend(company.home.conflicts.iter().map(Need::Memory));
     out.extend(company.profiles.iter().filter(|fox| over_budget(fox)).map(Need::Budget));
     out
@@ -1683,7 +1682,7 @@ impl Shell {
                 _ => CommandAnswer::Deny,
             };
             let hash = shown.as_ref().and_then(|item| crate::shell::pages::approval_detail::command_ask(item)).map(|ask| ask.hash.clone()).unwrap_or_default();
-            let result = loomfox_core::approval::answer_command(&company, n, answer, &hash);
+            let result = crate::host::actions::answer_command(&company, n, answer, &hash, crate::host::actions::Caller::Desktop);
             if let Ok(decided) = &result {
                 self.mark_decided(&company, n, decided.status);
             }
@@ -1729,33 +1728,21 @@ impl Shell {
             }
             return false;
         }
+        // Decided as from the phone and the CLI ([`crate::host::actions::decide`]): a held
+        // message to everyone goes out once approved, and what follows is worked out; the runs
+        // that follow (an approved step's task for its assignee, the one who asked told) start
+        // off the UI thread.
         let result = Ok(snapshot).and_then(|item: Approval| {
             let trash = crate::data::trash_for_discovery();
             if status == Status::Declined && item.kind == Kind::Hire && trash.is_none() {
                 return Err(t!("co.no_trash").into_owned());
             }
-            let decided = loomfox_core::approval::decide(&company, &item, status, note, trash.as_deref())?;
-            // A held message to everyone goes out once you approve it: the one you saw.
-            if status == Status::Approved
-                && let Some(held) = &item.mail
-                && let Some(view) = loomfox_core::Company::open(&company)
-            {
-                loomfox_core::orchestrate::send_held(&view, held, &crate::shell::live_session_files())?;
-                // Typed into idle sessions off the UI thread: it waits on the host.
-                if let Some(dir) = crate::host::dir() {
-                    let company = company.clone();
-                    std::thread::spawn(move || crate::host::wake::deliver_all(&dir, &company, false));
-                }
-            }
-            Ok(decided)
-        });
-        // What follows it, as from the CLI: an approved step becomes its assignee's task, and
-        // the one who asked is told; the runs that follow start off the UI thread.
-        let result = result.and_then(|decided| {
-            let Some(view) = loomfox_core::Company::open(&company) else { return Ok(decided) };
-            let follow = loomfox_core::decided::follow_up(&view, &decided, &crate::shell::live_session_files())?;
-            self.start_follow_up(view, follow, cx);
-            Ok(decided)
+            let view = loomfox_core::Company::open(&company).ok_or_else(|| t!("co.company_folder_gone").into_owned())?;
+            let env = crate::host::AppEnv { no_host: t!("co.no_host").into_owned() };
+            let decided = crate::host::actions::decide(&env, &view, &item, status, note, trash.as_deref(), crate::host::actions::Caller::Desktop)?;
+            let approval = decided.approval.clone();
+            self.start_follow_up(view, decided.follow, cx);
+            Ok(approval)
         });
         // A workflow's approval: its run moves on now.
         let workflow = result.as_ref().is_ok_and(|decided| decided.workflow.is_some());
@@ -1790,10 +1777,9 @@ impl Shell {
         let (decided_in, decided_n) = (company.clone(), item.n);
         let job = cx.background_executor().spawn(async move {
             let view = loomfox_core::Company::open(&company).ok_or_else(|| t!("co.company_folder_gone").into_owned())?;
-            let globe = loomfox_core::worker::globe_of(&company).unwrap_or_default();
-            let claude_json = loomfox_core::folder_trust::user_claude_json().ok_or_else(|| t!("co.no_home").into_owned())?;
-            let host = || crate::host::shared().ok_or_else(|| t!("co.no_host").into_owned());
-            let answered = crate::host::summon::allow_folder(host, &globe, &view, &item, &claude_json, &scope)?;
+            loomfox_core::folder_trust::user_claude_json().ok_or_else(|| t!("co.no_home").into_owned())?;
+            let env = crate::host::AppEnv { no_host: t!("co.no_host").into_owned() };
+            let answered = crate::host::actions::allow_folder(&env, &view, &item, &scope, crate::host::actions::Caller::Desktop)?;
             let waiting: Vec<String> = item
                 .access
                 .as_ref()
@@ -1838,12 +1824,8 @@ impl Shell {
             return;
         }
         let job = cx.background_executor().spawn(async move {
-            let host = || crate::host::shared().ok_or_else(|| t!("co.no_host").into_owned());
-            let globe = loomfox_core::worker::globe_of(&company.path).unwrap_or_default();
-            let claude_json = loomfox_core::folder_trust::user_claude_json().unwrap_or_default();
-            crate::host::decided::start(host, crate::host::dir().as_deref(), &claude_json, &company, follow, |worker| {
-                crate::host::summon::agent_for(&globe, &company, worker)
-            })
+            let env = crate::host::AppEnv { no_host: t!("co.no_host").into_owned() };
+            crate::host::actions::start_follow_up(&env, &company, follow)
         });
         cx.spawn(async move |this, cx| {
             let _ = job.await;

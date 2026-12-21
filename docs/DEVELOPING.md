@@ -41,7 +41,9 @@ app/                    package and binary `loomfox-app`: the GPUI window
 crates/loomfox-core     no UI: the ~/loomfox folder as data
 crates/loomfox-agents   session types, the sessions/*.jsonl format, and `loomfox hook`
 crates/loomfox-term     terminals: a PTY and screen state (alacritty_terminal), key and color helpers
-crates/loomfox-host     the session host (`session-host`), its client, and how agents are launched
+crates/loomfox-host     the session host (`session-host`), its client, and how agents are launched;
+                        `actions`: deciding, replying and posting, shared by the app and the bridge
+crates/loomfox-bridge   what a paired phone may see and do (`loomfox bridge`): an allowlist
 crates/loomfox-cli      package and binary `loomfox`: the command line (see "The `loomfox` command")
 skills/                 the agent skills `loomfox skills install` writes; crates/loomfox-core/skills/ is a
                         copy for crates.io, checked by a test (copy skills/ over it after an edit)
@@ -2129,6 +2131,23 @@ notice (`dx self-update` would break the match).
   approvals they guard against mistakes, not against a bot set on getting past them.
 - **Marks and avatars**: Crush and custom agents have letter tiles; foxes without a portrait (made before portraits, or with `file = ""`) show their initial until one is chosen.
 
+- **Phone bridge** (`crates/loomfox-bridge`, `loomfox bridge`): the service a phone will use is
+  in place, but there is no network listener or pairing yet; `loomfox bridge` only prints what
+  waits on you each time it changes (`--once` once). The list covers what is read from the folder
+  (approvals, messages to you, bots at their budget's stop and clashing memory, the last two to
+  settle on the Mac); a session's question read from its terminal and failed Setup tabs show only
+  in the app, and a session's question is answered there (it is typed into the terminal, which a
+  phone never does). A folder-access request is only set aside
+  (Not now) from a phone: Allow is a lasting grant, given on the Mac. A DM from a phone starts the
+  bot's run and its reply lands in the conversation, but the actions a reply proposes (a task, a
+  workflow) are taken only in the app.
+
+## Publishing the crates
+
+Publish to crates.io in dependency order, each after the one before it is live:
+`loomfox-core`, `loomfox-term`, `loomfox-agents`, `loomfox-host`, `loomfox-bridge`, then
+`loomfox` (the command, which depends on all of them). The app (`loomfox-app`) isn't published.
+
 ## Later
 
 - **Host-mediated writes for Codex**: `loomfox` in a Codex session would ask the session host
@@ -2147,6 +2166,8 @@ link is never replaced. In this repo: `cargo run -p loomfox -- <command>`.
 loomfox status                                   # folder, company, session host
 loomfox open                                     # opens the app
 loomfox agent-context                            # every command and option, and the bots, as JSON
+loomfox bridge [--once] [--every SECS]           # what waits on you in every company, as the phone
+                                                 # is shown it; refused inside a bot's session
 loomfox company list | show [ID]
 loomfox project list | show ID
 loomfox project create --name NAME [--kind code|folder] [--init | --clone URL | --path DIR] [--trust-hooks]

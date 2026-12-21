@@ -180,6 +180,19 @@ pub enum Command {
         #[command(subcommand)]
         command: DmCommand,
     },
+    /// The bridge your phone connects to: what waits on you across all your companies, read
+    /// from this Mac. For people only; an agent's session is refused. It has no network
+    /// listener yet: it prints the list each time it changes. Hidden from agent-context and
+    /// help: it is for people, and refused to agents.
+    #[command(hide = true)]
+    Bridge {
+        /// Print the list once and stop.
+        #[arg(long)]
+        once: bool,
+        /// Seconds between reads while it watches.
+        #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u64).range(1..=3600))]
+        every: u64,
+    },
     /// Worktrees nobody needs any more: what each cleanup rule matches, and clearing them.
     Cleanup {
         #[command(subcommand)]
