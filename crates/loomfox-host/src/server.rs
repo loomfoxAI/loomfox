@@ -257,6 +257,10 @@ pub fn run_in(dir: &Path, root: Option<PathBuf>) -> io::Result<()> {
         let state = state.clone();
         std::thread::spawn(move || watch_choices(&state));
     }
+    {
+        let state = state.clone();
+        std::thread::spawn(move || retry_stopped(&state));
+    }
     loop {
         match listener.accept() {
             Ok((stream, _)) => {
@@ -728,7 +732,7 @@ pub fn asks_trust(output: &[u8]) -> Option<&'static str> {
             text.push(c);
         }
     }
-    if text.contains("Yes,Itrustthisfolder") {
+    if text.to_lowercase().contains("yes,itrustthisfolder") {
         Some(TRUST_DETAIL)
     } else if text.contains("Trustthisfolder?") && text.contains("Trustandcontinue") {
         Some(CODEX_TRUST_DETAIL)
@@ -925,6 +929,35 @@ fn watch_choices(state: &Shared) {
     }
 }
 
+/// How often [`retry_stopped`] tries.
+const RETRY_EVERY: Duration = Duration::from_secs(3);
+
+/// Types in the message a session's turn was stopped for, when it couldn't go in then
+/// ([`crate::wake::STOPPED`]): its agent won't say that turn ended, so nothing else would try
+/// again, in a chat you have left or with the app closed.
+fn retry_stopped(state: &Shared) {
+    let mut known: std::collections::HashMap<PathBuf, (Option<std::time::SystemTime>, bool)> = Default::default();
+    loop {
+        std::thread::sleep(RETRY_EVERY);
+        let (dir, files): (PathBuf, Vec<PathBuf>) = {
+            let state = lock(state);
+            let live = state.sessions.values().filter(|session| session.pty.is_some());
+            (state.dir.clone(), live.filter_map(|session| session.info.meta["session"].as_str().map(PathBuf::from)).collect())
+        };
+        known.retain(|file, _| files.contains(file));
+        for file in files {
+            let mtime = fs::metadata(&file).and_then(|meta| meta.modified()).ok();
+            let entry = known.entry(file.clone()).or_default();
+            if entry.0 != mtime {
+                *entry = (mtime, crate::wake::stopped(&session::read(&file).unwrap_or_default()));
+            }
+            if entry.1 {
+                crate::wake::deliver(&dir, &file, false);
+            }
+        }
+    }
+}
+
 /// The screen `output` draws, as text: replayed into a terminal of the session's size that
 /// answers nothing.
 fn screen_text(info: &Info, output: &[u8]) -> String {
@@ -964,10 +997,12 @@ pub(crate) fn mark_choice(file: &Path, screen: &str) {
     let event = if choice && latest.is_none_or(|(status, _)| *status != loomfox_agents::SessionStatus::NeedsYou) {
         SessionEvent::Status {
             status: loomfox_agents::SessionStatus::NeedsYou,
-            detail: Some(crate::wake::asking_detail(agent.unwrap_or_default(), file)),
+            detail: Some(crate::wake::choice_detail(agent.unwrap_or_default(), file, screen)),
         }
     } else if !choice && asking {
-        SessionEvent::Status { status: crate::wake::before_choice(&records), detail: None }
+        // Stopped for a message that still waits: it still does ([`retry_stopped`]).
+        let detail = crate::wake::stopped(&records).then(|| crate::wake::STOPPED.to_string());
+        SessionEvent::Status { status: crate::wake::before_choice(&records), detail }
     } else {
         return;
     };
@@ -1016,6 +1051,7 @@ mod trust_tests {
         // Drawn with colours and cursor moves between the words, the way Claude Code draws it.
         let drawn = "\x1b[2J\x1b[1;1H Quick safety check\r\n \x1b[36m❯\x1b[39m No, exit\r\n   \x1b[1mYes,\x1b[1CI\x1b[1Ctrust\x1b[1Cthis\x1b[22m folder and its repository\r\n\x1b]0;claude\x07";
         assert_eq!(asks_trust(drawn.as_bytes()), Some(TRUST_DETAIL));
+        assert_eq!(asks_trust(b"  > no, exit\r\n    yes, i trust this folder\r\n"), Some(TRUST_DETAIL), "however it is capitalised");
         assert_eq!(asks_trust(b"I trust this folder, said nobody\r\n"), None);
         assert_eq!(asks_trust("\x1b[1mWelcome to Claude Code\x1b[22m".as_bytes()), None);
     }

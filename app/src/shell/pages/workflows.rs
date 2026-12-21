@@ -497,7 +497,7 @@ impl Shell {
     /// draft fills the page. A draft that can't be used says why, with Try again.
     pub(in crate::shell) fn wf_generate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let description = self.wf.describe.text.read(cx).text().trim().to_string();
-        if description.is_empty() || self.wf.busy.is_some() {
+        if description.is_empty() {
             return;
         }
         let files = match workflow::attachments(&self.wf.describe.files) {
@@ -814,7 +814,7 @@ impl Shell {
                     .child(div().flex_1())
                     .child(div().text_xs().text_color(theme.muted_foreground).child(t!("wf.enter_hint").to_string())),
             )
-            .child(prompt_input("wf-describe", &self.wf.describe, who, self.wf.busy.is_some(), actions, theme, cx))
+            .child(prompt_input("wf-describe", &self.wf.describe, who, actions, theme, cx))
             .children(status)
             .into_any_element()
     }
@@ -876,5 +876,45 @@ mod tests {
         assert_eq!(budget_text(10.0), "10");
         assert_eq!(budget_text(7.5), "7.50");
         assert_eq!(budget_text(0.0), "");
+    }
+
+    /// While a draft is being written, Return and Send ask again with what you now describe, and
+    /// the call on its way no longer answers.
+    #[gpui::test]
+    fn describing_again_overrides_the_draft_on_its_way(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("loomfox");
+        let company = root.join("globes/demo/companies/opn");
+        std::fs::create_dir_all(company.join("foxes/nadia/memories")).unwrap();
+        std::fs::write(root.join("globes/demo/globe.toml"), "name = \"demo\"\n").unwrap();
+        std::fs::write(company.join("company.toml"), "name = \"Opensource\"\nprefix = \"OPN\"\n").unwrap();
+        std::fs::write(company.join("foxes/nadia/fox.toml"), "name = \"Nadia\"\nagent = \"claude\"\nreports_to = \"GOD\"\n").unwrap();
+        cx.update(crate::tokens::theme::init);
+        let (shell, cx) = cx.add_window_view(move |window, cx| Shell::new(Some(root), "Menlo".into(), window, cx));
+        shell.update_in(cx, |shell, window, cx| {
+            shell.set_mode(crate::shell::COMPANIES_MODE, window, cx);
+            shell.go(Page::Workflow, cx);
+            shell.new_workflow(window, cx);
+        });
+        cx.run_until_parked();
+        for by_return in [true, false] {
+            let run = shell.update_in(cx, |shell, window, cx| {
+                shell.wf.busy = Some("Nadia is drafting…".into());
+                shell.wf.describe.text.update(cx, |input, cx| input.prefill("Every Tuesday, sum up the sales", cx));
+                let handle = gpui::Focusable::focus_handle(shell.wf.describe.text.read(cx), cx);
+                window.focus(&handle, cx);
+                cx.notify();
+                shell.wf.run
+            });
+            cx.update(|window, _| window.refresh());
+            if by_return {
+                cx.simulate_keystrokes("enter");
+            } else {
+                let send = cx.debug_bounds("wf-describe-send").expect("Send");
+                cx.simulate_click(send.center(), gpui::Modifiers::default());
+            }
+            assert_eq!(shell.read_with(cx, |shell, _| shell.wf.run), run + 1, "asked again");
+            cx.run_until_parked();
+        }
     }
 }

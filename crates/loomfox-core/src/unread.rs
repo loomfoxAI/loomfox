@@ -115,6 +115,7 @@ mod tests {
             reply_to: None,
             task: Some("SHP-1".into()),
             interrupt: false,
+            about: None,
         };
         let sessions = path.join("projects/shop/sessions");
         let run = crate::dispatch::Run {
@@ -171,6 +172,7 @@ mod tests {
             reply_to: None,
             task: task.map(str::to_string),
             interrupt: false,
+            about: None,
             answered: false,
             at: String::new(),
             file: Default::default(),
@@ -205,6 +207,7 @@ mod tests {
             reply_to: None,
             task: Some("OPN-4".into()),
             interrupt: false,
+            about: None,
         })
         .unwrap();
         assert!(!arrivals(&company).contains_key("direct:mira"), "no Direct badge for task mail");

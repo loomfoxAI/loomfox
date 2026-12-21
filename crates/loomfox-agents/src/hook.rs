@@ -1019,6 +1019,7 @@ mod tests {
             reply_to: None,
             task: None,
             interrupt: false,
+            about: None,
         };
         post(company, &Mailbox::Dispatch(1), new).unwrap();
     }

@@ -69,14 +69,18 @@ impl ChannelData {
     }
 }
 
-/// What the channel says when your mention went to bots mid-run (`names`): they read it between
-/// steps, so the answer comes after the current one. None when there are none.
-pub(in crate::shell) fn busy_line(names: &[String]) -> Option<String> {
-    match names {
+/// What the channel says when your post couldn't be given at once to bots mid-run: those on
+/// something else, or that can't be stopped (`later`), read it when their turn ends; those that
+/// ask you something (`asks`) read it after your answer. None when there are none: a bot stopped
+/// for your post shows as answering it.
+pub(in crate::shell) fn busy_line(later: &[String], asks: &[String]) -> Option<String> {
+    let line = |names: &[String], one: &str, many: &str| match names {
         [] => None,
-        [one] => Some(t!("ch.busy_one", name = one).into_owned()),
-        [rest @ .., last] => Some(t!("ch.busy_many", names = t!("common.and_list", rest = rest.join(", "), last = last)).into_owned()),
-    }
+        [name] => Some(t!(one, name = name).into_owned()),
+        [rest @ .., last] => Some(t!(many, names = t!("common.and_list", rest = rest.join(", "), last = last)).into_owned()),
+    };
+    let lines: Vec<String> = [line(later, "ch.busy_one", "ch.busy_many"), line(asks, "ch.asks_one", "ch.asks_many")].into_iter().flatten().collect();
+    (!lines.is_empty()).then(|| lines.join(" · "))
 }
 
 /// Under a note that @-mentioned bots (`names`): who got it, and where their answer comes. A
@@ -181,6 +185,9 @@ pub(in crate::shell) struct Reading {
     pub talking: bool,
     /// Its run's session id, once its record is read: its live line follows that session.
     pub session: Option<String>,
+    /// When its turn was stopped for this post, which it was then given (Unix seconds): what it
+    /// said before that answers an earlier post.
+    pub given: Option<u64>,
 }
 
 /// Your post on its way, shown in the stream until it is in the channel: "Sending…", or
@@ -200,16 +207,15 @@ pub(in crate::shell) struct Pending {
 }
 
 /// What a post of yours wrote, back on the UI thread: its channel (or your notes), the post,
-/// why anything failed, the bots it reached mid-run, and what is left to wake.
+/// why anything failed, and who is left to reach.
 struct Written {
     key: String,
     post: Post,
     failed: Vec<String>,
-    busy: Vec<String>,
     wake: Option<Wake>,
 }
 
-/// Who a written post calls, woken after it is shown (see `Shell::wake_for_post`).
+/// Who a written post calls, reached after it is shown (see `Shell::wake_for_post`).
 struct Wake {
     /// The globe folder it was posted in: a switch meanwhile changes nothing.
     globe: std::path::PathBuf,
@@ -217,6 +223,8 @@ struct Wake {
     item: channel::Channel,
     post: Post,
     workers: Vec<String>,
+    /// The bots with a run going, and that run: its mail has the post.
+    busy: Vec<(String, u32)>,
     /// It answered questions to you: they are delivered.
     replied: bool,
 }
@@ -712,18 +720,19 @@ impl Shell {
                 .iter()
                 .filter_map(|item| {
                     let run = loomfox_core::dispatch::get(company.as_ref()?, item.n)?;
-                    let since = loomfox_core::time::parse_rfc3339(&run.started).unwrap_or(item.since);
+                    let since = item.given.or_else(|| loomfox_core::time::parse_rfc3339(&run.started)).unwrap_or(item.since);
                     let talking = std::fs::metadata(&run.session_file).is_ok_and(|meta| meta.len() > 0);
                     Some((item.n, since, talking, run.session_id))
                 })
                 .collect();
-            let done: Vec<u32> = reading
+            let done: Vec<(u32, String)> = reading
                 .iter()
                 .filter(|item| {
                     let answered = posts
                         .iter()
                         .skip_while(|post| post.id != item.post)
                         .skip(1)
+                        .filter(|post| item.given.is_none_or(|given| loomfox_core::time::parse_rfc3339(&post.ts).is_none_or(|at| at >= given)))
                         .any(|post| post.by == item.worker && (post.thread.as_deref() == Some(item.thread.as_str()) || post.id == item.thread));
                     let ended = company
                         .as_ref()
@@ -733,7 +742,7 @@ impl Shell {
                     let stand_in = cfg!(feature = "screenshot") && item.post.is_empty();
                     (answered || ended) && !stand_in
                 })
-                .map(|item| item.n)
+                .map(|item| (item.n, item.post.clone()))
                 .collect();
             // Finished tasks the posts name: the files their branches changed and their runs' cost.
             let named: BTreeSet<String> = posts.iter().flat_map(|post| channel::task_ids(&post.text)).collect();
@@ -788,10 +797,10 @@ impl Shell {
             let (data, done, runs) = job.await;
             let _ = this.update(cx, |this, cx| {
                 this.ch.loading = false;
-                this.ch.reading.retain(|item| !done.contains(&item.n));
+                this.ch.reading.retain(|item| !done.iter().any(|(n, post)| *n == item.n && *post == item.post));
                 for item in &mut this.ch.reading {
                     if let Some((_, since, talking, session)) = runs.iter().find(|(n, ..)| *n == item.n) {
-                        (item.since, item.talking, item.session) = (*since, *talking, Some(session.clone()));
+                        (item.since, item.talking, item.session) = (item.given.unwrap_or(*since), *talking, Some(session.clone()));
                     }
                 }
                 if this.shown_key().as_deref() == Some(data.name.as_str()) {
@@ -1362,22 +1371,22 @@ impl Shell {
                         _ => None,
                     })
                     .collect();
-                return Ok::<_, String>(Written { key, post: posted.post, failed, busy: Vec::new(), wake: None });
+                return Ok::<_, String>(Written { key, post: posted.post, failed, wake: None });
             }
             let item = channel::get(&company_path, &key).ok_or_else(|| t!("ch.channel_gone", name = key).into_owned())?;
             // Written as from the phone ([`crate::host::actions::write_post`]): your mention of a
-            // bot mid-run went to that run, which reads it between steps (`busy`).
+            // bot mid-run went to that run's mail (`busy`).
             let env = crate::host::AppEnv { no_host: t!("ch.no_host").to_string() };
             let written = crate::host::actions::write_post(&env, &company, &item, &text, thread.as_deref(), &asked)?;
-            let wake = (written.replied || !written.wake.is_empty())
-                .then(|| Wake { globe, company, item, post: written.post.clone(), workers: written.wake, replied: written.replied });
-            Ok(Written { key, post: written.post, failed: written.failed, busy: written.busy, wake })
+            let wake = (written.replied || !written.wake.is_empty() || !written.busy.is_empty())
+                .then(|| Wake { globe, company, item, post: written.post.clone(), workers: written.wake, busy: written.busy, replied: written.replied });
+            Ok(Written { key, post: written.post, failed: written.failed, wake })
         });
         cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ = this.update(cx, |this, cx| {
                 match result {
-                    Ok(Written { key, post, failed, busy, wake }) => {
+                    Ok(Written { key, post, failed, wake }) => {
                         this.ch.pending.retain(|pending| pending.id != mine);
                         // In the stream as the pending row goes, in the same frame, and still
                         // (it was there already): the read below brings the rest.
@@ -1390,11 +1399,6 @@ impl Shell {
                                 data.posts.push(post.clone());
                             }
                         }
-                        let names: Vec<String> = match this.current_company() {
-                            Some(company) => busy.iter().map(|id| company.fox_name(id)).collect(),
-                            None => busy,
-                        };
-                        this.ch.heads_up = busy_line(&names).map(|line| (in_thread, line));
                         if clear.is_some() {
                             crate::platform::play_sent_sound();
                         }
@@ -1445,33 +1449,54 @@ impl Shell {
         .detach();
     }
 
-    /// The bots a post of yours called (`wake`), woken off the UI thread once it is written; the
-    /// questions to you it answered are delivered. Who started shows as reading it.
+    /// The bots a post of yours called (`wake`), reached off the UI thread once it is written: one
+    /// already answering that thread is stopped and answers this post instead
+    /// ([`crate::host::actions::answer_busy`]), the others are woken, and the questions to you it
+    /// answered are delivered. Who has it shows as reading it.
     fn wake_for_post(&mut self, key: String, in_thread: bool, wake: Wake, cx: &mut Context<Self>) {
         let job = cx.background_executor().spawn(async move {
-            let Wake { globe, company, item, post, workers, replied } = wake;
+            let Wake { globe, company, item, post, workers, busy, replied } = wake;
+            let reached = crate::host::actions::answer_busy(crate::host::dir().as_deref(), &company, &item, &post, &busy);
             // Those that can't be woken get the post as mail, and one note in the thread says
             // why for all of them (once, should each fail the same way); it is shown under the
             // composer too.
             let env = crate::host::AppEnv { no_host: t!("ch.no_host").to_string() };
             let woke = crate::host::actions::wake_post(&env, &globe, &company, &item, &post, &workers, replied);
-            (post, woke.started, woke.failed)
+            (post, reached, woke.started, woke.failed)
         });
         cx.spawn(async move |this, cx| {
-            let (post, woke, failed) = job.await;
+            let (post, reached, woke, failed) = job.await;
             let _ = this.update(cx, |this, cx| {
                 this.ch.sending = false;
                 let thread = post.thread.clone().unwrap_or_else(|| post.id.clone());
-                for (worker, n) in woke {
+                let now = loomfox_core::time::now_secs();
+                let (mut later, mut asks) = (Vec::new(), Vec::new());
+                let mut has_it: Vec<(String, u32, Option<u64>)> = woke.into_iter().map(|(worker, n)| (worker, n, None)).collect();
+                for (worker, n, delivery) in reached {
+                    use crate::host::wake::{Delivery, waits_on_you};
+                    let name = this.current_company().map_or_else(|| worker.clone(), |company| company.fox_name(&worker));
+                    match delivery {
+                        Delivery::Typed(_) => has_it.push((worker, n, Some(now))),
+                        Delivery::Waiting(_, why) if waits_on_you(&why) => asks.push(name),
+                        Delivery::Waiting(..) => later.push(name),
+                        // Its own turn's end took the post up meanwhile.
+                        Delivery::Nothing => has_it.push((worker, n, Some(now))),
+                    }
+                }
+                this.ch.heads_up = busy_line(&later, &asks).map(|line| (in_thread, line));
+                for (worker, n, given) in has_it {
+                    // One row per bot and run: the newer post's, its time from now.
+                    this.ch.reading.retain(|item| item.n != n || item.worker != worker);
                     this.ch.reading.push(Reading {
                         channel: key.clone(),
                         post: post.id.clone(),
                         thread: thread.clone(),
                         worker,
                         n,
-                        since: loomfox_core::time::now_secs(),
-                        talking: false,
+                        since: now,
+                        talking: given.is_some(),
                         session: None,
+                        given,
                     });
                     if in_thread { &this.ch.thread_scroll } else { &this.ch.scroll }.yours();
                 }
@@ -1553,6 +1578,7 @@ impl Shell {
                                 since: loomfox_core::time::now_secs(),
                                 talking: false,
                                 session: None,
+                                given: None,
                             });
                         }
                         this.tick_while_live(cx);
@@ -3664,6 +3690,7 @@ impl Shell {
                 since: now - 12,
                 talking: state == "thinking",
                 session: None,
+                given: None,
             });
         }
         if let Some(text) = pending {
@@ -5264,11 +5291,12 @@ mod tests {
 
     #[test]
     fn a_mention_of_a_bot_mid_run_says_when_it_answers() {
-        assert_eq!(busy_line(&[]), None);
-        assert_eq!(busy_line(&["Fern".into()]).as_deref(), Some("Fern will answer at the end of the current step"));
+        assert_eq!(busy_line(&[], &[]), None);
+        assert_eq!(busy_line(&["Fern".into()], &[]).as_deref(), Some("Fern reads this when its current turn ends"));
+        assert_eq!(busy_line(&[], &["Fern".into()]).as_deref(), Some("Fern is asking you something, and reads this after your answer"));
         assert_eq!(
-            busy_line(&["Fern".into(), "Wren".into(), "Kit".into()]).as_deref(),
-            Some("Fern, Wren and Kit will answer at the end of their current steps")
+            busy_line(&["Fern".into(), "Wren".into()], &["Kit".into()]).as_deref(),
+            Some("Fern and Wren read this when their current turns end · Kit is asking you something, and reads this after your answer")
         );
     }
 
@@ -5386,6 +5414,55 @@ mod tests {
             let shown: Vec<String> =
                 shell.read_with(cx, |shell, _| shell.ch.data.as_ref().unwrap().posts.iter().filter(|post| post.by == GOD).map(|post| post.text.clone()).collect());
             assert_eq!(shown, ["Morning all", "And a second thing"]);
+        }
+
+        /// While a bot answers in the channel, or in the thread you write in, Return and Send both
+        /// post, and the posts keep their order.
+        #[gpui::test]
+        fn return_and_send_post_while_a_bot_answers(cx: &mut TestAppContext) {
+            let (_dir, root, company) = root();
+            let (shell, cx) = open(cx, &root);
+            send(&shell, cx, "What sold best?");
+            cx.run_until_parked();
+            let item = channel::get(&company, "general").unwrap();
+            let asked = channel::posts(&item).into_iter().find(|post| post.by == GOD).unwrap().id;
+            for (in_thread, probe) in [(false, "ch-send"), (true, "ch-thread-send")] {
+                for by_return in [true, false] {
+                    let text = format!("{} by {}", if in_thread { "Thread" } else { "Channel" }, if by_return { "Return" } else { "Send" });
+                    let (asked, typed) = (asked.clone(), text.clone());
+                    shell.update_in(cx, |shell, window, cx| {
+                        if in_thread {
+                            shell.ch.thread = Some(asked.clone());
+                        }
+                        shell.ch.reading = vec![Reading {
+                            channel: "general".into(),
+                            post: String::new(),
+                            thread: asked,
+                            worker: "reed".into(),
+                            n: 7,
+                            since: loomfox_core::time::now_secs() - 38,
+                            talking: true,
+                            session: None,
+                            given: None,
+                        }];
+                        let input = if in_thread { shell.ch.reply.clone() } else { shell.ch.composer.clone() };
+                        input.update(cx, |input, cx| input.prefill(&typed, cx));
+                        let handle = gpui::Focusable::focus_handle(input.read(cx), cx);
+                        window.focus(&handle, cx);
+                        cx.notify();
+                    });
+                    cx.update(|window, _| window.refresh());
+                    if by_return {
+                        cx.simulate_keystrokes("enter");
+                    } else {
+                        let button = cx.debug_bounds(probe).expect("Send");
+                        cx.simulate_click(button.center(), gpui::Modifiers::default());
+                    }
+                    cx.run_until_parked();
+                    assert_eq!(posts(&company).last(), Some(&text));
+                }
+            }
+            assert_eq!(posts(&company).len(), 5, "each posted once");
         }
 
         /// A post queued in one company is posted there, even when another company with a

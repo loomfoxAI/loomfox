@@ -1044,6 +1044,7 @@ mod tests {
             reply_to: None,
             task: None,
             interrupt: false,
+            about: None,
             answered: false,
             at: "2026-12-12T05:00:00Z".into(),
             file: PathBuf::new(),

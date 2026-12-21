@@ -67,8 +67,11 @@ impl Shell {
             let live = loomfox_core::workflow_chat::dm_runs(&open, &dm.fox).into_iter().rev().find(|run| run.ended.is_none())?;
             loomfox_core::approval::command::waiting_for(&company.home.approvals, &dm.fox, &live.session_file, now).map(|item| (item.n, item.access.as_ref().map(|ask| loomfox_core::approval::command::first_line(&ask.target)).unwrap_or_default()))
         });
+        let waits = dm.waits_words(&bot.name);
         if let Some((n, command)) = asked {
-            return self.dm_held_row(bot, n, t!("dm.held_cmd", command = command).into_owned(), theme, cx);
+            let words = t!("dm.held_cmd", command = command).into_owned();
+            let words = waits.map_or(words.clone(), |waits| format!("{words}. {waits}"));
+            return self.dm_held_row(bot, n, words, theme, cx);
         }
         let secs = now.saturating_sub(dm.busy_since.unwrap_or(now));
         let verb = if self.direct_drafting() { "dm.drafting" } else { "dm.thinking" };
@@ -97,7 +100,9 @@ impl Shell {
             .child(crate::shell::molecules::chat::live_line(&format!("dm-busy-{}", bot.id), words, theme, cx))
             .children(stop)
             .into_any_element();
-        probed("dm-busy", self.bot_message("dm-busy-row", head, vec![line]))
+        // Your last message isn't with the bot yet: why, so it never looks lost.
+        let waits = waits.map(|words| probed("dm-waits", div().text_size(px(13.0)).text_color(theme.muted_foreground).child(words)));
+        probed("dm-busy", self.bot_message("dm-busy-row", head, std::iter::once(line).chain(waits).collect()))
     }
 
     /// For screenshots: the open DM's answer on its way, for 12s (nothing runs).
@@ -168,7 +173,8 @@ impl Shell {
             if dm.events.iter().any(|event| event.verb == verb::RETRIED && event.detail.as_deref() == Some(turn.ts.as_str())) {
                 said.push(ai::delivery_line(icon(REFRESH_CCW).size(px(12.0)).text_color(ok).into_any_element(), t!("tchat.retried").into(), ok));
             }
-            let answered = dm.turns.get(ix + 1).filter(|next| !next.yours()).and_then(at).zip(at(turn)).and_then(|(answer, sent)| model::answered_words(sent, answer));
+            let mine = loomfox_core::turn::message_key(&dm.turns[..=ix]).unwrap_or_default();
+            let answered = dm.turns[ix + 1..].iter().take_while(|next| !next.yours()).find(|next| !crate::shell::organisms::workflow_chat::answers_earlier(next, &mine)).and_then(at).zip(at(turn)).and_then(|(answer, sent)| model::answered_words(sent, answer));
             if let Some(words) = answered {
                 said.push(ai::delivery_line(icon(CIRCLE_CHECK).size(px(12.0)).text_color(ok).into_any_element(), words, ok));
             }

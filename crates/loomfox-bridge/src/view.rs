@@ -147,6 +147,7 @@ pub fn status_word(status: Status) -> &'static str {
 pub fn reached_line(reached: &Reached) -> String {
     match reached {
         Reached::Typed | Reached::Woken(_) => "Sent. The bot was woken to read it.".into(),
+        Reached::Asks => "Sent. The bot is asking you something: it reads this after your answer.".into(),
         Reached::AtTurnEnd => "Sent. The bot reads it when its turn ends.".into(),
         Reached::Waits(why) => format!("Sent. The bot reads it at its next run ({why})."),
     }

@@ -93,7 +93,9 @@ pub(in crate::shell) fn bot_turn(company: &CompanyView, fox: &str) -> Turn {
 pub(in crate::shell) fn reached_words(name: &str, reached: &crate::host::decided::Reached) -> String {
     use crate::host::decided::Reached;
     match reached {
-        Reached::Typed | Reached::Woken(_) => format!("{name} was woken to read it"),
+        Reached::Typed => t!("task.reads_now", name = name).into_owned(),
+        Reached::Asks => t!("task.after_answer", name = name).into_owned(),
+        Reached::Woken(_) => format!("{name} was woken to read it"),
         Reached::AtTurnEnd => format!("{name} gets it when its turn ends"),
         Reached::Waits(why) => format!("{name} reads it at its next run ({why})"),
     }
@@ -1508,6 +1510,7 @@ mod tests {
             reply_to: reply_to.map(str::to_string),
             task: None,
             interrupt: false,
+            about: None,
             answered: false,
             at: "2026-12-12T21:58:00Z".into(),
             file: std::path::PathBuf::new(),
@@ -1605,6 +1608,8 @@ mod tests {
         use crate::host::decided::Reached;
         assert_eq!(reached_words("Reed", &Reached::Woken(12)), "Reed was woken to read it");
         assert_eq!(reached_words("Reed", &Reached::AtTurnEnd), "Reed gets it when its turn ends");
+        assert_eq!(reached_words("Reed", &Reached::Typed), "Reed is reading it now");
+        assert_eq!(reached_words("Reed", &Reached::Asks), "Reed is asking you something, and reads this after your answer");
     }
 
     /// Home's Needs you row answered in place, on the real Shell.
@@ -1691,6 +1696,24 @@ mod tests {
             cx.simulate_keystrokes("escape");
             cx.run_until_parked();
             assert_eq!(shell.read_with(cx, |shell, _| shell.rp.home_open.clone()), None, "Esc closes the answered row");
+        }
+
+        /// While the bot works, its message can still be answered, with Return (above) and with
+        /// Send.
+        #[gpui::test]
+        fn send_replies_while_the_bot_works(cx: &mut TestAppContext) {
+            let (_dir, root, company) = home_root();
+            let (shell, cx) = open_row(cx, &root, MESSAGE);
+            shell.update(cx, |shell, _| {
+                shell.direct.busy = Some("Reed is writing…".into());
+                shell.direct.busy_since = Some(loomfox_core::time::now_secs() - 38);
+            });
+            type_in(&shell, cx, "One row per reaction.");
+            let send = cx.debug_bounds("home-reply-send").expect("Send");
+            cx.simulate_click(send.center(), Modifiers::default());
+            cx.run_until_parked();
+            assert_eq!(shell.read_with(cx, |shell, _| shell.rp.sent.get(MESSAGE).map(|sent| sent.text.clone())).as_deref(), Some("One row per reaction."));
+            assert!(!waiting(&company, "1797260100-m"), "written, and it left Needs you");
         }
 
         /// Send shows your reply under the message, and empties the box, before anything is

@@ -94,6 +94,9 @@ pub struct Mail {
     pub task: Option<String>,
     #[serde(default)]
     pub interrupt: bool,
+    /// Which of your conversations it belongs to ([`crate::turn`]); None for anything else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<String>,
     /// Its receiver has answered it with `reply --id`: a reply needing no approval goes once.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub answered: bool,
@@ -106,7 +109,7 @@ pub fn root(company: &Path) -> PathBuf {
     company.join("mail")
 }
 
-fn box_dir(company: &Path, mailbox: &Mailbox) -> PathBuf {
+pub(crate) fn box_dir(company: &Path, mailbox: &Mailbox) -> PathBuf {
     root(company).join(mailbox.dir_name())
 }
 
@@ -159,6 +162,8 @@ pub struct NewMail {
     pub reply_to: Option<String>,
     pub task: Option<String>,
     pub interrupt: bool,
+    /// Which of your conversations it belongs to ([`crate::turn`]).
+    pub about: Option<String>,
 }
 
 /// Puts a message in `mailbox`. A body over [`MAX_BODY`] is written to a file in the box and the
@@ -188,6 +193,7 @@ pub fn post(company: &Path, mailbox: &Mailbox, new: NewMail) -> Result<Mail, Str
         reply_to: new.reply_to,
         task: new.task,
         interrupt: new.interrupt,
+        about: new.about,
         answered: false,
         at: time::now(),
         file: PathBuf::new(),
@@ -241,10 +247,16 @@ pub fn delivered(company: &Path, mailbox: &Mailbox) -> Vec<Mail> {
 /// Marks everything waiting in `mailbox` delivered (moves it to `cur/`) and returns it. A message
 /// another taker moved first is skipped, so two hooks can't hand over the same mail twice.
 pub fn take(company: &Path, mailbox: &Mailbox) -> Vec<Mail> {
+    take_where(company, mailbox, |_| true)
+}
+
+/// [`take`], only the messages `wanted` picks; the rest stay waiting.
+pub fn take_where(company: &Path, mailbox: &Mailbox, wanted: impl Fn(&Mail) -> bool) -> Vec<Mail> {
     let cur = box_dir(company, mailbox).join("cur");
     let _ = std::fs::create_dir_all(&cur);
     waiting(company, mailbox)
         .into_iter()
+        .filter(|mail| wanted(mail))
         .filter_map(|mut mail| {
             let target = cur.join(mail.file.file_name()?);
             std::fs::rename(&mail.file, &target).ok()?;
@@ -429,6 +441,7 @@ mod tests {
             reply_to: None,
             task: Some("KTS-3".into()),
             interrupt: false,
+            about: None,
         }
     }
 
@@ -578,6 +591,7 @@ mod tests {
             reply_to: None,
             task: None,
             interrupt: false,
+            about: None,
         };
         assert!(post(&company, &Mailbox::Worker("y".into()), long).is_err());
         assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 1);
