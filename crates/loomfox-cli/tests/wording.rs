@@ -189,3 +189,8 @@ fn the_check_finds_what_it_should() {
     assert!(old_words("Say who asks: --from WORKER, or `worker create`").is_empty());
     assert_eq!(literals("let a = \"one \\\n    two fox\"; // fox\n", false), vec![(1, "one  two fox".to_string())]);
 }
+
+#[test]
+fn tests_never_use_your_home_folder() {
+    loomfox_testenv::assert_isolated();
+}

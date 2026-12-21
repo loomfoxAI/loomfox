@@ -1001,3 +1001,11 @@ mod paste_tests {
         assert_eq!(sanitize_paste("x\ty\r\nz\u{7}\u{9b}31m"), "x\ty\rz31m");
     }
 }
+
+#[cfg(test)]
+mod testenv {
+    #[test]
+    fn tests_never_use_your_home_folder() {
+        loomfox_testenv::assert_isolated();
+    }
+}

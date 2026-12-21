@@ -15,6 +15,9 @@ categories = ["command-line-interface", "development-tools"]
 alacritty_terminal = "0.26"
 async-channel = "2"
 
+[dev-dependencies]
+loomfox-testenv.workspace = true
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

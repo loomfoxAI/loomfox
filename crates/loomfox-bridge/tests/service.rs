@@ -239,3 +239,8 @@ fn bad_names_and_long_text_are_refused() {
     assert!(service.dm_send(CO, "../mira", "hi").is_err());
     assert!(service.reply(CO, "../../etc/passwd", "hi").is_err());
 }
+
+#[test]
+fn tests_never_use_your_home_folder() {
+    loomfox_testenv::assert_isolated();
+}
