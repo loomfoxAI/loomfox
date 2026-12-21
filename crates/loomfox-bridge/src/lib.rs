@@ -15,8 +15,6 @@
 //! through [`loomfox_host::actions`] as [`Caller::Phone`], which refuses lasting grants on its
 //! own. The network link (pairing, encryption) is built on top of this, never around it.
 
-#[cfg(target_os = "macos")]
-pub mod keychain;
 pub mod listen;
 pub mod pairing;
 pub mod proto;

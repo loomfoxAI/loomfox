@@ -6,7 +6,8 @@ use std::ffi::c_void;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::io::AsRawSocket;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::{AsRawHandle, AsRawSocket};
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
@@ -23,6 +24,9 @@ use windows_sys::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsTokenRestricted, OWNER_SECURITY_INFORMATION,
     PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL,
     TOKEN_QUERY, TOKEN_USER, TokenIntegrityLevel, TokenIsAppContainer, TokenUser,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
 };
 use windows_sys::Win32::System::Threading::{
     CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS, GetCurrentProcess, OpenProcess, OpenProcessToken,
@@ -45,6 +49,149 @@ pub fn prepare_dir(dir: &Path) -> io::Result<()> {
         return Err(not_ours(dir));
     }
     restrict_to_user(dir).map_err(|_| not_ours(dir))
+}
+
+/// SYSTEM and the Administrators group, which OpenSSH for Windows also lets a private key's
+/// access list name.
+const ALSO_ADMITTED: [&str; 2] = ["S-1-5-18", "S-1-5-32-544"];
+
+/// A link (or any other reparse point) in the path's place is opened itself, never followed;
+/// [`is_plain`] and [`only_this_user`] then refuse it.
+pub fn no_follow(options: &mut OpenOptions) {
+    options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+}
+
+/// `path`, a file or a folder, opened without following a link.
+pub fn open_any(path: &Path) -> io::Result<File> {
+    OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS).open(path)
+}
+
+fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+pub fn is_plain(file: &File) -> io::Result<bool> {
+    let meta = file.metadata()?;
+    Ok(meta.is_file() && !is_reparse_point(&meta))
+}
+
+/// Flushing a folder needs it opened for writing.
+pub fn sync_dir(dir: &Path) -> io::Result<()> {
+    OpenOptions::new().read(true).write(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS).open(dir)?.sync_all()
+}
+
+/// Written through to the disk. That call can refuse a target someone has open, which a reader
+/// of the phone list may, so then the plain rename, which can replace one, does it.
+pub fn replace(from: &Path, to: &Path) -> io::Result<()> {
+    let (old, new) = (wide(from), wide(to));
+    // SAFETY: both names are NUL-terminated and live through the call.
+    if unsafe { MoveFileExW(old.as_ptr(), new.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) } != 0 {
+        return Ok(());
+    }
+    fs::rename(from, to)
+}
+
+pub fn owned(file: &File) -> io::Result<bool> {
+    admits_only_us(file, false)
+}
+
+pub fn only_this_user(file: &File) -> io::Result<bool> {
+    admits_only_us(file, true)
+}
+
+/// Whether `file` is ours, and with `list` also whether its access list lets in nobody else.
+fn admits_only_us(file: &File, list: bool) -> io::Result<bool> {
+    use windows_sys::Win32::Security::Authorization::GetSecurityInfo;
+    use windows_sys::Win32::Security::{ACCESS_ALLOWED_ACE, ACE_HEADER, ACL_SIZE_INFORMATION, AclSizeInformation, GetAce, GetAclInformation};
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+    const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+    if is_reparse_point(&file.metadata()?) {
+        return Ok(false);
+    }
+    let user = current_user_string().ok_or_else(io::Error::last_os_error)?;
+    let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
+    let mut owner: PSID = ptr::null_mut();
+    let mut dacl: *mut ACL = ptr::null_mut();
+    // SAFETY: the handle is open for the call (opened to read, so its security can be read);
+    // `owner` and `dacl` point into `descriptor`, which is freed with LocalFree below.
+    let error = unsafe {
+        GetSecurityInfo(
+            file.as_raw_handle(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            ptr::null_mut(),
+            &mut dacl,
+            ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if error != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(error as i32));
+    }
+    let checked = (|| {
+        // The owner may be you, SYSTEM or Administrators, as OpenSSH for Windows allows: a
+        // file made by an elevated process is owned by Administrators.
+        // SAFETY: `owner` is a valid SID inside `descriptor` (checked non-null).
+        let owner = if owner.is_null() { None } else { unsafe { sid_string(owner) } };
+        if !owner.as_deref().is_some_and(|owner| owner == user || ALSO_ADMITTED.contains(&owner)) {
+            return false;
+        }
+        if !list {
+            return true;
+        }
+        // A missing access list lets everyone in.
+        if dacl.is_null() {
+            return false;
+        }
+        let mut size: ACL_SIZE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `dacl` is the access list read above; `size` is sized for the class asked.
+        let ok = unsafe { GetAclInformation(dacl, (&mut size as *mut ACL_SIZE_INFORMATION).cast(), size_of::<ACL_SIZE_INFORMATION>() as u32, AclSizeInformation) };
+        if ok == 0 {
+            return false;
+        }
+        (0..size.AceCount).all(|index| {
+            let mut ace: *mut c_void = ptr::null_mut();
+            // SAFETY: `index` is below the list's entry count.
+            if unsafe { GetAce(dacl, index, &mut ace) } == 0 || ace.is_null() {
+                return false;
+            }
+            // SAFETY: every entry starts with an ACE_HEADER.
+            let header = unsafe { &*ace.cast::<ACE_HEADER>() };
+            match header.AceType {
+                // Taking access away from anyone is fine.
+                ACCESS_DENIED_ACE_TYPE => true,
+                ACCESS_ALLOWED_ACE_TYPE => {
+                    // SAFETY: an allowed entry is an ACCESS_ALLOWED_ACE whose SID starts at SidStart.
+                    let allowed = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
+                    let sid = (&allowed.SidStart as *const u32).cast_mut().cast::<c_void>();
+                    // SAFETY: `sid` points at the entry's SID.
+                    let sid = unsafe { sid_string(sid) };
+                    sid.as_deref().is_some_and(|sid| sid == user || ALSO_ADMITTED.contains(&sid))
+                },
+                // Any other kind of entry (object, callback, audit) isn't understood: refused.
+                _ => false,
+            }
+        })
+    })();
+    // SAFETY: made by GetSecurityInfo above.
+    unsafe { LocalFree(descriptor) };
+    Ok(checked)
+}
+
+/// A SID as text (`S-1-5-…`).
+///
+/// # Safety
+/// `sid` must point at a valid SID.
+unsafe fn sid_string(sid: PSID) -> Option<String> {
+    let mut text: *mut u16 = ptr::null_mut();
+    // SAFETY: the caller passes a valid SID; the text is freed with LocalFree below.
+    if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {
+        return None;
+    }
+    let out = unsafe { wide_to_string(text) };
+    unsafe { LocalFree(text.cast()) };
+    Some(out)
 }
 
 pub fn try_lock(lock: &Path) -> io::Result<Option<File>> {
@@ -374,6 +521,56 @@ mod tests {
         let file = tmp.path().join("file");
         std::fs::write(&file, "").unwrap();
         assert!(prepare_dir(&file).is_err());
+    }
+
+    #[test]
+    fn a_file_in_a_private_folder_is_this_users_alone_until_others_are_let_in() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("bridge");
+        prepare_dir(&dir).unwrap();
+        let file = dir.join("mac_key");
+        std::fs::write(&file, "x").unwrap();
+        let ours = |path: &Path| only_this_user(&open_any(path).unwrap()).unwrap();
+        assert!(ours(&dir));
+        assert!(ours(&file));
+        assert!(super::super::open_private(&file).is_ok());
+        sync_dir(&dir).unwrap();
+        // Replaced also while a reader has it open.
+        let reader = super::super::open_private(&file).unwrap();
+        std::fs::write(dir.join("new"), "y").unwrap();
+        replace(&dir.join("new"), &file).unwrap();
+        drop(reader);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "y");
+        assert!(ours(&file));
+        assert!(super::super::own_folder(&dir).unwrap() && !super::super::own_folder(&file).unwrap());
+        // A junction to the folder (no privilege needed) is the link itself, so refused; so is a
+        // link to the file, where this user may make one.
+        let junction = tmp.path().join("junction");
+        assert!(Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&junction).arg(&dir).output().unwrap().status.success());
+        assert!(!ours(&junction));
+        assert!(!super::super::own_folder(&junction).unwrap());
+        let link = dir.join("link");
+        match std::os::windows::fs::symlink_file(&file, &link) {
+            Ok(()) => assert!(super::super::open_private(&link).is_err()),
+            Err(error) => eprintln!("no file link made here: {error}"),
+        }
+        // Everyone (WD) may read it now: refused, as OpenSSH refuses such a key.
+        let user = current_user_string().unwrap();
+        let sddl: Vec<u16> = format!("D:P(A;;FA;;;{user})(A;;FR;;;WD)").encode_utf16().chain(Some(0)).collect();
+        let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
+        assert_ne!(unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut descriptor, ptr::null_mut()) }, 0);
+        let (mut present, mut defaulted) = (0, 0);
+        let mut dacl: *mut ACL = ptr::null_mut();
+        assert_ne!(unsafe { GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted) }, 0);
+        let name = wide(&file);
+        let error = unsafe {
+            SetNamedSecurityInfoW(name.as_ptr(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, ptr::null_mut(), ptr::null_mut(), dacl, ptr::null())
+        };
+        unsafe { LocalFree(descriptor) };
+        assert_eq!(error, ERROR_SUCCESS);
+        assert!(!ours(&file), "{}", dacl_of(&file).sddl);
+        assert!(owned(&open_any(&file).unwrap()).unwrap(), "still ours, just not ours alone");
+        assert!(super::super::open_private(&file).is_err());
     }
 
     #[test]

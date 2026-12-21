@@ -42,7 +42,7 @@ struct Fixture {
     _tmp: tempfile::TempDir,
     co: PathBuf,
     listener: Listener,
-    /// The Mac's key and paired phones, held in memory: the Keychain item's stand-in.
+    /// The key and the paired phones, in files in the fixture's own state folder.
     store: Arc<store::Store>,
 }
 
@@ -62,7 +62,7 @@ fn fixture_with(pause: Option<Pause>) -> Fixture {
     }
     std::fs::write(co.join("company.toml"), "name = \"Kitsune Studio\"\n").unwrap();
     loomfox_core::channel::create(&co, &loomfox_core::channel::NewChannel { name: "general".into(), ..Default::default() }).unwrap();
-    let store = store::Store::new(store::MemoryVault::default(), tmp.path().join("state/bridge"));
+    let store = store::Store::new(tmp.path().join("state/bridge"));
     let listener = Listener::start(config(root, store.clone(), pause), NoEnv).unwrap();
     Fixture { _tmp: tmp, co, listener, store }
 }
@@ -396,7 +396,7 @@ fn removing_all_phones_cuts_every_link_and_changes_the_macs_key() {
 fn an_unreadable_record_means_no_listener_until_reset() {
     state();
     let tmp = tempfile::tempdir().unwrap();
-    let store = store::Store::new(store::MemoryVault::holding(store::Read::Tampered), tmp.path().join("state/bridge"));
+    let store = store::Store::in_memory(store::MemoryVault::holding(store::Read::Tampered));
     let refused = Listener::start(config(tmp.path().to_path_buf(), store.clone(), None), NoEnv).err().unwrap();
     assert_eq!(refused, store::TAMPERED);
     store.reset().unwrap();

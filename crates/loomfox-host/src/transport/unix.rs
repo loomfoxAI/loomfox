@@ -23,6 +23,40 @@ pub fn prepare_dir(dir: &Path) -> io::Result<()> {
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
 }
 
+/// A link in the path's place fails the open (ELOOP), and a pipe put there can't hang it.
+pub fn no_follow(options: &mut OpenOptions) {
+    options.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+}
+
+/// `path`, a file or a folder, opened without following a link.
+pub fn open_any(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    no_follow(options.read(true));
+    options.open(path)
+}
+
+pub fn is_plain(file: &File) -> io::Result<bool> {
+    Ok(file.metadata()?.is_file())
+}
+
+pub fn owned(file: &File) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid has no preconditions.
+    Ok(file.metadata()?.uid() == unsafe { libc::geteuid() })
+}
+
+pub fn only_this_user(file: &File) -> io::Result<bool> {
+    Ok(owned(file)? && file.metadata()?.permissions().mode() & 0o077 == 0)
+}
+
+pub fn replace(from: &Path, to: &Path) -> io::Result<()> {
+    fs::rename(from, to)
+}
+
+pub fn sync_dir(dir: &Path) -> io::Result<()> {
+    open_any(dir)?.sync_all()
+}
+
 pub fn try_lock(lock: &Path) -> io::Result<Option<File>> {
     let file = OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(lock)?;
     // SAFETY: flock on a descriptor we own; it is released when the process exits.
