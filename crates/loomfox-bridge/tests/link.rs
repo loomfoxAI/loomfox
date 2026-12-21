@@ -539,7 +539,9 @@ fn a_phone_gets_two_connections_and_one_budget_of_requests() {
         answered += 1;
         assert!(answered <= loomfox_bridge::listen::BURST, "never cut off");
     }
-    assert_eq!(answered, loomfox_bridge::listen::BURST);
+    // The connection let go above may still have had its request read and counted before its
+    // socket closed (Windows doesn't interrupt a blocking read at once): 59 or 60.
+    assert!((loomfox_bridge::listen::BURST - 1..=loomfox_bridge::listen::BURST).contains(&answered), "{answered}");
     // Reconnecting doesn't reset it.
     std::thread::sleep(Duration::from_millis(1100));
     assert!(connect(&phone, qr.at, &qr.key, None).and_then(|mut link| link.ask(json!({ "op": "companies" }))).is_none());
