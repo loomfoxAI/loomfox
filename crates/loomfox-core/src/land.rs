@@ -321,7 +321,7 @@ pub fn land(project: &Project, task: &Task, target: &str, head: Option<&str>) ->
         // Main only moves from the commit checked above to the merge, else nothing moves.
         None => git::merge_commit_into(&repo, target, &before, head, &task::merge_message(task)).map_err(|error| match error {
             git::MergeError::Conflicts(files) => Refused::from(TaskError::Conflicts(files)),
-            git::MergeError::Git(message) => Refused::plain(message),
+            git::MergeError::Moved(message) | git::MergeError::Git(message) => Refused::plain(message),
         })?,
     };
     if let Some(theirs) = theirs {

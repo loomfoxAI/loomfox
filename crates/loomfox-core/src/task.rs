@@ -1193,7 +1193,7 @@ pub(crate) fn merge_commit(repo: &Path, base: &str, branch: &str, task: &Task) -
     }
     git::merge_branch(repo, target, branch, &merge_message(task)).map_err(|error| match error {
         git::MergeError::Conflicts(files) => TaskError::Conflicts(files),
-        git::MergeError::Git(message) => TaskError::Message(message),
+        git::MergeError::Moved(message) | git::MergeError::Git(message) => TaskError::Message(message),
     })
 }
 

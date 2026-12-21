@@ -395,7 +395,7 @@ fn the_merge_refuses_when_main_moved_after_it_was_checked() {
     let moved = head(&repo, "main");
 
     let error = git::merge_commit_into(&repo, "main", &checked, &reviewed_head, "Merge").unwrap_err();
-    assert_eq!(error, git::MergeError::Git("main moved while merging, so nothing was merged.".into()));
+    assert_eq!(error, git::MergeError::Moved("main moved while merging, so nothing was merged.".into()));
     assert_eq!(head(&repo, "main"), moved, "main untouched");
 
     // A branch not checked out anywhere moves only by compare-and-swap from the commit checked.

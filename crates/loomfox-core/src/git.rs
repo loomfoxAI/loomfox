@@ -1534,6 +1534,8 @@ pub fn commits_between(repo: &Path, base: &str, branch: &str) -> Result<Vec<Stri
 pub enum MergeError {
     /// These files changed on both sides.
     Conflicts(Vec<String>),
+    /// A branch isn't at the commit it was to merge at: why.
+    Moved(String),
     Git(String),
 }
 
@@ -1557,7 +1559,7 @@ pub fn merge_branch(repo: &Path, base: &str, branch: &str, message: &str) -> Res
 /// `base_sha` to it (checked again right before), else nothing moves.
 pub fn merge_commit_into(repo: &Path, base: &str, base_sha: &str, branch_sha: &str, message: &str) -> Result<String, MergeError> {
     let base_ref = format!("refs/heads/{base}");
-    let moved = || MergeError::Git(format!("{base} moved while merging, so nothing was merged."));
+    let moved = || MergeError::Moved(format!("{base} moved while merging, so nothing was merged."));
     if commit_of(repo, &base_ref).as_deref() != Some(base_sha) {
         return Err(moved());
     }
