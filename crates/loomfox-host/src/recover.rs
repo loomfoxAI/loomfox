@@ -138,6 +138,10 @@ pub fn resume_run(
     let file = &run.session_file;
     let _claim = claim(&host.dir, file, resume_wait()).map_err(NotResumed::Failed)?;
     let listed = host.list().map_err(|error| NotResumed::Failed(error.to_string()))?;
+    // Ended since it was picked: it takes no mail, and isn't still starting.
+    if !hosted(file, &listed) && loomfox_core::run_end::exit_line(file).is_some() && !lost_with_host(file) {
+        return Err(NotResumed::Cannot("it has ended".into()));
+    }
     if hosted(file, &listed) || launching(run) {
         return Err(NotResumed::Live);
     }
@@ -379,6 +383,7 @@ pub fn mail_run(host: &Host, company: &loomfox_core::Company, run: &loomfox_core
         about,
     };
     loomfox_core::mail::post(&company.path, &to, new)?;
+    loomfox_core::run_end::posted(company, run.n);
     let _ = deliver_resumed(host, &run.session_file);
     Ok(run.n)
 }

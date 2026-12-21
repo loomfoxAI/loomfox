@@ -1753,6 +1753,8 @@ fn channel_folder_trust_is_given_at_hire_or_with_allow_and_never_typed() {
 if grep -qF "\"$here\": {" "$HOME/.claude.json" 2>/dev/null; then
   touch "$HOME/answered-$LOOMFOX_FOX"; exec sleep 60
 fi
+# Ended, it stays a moment: the bot is woken again while its old session is still going away.
+trap '' HUP
 printf ' Quick safety check\r\n \342\235\257 1. Yes, I trust this folder\r\n   2. No, exit\r\n'
 touch "$HOME/prompted-$LOOMFOX_FOX"
 while IFS= read -r line; do printf '%s\n' "$line" >> "$HOME/typed-$LOOMFOX_FOX"; done"#,
@@ -2763,6 +2765,78 @@ fn closing_a_session_ends_its_run_as_closed_by_you() {
     host.close();
 }
 
+/// The exit lines in a session file, each one's `how`.
+#[cfg(unix)]
+fn ends(file: &Path) -> Vec<String> {
+    let text = std::fs::read_to_string(file).unwrap();
+    text.lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|line| line["event"] == "exit")
+        .map(|line| line["how"].as_str().unwrap_or_default().to_string())
+        .collect()
+}
+
+/// You stop a session whose program takes a moment to go, and look, or write, at once: it is
+/// over, never lost with its host, so nothing resumes it, mails it or ends it a second time.
+#[cfg(unix)]
+#[test]
+fn a_stopped_session_is_over_before_its_program_is_gone() {
+    let env = Env::new();
+    let (n, file) = start_one(&env, "trap '' HUP; touch \"$HOME/up\"; while :; do sleep 0.1; done");
+    wait_until("the agent to be up", || env.home.join("up").exists());
+    env.ok(&["send", "--to", &format!("dispatch:{n}"), "--body", "Before"]);
+    // Past a launch's grace, so the app's sweep judges it.
+    backdate(&env, n);
+    let info = hosted(&env, &file).unwrap();
+    let host = loomfox_host::client::Host::connect(&env.host).unwrap();
+    host.kill_session(info.id).unwrap();
+    let listed = host.list().unwrap();
+    assert!(loomfox_core::platform::process_alive(info.pid), "its program still goes: the gap this is about");
+    assert!(listed.iter().all(|other| other.id != info.id));
+    assert_eq!(ends(&file), ["closed"]);
+    assert_eq!(run_record(&env, n).ended_how.as_deref(), Some("closed"));
+    assert!(!loomfox_host::recover::to_recover(&file, &listed), "not lost with the host");
+    // The app looks: nothing left for it to end.
+    assert!(loomfox_core::run_end::reconcile_root(&env.root, Some(&loomfox_host::settle::live_set(&listed))).is_empty());
+    // Its mail went back to Ren. So does mail that gets there just as it ends.
+    use loomfox_core::mail::{Mailbox, hand_over, waiting};
+    let company = loomfox_core::Company::open(&env.company()).unwrap();
+    let (run_box, bot_box) = (Mailbox::Dispatch(n as u32), Mailbox::Worker("ren".into()));
+    let count = |mailbox: &Mailbox| waiting(&company.path, mailbox).len();
+    assert_eq!((count(&run_box), count(&bot_box)), (0, 1));
+    hand_over(&company.path, &bot_box, &run_box).unwrap();
+    assert_eq!((count(&run_box), count(&bot_box)), (1, 0));
+    loomfox_core::run_end::posted(&company, n as u32);
+    assert_eq!((count(&run_box), count(&bot_box)), (0, 1));
+    // Once its program is gone there is still one end, the same one.
+    wait_until("its program to go", || !loomfox_core::platform::process_alive(info.pid));
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(ends(&file), ["closed"]);
+    host.close();
+}
+
+/// A program that exits by itself: its end is on file by the time anyone can see it gone.
+#[cfg(unix)]
+#[test]
+fn a_session_that_exits_is_over_before_it_is_seen_gone() {
+    let env = Env::new();
+    let (_, file) = start_one(&env, "sleep 1; exit 3");
+    wait_until("the session in the host", || hosted(&env, &file).is_some());
+    let host = loomfox_host::client::Host::connect(&env.host).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    // No pause: the first list without it is the one that matters.
+    loop {
+        let listed = host.list().unwrap();
+        if !loomfox_host::settle::live_set(&listed).contains(&file) {
+            assert_eq!(loomfox_core::run_end::exit_line(&file), Some((Some(3), Some("exited".into()))));
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline);
+    }
+    assert_eq!(ends(&file), ["exited"]);
+    host.close();
+}
+
 /// The host dies under the app: the app's link notices, starts a host again and settles the
 /// runs the old one took with it against the new one's (empty) list. Nothing reads Working.
 #[cfg(unix)]
@@ -2813,6 +2887,7 @@ fn when_the_host_is_killed_the_app_reconnects_and_its_runs_end() {
     let ended = loomfox_core::run_end::reconcile_root(&env.root, Some(&live));
     assert_eq!(ended.iter().map(|run| u64::from(run.n)).collect::<Vec<_>>(), vec![n]);
     assert_eq!(run_record(&env, n).ended_how.as_deref(), Some("host_lost"));
+    assert_eq!(ends(&file), ["host_lost"]);
     let session = loomfox_core::usage::read_session(&file, "booking").unwrap();
     let now = loomfox_core::time::now_secs();
     for liveness in [Liveness::Gone, Liveness::Unknown, Liveness::Alive] {
