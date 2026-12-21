@@ -190,6 +190,10 @@ pub fn run_in(dir: &Path, root: Option<PathBuf>) -> io::Result<()> {
         let state = state.clone();
         std::thread::spawn(move || watch_choices(&state));
     }
+    {
+        let state = state.clone();
+        std::thread::spawn(move || retry_stopped(&state));
+    }
     loop {
         match listener.accept() {
             Ok((stream, _)) => {
@@ -823,6 +827,35 @@ fn watch_choices(state: &Shared) {
     }
 }
 
+/// How often [`retry_stopped`] tries.
+const RETRY_EVERY: Duration = Duration::from_secs(3);
+
+/// Types in the message a session's turn was stopped for, when it couldn't go in then
+/// ([`crate::wake::STOPPED`]): its agent won't say that turn ended, so nothing else would try
+/// again, in a chat you have left or with the app closed.
+fn retry_stopped(state: &Shared) {
+    let mut known: std::collections::HashMap<PathBuf, (Option<std::time::SystemTime>, bool)> = Default::default();
+    loop {
+        std::thread::sleep(RETRY_EVERY);
+        let (dir, files): (PathBuf, Vec<PathBuf>) = {
+            let state = lock(state);
+            let live = state.sessions.values().filter(|session| session.pty.is_some());
+            (state.dir.clone(), live.filter_map(|session| session.info.meta["session"].as_str().map(PathBuf::from)).collect())
+        };
+        known.retain(|file, _| files.contains(file));
+        for file in files {
+            let mtime = fs::metadata(&file).and_then(|meta| meta.modified()).ok();
+            let entry = known.entry(file.clone()).or_default();
+            if entry.0 != mtime {
+                *entry = (mtime, crate::wake::stopped(&session::read(&file).unwrap_or_default()));
+            }
+            if entry.1 {
+                crate::wake::deliver(&dir, &file, false);
+            }
+        }
+    }
+}
+
 /// The screen `output` draws, as text: replayed into a terminal of the session's size that
 /// answers nothing.
 fn screen_text(info: &Info, output: &[u8]) -> String {
@@ -862,13 +895,15 @@ pub(crate) fn mark_choice(file: &Path, screen: &str) {
     let event = if choice && latest.is_none_or(|(status, _)| *status != loomfox_agents::SessionStatus::NeedsYou) {
         SessionEvent::Status {
             status: loomfox_agents::SessionStatus::NeedsYou,
-            detail: Some(crate::wake::asking_detail(agent.unwrap_or_default(), file)),
+            detail: Some(crate::wake::choice_detail(agent.unwrap_or_default(), file, screen)),
         }
     } else if !choice && asking {
         // Back to what it was before it asked: Ready after a dialog that came at the end of a
         // turn (so waiting mail can go in), Working mid-turn.
         let before = statuses.iter().rev().skip(1).find(|(_, detail)| !detail.as_deref().is_some_and(crate::wake::is_asking));
-        SessionEvent::Status { status: before.map_or(loomfox_agents::SessionStatus::Working, |(status, _)| *status), detail: None }
+        // Stopped for a message that still waits: it still does ([`retry_stopped`]).
+        let detail = before.and_then(|(_, detail)| detail.clone()).filter(|detail| detail == crate::wake::STOPPED);
+        SessionEvent::Status { status: before.map_or(loomfox_agents::SessionStatus::Working, |(status, _)| *status), detail }
     } else {
         return;
     };

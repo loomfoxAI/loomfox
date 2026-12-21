@@ -2347,7 +2347,8 @@ mod tests {
             assert!(text.starts_with("<esc><paste>The user wrote again"), "{text}");
             assert!(text.contains("message-two") && text.contains("message-one") && text.ends_with("</paste><enter>"), "{text}");
             assert_eq!(left(&company, &run), 0);
-            // One more, straight after: its turn is stopped too, though the agent said nothing yet.
+            // One more, straight after it took that up: its turn is stopped too.
+            says(&run, Working);
             dm(tmp.path(), &host, &company, &spec, "message-three");
             let text = typed(&keys);
             assert_eq!((text.matches("<esc>").count(), text.matches("<enter>").count()), (2, 2), "{text}");
@@ -2368,7 +2369,7 @@ mod tests {
             for text in ["message-one", "message-two"] {
                 let run = dm(tmp.path(), &host, &company, &spec, text);
                 let message = turn::message_key(&turns(&company.path, "fern"));
-                let reply = reply_from_run(&company.path, "fern", run.n, "Done.").unwrap();
+                let reply = reply_from_run(&company.path, "fern", run.n, "Done.", message.as_deref()).unwrap();
                 assert_eq!(reply.answers, message, "{text}");
                 assert!(loomfox_core::workflow_chat::may_act(&company.path, "fern", &reply, message.as_deref()), "{text}");
                 says(&run, Ready);
@@ -2383,17 +2384,108 @@ mod tests {
             let spec = agent("claude", &keys, "ready");
             let run = dm(tmp.path(), &host, &company, &spec, "message-one");
             says(&run, Working);
+            let first = turn::message_key(&turns(&company.path, "fern"));
             say(&company.path, "fern", "message-two", &[]).unwrap();
             let now = turns(&company.path, "fern");
             let (before, second) = (now.len(), turn::message_key(&now).unwrap());
-            reply_from_run(&company.path, "fern", run.n, "late, about one").unwrap();
+            reply_from_run(&company.path, "fern", run.n, "late, about one", first.as_deref()).unwrap();
             let found = || reply_after(turns(&company.path, "fern"), before, "fern", Some(run.n), Some(&second)).map(|turn| turn.text);
             assert_eq!(found(), None);
             hand_dm(&company, &run, ("GOD".into(), "You".into()), "message-two".into(), Some(&second)).unwrap();
             assert_eq!(wake::answer_now(&host.dir, &run.session_file, turn::DM), Delivery::Typed(1));
             assert_eq!(found(), None, "still the old one's");
-            reply_from_run(&company.path, "fern", run.n, "about two").unwrap();
-            assert_eq!(found().as_deref(), Some("about two"));
+            // Its command, slow, outlived the stopped turn: run only now, it still names message one.
+            let slow = reply_from_run(&company.path, "fern", run.n, "slow, about one", first.as_deref()).unwrap();
+            assert_eq!((slow.answers.clone(), found()), (first, None));
+            let may = |reply: &loomfox_core::workflow_chat::Turn| loomfox_core::workflow_chat::may_act(&company.path, "fern", reply, Some(&second));
+            assert!(!may(&slow));
+            // One that names none could be either's, and one naming a message never given is no better:
+            // what they ask for is only offered.
+            for named in [None, Some("2099-01-01T00:00:00Z#9")] {
+                let unsure = reply_from_run(&company.path, "fern", run.n, "whose?", named).unwrap();
+                assert_eq!((unsure.answers.as_deref(), may(&unsure)), (None, false));
+            }
+            let reply = reply_from_run(&company.path, "fern", run.n, "about two", Some(&second)).unwrap();
+            assert!(may(&reply));
+        }
+
+        /// An agent that keeps what is typed in `keys` and draws `after[n]` at its nth lone Esc
+        /// (clearing its screen first), saying nothing of its turn having ended, as Claude Code
+        /// doesn't for a turn stopped with Esc.
+        fn on_esc(keys: &Path, after: &[&str]) -> AgentSpec {
+            let script = r#"$| = 1; my @after = @ARGV; print "ready"; system("stty raw -echo");
+                while (sysread(STDIN, my $got, 65536)) {
+                    open(my $keys, ">>", $ENV{KEYS}); print $keys $got; close $keys;
+                    if ($got =~ /^\e(?!\[)/ && @after) { print "\e[2J\e[H" . shift @after; }
+                }"#;
+            let args = ["-e", script].iter().chain(after).map(|arg| arg.to_string()).collect();
+            AgentSpec { id: "claude".into(), command: "/usr/bin/perl".into(), args, env: vec![("KEYS".into(), keys.to_string_lossy().into_owned())], ..stub() }
+        }
+
+        const REWIND: &str = "Rewind\r\n\r\n Restore the code and/or conversation to the point before\r\n > (current)\r\n Enter to continue - Esc to exit\r\n";
+        const MENU: &str = " Pick one\r\n > 1. This\r\n   2. That\r\n";
+
+        /// A message that couldn't go in after Esc never leaves the session "working" for good:
+        /// it is noted as stopped, not said to ask you something, gets no second Esc, and the
+        /// host types the message in once the screen is back at the prompt.
+        #[test]
+        fn a_stopped_turn_with_no_word_from_its_agent_still_gets_the_message() {
+            let (tmp, host, company) = fixture();
+            let keys = tmp.path().join("keys");
+            let run = dm(tmp.path(), &host, &company, &on_esc(&keys, &[MENU, "prompt"]), "message-one");
+            says(&run, Working);
+            dm(tmp.path(), &host, &company, &on_esc(&keys, &[MENU, "prompt"]), "message-two");
+            assert_eq!((typed(&keys).as_str(), left(&company, &run)), ("<esc>", 1));
+            let records = loomfox_agents::session::read(&run.session_file).unwrap();
+            assert!(wake::stopped(&records), "{records:?}");
+            let last = format!("{:?}", records.last().unwrap());
+            assert!(last.contains("A list is open") && !last.contains("asking"), "{last}");
+            // Tried again while it is open: no second Esc.
+            for _ in 0..2 {
+                assert!(matches!(wake::answer_now(&host.dir, &run.session_file, turn::DM), Delivery::Waiting(1, _)));
+            }
+            assert_eq!(typed(&keys), "<esc>");
+            // You close it in its terminal; nobody asks again but the host.
+            let info = host.list().unwrap().into_iter().find(|info| info.exited.is_none()).unwrap();
+            host.inject(info.id, b"\x1b").unwrap();
+            let start = std::time::Instant::now();
+            while left(&company, &run) > 0 && start.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            let text = typed(&keys);
+            assert!(text.starts_with("<esc><esc><paste>The user wrote again while you worked") && text.contains("message-two") && text.ends_with("<enter>"), "{text}");
+            assert_eq!(text.matches("<esc>").count(), 2, "Loomfox's one and yours: {text}");
+        }
+
+        /// Esc on a turn that was over already can open Claude Code's list of earlier messages:
+        /// closed again, and the message goes in.
+        #[test]
+        fn the_list_an_esc_opened_is_closed_again() {
+            let (tmp, host, company) = fixture();
+            let keys = tmp.path().join("keys");
+            let spec = on_esc(&keys, &[REWIND, "prompt"]);
+            let run = dm(tmp.path(), &host, &company, &spec, "message-one");
+            says(&run, Working);
+            dm(tmp.path(), &host, &company, &spec, "message-two");
+            let text = typed(&keys);
+            assert!(text.starts_with("<esc><esc><paste>") && text.contains("message-two") && text.matches("<enter>").count() == 1, "{text}");
+            assert_eq!(left(&company, &run), 0);
+        }
+
+        /// Two messages one right after the other: the second sends no Esc while the agent hasn't
+        /// taken the first up, as it may still be at its prompt.
+        #[test]
+        fn a_second_quick_message_sends_no_esc_to_a_prompt() {
+            let (tmp, host, company) = fixture();
+            let keys = tmp.path().join("keys");
+            let spec = agent("claude", &keys, "ready");
+            let run = dm(tmp.path(), &host, &company, &spec, "message-one");
+            says(&run, Working);
+            dm(tmp.path(), &host, &company, &spec, "message-two");
+            // Not a word from the agent on message two.
+            dm(tmp.path(), &host, &company, &spec, "message-three");
+            let text = typed(&keys);
+            assert_eq!((text.matches("<esc>").count(), text.matches("<enter>").count(), left(&company, &run)), (1, 2, 0), "{text}");
         }
 
         /// Two messages at once with no session open: one run, and the second is its mail.

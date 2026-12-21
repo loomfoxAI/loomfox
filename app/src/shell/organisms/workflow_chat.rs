@@ -2217,7 +2217,7 @@ mod tests {
             std::fs::create_dir_all(&run).unwrap();
             std::fs::write(run.join("turn.json"), format!(r#"{{"home":"dm","message":"{key}"}}"#)).unwrap();
             let text = "On it.\n```loomfox-action\n{\"tasks\":[{\"title\":\"Old plan\",\"brief\":\"Do it\",\"assignee\":\"reed\",\"project\":\"forge\"}]}\n```";
-            let reply = workflow_chat::reply_from_run(&company, "reed", 1, text).unwrap();
+            let reply = workflow_chat::reply_from_run(&company, "reed", 1, text, None).unwrap();
             assert_eq!(reply.answers.as_deref(), Some(key.as_str()));
             shell.update_in(cx, |shell, _, cx| shell.open_direct("reed".into(), cx));
             cx.run_until_parked();
