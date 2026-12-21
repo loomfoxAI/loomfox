@@ -168,6 +168,8 @@ pub struct Store {
     /// The bridge's private folder: `phones.lock` and `seen.json`.
     dir: PathBuf,
     changing: Mutex<()>,
+    /// Counts resets, so a pairing begun before one can tell (see [`Store::add_if`]).
+    generation: std::sync::atomic::AtomicU64,
 }
 
 impl std::fmt::Debug for Store {
@@ -179,7 +181,7 @@ impl std::fmt::Debug for Store {
 impl Store {
     /// The record in `vault`, its lock and `seen.json` in `dir` ([`dir`]).
     pub fn new(vault: impl Vault + 'static, dir: PathBuf) -> Arc<Self> {
-        Arc::new(Self { vault: Box::new(vault), dir, changing: Mutex::new(()) })
+        Arc::new(Self { vault: Box::new(vault), dir, changing: Mutex::new(()), generation: std::sync::atomic::AtomicU64::new(0) })
     }
 
     /// Holds the bridge's lock file (shared by every Loomfox process) and this store's own
@@ -235,8 +237,9 @@ impl Store {
         self.vault.write(&serde_json::to_vec(kept).map_err(|error| error.to_string())?)
     }
 
-    /// Reads, changes and writes the record (made with a new Mac key if there is none).
-    fn change<T>(&self, change: impl FnOnce(&mut Kept) -> (T, bool)) -> Result<T, String> {
+    /// Reads, changes and writes the record. `change` gets the record (a new one, with a new
+    /// secret, if there is none, and whether it is new) and says whether to write it.
+    fn change<T>(&self, change: impl FnOnce(&mut Kept, bool) -> (T, bool)) -> Result<T, String> {
         self.locked(|| {
             let (mut kept, new) = match self.load()? {
                 Some(kept) => (kept, false),
@@ -246,8 +249,8 @@ impl Store {
                     (Kept { v: 1, secret: hex(&secret), phones: Vec::new() }, true)
                 },
             };
-            let (out, changed) = change(&mut kept);
-            if changed || new {
+            let (out, write) = change(&mut kept, new);
+            if write {
                 self.save(&kept)?;
             }
             Ok(out)
@@ -265,7 +268,7 @@ impl Store {
 
     /// The Mac's key, made (with the record) the first time.
     pub fn mac_key(&self) -> Result<MacKey, String> {
-        self.change(|kept| (unhex32(&kept.secret), false))?.map(|secret| MacKey::from_secret(&secret)).ok_or_else(|| TAMPERED.to_string())
+        self.change(|kept, new| (unhex32(&kept.secret), new))?.map(|secret| MacKey::from_secret(&secret)).ok_or_else(|| TAMPERED.to_string())
     }
 
     /// Every paired phone.
@@ -290,17 +293,31 @@ impl Store {
 
     /// Pairs the phone with `key`: added, or its name updated if it was paired already.
     pub fn add(&self, key: &[u8; 32], name: &str) -> Result<Phone, String> {
+        self.add_if(key, name, || true)?.ok_or_else(|| "not paired".into())
+    }
+
+    /// Pairs the phone only if `still()` holds, asked under the lock right before it is
+    /// written: nothing is written and then taken back. None when it didn't.
+    pub fn add_if(&self, key: &[u8; 32], name: &str, still: impl FnOnce() -> bool) -> Result<Option<Phone>, String> {
         let phone = Phone { key: hex(key), name: clean_name(name), paired: loomfox_core::time::now(), seen: String::new(), via: String::new() };
-        self.change(|kept| {
+        self.change(|kept, _| {
+            if !still() {
+                return (None, false);
+            }
             kept.phones.retain(|each| each.key != phone.key);
             kept.phones.push(phone.clone());
-            (phone.clone(), true)
+            (Some(phone.clone()), true)
         })
+    }
+
+    /// How many times the record was reset (in this process).
+    pub fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Signs out the phone with key `key` (hex). True when it was paired.
     pub fn remove(&self, key: &str) -> Result<bool, String> {
-        self.change(|kept| {
+        self.change(|kept, _| {
             let before = kept.phones.len();
             kept.phones.retain(|each| each.key != key);
             let removed = kept.phones.len() != before;
@@ -328,6 +345,8 @@ impl Store {
     /// one, with a new Mac key.
     pub fn reset(&self) -> Result<(), String> {
         self.locked(|| {
+            // Counted first: a pairing that checks after this sees it, even if the delete fails.
+            self.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.vault.reset()?;
             let _ = std::fs::remove_file(self.seen_file());
             Ok(())

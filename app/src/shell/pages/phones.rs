@@ -163,10 +163,13 @@ impl Shell {
 
     /// Stops the link when no phone is paired and no code is shown, going by the list last
     /// read (an unknown list keeps it).
-    fn stop_phone_link_if_idle(&mut self) {
+    fn stop_phone_link_if_idle(&mut self, cx: &mut Context<Self>) {
         let empty = matches!(&self.phones.listed, Some(Ok(phones)) if phones.is_empty());
-        if self.phones.code.is_none() && empty {
-            self.phones.listener = None;
+        if self.phones.code.is_none() && empty
+            && let Some(listener) = self.phones.listener.take()
+        {
+            // Stopping waits for a pairing in progress, so it happens off the UI thread.
+            cx.background_executor().spawn(async move { drop(listener) }).detach();
         }
     }
 
@@ -205,7 +208,7 @@ impl Shell {
                     Ok(code) => this.phones.code = Some(code),
                     Err(error) => {
                         this.phones.error = Some(error);
-                        this.stop_phone_link_if_idle();
+                        this.stop_phone_link_if_idle(cx);
                     },
                 }
                 this.tick_phones(cx);
@@ -220,7 +223,7 @@ impl Shell {
             listener.cancel_code();
         }
         self.phones.code = None;
-        self.stop_phone_link_if_idle();
+        self.stop_phone_link_if_idle(cx);
         cx.notify();
     }
 
@@ -252,7 +255,7 @@ impl Shell {
                 }
                 this.phones.listed = Some(listed);
                 this.phones.listed_at.set(Some(Instant::now()));
-                this.stop_phone_link_if_idle();
+                this.stop_phone_link_if_idle(cx);
                 cx.notify();
             });
         })
@@ -309,7 +312,7 @@ impl Shell {
                     let live = this.phones.listener.as_ref().is_some_and(|listener| listener.code_shown());
                     if !live && this.phones.code.is_some() {
                         this.phones.code = None;
-                        this.stop_phone_link_if_idle();
+                        this.stop_phone_link_if_idle(cx);
                     }
                     // A phone that pairs with the code shown joins the list.
                     this.phones_changed();

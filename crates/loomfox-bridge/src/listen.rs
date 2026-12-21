@@ -116,6 +116,9 @@ struct Shared {
     backoff: Mutex<HashMap<IpAddr, (u32, Instant)>>,
     /// One phone action at a time, and none while a phone is being signed out.
     acting: Mutex<()>,
+    /// Held through a pairing (stop check, burn, write), and by sign-out, reset and stopping,
+    /// so none of those lands in the middle of one. Never taken by the UI thread's reads.
+    pairing: Mutex<()>,
     pause: Option<Pause>,
     answer: Box<dyn Fn(proto::Request) -> Result<serde_json::Value, String> + Send + Sync>,
 }
@@ -145,6 +148,7 @@ impl Listener {
             next_id: AtomicU64::new(0),
             backoff: Mutex::new(HashMap::new()),
             acting: Mutex::new(()),
+            pairing: Mutex::new(()),
             pause: config.pause,
             answer: Box::new(move |request| proto::answer(&service, request)),
         });
@@ -210,6 +214,7 @@ impl Listener {
     /// Signs out the phone with key `key` (hex): it is forgotten and its connections end now.
     /// Waits for an action it is taking to finish, and none starts after.
     pub fn sign_out(&self, key: &str) -> Result<bool, String> {
+        let _pairing = self.shared.pairing.lock().unwrap_or_else(|poison| poison.into_inner());
         let _acting = self.shared.acting.lock().unwrap_or_else(|poison| poison.into_inner());
         let removed = self.shared.phones.remove(key)?;
         if let Some(key) = store::unhex32(key) {
@@ -221,6 +226,7 @@ impl Listener {
     /// Remove all phones: every phone is signed out and cut off, the record (tampered or not)
     /// deleted, and the Mac gets a new key the next time it listens.
     pub fn reset(&self) -> Result<(), String> {
+        let _pairing = self.shared.pairing.lock().unwrap_or_else(|poison| poison.into_inner());
         let _acting = self.shared.acting.lock().unwrap_or_else(|poison| poison.into_inner());
         self.cancel_code();
         self.shared.phones.reset()?;
@@ -244,7 +250,11 @@ impl Listener {
 
 impl Drop for Listener {
     fn drop(&mut self) {
+        // Set first, so a pairing in progress refuses at its write instead of finishing; then
+        // again under the pairing lock, which waits that pairing out.
+        self.shared.stop.store(true, Ordering::SeqCst);
         {
+            let _pairing = self.shared.pairing.lock().unwrap_or_else(|poison| poison.into_inner());
             let mut offer = self.shared.offer.lock().unwrap_or_else(|poison| poison.into_inner());
             *offer = None;
             self.shared.stop.store(true, Ordering::SeqCst);
@@ -503,8 +513,12 @@ fn serve(shared: &Shared, stream: TcpStream, peer: SocketAddr, id: u64, proven: 
 
     if let Who::Pairing(token) = who {
         shared.pause("pair");
-        // Stop check and burn under one hold of the offer's lock (Drop clears the offer and
-        // sets `stop` under it too): two phones with the same code can't both be paired.
+        // The whole pairing under the pairing lock, which sign-out, reset and stopping take
+        // too: none of them can land between the burn and the write.
+        let _pairing = shared.pairing.lock().unwrap_or_else(|poison| poison.into_inner());
+        let generation = shared.phones.generation();
+        // Stop check and burn under the offer's lock, held only briefly (the app reads the
+        // offer every second): two phones with the same code can't both be paired.
         {
             let mut offer = shared.offer.lock().unwrap_or_else(|poison| poison.into_inner());
             if shared.stop.load(Ordering::SeqCst) {
@@ -514,13 +528,11 @@ fn serve(shared: &Shared, stream: TcpStream, peer: SocketAddr, id: u64, proven: 
                 return Err("the code was used or cancelled meanwhile".into());
             }
         }
-        // Stored outside that lock (the lock file and the Keychain can be slow, and the app
-        // reads the offer every second). A listener that stopped meanwhile takes it back, so
-        // none stays paired once the listener has stopped.
-        shared.phones.add(&phone, &hello.name)?;
-        if shared.stop.load(Ordering::SeqCst) {
-            let _ = shared.phones.remove(&store::hex(&phone));
-            return Err("stopped".into());
+        shared.pause("burned");
+        // Stop and resets are checked again under the store's lock, right before the write.
+        let still = || !shared.stop.load(Ordering::SeqCst) && shared.phones.generation() == generation;
+        if shared.phones.add_if(&phone, &hello.name, still)?.is_none() {
+            return Err("stopped or reset meanwhile".into());
         }
     }
     if shared.stop.load(Ordering::SeqCst) {

@@ -546,3 +546,65 @@ fn a_phone_gets_two_connections_and_one_budget_of_requests() {
     std::thread::sleep(Duration::from_millis(1100));
     assert!(connect(&phone, qr.at, &qr.key, None).and_then(|mut link| link.ask(json!({ "op": "companies" }))).is_none());
 }
+
+/// Starts pairing a new phone with a code shown now, on another thread.
+fn try_pairing(fixture: &Fixture) -> (Phone, Qr, std::thread::JoinHandle<Option<serde_json::Value>>) {
+    let phone = Phone::new();
+    let (uri, _) = fixture.listener.show_code().unwrap();
+    let qr = scan(&uri);
+    let (private, public) = (phone.private.clone(), phone.public.clone());
+    let (token, at, key) = (qr.token.clone(), qr.at, qr.key);
+    let trying = std::thread::spawn(move || {
+        let phone = Phone { private, public };
+        connect(&phone, at, &key, Some(&token)).and_then(|mut link| link.ask(json!({ "op": "needs" })))
+    });
+    (phone, qr, trying)
+}
+
+#[test]
+fn removing_all_phones_during_a_pairing_pairs_nothing() {
+    // Before the code is used, and right after it is burned but before the phone is written.
+    for point in ["pair", "burned"] {
+        let (pause, reached, go) = pause_at(point);
+        let fixture = fixture_with(Some(pause));
+        let (phone, qr, trying) = try_pairing(&fixture);
+        reached.recv_timeout(Duration::from_secs(10)).unwrap();
+        std::thread::scope(|scope| {
+            let resetting = scope.spawn(|| fixture.listener.reset());
+            if point == "burned" {
+                // It waits for the pairing in progress rather than landing inside it.
+                std::thread::sleep(Duration::from_millis(300));
+                assert!(!resetting.is_finished(), "{point}: reset waits for the pairing");
+            } else {
+                while !resetting.is_finished() {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            go.send(()).unwrap();
+            resetting.join().unwrap().unwrap();
+        });
+        let _ = trying.join().unwrap();
+        assert!(paired(&fixture).is_empty(), "{point}: nothing stays paired");
+        assert!(connect(&phone, qr.at, &qr.key, None).is_none(), "{point}: no way back in without a code");
+    }
+}
+
+#[test]
+fn stopping_during_a_pairing_pairs_nothing() {
+    for point in ["pair", "burned"] {
+        let (pause, reached, go) = pause_at(point);
+        let fixture = fixture_with(Some(pause));
+        let (_phone, _qr, trying) = try_pairing(&fixture);
+        reached.recv_timeout(Duration::from_secs(10)).unwrap();
+        let Fixture { _tmp, listener, store, .. } = fixture;
+        let stopping = std::thread::spawn(move || drop(listener));
+        if point == "burned" {
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(!stopping.is_finished(), "{point}: stopping waits for the pairing");
+        }
+        go.send(()).unwrap();
+        stopping.join().unwrap();
+        assert!(trying.join().unwrap().is_none(), "{point}: no answer");
+        assert!(store.list().unwrap().is_empty(), "{point}: nothing paired");
+    }
+}
