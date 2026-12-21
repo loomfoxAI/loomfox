@@ -1835,7 +1835,7 @@ mod tests {
             cx.run_until_parked();
             assert!(cx.debug_bounds("dm-held-open").is_some(), "Open in Needs you is drawn");
             // Allowed: back to the live line.
-            loomfox_core::approval::folder_allowed(&company, Some("reed"), &item.access.unwrap().target);
+            loomfox_core::approval::folder_allowed(&company, Some("reed"), &item.access.unwrap().target).unwrap();
             shell.update_in(cx, |shell, _, cx| shell.reload_now(cx));
             cx.run_until_parked();
             assert!(cx.debug_bounds("dm-busy").is_some() && cx.debug_bounds("dm-held-open").is_none(), "Thinking again");

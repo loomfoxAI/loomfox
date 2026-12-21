@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, GetFileInformationByHandle,
+    BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FileIdInfo, GetFileInformationByHandle,
+    GetFileInformationByHandleEx,
 };
 use windows_sys::Win32::System::Threading::{CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW};
 
@@ -99,6 +100,23 @@ pub fn file_id(path: &Path) -> Option<i64> {
     }
     let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
     Some((index ^ (u64::from(info.dwVolumeSerialNumber) << 32)) as i64)
+}
+
+/// `path`, a file or a folder, opened to read without following a link.
+pub fn open_any(path: &Path) -> io::Result<std::fs::File> {
+    std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS).open(path)
+}
+
+/// What tells one open file from another: its volume and its 128-bit file id.
+pub fn identity(file: &std::fs::File) -> io::Result<(u64, [u8; 16])> {
+    // SAFETY: a plain struct of numbers, for which all zeroes is a value.
+    let mut id: FILE_ID_INFO = unsafe { std::mem::zeroed() };
+    // SAFETY: the handle is open for the call, and `id` is sized for the class asked.
+    let ok = unsafe { GetFileInformationByHandleEx(file.as_raw_handle(), FileIdInfo, (&mut id as *mut FILE_ID_INFO).cast(), size_of::<FILE_ID_INFO>() as u32) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((id.VolumeSerialNumber, id.FileId.Identifier))
 }
 
 /// Windows has no signal mask to inherit.

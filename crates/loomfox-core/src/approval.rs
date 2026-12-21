@@ -86,7 +86,8 @@
 //!
 //! Like tasks, new files are created exclusively and changes re-read the file and replace it
 //! atomically ([`crate::write_atomic`]: a symlink in the folder is replaced, never written
-//! through).
+//! through). One change at a time ([`crate::record_lock`]), and the first answer stands: a later
+//! one is refused.
 //!
 //! Hiring: when a fox asks for a new fox, the fox's folder is made at once with
 //! `status = "pending"` (it shows in the org chart as waiting for you, and can't be given tasks
@@ -97,6 +98,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::record_lock::RecordLock;
 use crate::time;
 
 pub mod blocks;
@@ -883,21 +885,57 @@ pub fn create(company: &Path, new: &NewApproval) -> Result<Approval, String> {
     }
 }
 
-/// Re-reads the approval's file, applies `change`, and writes it back atomically.
+/// [`edit`], for a change that is never refused.
 fn update(approval: &Approval, change: impl FnOnce(&mut Meta)) -> Result<Approval, String> {
+    edit(approval, |meta| {
+        change(meta);
+        Ok(())
+    })
+}
+
+/// Reads the approval's file, applies `change` and writes it back, with nobody else editing it
+/// meanwhile ([`RecordLock`]). `approval` only says which: what `change` gets is as the file says
+/// now, so it looks there at whatever it depends on (is it decided?). Refused by `change`, or not
+/// locked in time: nothing is written.
+fn edit(approval: &Approval, change: impl FnOnce(&mut Meta) -> Result<(), String>) -> Result<Approval, String> {
+    let _lock = lock(approval.file.parent().unwrap_or(&approval.file))?;
+    edit_locked(approval, change)
+}
+
+/// The one lock on a company's approvals (`dir`, [`dir`]): some changes read several of them, or
+/// make one if there is none.
+fn lock(dir: &Path) -> Result<RecordLock, String> {
+    RecordLock::take(dir, "An approval")
+}
+
+/// [`update`], by whoever holds the lock.
+fn update_locked(approval: &Approval, change: impl FnOnce(&mut Meta)) -> Result<Approval, String> {
+    edit_locked(approval, |meta| {
+        change(meta);
+        Ok(())
+    })
+}
+
+/// [`edit`], by whoever holds the lock.
+fn edit_locked(approval: &Approval, change: impl FnOnce(&mut Meta) -> Result<(), String>) -> Result<Approval, String> {
     let (mut meta, body) = crate::read_regular(&approval.file)
         .as_deref()
         .and_then(parse_file)
         .ok_or_else(|| format!("{} can't be read as an approval.", approval.file.display()))?;
-    change(&mut meta);
+    change(&mut meta)?;
     crate::write_atomic(&approval.file, render(&meta, &body)?.as_bytes())
         .map_err(|error| format!("{}: {error}", approval.file.display()))?;
     Ok(from(approval.n, approval.stem.clone(), meta, body, approval.file.clone()))
 }
 
+/// Refuses a change to an approval you have answered.
+fn undecided(n: u32, meta: &Meta) -> Result<(), String> {
+    if meta.status.decided() { Err(format!("Approval {n} was already decided: {}.", meta.status.label().to_lowercase())) } else { Ok(()) }
+}
+
 /// Whether `a` and `b` ask the same thing: every field an action uses (what it asks, for whom,
 /// where, its body), apart from bookkeeping (its status, when it was answered or set aside, its
-/// questions).
+/// questions, why nothing came of an answer).
 pub fn same_for_action(a: &Approval, b: &Approval) -> bool {
     let plain = |item: &Approval| Approval {
         status: Status::Pending,
@@ -914,7 +952,10 @@ pub fn same_for_action(a: &Approval, b: &Approval) -> bool {
 /// Records your decision. `Approved`, `ChangesRequested` or `Declined`; a decided approval
 /// can't be decided again. For a hire, approving makes the pending fox a normal one and
 /// declining moves its folder to the Trash (`trash`). `approval` is what you decided on: one
-/// whose file says anything else, then or as it is written, is refused.
+/// whose file says anything else is refused.
+///
+/// The lock is held from the check to the save, so of two answers only the one that stands is
+/// carried out. One that can't be carried out isn't saved: the request still waits for you.
 pub fn decide(
     company: &Path,
     approval: &Approval,
@@ -925,59 +966,58 @@ pub fn decide(
     if !status.decided() {
         return Err("Decide with approve, request-changes or decline.".into());
     }
+    let _lock = lock(&dir(company))?;
     let current = get(company, &approval.n.to_string())?;
+    if current.status.decided() {
+        return Err(format!("Approval {} was already decided: {}.", current.n, current.status.label().to_lowercase()));
+    }
     // What you decided on is what is decided: a file changed since then is refused.
+    let changed = || format!("Approval {} changed since it was shown, so nothing was decided. Look at it again.", current.n);
     if !same_for_action(approval, &current) {
-        return Err(format!("Approval {} changed since it was shown, so nothing was decided. Look at it again.", current.n));
+        return Err(changed());
     }
     // Allow grants the folder and wakes the bot again; Not now sets it aside (`access_not_now`).
     if current.kind == Kind::Access {
         return Err("An access request is answered with Allow or Not now, in Needs you or the channel.".into());
     }
-    if current.status.decided() {
-        return Err(format!("Approval {} was already decided: {}.", current.n, current.status.label().to_lowercase()));
-    }
-    if let (Kind::Hire, Some(hire)) = (current.kind, &current.hire) {
-        match status {
-            Status::Approved => {
-                crate::fox::set_pending(company, &hire.fox, false)?;
-                let event = crate::activity::Event::new(crate::activity::verb::HIRED).fox(Some(&hire.fox));
-                crate::activity::append(company, &event.detail(hire.name.clone()));
-            },
-            Status::Declined => {
-                if let Some(trash) = trash {
-                    crate::fox::trash_pending(company, &hire.fox, trash)?;
-                }
-            },
-            _ => {},
-        }
-    }
-    if let (Kind::Connector, Some(ask), Status::Approved) = (current.kind, &current.connector, status) {
-        grant_connector(company, ask)?;
-    }
+    let acted = carry_out(company, &current, status, trash)?;
     let note = note.map(str::trim).filter(|note| !note.is_empty()).map(str::to_string);
-    update_same(&current, approval, |meta| {
+    let decided = edit_locked(&current, |meta| {
+        undecided(current.n, meta)?;
+        // Changed in an editor since, which takes no lock.
+        let now = from(current.n, current.stem.clone(), meta.clone(), current.body.clone(), current.file.clone());
+        if !same_for_action(&now, approval) {
+            return Err(changed());
+        }
         meta.status = status;
         meta.decision_note = note;
         meta.decided_at = Some(time::now());
         meta.snoozed_until = None;
-    })
+        Ok(())
+    });
+    match decided {
+        Err(why) if acted => Err(format!("Your answer to approval {} was carried out but couldn't be saved, so it still waits. {why}", current.n)),
+        decided => decided,
+    }
 }
 
-/// [`update`], only if what it reads back is still what `expected` says ([`same_for_action`]):
-/// else nothing is written.
-fn update_same(approval: &Approval, expected: &Approval, change: impl FnOnce(&mut Meta)) -> Result<Approval, String> {
-    let (mut meta, body) = crate::read_regular(&approval.file)
-        .as_deref()
-        .and_then(parse_file)
-        .ok_or_else(|| format!("{} can't be read as an approval.", approval.file.display()))?;
-    let now = from(approval.n, approval.stem.clone(), meta.clone(), body.clone(), approval.file.clone());
-    if !same_for_action(&now, expected) {
-        return Err(format!("Approval {} changed since it was shown, so nothing was decided. Look at it again.", approval.n));
+/// What your decision does by itself: the bot joins, or its folder goes to the Trash; the
+/// connector is given. Whether there was anything to do.
+fn carry_out(company: &Path, item: &Approval, status: Status, trash: Option<&Path>) -> Result<bool, String> {
+    match (item.kind, status, &item.hire, &item.connector) {
+        (Kind::Hire, Status::Approved, Some(hire), _) => {
+            crate::fox::set_pending(company, &hire.fox, false)?;
+            let event = crate::activity::Event::new(crate::activity::verb::HIRED).fox(Some(&hire.fox));
+            crate::activity::append(company, &event.detail(hire.name.clone()));
+        },
+        (Kind::Hire, Status::Declined, Some(hire), _) => match trash {
+            Some(trash) => crate::fox::trash_pending(company, &hire.fox, trash)?,
+            None => return Ok(false),
+        },
+        (Kind::Connector, Status::Approved, _, Some(ask)) => grant_connector(company, ask)?,
+        _ => return Ok(false),
     }
-    change(&mut meta);
-    crate::write_atomic(&approval.file, render(&meta, &body)?.as_bytes()).map_err(|error| format!("{}: {error}", approval.file.display()))?;
-    Ok(from(approval.n, approval.stem.clone(), meta, body, approval.file.clone()))
+    Ok(true)
 }
 
 /// Gives `ask.fox` the connector `ask.id` at its access level: the company's own if it has it,
@@ -1065,9 +1105,11 @@ pub fn ask_again(item: &Approval) -> Result<Approval, String> {
         return Ok(item.clone());
     }
     update(item, |meta| {
-        meta.status = Status::Pending;
-        meta.decision_note = None;
-        meta.decided_at = None;
+        if meta.status == Status::Declined {
+            meta.status = Status::Pending;
+            meta.decision_note = None;
+            meta.decided_at = None;
+        }
     })
 }
 
@@ -1149,7 +1191,8 @@ fn folder_copy(names: &[String], ask: &AccessRequest, channel: Option<&str>) -> 
 /// there is one already (open, or set aside with Not now), it is kept as it is, with who waits and
 /// what it is for brought up to date, and returned.
 pub fn ask_folder(company: &Path, new: &NewAccessRequest) -> Result<Approval, String> {
-    merge_folder_asks(company);
+    let _lock = lock(&dir(company))?;
+    merge_locked(company);
     let mut ask = new.ask.clone();
     ask.kind = AccessKind::FolderTrust;
     let name = &new.name;
@@ -1179,7 +1222,7 @@ pub fn ask_folder(company: &Path, new: &NewAccessRequest) -> Result<Approval, St
             ask.session = ask.session.or(old.session);
             ask.task = ask.task.or(old.task);
             ask.prompt = ask.prompt.or(old.prompt);
-            return update(&item, |meta| {
+            return update_locked(&item, |meta| {
                 meta.access = Some(ask);
                 if meta.channel.is_none() {
                     meta.channel = new.channel.clone();
@@ -1211,7 +1254,7 @@ pub fn ask_folder(company: &Path, new: &NewAccessRequest) -> Result<Approval, St
         if group == old && !joined {
             return Ok(item);
         }
-        return update(&item, |meta| {
+        return update_locked(&item, |meta| {
             apply_copy(meta, &group, &names, channel.as_deref());
             meta.access = Some(group);
             if meta.channel.is_none() {
@@ -1261,6 +1304,15 @@ fn apply_copy(meta: &mut Meta, group: &AccessRequest, names: &[String], channel:
 /// asked for the whole folder), become one: the oldest keeps every waiting bot, the others are
 /// closed with "Merged into n". Safe to run again; reading the list never calls it.
 pub fn merge_folder_asks(company: &Path) {
+    // Being changed right now: next time.
+    if dir(company).is_dir()
+        && let Ok(_lock) = lock(&dir(company))
+    {
+        merge_locked(company);
+    }
+}
+
+fn merge_locked(company: &Path) {
     let mut open: Vec<Approval> = list(company).into_iter().filter(is_open_folder_ask).filter(|item| item.access.as_ref().is_some_and(|ask| ask.project.is_none())).collect();
     open.sort_by_key(|item| item.n);
     let mut done: Vec<usize> = Vec::new();
@@ -1290,7 +1342,7 @@ pub fn merge_folder_asks(company: &Path) {
         let names: Vec<String> = group.waiters().iter().map(|waiter| bot_name(company, &waiter.fox)).collect();
         let channel = keep.channel.clone();
         refresh_group(&mut group, &names, channel.as_deref());
-        let merged = update(keep, |meta| {
+        let merged = update_locked(keep, |meta| {
             apply_copy(meta, &group, &names, channel.as_deref());
             meta.access = Some(group);
             if pending && meta.status != Status::Pending {
@@ -1304,7 +1356,8 @@ pub fn merge_folder_asks(company: &Path) {
         }
         let n = keep.n;
         for other in same {
-            let _ = update(&open[other], |meta| {
+            // Not closed now: it is still open, and merged next time.
+            let _ = update_locked(&open[other], |meta| {
                 meta.status = Status::Declined;
                 meta.decision_note = Some(format!("{MERGED}{n}"));
                 meta.decided_at.get_or_insert_with(time::now);
@@ -1317,42 +1370,50 @@ pub fn merge_folder_asks(company: &Path) {
 
 /// You allowed project `project` for `fox`: its folder-trust requests for that project are
 /// approved. Returns the ones that were open (or set aside), as they were.
-pub fn project_allowed(company: &Path, fox: &str, project: &str) -> Vec<Approval> {
+pub fn project_allowed(company: &Path, fox: &str, project: &str) -> Result<Vec<Approval>, String> {
     approve_where(company, |ask| ask.fox == fox && ask.project.as_deref() == Some(project))
 }
 
 /// [`project_allowed`] for the one folder `path` of `project` that `fox` may now work in: the
 /// requests about its other folders stay open.
-pub fn project_folder_allowed(company: &Path, fox: &str, project: &str, path: &str) -> Vec<Approval> {
+pub fn project_folder_allowed(company: &Path, fox: &str, project: &str, path: &str) -> Result<Vec<Approval>, String> {
     approve_where(company, |ask| ask.fox == fox && ask.project.as_deref() == Some(project) && same_folder(&ask.target, path))
 }
 
-fn approve_where(company: &Path, matches: impl Fn(&AccessRequest) -> bool) -> Vec<Approval> {
+fn approve_where(company: &Path, matches: impl Fn(&AccessRequest) -> bool) -> Result<Vec<Approval>, String> {
+    if !dir(company).is_dir() {
+        return Ok(Vec::new());
+    }
+    let _lock = lock(&dir(company))?;
     let open: Vec<Approval> = list(company)
         .into_iter()
         .filter(|item| item.kind == Kind::Access && item.status != Status::Approved)
         .filter(|item| item.access.as_ref().is_some_and(|ask| ask.kind == AccessKind::FolderTrust && matches(ask)))
         .collect();
     for item in &open {
-        let _ = update(item, |meta| {
+        update_locked(item, |meta| {
             meta.status = Status::Approved;
             meta.decided_at = Some(time::now());
             meta.snoozed_until = None;
             meta.decision_note = None;
-        });
+        })?;
     }
-    open
+    Ok(open)
 }
 
 /// You allowed `path` for `fox` (or, with `fox` None, for every bot): the folder-trust requests
 /// for it are approved. For one bot, it stops waiting on a request that several wait on, and the
 /// request is approved once nobody waits on it. Returns the ones that were open (or set aside),
 /// as they were.
-pub fn folder_allowed(company: &Path, fox: Option<&str>, path: &str) -> Vec<Approval> {
+pub fn folder_allowed(company: &Path, fox: Option<&str>, path: &str) -> Result<Vec<Approval>, String> {
     let Some(fox) = fox else {
         return approve_where(company, |ask| ask.project.is_none() && same_folder(&ask.target, path));
     };
     let mut released = Vec::new();
+    if !dir(company).is_dir() {
+        return Ok(released);
+    }
+    let _lock = lock(&dir(company))?;
     for item in list(company).into_iter().filter(is_open_folder_ask) {
         let Some(ask) = item.access.as_ref().filter(|ask| ask.project.is_none() && same_folder(&ask.target, path)) else { continue };
         let mut waiters = ask.waiters();
@@ -1362,17 +1423,17 @@ pub fn folder_allowed(company: &Path, fox: Option<&str>, path: &str) -> Vec<Appr
         waiters.retain(|waiter| waiter.fox != fox);
         released.push(item.clone());
         if waiters.is_empty() {
-            let _ = update(&item, |meta| {
+            update_locked(&item, |meta| {
                 meta.status = Status::Approved;
                 meta.decided_at = Some(time::now());
                 meta.snoozed_until = None;
                 meta.decision_note = None;
-            });
+            })?;
         } else {
-            let _ = reword_waiters(company, &item, waiters);
+            reword_waiters(company, &item, waiters)?;
         }
     }
-    released
+    Ok(released)
 }
 
 /// `item` for the bots in `waiters` only, worded for them.
@@ -1381,7 +1442,7 @@ fn reword_waiters(company: &Path, item: &Approval, waiters: Vec<Waiter>) -> Resu
     group.set_waiters(waiters);
     let names: Vec<String> = group.waiters().iter().map(|waiter| bot_name(company, &waiter.fox)).collect();
     refresh_group(&mut group, &names, item.channel.as_deref());
-    update(item, |meta| {
+    update_locked(item, |meta| {
         apply_copy(meta, &group, &names, item.channel.as_deref());
         meta.access = Some(group);
     })
@@ -1393,12 +1454,14 @@ pub fn access_not_now(approval: &Approval) -> Result<Approval, String> {
     if approval.kind != Kind::Access {
         return Err("Only an access request is set aside with Not now.".into());
     }
-    let set = update(approval, |meta| {
-        if meta.status != Status::Approved {
-            meta.status = Status::Declined;
-            meta.decision_note = Some(NOT_NOW.into());
-            meta.decided_at = Some(time::now());
+    let set = edit(approval, |meta| {
+        if meta.status == Status::Approved {
+            return Err(format!("Approval {} was already answered: approved.", approval.n));
         }
+        meta.status = Status::Declined;
+        meta.decision_note = Some(NOT_NOW.into());
+        meta.decided_at = Some(time::now());
+        Ok(())
     })?;
     // A direct message waiting on it is dropped: it never starts by itself later.
     if let (Some(ask), Some(company)) = (&set.access, set.file.ancestors().find(|dir| dir.join("company.toml").is_file())) {
@@ -1417,7 +1480,11 @@ pub const NOT_NOW: &str = "Not now";
 
 /// Bot `fox` was removed: it stops waiting on access requests, and the ones nobody else waits
 /// on are closed.
-pub fn drop_access_requests(company: &Path, fox: &str) {
+pub fn drop_access_requests(company: &Path, fox: &str) -> Result<(), String> {
+    if !dir(company).is_dir() {
+        return Ok(());
+    }
+    let _lock = lock(&dir(company))?;
     for item in list(company).into_iter().filter(|item| item.kind == Kind::Access && item.status != Status::Approved) {
         let Some(ask) = &item.access else { continue };
         let mut waiters = ask.waiters();
@@ -1426,50 +1493,50 @@ pub fn drop_access_requests(company: &Path, fox: &str) {
         }
         waiters.retain(|waiter| waiter.fox != fox);
         if waiters.is_empty() || ask.project.is_some() {
-            let _ = update(&item, |meta| {
+            update_locked(&item, |meta| {
                 meta.status = Status::Declined;
                 meta.decision_note = Some("The bot was removed.".into());
                 meta.decided_at.get_or_insert_with(time::now);
-            });
+            })?;
         } else {
-            let _ = reword_waiters(company, &item, waiters);
+            reword_waiters(company, &item, waiters)?;
         }
     }
+    Ok(())
 }
 
 /// Marks an approved browser step as taken, so the approval can't be used for another.
 pub fn mark_used(approval: &Approval) -> Result<Approval, String> {
-    let mut taken = false;
-    let marked = update(approval, |meta| {
-        if let (Status::Approved, Some(step)) = (meta.status, meta.browser.as_mut())
-            && !step.used
-        {
+    edit(approval, |meta| match (meta.status, meta.browser.as_mut()) {
+        (Status::Approved, Some(step)) if !step.used => {
             step.used = true;
-            taken = true;
-        }
-    })?;
-    if !taken {
-        return Err(format!("Approval {} isn't an approved browser step that's still unused.", approval.n));
-    }
-    Ok(marked)
+            Ok(())
+        },
+        _ => Err(format!("Approval {} isn't an approved browser step that's still unused.", approval.n)),
+    })
 }
 
 /// Sets how long an approved simulator grant lasts, as the user answered: for the task, or
 /// once. Only the user's answer calls this.
 pub fn set_simulator_scope(approval: &Approval, scope: Scope) -> Result<Approval, String> {
-    update(approval, |meta| {
+    edit(approval, |meta| {
+        undecided(approval.n, meta)?;
         if let Some(ask) = meta.simulator.as_mut() {
             ask.scope = Some(scope);
         }
+        Ok(())
     })
 }
 
 /// Marks a once grant for the simulator as used by its step.
 pub fn mark_simulator_used(approval: &Approval) -> Result<Approval, String> {
-    update(approval, |meta| {
-        if let Some(ask) = meta.simulator.as_mut() {
+    edit(approval, |meta| match meta.simulator.as_mut() {
+        Some(ask) if ask.used => Err(format!("Approval {} was for one step, and it was used already.", approval.n)),
+        Some(ask) => {
             ask.used = true;
-        }
+            Ok(())
+        },
+        None => Ok(()),
     })
 }
 
@@ -1485,15 +1552,14 @@ pub fn give_back(approval: &Approval) -> Result<Approval, String> {
 
 /// Puts the approval aside until `until` (RFC 3339); it comes back by itself then.
 pub fn snooze(approval: &Approval, until: &str) -> Result<Approval, String> {
-    if approval.status.decided() {
-        return Err(format!("Approval {} is already decided.", approval.n));
-    }
     if time::parse_rfc3339(until).is_none() {
         return Err(format!("Snooze until a date and time like 2026-12-11T09:00:00Z, not {until}."));
     }
-    update(approval, |meta| {
+    edit(approval, |meta| {
+        undecided(approval.n, meta)?;
         meta.status = Status::Snoozed;
         meta.snoozed_until = Some(until.to_string());
+        Ok(())
     })
 }
 
@@ -1526,13 +1592,12 @@ pub fn ask(approval: &Approval, by: &str, text: &str) -> Result<(Approval, usize
     if text.is_empty() {
         return Err("Write your question first.".into());
     }
-    if approval.status.decided() {
-        return Err(format!("Approval {} is already decided.", approval.n));
-    }
     let mut ix = 0;
-    let asked = update(approval, |meta| {
+    let asked = edit(approval, |meta| {
+        undecided(approval.n, meta)?;
         meta.questions.push(Question { by: by.to_string(), text: text.to_string(), at: time::now(), ..Question::default() });
         ix = meta.questions.len() - 1;
+        Ok(())
     })?;
     Ok((asked, ix))
 }
@@ -1546,27 +1611,24 @@ pub fn set_question_mail(approval: &Approval, ix: usize, mail: &str) -> Result<A
     })
 }
 
-/// Records `text` as the answer to the question still open (the latest one without an
-/// answer); question `ix` when given. Refused when nothing waits for an answer.
+/// Records `text` as the answer to the question still open (the latest one without an answer);
+/// question `ix` when given. One answered already, when none is open the latest, gets it after what
+/// it has. Refused when nothing was asked.
 pub fn answer(approval: &Approval, ix: Option<usize>, text: &str) -> Result<Approval, String> {
     let text = text.trim();
     if text.is_empty() {
         return Err("Write the answer.".into());
     }
-    let current = crate::read_regular(&approval.file).as_deref().and_then(parse_file).map(|(meta, _)| meta.questions).unwrap_or_default();
-    let at = match ix {
-        Some(ix) if current.get(ix).is_some() => ix,
-        Some(_) => return Err(format!("Approval {} has no such question.", approval.n)),
-        None => current
-            .iter()
-            .rposition(|question| question.answer.is_none())
-            .ok_or_else(|| format!("Nothing was asked on approval {} that waits for an answer.", approval.n))?,
-    };
-    update(approval, |meta| {
-        if let Some(question) = meta.questions.get_mut(at) {
-            question.answer = Some(text.to_string());
-            question.answered_at = Some(time::now());
-        }
+    edit(approval, |meta| {
+        let open = meta.questions.iter().rposition(|question| question.answer.is_none());
+        let at = ix.or(open).or(meta.questions.len().checked_sub(1)).ok_or_else(|| format!("Nothing was asked on approval {}.", approval.n))?;
+        let question = meta.questions.get_mut(at).ok_or_else(|| format!("Approval {} has no such question.", approval.n))?;
+        question.answer = Some(match question.answer.take() {
+            Some(first) => format!("{first}\n\n{text}"),
+            None => text.to_string(),
+        });
+        question.answered_at = Some(time::now());
+        Ok(())
     })
 }
 
@@ -1653,11 +1715,15 @@ pub fn hire_for(company: &Path, fox: &str) -> Option<Approval> {
 
 /// Changes the proposed fox of an open hire approval (Edit before hiring).
 pub fn edit_hire(approval: &Approval, hire: Hire) -> Result<Approval, String> {
-    if approval.status.decided() {
-        return Err(format!("Approval {} is already decided.", approval.n));
-    }
-    update(approval, |meta| meta.hire = Some(hire))
+    edit(approval, |meta| {
+        undecided(approval.n, meta)?;
+        meta.hire = Some(hire);
+        Ok(())
+    })
 }
+
+#[cfg(test)]
+mod races;
 
 #[cfg(test)]
 mod tests {
@@ -1737,12 +1803,12 @@ mod tests {
         assert_eq!(ask_folder(company, &folder("mira", path, "p4")).unwrap().n, made.n);
         assert_eq!(get(company, &made.n.to_string()).unwrap().status, Status::Declined);
         // Allowed (here or in the channel): approved, and a later ask is a new item.
-        let allowed = folder_allowed(company, None, path);
+        let allowed = folder_allowed(company, None, path).unwrap();
         assert_eq!(allowed.iter().map(|item| item.n).collect::<Vec<_>>(), [made.n]);
         assert_eq!(get(company, &made.n.to_string()).unwrap().status, Status::Approved);
         assert!(folder_ask(company, "mira", path).is_none());
         // The bot removed: its open items close.
-        drop_access_requests(company, "nadia");
+        drop_access_requests(company, "nadia").unwrap();
         assert!(list(company).iter().filter(|item| item.access.as_ref().is_some_and(|ask| ask.fox == "nadia")).all(|item| !item.waiting(time::now_secs())));
         assert!(create(company, &NewApproval { kind: Kind::Access, title: "x".into(), ..NewApproval::default() }).is_err());
         // Any kind needs the bot and what it is about.
@@ -1806,17 +1872,17 @@ mod tests {
         ask_folder(company, &folder("nadia", path, "p2")).unwrap();
         ask_folder(company, &folder("reed", path, "p3")).unwrap();
         // The first bot goes: the item now names the two that are left, with the first of them its own.
-        folder_allowed(company, Some("mira"), path);
+        folder_allowed(company, Some("mira"), path).unwrap();
         let left = get(company, &made.n.to_string()).unwrap();
         assert_eq!((left.status, waiting(&left), left.requested_by.as_str()), (Status::Pending, vec!["nadia".to_string(), "reed".to_string()], "nadia"));
         assert_eq!(left.title, "Let your bots work in #contribution's folder");
         assert_eq!(left.access.as_ref().unwrap().post.as_deref(), Some("p2"));
         // A removed bot stops waiting too; the one left is asked about alone.
-        drop_access_requests(company, "nadia");
+        drop_access_requests(company, "nadia").unwrap();
         let one = get(company, &made.n.to_string()).unwrap();
         assert_eq!((one.status, waiting(&one)), (Status::Pending, vec!["reed".to_string()]));
         assert!(one.title.contains("Reed") && one.title.ends_with("wants to work in the #contribution folder"), "{}", one.title);
-        folder_allowed(company, Some("reed"), path);
+        folder_allowed(company, Some("reed"), path).unwrap();
         assert_eq!(get(company, &made.n.to_string()).unwrap().status, Status::Approved);
     }
 
@@ -1897,12 +1963,12 @@ mod tests {
         // A channel item for the same bot stays its own.
         assert!(folder_ask(company, "mira", "/tmp/co/projects/forge/work/2-b").is_none());
         // Trust found for another folder of the project (a session resumed there): this one stays.
-        assert!(project_folder_allowed(company, "mira", "forge", "/tmp/co/projects/forge/work/1-a").is_empty());
-        assert!(project_folder_allowed(company, "nadia", "forge", "/tmp/co/projects/forge/work/2-b").is_empty());
+        assert!(project_folder_allowed(company, "mira", "forge", "/tmp/co/projects/forge/work/1-a").unwrap().is_empty());
+        assert!(project_folder_allowed(company, "nadia", "forge", "/tmp/co/projects/forge/work/2-b").unwrap().is_empty());
         assert_eq!(get(company, &first.n.to_string()).unwrap().status, Status::Pending);
-        assert_eq!(project_folder_allowed(company, "mira", "forge", "/tmp/co/projects/forge/work/2-b").len(), 1);
+        assert_eq!(project_folder_allowed(company, "mira", "forge", "/tmp/co/projects/forge/work/2-b").unwrap().len(), 1);
         assert_eq!(get(company, &first.n.to_string()).unwrap().status, Status::Approved);
-        assert!(project_allowed(company, "mira", "forge").is_empty());
+        assert!(project_allowed(company, "mira", "forge").unwrap().is_empty());
         assert_eq!(get(company, &first.n.to_string()).unwrap().status, Status::Approved);
     }
 
