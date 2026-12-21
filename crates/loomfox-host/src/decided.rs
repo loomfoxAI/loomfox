@@ -9,6 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use loomfox_agents::catalog::AgentSpec;
+use loomfox_core::approval::outcome::Carrying;
 use loomfox_core::approval::{self, Approval};
 use loomfox_core::decided::{FollowUp, Reach, Wake, Work};
 use loomfox_core::task::TaskStatus;
@@ -38,6 +39,7 @@ pub fn start(
     agent: impl Fn(&str) -> Result<AgentSpec, String>,
 ) -> (Approval, Started) {
     let FollowUp { mut approval, work, wake, deliver } = follow;
+    let watched = Carrying::new(&approval);
     if deliver && let Some(dir) = host_dir {
         crate::wake::deliver_all(dir, &company.path, false);
     }
@@ -64,11 +66,17 @@ pub fn start(
     } else {
         return (approval, started);
     }
-    if approval.not_started != why
+    approval::outcome::stop_here("started");
+    // What the answer does is done, whether or not a run could start (`not_started` says why, and
+    // the task or the message waits for one).
+    if approval.outcome.is_some() {
+        approval = approval::outcome::done(&approval, why.as_deref()).unwrap_or(approval);
+    } else if approval.not_started != why
         && let Ok(saved) = approval::set_not_started(&approval, why.as_deref())
     {
         approval = saved;
     }
+    watched.over();
     (approval, started)
 }
 

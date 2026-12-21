@@ -103,6 +103,28 @@ fn approval_fields(here: &Here, item: &Approval) -> Value {
         "assignee": item.assignee,
         "told": item.told,
         "not_started": item.not_started,
+        // Your answer, when it wasn't carried out to the end.
+        "outcome": item.outcome.as_ref().map(|outcome| json!({
+            "state": match item.carried() {
+                approval::Carried::Done => "done",
+                approval::Carried::Doing => "doing",
+                approval::Carried::Failed => "failed",
+                approval::Carried::Unknown => "unknown",
+                approval::Carried::CantCheck => "cant_check",
+            },
+            "reason": outcome.reason,
+            "started": outcome.started,
+            "to": outcome.to,
+            "sent": outcome.sent,
+            "can_retry": item.can_retry(),
+        })),
+        "tries": item.tries.iter().map(|each| json!({
+            "by": each.by,
+            "at": each.at,
+            "answer": each.answer.as_str(),
+            "note": each.note,
+            "reason": each.reason,
+        })).collect::<Vec<_>>(),
         "access": item.access.as_ref().map(|ask| json!({
             "kind": ask.kind,
             "fox": ask.fox,
@@ -355,23 +377,37 @@ fn decide(here: &Here, key: &str, status: Status, note: Option<String>, level: L
         return access(here, &item, status, level);
     }
     let trash = loomfox_core::project::trash_dir();
-    let decided = approval::decide(&here.company.path, &item, status, note.as_deref(), trash.as_deref())?;
-    let mut text = format!("You {} #{} {}.", decided_word(status), decided.n, decided.title);
-    // A held message to everyone goes out once you approve it.
-    // The one decided on, as read before deciding.
-    if status == Status::Approved
-        && let Some(held) = &item.mail
+    let answered = loomfox_core::decided::answer(&here.company, &item, status, note.as_deref(), trash.as_deref(), &crate::agent::live_session_files())?;
+    let text = format!("You {} #{} {}.", decided_word(status), item.n, item.title);
+    carried(here, answered, text)
+}
+
+/// Does what is left of your answer to `key`, when it was cut short. How far one got isn't always
+/// known: then it says what is, and goes on only with `yes`.
+fn retry(here: &Here, key: &str, yes: bool) -> Result<Out> {
+    refuse_agents("Only you can try an approval again.")?;
+    let item = approval::get(&here.company.path, key)?;
+    if !yes
+        && item.can_retry()
+        && let Some(warning) = approval::outcome::warning(&item)
     {
-        let n = loomfox_core::orchestrate::send_held(&here.company, held, &crate::agent::live_session_files())?;
-        if let Some(dir) = loomfox_host::dir() {
-            loomfox_host::wake::deliver_all(&dir, &here.company.path, false);
-        }
+        return Err(format!("{warning} To try again: loomfox approval retry {} --yes", item.n).into());
+    }
+    let trash = loomfox_core::project::trash_dir();
+    let answered = loomfox_core::decided::retry(&here.company, &item, yes, trash.as_deref(), &crate::agent::live_session_files())?;
+    let text = format!("Tried again: you {} #{} {}.", decided_word(item.status), item.n, item.title);
+    carried(here, answered, text)
+}
+
+/// Starts what your answer leaves to start, and says what came of it.
+fn carried(here: &Here, answered: loomfox_core::decided::Answered, mut text: String) -> Result<Out> {
+    let loomfox_core::decided::Answered { follow, sent } = answered;
+    let status = follow.approval.status;
+    if let Some(n) = sent {
         text.push_str(&format!(" The message went to {n} running session{}.", if n == 1 { "" } else { "s" }));
     }
     // What follows it, as from the app: an approved step becomes its assignee's task and they
     // start; the one who asked is told (and woken) when there is something to tell.
-    let live = crate::agent::live_session_files();
-    let follow = loomfox_core::decided::follow_up(&here.company, &decided, &live)?;
     let dir = loomfox_host::dir();
     let claude_json = loomfox_core::folder_trust::user_claude_json().unwrap_or_default();
     let host = || dir.as_deref().ok_or_else(|| "Loomfox's host folder can't be found".to_string()).and_then(loomfox_host::summon::host_in);
@@ -613,6 +649,7 @@ pub fn approval(global: &Global, command: ApprovalCommand) -> Result<Out> {
             decide(&here, &key, Status::ChangesRequested, Some(note), Level::Folder, None)
         },
         ApprovalCommand::Decline { approval: key, note } => decide(&here, &key, Status::Declined, note, Level::Folder, None),
+        ApprovalCommand::Retry { approval: key, yes } => retry(&here, &key, yes),
         ApprovalCommand::RevokeFolders { bot, folder } => {
             refuse_agents("Only you can take back folder access.")?;
             let claude_json = loomfox_core::folder_trust::user_claude_json().unwrap_or_default();

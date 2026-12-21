@@ -393,6 +393,11 @@ pub fn set_pending(company: &Path, id: &str, pending: bool) -> Result<(), String
     if pending { set_top_level(&path, "status", "pending") } else { remove_top_level(&path, "status") }
 }
 
+/// Whether fox `id` still waits for approval. Fails when it has no folder.
+pub fn is_pending(company: &Path, id: &str) -> Result<bool, String> {
+    Ok(crate::read_toml_str(&fox_dir(company, id)?.join("fox.toml"), "status").as_deref() == Some("pending"))
+}
+
 /// Moves the folder of a fox still waiting for approval to `trash` (a declined hire). Refuses a
 /// fox that is not pending, so a decline can't remove a working fox.
 pub fn trash_pending(company: &Path, id: &str, trash: &Path) -> Result<(), String> {

@@ -526,7 +526,9 @@ pub fn answer_command(company: &Path, n: u32, answer: CommandAnswer, shown_hash:
         meta.decision_note = Some(note.into());
         meta.decided_at = Some(time::now());
         meta.snoozed_until = None;
+        super::outcome::telling(meta);
     })?;
+    super::outcome::stop_here("answer-saved");
     let tell = || {
         let Some(record) = &record else { return Ok(()) };
         if note == ALWAYS_ALLOWED {
@@ -537,14 +539,11 @@ pub fn answer_command(company: &Path, n: u32, answer: CommandAnswer, shown_hash:
     };
     if let Err(why) = tell() {
         // The bot heard nothing, so nothing was answered.
-        super::update_locked(&saved, |meta| {
-            meta.status = Status::Pending;
-            meta.decision_note = None;
-            meta.decided_at = None;
-        })?;
+        super::update_locked(&saved, |meta| super::outcome::not_told(meta, &current, &why))?;
         return Err(why);
     }
-    Ok(saved)
+    // The bot has it, and reading it is enough to settle this too ([`heard`]).
+    Ok(super::update_locked(&saved, super::outcome::told).unwrap_or(saved))
 }
 
 /// Your answer to request `n`, as the hook may trust it: only from Loomfox's own state folder,
@@ -593,29 +592,48 @@ pub fn timed_out_note(minutes: u64) -> String {
     format!("{TIMED_OUT} {minutes} {unit}, so the bot was told no.")
 }
 
-/// Nobody answered in time: denied, saying so. One answered meanwhile is left as it is.
+/// The bot read your answer to request `n`, so it was carried out, even if Loomfox stopped
+/// before saying so.
+pub fn heard(company: &Path, n: u32) {
+    if let Ok(item) = super::get(company, &n.to_string())
+        && item.outcome.is_some()
+    {
+        let _ = update(&item, super::outcome::told);
+    }
+}
+
+/// Answered by a Loomfox that stopped before the bot was told: there is no answer for it to read.
+/// Only for whoever holds the lock, so no answer is on its way.
+fn never_told(item: &Approval, meta: &super::Meta) -> bool {
+    let Some(company) = item.file.parent().and_then(Path::parent) else { return false };
+    let told = record(company, item.n).and_then(|record| answer_file(company, item.n, &record.session)).is_some_and(|file| file.exists());
+    meta.outcome.is_some() && !told
+}
+
+/// The bot was told no, or stopped waiting, for `why`.
+fn close(item: &Approval, meta: &mut super::Meta, why: String) {
+    if never_told(item, meta) {
+        super::outcome::never_told(meta);
+    } else if meta.status != Status::Pending {
+        return;
+    }
+    meta.status = Status::Declined;
+    meta.decision_note = Some(why);
+    meta.decided_at = Some(time::now());
+}
+
+/// Nobody answered in time: denied, saying so. One answered meanwhile is left as it is, unless
+/// Loomfox stopped before the bot could be told: that bot is told no, so the request says so.
 pub fn expire_command(item: &Approval, minutes: u64) -> Result<Approval, String> {
-    update(item, |meta| {
-        if meta.status == Status::Pending {
-            meta.status = Status::Declined;
-            meta.decision_note = Some(timed_out_note(minutes));
-            meta.decided_at = Some(time::now());
-        }
-    })
+    update(item, |meta| close(item, meta, timed_out_note(minutes)))
 }
 
 /// Session `session` ended its turn: its command requests still pending wait on nothing now.
 pub fn close_session_commands(company: &Path, session: &str) {
-    for item in list(company).into_iter().filter(|item| item.status == Status::Pending) {
+    for item in list(company).into_iter().filter(|item| item.status == Status::Pending || item.unfinished()) {
         if command_of(&item).is_some() && record(company, item.n).is_some_and(|record| record.session == session) {
-            let _ = update(&item, |meta| {
-                // Answered meanwhile: your answer stays.
-                if meta.status == Status::Pending {
-                    meta.status = Status::Declined;
-                    meta.decision_note = Some(GONE.into());
-                    meta.decided_at = Some(time::now());
-                }
-            });
+            // Answered meanwhile: your answer stays.
+            let _ = update(&item, |meta| close(&item, meta, GONE.into()));
             forget(company, item.n);
         }
     }

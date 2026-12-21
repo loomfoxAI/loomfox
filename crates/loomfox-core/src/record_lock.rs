@@ -166,6 +166,8 @@ mod tests {
     #[test]
     fn one_record_has_one_lock_however_it_is_reached() {
         let dir = tempfile::tempdir().unwrap();
+        // Its own locks: tests running beside it share none of them.
+        crate::git::use_trust_file_on_this_thread(dir.path().join("state/trusted-repos.toml"));
         // Names enough that sharing a file by chance can't pass for the same path.
         for n in 0..12 {
             let folder = dir.path().join(format!("Co{n}"));
@@ -187,6 +189,8 @@ mod tests {
     #[test]
     fn a_lock_held_too_long_is_an_error_and_one_let_go_is_taken() {
         let dir = tempfile::tempdir().unwrap();
+        // Its own locks: tests running beside it share none of them.
+        crate::git::use_trust_file_on_this_thread(dir.path().join("state/trusted-repos.toml"));
         let record = dir.path().join("1-a.md");
         let held = open(&lock_path(&record).unwrap()).unwrap();
         held.lock().unwrap();
@@ -201,6 +205,9 @@ mod tests {
             assert!(RecordLock::take(&record, "An approval").is_err());
         }
         assert!(started.elapsed() > CLICK || again.elapsed() < Duration::from_millis(500), "{:?}", again.elapsed());
+        // Said, as `RecordLock` says it: a program another test starts may hold a copy of the
+        // file for a moment after it is closed.
+        held.unlock().unwrap();
         drop(held);
         drop(RecordLock::take(&record, "An approval").unwrap());
         drop(RecordLock::take(&record, "An approval").unwrap());
@@ -210,6 +217,8 @@ mod tests {
     #[should_panic(expected = "holds a record's lock already")]
     fn an_edit_inside_another_is_a_mistake() {
         let dir = tempfile::tempdir().unwrap();
+        // Its own locks: tests running beside it share none of them.
+        crate::git::use_trust_file_on_this_thread(dir.path().join("state/trusted-repos.toml"));
         let record = dir.path().join("1-a.md");
         let _held = RecordLock::take(&record, "An approval").unwrap();
         let _ = RecordLock::take(&dir.path().join("2-b.md"), "An approval");
@@ -220,6 +229,8 @@ mod tests {
     #[test]
     fn a_file_opened_to_read_is_enough_to_lock() {
         let dir = tempfile::tempdir().unwrap();
+        // Its own locks: tests running beside it share none of them.
+        crate::git::use_trust_file_on_this_thread(dir.path().join("state/trusted-repos.toml"));
         prepare();
         let path = lock_path(&dir.path().join("1-a.md")).unwrap();
         let held = platform::open_any(&path).unwrap();
@@ -239,6 +250,8 @@ mod tests {
     fn a_folder_that_cant_be_written_locks_with_the_files_there_and_refuses_without() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
+        // Its own locks: tests running beside it share none of them.
+        crate::git::use_trust_file_on_this_thread(dir.path().join("state/trusted-repos.toml"));
         let record = dir.path().join("1-a.md");
         prepare();
         let path = lock_path(&record).unwrap();

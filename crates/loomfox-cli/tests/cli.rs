@@ -238,6 +238,7 @@ fn agent_context_is_json_covering_every_command() {
         "approval approve",
         "approval request-changes",
         "approval decline",
+        "approval retry",
         "approval snooze",
         "approval answer",
         "usage",

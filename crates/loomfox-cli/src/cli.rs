@@ -753,6 +753,13 @@ pub enum ApprovalCommand {
         #[arg(long)]
         note: String,
     },
+    /// Try again on an answer that was cut short (the user only): does what isn't done yet.
+    Retry {
+        approval: String,
+        /// Go on even though Loomfox can't tell how far it got. Check first.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Decline (the user only). A declined hire's folder goes to the Trash.
     Decline {
         approval: String,
