@@ -2464,11 +2464,13 @@ loomfox browser click N | fill N --text T | send N | pay N | download N
   without a restart.
 
 Tests never use your home folder. `crates/loomfox-testenv` (a dev-dependency, never published)
-gives each test binary that links it a temporary HOME and clears `LOOMFOX_*` folder variables,
-`CLAUDE_CONFIG_DIR` and the like before any test runs. Without it, code run inside the test
-process reads your Claude settings and rewrites the `claude` and `codex` wrappers of the Loomfox
-you use. A new test binary that calls Loomfox code in process needs a test calling
-`loomfox_testenv::assert_isolated()`, which also links it in.
+gives every test binary a temporary HOME and clears `LOOMFOX_*`, `CLAUDE_CONFIG_DIR` and the like
+before any test runs, so the state folder, session host and `~/loomfox` are temporary too.
+Without it, code run inside the test process reads your Claude settings and rewrites the `claude`
+and `codex` wrappers of the Loomfox you use. A new test binary needs a test calling
+`loomfox_testenv::assert_isolated()`, which links it in; a test fails if one is missing. A test
+binary also fails, when it ends, if the wrappers or launch records in the real state folder gained
+anything from a test.
 
 The tests (`cargo test -p loomfox`) run the binary in a temporary HOME, Loomfox folder and
 session host, with stub agents.

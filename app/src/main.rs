@@ -1091,6 +1091,6 @@ mod screenshot {
 mod testenv {
     #[test]
     fn tests_never_use_your_home_folder() {
-        loomfox_testenv::assert_isolated();
+        loomfox_testenv::assert_temporary([crate::ui_state::state_dir(), crate::host::dir(), crate::host::data_root(), crate::host::shims::dir(), loomfox_core::platform::state_dir()]);
     }
 }

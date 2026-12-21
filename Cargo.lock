@@ -4205,6 +4205,7 @@ dependencies = [
  "libc",
  "loomfox-core",
  "loomfox-host",
+ "loomfox-testenv",
  "qrcode",
  "security-framework",
  "serde",
@@ -4259,6 +4260,7 @@ dependencies = [
  "alacritty_terminal",
  "async-channel",
  "libc",
+ "loomfox-testenv",
  "portable-pty",
  "windows-sys 0.61.2",
 ]
