@@ -272,10 +272,40 @@ Reads the `~/loomfox` folder described in `~/loomfox/README.md`:
     can't get the lock in 5 seconds (a tenth of one on the app's drawing thread) writes nothing and
     says so. The locks are a fixed set of files in Loomfox's state folder (`locks/`), made by the
     app and the host and opened only to read, so a sandboxed bot can lock them. Two records can
-    share one, so no thread takes a second (debug builds stop on it). What a decision does by itself
-    (a hire, a connector) is done with the lock held, just before the answer is saved: if it fails
-    you are told why, and the request still waits. An approval's file changed by hand in an editor isn't locked:
-    a change of Loomfox's at that moment can replace yours.
+    share one, so no thread takes a second (debug builds stop on it). An approval's file changed by
+    hand in an editor isn't locked: a change of Loomfox's at that moment can replace yours.
+  - An answer is carried out in steps (`approval/outcome.rs`). Under the lock it is saved with an
+    `[outcome]` of `state = "doing"`, the pid and the start time of the process carrying it out
+    (`platform::process_born`: pids are used again), and what the decision does by itself (a hire
+    joins or goes to the Trash, a connector is given) is done. The rest runs after the lock is let
+    go: a held message (`[outcome] to`/`sent` list its mailboxes and those that have it; each mail
+    has a fixed id, `mail::post_once`, so it is never put in a box twice), telling the one who asked
+    (once, also by fixed id), the task and its run. Done clears `[outcome]`.
+    - Nothing done (it was refused before anything changed, or all of it was undone): the request
+      waits again, and the try is kept in `[[tries]]` (who, when, the answer and its note, why).
+    - Partly done, or not done after something changed: the answer stands, `state = "failed"`
+      with the reason. A second answer is refused ("already decided").
+    - Read back, `doing` is worked out (`Approval::carried`): its process is alive, so it is still
+      being carried out, however old; that process is gone, so it is unknown; it can't be
+      checked (no start time, or the system won't say), so it says that. Nothing reruns by itself.
+    - Needs you lists failed, unknown and can't-check answers (`Approval::needs_you`) with Open;
+      the approval page says how far it got ("The message went to 3 of 5") and has Try again, or
+      Try again anyway when it isn't known. `loomfox approval retry N` does the same, with `--yes`
+      when it isn't known. Only you: a bot's `loomfox` is refused, and so is the phone. A retry
+      takes the record under the lock first (`outcome::take_up`), refuses if it changed since it
+      was shown, and runs only what isn't done: mail already in a box, the bot already told, the
+      run's task already made (found by its "Run {workflow}/{run}." line) aren't done again.
+    - A command request's answer is saved as being told; once its hook has the answer it is
+      cleared (`command::heard`). Cut short before that, it times out as declined (with a try
+      kept), as the bot was never told yes. Command and folder requests can't be tried again.
+    - A Loomfox from before this reads `not_started` and not `[outcome]`: while an answer isn't
+      done, `not_started` says "Loomfox can't tell whether this was carried out. Check before you
+      do it again." (hidden by this version). If that Loomfox saves the file, `[outcome]` and
+      `[[tries]]` are dropped and the line stays, until it next starts a run and clears it: an
+      older app can then show the answer as carried out. This gap is accepted.
+    - Debug builds only: `LOOMFOX_TEST_STOP_AT=answer-saved|held-sent|told|started|run-task`
+      stops the process there, for the tests that kill it partway (`outcome::stop_here`; a
+      release build has no such check, and the name isn't in its binary).
   - What follows a decision is one path for the app (approval page, chat cards, Approve plan)
     and `loomfox approval approve|request-changes|decline`: `decided::follow_up` (core) writes
     it, `loomfox_host::decided::start` starts its runs. An approved plan step (a kickoff's
