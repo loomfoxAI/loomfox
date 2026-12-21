@@ -25,8 +25,12 @@ const FIRST: usize = 20;
 const LINE: f32 = 20.0;
 
 /// `path` as a chat names it: inside the folder its run works in, else its name alone. Never an
-/// absolute path.
+/// absolute path, and nothing in it that prints as something else (shown as an escape).
 pub(in crate::shell) fn file_name(path: &str, worktree: Option<&Path>) -> String {
+    loomfox_core::visible::escaped(&plain_name(path, worktree))
+}
+
+fn plain_name(path: &str, worktree: Option<&Path>) -> String {
     let full = Path::new(path);
     // macOS names one folder both /tmp and /private/tmp.
     let plain = |path: &Path| path.strip_prefix("/private").map(|rest| Path::new("/").join(rest)).unwrap_or_else(|_| path.to_path_buf());
@@ -344,5 +348,12 @@ mod tests {
         assert_eq!(file_name(&std::env::temp_dir().join("other").join("b.rs").to_string_lossy(), Some(&root)), "b.rs", "outside its folder");
         assert_eq!(file_name("src/a.rs", Some(&root)), "src/a.rs");
         assert_eq!(file_name("~/notes.md", None), "notes.md");
+    }
+
+    #[test]
+    fn a_files_name_shows_what_doesnt_print_as_itself() {
+        for (c, shown) in [('\u{202e}', "\\u{202e}"), ('\u{200b}', "\\u{200b}"), ('\u{2028}', "\\u{2028}")] {
+            assert_eq!(file_name(&format!("src/a{c}.rs"), None), format!("src/a{shown}.rs"));
+        }
     }
 }

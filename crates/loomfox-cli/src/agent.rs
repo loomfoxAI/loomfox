@@ -563,6 +563,13 @@ pub fn launch_agent(
         .map_err(|error| format!("Could not write {}: {error}", file.path.display()))?;
     let meta = launch::meta(&plan, &context);
     let host = host()?;
+    // Before it launches: from then on its bot changes the task too, and a write of ours could
+    // undo what it just wrote.
+    if let Some(item) = &task
+        && item.agent.as_deref() != Some(spec.id.as_str())
+    {
+        let _ = task::set_agent(&project, item, Some(&spec.id));
+    }
     let spawned = host.spawn(&plan.spec, GridSize::default(), meta);
     let (_terminal, info) = match spawned {
         Ok(spawned) => spawned,
@@ -571,11 +578,6 @@ pub fn launch_agent(
             return Err(format!("Could not start {}: {error}", spec.name).into());
         },
     };
-    if let Some(item) = &task
-        && item.agent.as_deref() != Some(spec.id.as_str())
-    {
-        let _ = task::set_agent(&project, item, Some(&spec.id));
-    }
     if let Some(text) = typed {
         std::thread::sleep(Duration::from_millis(1500));
         let mut bytes = loomfox_term::sanitize_paste(&text).into_bytes();

@@ -39,6 +39,13 @@ pub fn is_plain(file: &File) -> io::Result<bool> {
     Ok(file.metadata()?.is_file())
 }
 
+/// What tells one file from another: its device and inode.
+pub fn identity(file: &File) -> io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata()?;
+    Ok((meta.dev(), meta.ino()))
+}
+
 pub fn owned(file: &File) -> io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
     // SAFETY: geteuid has no preconditions.

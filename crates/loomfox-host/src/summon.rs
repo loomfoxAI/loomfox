@@ -2307,9 +2307,17 @@ mod tests {
         /// What was typed after the run's first prompt: Esc as `<esc>`, a paste as its text, Enter
         /// as `<enter>`.
         fn typed(keys: &Path) -> String {
-            std::thread::sleep(Duration::from_millis(200));
-            let text = String::from_utf8_lossy(&std::fs::read(keys).unwrap_or_default()).into_owned();
-            let text = text.replace("\x1b[200~", "<paste>").replace("\x1b[201~\r", "</paste><enter>").replace('\x1b', "<esc>");
+            // Once the agent has taken in all it was sent: nothing more for a moment.
+            let mut text = String::new();
+            for _ in 0..20 {
+                std::thread::sleep(Duration::from_millis(200));
+                let now = String::from_utf8_lossy(&std::fs::read(keys).unwrap_or_default()).into_owned();
+                if now == text {
+                    break;
+                }
+                text = now;
+            }
+            let text = text.replace("\x1b[200~\r\r", "<paste>").replace("\x1b[200~", "<paste>").replace("\x1b[201~\r", "</paste><enter>").replace('\x1b', "<esc>");
             text.split_once("<enter>").map(|(_, rest)| rest.to_string()).expect("its first prompt")
         }
 
@@ -2359,7 +2367,7 @@ mod tests {
         fn a_direct_message_stops_the_turn_answering_the_last() {
             let (tmp, host, company) = fixture();
             let keys = tmp.path().join("keys");
-            let spec = agent("claude", &keys, "ready");
+            let spec = claude(&keys, true, &[]);
             let run = dm(tmp.path(), &host, &company, &spec, "message-one");
             says(&run, Working);
             let same = dm(tmp.path(), &host, &company, &spec, "message-two");
@@ -2386,7 +2394,7 @@ mod tests {
         #[test]
         fn a_reply_names_exactly_the_message_it_answers() {
             let (tmp, host, company) = fixture();
-            let spec = agent("claude", &tmp.path().join("keys"), "ready");
+            let spec = claude(&tmp.path().join("keys"), true, &[]);
             for text in ["message-one", "message-two"] {
                 let run = dm(tmp.path(), &host, &company, &spec, text);
                 let message = turn::message_key(&turns(&company.path, "fern"));
@@ -2402,7 +2410,7 @@ mod tests {
         fn a_late_answer_is_never_the_new_messages() {
             let (tmp, host, company) = fixture();
             let keys = tmp.path().join("keys");
-            let spec = agent("claude", &keys, "ready");
+            let spec = claude(&keys, true, &[]);
             let run = dm(tmp.path(), &host, &company, &spec, "message-one");
             says(&run, Working);
             let first = turn::message_key(&turns(&company.path, "fern"));
@@ -2430,21 +2438,188 @@ mod tests {
             assert!(may(&reply));
         }
 
-        /// An agent that keeps what is typed in `keys` and draws `after[n]` at its nth lone Esc
-        /// (clearing its screen first), saying nothing of its turn having ended, as Claude Code
-        /// doesn't for a turn stopped with Esc.
-        fn on_esc(keys: &Path, after: &[&str]) -> AgentSpec {
-            let script = r#"$| = 1; my @after = @ARGV; print "ready"; system("stty raw -echo");
-                while (sysread(STDIN, my $got, 65536)) {
-                    open(my $keys, ">>", $ENV{KEYS}); print $keys $got; close $keys;
-                    if ($got =~ /^\e(?!\[)/ && @after) { print "\e[2J\e[H" . shift @after; }
+        /// A stand-in for Claude Code 2.1.353, as it was seen to behave: it draws its prompt box
+        /// and keeps what is typed in `keys`, and each prompt it is sent in `keys`.prompts. Esc
+        /// stops its turn without a word from its Stop hook; one that has `written` nothing yet
+        /// gets its prompt put back in the box, where a paste is joined onto it. `after[n]` is
+        /// drawn over it at its nth lone Esc, until the next one.
+        fn claude(keys: &Path, written: bool, after: &[&str]) -> AgentSpec {
+            let script = r#"$| = 1; my ($written, @after) = @ARGV; my ($box, $on, $said, $over) = ("", "", "", "");
+                system("stty raw -echo");
+                sub show { my $rule = "\xe2\x94\x80" x 78; my $text = "$said\n$rule\n\xe2\x9d\xaf " . $box . "\n$rule\n  auto mode on (shift+tab to cycle)" . ($on ne "" ? " - esc to interrupt" : "");
+                    $text = $over if $over ne ""; $text =~ s/\r/\n/g; $text =~ s/\n/\r\n/g; print "\e[2J\e[H$text"; }
+                show();
+                my $got = "";
+                while (sysread(STDIN, my $new, 65536)) {
+                    open(my $keys, ">>", $ENV{KEYS}); print $keys $new; close $keys;
+                    $got .= $new;
+                    while ($got ne "") {
+                        last if $got =~ /^\e\[200~/ && $got !~ /\e\[201~/; # The rest of the paste is still to come.
+                        if ($got =~ s/^\e\[200~(.*?)\e\[201~//s) { $box .= $1; }
+                        elsif ($got =~ s/^\r//) { open(my $sent, ">>", "$ENV{KEYS}.prompts"); print $sent "$box\0"; close $sent; ($on, $box) = ($box, ""); $said = "One, two" if $written; }
+                        elsif ($got =~ s/^\e(?!\[)//) {
+                            $box = $on if $on ne "" && !$written;
+                            $said = "Interrupted" if $on ne "";
+                            $on = ""; $over = @after ? shift @after : "";
+                        }
+                        else { $box .= substr($got, 0, 1, ""); }
+                    }
+                    show();
                 }"#;
-            let args = ["-e", script].iter().chain(after).map(|arg| arg.to_string()).collect();
+            let args = ["-e", script, if written { "1" } else { "" }].iter().chain(after).map(|arg| arg.to_string()).collect();
             AgentSpec { id: "claude".into(), command: "/usr/bin/perl".into(), args, env: vec![("KEYS".into(), keys.to_string_lossy().into_owned())], ..stub() }
         }
 
-        const REWIND: &str = "Rewind\r\n\r\n Restore the code and/or conversation to the point before\r\n > (current)\r\n Enter to continue - Esc to exit\r\n";
-        const MENU: &str = " Pick one\r\n > 1. This\r\n   2. That\r\n";
+        /// Each prompt [`claude`] was sent.
+        fn prompts(keys: &Path) -> Vec<String> {
+            let text = std::fs::read_to_string(format!("{}.prompts", keys.display())).unwrap_or_default();
+            text.split_terminator('\0').map(|prompt| prompt.replace('\r', "\n")).collect()
+        }
+
+        const REWIND: &str = "  Rewind\n  Restore the code and/or conversation to the point before…\n    Reply with only: OK\n    No code changes\n  ❯ (current)\n  ↑/↓ to navigate · enter to continue · esc to cancel\n";
+        const MENU: &str = "  Teach auto mode about your environment?\n  ❯ 1. Yes\n    2. Not now\n    3. Don't show again\n  enter to confirm · esc to cancel\n────────────────────────────────\n❯ \n────────────────────────────────\n  ⏵⏵ auto mode on (shift+tab to cycle) · ← 1 agent\n";
+
+        /// Waits until the last thing typed is an Esc.
+        fn wait_for_esc(keys: &Path) {
+            let start = std::time::Instant::now();
+            while !std::fs::read(keys).unwrap_or_default().ends_with(b"\x1b") {
+                assert!(start.elapsed() < Duration::from_secs(20), "no Esc");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        /// Mail from another bot to `run`.
+        fn from_nadia(company: &Company, run: &dispatch::Run, body: &str) {
+            let mail = loomfox_core::mail::NewMail {
+                from: "worker:nadia".into(),
+                from_name: "Nadia".into(),
+                to: format!("dispatch:{}", run.n),
+                kind: loomfox_core::mail::Kind::Message,
+                subject: "Colour".into(),
+                body: body.into(),
+                reply_to: None,
+                task: None,
+                interrupt: false,
+                about: None,
+            };
+            loomfox_core::mail::post(&company.path, &Mailbox::Dispatch(run.n), mail).unwrap();
+        }
+
+        /// Stopped before it has written anything, Claude Code puts the prompt it was on back in its
+        /// box: that one is sent again, once, and the new message stays apart from it.
+        #[test]
+        fn a_prompt_put_back_in_the_box_stays_apart_from_the_new_message() {
+            let (tmp, host, company) = fixture();
+            let keys = tmp.path().join("keys");
+            let spec = claude(&keys, false, &[]);
+            let run = dm(tmp.path(), &host, &company, &spec, "1. message-one\n2. and this");
+            says(&run, Working);
+            dm(tmp.path(), &host, &company, &spec, "message-two");
+            let (text, prompts) = (typed(&keys), prompts(&keys));
+            assert_eq!((text.matches("<esc>").count(), prompts.len(), left(&company, &run)), (1, 2, 0), "{text}");
+            let new = prompts[1].strip_prefix(prompts[0].as_str()).expect("the first is still there, whole");
+            assert!(new.starts_with("\n\nThe user wrote again") && new.contains("message-two"), "{new}");
+        }
+
+        /// You type in its terminal just as its turn is stopped: nothing is typed over that, nothing
+        /// is cleared, and the message still waits.
+        #[test]
+        fn a_draft_started_as_the_turn_stops_is_left_alone() {
+            let (tmp, host, company) = fixture();
+            let keys = tmp.path().join("keys");
+            let spec = claude(&keys, false, &[]);
+            let run = dm(tmp.path(), &host, &company, &spec, "message-one");
+            says(&run, Working);
+            let info = host.list().unwrap().into_iter().find(|info| info.exited.is_none()).unwrap();
+            let you = Host::connect(&host.dir).unwrap();
+            let terminal = you.attach(&info).unwrap();
+            let typing = std::thread::spawn({
+                let keys = keys.clone();
+                move || {
+                    wait_for_esc(&keys);
+                    terminal.write(b"hey".to_vec());
+                    terminal
+                }
+            });
+            say(&company.path, "fern", "message-two", &[]).unwrap();
+            hand_dm(&company, &run, ("GOD".into(), "You".into()), "message-two".into(), None).unwrap();
+            assert!(matches!(wake::answer_now(&host.dir, &run.session_file, turn::DM), Delivery::Waiting(1, _)));
+            let _terminal = typing.join().unwrap();
+            // Past the host's own tries, and once your keys are quiet.
+            std::thread::sleep(wake::QUIET_FOR + Duration::from_millis(3_500));
+            assert_eq!((typed(&keys).as_str(), prompts(&keys).len(), left(&company, &run)), ("<esc>hey", 1, 1));
+            assert!(matches!(wake::answer_now(&host.dir, &run.session_file, turn::DM), Delivery::Waiting(1, why) if why == "someone has started a message"));
+        }
+
+        /// Your message never goes in with another bot's mail under it, and only it is said to be
+        /// yours: the bot's waits for its turn.
+        #[test]
+        fn your_message_goes_in_without_another_bots_mail() {
+            let (tmp, host, company) = fixture();
+            let keys = tmp.path().join("keys");
+            let spec = claude(&keys, true, &[MENU]);
+            let run = dm(tmp.path(), &host, &company, &spec, "message-one");
+            says(&run, Working);
+            from_nadia(&company, &run, "go with blue");
+            // Stopped, but a menu is open: both wait, and the host types them in later.
+            dm(tmp.path(), &host, &company, &spec, "message-two");
+            assert_eq!(left(&company, &run), 2);
+            let info = host.list().unwrap().into_iter().find(|info| info.exited.is_none()).unwrap();
+            host.inject(info.id, b"\x1b").unwrap();
+            let start = std::time::Instant::now();
+            while prompts(&keys).len() < 2 && start.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let yours = &prompts(&keys)[1];
+            assert!(yours.contains("The user wrote again while you worked") && yours.contains("message-two") && !yours.contains("go with blue"), "{yours}");
+            assert_eq!(left(&company, &run), 1);
+            says(&run, Working);
+            says(&run, Ready);
+            assert_eq!(wake::deliver(&host.dir, &run.session_file, false), Delivery::Typed(1));
+            let theirs = &prompts(&keys)[2];
+            assert!(theirs.contains("go with blue") && !theirs.contains("The user wrote again") && !theirs.contains("was stopped"), "{theirs}");
+        }
+
+        /// A turn another bot stops isn't said to be stopped by you, and its mail stays apart from
+        /// a prompt of yours that was put back.
+        #[test]
+        fn a_bots_interrupt_is_never_said_to_be_yours() {
+            let (tmp, host, company) = fixture();
+            let keys = tmp.path().join("keys");
+            let run = dm(tmp.path(), &host, &company, &claude(&keys, false, &[]), "message-one");
+            says(&run, Working);
+            from_nadia(&company, &run, "go with blue");
+            std::thread::sleep(wake::QUIET_FOR);
+            assert_eq!(wake::deliver(&host.dir, &run.session_file, true), Delivery::Typed(1));
+            let prompts = prompts(&keys);
+            let new = prompts[1].strip_prefix(prompts[0].as_str()).unwrap();
+            assert!(new.starts_with("\n\nYour last step was stopped") && new.contains("From: Nadia") && !new.contains("The user wrote again"), "{new}");
+        }
+
+        /// A question that comes up just as the turn stops, and that the Esc closes: with its agent
+        /// at the prompt and no word to come, the message still goes in.
+        #[test]
+        fn a_question_the_esc_closed_doesnt_hold_the_message() {
+            let (tmp, host, company) = fixture();
+            let keys = tmp.path().join("keys");
+            let spec = claude(&keys, true, &[]);
+            let run = dm(tmp.path(), &host, &company, &spec, "message-one");
+            says(&run, Working);
+            let asks = std::thread::spawn({
+                let (keys, file) = (keys.clone(), run.session_file.clone());
+                move || {
+                    wait_for_esc(&keys);
+                    append(&file, SessionEvent::Status { status: NeedsYou, detail: Some("Permission to run a command".into()) }).unwrap();
+                }
+            });
+            dm(tmp.path(), &host, &company, &spec, "message-two");
+            asks.join().unwrap();
+            let start = std::time::Instant::now();
+            while left(&company, &run) > 0 && start.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            assert_eq!((typed(&keys).matches("<esc>").count(), prompts(&keys).len()), (1, 2));
+        }
 
         /// A message that couldn't go in after Esc never leaves the session "working" for good:
         /// it is noted as stopped, not said to ask you something, gets no second Esc, and the
@@ -2453,9 +2628,9 @@ mod tests {
         fn a_stopped_turn_with_no_word_from_its_agent_still_gets_the_message() {
             let (tmp, host, company) = fixture();
             let keys = tmp.path().join("keys");
-            let run = dm(tmp.path(), &host, &company, &on_esc(&keys, &[MENU, "prompt"]), "message-one");
+            let run = dm(tmp.path(), &host, &company, &claude(&keys, true, &[MENU]), "message-one");
             says(&run, Working);
-            dm(tmp.path(), &host, &company, &on_esc(&keys, &[MENU, "prompt"]), "message-two");
+            dm(tmp.path(), &host, &company, &claude(&keys, true, &[MENU]), "message-two");
             assert_eq!((typed(&keys).as_str(), left(&company, &run)), ("<esc>", 1));
             let records = loomfox_agents::session::read(&run.session_file).unwrap();
             assert!(wake::stopped(&records), "{records:?}");
@@ -2484,7 +2659,7 @@ mod tests {
         fn the_list_an_esc_opened_is_closed_again() {
             let (tmp, host, company) = fixture();
             let keys = tmp.path().join("keys");
-            let spec = on_esc(&keys, &[REWIND, "prompt"]);
+            let spec = claude(&keys, true, &[REWIND]);
             let run = dm(tmp.path(), &host, &company, &spec, "message-one");
             says(&run, Working);
             dm(tmp.path(), &host, &company, &spec, "message-two");
@@ -2515,7 +2690,7 @@ mod tests {
         fn a_second_quick_message_sends_no_esc_to_a_prompt() {
             let (tmp, host, company) = fixture();
             let keys = tmp.path().join("keys");
-            let spec = agent("claude", &keys, "ready");
+            let spec = claude(&keys, true, &[]);
             let run = dm(tmp.path(), &host, &company, &spec, "message-one");
             says(&run, Working);
             dm(tmp.path(), &host, &company, &spec, "message-two");
@@ -2529,7 +2704,7 @@ mod tests {
         #[test]
         fn two_quick_messages_start_one_run() {
             let (tmp, host, company) = fixture();
-            let spec = agent("claude", &tmp.path().join("keys"), "ready");
+            let spec = claude(&tmp.path().join("keys"), true, &[]);
             std::thread::scope(|scope| {
                 for text in ["message-one", "message-two"] {
                     say(&company.path, "fern", text, &[]).unwrap();
@@ -2553,7 +2728,7 @@ mod tests {
         fn a_question_to_you_is_never_typed_over() {
             let (tmp, host, company) = fixture();
             let keys = tmp.path().join("keys");
-            let spec = agent("claude", &keys, "ready");
+            let spec = claude(&keys, true, &[]);
             let run = dm(tmp.path(), &host, &company, &spec, "message-one");
             // Not a word from it yet.
             dm(tmp.path(), &host, &company, &spec, "message-two");
@@ -2588,7 +2763,7 @@ mod tests {
         fn a_turn_on_something_else_is_never_stopped() {
             let (tmp, host, company) = fixture();
             let keys = tmp.path().join("keys");
-            let spec = agent("claude", &keys, "ready");
+            let spec = claude(&keys, true, &[]);
             let run = task_run(tmp.path(), &host, &company, &spec);
             says(&run, Working);
             let channel = channel::create(&company.path, &NewChannel { name: "launch".into(), ..Default::default() }).unwrap();
@@ -2624,7 +2799,7 @@ mod tests {
         fn a_task_message_stops_the_tasks_turn() {
             let (tmp, host, company) = fixture();
             let keys = tmp.path().join("keys");
-            let run = task_run(tmp.path(), &host, &company, &agent("claude", &keys, "ready"));
+            let run = task_run(tmp.path(), &host, &company, &claude(&keys, true, &[]));
             says(&run, Working);
             std::thread::sleep(wake::QUIET_FOR);
             let live = live_files(&host);

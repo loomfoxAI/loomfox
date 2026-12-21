@@ -2786,6 +2786,42 @@ mod tests {
             assert!(cx.debug_bounds("run-terminal-view").is_some(), "its terminal again");
         }
 
+        /// A file it asks to write outside its folder is named in full and said to be outside, never
+        /// cut to a name that could pass for one of its own; a call Loomfox refused itself, as too
+        /// long to show you, says so, and why.
+        #[gpui::test]
+        fn a_file_outside_its_folder_is_asked_about_in_full(cx: &mut TestAppContext) {
+            let (dir, company, shell, cx) = open_dm(cx, "reed");
+            let steps = Steps::start(dir.path(), &company, "reed", 30);
+            steps.add(&steps.session, serde_json::json!({"ts": stamp(30), "event": "start", "agent": "claude", "fox": "reed", "worktree": "/work/reed"}));
+            steps.say(31, "GOD", "Tidy up");
+            steps.prompt(30, "Tidy up");
+            let write = |ago, id: &str, path: &str| {
+                let call = serde_json::json!({"type": "tool_use", "id": id, "name": "Write", "input": {"file_path": path, "content": "x"}});
+                steps.add(&steps.transcript, serde_json::json!({"type": "assistant", "timestamp": stamp(ago), "message": {"content": [call]}}));
+            };
+            let asked = |cx: &mut gpui::VisualTestContext, what: &str| ["dm-run-1-0-0", "dm-run-1-0-1", "dm-run-1-0-ask"].into_iter().any(|key| {
+                let id: &'static str = format!("{key}-{what}").leak();
+                cx.debug_bounds(id).is_some()
+            });
+            write(22, "t1", "/work/reed/notes.md");
+            steps.status(21, "needs_you", "Allow Write: /work/reed/notes.md?");
+            thinking(&shell, cx, "");
+            redraw(&shell, cx);
+            assert!(asked(cx, "confirm") && !asked(cx, "outside"), "inside its folder");
+            steps.add(&steps.transcript, serde_json::json!({"type": "user", "timestamp": stamp(20), "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "done"}]}}));
+            write(19, "t2", "/Users/me/.ssh/config");
+            steps.status(18, "needs_you", "Allow Write: /Users/me/.ssh/config?");
+            redraw(&shell, cx);
+            assert!(asked(cx, "outside"), "said to be outside");
+            // Too long to ask you about: refused by Loomfox, and said so.
+            let too_long = loomfox_core::approval::command::TOO_LONG;
+            steps.add(&steps.transcript, serde_json::json!({"type": "user", "timestamp": stamp(10), "message": {"content": [{"type": "tool_result", "tool_use_id": "t2", "content": too_long, "is_error": true}]}}));
+            steps.status(9, "working", "PostToolUseFailure");
+            redraw(&shell, cx);
+            assert!(asked(cx, "refused"), "why it didn't run");
+        }
+
         /// A question Loomfox has no request for (its agent asks in its own terminal) shows in the
         /// DM and in Needs you, whose Answer opens the DM; never a button that leads nowhere.
         #[gpui::test]
