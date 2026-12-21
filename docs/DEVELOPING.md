@@ -43,7 +43,8 @@ crates/loomfox-agents   session types, the sessions/*.jsonl format, and `loomfox
 crates/loomfox-term     terminals: a PTY and screen state (alacritty_terminal), key and color helpers
 crates/loomfox-host     the session host (`session-host`), its client, and how agents are launched;
                         `actions`: deciding, replying and posting, shared by the app and the bridge
-crates/loomfox-bridge   what a paired phone may see and do (`loomfox bridge`): an allowlist
+crates/loomfox-bridge   what a paired phone may see and do (`loomfox bridge`): an allowlist,
+                        and the encrypted phone link (pairing, Noise, listener; see BRIDGE.md)
 crates/loomfox-cli      package and binary `loomfox`: the command line (see "The `loomfox` command")
 skills/                 the agent skills `loomfox skills install` writes; crates/loomfox-core/skills/ is a
                         copy for crates.io, checked by a test (copy skills/ over it after an edit)
@@ -2131,9 +2132,10 @@ notice (`dx self-update` would break the match).
   approvals they guard against mistakes, not against a bot set on getting past them.
 - **Marks and avatars**: Crush and custom agents have letter tiles; foxes without a portrait (made before portraits, or with `file = ""`) show their initial until one is chosen.
 
-- **Phone bridge** (`crates/loomfox-bridge`, `loomfox bridge`): the service a phone will use is
-  in place, but there is no network listener or pairing yet; `loomfox bridge` only prints what
-  waits on you each time it changes (`--once` once). The list covers what is read from the folder
+- **Phone bridge** (`crates/loomfox-bridge`, `loomfox bridge`, Settings › Phones; see
+  [BRIDGE.md](BRIDGE.md)): phones pair in the app and connect over Wi-Fi or Tailscale on port
+  7468; there is no phone app or push alert yet. `loomfox bridge` prints what waits on you each
+  time it changes (`--once` once), and `--listen` serves phones already paired. The list covers what is read from the folder
   (approvals, messages to you, bots at their budget's stop and clashing memory, the last two to
   settle on the Mac); a session's question read from its terminal and failed Setup tabs show only
   in the app, and a session's question is answered there (it is typed into the terminal, which a
@@ -2162,6 +2164,7 @@ loomfox open                                     # opens the app
 loomfox agent-context                            # every command and option, and the bots, as JSON
 loomfox bridge [--once] [--every SECS]           # what waits on you in every company, as the phone
                                                  # is shown it; refused inside a bot's session
+loomfox bridge --listen                          # serve the phones already paired (pair in the app)
 loomfox company list | show [ID]
 loomfox project list | show ID
 loomfox project create --name NAME [--kind code|folder] [--init | --clone URL | --path DIR] [--trust-hooks]

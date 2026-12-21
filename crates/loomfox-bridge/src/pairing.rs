@@ -84,6 +84,13 @@ pub fn burn(offer: &mut Option<Offer>, token: &str, now: Instant) -> bool {
     true
 }
 
+/// The QR code for `text`: its width in modules and, row by row, which are dark.
+pub fn qr(text: &str) -> Result<(usize, Vec<bool>), String> {
+    let code = qrcode::QrCode::with_error_correction_level(text.as_bytes(), qrcode::EcLevel::M).map_err(|error| error.to_string())?;
+    let dark = code.to_colors().into_iter().map(|color| color == qrcode::Color::Dark).collect();
+    Ok((code.width(), dark))
+}
+
 fn b64url(bytes: &[u8]) -> String {
     const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::new();
@@ -178,6 +185,9 @@ mod tests {
         let uri = offer.uri(&[1u8; 32], &["192.168.1.20:7468".parse().unwrap(), "[fd7a:115c:a1e0::1]:7468".parse().unwrap()]);
         assert!(uri.starts_with("loomfox://pair?v=1&key=0101"), "{uri}");
         assert!(uri.contains(&format!("&token={}&", offer.token_text())));
+        let (width, dark) = qr(&uri).unwrap();
+        assert_eq!(dark.len(), width * width);
+        assert!(dark[0], "a finder pattern's corner");
         assert!(uri.ends_with("&at=192.168.1.20%3A7468%2C%5Bfd7a%3A115c%3Aa1e0%3A%3A1%5D%3A7468"), "{uri}");
     }
 }

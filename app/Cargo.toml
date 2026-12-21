@@ -18,6 +18,7 @@ loomfox-core.workspace = true
 loomfox-agents.workspace = true
 loomfox-term.workspace = true
 loomfox-host.workspace = true
+loomfox-bridge.workspace = true
 # Changes made outside the app (the CLI, agents) show up live.
 notify = { version = "8", default-features = false, features = ["macos_fsevent"] }
 # PNG decoding for simulator frames, and encoding for the screenshot check.

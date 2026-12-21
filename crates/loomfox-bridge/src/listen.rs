@@ -271,8 +271,14 @@ fn accept_loop(shared: &Arc<Shared>, listener: &TcpListener) {
 }
 
 fn watch_phones(shared: &Arc<Shared>) {
+    let mut last = Instant::now();
     while !shared.stop.load(Ordering::SeqCst) {
-        std::thread::sleep(WATCH_EVERY);
+        // Short sleeps, so stopping never waits long.
+        std::thread::sleep(Duration::from_millis(50));
+        if last.elapsed() < WATCH_EVERY {
+            continue;
+        }
+        last = Instant::now();
         // A list that can't be read cuts nobody off here; requests are refused meanwhile.
         let Ok(phones) = shared.phones.list() else { continue };
         let keys: Vec<[u8; 32]> = shared.live.lock().unwrap_or_else(|poison| poison.into_inner()).keys().copied().collect();
