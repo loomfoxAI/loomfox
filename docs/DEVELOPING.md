@@ -2134,9 +2134,10 @@ notice (`dx self-update` would break the match).
 - **Phone bridge** (`crates/loomfox-bridge`, `loomfox bridge`): the service a phone will use is
   in place, but there is no network listener or pairing yet; `loomfox bridge` only prints what
   waits on you each time it changes (`--once` once). The list covers what is read from the folder
-  (approvals and messages to you); a session's question read from its terminal, budgets at a hard
-  stop and failed Setup tabs show only in the app, and a session's question is answered there (it
-  is typed into the terminal, which a phone never does). A folder-access request is only set aside
+  (approvals, messages to you, bots at their budget's stop and clashing memory, the last two to
+  settle on the Mac); a session's question read from its terminal and failed Setup tabs show only
+  in the app, and a session's question is answered there (it is typed into the terminal, which a
+  phone never does). A folder-access request is only set aside
   (Not now) from a phone: Allow is a lasting grant, given on the Mac. A DM from a phone starts the
   bot's run and its reply lands in the conversation, but the actions a reply proposes (a task, a
   workflow) are taken only in the app.
