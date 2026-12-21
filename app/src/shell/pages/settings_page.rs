@@ -13,7 +13,7 @@ use crate::shell::Shell;
 use crate::shell::pages::onboarding::probed;
 use crate::shell::molecules::project_tile::{ICONS, SWATCHES, auto_swatch, tile};
 use crate::tokens::brand;
-use crate::tokens::icons::{ARROW_LEFT, BELL, BOOK_OPEN, BUILDING_2, COPY, FOLDER_OPEN, HARD_DRIVE, LANGUAGES, IMAGE, ROTATE_CCW, PLUG, SEARCH, SETTINGS, SHIELD, SQUARE_TERMINAL, TRASH_2, icon};
+use crate::tokens::icons::{ARROW_LEFT, BELL, BOOK_OPEN, BUILDING_2, COPY, FOLDER_OPEN, HARD_DRIVE, LANGUAGES, IMAGE, ROTATE_CCW, PLUG, SEARCH, SETTINGS, SHIELD, SMARTPHONE, SQUARE_TERMINAL, TRASH_2, icon};
 use crate::tokens::theme::Theme;
 use crate::ui::button::{Button, ButtonSize, ButtonVariant};
 use crate::ui::scroll_area::ScrollArea;
@@ -42,6 +42,8 @@ pub(in crate::shell) enum SettingsSection {
     Library,
     Storage,
     Notifications,
+    /// Settings › Phones: pairing phones with this Mac.
+    Phones,
     /// Settings › Access: what you let every bot do.
     Access,
 }
@@ -84,6 +86,7 @@ impl Shell {
             | SettingsSection::Library
             | SettingsSection::Storage
             | SettingsSection::Notifications
+            | SettingsSection::Phones
             | SettingsSection::Access => Some(section),
             _ => None,
         };
@@ -138,7 +141,8 @@ impl Shell {
             | SettingsSection::Agents
             | SettingsSection::Connectors
             | SettingsSection::Library
-            | SettingsSection::Notifications => {},
+            | SettingsSection::Notifications
+            | SettingsSection::Phones => {},
             SettingsSection::Access => self.check_access(cx),
         }
         cx.notify();
@@ -287,6 +291,12 @@ impl Shell {
                 "Notifications",
                 Some("Everything always lands in the bell. Choose where else it reaches you.".into()),
                 self.notifications_page(theme, cx),
+                theme,
+            ),
+            SettingsSection::Phones => self.page_frame(
+                &t!("phones.title"),
+                Some(t!("phones.line").to_string()),
+                self.phones_page(theme, cx),
                 theme,
             ),
             SettingsSection::Access => self.page_frame(
@@ -516,6 +526,19 @@ impl Shell {
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.open_settings_section(SettingsSection::Notifications, window, cx)
                 })),
+            ));
+        }
+        if shown(&["phones", "phone", "mobile", "iphone", "pair", "qr"]) {
+            loomfox.push(probed(
+                "settings-tab-phones",
+                nav_row(
+                    "settings-tab-phones".into(),
+                    section == SettingsSection::Phones,
+                    icon(SMARTPHONE).size(px(16.0)).text_color(theme.muted_foreground).into_any_element(),
+                    t!("phones.title").to_string(),
+                    None,
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.open_settings_section(SettingsSection::Phones, window, cx))),
             ));
         }
         if shown(&["access", "folders", "trust", "allow", "permission"]) {

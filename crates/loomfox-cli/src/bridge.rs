@@ -1,6 +1,7 @@
-//! `loomfox bridge`: what your phone is served from this Mac ([`loomfox_bridge`]). For now it
-//! reads what waits on you across all your companies and prints it each time it changes; the
-//! phone's encrypted link comes on top of the same service.
+//! `loomfox bridge`: what your phone is served from this Mac ([`loomfox_bridge`]): what waits
+//! on you across all your companies, printed each time it changes. It never listens for a
+//! phone: only the app does (Settings › Phones), so an agent running as you can't start a
+//! remote control of its own from here.
 
 use serde_json::json;
 

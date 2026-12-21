@@ -180,10 +180,9 @@ pub enum Command {
         #[command(subcommand)]
         command: DmCommand,
     },
-    /// The bridge your phone connects to: what waits on you across all your companies, read
-    /// from this Mac. For people only; an agent's session is refused. It has no network
-    /// listener yet: it prints the list each time it changes. Hidden from agent-context and
-    /// help: it is for people, and refused to agents.
+    /// What your phone is shown: what waits on you across all your companies, read from this
+    /// Mac and printed each time it changes. It never listens for a phone (only the app does).
+    /// Hidden from agent-context and help: it is for people, and refused to agents.
     #[command(hide = true)]
     Bridge {
         /// Print the list once and stop.
