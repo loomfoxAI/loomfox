@@ -962,6 +962,9 @@ impl Shell {
             return match delivery(sent_now, &data.chat, &data.runs) {
                 Delivery::Sending => Some(ai::delivery_line(still(CIRCLE_DASHED, dim()), t!("tchat.sending").into_owned(), dim())),
                 Delivery::Queued => Some(ai::delivery_line(still(CLOCK, dim()), t!("task.gets_turn_end", name = name).into_owned(), dim())),
+                Delivery::AfterDraft => {
+                    Some(ai::delivery_line(still(CIRCLE_DOT, brand::fox_orange()), t!("task.gets_after_draft", name = name).into_owned(), brand::fox_orange()))
+                },
                 Delivery::AfterAnswer => Some(ai::delivery_line(still(CLOCK, dim()), t!("task.after_answer", name = name).into_owned(), dim())),
                 Delivery::Received => {
                     let got = data.runs.iter().filter_map(|run| run.session.turn_started).filter(|at| *at + 2 >= sent).max().unwrap_or(sent);
