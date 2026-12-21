@@ -402,7 +402,9 @@ fn hand_dm(company: &Company, run: &dispatch::Run, from: (String, String), text:
         interrupt: false,
         about: Some(about),
     };
-    loomfox_core::mail::post(&company.path, &to, new).map(|_| ())
+    loomfox_core::mail::post(&company.path, &to, new)?;
+    loomfox_core::run_end::posted(company, run.n);
+    Ok(())
 }
 
 /// The bot's DM run whose session the host runs now, past its agent's trust prompt and not
@@ -1743,11 +1745,11 @@ mod tests {
         let (tmp, host, company) = fixture();
         let claude_json = tmp.path().join("claude.json");
         let slow = AgentSpec { args: vec!["-c".into(), "trap '' HUP; echo up; while :; do sleep 0.1; done".into()], ..stub() };
-        let DmStart::Run(n) = dm_wake(&host, &company, "fern", "one".into(), Some("one".into()), slow.clone(), &claude_json, None).unwrap() else { panic!("held") };
+        let DmStart::Run(n) = dm_wake(&host, &company, "fern", "one".into(), Some("one".into()), None, slow.clone(), &claude_json, None).unwrap() else { panic!("held") };
         std::thread::sleep(Duration::from_millis(500));
         let info = host.list().unwrap().remove(0);
         host.kill_session(info.id).unwrap();
-        let DmStart::Run(m) = dm_wake(&host, &company, "fern", "two".into(), Some("two".into()), slow, &claude_json, None).unwrap() else { panic!("held") };
+        let DmStart::Run(m) = dm_wake(&host, &company, "fern", "two".into(), Some("two".into()), None, slow, &claude_json, None).unwrap() else { panic!("held") };
         assert_ne!(m, n, "a fresh run, not the stopped one");
         assert!(loomfox_core::platform::process_alive(info.pid), "the stopped one still goes: the gap this is about");
         assert_eq!(dispatch::get(&company, n).unwrap().ended_how.as_deref(), Some("closed"));
@@ -2489,6 +2491,22 @@ mod tests {
             let text = typed(&keys);
             assert!(text.starts_with("<esc><esc><paste>") && text.contains("message-two") && text.matches("<enter>").count() == 1, "{text}");
             assert_eq!(left(&company, &run), 0);
+        }
+
+        /// Its agent goes away as it is stopped: the message, taken for it, waits for the bot's next
+        /// run, never in the box of the run that ended.
+        #[test]
+        fn a_message_for_a_run_that_ends_on_esc_goes_to_the_bots_next_run() {
+            let (tmp, host, company) = fixture();
+            let script = r#"stty raw -echo; exec perl -e '$| = 1; print "\e[?2004h"; while (sysread STDIN, my $keys, 4096) { exit if $keys eq "\e" }'"#;
+            let quits = AgentSpec { id: "claude".into(), args: vec!["-c".into(), script.into()], ..stub() };
+            let run = dm(tmp.path(), &host, &company, &quits, "message-one");
+            says(&run, Working);
+            dm(tmp.path(), &host, &company, &quits, "message-two");
+            assert!(dispatch::get(&company, run.n).unwrap().ended.is_some());
+            assert_eq!(left(&company, &run), 0, "none waits for a program that is gone");
+            let waiting = loomfox_core::mail::waiting(&company.path, &loomfox_core::mail::Mailbox::Worker("fern".into()));
+            assert_eq!(waiting.len(), 1, "{waiting:?}");
         }
 
         /// Two messages one right after the other: the second sends no Esc while the agent hasn't
