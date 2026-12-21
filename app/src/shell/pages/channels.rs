@@ -2018,7 +2018,12 @@ impl Shell {
             line.push(t!("ch.goal_line", title = goal.title).into_owned());
         }
         let sessions = self.ch.data.as_ref().filter(|data| data.name == name).map(|data| data.sessions.as_slice()).unwrap_or(&[]);
-        line.extend(invited_line(item.members.len(), sessions.len()));
+        match item.task {
+            // A task's channel: "2 bots" (who it is for is in the chip).
+            Some(_) if !item.members.is_empty() => line.push(crate::i18n::count(item.members.len(), "tch.bots")),
+            Some(_) => {},
+            None => line.extend(invited_line(item.members.len(), sessions.len())),
+        }
         let link_label = match project {
             Some(project) => t!("ch.project_line", name = project.name).into_owned(),
             None => t!("ch.link_project").to_string(),
@@ -2186,6 +2191,7 @@ impl Shell {
                             .text_xs()
                             .text_color(theme.muted_foreground)
                             .children((!line.is_empty()).then(|| div().min_w_0().truncate().child(line.join(" · "))))
+                            .children((!line.is_empty()).then(|| div().flex_none().child("·")))
                             .child(div().flex_none().child(link)),
                     ),
             )
@@ -2787,17 +2793,14 @@ impl Shell {
                     .into_any_element()
             })
             .collect();
+        // Opens the folder in Finder; the UI never shows a raw path.
         let folder_line = |id: &'static str, text: String, path: std::path::PathBuf, cx: &mut Context<Self>| {
             probed(
                 id,
-                div()
-                    .id(id)
-                    .text_xs()
-                    .font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric())
-                    .text_color(theme.muted_foreground)
-                    .cursor_pointer()
-                    .hover(|this| this.text_color(theme.foreground))
-                    .child(text)
+                Button::new(id, text)
+                    .variant(ButtonVariant::Outline)
+                    .size(ButtonSize::Sm)
+                    .rounded_full()
                     .on_click(cx.listener(move |_, _, _, _| crate::shell::organisms::projects::reveal(&path))),
             )
         };
@@ -2835,22 +2838,24 @@ impl Shell {
                 .children(members)
                 .child(div().w_full().flex().flex_col().child(invite))
         });
+        let linked = self.linked_task(company, item, theme, cx);
         let task_list = (details || view == ChannelPanel::Tasks).then(|| {
             div()
                 .w_full()
                 .flex()
                 .flex_col()
                 .gap_2()
-                .when(task_rows.is_empty(), |this| this.child(div().text_xs().text_color(theme.muted_foreground).child(t!("ch.no_task").to_string())))
+                .children(linked)
+                .when(task_rows.is_empty() && item.task.is_none(), |this| this.child(div().text_xs().text_color(theme.muted_foreground).child(t!("ch.no_task").to_string())))
                 .children(task_rows)
         });
         let files = (details || view == ChannelPanel::Files).then(|| {
             div()
                 .flex()
-                .flex_col()
-                .gap_1()
-                .children(project.map(|project| folder_line("ch-files-project", format!("projects/{}/", project.id), project.path.clone(), cx)))
-                .child(folder_line("ch-files-channel", format!("channels/{}/", item.name), item.dir.clone(), cx))
+                .flex_wrap()
+                .gap_2()
+                .child(folder_line("ch-files-channel", t!("tch.channel_folder").to_string(), item.dir.clone(), cx))
+                .children(project.map(|project| folder_line("ch-files-project", t!("tch.project_folder", name = project.name).into_owned(), project.path.clone(), cx)))
         });
         // Groups (who is in it, tasks, workflows, folders) part with a line, no captions.
         let mut groups: Vec<AnyElement> = Vec::new();

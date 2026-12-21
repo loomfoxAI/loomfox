@@ -173,7 +173,6 @@ impl Shell {
         let id = item.task.clone()?;
         let row = task_row(company, &id);
         let status = row.map(|task| task.status);
-        let title = row.map(|task| task.title.clone()).unwrap_or_default();
         let word = status.map(crate::shell::pages::tasks_page::status_title).unwrap_or_else(|| t!("tch.task_gone").to_string());
         let glyph = status.map(crate::shell::pages::tasks_page::status_glyph);
         let open = id.clone();
@@ -210,13 +209,61 @@ impl Shell {
                     .cursor_pointer()
                     .hover(|this| this.border_color(theme.ring))
                     .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).text_color(theme.muted_foreground).child(id.clone()))
-                    .child(div().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(title))
                     .child(div().flex_none().text_xs().font_weight(FontWeight::MEDIUM).child(match glyph {
                         Some(glyph) => crate::shell::molecules::task_state::glyph_word(glyph, word, "ch-task-chip-state", theme, cx),
                         None => div().text_color(theme.muted_foreground).child(word).into_any_element(),
                     }))
                     .on_click(cx.listener(move |this, _, window, cx| this.open_task_id(&open, window, cx))),
                 )
+            .into_any_element(),
+        )
+    }
+
+    /// The channel panel's row for the task a task channel was made for: its id, title and live
+    /// status, and Open task.
+    pub(in crate::shell) fn linked_task(&self, company: &CompanyView, item: &Channel, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let id = item.task.clone()?;
+        let row = task_row(company, &id);
+        let title = row.map(|task| task.title.clone()).unwrap_or_else(|| t!("tch.task_gone").to_string());
+        let state = match row.map(|task| task.status) {
+            Some(status) => crate::shell::molecules::task_state::glyph_word(
+                crate::shell::pages::tasks_page::status_glyph(status),
+                crate::shell::pages::tasks_page::status_title(status),
+                "ch-linked-state",
+                theme,
+                cx,
+            ),
+            None => div().into_any_element(),
+        };
+        let open = id.clone();
+        Some(
+            probed(
+                "ch-linked-task",
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_sm()
+                            .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).text_color(theme.muted_foreground).child(id))
+                            .child(div().min_w_0().flex_1().truncate().font_weight(FontWeight::MEDIUM).child(title)),
+                    )
+                    .child(
+                        div().flex().items_center().justify_between().gap_2().child(probed("ch-linked-state", div().text_xs().child(state))).child(probed(
+                            "ch-linked-open",
+                            Button::new("ch-linked-open", t!("tch.open_task_short").to_string())
+                                .variant(ButtonVariant::Outline)
+                                .size(ButtonSize::Sm)
+                                .rounded_full()
+                                .on_click(cx.listener(move |this, _, window, cx| this.open_task_id(&open, window, cx))),
+                        )),
+                    ),
+            )
             .into_any_element(),
         )
     }
@@ -561,7 +608,7 @@ impl Shell {
                                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child(item.name.clone()))
                                     .child(div().text_xs().text_color(theme.muted_foreground).truncate().child(facts.join(" · "))),
                             )
-                            .child(probed(format!("arch-open-{ix}"), Button::new(("arch-open", ix), if open { t!("tch.close").to_string() } else { t!("tch.open").to_string() })
+                            .child(probed(format!("arch-open-{ix}"), Button::new(("arch-open", ix), if open { t!("tch.hide_messages").to_string() } else { t!("tch.show_messages").to_string() })
                                     .variant(ButtonVariant::Outline)
                                     .size(ButtonSize::Sm)
                                     .rounded_full()
@@ -593,7 +640,6 @@ impl Shell {
             .flex()
             .flex_col()
             .gap_3()
-            .child(div().text_sm().text_color(theme.muted_foreground).child(t!("tch.archived_hint").to_string()))
             .children(rows)
             .when(company.archived_channels.is_empty(), |this| this.child(div().text_sm().text_color(theme.muted_foreground).child(t!("tch.archived_empty").to_string())))
             .children(self.co.error.clone().map(|error| div().text_sm().text_color(brand::fox_orange()).child(error)));
@@ -602,7 +648,14 @@ impl Shell {
             .min_h_0()
             .flex()
             .flex_col()
-            .child(crate::shell::templates::companies::page_bar().child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(t!("tch.archived_title").to_string())))
+            // The Workflows header's shape: the title, then its line beside it.
+            .child(
+                crate::shell::templates::companies::page_bar()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(div().flex_none().text_size(px(16.0)).font_weight(FontWeight::SEMIBOLD).text_color(brand::cream()).child(t!("tch.archived_title").to_string()))
+                    .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).text_color(theme.muted_foreground).child(t!("tch.archived_hint").to_string())),
+            )
             .child(crate::shell::templates::companies::page_scroll("arch-scroll", body))
             .child(self.delete_channel_dialog(cx))
             .into_any_element()
@@ -828,6 +881,20 @@ mod flow {
         assert!(shown(cx, "tp-channel-link") && !shown(cx, "tp-make-channel"), "one channel per task");
         click(cx, "tp-channel-link");
         assert_eq!(page(&shell, cx), Page::Channel(NAME.into()));
+    }
+
+    /// A task channel's panel names its task (not "No task is named here yet") and shows no raw
+    /// path; Open task goes to the task's page.
+    #[gpui::test]
+    fn the_channel_panel_names_its_task_and_opens_it(cx: &mut TestAppContext) {
+        let (_dir, root, _company, _project, made) = fixture();
+        let (shell, cx) = open(cx, &root, &made.key);
+        click(cx, "tp-make-channel");
+        click(cx, "tch-make");
+        assert!(shown(cx, "ch-linked-task") && shown(cx, "ch-linked-state"), "the panel shows the task and its status");
+        assert!(shown(cx, "ch-files-channel"), "the folder is a button");
+        click(cx, "ch-linked-open");
+        assert_eq!(page(&shell, cx), Page::Task);
     }
 
     /// Ticking a bot off leaves it out of the channel; you can't untick yourself.
