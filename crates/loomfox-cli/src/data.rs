@@ -718,7 +718,7 @@ fn task_error(task: &Task, error: TaskError) -> Fail {
             )
             .into()
         },
-        TaskError::Message(message) => message.into(),
+        TaskError::Moved(message) | TaskError::Message(message) => message.into(),
     }
 }
 
