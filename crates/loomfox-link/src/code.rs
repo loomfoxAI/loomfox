@@ -1,20 +1,23 @@
-//! The pairing code a phone scans: `loomfox://pair?v=1&key=<hex>&token=<base64url>&at=<addr:port,…>`.
+//! The pairing code a phone scans:
+//! `loomfox://pair?v=1&key=<hex>&token=<base64url>&name=<computer's name>&at=<addr:port,…>`.
 
 use std::net::SocketAddr;
 
 /// What a pairing code says: the computer's public key (pinned from now on, like `known_hosts`),
-/// the one-time token, and the addresses it listens on.
+/// the one-time token, the computer's name and the addresses it listens on.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PairCode {
     pub mac_key: [u8; 32],
     pub token: String,
+    /// "MacBook Pro"; "your computer" when the code names none.
+    pub name: String,
     pub addrs: Vec<SocketAddr>,
 }
 
 impl std::fmt::Debug for PairCode {
     // The token pairs a phone: never in logs.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PairCode").field("mac_key", &hex(&self.mac_key)).field("addrs", &self.addrs).finish_non_exhaustive()
+        f.debug_struct("PairCode").field("mac_key", &hex(&self.mac_key)).field("name", &self.name).field("addrs", &self.addrs).finish_non_exhaustive()
     }
 }
 
@@ -43,7 +46,9 @@ impl PairCode {
         if addrs.is_empty() {
             return Err(BadCode::Garbled);
         }
-        Ok(Self { mac_key, token: token.to_string(), addrs })
+        let name: String = get("name").and_then(unpercent).unwrap_or_default().chars().filter(|c| !c.is_control()).take(64).collect();
+        let name = if name.trim().is_empty() { "your computer".to_string() } else { name.trim().to_string() };
+        Ok(Self { mac_key, token: token.to_string(), name, addrs })
     }
 }
 
@@ -85,10 +90,13 @@ mod tests {
     #[test]
     fn reads_a_code_the_mac_shows() {
         let key = "01".repeat(32);
-        let text = format!("loomfox://pair?v=1&key={key}&token=abc-_9&at=192.168.1.20%3A7468%2C%5Bfd7a%3A115c%3Aa1e0%3A%3A1%5D%3A7468");
+        let text = format!("loomfox://pair?v=1&key={key}&token=abc-_9&name=Mira%E2%80%99s%20MacBook%20Pro&at=192.168.1.20%3A7468%2C%5Bfd7a%3A115c%3Aa1e0%3A%3A1%5D%3A7468");
         let code = PairCode::parse(&text).unwrap();
         assert_eq!(code.mac_key, [1u8; 32]);
         assert_eq!(code.token, "abc-_9");
+        assert_eq!(code.name, "Mira’s MacBook Pro");
+        let unnamed = PairCode::parse(&format!("loomfox://pair?v=1&key={key}&token=a&at=1.2.3.4%3A1")).unwrap();
+        assert_eq!(unnamed.name, "your computer");
         assert_eq!(code.addrs, vec!["192.168.1.20:7468".parse().unwrap(), "[fd7a:115c:a1e0::1]:7468".parse().unwrap()]);
         assert!(!format!("{code:?}").contains("abc-_9"), "the token stays out of logs");
     }

@@ -63,6 +63,7 @@ fn the_phone_client_pairs_then_connects_with_no_code() {
     let keys = Keys::generate().unwrap();
     let code = code(&fixture);
     assert_eq!(code.mac_key, store::unhex32(&fixture.listener.mac_key()).unwrap());
+    assert_eq!(code.name, loomfox_bridge::pairing::computer_name());
     let (link, companies) = Link::pair(&code, &keys, "Test iPhone").unwrap();
     assert!(companies.as_array().is_some_and(|all| !all.is_empty()), "{companies}");
     let phones = fixture.store.list().unwrap();
