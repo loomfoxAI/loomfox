@@ -393,7 +393,7 @@ fn removing_all_phones_cuts_every_link_and_changes_the_macs_key() {
 }
 
 #[test]
-fn a_record_another_program_made_means_no_listener_until_reset() {
+fn an_unreadable_record_means_no_listener_until_reset() {
     state();
     let tmp = tempfile::tempdir().unwrap();
     let store = store::Store::new(store::MemoryVault::holding(store::Read::Tampered), tmp.path().join("state/bridge"));

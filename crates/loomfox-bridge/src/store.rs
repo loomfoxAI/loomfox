@@ -33,7 +33,7 @@ pub enum Read {
     /// Nothing yet: made on first use.
     #[default]
     Missing,
-    /// Something Loomfox can't use (tests: a record another program left).
+    /// A record Loomfox can't read (tests: an unreadable record).
     Tampered,
     Kept(Vec<u8>),
 }
@@ -54,7 +54,7 @@ pub struct MemoryVault {
 }
 
 impl MemoryVault {
-    /// Tests: what another program left in the Keychain.
+    /// Tests: a vault already holding `read`.
     #[doc(hidden)]
     pub fn holding(read: Read) -> Self {
         Self { kept: Mutex::new(read) }
@@ -416,6 +416,48 @@ mod platform {
 
 #[cfg(test)]
 mod tests {
+    /// One vault seen by several stores, as two Loomfox processes see one Keychain item.
+    struct Shared(Arc<MemoryVault>);
+    impl Vault for Shared {
+        fn read(&self) -> Result<Read, String> {
+            self.0.read()
+        }
+        fn write(&self, data: &[u8]) -> Result<(), String> {
+            self.0.write(data)
+        }
+        fn reset(&self) -> Result<(), String> {
+            self.0.reset()
+        }
+    }
+
+    #[test]
+    fn two_stores_on_one_record_lose_no_change() {
+        // Each store has its own in-process lock, so only the shared lock file keeps one
+        // store's change from overwriting the other's.
+        let vault = Arc::new(MemoryVault::default());
+        let tmp = tempfile::tempdir().unwrap();
+        let stores: Vec<_> = (0..2).map(|_| Store::new(Shared(vault.clone()), tmp.path().join("bridge"))).collect();
+        std::thread::scope(|scope| {
+            for (n, store) in stores.iter().enumerate() {
+                scope.spawn(move || {
+                    for i in 0..25u8 {
+                        let mut key = [0u8; 32];
+                        key[0] = n as u8;
+                        key[1] = i;
+                        store.add(&key, "Phone").unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(stores[0].list().unwrap().len(), 50);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_test_build_is_not_signed_so_it_never_uses_the_keychain() {
+        // A cargo test binary is ad-hoc signed, with no team.
+        assert!(!crate::keychain::signed());
+    }
     use super::*;
 
     #[test]
@@ -441,18 +483,6 @@ mod tests {
     #[test]
     fn phones_are_added_seen_and_signed_out() {
         let vault = Arc::new(MemoryVault::default());
-        struct Shared(Arc<MemoryVault>);
-        impl Vault for Shared {
-            fn read(&self) -> Result<Read, String> {
-                self.0.read()
-            }
-            fn write(&self, data: &[u8]) -> Result<(), String> {
-                self.0.write(data)
-            }
-            fn reset(&self) -> Result<(), String> {
-                self.0.reset()
-            }
-        }
         let tmp = tempfile::tempdir().unwrap();
         let store = Store::new(Shared(vault.clone()), tmp.path().join("bridge"));
         let key = [7u8; 32];
@@ -483,7 +513,7 @@ mod tests {
     }
 
     #[test]
-    fn a_record_another_program_made_turns_pairing_off_until_reset() {
+    fn an_unreadable_record_turns_pairing_off_until_reset() {
         for left in [Read::Tampered, Read::Kept(b"garbage".to_vec()), Read::Kept(br#"{"v":2,"secret":"","phones":[]}"#.to_vec())] {
             let tmp = tempfile::tempdir().unwrap();
             let store = Store::new(MemoryVault::holding(left.clone()), tmp.path().join("bridge"));
