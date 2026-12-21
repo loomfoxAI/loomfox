@@ -35,8 +35,8 @@ pub(in crate::shell) struct PhonesUi {
     busy: bool,
     error: Option<String>,
     ticking: bool,
-    /// The paired phones as last read off the UI thread (the read takes the lock file and the
-    /// Keychain), and when; the page redraws from this and rereads it every few seconds.
+    /// The paired phones as last read off the UI thread (the read takes the lock file and reads
+    /// the key files), and when; the page redraws from this and rereads it every few seconds.
     listed: Option<Result<Vec<Phone>, String>>,
     listed_at: std::cell::Cell<Option<Instant>>,
     listing: std::cell::Cell<bool>,
@@ -48,36 +48,26 @@ const LISTED_FOR: std::time::Duration = std::time::Duration::from_secs(3);
 /// The QR code's side, in points.
 const QR_SIDE: f32 = 174.0;
 
-/// Where the bridge's secret and the paired phones are kept, one per run: a Keychain item in a
-/// build signed with a team ID; memory (gone at quit) in an unsigned build or a screenshot
-/// run, which never touch this Mac's Keychain or its disk. With the Keychain, the lock file and
-/// `seen.json` live in the private state folder. None where pairing isn't offered yet (not a Mac): it fails closed.
+/// Where this computer's key and the paired phones are kept, one per run: the bridge's private
+/// folder in the state folder (`mac_key`, `authorized_phones`, OpenSSH style), on every system.
+/// A screenshot run keeps them in memory and never touches the disk.
 fn phone_store() -> Option<Arc<Store>> {
     static STORE: std::sync::OnceLock<Option<Arc<Store>>> = std::sync::OnceLock::new();
     STORE
         .get_or_init(|| {
-            #[cfg(target_os = "macos")]
-            {
+            if cfg!(feature = "screenshot") {
                 // A screenshot run can show the unreadable-record state (LOOMFOX_SCREENSHOT_PHONES=tampered).
-                let tampered = cfg!(feature = "screenshot") && std::env::var("LOOMFOX_SCREENSHOT_PHONES").is_ok_and(|phones| phones == "tampered");
-                Some(if !cfg!(feature = "screenshot") && loomfox_bridge::keychain::signed() {
-                    Store::new(loomfox_bridge::keychain::Keychain, store::dir()?)
-                } else if tampered {
-                    Store::in_memory(store::MemoryVault::holding(store::Read::Tampered))
-                } else {
-                    // Nothing on disk at all: no lock file, no seen.json.
-                    Store::in_memory(store::MemoryVault::default())
-                })
+                let tampered = std::env::var("LOOMFOX_SCREENSHOT_PHONES").is_ok_and(|phones| phones == "tampered");
+                return Some(Store::in_memory(if tampered { store::MemoryVault::holding(store::Read::Tampered) } else { store::MemoryVault::default() }));
             }
-            #[cfg(not(target_os = "macos"))]
-            None
+            Some(Store::new(store::dir()?))
         })
         .clone()
 }
 
 impl Shell {
     /// At launch: serves the phones already paired, if any. Nothing listens otherwise. All of
-    /// it (the lock file, and the Keychain, which may ask you) runs off the UI thread.
+    /// it (the lock file and the key files) runs off the UI thread.
     pub(crate) fn start_phone_link_if_paired(&mut self, cx: &mut Context<Self>) {
         let Some(store) = phone_store() else { return };
         let Some(starting) = self.phone_link_starter() else { return };
@@ -173,7 +163,7 @@ impl Shell {
         }
     }
 
-    /// Show code / Show new code. Starting the link reads the Keychain, so it runs off the UI
+    /// Show code / Show new code. Starting the link takes the lock file and reads the key files, so it runs off the UI
     /// thread; the code itself is made from the key the link already holds.
     pub(in crate::shell) fn show_phone_code(&mut self, cx: &mut Context<Self>) {
         if self.phones.busy {
@@ -183,7 +173,7 @@ impl Shell {
         let starting = self.phone_link_starter();
         let running = self.phones.listener.clone();
         if phone_store().is_none() {
-            self.phones.error = Some(t!("phones.mac_only").to_string());
+            self.phones.error = Some(t!("phones.no_state").to_string());
             cx.notify();
             return;
         }
@@ -262,7 +252,7 @@ impl Shell {
         .detach();
     }
 
-    /// Remove all phones: signs every phone out and deletes the Keychain item, off the UI
+    /// Remove all phones: signs every phone out and deletes the key and the list, off the UI
     /// thread; the next pairing makes a new secret, so a new Mac key.
     fn reset_phones(&mut self, cx: &mut Context<Self>) {
         let Some(store) = phone_store() else { return };
@@ -367,7 +357,7 @@ impl Shell {
                 )
                 .map(|card| {
                     if phone_store().is_none() {
-                        return card.child(div().text_sm().text_color(theme.muted_foreground).child(t!("phones.mac_only").to_string()));
+                        return card.child(div().text_sm().text_color(theme.muted_foreground).child(t!("phones.no_state").to_string()));
                     }
                     if tampered {
                         return card.child(probed(

@@ -1,32 +1,37 @@
-//! What the bridge keeps: its secret (the Mac's static Noise key is derived from it) and the
-//! phones paired with it, as one record in a [`Vault`]. A build signed with a team ID keeps
-//! it in a Keychain item ([`crate::keychain`]); an unsigned build, tests and screenshot runs keep
-//! it in memory. With the Keychain, changes are serialised by a lock file in Loomfox's private
-//! state folder, and when each phone last connected is kept beside it in `seen.json` (not
-//! trusted: only shown), so a connection doesn't rewrite the record. A store in memory keeps
-//! those in memory too and never touches the disk.
+//! What the bridge keeps, the way OpenSSH keeps keys, the same on every system: this
+//! computer's private key in `bridge/mac_key` (like `id_ed25519`) and the paired phones in
+//! `bridge/authorized_phones` (like `authorized_keys`, one line per phone), both in a folder
+//! only you can open and refused when anyone else can read them or they aren't yours. Changes
+//! are serialised by `bridge/phones.lock`, and when each phone last connected is kept beside
+//! them in `seen.json` (not trusted: only shown), so a connection doesn't rewrite the list.
+//! Tests and screenshot runs keep it all in memory ([`Store::in_memory`]).
 //!
-//! Limit: a program running as you can read, change or put back an older copy of the record,
-//! and so pair a phone of its own. That same program can already run anything you can. See
-//! docs/BRIDGE.md.
+//! Limit, as with SSH: a program running as you can read or edit these files, and so pair a
+//! phone of its own. That same program can already run anything you can. Remove all phones
+//! makes a new key, so every phone (any planted one too) must pair again. See docs/BRIDGE.md.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
 
-/// The bridge's folder in Loomfox's private state folder: its lock file and `seen.json`.
+/// The bridge's folder in Loomfox's private state folder: its key, its phones, its lock file
+/// and `seen.json`.
 /// `LOOMFOX_STATE_DIR` counts only in debug builds and tests.
 pub fn dir() -> Option<PathBuf> {
     let from_env = cfg!(debug_assertions).then(|| std::env::var_os("LOOMFOX_STATE_DIR")).flatten().filter(|dir| !dir.is_empty()).map(PathBuf::from);
     Some(from_env.or_else(loomfox_core::platform::state_dir)?.join("bridge"))
 }
 
-/// What Settings › Phones says when the item isn't one Loomfox made for itself.
-pub const TAMPERED: &str = "Phone pairing is turned off because Loomfox can't read its paired phones in the Keychain. Remove all phones to reset.";
+/// What Settings › Phones says when the key or the phone list can't be trusted.
+pub const TAMPERED: &str = "Phone pairing is turned off because its key files can be read by others or are damaged. Remove all phones to reset.";
+
+/// The private key's file and the paired phones' file, in [`dir`].
+const KEY_FILE: &str = "mac_key";
+const PHONES_FILE: &str = "authorized_phones";
+/// Bigger key or phone files are refused.
+const FILE_MAX: u64 = 256 * 1024;
 
 /// How long a change waits for another Loomfox's change before giving up.
 const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -53,7 +58,7 @@ pub trait Vault: Send + Sync {
     fn reset(&self) -> Result<(), String>;
 }
 
-/// A record held in memory: unsigned builds, tests and screenshot runs.
+/// A record held in memory: tests and screenshot runs.
 #[derive(Default)]
 pub struct MemoryVault {
     kept: Mutex<Read>,
@@ -87,7 +92,7 @@ impl Vault for MemoryVault {
     }
 }
 
-/// Never prints the record: it holds the secret the Mac's key comes from.
+/// Never prints the record: it holds the Mac's private key.
 impl std::fmt::Debug for Read {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -112,11 +117,7 @@ impl std::fmt::Debug for MacKey {
 }
 
 impl MacKey {
-    /// The key derived from the bridge's secret.
-    fn from_secret(secret: &[u8; 32]) -> Self {
-        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(secret).expect("HMAC takes any key length");
-        mac.update(b"loomfox-bridge/noise-static");
-        let private: [u8; 32] = mac.finalize().into_bytes().into();
+    fn from_private(private: [u8; 32]) -> Self {
         Self { private, public: curve25519_dalek::MontgomeryPoint::mul_base_clamped(private).to_bytes() }
     }
 }
@@ -150,8 +151,77 @@ struct Seen {
 #[serde(deny_unknown_fields)]
 struct Kept {
     v: u32,
-    secret: String,
+    /// The Mac's private key, hex.
+    mac_private: String,
     phones: Vec<Phone>,
+}
+
+/// The record as two files in the bridge's folder, OpenSSH style (see the module docs).
+struct Files {
+    dir: PathBuf,
+}
+
+impl Files {
+    /// `name`'s lines that aren't blank or comments. None when there is no file; an error when
+    /// it isn't a plain file of yours alone, or is too big.
+    fn lines(&self, name: &str) -> Result<Option<Vec<String>>, ()> {
+        let file = self.dir.join(name);
+        if std::fs::symlink_metadata(&file).is_ok_and(|meta| meta.len() > FILE_MAX) {
+            return Err(());
+        }
+        let text = read_private(&file).map_err(|_| ())?;
+        Ok(text.map(|text| text.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#')).map(String::from).collect()))
+    }
+}
+
+impl Vault for Files {
+    fn read(&self) -> Result<Read, String> {
+        let Ok(key) = self.lines(KEY_FILE) else { return Ok(Read::Tampered) };
+        // No key yet: a new one is made, with no phones (any old list goes with the old key).
+        let Some(key) = key else { return Ok(Read::Missing) };
+        let [mac_private] = key.as_slice() else { return Ok(Read::Tampered) };
+        if unhex32(mac_private).is_none() {
+            return Ok(Read::Tampered);
+        }
+        let Ok(lines) = self.lines(PHONES_FILE) else { return Ok(Read::Tampered) };
+        let mut phones = Vec::new();
+        for line in lines.unwrap_or_default() {
+            // "<key> <paired> <name>": the name is the rest of the line.
+            let mut parts = line.splitn(3, ' ');
+            let (Some(key), Some(paired), Some(name)) = (parts.next(), parts.next(), parts.next()) else { return Ok(Read::Tampered) };
+            if unhex32(key).is_none() || loomfox_core::time::parse_rfc3339(paired).is_none() {
+                return Ok(Read::Tampered);
+            }
+            phones.push(Phone { key: key.to_string(), name: clean_name(name), paired: paired.to_string(), seen: String::new(), via: String::new() });
+        }
+        let kept = Kept { v: 1, mac_private: mac_private.clone(), phones };
+        Ok(Read::Kept(serde_json::to_vec(&kept).map_err(|error| error.to_string())?))
+    }
+
+    fn write(&self, data: &[u8]) -> Result<(), String> {
+        let kept: Kept = serde_json::from_slice(data).map_err(|error| error.to_string())?;
+        let mut phones = String::from("# Phones paired with this computer: key, when paired, name. Delete a line to sign that phone out.\n");
+        for phone in &kept.phones {
+            phones.push_str(&format!("{} {} {}\n", phone.key, phone.paired, clean_name(&phone.name)));
+        }
+        // The list first: a new key is never written beside an old list.
+        write_private(&self.dir.join(PHONES_FILE), &phones)?;
+        let key = format!("# Loomfox phone link: this computer's private key. Keep it to yourself.\n{}\n", kept.mac_private);
+        if read_private(&self.dir.join(KEY_FILE)).ok().flatten().as_deref() != Some(key.as_str()) {
+            write_private(&self.dir.join(KEY_FILE), &key)?;
+        }
+        Ok(())
+    }
+
+    fn reset(&self) -> Result<(), String> {
+        for name in [KEY_FILE, PHONES_FILE] {
+            match std::fs::remove_file(self.dir.join(name)) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(format!("{}: {error}", self.dir.join(name).display())),
+                _ => {},
+            }
+        }
+        Ok(())
+    }
 }
 
 /// How the bridge's record stands, for Settings › Phones.
@@ -183,13 +253,13 @@ impl std::fmt::Debug for Store {
 }
 
 impl Store {
-    /// The record in `vault`, its lock and `seen.json` in `dir` ([`dir`]).
-    pub fn new(vault: impl Vault + 'static, dir: PathBuf) -> Arc<Self> {
-        Self::make(Box::new(vault), Some(dir))
+    /// The key, the phones, the lock and `seen.json`, all in `dir` ([`dir`]).
+    pub fn new(dir: PathBuf) -> Arc<Self> {
+        Self::make(Box::new(Files { dir: dir.clone() }), Some(dir))
     }
 
-    /// A store wholly in memory (unsigned builds, screenshot runs): the record, the lock and
-    /// when phones were seen. One process only, and nothing on disk.
+    /// A store wholly in memory (tests, screenshot runs): the record, the lock and when phones
+    /// were seen. One process only, and nothing on disk.
     pub fn in_memory(vault: MemoryVault) -> Arc<Self> {
         Self::make(Box::new(vault), None)
     }
@@ -203,7 +273,7 @@ impl Store {
     fn locked<T>(&self, run: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
         let _changing = self.changing.lock().unwrap_or_else(|poison| poison.into_inner());
         let Some(dir) = &self.dir else { return run() };
-        platform::private_dir(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+        private_dir(dir)?;
         let lock = platform::open_private(&dir.join("phones.lock")).map_err(|error| format!("{}: {error}", dir.display()))?;
         // Waits at most LOCK_WAIT, so a stuck holder can't freeze a caller for good.
         let deadline = std::time::Instant::now() + LOCK_WAIT;
@@ -243,7 +313,7 @@ impl Store {
             Read::Tampered => Err(TAMPERED.into()),
             Read::Kept(bytes) => {
                 let kept: Kept = serde_json::from_slice(&bytes).map_err(|_| TAMPERED.to_string())?;
-                if kept.v != 1 || unhex32(&kept.secret).is_none() {
+                if kept.v != 1 || unhex32(&kept.mac_private).is_none() {
                     return Err(TAMPERED.into());
                 }
                 Ok(Some(kept))
@@ -256,15 +326,15 @@ impl Store {
     }
 
     /// Reads, changes and writes the record. `change` gets the record (a new one, with a new
-    /// secret, if there is none, and whether it is new) and says whether to write it.
+    /// key, if there is none, and whether it is new) and says whether to write it.
     fn change<T>(&self, change: impl FnOnce(&mut Kept, bool) -> (T, bool)) -> Result<T, String> {
         self.locked(|| {
             let (mut kept, new) = match self.load()? {
                 Some(kept) => (kept, false),
                 None => {
-                    let mut secret = [0u8; 32];
-                    getrandom::fill(&mut secret).map_err(|error| error.to_string())?;
-                    (Kept { v: 1, secret: hex(&secret), phones: Vec::new() }, true)
+                    let mut private = [0u8; 32];
+                    getrandom::fill(&mut private).map_err(|error| error.to_string())?;
+                    (Kept { v: 1, mac_private: hex(&private), phones: Vec::new() }, true)
                 },
             };
             let (out, write) = change(&mut kept, new);
@@ -275,7 +345,7 @@ impl Store {
         })
     }
 
-    /// How the record stands. A Keychain that won't answer is an error.
+    /// How the record stands.
     pub fn state(&self) -> Result<State, String> {
         match self.load() {
             Ok(_) => Ok(State::Ready),
@@ -286,7 +356,7 @@ impl Store {
 
     /// The Mac's key, made (with the record) the first time.
     pub fn mac_key(&self) -> Result<MacKey, String> {
-        self.change(|kept, new| (unhex32(&kept.secret), new))?.map(|secret| MacKey::from_secret(&secret)).ok_or_else(|| TAMPERED.to_string())
+        self.change(|kept, new| (unhex32(&kept.mac_private), new))?.map(MacKey::from_private).ok_or_else(|| TAMPERED.to_string())
     }
 
     /// Every paired phone.
@@ -380,8 +450,8 @@ impl Store {
         });
     }
 
-    /// Remove all phones: deletes the record (tampered or not). The next pairing makes a new
-    /// one, with a new Mac key.
+    /// Remove all phones: deletes the key and the list (tampered or not), like changing a host
+    /// key. The next pairing makes a new key, so every phone must pair again.
     pub fn reset(&self) -> Result<(), String> {
         self.locked(|| {
             // Counted first: a pairing that checks after this sees it, even if the delete fails.
@@ -420,8 +490,8 @@ pub fn unhex32(text: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-/// `file`'s text, None when there is no file. Refused when it is a link or anyone else can
-/// read it.
+/// `file`'s text, None when there is no file. Refused when it is a link, isn't yours or
+/// anyone else can read it (as OpenSSH refuses such a key).
 fn read_private(file: &Path) -> Result<Option<String>, String> {
     let meta = match std::fs::symlink_metadata(file) {
         Ok(meta) => meta,
@@ -431,7 +501,7 @@ fn read_private(file: &Path) -> Result<Option<String>, String> {
     if !meta.file_type().is_file() {
         return Err(format!("{} isn't a plain file.", file.display()));
     }
-    if !platform::private(&meta) {
+    if !loomfox_host::private_files::only_this_user(file).unwrap_or(false) {
         return Err(format!("{} can be read by others: Loomfox won't use it.", file.display()));
     }
     std::fs::read_to_string(file).map(Some).map_err(|error| format!("{}: {error}", file.display()))
@@ -440,7 +510,7 @@ fn read_private(file: &Path) -> Result<Option<String>, String> {
 /// Writes `text` to `file` atomically, readable by you alone, in a folder only you can open.
 fn write_private(file: &Path, text: &str) -> Result<(), String> {
     let dir = file.parent().ok_or("No folder.")?;
-    platform::private_dir(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+    private_dir(dir)?;
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = dir.join(format!(".{}.{}.{n}.tmp", file.file_name().and_then(|name| name.to_str()).unwrap_or("file"), std::process::id()));
@@ -451,41 +521,20 @@ fn write_private(file: &Path, text: &str) -> Result<(), String> {
     })
 }
 
-/// Files only you can read: Unix modes here; elsewhere the user's own profile folder.
+/// Makes `dir` if needed, yours alone (0700; on Windows an access list naming only you), and
+/// refuses one that isn't a real folder of yours.
+fn private_dir(dir: &Path) -> Result<(), String> {
+    loomfox_host::private_files::prepare_dir(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+    if !loomfox_host::private_files::only_this_user(dir).unwrap_or(false) {
+        return Err(format!("{} can be opened by others: Loomfox won't use it.", dir.display()));
+    }
+    Ok(())
+}
+
+/// Opening files without following links, made readable by you alone.
 mod platform {
     use std::io::Write;
     use std::path::Path;
-
-    #[cfg(unix)]
-    pub fn private(meta: &std::fs::Metadata) -> bool {
-        use std::os::unix::fs::MetadataExt;
-        meta.mode() & 0o077 == 0
-    }
-
-    #[cfg(not(unix))]
-    pub fn private(_meta: &std::fs::Metadata) -> bool {
-        true
-    }
-
-    #[cfg(unix)]
-    pub fn private_dir(dir: &Path) -> std::io::Result<()> {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-        // A link put where the folder goes is refused, never followed.
-        if !std::fs::symlink_metadata(dir)?.file_type().is_dir() {
-            return Err(std::io::Error::other("isn't a plain folder"));
-        }
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-    }
-
-    #[cfg(not(unix))]
-    pub fn private_dir(dir: &Path) -> std::io::Result<()> {
-        std::fs::create_dir_all(dir)?;
-        if !std::fs::symlink_metadata(dir)?.file_type().is_dir() {
-            return Err(std::io::Error::other("isn't a plain folder"));
-        }
-        Ok(())
-    }
 
     /// Opens never follow a link in the file's place.
     #[cfg(unix)]
@@ -522,32 +571,79 @@ mod platform {
 
 #[cfg(test)]
 mod tests {
-    /// One vault seen by several stores, as two Loomfox processes see one Keychain item.
-    struct Shared(Arc<MemoryVault>);
-    impl Vault for Shared {
-        fn read(&self) -> Result<Read, String> {
-            self.0.read()
-        }
-        fn write(&self, data: &[u8]) -> Result<(), String> {
-            self.0.write(data)
-        }
-        fn reset(&self) -> Result<(), String> {
-            self.0.reset()
-        }
+    use super::*;
+
+    /// The key file's and the phone list's text.
+    fn files(dir: &Path) -> (String, String) {
+        (std::fs::read_to_string(dir.join(KEY_FILE)).unwrap(), std::fs::read_to_string(dir.join(PHONES_FILE)).unwrap_or_default())
     }
 
     #[test]
-    fn the_secret_never_prints() {
+    fn the_private_key_never_prints() {
         let tmp = tempfile::tempdir().unwrap();
-        let vault = Arc::new(MemoryVault::default());
-        let store = Store::new(Shared(vault.clone()), tmp.path().join("bridge"));
+        let dir = tmp.path().join("bridge");
+        let store = Store::new(dir.clone());
         let key = store.mac_key().unwrap();
-        let Read::Kept(bytes) = vault.read().unwrap() else { panic!("no record") };
-        let kept: Kept = serde_json::from_slice(&bytes).unwrap();
-        let printed = format!("{:?} {:?} {key:?}", vault.read().unwrap(), Read::Kept(bytes.clone()));
-        assert!(!printed.contains(&kept.secret), "{printed}");
+        let read = Files { dir }.read().unwrap();
+        let Read::Kept(bytes) = &read else { panic!("no record") };
+        let printed = format!("{read:?} {key:?} {store:?}");
         assert!(!printed.contains(&hex(&key.private)), "{printed}");
         assert!(printed.contains(&format!("Kept(<{} bytes>)", bytes.len())));
+    }
+
+    #[test]
+    fn the_key_and_the_phones_are_two_private_files_like_ssh() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("bridge");
+        let store = Store::new(dir.clone());
+        let key = store.mac_key().unwrap();
+        store.add(&[7u8; 32], "Ren's iPhone").unwrap();
+        let (key_file, phones) = files(&dir);
+        assert!(key_file.lines().any(|line| line == hex(&key.private)), "{key_file}");
+        let lines: Vec<&str> = phones.lines().filter(|line| !line.starts_with('#')).collect();
+        assert_eq!(lines.len(), 1, "{phones}");
+        assert!(lines[0].starts_with(&format!("{} ", hex(&[7u8; 32]))) && lines[0].ends_with(" Ren's iPhone"), "{phones}");
+        for path in [dir.clone(), dir.join(KEY_FILE), dir.join(PHONES_FILE)] {
+            assert!(loomfox_host::private_files::only_this_user(&path).unwrap(), "{}", path.display());
+        }
+        // Deleting a phone's line signs it out, as with authorized_keys.
+        let kept: String = phones.lines().filter(|line| line.starts_with('#')).map(|line| format!("{line}\n")).collect();
+        write_private(&dir.join(PHONES_FILE), &kept).unwrap();
+        assert!(store.find(&[7u8; 32]).is_none());
+        assert_eq!(store.mac_key().unwrap().public, key.public);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_key_file_others_can_read_or_a_damaged_list_turns_pairing_off() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("bridge");
+        let store = Store::new(dir.clone());
+        store.mac_key().unwrap();
+        store.add(&[7u8; 32], "Phone").unwrap();
+        // Group-readable, as OpenSSH refuses an id_ed25519 that is.
+        std::fs::set_permissions(dir.join(KEY_FILE), std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert_eq!(store.state().unwrap(), State::Tampered);
+        assert!(store.find(&[7u8; 32]).is_none(), "fails closed");
+        assert!(store.add(&[8u8; 32], "Other").is_err());
+        store.reset().unwrap();
+        store.add(&[8u8; 32], "Other").unwrap();
+        // A line that doesn't parse: off, never "fewer phones".
+        let (_, phones) = files(&dir);
+        write_private(&dir.join(PHONES_FILE), &format!("{phones}not a phone\n")).unwrap();
+        assert_eq!(store.list().unwrap_err(), TAMPERED);
+        // A world-readable folder is refused too.
+        store.reset().unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(only_dir_refused(&dir));
+    }
+
+    /// Whether the folder check refuses `dir` as it is now (prepare_dir would fix the mode, so
+    /// the check itself is asked).
+    #[cfg(unix)]
+    fn only_dir_refused(dir: &Path) -> bool {
+        !loomfox_host::private_files::only_this_user(dir).unwrap()
     }
 
     #[cfg(unix)]
@@ -555,7 +651,7 @@ mod tests {
     fn a_link_in_place_of_the_lock_or_seen_file_is_refused() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("bridge");
-        let store = Store::new(MemoryVault::default(), dir.clone());
+        let store = Store::new(dir.clone());
         let key = [9u8; 32];
         store.add(&key, "Phone").unwrap();
         let elsewhere = tmp.path().join("elsewhere");
@@ -596,9 +692,8 @@ mod tests {
     fn two_stores_on_one_record_lose_no_change() {
         // Each store has its own in-process lock, so only the shared lock file keeps one
         // store's change from overwriting the other's.
-        let vault = Arc::new(MemoryVault::default());
         let tmp = tempfile::tempdir().unwrap();
-        let stores: Vec<_> = (0..2).map(|_| Store::new(Shared(vault.clone()), tmp.path().join("bridge"))).collect();
+        let stores: Vec<_> = (0..2).map(|_| Store::new(tmp.path().join("bridge"))).collect();
         std::thread::scope(|scope| {
             for (n, store) in stores.iter().enumerate() {
                 scope.spawn(move || {
@@ -614,18 +709,11 @@ mod tests {
         assert_eq!(stores[0].list().unwrap().len(), 50);
     }
 
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn a_test_build_is_not_signed_so_it_never_uses_the_keychain() {
-        // A cargo test binary is ad-hoc signed, with no team.
-        assert!(!crate::keychain::signed());
-    }
-    use super::*;
 
     #[test]
     fn the_macs_key_is_made_once_and_works_in_a_handshake() {
         let tmp = tempfile::tempdir().unwrap();
-        let store = Store::new(MemoryVault::default(), tmp.path().join("bridge"));
+        let store = Store::new(tmp.path().join("bridge"));
         let one = store.mac_key().unwrap();
         assert_eq!(one.public, store.mac_key().unwrap().public);
         assert!(!format!("{one:?}").contains(&hex(&one.private)));
@@ -637,29 +725,31 @@ mod tests {
         let n = init.write_message(b"hi", &mut buf).unwrap();
         let read = resp.read_message(&buf[..n], &mut out).unwrap();
         assert_eq!(&out[..read], b"hi");
-        // Remove all phones: a new key.
+        // Remove all phones: a new key, like a new host key, and no phone from before.
+        store.add(&[7u8; 32], "Phone").unwrap();
         store.reset().unwrap();
         assert_ne!(store.mac_key().unwrap().public, one.public);
+        assert!(store.list().unwrap().is_empty());
     }
 
     #[test]
     fn phones_are_added_seen_and_signed_out() {
-        let vault = Arc::new(MemoryVault::default());
         let tmp = tempfile::tempdir().unwrap();
-        let store = Store::new(Shared(vault.clone()), tmp.path().join("bridge"));
+        let dir = tmp.path().join("bridge");
+        let store = Store::new(dir.clone());
         let key = [7u8; 32];
         assert!(store.find(&key).is_none());
         store.add(&key, "Ren's\niPhone").unwrap();
         assert_eq!(store.find(&key).unwrap().name, "Ren'siPhone");
-        let before = vault.read().unwrap();
-        // A connection is noted beside the record, never in it.
+        let before = files(&dir);
+        // A connection is noted beside the list, never in it.
         store.seen(&key, "Wi-Fi");
         assert_eq!(store.list().unwrap()[0].via, "Wi-Fi");
-        assert_eq!(vault.read().unwrap(), before);
+        assert_eq!(files(&dir), before);
         assert!(store.remove(&hex(&key)).unwrap());
         assert!(!store.remove(&hex(&key)).unwrap());
         assert!(store.find(&key).is_none());
-        assert_ne!(vault.read().unwrap(), before);
+        assert_ne!(files(&dir), before);
         // A stale seen.json brings nobody back.
         assert!(store.list().unwrap().is_empty());
         // Many changes at once: none puts back a phone another signed out.
@@ -676,9 +766,8 @@ mod tests {
 
     #[test]
     fn an_unreadable_record_turns_pairing_off_until_reset() {
-        for left in [Read::Tampered, Read::Kept(b"garbage".to_vec()), Read::Kept(br#"{"v":2,"secret":"","phones":[]}"#.to_vec())] {
-            let tmp = tempfile::tempdir().unwrap();
-            let store = Store::new(MemoryVault::holding(left.clone()), tmp.path().join("bridge"));
+        for left in [Read::Tampered, Read::Kept(b"garbage".to_vec()), Read::Kept(br#"{"v":2,"mac_private":"","phones":[]}"#.to_vec())] {
+            let store = Store::in_memory(MemoryVault::holding(left.clone()));
             assert_eq!(store.state().unwrap(), State::Tampered, "{left:?}");
             assert_eq!(store.list().unwrap_err(), TAMPERED);
             assert!(store.mac_key().is_err());

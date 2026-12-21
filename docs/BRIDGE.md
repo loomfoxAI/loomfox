@@ -1,11 +1,11 @@
 # The phone bridge
 
-The Loomfox phone app is a remote control for Loomfox on your Mac. Bots, files, memory and
-connectors stay on the Mac. The phone connects straight to the Mac, over the same Wi-Fi or over
+The Loomfox phone app is a remote control for Loomfox on your computer (macOS, Windows or
+Linux; "the Mac" below). Bots, files, memory and connectors stay there. The phone connects straight to the Mac, over the same Wi-Fi or over
 Tailscale. There is no relay and no Loomfox server in between. This page covers the protocol
 (version 1) and the threat model.
 
-Code: `crates/loomfox-bridge` (`proto`, `pairing`, `store`, `keychain`, `listen`, `Service`),
+Code: `crates/loomfox-bridge` (`proto`, `pairing`, `store`, `listen`, `Service`),
 the phone-facing actions in `crates/loomfox-host/src/actions.rs` (`Caller::Phone`), and
 Settings › Phones in `app/src/shell/pages/phones.rs`. Only the app listens for phones, and only
 while it runs. No command starts a listener. A listener that runs without the app could come
@@ -122,30 +122,38 @@ messages are used.
     reset it). Going over ends the connection, and the address waits;
   - a connection idle for 10 minutes is closed.
 - **Sign out.** Sign out removes the phone's key and shuts its open connections at once.
-  Remove all phones does the same for every phone and deletes the Keychain item, so the Mac
-  gets a new key.
+  Remove all phones does the same for every phone and deletes the key, so the Mac gets a new
+  one, the way a changed host key works in SSH.
 
 ## What's kept on the Mac
 
-The bridge keeps one record: a 32-byte secret and the paired phones (key, name, when paired).
-The Mac's static Noise key is derived from the secret (HMAC-SHA256), so no key file exists.
+The bridge keeps trust the way OpenSSH does, the same on every system, in `bridge/` in
+Loomfox's private state folder:
 
-- **A build signed with a team ID** keeps the record in one generic password in the login
-  Keychain (service "Loomfox bridge", account "phones").
-- **An unsigned build, a screenshot run and the tests** keep it in memory only, so phones
-  paired there are gone when the app quits. They never touch the Keychain.
-- **Not a Mac:** pairing isn't offered yet, and nothing listens.
+| File | Like | Holds |
+|---|---|---|
+| `mac_key` | `~/.ssh/id_ed25519` | this computer's Noise private key (Curve25519), hex |
+| `authorized_phones` | `~/.ssh/authorized_keys` | one line per paired phone: its public key, when it was paired, its name |
+| `phones.lock` | | held while the two files change, so two changes never lose one another |
+| `seen.json` | | when each phone last connected, and over what. Only shown, never trusted, so a routine connection doesn't rewrite the list |
 
-In a signed build, changes to the record (pairing, signing out, Remove all phones) hold `phones.lock` in
-`bridge/` in Loomfox's private state folder (0700, files 0600), so two changes never lose one
-another. When each phone last connected, and over what, is kept beside it in
-`bridge/seen.json`. It is only shown, never trusted, so a routine connection doesn't rewrite
-the record. A release app uses its own platform state folder; `LOOMFOX_STATE_DIR` counts only in
-debug builds and tests. A build that keeps the record in memory keeps the lock and the
-last-seen times in memory too, and writes nothing to disk.
+The phone pins the Mac's public key from the QR code, the way `known_hosts` pins a server.
 
-A record Loomfox can't read turns pairing off. Settings › Phones then offers Remove all phones,
-which deletes the record. The next pairing makes a new secret, so the Mac gets a new key.
+Every file is checked the way OpenSSH checks a private key, and refused when it fails:
+
+- the folder is a real folder of yours. It is made 0700, or on Windows given an access list
+  that names only you;
+- each file is a plain file (never a link) that you own and nobody else can read. On Unix
+  that means no group or other permissions. On Windows the access list may allow only you,
+  SYSTEM and Administrators, as OpenSSH for Windows requires. New files are written to a
+  scratch name with `O_NOFOLLOW` (on Unix) and renamed into place.
+
+A key or list that fails the checks, or doesn't parse, turns pairing off. It is never read as
+"no phones". Settings › Phones then offers Remove all phones. Deleting a phone's line from
+`authorized_phones` signs that phone out, as with `authorized_keys`.
+
+Tests and screenshot runs keep it all in memory and write nothing to disk. A release app uses
+its own platform state folder; `LOOMFOX_STATE_DIR` counts only in debug builds and tests.
 
 ## Threat model
 
@@ -154,32 +162,25 @@ which deletes the record. The next pairing makes a new secret, so the Mac gets a
 | Someone on the same network | Connect, replay a captured message 1 | Without the Mac's key (only in the QR code) they can't form a message 1 the Mac accepts. A replay gets the Mac's message 2, but without the ephemeral key no request follows, so nothing is paired or answered. Failures back the address off. |
 | Someone who photographs the QR code | Pair a phone within 10 minutes, before yours | The code works once. Their phone appears in Paired phones, where you sign it out. Show codes only where nobody else can see them. |
 | A stolen, paired phone | The v1 actions until signed out | No terminal, files, settings, folder grants or Always allow. Sign it out in Settings › Phones and it is cut off at once. |
-| A program running as you, a bot's agent included | Anything you can do, including tampering with the Keychain item or rolling it back | Not stopped by the bridge; see the limit below. |
+| A program running as you, a bot's agent included | Anything you can do, including editing the key files or putting back old copies | Not stopped by the bridge, as SSH doesn't stop it; see the limit below. |
 
-**Limit.** A program already running as you (a bot's agent among them) can read the Keychain
-item, change it, or put back an older copy. It could then pair a phone of its own, or bring
-back one you signed out. The Keychain item keeps the record out of plain files, but it does
-not keep it from such a program. That same program can already run anything you can: drive
-the app, read your files, start agents. So the bridge's defences are aimed at the network and at
-replays. Locally the bridge keeps to three rules:
+**Limit (accepted, as with SSH).** A program already running as you (a bot's agent among them)
+can read `mac_key`, add its own phone to `authorized_phones`, or put back an old copy of
+either. SSH has the same limit: anything running as you can read `id_ed25519` or edit
+`authorized_keys`. That program can already run anything you can: drive the app, read your
+files, start agents. So the bridge's defences are aimed at the network and at replays. Locally
+it keeps to these rules:
 
 - `host.sock`, which carries raw terminal input, is never reachable from the network, directly
   or through the bridge. No phone request carries bytes into a terminal.
 - No command starts a listener or makes a pairing code. Only the app listens.
-- No trust material sits in a plain file.
-
-This limit will be closed before the phone app ships, by moving the record to the
-data-protection keychain, locked to the signed app. Until then, two things are true for signed
-builds:
-
-- Anyone who speaks this protocol can pair while a code is shown. There is no phone app yet, but
-  the protocol is documented here.
-- A program running as you can write its own phone into the Keychain item. The app then starts
-  the listener at its next launch, and that program can connect.
-
-Which builds use the Keychain is decided by whether the app's signature names a team. Any team
-counts, and the signature's validity isn't checked. Pinning Loomfox's own team comes with the
-move to the data-protection keychain.
+- The key files are yours alone, and pairing turns off when they aren't.
+- **Remove all phones rotates the key.** It deletes `mac_key` and `authorized_phones`, and the
+  next pairing makes a new key. Every phone, a planted one included, then sees a key that
+  doesn't match the one it pinned and must pair again with a new code. An old
+  `authorized_phones` put back beside the new key brings nobody back, because those phones
+  pinned the old key. Putting back the old `mac_key` as well undoes the rotation; that is the
+  accepted limit above. This is the answer to a suspected break-in, like changing a host key.
 
 Not covered in v1:
 
@@ -187,8 +188,8 @@ Not covered in v1:
   prompt comes from the firewall, not from Loomfox.
 - Push alerts. The hook for them is `listen` plus `Service::needs`. Alerts will carry only a
   short line ("Mira needs you").
-- Rotating the Mac's key on its own. Remove all phones gives the Mac a new key, and every phone
-  then pairs again.
+- Rotating the Mac's key while keeping the phones. Remove all phones gives the Mac a new key, and
+  every phone then pairs again.
 - Session questions read from a terminal, which are answered on the Mac.
 
 ## Compared with Orca
@@ -212,3 +213,25 @@ It differs in four ways:
   the app makes codes, and they always expire.
 - **What a phone may ask.** Orca's mobile scope still reaches terminals. A Loomfox phone never
   does.
+
+How Orca keeps its keys (read in its source at a5a67781, December 2026; nothing run):
+
+- **Desktop private key:** a plain 0600 JSON file, `<userData>/orca-e2ee-keypair.json`
+  (`src/main/runtime/rpc/server/pairing/e2ee-keypair.ts`). There is no Keychain or
+  `safeStorage` for it.
+- **Paired devices:** a plain 0600 JSON file, `orca-devices.json`, with token hashes and device
+  public keys. Nothing signs it. Orca re-reads it about once a second and adopts outside edits on
+  purpose (`device-registry-disk-merge.ts`), so a program running as you pairs a device by
+  writing a row.
+- **Revocation:** the set of removed devices is kept in memory only, so an old
+  `orca-devices.json` restored while Orca is stopped brings revoked devices back. There is no
+  counter and no key rotation on unpair. Devices paired through Orca's cloud relay are also
+  revoked at the relay; direct links trust the local file alone.
+- **A second instance:** Electron's single-instance lock per profile, plus re-read, merge and
+  retry on save, with a temp file and rename.
+
+We match its file-permission model and go further in three ways. Files that others can read,
+or that aren't yours, turn pairing off instead of being used. Our private key file is checked
+on every read. Remove all phones rotates the key, so an old copy of the list alone can't bring
+a phone back (an old copy of the key as well can, as with SSH). We don't use the macOS data-protection keychain: it would need an Apple
+provisioning profile, tie pairing to Apple's signing, and leave Windows and Linux out.

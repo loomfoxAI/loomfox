@@ -4194,19 +4194,15 @@ dependencies = [
 name = "loomfox-bridge"
 version = "0.1.6"
 dependencies = [
- "core-foundation",
  "curve25519-dalek",
  "getrandom 0.3.4",
- "hmac 0.12.1",
  "if-addrs",
  "libc",
  "loomfox-core",
  "loomfox-host",
  "qrcode",
- "security-framework",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "snow",
  "subtle",
  "tempfile",

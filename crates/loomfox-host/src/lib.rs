@@ -28,6 +28,12 @@ pub mod settle;
 pub mod shims;
 pub mod summon;
 mod transport;
+
+/// Folders and files for this user alone: what host.sock's folder gets, for others (the phone
+/// bridge's key files) to use too.
+pub mod private_files {
+    pub use crate::transport::{only_this_user, prepare_dir};
+}
 pub mod upgrade;
 pub mod wake;
 

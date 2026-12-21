@@ -23,6 +23,14 @@ pub fn prepare_dir(dir: &Path) -> io::Result<()> {
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
 }
 
+pub fn only_this_user(path: &Path) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::symlink_metadata(path)?;
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    Ok(!meta.file_type().is_symlink() && meta.uid() == uid && meta.mode() & 0o077 == 0)
+}
+
 pub fn try_lock(lock: &Path) -> io::Result<Option<File>> {
     let file = OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(lock)?;
     // SAFETY: flock on a descriptor we own; it is released when the process exits.

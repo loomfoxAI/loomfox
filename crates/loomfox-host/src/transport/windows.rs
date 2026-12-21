@@ -47,6 +47,100 @@ pub fn prepare_dir(dir: &Path) -> io::Result<()> {
     restrict_to_user(dir).map_err(|_| not_ours(dir))
 }
 
+/// SYSTEM and the Administrators group, which OpenSSH for Windows also lets a private key's
+/// access list name.
+const ALSO_ADMITTED: [&str; 2] = ["S-1-5-18", "S-1-5-32-544"];
+
+pub fn only_this_user(path: &Path) -> io::Result<bool> {
+    use windows_sys::Win32::Security::Authorization::GetNamedSecurityInfoW;
+    use windows_sys::Win32::Security::{ACCESS_ALLOWED_ACE, ACE_HEADER, ACL_SIZE_INFORMATION, AclSizeInformation, GetAce, GetAclInformation};
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+    const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Ok(false);
+    }
+    let user = current_user_string().ok_or_else(io::Error::last_os_error)?;
+    let name = wide(path);
+    let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
+    let mut owner: PSID = ptr::null_mut();
+    let mut dacl: *mut ACL = ptr::null_mut();
+    // SAFETY: `name` is NUL-terminated; `owner` and `dacl` point into `descriptor`, which is
+    // freed with LocalFree below.
+    let error = unsafe {
+        GetNamedSecurityInfoW(
+            name.as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            ptr::null_mut(),
+            &mut dacl,
+            ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if error != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(error as i32));
+    }
+    let checked = (|| {
+        // SAFETY: `owner` is a valid SID inside `descriptor` (checked non-null).
+        if owner.is_null() || unsafe { sid_string(owner) }.as_deref() != Some(user.as_str()) {
+            return false;
+        }
+        // A missing access list lets everyone in.
+        if dacl.is_null() {
+            return false;
+        }
+        let mut size: ACL_SIZE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `dacl` is the access list read above; `size` is sized for the class asked.
+        let ok = unsafe { GetAclInformation(dacl, (&mut size as *mut ACL_SIZE_INFORMATION).cast(), size_of::<ACL_SIZE_INFORMATION>() as u32, AclSizeInformation) };
+        if ok == 0 {
+            return false;
+        }
+        (0..size.AceCount).all(|index| {
+            let mut ace: *mut c_void = ptr::null_mut();
+            // SAFETY: `index` is below the list's entry count.
+            if unsafe { GetAce(dacl, index, &mut ace) } == 0 || ace.is_null() {
+                return false;
+            }
+            // SAFETY: every entry starts with an ACE_HEADER.
+            let header = unsafe { &*ace.cast::<ACE_HEADER>() };
+            match header.AceType {
+                // Taking access away from anyone is fine.
+                ACCESS_DENIED_ACE_TYPE => true,
+                ACCESS_ALLOWED_ACE_TYPE => {
+                    // SAFETY: an allowed entry is an ACCESS_ALLOWED_ACE whose SID starts at SidStart.
+                    let allowed = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
+                    let sid = (&allowed.SidStart as *const u32).cast_mut().cast::<c_void>();
+                    // SAFETY: `sid` points at the entry's SID.
+                    let sid = unsafe { sid_string(sid) };
+                    sid.as_deref().is_some_and(|sid| sid == user || ALSO_ADMITTED.contains(&sid))
+                },
+                // Any other kind of entry (object, callback, audit) isn't understood: refused.
+                _ => false,
+            }
+        })
+    })();
+    // SAFETY: made by GetNamedSecurityInfoW above.
+    unsafe { LocalFree(descriptor) };
+    Ok(checked)
+}
+
+/// A SID as text (`S-1-5-…`).
+///
+/// # Safety
+/// `sid` must point at a valid SID.
+unsafe fn sid_string(sid: PSID) -> Option<String> {
+    let mut text: *mut u16 = ptr::null_mut();
+    // SAFETY: the caller passes a valid SID; the text is freed with LocalFree below.
+    if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {
+        return None;
+    }
+    let out = unsafe { wide_to_string(text) };
+    unsafe { LocalFree(text.cast()) };
+    Some(out)
+}
+
 pub fn try_lock(lock: &Path) -> io::Result<Option<File>> {
     let file = OpenOptions::new().create(true).truncate(false).write(true).open(lock)?;
     match file.try_lock() {
@@ -374,6 +468,32 @@ mod tests {
         let file = tmp.path().join("file");
         std::fs::write(&file, "").unwrap();
         assert!(prepare_dir(&file).is_err());
+    }
+
+    #[test]
+    fn a_file_in_a_private_folder_is_this_users_alone_until_others_are_let_in() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("bridge");
+        prepare_dir(&dir).unwrap();
+        let file = dir.join("mac_key");
+        std::fs::write(&file, "x").unwrap();
+        assert!(only_this_user(&dir).unwrap());
+        assert!(only_this_user(&file).unwrap());
+        // Everyone (WD) may read it now: refused, as OpenSSH refuses such a key.
+        let user = current_user_string().unwrap();
+        let sddl: Vec<u16> = format!("D:P(A;;FA;;;{user})(A;;FR;;;WD)").encode_utf16().chain(Some(0)).collect();
+        let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
+        assert_ne!(unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut descriptor, ptr::null_mut()) }, 0);
+        let (mut present, mut defaulted) = (0, 0);
+        let mut dacl: *mut ACL = ptr::null_mut();
+        assert_ne!(unsafe { GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted) }, 0);
+        let name = wide(&file);
+        let error = unsafe {
+            SetNamedSecurityInfoW(name.as_ptr(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, ptr::null_mut(), ptr::null_mut(), dacl, ptr::null())
+        };
+        unsafe { LocalFree(descriptor) };
+        assert_eq!(error, ERROR_SUCCESS);
+        assert!(!only_this_user(&file).unwrap(), "{}", dacl_of(&file).sddl);
     }
 
     #[test]

@@ -27,6 +27,13 @@ pub fn prepare_dir(dir: &Path) -> io::Result<()> {
     sys::prepare_dir(dir)
 }
 
+/// Whether `path` (a file or folder, not a link) is this user's alone, the way OpenSSH checks a
+/// private key: on Unix owned by this user with no group or other permissions; on Windows owned
+/// by this user, with an access list that allows only this user, SYSTEM and Administrators.
+pub fn only_this_user(path: &Path) -> io::Result<bool> {
+    sys::only_this_user(path)
+}
+
 /// Takes `lock` for this process's lifetime (it is released when the process exits). `None`
 /// when another process holds it.
 pub fn try_lock(lock: &Path) -> io::Result<Option<File>> {
