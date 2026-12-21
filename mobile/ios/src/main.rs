@@ -1,40 +1,41 @@
-//! Loomfox for iPhone, on GPUI's own iOS backend. A launch screen only, until the app's
-//! screens are approved.
+//! Loomfox for iPhone, on GPUI's own iOS backend. Pairing with the computer comes first; the
+//! screens after it follow the Mobile v1 boards.
 
-use std::borrow::Cow;
+#[cfg(target_os = "ios")]
+mod alerts;
+#[cfg(target_os = "ios")]
+mod assets;
+#[cfg(target_os = "ios")]
+mod camera;
+#[cfg(target_os = "ios")]
+mod keep;
+#[cfg(target_os = "ios")]
+mod pair;
 
-use gpui::{App, Context, Render, Window, WindowOptions, div, prelude::*, px, rgb};
-
-struct Launch;
-
-impl Render for Launch {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(rgb(0x0a0a0a))
-            .text_color(rgb(0xf5f5f4))
-            .font_family("Inter")
-            .text_size(px(28.))
-            .child("Loomfox")
-    }
-}
-
-fn load_fonts(cx: &App) {
-    let fonts = vec![Cow::Borrowed(include_bytes!("../../../app/assets/fonts/Inter-400.ttf").as_slice())];
-    if let Err(error) = cx.text_system().add_fonts(fonts) {
-        eprintln!("failed to load fonts: {error:#}");
-    }
-}
-
+#[cfg(target_os = "ios")]
 fn main() {
-    gpui_platform::application().run(|cx| {
+    use gpui::{App, WindowOptions, prelude::*};
+
+    fn load_fonts(cx: &App) {
+        let fonts = [
+            include_bytes!("../../../app/assets/fonts/Inter-400.ttf").as_slice(),
+            include_bytes!("../../../app/assets/fonts/Inter-500.ttf").as_slice(),
+            include_bytes!("../../../app/assets/fonts/Inter-600.ttf").as_slice(),
+        ];
+        if let Err(error) = cx.text_system().add_fonts(fonts.into_iter().map(std::borrow::Cow::Borrowed).collect()) {
+            eprintln!("failed to load fonts: {error:#}");
+        }
+    }
+
+    gpui_platform::application().with_assets(assets::Assets).run(|cx| {
         load_fonts(cx);
-        #[cfg(target_os = "ios")]
         gpui_platform_ios::ios::set_status_bar_style(gpui_platform_ios::StatusBarContentStyle::Light);
-        cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| Launch)).detach_and_log_err(cx);
+        cx.open_window(WindowOptions::default(), |_, cx| cx.new(pair::Pairing::new)).detach_and_log_err(cx);
         cx.activate(true);
     });
+}
+
+#[cfg(not(target_os = "ios"))]
+fn main() {
+    eprintln!("Loomfox for iPhone runs on iOS: see run-simulator.sh.");
 }

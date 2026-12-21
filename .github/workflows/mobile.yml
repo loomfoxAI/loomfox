@@ -3,7 +3,7 @@ name: Mobile
 
 on:
   pull_request:
-    paths: ["mobile/**", ".github/workflows/mobile.yml"]
+    paths: ["mobile/**", "crates/loomfox-link/**", ".github/workflows/mobile.yml"]
   workflow_dispatch:
 
 permissions:
