@@ -26,4 +26,6 @@ qrcode = { version = "0.15", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 loomfox-testenv.workspace = true
+# Checks the pairing model (src/store_model.rs).
+stateright = "0.31"
 tempfile = "3"

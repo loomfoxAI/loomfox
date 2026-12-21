@@ -2681,6 +2681,80 @@ fn start_one(env: &Env, claude: &str) -> (u64, PathBuf) {
     (started["dispatch"].as_u64().unwrap(), PathBuf::from(started["session_file"].as_str().unwrap()))
 }
 
+/// A bot that moves its task the moment it starts keeps that status: `task start` writes nothing
+/// to the task once the agent runs, since a write that had read the task before the bot's would
+/// undo it. A relay stands in for the session host here, and holds back its answer to the launch
+/// until the bot has moved the task: the file must still be the one the bot wrote.
+#[cfg(unix)]
+#[test]
+fn a_status_set_as_the_agent_starts_is_kept() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    let env = Env::new();
+    env.booking();
+    let cli = assert_cmd::cargo::cargo_bin("loomfox");
+    env.stub("claude", &format!("\"{}\" task move \"$LOOMFOX_TASK\" --status review\ntouch \"$0.moved\"\nsleep 1", cli.display()));
+    let moved = env.stubs.join("claude.moved");
+    let task = env.json(&["task", "create", "--project", "booking", "--title", "Calendar API", "--fox", "ren"]);
+    let id = task["id"].as_str().unwrap().to_string();
+    let project = loomfox_core::Project::open(env.company().join("projects/booking"));
+    let read = || loomfox_core::task::get(&project, &["ren".into()], &id).unwrap();
+    let file = read().file.unwrap();
+    // A write puts a new file in its place.
+    let inode = |file: &Path| std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(file).unwrap());
+
+    let real = env.host.with_file_name("r");
+    start_host_in(&env, &env.root, &real);
+    let real = real.join("host.sock");
+    wait_until("the session host", || UnixStream::connect(&real).is_ok());
+    std::fs::create_dir_all(&env.host).unwrap();
+    loomfox_core::platform::set_mode(&env.host, 0o700).unwrap();
+    let relay = UnixListener::bind(env.host.join("host.sock")).unwrap();
+    let launching = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (written, bots) = std::sync::mpsc::channel();
+    let moved_file = file.clone();
+    std::thread::spawn(move || {
+        for client in relay.incoming() {
+            let (mut client, mut host) = (client.unwrap(), UnixStream::connect(&real).unwrap());
+            let (mut asks, mut asked) = (client.try_clone().unwrap(), host.try_clone().unwrap());
+            let (launching, seen) = (launching.clone(), launching.clone());
+            std::thread::spawn(move || {
+                let mut bytes = [0; 64 << 10];
+                while let Ok(n @ 1..) = asks.read(&mut bytes) {
+                    if String::from_utf8_lossy(&bytes[..n]).contains("LOOMFOX_DISPATCH") {
+                        launching.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    if asked.write_all(&bytes[..n]).is_err() {
+                        break;
+                    }
+                }
+                let _ = asked.shutdown(std::net::Shutdown::Both);
+            });
+            let (moved, file, written) = (moved.clone(), moved_file.clone(), written.clone());
+            std::thread::spawn(move || {
+                let mut bytes = [0; 64 << 10];
+                while let Ok(n @ 1..) = host.read(&mut bytes) {
+                    if seen.load(std::sync::atomic::Ordering::SeqCst) {
+                        wait_until("the bot to move its task", || moved.exists());
+                        let _ = written.send(inode(&file));
+                    }
+                    if client.write_all(&bytes[..n]).is_err() {
+                        break;
+                    }
+                }
+                let _ = client.shutdown(std::net::Shutdown::Both);
+            });
+        }
+    });
+
+    env.json(&["task", "start", &id, "--agent", "claude"]);
+    let bots = bots.try_recv().expect("the launch went through the relay");
+    assert_eq!(inode(&file), bots, "task start wrote the task after its bot did");
+    let task = read();
+    assert_eq!(task.status, loomfox_core::task::TaskStatus::Review);
+    assert_eq!(task.agent.as_deref(), Some("claude"));
+}
+
 /// The run as if it had been going for an hour (past the grace a launch gets).
 #[cfg(unix)]
 fn backdate(env: &Env, n: u64) {
