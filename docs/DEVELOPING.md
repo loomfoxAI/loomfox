@@ -1507,6 +1507,8 @@ The screenshot run also understands these variables:
   moved to.
 - `LOOMFOX_SCREENSHOT_SCROLL=<points>` scrolls the Settings page down that far, and
   `LOOMFOX_SCREENSHOT_SIZE=1440x1010` sets the window's size (the screen caps its height).
+- `LOOMFOX_SCREENSHOT_MAIL_WAITS=<n>` shows n messages waiting for what is typed in the shown
+  terminal.
 - `LOOMFOX_SCREENSHOT_KEYS=cmd-t,cmd-alt-t` presses those keys with the terminal focused, then
   prints the tab list.
 - `LOOMFOX_SCREENSHOT_MENU=1` opens the + menu. Any other value is typed into its search.

@@ -1048,6 +1048,9 @@ mod screenshot {
             if let Some(steps) = env("LOOMFOX_SCREENSHOT_CLICKS") {
                 failed = !clicks(window, &steps, cx).await;
             }
+            if let Some(count) = env("LOOMFOX_SCREENSHOT_MAIL_WAITS").and_then(|count| count.parse().ok()) {
+                let _ = window.update(cx, |shell, _, cx| shell.screenshot_mail_waits(count, cx));
+            }
             if let Some(spec) = env("LOOMFOX_SCREENSHOT_TASK_SENT") {
                 let _ = window.update(cx, |shell, _, cx| shell.screenshot_task_sent(&spec, cx));
             }

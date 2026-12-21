@@ -725,6 +725,17 @@ impl TerminalView {
         self.session.as_ref().map_or(0, |session| session.waiting)
     }
 
+    /// For screenshots: `count` messages wait for what is typed here. Nothing is sent or read.
+    #[cfg(feature = "screenshot")]
+    pub fn screenshot_mail_waits(&mut self, count: usize, cx: &mut Context<Self>) {
+        let session = self.session.get_or_insert_with(|| followed(PathBuf::new()));
+        // Never looked up again, which would find none.
+        session.checking.store(true, std::sync::atomic::Ordering::Release);
+        session.waiting = count;
+        session.behind_draft = true;
+        cx.notify();
+    }
+
     /// What to say while mail waits for what you typed here and haven't sent.
     fn mail_behind_draft(&self) -> Option<String> {
         self.session.as_ref().filter(|session| session.behind_draft && session.waiting > 0).map(|session| crate::i18n::count(session.waiting, "term.mail_waits"))
