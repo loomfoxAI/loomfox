@@ -100,13 +100,19 @@ fn marks() -> Vec<String> {
     marks
 }
 
-/// The quoted texts in the [`WATCHED`] files of `states` that hold one of `marks`. Only these
+/// Whether `text` names a test's folder: one of `marks`, or a path in `/tmp`, where the tests with
+/// a session host keep it (a socket's path must be short).
+fn from_a_test(text: &str, marks: &[String]) -> bool {
+    text.starts_with("/tmp/") || text.starts_with("/private/tmp/") || marks.iter().any(|mark| text.contains(mark.as_str()))
+}
+
+/// The quoted texts in the [`WATCHED`] files of `states` that are [`from_a_test`]. Only these
 /// count, so the Loomfox you use may write there while tests run.
 fn traces(states: &[PathBuf], marks: &[String]) -> BTreeSet<String> {
     let mut found = BTreeSet::new();
     for file in states.iter().flat_map(|state| WATCHED.map(|name| state.join(name))) {
         let text = std::fs::read(&file).map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).unwrap_or_default();
-        found.extend(text.split(['"', '\'']).filter(|part| marks.iter().any(|mark| part.contains(mark.as_str()))).map(|part| format!("{}: {part}", file.display())));
+        found.extend(text.split(['"', '\'']).filter(|part| from_a_test(part, marks)).map(|part| format!("{}: {part}", file.display())));
     }
     found
 }
@@ -147,13 +153,13 @@ mod tests {
         let state = home().join("a-state-folder");
         std::fs::create_dir_all(state.join("shims")).unwrap();
         let states = [state.clone()];
-        let marks = ["/tmp/x".to_string()];
+        let marks = ["/build/x".to_string()];
         std::fs::write(state.join("launch-dirs.json"), r#"{"/Users/you/a.jsonl":"/Users/you/site"}"#).unwrap();
         assert!(traces(&states, &marks).is_empty(), "your own launches");
-        std::fs::write(state.join("launch-dirs.json"), r#"{"/tmp/x/a.jsonl":"/Users/you/site"}"#).unwrap();
-        assert_eq!(traces(&states, &marks).len(), 1);
-        std::fs::write(state.join("shims/claude"), "exec '/tmp/x/debug/loomfox' shim claude \"$@\"").unwrap();
-        assert_eq!(traces(&states, &marks).len(), 2);
+        std::fs::write(state.join("launch-dirs.json"), r#"{"/tmp/lfdAb1/a.jsonl":"/private/tmp/lfdAb1/site"}"#).unwrap();
+        assert_eq!(traces(&states, &marks).len(), 2, "a host test's folder");
+        std::fs::write(state.join("shims/claude"), "exec '/build/x/debug/loomfox' shim claude \"$@\"").unwrap();
+        assert_eq!(traces(&states, &marks).len(), 3);
     }
 
     /// Every test binary of the workspace links this crate, so a new one can't run on your home.

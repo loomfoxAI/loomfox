@@ -399,14 +399,14 @@ mod tests {
     }
 
     /// Helper for [`a_detached_child_outlives_a_killed_session`]: starts a child with
-    /// `CREATE_BREAKAWAY_FROM_JOB`, writes its PID to `LOOMFOX_BREAKAWAY_MARKER`, then waits to
-    /// be killed with the session.
+    /// `CREATE_BREAKAWAY_FROM_JOB`, writes its PID to `BREAKAWAY_MARKER`, then waits to
+    /// be killed with the session. (Not `LOOMFOX_…`: a test binary clears those as it starts.)
     #[test]
     #[ignore]
     fn breakaway_helper() {
         use std::os::windows::process::CommandExt;
         use windows_sys::Win32::System::Threading::{CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW};
-        let Some(marker) = std::env::var_os("LOOMFOX_BREAKAWAY_MARKER") else { return };
+        let Some(marker) = std::env::var_os("BREAKAWAY_MARKER") else { return };
         let mut child = std::process::Command::new("ping")
             .args(["-n", "30", "127.0.0.1"])
             .stdout(std::process::Stdio::null())
@@ -438,7 +438,7 @@ mod tests {
                 "--nocapture".into(),
             ],
             cwd: std::env::temp_dir(),
-            env: [("LOOMFOX_BREAKAWAY_MARKER".into(), marker.to_string_lossy().into_owned())].into_iter().collect(),
+            env: [("BREAKAWAY_MARKER".into(), marker.to_string_lossy().into_owned())].into_iter().collect(),
             ..Default::default()
         };
         let mut pty = HostPty::spawn(&spec, GridSize::default()).unwrap();
