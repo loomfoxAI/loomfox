@@ -205,6 +205,10 @@ fn open_main_window(cx: &mut App) -> gpui::WindowHandle<shell::Shell> {
             // The close button hides Loomfox instead of closing the window: closing it would end
             // the tabs whose programs run in this app rather than in the session host.
             let shell = cx.new(|cx| shell::Shell::new(data::root(), mono, window, cx));
+            // Phones paired before: their link starts with the app. Never in a screenshot run.
+            if !cfg!(feature = "screenshot") {
+                shell.update(cx, |shell, cx| shell.start_phone_link_if_paired(cx));
+            }
             let closing = shell.downgrade();
             window.on_window_should_close(cx, move |window, cx| {
                 if !cfg!(feature = "screenshot") {
