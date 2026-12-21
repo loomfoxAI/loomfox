@@ -120,7 +120,8 @@ impl Shell {
                 Some(item) => Some(probed("dm-asks", self.approval_card(company, item, now, theme, cx))),
                 None => self.question_card(company, run, &trace, &format!("{key}-ask"), theme, cx).map(|card| probed("dm-asks", card)),
             };
-            asks = ask.is_some();
+            // It waits on you, also when its steps above already show what for: never "Thinking".
+            asks = ask.is_some() || crate::shell::organisms::run_trace::turn_of(run) == crate::data::Turn::Asking;
             body.extend(ask);
         }
         let line = match working.filter(|_| !asks) {
@@ -133,7 +134,7 @@ impl Shell {
                 .text_size(px(14.0))
                 .font_features(crate::tokens::fonts::numeric())
                 // It waits on you, not the other way round: Stop alone.
-                .children((!asks).then(|| crate::shell::molecules::chat::live_line(&format!("dm-busy-{}", bot.id), words, theme, cx)))
+                .children((!asks).then(|| probed("dm-busy-line", crate::shell::molecules::chat::live_line(&format!("dm-busy-{}", bot.id), words, theme, cx))))
                 .children(stop)
                 .into_any_element(),
         };

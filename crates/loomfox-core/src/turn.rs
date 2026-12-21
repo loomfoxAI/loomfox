@@ -43,11 +43,31 @@ impl Turn {
 
     /// Whether its agent has said a turn ended since this was handed to it, by its session file.
     pub fn over(&self, session_file: &Path) -> bool {
+        self.said(session_file, |status| matches!(status, "ready" | "idle" | "failed"))
+    }
+
+    /// Whether its session has had any status since this was handed to it.
+    pub fn heard(&self, session_file: &Path) -> bool {
+        self.said(session_file, |_| true)
+    }
+
+    fn said(&self, session_file: &Path, wanted: impl Fn(&str) -> bool) -> bool {
         let text = std::fs::read_to_string(session_file).unwrap_or_default();
         text.lines().skip(self.lines).filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok()).any(|value| {
             value.get("event").and_then(serde_json::Value::as_str) == Some("status")
-                && matches!(value.get("status").and_then(serde_json::Value::as_str), Some("ready" | "idle" | "failed"))
+                && value.get("status").and_then(serde_json::Value::as_str).is_some_and(&wanted)
         })
+    }
+
+    /// Which of your direct messages a reply answers, `named` being the one its command names
+    /// (each message is given with its own command). Never guessed from what the run is on now: a
+    /// command of the turn before may still be running when the next message goes in. Without a
+    /// name, only a run still on its first message is sure.
+    pub fn answered(&self, named: Option<&str>) -> Option<String> {
+        match named {
+            Some(named) => self.message.as_deref().filter(|given| covers(given, named)).map(|_| named.to_string()),
+            None => self.message.clone().filter(|_| self.about.is_empty()),
+        }
     }
 }
 

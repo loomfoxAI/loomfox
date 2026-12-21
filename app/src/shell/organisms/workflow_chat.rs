@@ -2223,7 +2223,7 @@ mod tests {
             std::fs::create_dir_all(&run).unwrap();
             std::fs::write(run.join("turn.json"), format!(r#"{{"home":"dm","message":"{key}"}}"#)).unwrap();
             let text = "On it.\n```loomfox-action\n{\"tasks\":[{\"title\":\"Old plan\",\"brief\":\"Do it\",\"assignee\":\"reed\",\"project\":\"forge\"}]}\n```";
-            let reply = workflow_chat::reply_from_run(&company, "reed", 1, text).unwrap();
+            let reply = workflow_chat::reply_from_run(&company, "reed", 1, text, None).unwrap();
             assert_eq!(reply.answers.as_deref(), Some(key.as_str()));
             shell.update_in(cx, |shell, _, cx| shell.open_direct("reed".into(), cx));
             cx.run_until_parked();
@@ -2738,6 +2738,41 @@ mod tests {
             cx.run_until_parked();
             assert_eq!(loomfox_core::approval::get(&company, &n.to_string()).unwrap().status, loomfox_core::approval::Status::Approved);
             assert!(cx.debug_bounds("dm-asks").is_none(), "asked no more");
+        }
+
+        /// What its agent asks in its own terminal can be answered from the DM: Answer opens that
+        /// terminal over the chat, and Esc there is the terminal's, never Stop. The row says it
+        /// waits on you, also when the step itself shows the prompt.
+        #[gpui::test]
+        fn answer_opens_the_agents_terminal_over_the_dm(cx: &mut TestAppContext) {
+            let (dir, company, shell, cx) = open_dm(cx, "reed");
+            let steps = Steps::start(dir.path(), &company, "reed", 30);
+            steps.say(31, "GOD", "Tidy up");
+            steps.prompt(30, "Tidy up");
+            steps.call(21, "t1", "rm -rf old");
+            steps.status(20, "needs_you", "Claude needs your permission to use Bash");
+            thinking(&shell, cx, "");
+            shell.update_in(cx, |shell, _, cx| {
+                let launch = crate::shell::launch_of(Some("claude"), None);
+                let file = steps.session.clone();
+                let view = cx.new(|cx| crate::shell::organisms::terminal_view::TerminalView::ended(file, launch, "Claude Code".into(), "shown".into(), "".into(), cx));
+                shell.add_terminal_tab(&workflow_chat::folder(&company, "reed").path, view, Some("reed".into()), cx);
+            });
+            redraw(&shell, cx);
+            assert!(cx.debug_bounds("dm-busy-line").is_none(), "never Thinking while it waits on you");
+            let answer = ["dm-run-1-0-0-answer", "dm-run-1-0-ask-answer"].into_iter().find_map(|key| cx.debug_bounds(key)).expect("Answer");
+            cx.simulate_click(answer.center(), gpui::Modifiers::default());
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("run-terminal-view").is_some(), "its terminal, over the chat");
+            redraw(&shell, cx);
+            let typed_into = shell.update_in(cx, |shell, window, cx| {
+                use gpui::Focusable;
+                shell.co.run_terminal.as_ref().is_some_and(|view| view.focus_handle(cx).is_focused(window))
+            });
+            assert!(typed_into, "what you type goes to the agent");
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+            assert!(shell.read_with(cx, |shell, _| shell.direct.busy.is_some()), "Esc there stops nothing");
         }
 
         /// A question Loomfox has no request for (its agent asks in its own terminal) shows in the

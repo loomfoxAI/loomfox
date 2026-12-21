@@ -1443,6 +1443,64 @@ fn approvals_are_requested_by_agents_and_decided_only_by_you() {
     assert!(env.ok(&["approval", "list", "--all"]).contains("caption"));
 }
 
+/// `dm reply --answers` names the message a reply is for; without it, a run given a later message
+/// can't say, and the reply names none.
+#[test]
+fn a_direct_reply_names_the_message_it_answers() {
+    use loomfox_core::workflow_chat;
+    let env = Env::new();
+    env.booking();
+    let company = loomfox_core::Company::open(&env.company()).unwrap();
+    let folder = workflow_chat::folder(&company.path, "ren");
+    std::fs::create_dir_all(folder.sessions_dir()).unwrap();
+    let session = folder.sessions_dir().join("2026-12-21-100000-aaa111.jsonl");
+    std::fs::write(&session, "").unwrap();
+    let new = loomfox_core::dispatch::NewRun {
+        project: &folder,
+        task: None,
+        worker: Some("ren".into()),
+        by: Some("GOD".into()),
+        goal: None,
+        channel: None,
+        agent: "claude".into(),
+        session_id: "2026-12-21-100000-aaa111".into(),
+        session_file: session.clone(),
+    };
+    let run = loomfox_core::dispatch::start(&company.path, new).unwrap();
+    let say = |text: &str| {
+        workflow_chat::say(&company.path, "ren", text, &[]).unwrap();
+        loomfox_core::turn::message_key(&workflow_chat::turns(&company.path, "ren")).unwrap()
+    };
+    let first = say("one");
+    loomfox_core::turn::begin(&company.path, &run, None, Some(first.clone()));
+    let second = say("two");
+    let mailbox = loomfox_core::mail::Mailbox::Dispatch(run.n);
+    let mail = loomfox_core::mail::NewMail {
+        from: "GOD".into(),
+        from_name: "You".into(),
+        to: mailbox.handle(),
+        kind: loomfox_core::mail::Kind::Message,
+        subject: "Direct message".into(),
+        body: "two".into(),
+        reply_to: None,
+        task: None,
+        interrupt: false,
+        about: Some(loomfox_core::turn::dm_message(&second)),
+    };
+    loomfox_core::mail::post(&company.path, &mailbox, mail).unwrap();
+    loomfox_core::orchestrate::take_at_turn_end(&session).unwrap();
+    let reply = |more: &[&str]| {
+        let mut args = vec!["dm", "reply", "--body", "Done."];
+        args.extend_from_slice(more);
+        let output = env.cmd(&args).env("LOOMFOX_SESSION", &session).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        workflow_chat::turns(&company.path, "ren").pop().unwrap().answers
+    };
+    assert_eq!(reply(&["--answers", &first]), Some(first));
+    assert_eq!(reply(&["--answers", &second]), Some(second));
+    assert_eq!(reply(&[]), None);
+}
+
 #[cfg(unix)]
 /// 5a: goals and dependencies, dispatches, the mailbox's handles, ask going up to you, reply,
 /// done with a memory merge, and `@company` held for your approval. The user's own agent
