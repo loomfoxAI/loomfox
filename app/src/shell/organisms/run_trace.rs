@@ -841,7 +841,11 @@ impl Shell {
                                 .text_sm()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .children((!question).then(|| div().flex_none().child(verb)))
-                                .child(div().min_w_0().when(!question, |this| this.truncate()).font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).text_size(px(13.0)).child(selectable_text::text(
+                                // Outside the project the whole path is the point: wrapped, never cut.
+                                .child(div().debug_selector({
+                                    let key = key.to_string();
+                                    move || format!("{key}-what")
+                                }).min_w_0().when(!question && !outside, |this| this.truncate()).font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).text_size(px(13.0)).child(selectable_text::text(
                                     &self.ch.select,
                                     format!("{key}-what"),
                                     StyledText::new(SharedString::from(what.to_string())),

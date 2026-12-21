@@ -2800,7 +2800,8 @@ mod tests {
                 let call = serde_json::json!({"type": "tool_use", "id": id, "name": "Write", "input": {"file_path": path, "content": "x"}});
                 steps.add(&steps.transcript, serde_json::json!({"type": "assistant", "timestamp": stamp(ago), "message": {"content": [call]}}));
             };
-            let asked = |cx: &mut gpui::VisualTestContext, what: &str| ["dm-run-1-0-0", "dm-run-1-0-1", "dm-run-1-0-ask"].into_iter().any(|key| {
+            let rows = || (0..8).map(|ix| format!("dm-run-1-0-{ix}")).chain(["dm-run-1-0-ask".to_string()]);
+            let asked = |cx: &mut gpui::VisualTestContext, what: &str| rows().any(|key| {
                 let id: &'static str = format!("{key}-{what}").leak();
                 cx.debug_bounds(id).is_some()
             });
@@ -2814,6 +2815,13 @@ mod tests {
             steps.status(18, "needs_you", "Allow Write: /Users/me/.ssh/config?");
             redraw(&shell, cx);
             assert!(asked(cx, "outside"), "said to be outside");
+            // A long one wraps, whole, never cut short.
+            let long = format!("/work/reed/../../Users/me/{}notes.md", "deep/".repeat(40));
+            write(17, "t3", &long);
+            steps.status(16, "needs_you", &format!("Allow Write: {long}?"));
+            redraw(&shell, cx);
+            let what = rows().filter_map(|key| cx.debug_bounds(format!("{key}-what").leak())).max_by(|a, b| a.size.height.partial_cmp(&b.size.height).unwrap()).expect("what it asks about");
+            assert!(what.size.height > gpui::px(40.0), "on several lines: {what:?}");
             // Too long to ask you about: refused by Loomfox, and said so.
             let too_long = loomfox_core::approval::command::TOO_LONG;
             steps.add(&steps.transcript, serde_json::json!({"type": "user", "timestamp": stamp(10), "message": {"content": [{"type": "tool_result", "tool_use_id": "t2", "content": too_long, "is_error": true}]}}));
