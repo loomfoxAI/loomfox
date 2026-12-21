@@ -422,6 +422,7 @@ mod tests {
             reply_to: None,
             task: None,
             interrupt: false,
+            about: None,
         };
         post(&company.path, &Mailbox::Dispatch(n), mail).unwrap();
     }
@@ -469,11 +470,12 @@ mod tests {
             reply_to: None,
             task: None,
             interrupt: false,
+            about: None,
         })
         .unwrap();
         end_session(&run.session_file, How::HostLost).unwrap();
         let to = run.handle();
-        let message = Message { to: &to, kind: Kind::Message, subject: String::new(), body: "Still there?".into(), reply_to: None, task: None, interrupt: false };
+        let message = Message { to: &to, kind: Kind::Message, subject: String::new(), body: "Still there?".into(), reply_to: None, task: None, interrupt: false, about: None };
         let sent = orchestrate::send(&company, &Sender::You, message, &[]).unwrap();
         assert!(matches!(&sent, Sent::Posted(boxes) if boxes.iter().all(|(mailbox, _)| *mailbox == Mailbox::Worker("ren".into()))), "{sent:?}");
         orchestrate::reply(&company, &Sender::You, &asked.id, "Cream.".into(), &[]).unwrap();

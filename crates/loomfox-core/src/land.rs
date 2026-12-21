@@ -372,6 +372,7 @@ fn hold(project: &Project, task: &Task, why: &Refused) -> String {
             reply_to: None,
             task: Some(id),
             interrupt: false,
+            about: None,
         });
     }
     words

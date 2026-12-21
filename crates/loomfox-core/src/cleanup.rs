@@ -1090,6 +1090,7 @@ mod tests {
                 reply_to: None,
                 task: None,
                 interrupt: false,
+                about: None,
             },
         )
         .unwrap();

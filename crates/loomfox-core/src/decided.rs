@@ -206,6 +206,7 @@ pub fn follow_up(company: &Company, item: &Approval, live: Live) -> Result<Follo
             reply_to: None,
             task: item.task.clone(),
             interrupt: false,
+            about: None,
         };
         // Sent before it was noted, on a try cut short: that one counts.
         let before = mail::sent_once(&company.path, &what);
@@ -320,6 +321,7 @@ pub fn ask(company: &Company, item: &Approval, text: &str, live: Live) -> Result
         reply_to: None,
         task: asked.task.clone(),
         interrupt: false,
+        about: None,
     };
     let Sent::Posted(posted) = orchestrate::send(company, &Sender::You, message, live)? else {
         return Err("Your question was held for approval.".into());
@@ -455,7 +457,8 @@ fn message_in_task(company: &Company, project: &Project, task: &Task, text: &str
     let own = own_live_run(company, task, &fox, pick, live);
     let mut out = Reach { fox: Some(fox.clone()), ..Reach::default() };
     if let Some(n) = own {
-        let message = Message { to: &format!("dispatch:{n}"), kind: mail::Kind::Message, subject, body, reply_to: None, task: Some(id.clone()), interrupt: false };
+        let about = crate::dispatch::get(company, n).map(|run| crate::turn::of(&company.path, &run).home);
+        let message = Message { to: &format!("dispatch:{n}"), kind: mail::Kind::Message, subject, body, reply_to: None, task: Some(id.clone()), interrupt: false, about };
         let Sent::Posted(posted) = orchestrate::send(company, &Sender::You, message, live)? else {
             return Err("Your message was held for approval.".into());
         };
@@ -474,6 +477,7 @@ fn message_in_task(company: &Company, project: &Project, task: &Task, text: &str
         reply_to: None,
         task: Some(id.clone()),
         interrupt: false,
+        about: None,
     })?;
     // A To do task isn't started by a message: nothing runs outside it, and nothing starts that
     // you didn't press Start on. Its first run (Start) has the message in its mail.
@@ -792,6 +796,7 @@ mod tests {
             reply_to: None,
             task: None,
             interrupt: false,
+            about: None,
         })
         .unwrap();
         assert_eq!(crate::unread::task_of_in(&company, &ready).as_deref(), Some("OPN-4"));

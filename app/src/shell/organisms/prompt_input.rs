@@ -123,20 +123,20 @@ fn window_group_width(id: &'static str, spanned: gpui::Bounds<gpui::Pixels>) -> 
 }
 
 /// The box: `id` prefixes its probes (`{id}-attach`, `{id}-send`, `{id}-file-{n}`, `{id}-mic`).
-/// `who` is the line naming who answers; `busy` disables sending while an answer is on its way.
+/// `who` is the line naming who answers. An answer on its way never stops you sending: what you
+/// send overrides it.
 /// Built from the shared composer parts (molecules::composer).
 pub(in crate::shell) fn prompt_input(
     id: &'static str,
     input: &PromptInput,
     who: Option<WhoLine>,
-    busy: bool,
     actions: PromptActions,
     theme: &Theme,
     cx: &App,
 ) -> AnyElement {
     use crate::shell::molecules::composer;
     let muted_fg = theme.muted_foreground;
-    let can_send = !busy && (!input.is_empty(cx) || (actions.add.is_some() && !input.files.is_empty()));
+    let can_send = !input.is_empty(cx) || (actions.add.is_some() && !input.files.is_empty());
 
     let remove = actions.remove.clone();
     let note = actions.note.clone();

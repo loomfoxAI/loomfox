@@ -2033,6 +2033,7 @@ mod tests {
             reply_to: reply_to.map(str::to_string),
             task: None,
             interrupt: false,
+            about: None,
             answered: false,
             at: String::new(),
             file: PathBuf::new(),

@@ -656,6 +656,7 @@ pub fn begin_step(company: &Company, workflow: &Workflow, run: &mut Run) -> Resu
             reply_to: None,
             task: Some(key.clone()),
             interrupt: false,
+            about: None,
         }, &what)?;
     }
     let prompt = step_prompt(company, workflow, run.step, handoff.as_deref());

@@ -639,6 +639,7 @@ mod tests {
             reply_to: None,
             task: None,
             interrupt: false,
+            about: None,
         };
         post(&company.path, &Mailbox::Dispatch(5), mail()).unwrap();
         post(&company.path, &Mailbox::Dispatch(5), mail()).unwrap();

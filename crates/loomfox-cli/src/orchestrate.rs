@@ -126,7 +126,7 @@ pub fn send(
         return Err("Write something: --body, --body-file or --subject.".into());
     }
     let live = crate::agent::live_session_files();
-    let message = Message { to: &to, kind: mail::Kind::Message, subject, body, reply_to: None, task, interrupt };
+    let message = Message { to: &to, kind: mail::Kind::Message, subject, body, reply_to: None, task, interrupt, about: None };
     let sent = orchestrate::send(&here.company, &sender, message, &live)?;
     Ok(sent_out(&here, sent, "Sent", interrupt))
 }
@@ -222,7 +222,7 @@ fn mail_json(mail: &mail::Mail) -> Value {
 /// started (a dispatch with a worker and no task) can, and it writes to its own bot's DM.
 pub fn dm(global: &Global, command: crate::cli::DmCommand) -> Result<Out> {
     let here = context::company(global)?;
-    let crate::cli::DmCommand::Reply { body, body_file } = command;
+    let crate::cli::DmCommand::Reply { body, body_file, answers } = command;
     let Sender::Run(run) = sender(&here)? else {
         return Err("Only a bot's run can reply to a direct message.".into());
     };
@@ -230,7 +230,7 @@ pub fn dm(global: &Global, command: crate::cli::DmCommand) -> Result<Out> {
         return Err("This run isn't answering a direct message.".into());
     };
     let text = body_of(body, body_file)?;
-    let turn = loomfox_core::workflow_chat::reply_from_run(&here.company.path, &worker, run.n, &text)?;
+    let turn = loomfox_core::workflow_chat::reply_from_run(&here.company.path, &worker, run.n, &text, answers.as_deref())?;
     Ok(Out::new("Sent your reply.".to_string(), json!({ "fox": worker, "run": run.n, "ts": turn.ts })))
 }
 

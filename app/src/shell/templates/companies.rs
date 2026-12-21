@@ -1453,8 +1453,8 @@ impl Shell {
         }
     }
 
-    /// Sends your answer to the message being answered: to its sender's mailbox, typed in at
-    /// once if that session sits idle.
+    /// Sends your answer to the message being answered: to its sender's mailbox, and answered at
+    /// once by the run it is for ([`crate::host::wake::answer_now`]).
     fn send_answer(&mut self, cx: &mut Context<Self>) {
         let Some((mail, input)) = self.co.answer.clone() else { return };
         let text = input.read(cx).text().trim().to_string();
@@ -1474,11 +1474,22 @@ impl Shell {
             )
         });
         match result {
-            Ok(_) => {
+            Ok(sent) => {
                 self.co.answer = None;
                 self.co.error = None;
                 if let Some(dir) = crate::host::dir() {
-                    std::thread::spawn(move || crate::host::wake::deliver_all(&dir, &company, false));
+                    std::thread::spawn(move || {
+                        if let (Some(open), loomfox_core::orchestrate::Sent::Posted(posted)) = (loomfox_core::Company::open(&company), sent) {
+                            for (to, _) in posted {
+                                if let loomfox_core::mail::Mailbox::Dispatch(n) = to
+                                    && let Some(run) = loomfox_core::dispatch::get(&open, n)
+                                {
+                                    crate::host::wake::answer_now(&dir, &run.session_file, &loomfox_core::turn::of(&company, &run).home);
+                                }
+                            }
+                        }
+                        crate::host::wake::deliver_all(&dir, &company, false)
+                    });
                 }
             },
             Err(error) => self.co.error = Some(error),
