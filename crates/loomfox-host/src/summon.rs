@@ -2358,6 +2358,23 @@ mod tests {
             assert_eq!(dispatch::list(&company).len(), 1, "never a second run");
         }
 
+        /// An ordinary message and its answer: the run is told which message it is on as it
+        /// starts, and again when its open session is handed the next, so each reply names exactly
+        /// that message and may act.
+        #[test]
+        fn a_reply_names_exactly_the_message_it_answers() {
+            let (tmp, host, company) = fixture();
+            let spec = agent("claude", &tmp.path().join("keys"), "ready");
+            for text in ["message-one", "message-two"] {
+                let run = dm(tmp.path(), &host, &company, &spec, text);
+                let message = turn::message_key(&turns(&company.path, "fern"));
+                let reply = reply_from_run(&company.path, "fern", run.n, "Done.").unwrap();
+                assert_eq!(reply.answers, message, "{text}");
+                assert!(loomfox_core::workflow_chat::may_act(&company.path, "fern", &reply, message.as_deref()), "{text}");
+                says(&run, Ready);
+            }
+        }
+
         /// A reply is the answer to the newest message its run had been given when it sent it.
         #[test]
         fn a_late_answer_is_never_the_new_messages() {
