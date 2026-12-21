@@ -565,9 +565,9 @@ pub struct ProjectView {
     pub hooks_off: bool,
     /// The editor Open in Settings uses, if one was picked.
     pub editor: Option<String>,
-    /// `land_on_main` in `project.toml`: approving a task lands it on main
-    /// ([`loomfox_core::land`]).
-    pub land_on_main: bool,
+    /// The branch approving a task lands it on, when you turned Land on main when approved on
+    /// ([`loomfox_core::land::turned_on`]); None when it's off.
+    pub land_on_main: Option<String>,
     /// `lead` in `project.toml`: the bot who answers this project's channels (see
     /// [`CompanyView::lead`]).
     pub lead: Option<String>,
@@ -984,7 +984,7 @@ fn company(globe: &Globe, company: loomfox_core::Company) -> CompanyView {
         }
         let hooks_off = repo.as_deref().is_some_and(|repo| !git::trusted(repo));
         // Only your recorded choice counts, not project.toml alone (a bot can write it).
-        let land_on_main = loomfox_core::land::turned_on(&project).is_some();
+        let land_on_main = loomfox_core::land::turned_on(&project);
         projects.push(ProjectView {
             hooks_off,
             id: project.id.clone(),

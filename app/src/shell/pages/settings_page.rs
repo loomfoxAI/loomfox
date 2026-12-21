@@ -1051,11 +1051,11 @@ impl Shell {
                 .gap_2()
                 .child(probed(
                     "ps-land",
-                    Switch::new("ps-land", project.land_on_main)
+                    Switch::new("ps-land", project.land_on_main.is_some())
                         .label(t!("panel.land_switch"))
                         .on_toggle(cx.listener(move |this, on: &bool, _, cx| this.set_project_land_on_main(ix, *on, cx))),
                 ))
-                .child(div().text_xs().text_color(theme.muted_foreground).child(if project.land_on_main {
+                .child(div().text_xs().text_color(theme.muted_foreground).child(if project.land_on_main.is_some() {
                     "When you approve a task, Loomfox merges its branch into main and pushes main to origin. If it can't, \
                      the task stays in review and Merge and Open pull request are there in Code mode."
                 } else {

@@ -993,28 +993,36 @@ Integration tests run `/bin/sh` and check:
   `project::set_land_on_main` from Settings, Code's Source control or `loomfox project
   land-on-main ID [--off]`, refused from a bot's session). Turning it on records the choice and
   the branch work lands on (the repository's default base, `origin/main` landing on `main`) in
-  Loomfox's own state, `land-on-main.toml` next to `trusted-repos.toml`, and writes
-  `land_on_main = true` into `project.toml` for people to read. Only both together turn it on
-  (`land::turned_on`): a `project.toml` a bot edited lands nothing, and screens show the switch
-  off. Bots still work on their own task branches. With it on, the task page reads
-  `land::seen` with the task (where it lands, and the branch's head commit), its Approve says
+  Loomfox's own state, `land-on-main.toml` next to `trusted-repos.toml`, with which repository
+  it is (`git::repo_identity`: its folder and `.git` inode, and its origin URL), and writes
+  `land_on_main = true` into `project.toml` for people to read. Only both together, for that
+  same repository, turn it on (`land::turned_on`): a `project.toml` a bot edited, another
+  repository put in the project's place or a new origin lands nothing, and screens show the
+  switch off. Removing the project (or undoing its add) forgets the record. Bots still work on their own task branches. With it on, the task page reads
+  `land::seen_around` the diff it shows (where it lands, and the branch's head commit, read
+  before and after the diff; kept only if both agree), its Approve says
   "Approve & land on {branch}" ("Landing on {branch}…" while it runs, off the UI thread), and
   `land::approve` gets what the page saw: if approving would now do something else (turned on or
   off since), it refuses with nothing changed. `land::land` then refuses before anything moves
   when the task isn't in review, its base isn't the recorded branch, its folder doesn't have its
   branch checked out, the branch or the folder's HEAD isn't the commit you saw, the folder has
   uncommitted work, or (with an origin, fetched just now) your main isn't exactly origin's main,
-  listing commits only your main has, since the push would carry them, or main isn't checked
-  out anywhere to push from. It merges that exact commit (`git::merge_commit_into`, Merge's own
-  merge commit) and pushes main (`git::push_branch`); a conflict or a dirty main checkout stops
-  in the merge without moving main. A push that fails after the merge keeps main merged here,
+  listing commits only your main has, since the push would carry them (origin is fetched before
+  your main is read). It merges that exact commit onto that exact main
+  (`git::merge_commit_into`: main must still be there, checked again right before the
+  fast-forward or by compare-and-swap with `update-ref`) and pushes that merge commit by its id
+  (`git::push_commit`, `<sha>:refs/heads/main`) after checking its parents are origin's main and
+  the commit you saw; a conflict or a dirty main checkout stops in the merge without moving
+  main. A push that fails after the merge keeps main merged here,
   records `merged_commit` and keeps the folder and branch; the next approval checks that main is
-  still that merge, of origin's main and the commit you saw, and only pushes. Every failure
+  still that merge, a plain merge (`git::is_plain_merge`) of origin's main and the commit you
+  saw, and only pushes. A refusal never changes the task's status: only a task still in review
+  is held. Every failure
   leaves the task in Review with `blocked = { by = "you", reason = "Didn't land on main. …" }`,
   shows the reason as the page's error, and posts a note from Loomfox, "{id} didn't land on
   main", to Needs you (Mark read); a sign-in or certificate failure files the project's git
   access request instead (`note_git`). Code mode's Source control "Into main" section says
-  "Lands on {base} when you approve." with Open pull request and Merge as small secondary
+  "Lands on {branch} when you approve." (the recorded branch) with Open pull request and Merge as small secondary
   buttons; held, it shows the reason in apricot and the two as the main buttons again. A "Land
   on main when approved" switch sits there and in Settings › the project › Approved work. A
   bot's task prompt in such a project gets `land::BOT_NOTE` (don't merge, don't open a pull

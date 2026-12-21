@@ -863,7 +863,7 @@ mod tests {
             detached: None,
             hooks_off: false,
             editor: None,
-            land_on_main: false,
+            land_on_main: None,
             lead: None,
         });
         let task = |key: &str, status| TaskRow {

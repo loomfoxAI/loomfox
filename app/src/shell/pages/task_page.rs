@@ -1000,7 +1000,8 @@ impl Shell {
             let changed = |item: &Task| -> Option<Vec<loomfox_core::git::FileDiff>> {
                 (item.started() && item.base.is_some() && project.repo().is_some()).then(|| task::diff(&project, item).ok()).flatten()
             };
-            let files = changed(&task);
+            // What Approve is bound to, read around the diff the page shows.
+            let (seen, files) = loomfox_core::land::seen_around(&project, &task, || changed(&task));
             let report = std::fs::read_to_string(loomfox_core::orchestrate::report_file(&project, &task))
                 .ok()
                 .map(|text| text.trim().to_string())
@@ -1010,7 +1011,6 @@ impl Shell {
                 (Some(repo), Some(base), Some(branch)) if task.started() => loomfox_core::git::ahead_of(&repo, base, branch),
                 _ => None,
             };
-            let seen = loomfox_core::land::seen(&project, &task);
             let github = task.pr.and(project.repo()).and_then(|repo| loomfox_core::git::origin_url(&repo)).and_then(|url| loomfox_core::pr::github_repo(&url));
             let mut labels: Vec<String> = all.iter().flat_map(|other| other.labels.iter().cloned()).collect();
             labels.sort_by_key(|label| label.to_lowercase());

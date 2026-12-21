@@ -257,6 +257,7 @@ pub fn next_id(company: &Path, name: &str) -> String {
 /// otherwise it is taken out as [`remove`] does without a Trash.
 pub fn undo_add(company: &Path, id: &str) -> Result<(), String> {
     let project = listed_project(company, id)?;
+    let _ = crate::land::record(&project, None);
     let empty = |sub: &str| {
         std::fs::read_dir(project.path.join(sub)).map_or(true, |mut entries| {
             entries.all(|entry| entry.is_ok_and(|entry| entry.file_name() == ".DS_Store"))
@@ -451,6 +452,8 @@ pub enum Removed {
 /// folder moved there; a project on a folder of the user's own never has that folder moved.
 pub fn remove(company: &Path, id: &str, trash: Option<&Path>) -> Result<Removed, String> {
     let project = listed_project(company, id)?;
+    // Your land-on-main choice goes with it: a project added there later starts off.
+    let _ = crate::land::record(&project, None);
     let Some(trash) = trash else {
         fox::set_top_level_value(&project.path.join("project.toml"), "removed", toml::Value::Boolean(true))?;
         return Ok(Removed::Dropped(Project::open(project.path)));

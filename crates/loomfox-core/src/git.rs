@@ -773,6 +773,13 @@ pub fn trust(dir: &Path) -> Result<PathBuf, String> {
     Ok(top)
 }
 
+/// Which repository `dir` is, as trust records it: its canonical top folder and the inode of
+/// its `.git` folder, so a different repository put in the same place reads as another one.
+pub fn repo_identity(dir: &Path) -> Option<String> {
+    let (_, common) = locate(dir)?;
+    trust_key(&common).map(|(top, inode)| format!("{top}#{inode}"))
+}
+
 /// Takes back [`trust`]: `dir`'s repository runs with its hooks and filters off again.
 pub fn untrust(dir: &Path) -> Result<(), String> {
     let (_, common) = locate(dir).ok_or_else(|| format!("{} isn't a git repository.", dir.display()))?;
@@ -918,22 +925,8 @@ pub fn push_branch(dir: &Path, branch: &str) -> Result<(), String> {
         ));
     }
     let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
-    if trusted(dir) {
-        return git_user(dir, &["push", "-u", "--end-of-options", "origin", &refspec]).map(|_| ());
-    }
-    let Some(url) = github_destination(dir) else {
-        // As before: by name, with no credential helper.
-        return git_user(dir, &["push", "-u", "--end-of-options", "origin", &refspec])
-            .map(|_| ())
-            .map_err(|error| format!("{error}\n{REDIRECTS_CREDENTIALS}"));
-    };
-    let helpers = Credentials::User(user_remote());
-    let output = command_with(Some(dir), &["push", "--end-of-options", &url, &refspec], Hooks::User, Some(helpers))?
-        .output()
-        .map_err(|error| format!("could not run git: {error}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(if stderr.is_empty() { "git push failed".into() } else { stderr });
+    if !push_refspec(dir, &refspec, true)? {
+        return Ok(());
     }
     // Pushed to the URL, not the remote: the branch tracks origin's copy as `push -u` would.
     let head = git(dir, &["rev-parse", "--verify", &format!("refs/heads/{branch}^{{commit}}")])?;
@@ -941,6 +934,48 @@ pub fn push_branch(dir: &Path, branch: &str) -> Result<(), String> {
     git(dir, &["config", &format!("branch.{branch}.remote"), "origin"])?;
     git(dir, &["config", &format!("branch.{branch}.merge"), &format!("refs/heads/{branch}")])?;
     Ok(())
+}
+
+/// Pushes exactly `commit` (a full id) to origin's `branch`, whatever `branch` points at here
+/// now, as [`push_branch`] reaches origin. Origin's copy here then reads `commit`.
+pub fn push_commit(dir: &Path, commit: &str, branch: &str) -> Result<(), String> {
+    check_plain_branch(dir, branch)?;
+    if commit.len() < 40 || !commit.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!("{commit} isn't a full commit id."));
+    }
+    push_refspec(dir, &format!("{commit}:refs/heads/{branch}"), false)?;
+    git(dir, &["update-ref", &format!("refs/remotes/origin/{branch}"), commit])?;
+    Ok(())
+}
+
+/// `git push origin <refspec>` as [`push_branch`] does it (`upstream`: with `-u`). Ok(true) when
+/// it went to origin's URL directly, so tracking is the caller's to set.
+fn push_refspec(dir: &Path, refspec: &str, upstream: bool) -> Result<bool, String> {
+    let by_name = |extra: &[&str]| {
+        let mut args = vec!["push"];
+        if upstream {
+            args.push("-u");
+        }
+        args.extend_from_slice(extra);
+        args.extend_from_slice(&["--end-of-options", "origin", refspec]);
+        git_user(dir, &args).map(|_| ())
+    };
+    if trusted(dir) {
+        return by_name(&[]).map(|_| false);
+    }
+    let Some(url) = github_destination(dir) else {
+        // As before: by name, with no credential helper.
+        return by_name(&[]).map(|_| false).map_err(|error| format!("{error}\n{REDIRECTS_CREDENTIALS}"));
+    };
+    let helpers = Credentials::User(user_remote());
+    let output = command_with(Some(dir), &["push", "--end-of-options", &url, refspec], Hooks::User, Some(helpers))?
+        .output()
+        .map_err(|error| format!("could not run git: {error}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if stderr.is_empty() { "git push failed".into() } else { stderr });
+    }
+    Ok(true)
 }
 
 /// For a repository that isn't trusted, where origin is on github.com and nothing of its own
@@ -1508,19 +1543,25 @@ pub enum MergeError {
 /// checked out (which fails cleanly if local changes there would be overwritten) or by
 /// `update-ref`. Returns the new commit.
 pub fn merge_branch(repo: &Path, base: &str, branch: &str, message: &str) -> Result<String, MergeError> {
-    let branch_sha = git(repo, &["rev-parse", "--verify", &format!("refs/heads/{branch}")])
-        .map(|sha| sha.trim().to_string())
-        .map_err(MergeError::Git)?;
-    merge_commit_into(repo, base, &branch_sha, message)
+    let rev = |name: &str| {
+        git(repo, &["rev-parse", "--verify", &format!("refs/heads/{name}")])
+            .map(|sha| sha.trim().to_string())
+            .map_err(MergeError::Git)
+    };
+    let (base_sha, branch_sha) = (rev(base)?, rev(branch)?);
+    merge_commit_into(repo, base, &base_sha, &branch_sha, message)
 }
 
-/// [`merge_branch`] for one exact commit (`branch_sha`, a full id) rather than whatever a
-/// branch points at now.
-pub fn merge_commit_into(repo: &Path, base: &str, branch_sha: &str, message: &str) -> Result<String, MergeError> {
-    let base_sha = git(repo, &["rev-parse", "--verify", &format!("refs/heads/{base}")])
-        .map(|sha| sha.trim().to_string())
-        .map_err(MergeError::Git)?;
-    let branch_sha = branch_sha.to_string();
+/// [`merge_branch`] of exact commits: `branch_sha` into `base`, which must still be at
+/// `base_sha` (full ids). The merge commit's parents are those two; `base` only moves from
+/// `base_sha` to it (checked again right before), else nothing moves.
+pub fn merge_commit_into(repo: &Path, base: &str, base_sha: &str, branch_sha: &str, message: &str) -> Result<String, MergeError> {
+    let base_ref = format!("refs/heads/{base}");
+    let moved = || MergeError::Git(format!("{base} moved while merging, so nothing was merged."));
+    if commit_of(repo, &base_ref).as_deref() != Some(base_sha) {
+        return Err(moved());
+    }
+    let (base_sha, branch_sha) = (base_sha.to_string(), branch_sha.to_string());
     let (ok, out, err) = git_output(repo, &["merge-tree", "--write-tree", "--name-only", &base_sha, &branch_sha])
         .map_err(MergeError::Git)?;
     let mut lines = out.lines();
@@ -1542,6 +1583,7 @@ pub fn merge_commit_into(repo: &Path, base: &str, branch_sha: &str, message: &st
         .into_iter()
         .find(|tree| tree.branch.as_deref() == Some(base) && tree.path.is_dir());
     match checkout {
+        Some(tree) if commit_of(&tree.path, "HEAD").as_deref() != Some(base_sha.as_str()) => return Err(moved()),
         Some(tree) => git_user(&tree.path, &["merge", "-q", "--ff-only", &commit_sha]).map_err(|error| {
             MergeError::Git(format!(
                 "{base} has local changes in {} that the merge would overwrite: {error}",

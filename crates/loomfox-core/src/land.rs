@@ -16,7 +16,8 @@
 //! your main isn't exactly origin's (it would push commits nobody approved here). A conflict, or
 //! local changes in the main checkout, stop the merge without moving main. A push that fails
 //! after the merge leaves main merged here and the task's folder and branch where they were, so
-//! the next approval only pushes that same merge.
+//! the next approval only pushes that same merge. Main only moves from the commit checked to
+//! the merge (it is checked again right before), and the push sends that exact merge commit.
 //!
 //! Each refusal keeps the task in review, held on you with the reason (`blocked`), and leaves a
 //! note in Needs you; a sign-in or certificate failure files the project's git access request
@@ -54,14 +55,17 @@ pub fn held(blocked: &Blocked) -> bool {
 }
 
 /// The branch `project` lands approved work on, when you turned it on: your record in
-/// Loomfox's state and `land_on_main = true` in `project.toml` must both say so. None for
-/// anything else, a `project.toml` a bot edited on its own included.
+/// Loomfox's state and `land_on_main = true` in `project.toml` must both say so, and the record
+/// must be of this very repository (the same `.git` folder and origin as when you turned it on).
+/// None for anything else: a `project.toml` a bot edited on its own, or another repository put
+/// in the project's place.
 pub fn turned_on(project: &Project) -> Option<String> {
-    if !project.land_on_main || project.kind != ProjectKind::Code || project.repo().is_none() {
+    if !project.land_on_main || project.kind != ProjectKind::Code {
         return None;
     }
-    let here = key(project);
-    read_records().into_iter().find(|(path, _)| *path == here).map(|(_, target)| target)
+    let repo = project.repo()?;
+    let now = Record::of(project, &repo, String::new())?;
+    read_records().into_iter().find(|kept| kept.same_repo(&now)).map(|kept| kept.target)
 }
 
 /// The branch a project's work would land on if turned on now: the repository's default base
@@ -70,21 +74,52 @@ pub fn default_target(repo: &Path) -> Option<String> {
     git::default_base(repo).map(|base| task::merge_target(&base).to_string()).or_else(|| git::head_branch(repo).ok().flatten())
 }
 
+/// Your choice for one project, as Loomfox keeps it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Record {
+    path: String,
+    target: String,
+    /// [`git::repo_identity`] of its repository.
+    repo: String,
+    /// Its origin's URL when turned on; empty for none.
+    origin: String,
+}
+
+impl Record {
+    fn of(project: &Project, repo: &Path, target: String) -> Option<Self> {
+        Some(Self {
+            path: key(project),
+            target,
+            repo: git::repo_identity(repo)?,
+            origin: git::origin_url(repo).unwrap_or_default(),
+        })
+    }
+
+    fn same_repo(&self, other: &Self) -> bool {
+        (&self.path, &self.repo, &self.origin) == (&other.path, &other.repo, &other.origin)
+    }
+}
+
 /// Records (`Some(target)`) or forgets your choice for `project` in Loomfox's state. Only the
-/// screens and command a person uses call it ([`crate::project::set_land_on_main`]).
+/// screens and command a person uses call it ([`crate::project::set_land_on_main`]), and
+/// removing the project forgets it.
 pub(crate) fn record(project: &Project, target: Option<&str>) -> Result<(), String> {
     let file = git::state_file(STATE_FILE).ok_or("No folder for Loomfox's settings: set HOME.")?;
     let here = key(project);
-    let mut kept: Vec<(String, String)> = read_records().into_iter().filter(|(path, _)| *path != here).collect();
+    let mut kept: Vec<Record> = read_records().into_iter().filter(|kept| kept.path != here).collect();
     if let Some(target) = target {
-        kept.push((here, target.to_string()));
+        let repo = project.repo().ok_or("Only a project with a git repository can land on main.")?;
+        kept.push(Record::of(project, &repo, target.to_string()).ok_or("Couldn't read the repository's .git folder.")?);
     }
     let mut text = String::new();
-    for (path, target) in &kept {
+    for kept in &kept {
+        let quoted = |value: &str| toml::Value::String(value.to_string());
         text.push_str(&format!(
-            "[[project]]\npath = {}\ntarget = {}\n\n",
-            toml::Value::String(path.clone()),
-            toml::Value::String(target.clone())
+            "[[project]]\npath = {}\ntarget = {}\nrepo = {}\norigin = {}\n\n",
+            quoted(&kept.path),
+            quoted(&kept.target),
+            quoted(&kept.repo),
+            quoted(&kept.origin)
         ));
     }
     if let Some(parent) = file.parent() {
@@ -93,15 +128,23 @@ pub(crate) fn record(project: &Project, target: Option<&str>) -> Result<(), Stri
     crate::write_atomic(&file, text.as_bytes()).map_err(|error| error.to_string())
 }
 
-fn read_records() -> Vec<(String, String)> {
+fn read_records() -> Vec<Record> {
     let Some(text) = git::state_file(STATE_FILE).and_then(|file| std::fs::read_to_string(file).ok()) else {
         return Vec::new();
     };
     let table: toml::Table = text.parse().unwrap_or_default();
     let projects = table.get("project").and_then(|list| list.as_array()).cloned().unwrap_or_default();
+    let field = |item: &toml::Value, name: &str| item.get(name).and_then(|value| value.as_str()).map(str::to_string);
     projects
         .iter()
-        .filter_map(|item| Some((item.get("path")?.as_str()?.to_string(), item.get("target")?.as_str()?.to_string())))
+        .filter_map(|item| {
+            Some(Record {
+                path: field(item, "path")?,
+                target: field(item, "target")?,
+                repo: field(item, "repo")?,
+                origin: field(item, "origin")?,
+            })
+        })
         .collect()
 }
 
@@ -136,6 +179,18 @@ pub fn seen(project: &Project, task: &Task) -> Seen {
         .zip(task.branch.as_deref())
         .and_then(|(repo, branch)| git::commit_of(&repo, &format!("refs/heads/{branch}")));
     Seen { target, head }
+}
+
+/// [`seen`] around `read` (the page reading the diff it shows): the head is read before and
+/// after, and if the branch moved meanwhile no head is kept, so Approve can't land work the
+/// page may not have shown.
+pub fn seen_around<T>(project: &Project, task: &Task, read: impl FnOnce() -> T) -> (Seen, T) {
+    let mut first = seen(project, task);
+    let read = read();
+    if seen(project, task).head != first.head {
+        first.head = None;
+    }
+    (first, read)
 }
 
 /// Approve: the task moves to Done as it stands, as before, unless it [`lands`]. Then it lands
@@ -216,18 +271,10 @@ pub fn land(project: &Project, task: &Task, target: &str, head: Option<&str>) ->
     if !dirty.is_empty() {
         return Err(TaskError::Dirty(dirty).into());
     }
-    let ours = git::commit_of(&repo, &format!("refs/heads/{target}"));
-    // A push that failed after the merge: main still at that merge, a plain merge of main as it
-    // was and this very commit (nothing else in it). Landing again only pushes it.
-    let retry = task.merged_commit.clone().filter(|merge| {
-        ours.as_deref() == Some(merge.as_str())
-            && git::parents_of(&repo, merge).is_some_and(|parents| parents.len() == 2 && parents[1] == head)
-            && git::is_plain_merge(&repo, merge)
-    });
     let id = task.id.clone().unwrap_or_else(|| task.key.clone());
-    // With an origin: main must be exactly origin's main, fetched just now, and checked out in
-    // a folder to push from, before anything moves.
-    let push_from = match git::origin_url(&repo) {
+    let main_ref = format!("refs/heads/{target}");
+    // With an origin: origin's main, fetched just now, before your main is read.
+    let theirs = match git::origin_url(&repo) {
         None => None,
         Some(_) => {
             let fetched = git::fetch_branch(&repo, target, FETCH_TIMEOUT);
@@ -236,43 +283,53 @@ pub fn land(project: &Project, task: &Task, target: &str, head: Option<&str>) ->
                 let filed = crate::blockers::git_problem(&said).is_some();
                 return Err(Refused { words: format!("Git couldn't check {target} on origin: {said}"), filed });
             }
-            let theirs_ref = format!("refs/remotes/origin/{target}");
-            let theirs = git::commit_of(&repo, &theirs_ref)
-                .ok_or_else(|| Refused::plain(format!("Origin has no {target} branch yet. Push {target} once yourself.")))?;
-            // What main was before this task's merge: main itself, or on a retry the merge's
-            // first parent.
-            let before = match &retry {
-                Some(merge) => git::parents_of(&repo, merge).and_then(|parents| parents.first().cloned()),
-                None => ours.clone(),
-            };
-            if before.as_deref() != Some(theirs.as_str()) {
-                let base_ref = before.clone().unwrap_or_else(|| format!("refs/heads/{target}"));
-                let extra = git::commits_between(&repo, &theirs_ref, &base_ref).unwrap_or_default();
-                return Err(Refused::plain(if extra.is_empty() {
-                    format!("{target} on origin has commits your {target} doesn't. Pull {target}, then approve again.")
-                } else {
-                    format!(
-                        "Your {target} has commits that aren't on origin, and landing would push them too: {}. Push or drop them yourself, then approve again.",
-                        extra.join("; ")
-                    )
-                }));
-            }
-            let checkout = git::list_worktrees(&repo)?
-                .into_iter()
-                .find(|tree| tree.branch.as_deref() == Some(target) && tree.path.is_dir())
-                .ok_or_else(|| Refused::plain(format!("{target} isn't checked out in a folder, so Loomfox can't push it.")))?;
-            Some(checkout.path)
+            Some(
+                git::commit_of(&repo, &format!("refs/remotes/origin/{target}"))
+                    .ok_or_else(|| Refused::plain(format!("Origin has no {target} branch yet. Push {target} once yourself.")))?,
+            )
         },
     };
+    let ours = git::commit_of(&repo, &main_ref).ok_or_else(|| Refused::plain(format!("This repository has no {target} branch.")))?;
+    // A push that failed after the merge: main still at that merge, a plain merge of main as it
+    // was and this very commit (nothing else in it). Landing again only pushes it.
+    let retry = task.merged_commit.clone().filter(|merge| {
+        ours == *merge
+            && git::parents_of(&repo, merge).is_some_and(|parents| parents.len() == 2 && parents[1] == head)
+            && git::is_plain_merge(&repo, merge)
+    });
+    // What main was before this task's merge: main itself, or on a retry the merge's first parent.
+    let before = match &retry {
+        Some(merge) => git::parents_of(&repo, merge).and_then(|parents| parents.first().cloned()).unwrap_or_default(),
+        None => ours.clone(),
+    };
+    // Your main must be exactly origin's: anything only here would ride along with the push.
+    if let Some(theirs) = &theirs
+        && before != *theirs
+    {
+        let extra = git::commits_between(&repo, &format!("refs/remotes/origin/{target}"), &before).unwrap_or_default();
+        return Err(Refused::plain(if extra.is_empty() {
+            format!("{target} on origin has commits your {target} doesn't. Pull {target}, then approve again.")
+        } else {
+            format!(
+                "Your {target} has commits that aren't on origin, and landing would push them too: {}. Push or drop them yourself, then approve again.",
+                extra.join("; ")
+            )
+        }));
+    }
     let commit = match retry {
         Some(merge) => merge,
-        None => git::merge_commit_into(&repo, target, head, &task::merge_message(task)).map_err(|error| match error {
+        // Main only moves from the commit checked above to the merge, else nothing moves.
+        None => git::merge_commit_into(&repo, target, &before, head, &task::merge_message(task)).map_err(|error| match error {
             git::MergeError::Conflicts(files) => Refused::from(TaskError::Conflicts(files)),
             git::MergeError::Git(message) => Refused::plain(message),
         })?,
     };
-    if let Some(dir) = push_from {
-        let pushed = git::push_branch(&dir, target);
+    if let Some(theirs) = theirs {
+        // Exactly origin's main and the commit you saw go out, as that one merge commit.
+        if git::parents_of(&repo, &commit) != Some(vec![theirs, head.to_string()]) {
+            return Err(Refused::plain(format!("The merge on {target} isn't of origin's {target} and the commit you saw, so nothing was pushed.")));
+        }
+        let pushed = git::push_commit(&repo, &commit, target);
         crate::approval::blocks::note_git(project, &repo, "push", &pushed, Some(&id));
         if let Err(said) = pushed {
             // Main has the work here; the folder and branch stay so the next approval only pushes.
@@ -287,17 +344,18 @@ pub fn land(project: &Project, task: &Task, target: &str, head: Option<&str>) ->
     Ok(task::finish_merge(project, task, &repo, &branch, commit)?)
 }
 
-/// After a failed landing: the task stays in review (or goes there), held on you with why, and
-/// unless git already filed an access request, a note from Loomfox waits in Needs you. Returns
-/// the words the screen shows.
+/// After a failed landing: a task still in review is held on you with why (its status never
+/// changes here: one a bot took back, or one already done, stays as it is), and unless git
+/// already filed an access request, a note from Loomfox waits in Needs you. Returns the words
+/// the screen shows.
 fn hold(project: &Project, task: &Task, why: &Refused) -> String {
     let id = task.id.clone().unwrap_or_else(|| task.key.clone());
     let words = format!("{id} didn't land on main. {} Merge it or open a pull request from Code mode.", why.words.trim_end());
-    let current = task::get(project, &[], &task.key).unwrap_or_else(|_| task.clone());
     let reason = format!("{HELD} {}", why.words.trim_end());
-    let held = if current.status == TaskStatus::Review { Ok(current) } else { task::set_status(project, &current, TaskStatus::Review) };
-    if let Ok(held) = held {
-        let _ = task::set_blocked(project, &held, Some(Blocked { by: "you".into(), reason }));
+    if let Ok(current) = task::get(project, &[], &task.key)
+        && current.status == TaskStatus::Review
+    {
+        let _ = task::set_blocked(project, &current, Some(Blocked { by: "you".into(), reason }));
     }
     if !why.filed
         && let Some(company) =

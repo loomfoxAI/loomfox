@@ -477,7 +477,8 @@ impl Shell {
             let pr = self.tasks.prs.get(&path).map(|pr| pr.summary());
             // Land on main when approved: the project's setting, with its switch here too.
             let project = self.current_company().and_then(|company| company.projects.get(row.project).map(|project| (company.path.clone(), project.clone())));
-            let lands = project.as_ref().is_some_and(|(_, project)| project.land_on_main && project.repo.is_some());
+            // Where it lands is the branch you turned it on for, not the task's own base.
+            let lands = project.as_ref().and_then(|(_, project)| project.land_on_main.clone());
             // Approved but it couldn't land: why, and Merge and Open pull request as the way on.
             let held = row
                 .task
@@ -485,7 +486,7 @@ impl Shell {
                 .and_then(|task| task.blocked.as_ref())
                 .filter(|blocked| loomfox_core::land::held(blocked))
                 .map(|blocked| blocked.reason.clone());
-            let secondary = lands && held.is_none();
+            let secondary = lands.is_some() && held.is_none();
             let action = |id: &'static str, label: SharedString| {
                 let button = Button::new(id, label).rounded_full();
                 if secondary {
@@ -496,7 +497,7 @@ impl Shell {
             };
             body = body
                 .children(into.map(|into| group_name(into, theme)))
-                .when(lands, |this| {
+                .when_some(lands, |this, target| {
                     this.child(match &held {
                         Some(why) => crate::shell::pages::onboarding::probed_shrink(
                             "sc-land-held",
@@ -504,7 +505,7 @@ impl Shell {
                         ),
                         None => crate::shell::pages::onboarding::probed_shrink(
                             "sc-lands",
-                            help(t!("panel.lands_on_approve", base = base.clone().unwrap_or_else(|| "main".into())).into(), theme).flex_1().min_w_0(),
+                            help(t!("panel.lands_on_approve", base = target).into(), theme).flex_1().min_w_0(),
                         ),
                     })
                 })
@@ -552,7 +553,7 @@ impl Shell {
                     let id = project.id.clone();
                     this.child(div().px_1().pt_2().child(crate::shell::pages::onboarding::probed(
                         "sc-land",
-                        Switch::new("sc-land", project.land_on_main).label(t!("panel.land_switch")).on_toggle(cx.listener(
+                        Switch::new("sc-land", project.land_on_main.is_some()).label(t!("panel.land_switch")).on_toggle(cx.listener(
                             move |this, on: &bool, _, cx| {
                                 this.right.error = loomfox_core::project::set_land_on_main(&company, &id, *on).err();
                                 this.reload(cx);

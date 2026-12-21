@@ -23,6 +23,10 @@ fn with_origin(dir: &Path, project: &Project) -> std::path::PathBuf {
     run(dir, &["init", "-q", "--bare", "-b", "main", origin.to_str().unwrap()]);
     run(&repo, &["remote", "add", "origin", origin.to_str().unwrap()]);
     run(&repo, &["push", "-q", "-u", "origin", "main"]);
+    // A new origin turns landing off until you turn it on again (as you would here).
+    if project.land_on_main {
+        crate::project::set_land_on_main(&company_of(project), &project.id, true).unwrap();
+    }
     origin
 }
 
@@ -355,4 +359,119 @@ fn a_retry_never_pushes_a_merge_with_something_else_in_it() {
     let why = approve_seen(&project, &held).unwrap_err();
     assert!(why.contains("commits that aren't on origin"), "{why}");
     assert_eq!(head(&origin, "main"), theirs, "nothing pushed");
+}
+
+/// A task a bot took back to Doing, or one already done, isn't landed, and the refusal never
+/// moves it back to review or holds it.
+#[test]
+fn approving_a_task_no_longer_in_review_leaves_its_status_alone() {
+    let (_dir, project) = project(true);
+    let repo = project.path.join("repo");
+    let before = head(&repo, "main");
+    for status in [TaskStatus::Doing, TaskStatus::Done] {
+        let task = reviewed(&project, &format!("Task {}", status.label()), &format!("{}.md", status.label()), "x\n");
+        let looked = seen(&project, &task);
+        let moved = task::set_status(&project, &task, status).unwrap();
+        let why = approve(&project, &moved, &looked).unwrap_err();
+        assert!(why.contains("isn't in review"), "{why}");
+        let now = task::get(&project, &[], &task.key).unwrap();
+        assert_eq!((now.status, now.blocked), (status, None), "left as it was");
+    }
+    assert_eq!(head(&repo, "main"), before);
+}
+
+/// Finding 5: main only moves from the commit landing checked. If it moved since (a commit
+/// landed on local main between the check and the merge), the merge refuses and nothing moves,
+/// in the checked-out main and in a bare ref alike.
+#[test]
+fn the_merge_refuses_when_main_moved_after_it_was_checked() {
+    let (_dir, project) = project(true);
+    let repo = project.path.join("repo");
+    let task = reviewed(&project, "Add terms page", "terms.md", "# Terms\n");
+    let reviewed_head = head(&repo, task.branch.as_deref().unwrap());
+    let checked = head(&repo, "main");
+    std::fs::write(repo.join("late.md"), "landed meanwhile\n").unwrap();
+    commit_all(&repo, "Late local commit");
+    let moved = head(&repo, "main");
+
+    let error = git::merge_commit_into(&repo, "main", &checked, &reviewed_head, "Merge").unwrap_err();
+    assert_eq!(error, git::MergeError::Git("main moved while merging, so nothing was merged.".into()));
+    assert_eq!(head(&repo, "main"), moved, "main untouched");
+
+    // A branch not checked out anywhere moves only by compare-and-swap from the commit checked.
+    run(&repo, &["branch", "release", &checked]);
+    let merged = git::merge_commit_into(&repo, "release", &checked, &reviewed_head, "Merge").unwrap();
+    assert_eq!(git::parents_of(&repo, &merged).unwrap(), vec![checked, reviewed_head]);
+    assert_eq!(head(&repo, "release"), merged);
+}
+
+/// Finding 5: what reaches origin is the one merge commit of origin's main and the commit you
+/// saw, sent by its id, never whatever local main points at by the time of the push.
+#[test]
+fn the_push_sends_exactly_the_merge_of_origins_main_and_the_reviewed_commit() {
+    let (dir, project) = project(true);
+    let repo = project.path.join("repo");
+    let origin = with_origin(dir.path(), &project);
+    let task = reviewed(&project, "Add terms page", "terms.md", "# Terms\n");
+    let (theirs, looked) = (head(&origin, "main"), seen(&project, &task));
+    let done = approve(&project, &task, &looked).unwrap();
+    let merge = done.merged_commit.unwrap();
+    assert_eq!(head(&origin, "main"), merge);
+    assert_eq!(git::parents_of(&repo, &merge).unwrap(), vec![theirs, looked.head.unwrap()]);
+    assert_eq!(head(&repo, "refs/remotes/origin/main"), merge, "origin's copy here reads it too");
+}
+
+/// Finding 6: your choice belongs to the repository you turned it on for. Another repository
+/// put in the project's place, or a different origin, reads as off; removing the project
+/// forgets it.
+#[test]
+fn another_repository_in_the_same_place_starts_off() {
+    let (dir, project) = project(true);
+    let repo = project.path.join("repo");
+    assert_eq!(turned_on(&project).as_deref(), Some("main"));
+
+    run(&repo, &["remote", "add", "origin", dir.path().join("elsewhere.git").to_str().unwrap()]);
+    assert_eq!(turned_on(&project), None, "a new origin: off until you turn it on again");
+    run(&repo, &["remote", "remove", "origin"]);
+    assert_eq!(turned_on(&project).as_deref(), Some("main"));
+
+    std::fs::remove_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&repo).unwrap();
+    run(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("README.md"), "another repository\n").unwrap();
+    commit_all(&repo, "Someone else's");
+    let swapped = Project::open(project.path.clone());
+    assert!(swapped.land_on_main, "project.toml still says so");
+    assert_eq!(turned_on(&swapped), None, "a different repository: off");
+    assert!(bot_note(&swapped).is_none());
+
+    let company = company_of(&project);
+    let on = crate::project::set_land_on_main(&company, &project.id, true).unwrap();
+    assert!(turned_on(&on).is_some());
+    crate::project::remove(&company, &project.id, None).unwrap();
+    assert!(!std::fs::read_to_string(git::state_file(STATE_FILE).unwrap()).unwrap().contains(&key(&on)), "forgotten");
+}
+
+/// Finding 7: the page reads the head around the diff it shows. If the branch moves while it
+/// reads, no head is kept and approving can't land.
+#[test]
+fn a_branch_that_moves_while_the_page_reads_it_cannot_land() {
+    let (_dir, project) = project(true);
+    let repo = project.path.join("repo");
+    let task = reviewed(&project, "Add terms page", "terms.md", "# Terms\n");
+    let (looked, files) = seen_around(&project, &task, || {
+        let files = task::diff(&project, &task).unwrap();
+        std::fs::write(task.dir.join("later.md"), "unseen\n").unwrap();
+        commit_all(&task.dir, "Later");
+        files
+    });
+    assert_eq!(files.len(), 1, "the page shows terms.md only");
+    assert_eq!((looked.target.as_deref(), looked.head.as_deref()), (Some("main"), None));
+    let before = head(&repo, "main");
+    let why = approve(&project, &task, &looked).unwrap_err();
+    assert!(why.contains("didn't record which commit you reviewed"), "{why}");
+    assert_eq!(head(&repo, "main"), before);
+
+    let (still, _) = seen_around(&project, &task, || ());
+    assert!(still.head.is_some(), "read again with nothing moving, it keeps the head");
 }
