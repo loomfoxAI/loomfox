@@ -69,6 +69,8 @@ pub(in crate::shell) struct AttachMenu {
     pub open: bool,
     pub on_open_change: OpenChange,
     pub screenshot: Action,
+    /// New task: a task drafted at the chat's right, from what is typed.
+    pub new_task: Option<Action>,
 }
 
 /// Who answers, for the footer: their faces, then the words ("Fern answers"). When the footer
@@ -147,7 +149,7 @@ pub(in crate::shell) fn prompt_input(
         Some(menu) => {
             let change = menu.on_open_change.clone();
             let (files, screenshot) = (attach.clone(), menu.screenshot.clone());
-            composer::attach_menu(id, menu.open, theme, move |open, window, cx| change(open, window, cx), Rc::new(move |window, cx| files(window, cx)), Rc::new(move |window, cx| screenshot(window, cx)), None)
+            composer::attach_menu(id, menu.open, theme, move |open, window, cx| change(open, window, cx), Rc::new(move |window, cx| files(window, cx)), Rc::new(move |window, cx| screenshot(window, cx)), None, menu.new_task.clone())
         },
         None => probed(
             format!("{id}-attach"),

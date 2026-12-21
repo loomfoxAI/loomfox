@@ -2148,6 +2148,7 @@ impl Shell {
             act(Box::new(|this, _, cx| this.pick_files(cx))),
             act(Box::new(|this, _, cx| this.screenshot_file(cx))),
             None,
+            None,
         );
         let chips = composer::chips(
             "tp",

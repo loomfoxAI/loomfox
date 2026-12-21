@@ -314,6 +314,7 @@ impl Shell {
         self.direct_hint(cx);
         self.direct.side = None;
         self.ch.task_preview = None;
+        self.ch.task_draft = None;
         self.ch.notice = None;
         self.load_skills();
         self.go(crate::shell::templates::companies::Page::Direct(fox), cx);
@@ -329,6 +330,7 @@ impl Shell {
         self.direct_load(&lead.0);
         self.ch.thread = None;
         self.ch.task_preview = None;
+        self.ch.task_draft = None;
         self.direct.side = Some(channel);
         let text = strip_mention(&text, &lead.0, &lead.1);
         self.direct.asked = Some(text.clone());
@@ -803,7 +805,7 @@ impl Shell {
 
     /// Drops the draft (the conversation stays). A reply on its way is dropped too, so the draft
     /// doesn't come back with it.
-    fn direct_drop_draft(&mut self, path: &std::path::Path) -> Result<(), String> {
+    pub(in crate::shell) fn direct_drop_draft(&mut self, path: &std::path::Path) -> Result<(), String> {
         if self.direct.busy.take().is_some() {
             self.direct.run += 1;
         }
@@ -832,53 +834,26 @@ impl Shell {
         cx.notify();
     }
 
-    /// Make it a task instead: what you asked becomes a task for the lead (as a post to the lead
-    /// goes), in the channel's project (else the first project), and the draft goes.
-    fn direct_make_task(&mut self, cx: &mut Context<Self>) {
+    /// Make it a task instead: the task draft opens at the right in the workflow draft's place,
+    /// what you asked as a task for the lead, in the channel's project (else the first
+    /// project). Create task makes it and the workflow draft goes.
+    pub(in crate::shell) fn direct_make_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(company) = self.current_company() else { return };
-        let path = company.path.clone();
-        let lead = self.direct.fox.clone();
         if self.direct.making {
             return;
         }
-        let Some((title, body)) = workflow_chat::task_from_request(self.direct.asked.as_deref(), &self.direct.turns) else { return };
+        let lead = self.direct.fox.clone();
+        let Some((_, body)) = workflow_chat::task_from_request(self.direct.asked.as_deref(), &self.direct.turns) else { return };
         let own = self
             .direct
             .side
             .as_deref()
             .and_then(|name| company.channels.iter().find(|item| item.name == name))
-            .and_then(|item| item.project.as_deref())
-            .and_then(|id| company.projects.iter().find(|project| project.id == id));
-        let Some(project) = own.or_else(|| self.listed_projects().first().and_then(|ix| company.projects.get(*ix))).map(|project| project.path.clone()) else {
-            self.direct.tasked = Some(Err(t!("ch.add_project_first").to_string()));
-            cx.notify();
-            return;
-        };
-        let new = loomfox_core::task::NewTask { title, body, fox: Some(lead.clone()), by: Some(loomfox_core::fox::GOD.to_string()), ..Default::default() };
-        self.direct.making = true;
+            .and_then(|item| item.project.clone())
+            .filter(|id| company.projects.iter().any(|project| &project.id == id));
+        let from = crate::shell::organisms::chat_task_draft::DraftFrom::Dm { lead: lead.clone() };
         self.direct.tasked = None;
-        cx.notify();
-        let job = cx.background_executor().spawn(async move {
-            let made = loomfox_core::task::create(&loomfox_core::Project::open(project), &new)?;
-            Ok::<_, String>(made.id.clone().unwrap_or_else(|| made.key.clone()))
-        });
-        cx.spawn(async move |this, cx| {
-            let made = job.await;
-            let _ = this.update(cx, |this, cx| {
-                this.direct.making = false;
-                // The draft goes with it; the conversation shown may be another bot's by now.
-                let made = made.and_then(|id| {
-                    if this.direct.fox == lead { this.direct_drop_draft(&path) } else { workflow_chat::discard_draft(&path, &lead) }.map(|()| id)
-                });
-                if this.direct.fox == lead {
-                    this.direct.tasked = Some(made);
-                    this.direct_hint(cx);
-                }
-                this.reload(cx);
-                cx.notify();
-            });
-        })
-        .detach();
+        self.open_task_draft(from, &body, own, Some(lead), window, cx);
     }
 
     /// Discard draft and Make it a task instead, and what Make it a task did.
@@ -908,7 +883,7 @@ impl Shell {
                         .size(ButtonSize::Sm)
                         .rounded_full()
                         .disabled(self.direct.making)
-                        .on_click(cx.listener(|this, _, _, cx| this.direct_make_task(cx))),
+                        .on_click(cx.listener(|this, _, window, cx| this.direct_make_task(window, cx))),
                 ))
             })
             .child(div().flex_1())
@@ -1095,7 +1070,7 @@ impl Shell {
         let skills = company.and_then(|company| self.skills_picker(company, &dm.input.text, &typed, if narrow { "dm-side" } else { "dm" }, theme, cx));
         let send = cx.entity().downgrade();
         let weak = cx.entity().downgrade();
-        let (pick, remove, add, shot, change) = (weak.clone(), weak.clone(), weak.clone(), weak.clone(), weak);
+        let (pick, remove, add, shot, change, draft) = (weak.clone(), weak.clone(), weak.clone(), weak.clone(), weak.clone(), weak);
         let actions = PromptActions {
             attach: Some(Rc::new(move |_, cx| {
                 let _ = pick.update(cx, |this, cx| this.direct_pick(cx));
@@ -1128,6 +1103,15 @@ impl Shell {
                 screenshot: Rc::new(move |_, cx| {
                     let _ = shot.update(cx, |this, cx| this.direct_screenshot(cx));
                 }),
+                // New task: drafted at the right from what the box holds, for this DM's bot.
+                new_task: Some(Rc::new(move |window, cx| {
+                    let _ = draft.update(cx, |this, cx| {
+                        this.direct.attach_menu = false;
+                        let typed = this.direct.input.text.read(cx).text().to_string();
+                        let fox = this.direct.fox.clone();
+                        this.draft_from_box(typed, Some(fox), window, cx);
+                    });
+                })),
             }),
         };
         let who = crate::shell::organisms::prompt_input::WhoLine {

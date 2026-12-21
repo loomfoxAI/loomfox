@@ -45,6 +45,7 @@ impl Shell {
         }
         self.ch.task_preview = (self.ch.task_preview.as_ref() != Some(&pick)).then_some(pick);
         self.ch.task_menu = false;
+        self.ch.task_draft = None;
         // One thing at the right at a time.
         self.ch.thread = None;
         self.ch.proposal = None;

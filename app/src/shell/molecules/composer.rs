@@ -18,7 +18,7 @@ use loomfox_core::run_trace::ContextUse;
 use crate::shell::molecules::attachments::{describe, is_image};
 use crate::shell::pages::onboarding::probed;
 use crate::tokens::brand;
-use crate::tokens::icons::{ARROW_UP, FILE_TEXT, IMAGE, MONITOR, PLUS, X, icon};
+use crate::tokens::icons::{ARROW_UP, FILE_TEXT, IMAGE, MONITOR, PLUS, SQUARE_CHECK, X, icon};
 use crate::tokens::theme::Theme;
 use crate::ui::dropdown_menu::{DropdownMenu, MenuItem};
 use crate::ui::popover::{Align, Side, placement};
@@ -197,7 +197,9 @@ pub(in crate::shell) fn send_circle(id: &'static str, enabled: bool, on_click: i
 }
 
 /// The round outlined + that opens the attach menu: Photos & Files (⌘U), Screenshot, then
-/// Mention a bot (@) where there is one to mention. 192 wide, above the button, Esc closes.
+/// Mention a bot (@) where there is one to mention, then New task where a chat can draft one
+/// at its right. 192 wide, above the button, Esc closes.
+#[allow(clippy::too_many_arguments)]
 pub(in crate::shell) fn attach_menu(
     id: &'static str,
     open: bool,
@@ -206,6 +208,7 @@ pub(in crate::shell) fn attach_menu(
     files: Handler,
     screenshot: Handler,
     mention: Option<Handler>,
+    new_task: Option<Handler>,
 ) -> AnyElement {
     let (fg, muted, accent) = (theme.foreground, theme.muted_foreground, theme.accent);
     let trigger = probed(
@@ -240,6 +243,13 @@ pub(in crate::shell) fn attach_menu(
                 .icon(div().flex().flex_none().items_center().justify_center().size(px(16.0)).text_sm().text_color(muted).child("@"))
                 .shortcut("@")
                 .on_select(move |_, window, cx| mention(window, cx)),
+        );
+    }
+    if let Some(new_task) = new_task {
+        menu = menu.separator().item(
+            MenuItem::new(t!("tasks.new_task").into_owned())
+                .icon(icon(SQUARE_CHECK).size(px(16.0)).text_color(muted))
+                .on_select(move |_, window, cx| new_task(window, cx)),
         );
     }
     probed(format!("{id}-attach-menu"), menu.into_any_element())
@@ -514,6 +524,7 @@ mod tests {
                 },
                 noop.clone(),
                 noop,
+                None,
                 None,
             ))
         }
