@@ -25,7 +25,7 @@ pub fn dir() -> Option<PathBuf> {
 }
 
 /// What Settings › Phones says when the item isn't one Loomfox made for itself.
-pub const TAMPERED: &str = "Phone pairing is turned off because its Keychain item was changed by another app. Remove all phones to reset.";
+pub const TAMPERED: &str = "Phone pairing is turned off because Loomfox can't read its paired phones in the Keychain. Remove all phones to reset.";
 
 /// What a [`Vault`] holds now.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
