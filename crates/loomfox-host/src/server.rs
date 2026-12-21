@@ -667,7 +667,7 @@ pub fn asks_trust(output: &[u8]) -> Option<&'static str> {
             text.push(c);
         }
     }
-    if text.contains("Yes,Itrustthisfolder") {
+    if text.to_lowercase().contains("yes,itrustthisfolder") {
         Some(TRUST_DETAIL)
     } else if text.contains("Trustthisfolder?") && text.contains("Trustandcontinue") {
         Some(CODEX_TRUST_DETAIL)
@@ -984,6 +984,7 @@ mod trust_tests {
         // Drawn with colours and cursor moves between the words, the way Claude Code draws it.
         let drawn = "\x1b[2J\x1b[1;1H Quick safety check\r\n \x1b[36m❯\x1b[39m No, exit\r\n   \x1b[1mYes,\x1b[1CI\x1b[1Ctrust\x1b[1Cthis\x1b[22m folder and its repository\r\n\x1b]0;claude\x07";
         assert_eq!(asks_trust(drawn.as_bytes()), Some(TRUST_DETAIL));
+        assert_eq!(asks_trust(b"  > no, exit\r\n    yes, i trust this folder\r\n"), Some(TRUST_DETAIL), "however it is capitalised");
         assert_eq!(asks_trust(b"I trust this folder, said nobody\r\n"), None);
         assert_eq!(asks_trust("\x1b[1mWelcome to Claude Code\x1b[22m".as_bytes()), None);
     }
