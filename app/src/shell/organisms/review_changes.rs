@@ -522,7 +522,10 @@ impl Shell {
     /// changes on for the selected worktree (its changes read first).
     #[cfg(feature = "screenshot")]
     pub(crate) fn show_right_tab(&mut self, tab: usize, file: Option<String>, full: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.right_tab = tab.min(3);
+        self.right_tab = tab.min(crate::shell::organisms::right_panel::MCP_TAB);
+        if self.right_tab == crate::shell::organisms::right_panel::MCP_TAB {
+            self.mcp_opened(cx);
+        }
         let Some(path) = self.selected.clone() else { return };
         if (full || file.is_some())
             && let Some((_, repo, base, _)) = self.work_parts(&path)

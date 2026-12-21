@@ -1299,6 +1299,52 @@ The login shell's PATH is read once in the background (`$SHELL -lc`, between mar
 output such as conda's `(base)` doesn't matter). Each agent's command is looked up on it. The
 lookup runs again when Agent settings opens or changes.
 
+### MCP servers (the right panel's plug tab, Settings › Connectors › Your agents)
+
+`loomfox_agents::mcp` reads every MCP server Claude Code and Codex have: `~/.claude.json`
+(`mcpServers`, and `projects[<folder>].mcpServers` for local scope), the folder's `.mcp.json`,
+plugin `.mcp.json` files from `~/.claude/plugins/installed_plugins.json`, and Codex's
+`~/.codex/config.toml` `[mcp_servers]` (both honour `CLAUDE_CONFIG_DIR` / `CODEX_HOME`). Statuses
+and claude.ai connectors come from `claude mcp list` (`name: target - ✓ Connected`, matched by
+its words: Connected, Needs authentication, Failed, Pending approval), run off the UI thread in
+the session's folder with a 45 s limit, its process group killed when over. The app reads it
+when the tab opens, when the selection moves, on Check again, and after each change; never per
+frame. Codex servers aren't health-checked (no status command); they show their source.
+
+The tab (`organisms/mcp_panel.rs`) lists the active tab's agent's servers (Claude Code, or Codex
+for a Codex tab; Claude Code in the folder when no agent tab is in front): problems first (Needs
+sign-in, Stopped at start), a server added from Loomfox in the last 30 minutes on top until it
+connects, then by name. Find a server filters as you type; All / Need you filter.
+
+Changes go only through the agents' own commands, run with the agent PATH, never a shell:
+- **Add server**: a URL, a command, or a whole pasted `claude mcp add …` line
+  (`mcp::parse_add`, quote-aware; `-t`, `-s`, `-e`, `-H` read). Name comes from the URL's host.
+  Use it in: All projects (`--scope user`) or Only <project> (`--scope local`, run in the
+  session's folder; Claude Code keys local scope by folder, so each worktree has its own).
+  Codex sessions add with `codex mcp add <name> (--url <url> | --env K=V -- <command>)`.
+  Edit removes and adds again.
+- **Sign in**: `claude mcp login <name>` in a pty of its own (Claude Code opens the browser).
+  The row spins; Open it again reopens the first https URL it printed; Cancel hangs it up.
+  It succeeded when it exits 0 or prints "Authenticated with". Loomfox never sees the password.
+- **See why** (Stopped at start): Loomfox starts the server's command itself for 4 s with its
+  env and shows what it printed and its exit code (a remote server: that it couldn't connect).
+  A missing `$VAR` is named. Try again, Edit, Remove.
+- **Restart to use X**: `mcp::Seen` (state dir `mcp.json`) keeps when each server was first seen,
+  added or signed in from Loomfox, and when a session was restarted. A server whose time is
+  after the session's start (its first record, or its restart) shows the notice; Later hides it
+  for that session. Restart and continue (`loomfox_host::recover::stop_for_restart`, then
+  `start_restarted` on the UI thread) marks the session host_lost, stops its agent and starts it
+  again in the same tab with its resume flag, as an interrupted session is recovered. A session
+  with no conversation to resume isn't restarted. While the agent is Working it asks first:
+  Restart when it's done (waits for it to stop working), Restart now, Cancel.
+
+Settings › Connectors has Bots (the company's connectors, unchanged) and Your agents: the same
+servers for the whole Mac in a table (Server, Set up in, Use in, Status), filters and search, Add
+server. Manage opens a row: Use it in (remove and add in the other scope), Add to Codex / Claude
+Code, Give to bots (what Bots' Add MCP server does), the open sessions that started before it with
+Restart and continue, and Sign out (`claude mcp logout`) / Remove. claude.ai and plugin servers
+can't be signed out or removed from here; the row says who keeps them.
+
 ### Agent settings and `agents.toml`
 
 The dialog lists every agent with its mark, command, "Found at /path" or "Not installed", and an
@@ -1532,6 +1578,12 @@ The screenshot run also understands these variables:
   `LOOMFOX_SCREENSHOT_SUBMENU=<agent id>` also opens that agent's submenu.
 - `LOOMFOX_SCREENSHOT_AGENTS=1` opens Agent settings.
 - `LOOMFOX_SCREENSHOT_SETUP=project:<n>` opens Settings › the company's nth project (0 first).
+- `LOOMFOX_SCREENSHOT_SETUP=connectors` opens Settings › Connectors; `connectors:agents` its
+  Your agents tab. `LOOMFOX_SCREENSHOT_RIGHT_TAB=4` opens the MCP servers tab. Their controls are
+  named `mcp-…` (panel: `mcp-add`, `mcp-search`, `mcp-signin-<row>`, `mcp-why-<row>`,
+  `mcp-restart`, `mcp-restart-now`, `mcp-later`…) and `conn-agents-…` (Settings). Point
+  `LOOMFOX_AGENT_PATH` at stub `claude` / `codex` scripts that answer `mcp list`, `mcp add`
+  and `mcp login`, with a scratch `HOME` holding the `.claude.json` to read.
 - `LOOMFOX_SCREENSHOT_SKILLS=<fox id>` opens that fox's Skills & memories sheet (`ss-…` names).
 - `LOOMFOX_SCREENSHOT_OPEN=<path>` opens a file as Files does.
 - `LOOMFOX_SCREENSHOT_PAGE=<page>` opens a Companies page: `inbox` (Needs you; `inbox:<row>` selects the nth row, 0 first, `inbox:history` opens History, and `LOOMFOX_SCREENSHOT_COMPOSE` types into the selected question's answer box), `approval:<n>` (approval n’s page), `workers`, `org`, `workflows`,
@@ -1666,6 +1718,13 @@ notice (`dx self-update` would break the match).
   version with the dark palette edited.
 
 ## Stubbed and known gaps
+
+- **MCP servers**: checked only against stub `claude` / `codex` scripts; the `claude mcp list`,
+  `add` and `login` formats are from `--help` and Claude Code 2.1, not a real run. Codex servers
+  have no status. Stopped at start shows the error from Loomfox starting the command itself, not
+  the agent's own log. A server Loomfox didn't see before a session started (added in another
+  terminal while Loomfox was closed) counts as seen when the tab first reads it, so no restart
+  notice for it. A server's name is its catalog name or its config key capitalised ("Elevenlabs").
 
 - **Land on main when approved:** only the task page's Approve lands, and it lands only the
   commit the page read; a page left open while the bot commits more refuses until it is read

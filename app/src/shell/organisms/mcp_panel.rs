@@ -1,0 +1,1474 @@
+//! Code mode's MCP servers tab: every server the selected session's agent (Claude Code, else
+//! Codex) can use, in one scrolling list, problems first; Find a server, All and Need you; Add
+//! server (a URL, a command or a whole `claude mcp add` line); Sign in (`claude mcp login` in a
+//! terminal of its own, the browser does the rest); why a server stopped at start; and Restart
+//! and continue for a session that started before a server was added or signed in to (the same
+//! conversation, resumed in place).
+//!
+//! The servers come from the agents' own settings and `claude mcp list`
+//! ([`loomfox_agents::mcp`]), read off the UI thread when the tab opens, when the selection
+//! moves, and after each change; changes go only through the agents' own commands. Settings ›
+//! Connectors › Your agents ([`crate::shell::pages::mcp_agents`]) shares this state.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use gpui::{AnyElement, Context, Div, Entity, FontWeight, Hsla, SharedString, Window, div, prelude::*, px, rgb};
+use loomfox_agents::SessionStatus;
+use loomfox_agents::mcp::{self, Agent, Scope, Seen, Server, Status, Stopped};
+
+use crate::shell::Shell;
+use crate::shell::atoms::glyphs::Glyph;
+use crate::shell::organisms::terminal_view::{Launch, TerminalView};
+use crate::shell::pages::onboarding::probed;
+use crate::tokens::brand;
+use crate::tokens::icons::{
+    CHEVRON_LEFT, CIRCLE_CHECK, CIRCLE_HELP, CIRCLE_X, EXTERNAL_LINK, PENCIL, PLUS, ROTATE_CCW, SEARCH, X, icon,
+};
+use crate::tokens::theme::Theme;
+use crate::ui::input::{InputEvent, TextInput};
+use crate::ui::scroll_area::ScrollArea;
+
+/// How long a server added from Loomfox stays at the top while it isn't connected.
+const FRESH_SECS: u64 = 30 * 60;
+/// How long the restarted toast stays.
+const TOAST_FOR: Duration = Duration::from_secs(8);
+/// How long a stopped server is given to start when Loomfox looks for why it stopped.
+const WHY_WAIT: Duration = Duration::from_secs(4);
+
+/// What was read for one folder (or, for Settings, the home folder).
+#[derive(Default)]
+pub(in crate::shell) struct Loaded {
+    pub servers: Vec<Server>,
+    pub error: Option<String>,
+    pub loading: bool,
+}
+
+/// A sign-in running in a terminal of its own.
+pub(in crate::shell) struct SignIn {
+    pub name: String,
+    pub cwd: PathBuf,
+    output: Arc<Mutex<String>>,
+    process: loomfox_term::PtyProcess,
+    /// Kept so the terminal stays open until it ends.
+    _pty: loomfox_term::HostPty,
+}
+
+impl SignIn {
+    fn said(&self) -> String {
+        self.output.lock().map(|text| text.clone()).unwrap_or_default()
+    }
+
+    pub fn url(&self) -> Option<String> {
+        mcp::auth_url(&strip_escapes(&self.said()))
+    }
+}
+
+/// Terminal escapes out of a program's output, for reading it.
+fn strip_escapes(text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            match chars.peek() {
+                Some('[') => {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if c.is_ascii_alphabetic() || c == '~' {
+                            break;
+                        }
+                    }
+                },
+                Some(']') => {
+                    for c in chars.by_ref() {
+                        if c == '\u{7}' || c == '\\' {
+                            break;
+                        }
+                    }
+                },
+                _ => {
+                    chars.next();
+                },
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The MCP servers tab and Settings › Connectors › Your agents.
+pub(in crate::shell) struct McpUi {
+    pub search: Entity<TextInput>,
+    pub need_only: bool,
+    pub loaded: HashMap<PathBuf, Loaded>,
+    pub seen: Seen,
+    /// Add server, while open; Edit opens it too, with the server it changes.
+    pub adding: bool,
+    pub editing: Option<Server>,
+    pub add_target: Entity<TextInput>,
+    pub add_name: Entity<TextInput>,
+    /// The name was typed by hand: the URL no longer fills it in.
+    pub name_typed: bool,
+    /// Use it in: only this project (local scope) rather than all.
+    pub only_project: bool,
+    /// A change running, by server name, and what the last one said.
+    pub changing: Option<String>,
+    pub error: Option<String>,
+    pub notice: Option<String>,
+    pub signin: Option<SignIn>,
+    /// The row opened (the panel's stopped server; Settings' Manage).
+    pub open: Option<String>,
+    /// Why each stopped server stopped, as starting it said (None: it starts now).
+    pub why: HashMap<String, Option<Stopped>>,
+    pub probing: HashSet<String>,
+    /// Restart notices put off with Later, by session file and server.
+    pub later: HashSet<(PathBuf, String)>,
+    /// Sessions to restart once their agent stops working, with the server that asked.
+    pub when_idle: HashMap<PathBuf, String>,
+    /// The session Restart and continue was pressed for while its agent was working: the busy
+    /// question shows for it.
+    pub asking: Option<PathBuf>,
+    pub restarting: HashSet<PathBuf>,
+    pub toast: Option<(String, Instant)>,
+    /// Settings › Connectors: Your agents rather than Bots, its search and filter (0 all,
+    /// 1 connected, 2 need you).
+    pub agents_tab: bool,
+    pub table_search: Entity<TextInput>,
+    pub table_filter: usize,
+}
+
+impl McpUi {
+    pub fn new(cx: &mut Context<Shell>) -> Self {
+        Self {
+            search: cx.new(|cx| TextInput::new(cx).bare().placeholder(t!("mcp.find").to_string())),
+            need_only: false,
+            loaded: HashMap::new(),
+            seen: Seen::load(),
+            adding: false,
+            editing: None,
+            add_target: cx.new(|cx| TextInput::new(cx).placeholder("https://")),
+            add_name: cx.new(TextInput::new),
+            name_typed: false,
+            only_project: false,
+            changing: None,
+            error: None,
+            notice: None,
+            signin: None,
+            open: None,
+            why: HashMap::new(),
+            probing: HashSet::new(),
+            later: HashSet::new(),
+            when_idle: HashMap::new(),
+            asking: None,
+            restarting: HashSet::new(),
+            toast: None,
+            agents_tab: false,
+            table_search: cx.new(|cx| TextInput::new(cx).bare().placeholder(t!("mcp.find").to_string())),
+            table_filter: 0,
+        }
+    }
+}
+
+/// The selected session as the tab sees it.
+#[derive(Clone)]
+pub(in crate::shell) struct McpSession {
+    pub view: Option<Entity<TerminalView>>,
+    pub agent: Agent,
+    pub cwd: PathBuf,
+    pub file: Option<PathBuf>,
+    pub working: bool,
+    /// The project's name and the folder Only <project> adds for.
+    pub project: Option<String>,
+    /// When it (re)started.
+    pub start: Option<u64>,
+}
+
+impl McpSession {
+    /// Settings with nothing selected: Claude Code, all folders.
+    pub fn home() -> Self {
+        McpSession { view: None, agent: Agent::Claude, cwd: home(), file: None, working: false, project: None, start: None }
+    }
+}
+
+/// The agent an agent id runs (a mode of Claude Code is Claude Code).
+fn agent_of(id: &str) -> Option<Agent> {
+    match loomfox_agents::catalog::variant_of(id).unwrap_or(id) {
+        "claude" => Some(Agent::Claude),
+        "codex" => Some(Agent::Codex),
+        _ => None,
+    }
+}
+
+/// The home folder Settings reads for.
+pub(in crate::shell) fn home() -> PathBuf {
+    loomfox_core::platform::home().map(PathBuf::from).unwrap_or_default()
+}
+
+/// A row's line under its name: where it comes from.
+pub(in crate::shell) fn source_line(server: &Server) -> String {
+    match &server.scope {
+        Scope::ClaudeAi => t!("mcp.from_claude_ai").into(),
+        Scope::Plugin(_) => t!("mcp.from_plugin").into(),
+        Scope::Project(_) => t!("mcp.from_project").into(),
+        Scope::User | Scope::Local(_) => t!("mcp.from_you").into(),
+    }
+}
+
+/// A small pill button: outline, or the board's orange.
+pub(in crate::shell) fn pill_button(id: impl Into<gpui::ElementId>, label: SharedString, orange: bool, glyph: Option<&'static [u8]>, theme: &Theme) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .h(px(30.0))
+        .px(px(12.0))
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .rounded_full()
+        .text_size(px(12.5))
+        .font_weight(FontWeight::SEMIBOLD)
+        .cursor_pointer()
+        .when(orange, |this| this.bg(brand::fox_orange()).text_color(rgb(0x1A1206)).hover(|this| this.opacity(0.9)))
+        .when(!orange, |this| this.border_1().border_color(theme.border).text_color(theme.foreground).hover(|this| this.bg(brand::panel_raised())))
+        .when_some(glyph, |this, glyph| this.child(icon(glyph).size(px(13.0)).text_color(if orange { rgb(0x1A1206).into() } else { theme.foreground })))
+        .child(label)
+}
+
+/// A two-way choice, as the board's Use it in.
+pub(in crate::shell) fn segmented(id: &'static str, options: [SharedString; 2], selected: usize, theme: &Theme, on: impl Fn(&usize, &mut Window, &mut gpui::App) + 'static) -> Div {
+    let on = std::rc::Rc::new(on);
+    div().flex().p(px(3.0)).rounded(px(9.0)).border_1().border_color(theme.border).bg(rgb(0x121214)).children(options.into_iter().enumerate().map(|(ix, label)| {
+        let on = on.clone();
+        probed(
+            format!("{id}-{ix}"),
+            div()
+                .id((id, ix))
+                .flex_1()
+                .h(px(30.0))
+                .px(px(14.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(7.0))
+                .text_size(px(12.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .cursor_pointer()
+                .when(ix == selected, |this| this.bg(brand::panel_raised()).text_color(theme.foreground))
+                .when(ix != selected, |this| this.text_color(theme.muted_foreground))
+                .child(label)
+                .on_click(move |_, window, cx| on(&ix, window, cx)),
+        )
+    }))
+}
+
+impl Shell {
+    /// Subscriptions for the tab's inputs: Find narrows as you type, the URL fills the name in,
+    /// Enter adds.
+    pub(in crate::shell) fn mcp_subscriptions(&mut self, cx: &mut Context<Self>) -> Vec<gpui::Subscription> {
+        vec![
+            cx.subscribe(&self.mcp.search, |_, _, _: &InputEvent, cx| cx.notify()),
+            cx.subscribe(&self.mcp.table_search, |_, _, _: &InputEvent, cx| cx.notify()),
+            cx.subscribe(&self.mcp.add_target, |this, _, event: &InputEvent, cx| match event {
+                InputEvent::Change(text) => {
+                    if !this.mcp.name_typed && this.mcp.editing.is_none() {
+                        let name = mcp::parse_add(text).map(|spec| spec.name).unwrap_or_default();
+                        this.mcp.add_name.update(cx, |input, cx| input.prefill(name, cx));
+                    }
+                    this.mcp.error = None;
+                    cx.notify();
+                },
+                InputEvent::Submit(_) => this.mcp_add(cx),
+            }),
+            cx.subscribe(&self.mcp.add_name, |this, input, event: &InputEvent, cx| match event {
+                InputEvent::Change(text) => {
+                    // A change made by the URL filling it in isn't one you typed.
+                    let filled = mcp::parse_add(&this.mcp.add_target.read(cx).text()).map(|spec| spec.name).unwrap_or_default();
+                    if text.as_ref() != filled && input.read(cx).text().as_ref() == text.as_ref() {
+                        this.mcp.name_typed = true;
+                    }
+                },
+                InputEvent::Submit(_) => this.mcp_add(cx),
+            }),
+        ]
+    }
+
+    /// The selected session: the active tab's agent (Claude Code or Codex), its folder, and
+    /// whether it is working. With no agent tab in front, Claude Code in the selected folder.
+    pub(in crate::shell) fn mcp_session(&self, cx: &gpui::App) -> Option<McpSession> {
+        let row = self.selected_row()?;
+        let cwd = row.path.clone();
+        let project = self.project_of(row).map(|project| project.name.clone());
+        let view = self.active_tab().and_then(|tab| tab.terminal()).cloned();
+        let agent = view.as_ref().and_then(|view| {
+            let view = view.read(cx);
+            match view.launch() {
+                Launch::Agent(spec) => agent_of(&spec.id),
+                Launch::Shell => view.front_agent().and_then(|spec| agent_of(&spec.id)),
+            }
+        });
+        let Some(agent) = agent else {
+            return Some(McpSession { view: None, agent: Agent::Claude, cwd, file: None, working: false, project, start: None });
+        };
+        let view = view?;
+        let read = view.read(cx);
+        let file = read.session_path().map(Path::to_path_buf);
+        let started = file.as_deref().and_then(mcp::session_started).unwrap_or_else(|| read.opened());
+        let start = Some(file.as_deref().map_or(started, |file| self.mcp.seen.session_start(file, started)));
+        let working = read.status() == SessionStatus::Working;
+        Some(McpSession { view: Some(view.clone()), agent, cwd, file, working, project, start })
+    }
+
+    /// Reads the servers for `cwd` (None: Settings, all folders) unless they are being read or
+    /// were read already; `again` reads them anyway.
+    pub(in crate::shell) fn mcp_load(&mut self, cwd: Option<PathBuf>, again: bool, cx: &mut Context<Self>) {
+        let key = cwd.clone().unwrap_or_else(home);
+        let entry = self.mcp.loaded.entry(key.clone()).or_default();
+        if entry.loading || (!again && (!entry.servers.is_empty() || entry.error.is_some())) {
+            return;
+        }
+        entry.loading = true;
+        cx.notify();
+        let job = cx.background_spawn(async move { mcp::load(&home(), cwd.as_deref()) });
+        cx.spawn(async move |this, cx| {
+            let (servers, error) = job.await;
+            let _ = this.update(cx, |this, cx| {
+                let names: Vec<String> = servers.iter().map(|server| server.name.clone()).collect();
+                if this.mcp.seen.note(&names, loomfox_core::time::now_secs())
+                    && let Err(error) = this.mcp.seen.save()
+                {
+                    eprintln!("loomfox: could not keep what MCP servers were seen: {error}");
+                }
+                this.mcp.loaded.insert(key, Loaded { servers, error, loading: false });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Everything read again: after a change, every folder's list may differ.
+    fn mcp_reload_all(&mut self, cx: &mut Context<Self>) {
+        let keys: Vec<PathBuf> = self.mcp.loaded.keys().cloned().collect();
+        let home = home();
+        for key in keys {
+            let cwd = (key != home).then_some(key);
+            self.mcp_load(cwd, true, cx);
+        }
+    }
+
+    /// Opens the tab: reads the servers for the selected folder.
+    pub(in crate::shell) fn mcp_opened(&mut self, cx: &mut Context<Self>) {
+        if let Some(row) = self.selected_row() {
+            let cwd = row.path.clone();
+            self.mcp_load(Some(cwd), false, cx);
+        }
+    }
+
+    /// The servers for the session's folder, for its agent, in the list's order.
+    fn mcp_servers(&self, session: &McpSession) -> (Vec<Server>, bool, Option<String>) {
+        let Some(loaded) = self.mcp.loaded.get(&session.cwd) else { return (Vec::new(), true, None) };
+        let now = loomfox_core::time::now_secs();
+        let mut servers: Vec<Server> = loaded.servers.iter().filter(|server| server.agents.contains(&session.agent)).cloned().collect();
+        let seen = &self.mcp.seen;
+        let start = session.start;
+        mcp::sort(&mut servers, &|server: &Server| seen.just_added(server, now, FRESH_SECS) || start.is_some_and(|start| seen.after_start(server, start)));
+        (servers, loaded.loading, loaded.error.clone())
+    }
+
+    /// Servers the session can use only after a restart, unless put off.
+    fn mcp_restart_for(&self, session: &McpSession, servers: &[Server]) -> Vec<String> {
+        let (Some(file), Some(start)) = (&session.file, session.start) else { return Vec::new() };
+        servers
+            .iter()
+            .filter(|server| self.mcp.seen.after_start(server, start))
+            .filter(|server| !self.mcp.later.contains(&(file.clone(), server.name.clone())))
+            .map(Server::display)
+            .collect()
+    }
+
+    pub(in crate::shell) fn mcp_tab(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let Some(session) = self.mcp_session(cx) else {
+            return div().p_4().text_size(px(12.5)).text_color(theme.muted_foreground).child(t!("mcp.no_agent").to_string()).into_any_element();
+        };
+        let body = if self.mcp.adding { self.mcp_add_form(&session, theme, cx) } else { self.mcp_list(&session, theme, cx) };
+        div().size_full().relative().flex().flex_col().child(body).children(self.mcp_toast(theme)).into_any_element()
+    }
+
+    fn mcp_list(&self, session: &McpSession, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let (servers, loading, error) = self.mcp_servers(session);
+        let restart = self.mcp_restart_for(session, &servers);
+        let query = self.mcp.search.read(cx).text().to_string();
+        let now = loomfox_core::time::now_secs();
+        let start = session.start;
+        let fresh = |server: &Server| self.mcp.seen.just_added(server, now, FRESH_SECS);
+        let after = |server: &Server| start.is_some_and(|start| self.mcp.seen.after_start(server, start));
+        let need = servers.iter().filter(|server| server.status.needs_you() || after(server)).count();
+        let shown: Vec<&Server> = servers
+            .iter()
+            .filter(|server| mcp::matches(server, &query))
+            .filter(|server| !self.mcp.need_only || server.status.needs_you() || after(server) || fresh(server))
+            .collect();
+        let agent_icon = crate::shell::atoms::logos::agent_glyph(session.agent.id(), session.agent.name(), 13.0);
+        let subline = if session.view.is_some() { t!("mcp.subline", agent = session.agent.name()) } else { t!("mcp.subline_here", agent = session.agent.name()) };
+        let head = div()
+            .flex_none()
+            .px_4()
+            .pt(px(14.0))
+            .pb(px(10.0))
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .child(div().flex_1().text_size(px(15.0)).font_weight(FontWeight::BOLD).text_color(brand::done()).child(t!("mcp.title").to_string()))
+                    .child(probed(
+                        "mcp-add",
+                        pill_button("mcp-add", t!("mcp.add_server").into(), false, Some(PLUS), theme).on_click(cx.listener(|this, _, window, cx| this.mcp_open_add(None, window, cx))),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .text_size(px(12.5))
+                    .text_color(theme.muted_foreground)
+                    .child(agent_icon)
+                    .child(subline.to_string()),
+            );
+        let notice = self.mcp_restart_notice(session, &restart, theme, cx);
+        let search_text = query.clone();
+        let search = div()
+            .flex_none()
+            .mx_4()
+            .h(px(36.0))
+            .px(px(12.0))
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .rounded(px(9.0))
+            .border_1()
+            .border_color(if search_text.is_empty() { theme.border } else { brand::fox_orange() })
+            .bg(rgb(0x121214))
+            .child(icon(SEARCH).size(px(14.0)).text_color(theme.muted_foreground))
+            .child(div().flex_1().min_w_0().child(probed("mcp-search", self.mcp.search.clone())))
+            .when(!search_text.is_empty(), |this| {
+                this.child(probed(
+                    "mcp-search-clear",
+                    div()
+                        .id("mcp-search-clear")
+                        .cursor_pointer()
+                        .child(icon(X).size(px(13.0)).text_color(theme.muted_foreground))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.mcp.search.update(cx, |input, cx| input.prefill("", cx));
+                            cx.notify();
+                        })),
+                ))
+            });
+        let filter = |id: &'static str, label: String, on: bool, glyph: Option<(&'static [u8], Hsla)>, need: bool, cx: &mut Context<Self>| {
+            probed(
+                id,
+                div()
+                    .id(id)
+                    .h(px(28.0))
+                    .px(px(11.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(theme.border)
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_features(crate::tokens::fonts::numeric())
+                    .cursor_pointer()
+                    .when(on, |this| this.bg(brand::panel_raised()).text_color(theme.foreground))
+                    .when(!on, |this| this.text_color(theme.muted_foreground))
+                    .when_some(glyph, |this, (glyph, color)| this.child(icon(glyph).size(px(13.0)).text_color(color)))
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.mcp.need_only = need;
+                        cx.notify();
+                    })),
+            )
+        };
+        let filters = div()
+            .flex_none()
+            .px_4()
+            .pt(px(10.0))
+            .pb(px(10.0))
+            .flex()
+            .gap(px(6.0))
+            .child(filter("mcp-filter-all", t!("mcp.all", count = servers.len()).into(), !self.mcp.need_only, None, false, cx))
+            .child(filter("mcp-filter-need", t!("mcp.need_you", count = need).into(), self.mcp.need_only, Some((CIRCLE_HELP, brand::fox_orange())), true, cx));
+        let mut rows: Vec<AnyElement> = shown.iter().enumerate().map(|(ix, server)| self.mcp_row(ix, server, session, fresh(server), after(server), theme, cx)).collect();
+        let quiet = |text: String| div().px_4().py_3().text_size(px(12.5)).line_height(px(18.0)).text_color(theme.muted_foreground).child(text).into_any_element();
+        if !query.trim().is_empty() {
+            rows.push(quiet(if shown.is_empty() { t!("mcp.none_found").into() } else { t!("mcp.shown_of", shown = shown.len(), total = servers.len()).into() }));
+        } else if servers.is_empty() && loading {
+            rows.push(
+                div()
+                    .px_4()
+                    .py_3()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(crate::shell::glyph_mark(Glyph::Working, 12.0, "mcp-loading", theme, cx))
+                    .child(div().text_size(px(12.5)).text_color(theme.muted_foreground).child(t!("mcp.loading").to_string()))
+                    .into_any_element(),
+            );
+        } else if servers.is_empty() && error.is_none() {
+            rows.push(quiet(t!("mcp.none").into()));
+        }
+        if let Some(error) = error {
+            rows.push(div().px_4().py_2().text_size(px(12.0)).text_color(brand::apricot()).child(t!("mcp.list_error", error = error).to_string()).into_any_element());
+        }
+        if let Some(error) = &self.mcp.error {
+            rows.push(div().px_4().py_2().text_size(px(12.0)).text_color(brand::apricot()).child(error.clone()).into_any_element());
+        }
+        if let Some(notice) = &self.mcp.notice {
+            rows.push(quiet(notice.clone()));
+        }
+        if query.trim().is_empty() && (!loading || !servers.is_empty()) {
+            let cwd = session.cwd.clone();
+            rows.push(
+                div()
+                    .px_4()
+                    .py_3()
+                    .child(probed(
+                        "mcp-refresh",
+                        div()
+                            .id("mcp-refresh")
+                            .text_size(px(12.0))
+                            .text_color(if loading { theme.muted_foreground } else { brand::apricot() })
+                            .when(!loading, |this| {
+                                this.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| this.mcp_load(Some(cwd.clone()), true, cx)))
+                            })
+                            .child(if loading { t!("mcp.loading").to_string() } else { t!("mcp.refresh").to_string() }),
+                    ))
+                    .into_any_element(),
+            );
+        }
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(head)
+            .children(notice)
+            .child(search)
+            .child(filters)
+            .child(div().flex_none().h(px(1.0)).bg(theme.border))
+            .child(ScrollArea::new("mcp-scroll").flex_1().min_h_0().child(div().flex().flex_col().children(rows)))
+            .into_any_element()
+    }
+
+    /// One server's row: its mark, name, line and action; a sign-in or a stopped server opens
+    /// beneath it.
+    #[allow(clippy::too_many_arguments)]
+    fn mcp_row(&self, ix: usize, server: &Server, session: &McpSession, fresh: bool, after: bool, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let name = server.display();
+        let signing = self.mcp.signin.as_ref().filter(|signin| signin.name == server.name);
+        let open = self.mcp.open.as_deref() == Some(server.name.as_str()) && server.status == Status::Failed;
+        let orange = brand::fox_orange();
+        let red = theme.destructive;
+        let (line, color) = if signing.is_some() {
+            (t!("mcp.waiting_browser").to_string(), theme.muted_foreground)
+        } else if after {
+            (t!("mcp.ready_after_restart").to_string(), orange)
+        } else if fresh && server.status == Status::NeedsAuth {
+            (format!("{} · {}", t!("mcp.added_now"), t!("mcp.needs_signin")), orange)
+        } else {
+            match server.status {
+                Status::NeedsAuth => (t!("mcp.needs_signin").to_string(), orange),
+                Status::Failed => (t!("mcp.stopped").to_string(), red),
+                Status::Pending => (t!("mcp.pending").to_string(), theme.muted_foreground),
+                Status::NotChecked => (format!("{} · {}", source_line(server), t!("mcp.not_checked")), theme.muted_foreground),
+                Status::Connected | Status::Unknown => (source_line(server), theme.muted_foreground),
+            }
+        };
+        let key = server.name.clone();
+        let action: AnyElement = if signing.is_some() {
+            crate::shell::glyph_mark(Glyph::Working, 14.0, format!("mcp-signing-{ix}"), theme, cx).into_any_element()
+        } else if after {
+            icon(CIRCLE_HELP).size(px(15.0)).text_color(orange).into_any_element()
+        } else if open {
+            icon(CIRCLE_X).size(px(15.0)).text_color(red).into_any_element()
+        } else {
+            match server.status {
+                Status::NeedsAuth => {
+                    let cwd = session.cwd.clone();
+                    probed(
+                        format!("mcp-signin-{ix}"),
+                        pill_button(("mcp-signin", ix), t!("mcp.sign_in").into(), fresh, None, theme)
+                            .on_click(cx.listener(move |this, _, _, cx| this.mcp_sign_in(key.clone(), cwd.clone(), cx))),
+                    )
+                },
+                Status::Failed => {
+                    let cwd = session.cwd.clone();
+                    let server = server.clone();
+                    probed(
+                        format!("mcp-why-{ix}"),
+                        pill_button(("mcp-why", ix), t!("mcp.see_why").into(), false, None, theme).on_click(cx.listener(move |this, _, _, cx| {
+                            this.mcp.open = Some(server.name.clone());
+                            this.mcp_why(&server, &cwd, cx);
+                        })),
+                    )
+                },
+                Status::Connected => icon(CIRCLE_CHECK).size(px(15.0)).text_color(theme.muted_foreground).into_any_element(),
+                _ => div().into_any_element(),
+            }
+        };
+        let logo = crate::shell::atoms::logos::connector_logo(&server.connector(), 26.0);
+        let top = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .child(logo)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(div().truncate().text_size(px(13.5)).font_weight(FontWeight::BOLD).text_color(theme.foreground).child(name.clone()))
+                    .child(div().truncate().text_size(px(12.0)).text_color(color).child(line)),
+            )
+            .child(action);
+        let mut row = div().flex().flex_col().gap(px(10.0)).px_4().py(px(10.0)).border_b_1().border_color(theme.border).child(probed(format!("mcp-row-{ix}"), top));
+        if let Some(signin) = signing {
+            let url = signin.url();
+            row = row.child(
+                div()
+                    .pl(px(36.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(div().text_size(px(13.0)).line_height(px(19.0)).text_color(theme.foreground).child(t!("mcp.signin_help", name = name).to_string()))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.0))
+                            .when_some(url, |this, url| {
+                                this.child(probed(
+                                    "mcp-open-again",
+                                    pill_button("mcp-open-again", t!("mcp.open_again").into(), false, Some(EXTERNAL_LINK), theme).on_click(move |_, _, cx| cx.open_url(&url)),
+                                ))
+                            })
+                            .child(probed(
+                                "mcp-signin-cancel",
+                                pill_button("mcp-signin-cancel", t!("mcp.cancel").into(), false, None, theme).on_click(cx.listener(|this, _, _, cx| this.mcp_cancel_sign_in(cx))),
+                            )),
+                    ),
+            );
+        } else if open {
+            row = row.child(self.mcp_why_box(server, session, theme, cx));
+        }
+        row.into_any_element()
+    }
+
+    /// Why a server stopped at start: the explanation, the error it gave and its exit code,
+    /// then Try again, Edit and Remove.
+    fn mcp_why_box(&self, server: &Server, session: &McpSession, theme: &Theme, cx: &mut Context<Self>) -> Div {
+        let probing = self.mcp.probing.contains(&server.name);
+        let why = self.mcp.why.get(&server.name);
+        let mut text = t!("mcp.stopped_why", agent = session.agent.name()).to_string();
+        if let Some(var) = why.and_then(|why| why.as_ref()).and_then(|why| mcp::missing_variable(&why.error)) {
+            text = format!("{text} {}", t!("mcp.stopped_var", var = var));
+        }
+        let error_box = match why {
+            _ if probing => Some(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(crate::shell::glyph_mark(Glyph::Working, 12.0, "mcp-probing", theme, cx))
+                    .child(div().text_size(px(12.5)).text_color(theme.muted_foreground).child(t!("mcp.checking_why").to_string())),
+            ),
+            Some(Some(stopped)) => {
+                let time = loomfox_core::time::local(stopped.at).hm;
+                let foot = match stopped.code {
+                    Some(code) => t!("mcp.exit_at", code = code, time = time),
+                    None => t!("mcp.at", time = time),
+                };
+                Some(
+                    div()
+                        .p(px(12.0))
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(rgb(0x121214))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(div().text_size(px(12.5)).line_height(px(18.0)).text_color(theme.destructive).child(stopped.error.clone()))
+                        .child(div().font_features(crate::tokens::fonts::numeric()).text_size(px(12.0)).text_color(theme.muted_foreground).child(foot.to_string())),
+                )
+            },
+            Some(None) => Some(div().text_size(px(12.5)).text_color(theme.muted_foreground).child(t!("mcp.started_fine").to_string())),
+            None => None,
+        };
+        let (again, edit, remove) = (server.clone(), server.clone(), server.clone());
+        let cwd = session.cwd.clone();
+        div()
+            .pl(px(36.0))
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(div().text_size(px(13.0)).line_height(px(19.0)).text_color(theme.foreground).child(text))
+            .children(error_box)
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(8.0))
+                    .child(probed(
+                        "mcp-try-again",
+                        pill_button("mcp-try-again", t!("mcp.try_again").into(), false, Some(ROTATE_CCW), theme).on_click(cx.listener(move |this, _, _, cx| {
+                            this.mcp_why(&again, &cwd, cx);
+                            let cwd = cwd.clone();
+                            this.mcp_load(Some(cwd), true, cx);
+                        })),
+                    ))
+                    .when(server.scope.editable(), |this| {
+                        this.child(probed(
+                            "mcp-edit",
+                            pill_button("mcp-edit", t!("mcp.edit").into(), false, Some(PENCIL), theme)
+                                .on_click(cx.listener(move |this, _, window, cx| this.mcp_open_add(Some(edit.clone()), window, cx))),
+                        ))
+                        .child(probed(
+                            "mcp-remove",
+                            pill_button("mcp-remove", t!("mcp.remove").into(), false, None, theme).on_click(cx.listener(move |this, _, _, cx| this.mcp_remove(remove.clone(), cx))),
+                        ))
+                    }),
+            )
+    }
+
+    /// Restart to use X, or (while the agent works) Claude Code is still working.
+    fn mcp_restart_notice(&self, session: &McpSession, restart: &[String], theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let file = session.file.clone()?;
+        let view = session.view.clone()?;
+        let name = restart.first()?.clone();
+        let restarting = self.mcp.restarting.contains(&file);
+        let queued = self.mcp.when_idle.contains_key(&file);
+        let busy = session.working && self.mcp.asking.as_ref() == Some(&file);
+        let card = div()
+            .flex_none()
+            .mx_4()
+            .mb(px(10.0))
+            .p(px(14.0))
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(brand::fox_orange().opacity(0.35))
+            .bg(brand::fox_orange().opacity(0.07))
+            .flex()
+            .flex_col()
+            .gap(px(6.0));
+        let title = |text: String| div().text_size(px(13.0)).font_weight(FontWeight::BOLD).text_color(brand::apricot()).child(text);
+        let body = |text: String| div().text_size(px(12.5)).line_height(px(19.0)).text_color(theme.foreground).child(text);
+        let element = if busy && !queued {
+            let (now_view, now_name) = (view.clone(), name.clone());
+            let (wait_file, wait_name) = (file.clone(), name.clone());
+            card.child(title(t!("mcp.busy_title", agent = session.agent.name()).into()))
+                .child(body(t!("mcp.busy_body").into()))
+                .child(
+                    div()
+                        .pt(px(6.0))
+                        .flex()
+                        .flex_col()
+                        .items_start()
+                        .gap(px(8.0))
+                        .child(probed(
+                            "mcp-restart-when-done",
+                            pill_button("mcp-restart-when-done", t!("mcp.restart_when_done").into(), true, Some(ROTATE_CCW), theme).on_click(cx.listener(move |this, _, _, cx| {
+                                this.mcp_restart_when_idle(wait_file.clone(), view.clone(), wait_name.clone(), cx);
+                            })),
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(8.0))
+                                .child(probed(
+                                    "mcp-restart-now",
+                                    pill_button("mcp-restart-now", t!("mcp.restart_now").into(), false, None, theme).on_click(cx.listener(move |this, _, _, cx| {
+                                        this.mcp.asking = None;
+                                        this.mcp_restart(now_view.clone(), now_name.clone(), cx);
+                                    })),
+                                ))
+                                .child(probed(
+                                    "mcp-restart-cancel",
+                                    pill_button("mcp-restart-cancel", t!("mcp.cancel").into(), false, None, theme).on_click(cx.listener(move |this, _, _, cx| {
+                                        // Cancel only closes the question; the notice stays.
+                                        this.mcp.asking = None;
+                                        cx.notify();
+                                    })),
+                                )),
+                        ),
+                )
+        } else {
+            let (go_view, go_name, go_file, working) = (view.clone(), name.clone(), file.clone(), session.working);
+            let later = (file.clone(), restart.to_vec());
+            let label: SharedString = if restarting {
+                t!("mcp.restarting").into()
+            } else if queued {
+                t!("mcp.restart_queued").into()
+            } else {
+                t!("mcp.restart_continue").into()
+            };
+            card.child(title(t!("mcp.restart_title", name = name).into())).child(body(t!("mcp.restart_body").into())).child(
+                div()
+                    .pt(px(6.0))
+                    .flex()
+                    .gap(px(8.0))
+                    .child(probed(
+                        "mcp-restart",
+                        pill_button("mcp-restart", label, true, Some(ROTATE_CCW), theme).when(!restarting && !queued, |this| {
+                            this.on_click(cx.listener(move |this, _, _, cx| {
+                                if working {
+                                    this.mcp.asking = Some(go_file.clone());
+                                    cx.notify();
+                                } else {
+                                    this.mcp_restart(go_view.clone(), go_name.clone(), cx);
+                                }
+                            }))
+                        }),
+                    ))
+                    .when(!restarting, |this| {
+                        this.child(probed(
+                            "mcp-later",
+                            pill_button("mcp-later", t!("mcp.later").into(), false, None, theme)
+                                .on_click(cx.listener(move |this, _, _, cx| this.mcp_later(&later.0, &later.1, cx))),
+                        ))
+                    }),
+            )
+        };
+        Some(element.into_any_element())
+    }
+
+    /// Later (or Cancel): the notice for these servers, by their shown names, put off for this
+    /// session; a restart waiting for it to finish is dropped too.
+    fn mcp_later(&mut self, file: &Path, names: &[String], cx: &mut Context<Self>) {
+        let servers: Vec<String> = self
+            .mcp
+            .loaded
+            .values()
+            .flat_map(|loaded| loaded.servers.iter())
+            .filter(|server| names.contains(&server.display()))
+            .map(|server| server.name.clone())
+            .collect();
+        for server in servers {
+            self.mcp.later.insert((file.to_path_buf(), server));
+        }
+        self.mcp.when_idle.remove(file);
+        cx.notify();
+    }
+
+    fn mcp_toast(&self, theme: &Theme) -> Option<AnyElement> {
+        let (name, at) = self.mcp.toast.as_ref()?;
+        if at.elapsed() > TOAST_FOR {
+            return None;
+        }
+        Some(
+            probed(
+                "mcp-toast",
+                div()
+                    .w_full()
+                    .p(px(14.0))
+                    .rounded(px(12.0))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(brand::panel_raised())
+                    .shadow_lg()
+                    .flex()
+                    .gap(px(10.0))
+                    .child(icon(CIRCLE_CHECK).size(px(16.0)).text_color(brand::success()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(div().text_size(px(13.0)).font_weight(FontWeight::BOLD).text_color(theme.foreground).child(t!("mcp.toast_title").to_string()))
+                            .child(div().text_size(px(12.5)).line_height(px(18.0)).text_color(theme.foreground).child(t!("mcp.toast_body", name = name).to_string())),
+                    ),
+            )
+            .into_any_element(),
+        )
+        .map(|toast| div().absolute().bottom(px(14.0)).left(px(14.0)).right(px(14.0)).child(toast).into_any_element())
+    }
+
+    // Add server.
+
+    fn mcp_add_form(&self, session: &McpSession, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let editing = self.mcp.editing.is_some();
+        let title = if editing { t!("mcp.edit_server") } else { t!("mcp.add_server") };
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex_none()
+                    .px_4()
+                    .pt(px(14.0))
+                    .pb(px(8.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(probed(
+                        "mcp-add-back",
+                        div()
+                            .id("mcp-add-back")
+                            .cursor_pointer()
+                            .child(icon(CHEVRON_LEFT).size(px(16.0)).text_color(theme.muted_foreground))
+                            .on_click(cx.listener(|this, _, _, cx| this.mcp_close_add(cx))),
+                    ))
+                    .child(div().text_size(px(15.0)).font_weight(FontWeight::BOLD).text_color(brand::done()).child(title.to_string())),
+            )
+            .child(ScrollArea::new("mcp-add-scroll").flex_1().min_h_0().child(self.mcp_add_fields(session, theme, cx).px_4().pb_4()))
+            .into_any_element()
+    }
+
+    /// Add server's fields and buttons: the panel's form and Settings' card.
+    pub(in crate::shell) fn mcp_add_fields(&self, session: &McpSession, theme: &Theme, cx: &mut Context<Self>) -> Div {
+        let label = |text: String| div().text_size(px(12.5)).font_weight(FontWeight::BOLD).text_color(theme.foreground).child(text);
+        let help = |text: String| div().text_size(px(12.0)).line_height(px(18.0)).text_color(theme.muted_foreground).child(text);
+        let busy = self.mcp.changing.is_some();
+        let editing = self.mcp.editing.is_some();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(label(t!("mcp.url_or_command").into()))
+            .child(probed("mcp-add-target", self.mcp.add_target.clone()))
+            .child(help(t!("mcp.url_help").into()))
+            .child(div().h(px(10.0)))
+            .child(label(t!("mcp.name").into()))
+            .child(probed("mcp-add-name", self.mcp.add_name.clone()))
+            .child(help(t!("mcp.name_help").into()))
+            .child(div().h(px(10.0)))
+            .when_some(session.project.clone(), |this, project| {
+                this.child(label(t!("mcp.use_in").into()))
+                    .child(segmented(
+                        "mcp-use-in",
+                        [t!("mcp.all_projects").into(), t!("mcp.only", project = project).into()],
+                        usize::from(self.mcp.only_project),
+                        theme,
+                        cx.listener(|this: &mut Shell, ix: &usize, _, cx| {
+                            this.mcp.only_project = *ix == 1;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(div().h(px(10.0)))
+            })
+            .child(help(t!("mcp.saved_help", agent = session.agent.name()).into()))
+            .children(self.mcp.error.clone().map(|error| div().pt_1().text_size(px(12.0)).text_color(brand::apricot()).child(error)))
+            .child(
+                div()
+                    .pt(px(12.0))
+                    .flex()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .child(probed(
+                        "mcp-add-cancel",
+                        pill_button("mcp-add-cancel", t!("mcp.cancel").into(), false, None, theme).h(px(36.0)).px(px(16.0)).on_click(cx.listener(|this, _, _, cx| this.mcp_close_add(cx))),
+                    ))
+                    .child(probed(
+                        "mcp-add-save",
+                        pill_button("mcp-add-save", if busy { t!("mcp.adding").into() } else if editing { t!("mcp.save").into() } else { t!("mcp.add").into() }, true, None, theme)
+                            .h(px(36.0))
+                            .px(px(16.0))
+                            .when(busy, |this| this.opacity(0.6))
+                            .when(!busy, |this| this.on_click(cx.listener(|this, _, _, cx| this.mcp_add(cx)))),
+                    )),
+            )
+    }
+
+    /// Opens Add server, or Edit for `server` (its address and name filled in).
+    pub(in crate::shell) fn mcp_open_add(&mut self, server: Option<Server>, window: &mut Window, cx: &mut Context<Self>) {
+        let (target, name, only) = match &server {
+            Some(server) => (server.transport.target(), server.name.clone(), matches!(server.scope, Scope::Local(_))),
+            None => (String::new(), String::new(), false),
+        };
+        self.mcp.adding = true;
+        self.mcp.editing = server;
+        self.mcp.name_typed = false;
+        self.mcp.only_project = only;
+        self.mcp.error = None;
+        self.mcp.notice = None;
+        self.mcp.add_target.update(cx, |input, cx| input.set_text(target, window, cx));
+        self.mcp.add_name.update(cx, |input, cx| input.set_text(name, window, cx));
+        window.focus(&gpui::Focusable::focus_handle(self.mcp.add_target.read(cx), cx), cx);
+        cx.notify();
+    }
+
+    fn mcp_close_add(&mut self, cx: &mut Context<Self>) {
+        self.mcp.adding = false;
+        self.mcp.editing = None;
+        self.mcp.error = None;
+        cx.notify();
+    }
+
+    /// Add (or Save): `claude mcp add` (`codex mcp add` for a Codex session), for every project
+    /// or only the session's folder; an edit removes the old one first.
+    pub(in crate::shell) fn mcp_add(&mut self, cx: &mut Context<Self>) {
+        if self.mcp.changing.is_some() {
+            return;
+        }
+        let session = self.mcp_session(cx).unwrap_or_else(McpSession::home);
+        let target = self.mcp.add_target.read(cx).text().to_string();
+        let name = self.mcp.add_name.read(cx).text().trim().to_string();
+        let mut spec = match mcp::parse_add(&target) {
+            Ok(spec) => spec,
+            Err(error) => {
+                self.mcp.error = Some(error);
+                cx.notify();
+                return;
+            },
+        };
+        if !name.is_empty() {
+            spec.name = name;
+        }
+        if spec.name.is_empty() {
+            self.mcp.error = Some(t!("mcp.err_name").into());
+            cx.notify();
+            return;
+        }
+        let scope = if self.mcp.only_project { "local".to_string() } else { spec.scope.clone().filter(|scope| scope == "user" || scope == "local").unwrap_or_else(|| "user".into()) };
+        let old = self.mcp.editing.clone();
+        let agent = old.as_ref().and_then(|old| old.agents.first().copied()).unwrap_or(session.agent);
+        let cwd = session.cwd.clone();
+        let server = Server { name: spec.name.clone(), scope: Scope::User, transport: spec.transport.clone(), agents: vec![agent], status: Status::Unknown };
+        let args = match agent {
+            Agent::Claude => mcp::claude_add_args(&spec, &scope),
+            Agent::Codex => mcp::codex_add_args(&server),
+        };
+        let shown = server.display();
+        self.mcp.changing = Some(spec.name.clone());
+        self.mcp.error = None;
+        cx.notify();
+        let added = spec.name.clone();
+        let job = cx.background_spawn(async move {
+            if let Some(old) = &old {
+                let remove = match agent {
+                    Agent::Claude => mcp::claude_remove_args(old),
+                    Agent::Codex => vec!["mcp".into(), "remove".into(), old.name.clone()],
+                };
+                let out = mcp::run(agent, &remove, &cwd, mcp::CHANGE_TIMEOUT)?;
+                if !out.ok() {
+                    return Err(out.said());
+                }
+            }
+            let out = mcp::run(agent, &args, &cwd, mcp::CHANGE_TIMEOUT)?;
+            if out.ok() { Ok(()) } else { Err(out.said()) }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.mcp.changing = None;
+                match result {
+                    Ok(()) => {
+                        let now = loomfox_core::time::now_secs();
+                        this.mcp.seen.first.insert(added.clone(), now);
+                        this.mcp.seen.changed.insert(added.clone(), now);
+                        if let Err(error) = this.mcp.seen.save() {
+                            eprintln!("loomfox: could not keep the MCP server added: {error}");
+                        }
+                        this.mcp.adding = false;
+                        this.mcp.editing = None;
+                        this.mcp.notice = Some(t!("mcp.done_added", name = shown).into());
+                        this.mcp.add_target.update(cx, |input, cx| input.prefill("", cx));
+                        this.mcp.add_name.update(cx, |input, cx| input.prefill("", cx));
+                        this.mcp_reload_all(cx);
+                    },
+                    Err(error) => this.mcp.error = Some(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Remove: `claude mcp remove` (or Codex's) from where it was set up.
+    pub(in crate::shell) fn mcp_remove(&mut self, server: Server, cx: &mut Context<Self>) {
+        if self.mcp.changing.is_some() || !server.scope.editable() {
+            return;
+        }
+        let cwd = server.scope.folder().map(Path::to_path_buf).unwrap_or_else(home);
+        let shown = server.display();
+        self.mcp.changing = Some(server.name.clone());
+        self.mcp.error = None;
+        cx.notify();
+        let job = cx.background_spawn(async move {
+            for agent in &server.agents {
+                let args = match agent {
+                    Agent::Claude => mcp::claude_remove_args(&server),
+                    Agent::Codex => vec!["mcp".into(), "remove".into(), server.name.clone()],
+                };
+                let out = mcp::run(*agent, &args, &cwd, mcp::CHANGE_TIMEOUT)?;
+                if !out.ok() {
+                    return Err(out.said());
+                }
+            }
+            Ok(())
+        });
+        self.mcp_after(job, t!("mcp.done_removed", name = shown).into(), cx);
+    }
+
+    /// Use in: the server moved between every project (user scope) and only `folder` (local
+    /// scope), by removing it and adding it again there.
+    pub(in crate::shell) fn mcp_move(&mut self, server: Server, only: bool, folder: PathBuf, cx: &mut Context<Self>) {
+        if self.mcp.changing.is_some() || !server.scope.editable() || !server.in_claude() {
+            return;
+        }
+        let shown = server.display();
+        self.mcp.changing = Some(server.name.clone());
+        cx.notify();
+        let job = cx.background_spawn(async move {
+            let from = server.scope.folder().map(Path::to_path_buf).unwrap_or_else(home);
+            let out = mcp::run(Agent::Claude, &mcp::claude_remove_args(&server), &from, mcp::CHANGE_TIMEOUT)?;
+            if !out.ok() {
+                return Err(out.said());
+            }
+            let (scope, cwd) = if only { ("local", folder) } else { ("user", home()) };
+            let out = mcp::run(Agent::Claude, &mcp::claude_add_args(&mcp::spec_of(&server), scope), &cwd, mcp::CHANGE_TIMEOUT)?;
+            if out.ok() { Ok(()) } else { Err(out.said()) }
+        });
+        self.mcp_after(job, t!("mcp.done_added", name = shown).into(), cx);
+    }
+
+    /// Sign out: `claude mcp logout`.
+    pub(in crate::shell) fn mcp_sign_out(&mut self, server: Server, cx: &mut Context<Self>) {
+        if self.mcp.changing.is_some() {
+            return;
+        }
+        let shown = server.display();
+        self.mcp.changing = Some(server.name.clone());
+        cx.notify();
+        let job = cx.background_spawn(async move {
+            let out = mcp::run(Agent::Claude, &["mcp".into(), "logout".into(), server.name.clone()], &home(), mcp::CHANGE_TIMEOUT)?;
+            if out.ok() { Ok(()) } else { Err(out.said()) }
+        });
+        self.mcp_after(job, t!("mcp.done_signed_out", name = shown).into(), cx);
+    }
+
+    /// Add to Codex, or to Claude Code: the same server in the other agent.
+    pub(in crate::shell) fn mcp_copy_to(&mut self, server: Server, agent: Agent, cx: &mut Context<Self>) {
+        if self.mcp.changing.is_some() {
+            return;
+        }
+        let shown = server.display();
+        let name = server.name.clone();
+        self.mcp.changing = Some(server.name.clone());
+        cx.notify();
+        let job = cx.background_spawn(async move {
+            let args = match agent {
+                Agent::Codex => mcp::codex_add_args(&server),
+                Agent::Claude => mcp::claude_add_args(&mcp::spec_of(&server), "user"),
+            };
+            let out = mcp::run(agent, &args, &home(), mcp::CHANGE_TIMEOUT)?;
+            if out.ok() { Ok(()) } else { Err(out.said()) }
+        });
+        let _ = name;
+        self.mcp_after(job, t!("mcp.done_added", name = shown).into(), cx);
+    }
+
+    /// When a change ends: what it said, and every list read again.
+    fn mcp_after(&mut self, job: gpui::Task<Result<(), String>>, done: String, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.mcp.changing = None;
+                match result {
+                    Ok(()) => {
+                        this.mcp.notice = Some(done);
+                        this.mcp.error = None;
+                        this.mcp.open = None;
+                        this.mcp_reload_all(cx);
+                    },
+                    Err(error) => this.mcp.error = Some(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // Why it stopped.
+
+    pub(in crate::shell) fn mcp_why(&mut self, server: &Server, cwd: &Path, cx: &mut Context<Self>) {
+        if !self.mcp.probing.insert(server.name.clone()) {
+            return;
+        }
+        cx.notify();
+        let (server, cwd) = (server.clone(), cwd.to_path_buf());
+        let job = cx.background_spawn(async move { (server.name.clone(), mcp::why_stopped(&server, &cwd, WHY_WAIT)) });
+        cx.spawn(async move |this, cx| {
+            let (name, why) = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.mcp.probing.remove(&name);
+                this.mcp.why.insert(name, why);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // Signing in.
+
+    /// Sign in: `claude mcp login <name>` in a terminal of its own (it wants one); it opens the
+    /// browser, you sign in there, and it ends when it is done. Loomfox only watches.
+    pub(in crate::shell) fn mcp_sign_in(&mut self, name: String, cwd: PathBuf, cx: &mut Context<Self>) {
+        if self.mcp.signin.is_some() {
+            return;
+        }
+        let Some(program) = mcp::find(Agent::Claude.id()) else {
+            self.mcp.error = Some(t!("mcp.not_installed", agent = Agent::Claude.name()).into());
+            cx.notify();
+            return;
+        };
+        let mut env = std::collections::HashMap::new();
+        env.insert("PATH".to_string(), loomfox_agents::catalog::agent_path());
+        let spec = loomfox_term::SpawnSpec {
+            program: program.to_string_lossy().into_owned(),
+            args: vec!["mcp".into(), "login".into(), name.clone()],
+            cwd: cwd.clone(),
+            env,
+            title: None,
+        };
+        let mut pty = match loomfox_term::HostPty::spawn(&spec, loomfox_term::GridSize { cols: 200, ..Default::default() }) {
+            Ok(pty) => pty,
+            Err(error) => {
+                self.mcp.error = Some(t!("mcp.signin_failed", error = error.to_string()).into());
+                cx.notify();
+                return;
+            },
+        };
+        let output = Arc::new(Mutex::new(String::new()));
+        let done = Arc::new(Mutex::new(None));
+        if let Ok(mut reader) = pty.output() {
+            let output = output.clone();
+            std::thread::spawn(move || {
+                let mut buffer = [0u8; 4096];
+                while let Ok(n) = std::io::Read::read(&mut reader, &mut buffer) {
+                    if n == 0 {
+                        break;
+                    }
+                    if let Ok(mut text) = output.lock() {
+                        text.push_str(&String::from_utf8_lossy(&buffer[..n]));
+                    }
+                }
+            });
+        }
+        if let Some(exit) = pty.take_exit() {
+            let done = done.clone();
+            std::thread::spawn(move || {
+                let code = exit.wait();
+                if let Ok(mut done) = done.lock() {
+                    *done = Some(code);
+                }
+            });
+        }
+        let process = pty.process();
+        self.mcp.error = None;
+        self.mcp.notice = None;
+        self.mcp.signin = Some(SignIn { name: name.clone(), cwd, output, process, _pty: pty });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(300)).await;
+                let finished = done.lock().ok().and_then(|done| *done);
+                let gone = this
+                    .update(cx, |this, cx| {
+                        let Some(signin) = this.mcp.signin.as_ref().filter(|signin| signin.name == name) else { return true };
+                        // Its address shows as soon as it is printed.
+                        cx.notify();
+                        let Some(code) = finished else { return false };
+                        // Let the last output land.
+                        let said = strip_escapes(&signin.said());
+                        let cwd = signin.cwd.clone();
+                        this.mcp.signin = None;
+                        if code == Some(0) || mcp::signed_in(&said) {
+                            let now = loomfox_core::time::now_secs();
+                            this.mcp.seen.changed.insert(name.clone(), now);
+                            if let Err(error) = this.mcp.seen.save() {
+                                eprintln!("loomfox: could not keep the sign-in: {error}");
+                            }
+                            this.mcp_load(Some(cwd), true, cx);
+                            this.mcp_reload_all(cx);
+                        } else {
+                            let last = said.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or("").trim().to_string();
+                            this.mcp.error = Some(t!("mcp.signin_failed", error = last).into());
+                        }
+                        true
+                    })
+                    .unwrap_or(true);
+                if gone {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn mcp_cancel_sign_in(&mut self, cx: &mut Context<Self>) {
+        if let Some(signin) = self.mcp.signin.take() {
+            signin.process.hang_up();
+            let process = signin.process.clone();
+            // Kill it if it stays after the hang-up.
+            cx.background_spawn(async move {
+                std::thread::sleep(Duration::from_millis(800));
+                process.kill();
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    // Restarting.
+
+    /// Restart and continue once the agent stops working; kept here, so leaving the tab
+    /// doesn't drop it.
+    pub(in crate::shell) fn mcp_restart_when_idle(&mut self, file: PathBuf, view: Entity<TerminalView>, name: String, cx: &mut Context<Self>) {
+        self.mcp.asking = None;
+        if self.mcp.when_idle.insert(file.clone(), name.clone()).is_some() {
+            cx.notify();
+            return;
+        }
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(500)).await;
+                let go = this
+                    .update(cx, |this, cx| {
+                        if !this.mcp.when_idle.contains_key(&file) {
+                            return Some(false);
+                        }
+                        let status = view.read(cx).status();
+                        if status == SessionStatus::Working {
+                            return None;
+                        }
+                        this.mcp.when_idle.remove(&file);
+                        Some(true)
+                    })
+                    .unwrap_or(Some(false));
+                match go {
+                    None => continue,
+                    Some(true) => {
+                        let _ = this.update(cx, |this, cx| this.mcp_restart(view.clone(), name.clone(), cx));
+                        break;
+                    },
+                    Some(false) => break,
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Restart and continue: the session's agent stopped and started again in its place on its
+    /// own conversation ([`loomfox_host::recover::stop_for_restart`]), shown in the same tab.
+    pub(in crate::shell) fn mcp_restart(&mut self, view: Entity<TerminalView>, name: String, cx: &mut Context<Self>) {
+        let Some(file) = view.read(cx).session_path().map(Path::to_path_buf) else { return };
+        if !self.mcp.restarting.insert(file.clone()) {
+            return;
+        }
+        self.mcp.error = None;
+        let host = crate::host::shared();
+        let key = view.read(cx).host_key();
+        let (host, id) = match (host, key) {
+            (Some(host), Some((pid, id))) if pid == host.host_pid => (host, id),
+            _ => {
+                self.mcp.restarting.remove(&file);
+                self.mcp.error = Some(t!("mcp.restart_failed", error = t!("term.session_ended")).into());
+                cx.notify();
+                return;
+            },
+        };
+        cx.notify();
+        let specs = self.agents.specs.clone();
+        let job = cx.background_spawn({
+            let (host, file) = (host.clone(), file.clone());
+            async move { loomfox_host::recover::stop_for_restart(&host, &file, id, &specs) }
+        });
+        cx.spawn(async move |this, cx| {
+            let stopped = job.await;
+            // The old program's end reaches the tab before the new one is shown in it.
+            for _ in 0..30 {
+                let ended = this.update(cx, |_, cx| view.read(cx).exit().is_some()).unwrap_or(true);
+                if ended || stopped.is_err() {
+                    break;
+                }
+                cx.background_executor().timer(Duration::from_millis(100)).await;
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.mcp.restarting.remove(&file);
+                let started = stopped.and_then(|restart| loomfox_host::recover::start_restarted(&host, &file, restart, loomfox_term::GridSize::default()));
+                match started {
+                    Ok((terminal, info, _)) => {
+                        // Not ended again by a settle before the host next lists it.
+                        crate::data::host_session_started(&file);
+                        // The host's new session is this tab's, never a second tab of its own.
+                        this.seen_sessions.insert((host.host_pid, info.id));
+                        view.update(cx, |view, cx| view.resume_with(&host, terminal, &info, cx));
+                        this.mcp.seen.restarted.insert(file.to_string_lossy().into_owned(), loomfox_core::time::now_secs());
+                        if let Err(error) = this.mcp.seen.save() {
+                            eprintln!("loomfox: could not keep the restart: {error}");
+                        }
+                        this.mcp.toast = Some((name.clone(), Instant::now()));
+                        cx.spawn(async move |this, cx| {
+                            cx.background_executor().timer(TOAST_FOR + Duration::from_millis(100)).await;
+                            let _ = this.update(cx, |_, cx| cx.notify());
+                        })
+                        .detach();
+                    },
+                    Err(error) => this.mcp.error = Some(t!("mcp.restart_failed", error = error).into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Open agent sessions in this window that started before `server` was added or signed in
+    /// to, for Settings' row: each one's tab and title.
+    pub(in crate::shell) fn mcp_sessions_before(&self, server: &Server, cx: &gpui::App) -> Vec<(Entity<TerminalView>, String)> {
+        let mut found = Vec::new();
+        for layout in self.tab_sets.values() {
+            for tab in layout.tabs() {
+                let Some(view) = tab.terminal() else { continue };
+                let read = view.read(cx);
+                let agent = match read.launch() {
+                    Launch::Agent(spec) => agent_of(&spec.id),
+                    Launch::Shell => None,
+                };
+                if !agent.is_some_and(|agent| server.agents.contains(&agent)) || read.exit().is_some() {
+                    continue;
+                }
+                let Some(file) = read.session_path() else { continue };
+                let started = mcp::session_started(file).unwrap_or_else(|| read.opened());
+                if self.mcp.seen.after_start(server, self.mcp.seen.session_start(file, started)) {
+                    found.push((view.clone(), read.title()));
+                }
+            }
+        }
+        found
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sign_in_output_is_read_without_its_escapes() {
+        let raw = "\u{1b}[1mOpening\u{1b}[0m browser: \u{1b}]8;;https://x\u{7}https://mcp.notion.com/authorize?a=1\u{1b}]8;;\u{7}\r\n";
+        let text = strip_escapes(raw);
+        assert!(text.contains("https://mcp.notion.com/authorize?a=1"), "{text}");
+        assert_eq!(mcp::auth_url(&text).as_deref(), Some("https://mcp.notion.com/authorize?a=1"));
+    }
+}
