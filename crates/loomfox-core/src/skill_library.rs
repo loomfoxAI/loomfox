@@ -1668,6 +1668,17 @@ mod tests {
         skills::add_skill(&company, &home.join(".agents/skills/caption-qa"), Mode::Copy).unwrap();
         let mut skills = library(&company, &dir.path().join("globe"), Some(&home));
         skills.truncate(1);
+        // Both from one repository, as the store's lock says. Set here rather than read: telling a
+        // copy from its original needs file identities, which only Unix gives (on Windows the
+        // copy reads as local), and this test is about sharing one clone, not finding copies.
+        let source = Source::SkillsSh {
+            source: "kitsune/skills".into(),
+            url: remote.display().to_string(),
+            skill_path: "skills/caption-qa/SKILL.md".into(),
+            commit: "abc".into(),
+            installed_at: "2026-12-01T10:00:00Z".into(),
+        };
+        skills[0].source = source.clone();
         let mut other = skills[0].clone();
         other.folder = home.join(".agents/skills/caption-qa");
         other.copy_of = None;
