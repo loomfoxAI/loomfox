@@ -124,7 +124,8 @@ impl Shell {
                     .min_h_0()
                     .flex()
                     .child(self.direct_chat(lead, false, theme, cx))
-                    .child(
+                    // A task you touched in the chat takes the draft's place until you close it.
+                    .child(self.chat_task_panel(company, theme, cx).unwrap_or_else(|| {
                         div()
                             .flex_none()
                             .w(px(440.0))
@@ -132,8 +133,9 @@ impl Shell {
                             .border_l_1()
                             .border_color(theme.border)
                             .bg(brand::panel())
-                            .child(ScrollArea::new("dm-draft-scroll").h_full().child(div().p_5().child(self.direct_draft_panel(company, theme, cx)))),
-                    ),
+                            .child(ScrollArea::new("dm-draft-scroll").h_full().child(div().p_5().child(self.direct_draft_panel(company, theme, cx))))
+                            .into_any_element()
+                    })),
             )
             .into_any_element()
     }
@@ -159,7 +161,7 @@ impl Shell {
             .flex()
             .flex_col()
             .child(header)
-            .child(div().flex_1().min_h_0().flex().child(self.direct_chat(worker, false, theme, cx)))
+            .child(div().flex_1().min_h_0().flex().child(self.direct_chat(worker, false, theme, cx)).children(self.chat_task_panel(company, theme, cx)))
             .into_any_element()
     }
 
