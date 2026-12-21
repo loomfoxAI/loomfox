@@ -1,9 +1,10 @@
 //! What the bridge keeps: its secret (the Mac's static Noise key is derived from it) and the
 //! phones paired with it, as one record in a [`Vault`]. A build signed with a team ID keeps
 //! it in a Keychain item ([`crate::keychain`]); an unsigned build, tests and screenshot runs keep
-//! it in memory. Changes are serialised by a lock file in Loomfox's private state folder, and
-//! when each phone last connected is kept beside it in `seen.json` (not trusted: only shown), so
-//! a connection doesn't rewrite the record.
+//! it in memory. With the Keychain, changes are serialised by a lock file in Loomfox's private
+//! state folder, and when each phone last connected is kept beside it in `seen.json` (not
+//! trusted: only shown), so a connection doesn't rewrite the record. A store in memory keeps
+//! those in memory too and never touches the disk.
 //!
 //! Limit: a program running as you can read, change or put back an older copy of the record,
 //! and so pair a phone of its own. That same program can already run anything you can. See
@@ -165,9 +166,12 @@ pub enum State {
 /// The bridge's record, shared by the app and its listener. One change at a time.
 pub struct Store {
     vault: Box<dyn Vault>,
-    /// The bridge's private folder: `phones.lock` and `seen.json`.
-    dir: PathBuf,
+    /// The bridge's private folder (`phones.lock` and `seen.json`), or None for a store kept
+    /// wholly in memory, which never touches the disk.
+    dir: Option<PathBuf>,
     changing: Mutex<()>,
+    /// seen.json's stand-in for a store with no folder.
+    seen_here: Mutex<HashMap<String, Seen>>,
     /// Counts resets, so a pairing begun before one can tell (see [`Store::add_if`]).
     generation: std::sync::atomic::AtomicU64,
 }
@@ -181,23 +185,34 @@ impl std::fmt::Debug for Store {
 impl Store {
     /// The record in `vault`, its lock and `seen.json` in `dir` ([`dir`]).
     pub fn new(vault: impl Vault + 'static, dir: PathBuf) -> Arc<Self> {
-        Arc::new(Self { vault: Box::new(vault), dir, changing: Mutex::new(()), generation: std::sync::atomic::AtomicU64::new(0) })
+        Self::make(Box::new(vault), Some(dir))
+    }
+
+    /// A store wholly in memory (unsigned builds, screenshot runs): the record, the lock and
+    /// when phones were seen. One process only, and nothing on disk.
+    pub fn in_memory(vault: MemoryVault) -> Arc<Self> {
+        Self::make(Box::new(vault), None)
+    }
+
+    fn make(vault: Box<dyn Vault>, dir: Option<PathBuf>) -> Arc<Self> {
+        Arc::new(Self { vault, dir, changing: Mutex::new(()), seen_here: Mutex::default(), generation: std::sync::atomic::AtomicU64::new(0) })
     }
 
     /// Holds the bridge's lock file (shared by every Loomfox process) and this store's own
     /// lock while `run` reads and writes, so no change is lost to another made meanwhile.
     fn locked<T>(&self, run: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
         let _changing = self.changing.lock().unwrap_or_else(|poison| poison.into_inner());
-        platform::private_dir(&self.dir).map_err(|error| format!("{}: {error}", self.dir.display()))?;
-        let lock = platform::open_private(&self.dir.join("phones.lock")).map_err(|error| format!("{}: {error}", self.dir.display()))?;
+        let Some(dir) = &self.dir else { return run() };
+        platform::private_dir(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+        let lock = platform::open_private(&dir.join("phones.lock")).map_err(|error| format!("{}: {error}", dir.display()))?;
         // Waits at most LOCK_WAIT, so a stuck holder can't freeze a caller for good.
         let deadline = std::time::Instant::now() + LOCK_WAIT;
         loop {
             match lock.try_lock() {
                 Ok(()) => break,
                 Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(20)),
-                Err(std::fs::TryLockError::WouldBlock) => return Err(format!("{}: another Loomfox is changing the paired phones.", self.dir.display())),
-                Err(std::fs::TryLockError::Error(error)) => return Err(format!("{}: {error}", self.dir.display())),
+                Err(std::fs::TryLockError::WouldBlock) => return Err(format!("{}: another Loomfox is changing the paired phones.", dir.display())),
+                Err(std::fs::TryLockError::Error(error)) => return Err(format!("{}: {error}", dir.display())),
             }
         }
         let out = run();
@@ -205,16 +220,19 @@ impl Store {
         out
     }
 
-    fn seen_file(&self) -> PathBuf {
-        self.dir.join("seen.json")
+    fn seen_file(&self) -> Option<PathBuf> {
+        self.dir.as_ref().map(|dir| dir.join("seen.json"))
     }
 
     /// `seen.json`: shown only, so one that can't be read is just empty.
     fn seen_all(&self) -> HashMap<String, Seen> {
-        if std::fs::symlink_metadata(self.seen_file()).is_ok_and(|meta| meta.len() > SEEN_MAX) {
+        let Some(file) = self.seen_file() else {
+            return self.seen_here.lock().unwrap_or_else(|poison| poison.into_inner()).clone();
+        };
+        if std::fs::symlink_metadata(&file).is_ok_and(|meta| meta.len() > SEEN_MAX) {
             return HashMap::new();
         }
-        read_private(&self.seen_file()).ok().flatten().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
+        read_private(&file).ok().flatten().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
     }
 
     /// The record, None when there is none yet. A record that can't be read is [`TAMPERED`]:
@@ -317,12 +335,33 @@ impl Store {
 
     /// Signs out the phone with key `key` (hex). True when it was paired.
     pub fn remove(&self, key: &str) -> Result<bool, String> {
-        self.change(|kept, _| {
+        let removed = self.change(|kept, _| {
             let before = kept.phones.len();
             kept.phones.retain(|each| each.key != key);
             let removed = kept.phones.len() != before;
             (removed, removed)
-        })
+        })?;
+        if removed {
+            // Its last-seen goes too, so pairing it again starts fresh.
+            let _ = self.locked(|| {
+                let mut seen = self.seen_all();
+                if seen.remove(key).is_some() {
+                    self.put_seen(seen)?;
+                }
+                Ok(())
+            });
+        }
+        Ok(removed)
+    }
+
+    fn put_seen(&self, seen: HashMap<String, Seen>) -> Result<(), String> {
+        match self.seen_file() {
+            Some(file) => write_private(&file, &serde_json::to_string_pretty(&seen).map_err(|error| error.to_string())?),
+            None => {
+                *self.seen_here.lock().unwrap_or_else(|poison| poison.into_inner()) = seen;
+                Ok(())
+            },
+        }
     }
 
     /// Notes that the phone with `key` connected now, over `via`. A phone signed out meanwhile
@@ -337,7 +376,7 @@ impl Store {
             let mut seen = self.seen_all();
             seen.retain(|each, _| paired.contains(each));
             seen.insert(key, Seen { at: loomfox_core::time::now(), via: via.to_string() });
-            write_private(&self.seen_file(), &serde_json::to_string_pretty(&seen).map_err(|error| error.to_string())?)
+            self.put_seen(seen)
         });
     }
 
@@ -348,7 +387,12 @@ impl Store {
             // Counted first: a pairing that checks after this sees it, even if the delete fails.
             self.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.vault.reset()?;
-            let _ = std::fs::remove_file(self.seen_file());
+            match self.seen_file() {
+                Some(file) => {
+                    let _ = std::fs::remove_file(file);
+                },
+                None => self.seen_here.lock().unwrap_or_else(|poison| poison.into_inner()).clear(),
+            }
             Ok(())
         })
     }
@@ -528,6 +572,24 @@ mod tests {
         std::os::unix::fs::symlink(&elsewhere, dir.join("phones.lock")).unwrap();
         assert!(store.add(&[8u8; 32], "Other").is_err());
         assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "{}");
+    }
+
+    #[test]
+    fn a_store_in_memory_works_with_no_folder() {
+        // It has no folder to write to: the lock and when phones were seen stay in memory.
+        let store = Store::in_memory(MemoryVault::default());
+        assert!(store.dir.is_none());
+        let key = [5u8; 32];
+        store.mac_key().unwrap();
+        store.add(&key, "Phone").unwrap();
+        store.seen(&key, "Tailscale");
+        assert_eq!(store.list().unwrap()[0].via, "Tailscale");
+        assert!(store.remove(&hex(&key)).unwrap());
+        store.seen(&key, "Wi-Fi");
+        store.add(&key, "Phone").unwrap();
+        assert_eq!(store.list().unwrap()[0].via, "", "a phone signed out leaves no seen entry behind");
+        store.reset().unwrap();
+        assert!(store.list().unwrap().is_empty());
     }
 
     #[test]

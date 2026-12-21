@@ -136,12 +136,13 @@ The Mac's static Noise key is derived from the secret (HMAC-SHA256), so no key f
   paired there are gone when the app quits. They never touch the Keychain.
 - **Not a Mac:** pairing isn't offered yet, and nothing listens.
 
-Changes to the record (pairing, signing out, Remove all phones) hold `phones.lock` in
+In a signed build, changes to the record (pairing, signing out, Remove all phones) hold `phones.lock` in
 `bridge/` in Loomfox's private state folder (0700, files 0600), so two changes never lose one
 another. When each phone last connected, and over what, is kept beside it in
 `bridge/seen.json`. It is only shown, never trusted, so a routine connection doesn't rewrite
 the record. A release app uses its own platform state folder; `LOOMFOX_STATE_DIR` counts only in
-debug builds and tests.
+debug builds and tests. A build that keeps the record in memory keeps the lock and the
+last-seen times in memory too, and writes nothing to disk.
 
 A record Loomfox can't read turns pairing off. Settings › Phones then offers Remove all phones,
 which deletes the record. The next pairing makes a new secret, so the Mac gets a new key.
