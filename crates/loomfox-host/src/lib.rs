@@ -32,7 +32,7 @@ mod transport;
 /// Folders and files for this user alone: what host.sock's folder gets, for others (the phone
 /// bridge's key files) to use too.
 pub mod private_files {
-    pub use crate::transport::{only_this_user, open_plain, open_private, prepare_dir, sync_dir};
+    pub use crate::transport::{only_this_user, open_plain, open_private, own_folder, prepare_dir, replace, sync_dir};
 }
 pub mod upgrade;
 pub mod wake;

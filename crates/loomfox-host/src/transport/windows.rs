@@ -25,7 +25,9 @@ use windows_sys::Win32::Security::{
     PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL,
     TOKEN_QUERY, TOKEN_USER, TokenIntegrityLevel, TokenIsAppContainer, TokenUser,
 };
-use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+};
 use windows_sys::Win32::System::Threading::{
     CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS, GetCurrentProcess, OpenProcess, OpenProcessToken,
     PROCESS_QUERY_LIMITED_INFORMATION,
@@ -78,7 +80,27 @@ pub fn sync_dir(dir: &Path) -> io::Result<()> {
     OpenOptions::new().read(true).write(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS).open(dir)?.sync_all()
 }
 
+/// Written through to the disk. That call can refuse a target someone has open, which a reader
+/// of the phone list may, so then the plain rename, which can replace one, does it.
+pub fn replace(from: &Path, to: &Path) -> io::Result<()> {
+    let (old, new) = (wide(from), wide(to));
+    // SAFETY: both names are NUL-terminated and live through the call.
+    if unsafe { MoveFileExW(old.as_ptr(), new.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) } != 0 {
+        return Ok(());
+    }
+    fs::rename(from, to)
+}
+
+pub fn owned(file: &File) -> io::Result<bool> {
+    admits_only_us(file, false)
+}
+
 pub fn only_this_user(file: &File) -> io::Result<bool> {
+    admits_only_us(file, true)
+}
+
+/// Whether `file` is ours, and with `list` also whether its access list lets in nobody else.
+fn admits_only_us(file: &File, list: bool) -> io::Result<bool> {
     use windows_sys::Win32::Security::Authorization::GetSecurityInfo;
     use windows_sys::Win32::Security::{ACCESS_ALLOWED_ACE, ACE_HEADER, ACL_SIZE_INFORMATION, AclSizeInformation, GetAce, GetAclInformation};
     const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
@@ -114,6 +136,9 @@ pub fn only_this_user(file: &File) -> io::Result<bool> {
         let owner = if owner.is_null() { None } else { unsafe { sid_string(owner) } };
         if !owner.as_deref().is_some_and(|owner| owner == user || ALSO_ADMITTED.contains(&owner)) {
             return false;
+        }
+        if !list {
+            return true;
         }
         // A missing access list lets everyone in.
         if dacl.is_null() {
@@ -510,11 +535,20 @@ mod tests {
         assert!(ours(&file));
         assert!(super::super::open_private(&file).is_ok());
         sync_dir(&dir).unwrap();
+        // Replaced also while a reader has it open.
+        let reader = super::super::open_private(&file).unwrap();
+        std::fs::write(dir.join("new"), "y").unwrap();
+        replace(&dir.join("new"), &file).unwrap();
+        drop(reader);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "y");
+        assert!(ours(&file));
+        assert!(super::super::own_folder(&dir).unwrap() && !super::super::own_folder(&file).unwrap());
         // A junction to the folder (no privilege needed) is the link itself, so refused; so is a
         // link to the file, where this user may make one.
         let junction = tmp.path().join("junction");
         assert!(Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&junction).arg(&dir).output().unwrap().status.success());
         assert!(!ours(&junction));
+        assert!(!super::super::own_folder(&junction).unwrap());
         let link = dir.join("link");
         match std::os::windows::fs::symlink_file(&file, &link) {
             Ok(()) => assert!(super::super::open_private(&link).is_err()),
@@ -535,6 +569,7 @@ mod tests {
         unsafe { LocalFree(descriptor) };
         assert_eq!(error, ERROR_SUCCESS);
         assert!(!ours(&file), "{}", dacl_of(&file).sddl);
+        assert!(owned(&open_any(&file).unwrap()).unwrap(), "still ours, just not ours alone");
         assert!(super::super::open_private(&file).is_err());
     }
 

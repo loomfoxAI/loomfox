@@ -135,6 +135,7 @@ Loomfox's private state folder:
 | `mac_key` | `~/.ssh/id_ed25519` | this computer's Noise private key (Curve25519), hex |
 | `authorized_phones` | `~/.ssh/authorized_keys` | one line per paired phone: its public key, when it was paired, its name |
 | `phones.lock` | | held while the two files change, so two changes never lose one another |
+| `reset_pending` | | there while Remove all phones is under way. If that fails, it stays, and pairing stays off until Remove all phones succeeds |
 | `seen.json` | | when each phone last connected, and over what. Only shown, never trusted, so a routine connection doesn't rewrite the list |
 
 The phone pins the Mac's public key from the QR code, the way `known_hosts` pins a server.
@@ -155,6 +156,10 @@ New files are written to a scratch name, flushed and renamed into place, and the
 flushed after each change, so a sign-out or Remove all phones survives a power loss. If that
 last flush fails, Settings › Phones says so. Scratch files left by a crash are deleted at the
 next launch and by Remove all phones.
+
+Remove all phones turns pairing off first, by writing `reset_pending`. It then deletes the key and
+the list, and only then makes the folder private again, so old files in a folder that was opened
+up are never trusted because a reset stopped halfway. The mark goes last.
 
 A key or list that fails the checks, or doesn't parse, turns pairing off. It is never read as
 "no phones". Settings › Phones then offers Remove all phones. Deleting a phone's line from

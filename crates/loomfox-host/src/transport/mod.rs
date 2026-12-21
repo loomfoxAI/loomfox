@@ -58,6 +58,17 @@ pub fn open_private(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+/// Whether `path` is a real folder (not a link) this user owns, whoever else can open it.
+pub fn own_folder(path: &Path) -> io::Result<bool> {
+    let folder = sys::open_any(path)?;
+    Ok(folder.metadata()?.is_dir() && sys::owned(&folder)?)
+}
+
+/// Renames `from` onto `to`, replacing it. [`sync_dir`] then makes it last.
+pub fn replace(from: &Path, to: &Path) -> io::Result<()> {
+    sys::replace(from, to)
+}
+
 /// Makes the renames and deletes in `dir` last through a power loss.
 pub fn sync_dir(dir: &Path) -> io::Result<()> {
     sys::sync_dir(dir)

@@ -39,12 +39,18 @@ pub fn is_plain(file: &File) -> io::Result<bool> {
     Ok(file.metadata()?.is_file())
 }
 
-pub fn only_this_user(file: &File) -> io::Result<bool> {
+pub fn owned(file: &File) -> io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
-    let meta = file.metadata()?;
     // SAFETY: geteuid has no preconditions.
-    let uid = unsafe { libc::geteuid() };
-    Ok(meta.uid() == uid && meta.mode() & 0o077 == 0)
+    Ok(file.metadata()?.uid() == unsafe { libc::geteuid() })
+}
+
+pub fn only_this_user(file: &File) -> io::Result<bool> {
+    Ok(owned(file)? && file.metadata()?.permissions().mode() & 0o077 == 0)
+}
+
+pub fn replace(from: &Path, to: &Path) -> io::Result<()> {
+    fs::rename(from, to)
 }
 
 pub fn sync_dir(dir: &Path) -> io::Result<()> {
