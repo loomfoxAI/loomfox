@@ -116,6 +116,18 @@ pub fn file_id(path: &Path) -> Option<i64> {
     Some(std::fs::symlink_metadata(path).ok()?.ino() as i64)
 }
 
+/// `path`, a file or a folder, opened to read without following a link; a pipe there can't hang it.
+pub fn open_any(path: &Path) -> io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)
+}
+
+/// What tells one open file from another: its device and inode.
+pub fn identity(file: &std::fs::File) -> io::Result<(u64, u64)> {
+    let meta = file.metadata()?;
+    Ok((meta.dev(), meta.ino()))
+}
+
 pub fn own_group(command: &mut Command) -> &mut Command {
     command.process_group(0)
 }

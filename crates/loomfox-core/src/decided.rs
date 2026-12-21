@@ -652,7 +652,8 @@ mod tests {
         let done = approval::answer(&again, None, "GitHub Actions.").unwrap();
         assert_eq!(done.questions[1].answer.as_deref(), Some("GitHub Actions."));
         assert_eq!(done.questions[0].answer.as_deref(), Some("Remote, checked on GitHub."), "the first answer stays");
-        assert!(approval::answer(&done, None, "More.").is_err(), "nothing waits for an answer");
+        let more = approval::answer(&done, None, "More.").unwrap();
+        assert_eq!(more.questions[1].answer.as_deref(), Some("GitHub Actions.\n\nMore."), "both, in order");
     }
 
     /// Your reply from the reply page: sent as `loomfox reply` sends it (Reed's run is over,

@@ -123,8 +123,11 @@ fn main() {
         cx.activate(true);
     });
     app.run(|cx: &mut App| {
+        // This thread draws the window: an edit that has to wait says so instead of freezing it.
+        loomfox_core::record_lock::wait_briefly_on_this_thread();
         // Copies of a DM's attachments that a crash left behind (a call removes its own).
         if let Some(state) = ui_state::state_dir() {
+            loomfox_core::record_lock::prepare();
             loomfox_core::dm_read::sweep(&state, loomfox_core::dm_read::STALE_AFTER);
         }
         theme::init(cx);

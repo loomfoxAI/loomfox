@@ -489,7 +489,7 @@ pub(crate) fn claim_in(dir: &Path, file: &Path, wait: std::time::Duration) -> Re
         let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).map_err(|error| format!("{}: {error}", path.display()))?;
         match lock.try_lock() {
             // Cleared as stale between its opening and its lock: a lock on nothing, so again.
-            Ok(()) if !still_there(&lock, &path) => {},
+            Ok(()) if !loomfox_core::platform::still_at(&lock, &path).unwrap_or(false) => {},
             Ok(()) => {
                 // Touched, so it isn't taken for stale while in use.
                 let _ = lock.set_modified(std::time::SystemTime::now());
@@ -500,18 +500,6 @@ pub(crate) fn claim_in(dir: &Path, file: &Path, wait: std::time::Duration) -> Re
             Err(std::fs::TryLockError::Error(error)) => return Err(format!("{}: {error}", path.display())),
         }
     }
-}
-
-/// Whether `lock` is still the file at `path`. Only Unix removes a file another has open.
-#[cfg(unix)]
-fn still_there(lock: &std::fs::File, path: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    matches!((lock.metadata(), std::fs::metadata(path)), (Ok(held), Ok(there)) if held.dev() == there.dev() && held.ino() == there.ino())
-}
-
-#[cfg(not(unix))]
-fn still_there(_: &std::fs::File, _: &Path) -> bool {
-    true
 }
 
 /// What a resume says when another holds the same session: it waits as it was.

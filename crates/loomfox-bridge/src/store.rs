@@ -768,7 +768,7 @@ impl Lock {
 }
 
 fn still_locked(file: &std::fs::File, dir: &Path) -> std::io::Result<bool> {
-    loomfox_host::private_files::still_at(file, &dir.join(LOCK_FILE))
+    loomfox_core::platform::still_at(file, &dir.join(LOCK_FILE))
 }
 
 /// The lock file in `dir`, made if there is none.

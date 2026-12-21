@@ -721,8 +721,9 @@ async fn run(request: &Value, window: WindowHandle<Shell>, cx: &mut AsyncApp) ->
                 if answer["status"] == "waiting"
                     && let Some(n) = approval
                     && let Ok(item) = approval::get(&driver.company, &n.to_string())
+                    && let Err(why) = approval::give_back(&item)
                 {
-                    let _ = approval::give_back(&item);
+                    return reply("failed", why);
                 }
                 return answer;
             },
