@@ -120,7 +120,12 @@ impl Record {
 
 /// Appends `event` to the session file at `path`, as one line.
 pub fn append(path: &Path, event: SessionEvent) -> io::Result<()> {
-    let mut line = serde_json::to_string(&Record::now(event)).map_err(io::Error::other)?;
+    append_record(path, &Record::now(event))
+}
+
+/// [`append`], for something that happened at the record's own time.
+pub fn append_record(path: &Path, record: &Record) -> io::Result<()> {
+    let mut line = serde_json::to_string(record).map_err(io::Error::other)?;
     line.push('\n');
     let mut file = OpenOptions::new().append(true).create(true).open(path)?;
     file.write_all(line.as_bytes())

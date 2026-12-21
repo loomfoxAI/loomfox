@@ -91,8 +91,8 @@ struct Session {
     /// When someone last typed into it. Typing arrives as `TAKE` then `INPUT` from one client;
     /// an `INPUT` alone is the terminal answering the program's queries.
     last_typed: Instant,
-    /// The same, as a wall-clock time (None until someone types), to compare with turn ends.
-    typed_at: Option<std::time::SystemTime>,
+    /// The same, as a wall-clock time, to compare with turn ends, but for answers to a choice.
+    typed: Typed,
     /// The client whose `TAKE` was its last frame for this session: its next `INPUT` is typing.
     taking: Option<u64>,
     /// Output so far (a count of reads) and when the last came: the choice watcher looks at a
@@ -101,6 +101,69 @@ struct Session {
     last_output: Instant,
     /// What the watcher last looked at: the output count and the session file's mtime.
     checked: (u64, Option<std::time::SystemTime>),
+}
+
+/// When someone last typed what may be a draft at the prompt. A key that answers a choice on
+/// screen isn't one; whatever can't be told from a draft is.
+#[derive(Default)]
+struct Typed {
+    /// None until someone types.
+    at: Option<std::time::SystemTime>,
+    /// The last of it ended with Enter, so nothing of it is left at the prompt.
+    sent: bool,
+    /// The choice on screen, as the watcher last saw it ([`watch_choices`]).
+    choice: Option<Choice>,
+}
+
+struct Choice {
+    /// [`Typed::at`] from before it, for a draft that was there already.
+    before: Option<std::time::SystemTime>,
+    /// Answered since the watcher last looked.
+    answered: bool,
+    /// Text was typed since it came up: it may be at a prompt below it, and any key may be more.
+    text: bool,
+}
+
+impl Typed {
+    /// Someone typed `bytes`, all in one go.
+    fn key(&mut self, bytes: &[u8], now: std::time::SystemTime) {
+        if let Some(choice) = &mut self.choice {
+            if !choice.answered && !choice.text && answers_choice(bytes) {
+                choice.answered = true;
+                self.at = choice.before;
+                return;
+            }
+            choice.text |= !is_control_sequence(bytes);
+        }
+        self.at = Some(now);
+        // Not a new line in a longer message: Esc or a backslash before Enter.
+        self.sent = bytes.ends_with(b"\r") && !bytes.contains(&0x1b) && !bytes.ends_with(b"\\\r");
+    }
+
+    /// The watcher looked at the screen: whether it `shows` a choice.
+    fn looked(&mut self, shows: bool) {
+        self.choice = shows.then(|| match self.choice.take() {
+            // Still one, perhaps the next question.
+            Some(choice) => Choice { answered: false, ..choice },
+            None => Choice { before: self.at.filter(|_| !self.sent), answered: false, text: false },
+        });
+    }
+}
+
+/// Whether `bytes` do nothing but answer a choice: Enter, Esc, a number, `y` or `n`, or a number
+/// and Enter.
+fn answers_choice(bytes: &[u8]) -> bool {
+    matches!(bytes, [b'\r' | b'\n' | 0x1b | b'0'..=b'9' | b'y' | b'Y' | b'n' | b'N'] | [b'0'..=b'9', b'\r' | b'\n'])
+}
+
+/// Whether `bytes` are one key or mouse report that types no text: an arrow, a scroll, a focus
+/// change.
+fn is_control_sequence(bytes: &[u8]) -> bool {
+    match bytes {
+        [0x1b, b'O', key] => key.is_ascii_alphabetic(),
+        [0x1b, b'[', args @ .., last] => (last.is_ascii_alphabetic() || *last == b'~') && args.iter().all(|byte| (0x30..=0x3f).contains(byte)) && args != b"200",
+        _ => false,
+    }
 }
 
 #[derive(Default)]
@@ -332,7 +395,8 @@ fn handle(state: &Shared, client: u64, sender: &Sender<Frame>, frame: Frame) {
                 .map(|session| {
                     let idle = session.last_typed.elapsed().as_millis().min(u64::MAX as u128) as u64;
                     let typed_at = session
-                        .typed_at
+                        .typed
+                        .at
                         .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
                         .map_or(0, |at| at.as_millis().min(u64::MAX as u128) as u64);
                     Info { input_idle_ms: Some(idle), last_input_ms: Some(typed_at), at_trust: session.trust_pending, ..session.info.clone() }.to_json()
@@ -364,7 +428,7 @@ fn handle(state: &Shared, client: u64, sender: &Sender<Frame>, frame: Frame) {
                         session.taking = None;
                         session.last_typed = Instant::now();
                         session.lane.typed();
-                        session.typed_at = Some(std::time::SystemTime::now());
+                        session.typed.key(&frame.body, std::time::SystemTime::now());
                     }
                     // Only a key that answers the prompt does (Enter, a number, Esc): not a mouse
                     // report or a scroll over the tab.
@@ -496,7 +560,7 @@ fn spawn(state: &Shared, client: u64, sender: &Sender<Frame>, token: u64, reques
             trust_pending: false,
             held: Vec::new(),
             last_typed: Instant::now(),
-            typed_at: None,
+            typed: Typed::default(),
             taking: None,
             output_seq: 0,
             last_output: Instant::now(),
@@ -667,7 +731,7 @@ pub fn asks_trust(output: &[u8]) -> Option<&'static str> {
             text.push(c);
         }
     }
-    if text.contains("Yes,Itrustthisfolder") {
+    if text.to_lowercase().contains("yes,itrustthisfolder") {
         Some(TRUST_DETAIL)
     } else if text.contains("Trustthisfolder?") && text.contains("Trustandcontinue") {
         Some(CODEX_TRUST_DETAIL)
@@ -836,8 +900,8 @@ fn watch_choices(state: &Shared) {
     loop {
         std::thread::sleep(WATCH_EVERY);
         let due: Vec<(PathBuf, Info, Vec<u8>)> = {
-            let mut state = lock(state);
-            state
+            let mut guard = lock(state);
+            guard
                 .sessions
                 .values_mut()
                 .filter(|session| session.pty.is_some())
@@ -854,7 +918,12 @@ fn watch_choices(state: &Shared) {
                 .collect()
         };
         for (file, info, output) in due {
-            mark_choice(&file, &screen_text(&info, &output));
+            let screen = screen_text(&info, &output);
+            // Not when it drew more meanwhile: an answer may be in between. It is looked at again.
+            if let Some(session) = lock(state).sessions.get_mut(&info.id).filter(|session| session.output_seq == session.checked.0) {
+                session.typed.looked(crate::wake::shows_choice(&screen));
+            }
+            mark_choice(&file, &screen);
         }
     }
 }
@@ -930,12 +999,9 @@ pub(crate) fn mark_choice(file: &Path, screen: &str) {
             detail: Some(crate::wake::choice_detail(agent.unwrap_or_default(), file, screen)),
         }
     } else if !choice && asking {
-        // Back to what it was before it asked: Ready after a dialog that came at the end of a
-        // turn (so waiting mail can go in), Working mid-turn.
-        let before = statuses.iter().rev().skip(1).find(|(_, detail)| !detail.as_deref().is_some_and(crate::wake::is_asking));
         // Stopped for a message that still waits: it still does ([`retry_stopped`]).
-        let detail = before.and_then(|(_, detail)| detail.clone()).filter(|detail| detail == crate::wake::STOPPED);
-        SessionEvent::Status { status: before.map_or(loomfox_agents::SessionStatus::Working, |(status, _)| *status), detail }
+        let detail = crate::wake::stopped(&records).then(|| crate::wake::STOPPED.to_string());
+        SessionEvent::Status { status: crate::wake::before_choice(&records), detail }
     } else {
         return;
     };
@@ -984,6 +1050,7 @@ mod trust_tests {
         // Drawn with colours and cursor moves between the words, the way Claude Code draws it.
         let drawn = "\x1b[2J\x1b[1;1H Quick safety check\r\n \x1b[36m❯\x1b[39m No, exit\r\n   \x1b[1mYes,\x1b[1CI\x1b[1Ctrust\x1b[1Cthis\x1b[22m folder and its repository\r\n\x1b]0;claude\x07";
         assert_eq!(asks_trust(drawn.as_bytes()), Some(TRUST_DETAIL));
+        assert_eq!(asks_trust(b"  > no, exit\r\n    yes, i trust this folder\r\n"), Some(TRUST_DETAIL), "however it is capitalised");
         assert_eq!(asks_trust(b"I trust this folder, said nobody\r\n"), None);
         assert_eq!(asks_trust("\x1b[1mWelcome to Claude Code\x1b[22m".as_bytes()), None);
     }
@@ -994,6 +1061,59 @@ mod trust_tests {
         let drawn = "\x1b[2J  Folder access\r\n  /tmp/repo\r\n  \x1b[1mTrust this folder?\x1b[22m Codex can read, edit, and run files here.\r\n  Your trust decision will be saved.\r\n\x1b[36m›\x1b[39m 1. Trust\x1b[1Cand\x1b[1Ccontinue\r\n  2. Back to Agent Command Center\r\n  enter continue · esc back · ⌃c quit\r\n";
         assert_eq!(asks_trust(drawn.as_bytes()), Some(CODEX_TRUST_DETAIL));
         assert_eq!(asks_trust(b"Should I trust this folder? I said trust and continue.\r\n"), None);
+    }
+}
+
+#[cfg(test)]
+mod typed_tests {
+    use super::Typed;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    /// When a draft may have been typed (a second each), after `keys`; `None` is the watcher
+    /// seeing a choice.
+    fn after(keys: &[Option<&str>]) -> Option<u64> {
+        let mut typed = Typed::default();
+        for (second, key) in keys.iter().enumerate() {
+            match key {
+                Some(key) => typed.key(key.as_bytes(), UNIX_EPOCH + Duration::from_secs(second as u64)),
+                None => typed.looked(true),
+            }
+        }
+        typed.looked(false);
+        typed.at.map(|at: SystemTime| at.duration_since(UNIX_EPOCH).unwrap().as_secs())
+    }
+
+    #[test]
+    fn a_key_that_answers_a_choice_is_no_draft() {
+        for answer in ["\r", "\n", "\x1b", "1", "2\r", "y", "N"] {
+            assert_eq!(after(&[None, Some(answer)]), None, "{answer:?}");
+            // Opened by a command, or by itself; a choice after it too.
+            assert_eq!(after(&[Some("/model\r"), None, Some(answer), None, Some(answer)]), None, "{answer:?}");
+            // With none on screen it counts.
+            assert_eq!(after(&[Some(answer)]), Some(0), "{answer:?}");
+        }
+        // Moving to an option first.
+        assert_eq!(after(&[None, Some("\x1b[B"), Some("\x1bOB"), Some("\r")]), None);
+    }
+
+    #[test]
+    fn text_typed_around_an_answer_is_a_draft() {
+        for answer in ["\r", "\x1b", "1", "2\r", "y"] {
+            // Key by key, at once, with keys that could be answers in it, and pasted.
+            assert_eq!(after(&[None, Some(answer), Some("h"), Some("e"), Some("y")]), Some(4), "{answer:?}");
+            assert_eq!(after(&[None, Some(&format!("{answer}hey"))]), Some(1), "{answer:?}");
+            assert_eq!(after(&[None, Some(answer), Some("1")]), Some(2), "{answer:?}");
+            assert_eq!(after(&[None, Some(answer), Some("\x1b[200~hey\x1b[201~")]), Some(2), "{answer:?}");
+            // Typed at a prompt under the menu, which is still there or looked at again.
+            assert_eq!(after(&[None, Some("h"), Some("e"), Some("y"), Some(answer)]), Some(4), "{answer:?}");
+            assert_eq!(after(&[None, Some("h"), None, Some(answer)]), Some(3), "{answer:?}");
+            // There before the choice came up by itself.
+            assert_eq!(after(&[Some("hey"), None, Some(answer)]), Some(0), "{answer:?}");
+            assert_eq!(after(&[Some("hey"), None, Some(answer), None, Some(answer)]), Some(0), "{answer:?}");
+        }
+        // Enter that only starts a new line sends nothing.
+        assert_eq!(after(&[Some("hey\\\r"), None, Some("1")]), Some(0));
+        assert_eq!(after(&[Some("hey"), Some("\x1b\r"), None, Some("1")]), Some(1));
     }
 }
 
