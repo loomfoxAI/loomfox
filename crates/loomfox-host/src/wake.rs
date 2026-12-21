@@ -71,7 +71,7 @@ pub fn shows_choice(screen: &str) -> bool {
     // Claude Code marks the picked option with ❯, Codex with ›.
     let picked = bottom.iter().any(|line| line.starts_with(['❯', '›', '>']) && numbered(line));
     let options = bottom.iter().filter(|line| numbered(line)).count() >= 2;
-    let confirm = bottom.iter().any(|line| line.contains("Enter to confirm"));
+    let confirm = bottom.iter().any(|line| line.to_ascii_lowercase().contains("enter to confirm"));
     let asks = bottom.iter().any(|line| line.contains("Do you want"));
     (picked && options) || confirm || (asks && options)
 }
@@ -96,9 +96,37 @@ pub struct Turn {
     pub ended_at: Option<u64>,
 }
 
+/// What a session was before the choice it was last marked with: Ready after a dialog that came
+/// at the end of a turn (so waiting mail can go in), Working mid-turn. It is that again once the
+/// choice is gone.
+pub fn before_choice(records: &[session::Record]) -> SessionStatus {
+    let mut asked = false;
+    for record in records.iter().rev() {
+        if let session::SessionEvent::Status { status, detail } = &record.event {
+            if detail.as_deref().is_some_and(is_asking) {
+                asked = true;
+            } else if asked {
+                return *status;
+            }
+        }
+    }
+    SessionStatus::Working
+}
+
+/// Whether the status at `at` only takes a choice back, at a prompt that was already Ready: no
+/// turn ended then.
+fn takes_back(records: &[session::Record], at: usize) -> bool {
+    let session::SessionEvent::Status { status, detail: None } = &records[at].event else { return false };
+    let asked = records[..at].iter().rev().find_map(|record| match &record.event {
+        session::SessionEvent::Status { detail, .. } => Some(detail.as_deref().is_some_and(is_asking)),
+        _ => None,
+    });
+    asked == Some(true) && before_choice(&records[..at]) == *status
+}
+
 impl Turn {
     pub fn of(records: &[session::Record]) -> Self {
-        let ended_at = records.iter().rev().find_map(|record| match &record.event {
+        let ended_at = records.iter().enumerate().rev().filter(|(at, _)| !takes_back(records, *at)).find_map(|(_, record)| match &record.event {
             session::SessionEvent::Status { status: SessionStatus::Ready | SessionStatus::Idle, .. } => {
                 Some(loomfox_core::time::parse_rfc3339(&record.ts))
             },
@@ -236,7 +264,7 @@ pub fn deliver_after(host_dir: &Path, session_file: &Path, interrupt: bool, quie
             host.close();
             return Delivery::Waiting(waiting, asking_detail(agent_of(&records), session_file).into());
         }
-        let _ = session::append(session_file, session::SessionEvent::Status { status: SessionStatus::Ready, detail: None });
+        let _ = session::append(session_file, session::SessionEvent::Status { status: before_choice(&records), detail: None });
         turn = Turn::of(&session::read(session_file).unwrap_or_default());
         seen = Some((terminal, screen));
     }
@@ -601,6 +629,24 @@ mod tests {
     /// A dialog on screen: the mail waits and the session is Needs you; back at the prompt, it goes in.
     #[test]
     fn mail_waits_while_a_dialog_is_on_screen() {
+        mail_after_a_dialog(&["3\r"], Delivery::Typed(1));
+    }
+
+    #[cfg(unix)]
+    /// A message started right after answering a dialog is a draft like any other: mail is never
+    /// typed onto it.
+    #[test]
+    fn a_draft_started_after_a_dialog_is_never_typed_over() {
+        let held = || Delivery::Waiting(1, "someone has started a message".into());
+        mail_after_a_dialog(&["3\r", "h", "e", "y"], held());
+        // All at once: it can't be told apart, so the mail waits.
+        mail_after_a_dialog(&["3\rhey"], held());
+    }
+
+    /// Mail comes while a dialog is on screen: a menu above the prompt, as Claude Code 2.1 draws
+    /// one. You type `keys` (the first answers it), and the mail is then as `wanted`.
+    #[cfg(unix)]
+    fn mail_after_a_dialog(keys: &[&str], wanted: Delivery) {
         use loomfox_agents::session::{SessionEvent, append};
         use loomfox_core::dispatch::{Run, save};
         use loomfox_core::mail::{Kind, Mailbox, NewMail, post, waiting};
@@ -650,12 +696,15 @@ mod tests {
         .unwrap();
         append(&file, SessionEvent::Status { status: SessionStatus::Ready, detail: None }).unwrap();
         let app = Host::connect(&host_dir).unwrap();
-        // A stand-in agent showing a dialog; any line answers it and clears the screen.
-        let script = "printf '  Pick one?\\n  \\342\\235\\257 1. Add to them\\n    2. Start fresh\\n\\n  Enter to confirm\\n'; \
+        // A stand-in agent: a command at its prompt opens a dialog; any line answers that and clears
+        // the screen.
+        let script = "read open; printf ' Teach auto mode about your environment?\\n \\342\\235\\257 1. Yes\\n   2. Not now\\n enter to confirm \\302\\267 esc to cancel\\n----\\n\\342\\235\\257 \\n----\\n'; \
                       read answer; printf '\\033[2J\\033[H> '; while read line; do echo \"seen: $line\"; done";
         let spec = SpawnSpec { program: "/bin/sh".into(), args: vec!["-c".into(), script.into()], cwd: std::env::temp_dir(), ..Default::default() };
         let (terminal, _) = app.spawn(&spec, GridSize::default(), json!({ "session": file })).unwrap();
-        std::thread::sleep(Duration::from_millis(1_100));
+        terminal.write(b"/pick\r".to_vec());
+        // Seen by the host too: output settled, and its next look.
+        std::thread::sleep(Duration::from_millis(1_600));
         post(
             &company,
             &Mailbox::Dispatch(1),
@@ -680,9 +729,17 @@ mod tests {
         assert_eq!(deliver(&host_dir, &file, false), Delivery::Waiting(1, "The agent is asking something".into()));
         assert_eq!(session::read(&file).unwrap().len(), records.len());
         // Someone answers it; once the keys are quiet the mail goes in.
-        terminal.write(b"3\r".to_vec());
-        std::thread::sleep(QUIET_FOR + Duration::from_millis(1_100));
-        assert_eq!(deliver(&host_dir, &file, false), Delivery::Typed(1));
+        for key in keys {
+            terminal.write(key.as_bytes().to_vec());
+        }
+        std::thread::sleep(QUIET_FOR + Duration::from_millis(1_400));
+        assert_eq!(deliver(&host_dir, &file, false), wanted, "{keys:?}");
+        if wanted != Delivery::Typed(1) {
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(!terminal.snapshot().text().contains("report-from-noa"));
+            terminal.kill();
+            return;
+        }
         let deadline = Instant::now() + Duration::from_secs(10);
         while !terminal.snapshot().text().contains("report-from-noa") {
             assert!(Instant::now() < deadline, "the mail never reached the program");
@@ -690,6 +747,31 @@ mod tests {
         }
         assert!(waiting(&company, &Mailbox::Dispatch(1)).is_empty());
         terminal.kill();
+    }
+
+    /// Ready again once a dialog is gone isn't a turn's end; the agent's own Ready is.
+    #[test]
+    fn a_choice_taken_back_ends_no_turn() {
+        use loomfox_agents::session::{Record, SessionEvent};
+        let at = |second: u64, status, detail: Option<&str>| Record {
+            ts: format!("2026-01-01T00:00:{second:02}Z"),
+            event: SessionEvent::Status { status, detail: detail.map(str::to_string) },
+        };
+        let second = |records: &[Record]| Turn::of(records).ended_at.map(|ended| ended % 60);
+        let asking = |second| at(second, SessionStatus::NeedsYou, Some(CODEX_ASKING));
+        let mut records = vec![at(1, SessionStatus::Ready, None), asking(5), at(9, SessionStatus::Ready, None)];
+        assert_eq!((second(&records), before_choice(&records)), (Some(1), SessionStatus::Ready));
+        // Another dialog, and back again.
+        records.extend([asking(12), at(14, SessionStatus::Ready, None)]);
+        assert_eq!(second(&records), Some(1));
+        // Mid-turn: back to Working, then the turn ends.
+        records.extend([at(20, SessionStatus::Working, None), asking(22)]);
+        assert_eq!(before_choice(&records), SessionStatus::Working);
+        records.push(at(25, SessionStatus::Ready, None));
+        assert_eq!(second(&records), Some(25), "the turn ended before the dialog was seen to go");
+        // A turn's end the agent reports itself, with its detail.
+        records.extend([asking(30), at(33, SessionStatus::Ready, Some("Stop"))]);
+        assert_eq!(second(&records), Some(33));
     }
 
     #[cfg(unix)]
