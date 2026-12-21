@@ -1,0 +1,21 @@
+[package]
+name = "loomfox-ios"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Its own workspace: the iOS app picks its GPUI version without the desktop or Android apps.
+[workspace]
+
+[[bin]]
+name = "loomfox_ios"
+path = "src/main.rs"
+
+[dependencies]
+gpui = "0.3"
+# runtime_shaders: compile the Metal shaders at launch, so building needs no Metal Toolchain.
+gpui_platform = { version = "0.3", features = ["runtime_shaders"] }
+
+[target.'cfg(target_os = "ios")'.dependencies]
+gpui_platform_ios = "0.3"

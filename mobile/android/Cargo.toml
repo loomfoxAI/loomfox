@@ -1,0 +1,22 @@
+[package]
+name = "loomfox-android"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Its own workspace: the Android app follows the GPUI version gpui-mobile needs, whatever the
+# desktop and iOS apps use.
+[workspace]
+
+[lib]
+name = "loomfox_android"
+crate-type = ["cdylib"]
+
+[target.'cfg(target_os = "android")'.dependencies]
+gpui = { version = "=0.3.0", default-features = false }
+# Used under its Apache-2.0 option. No default features: each one adds Java code and permissions.
+gpui-mobile = { git = "https://github.com/itsbalamurali/gpui-mobile", rev = "fc9bd578b6e8966955b5888e8544bb3822b90701", default-features = false }
+android-activity = { version = "0.6.1", features = ["native-activity"] }
+android_logger = "0.15"
+log = "0.4"
