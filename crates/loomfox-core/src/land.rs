@@ -193,6 +193,17 @@ pub fn seen_around<T, E>(project: &Project, task: &Task, read: impl FnOnce() -> 
     (first, read)
 }
 
+/// [`seen_around`] the diff the task page shows of `task`: only a diff actually read binds a
+/// head, so a task whose changes couldn't be shown (no base to diff against, a git error)
+/// can't land from that page. None for the diff when there was none to read.
+pub fn seen_with_diff(project: &Project, task: &Task) -> (Seen, Option<Vec<git::FileDiff>>) {
+    let (seen, files) = seen_around(project, task, || {
+        // No base to diff against is an error here, not an empty page: landing finds one.
+        if task.started() && project.repo().is_some() { task::diff(project, task).map(Some) } else { Ok(None) }
+    });
+    (seen, files.ok().flatten())
+}
+
 /// Approve: the task moves to Done as it stands, as before, unless it [`lands`]. Then it lands
 /// ([`land`]) and is Done once merged and pushed; when it can't, it stays in review, held on
 /// you with why, a note waits in Needs you, and the error says so. Refused, with nothing

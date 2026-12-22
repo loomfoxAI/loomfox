@@ -1597,6 +1597,34 @@ mod tests {
             assert_eq!(loomfox_core::git::commit_of(&repo, "main").unwrap(), main_before, "no second merge");
             assert_eq!(task::get(&project, &[], &again.key).unwrap().status, task::TaskStatus::Done);
         }
+
+        /// The bug: Merge confirmed after its preview failed. A task merged before whose branch
+        /// came back after the form opened had that unreviewed branch merged.
+        #[gpui::test]
+        fn a_confirm_never_merges_what_its_preview_did_not_read(cx: &mut TestAppContext) {
+            let (_dir, project, made, root) = booking(cx);
+            let repo = project.path.join("repo");
+            let done = task::merge(&project, &made, false).unwrap();
+            let again = task::set_status(&project, &done, task::TaskStatus::Review).unwrap();
+            let (shell, cx): (_, &mut VisualTestContext) = cx.add_window_view(move |window, cx| Shell::new(Some(root), "Menlo".into(), window, cx));
+            cx.run_until_parked();
+            let path = row_of(&shell, &again.key, cx);
+            shell.update_in(cx, |shell, window, cx| shell.open_merge(path.clone(), window, cx));
+            cx.run_until_parked();
+            // Its branch comes back with new work while the form is open.
+            let branch = again.branch.clone().unwrap();
+            git(&repo, &["checkout", "-q", "-b", &branch]);
+            std::fs::write(repo.join("unseen.md"), "never previewed\n").unwrap();
+            git(&repo, &["add", "."]);
+            git(&repo, &["commit", "-qm", "Unseen"]);
+            git(&repo, &["checkout", "-q", "main"]);
+            let main_before = loomfox_core::git::commit_of(&repo, "main").unwrap();
+            shell.update_in(cx, |shell, window, cx| shell.confirm_merge(window, cx));
+            cx.run_until_parked();
+            assert_eq!(loomfox_core::git::commit_of(&repo, "main").unwrap(), main_before, "nothing merged");
+            assert!(!repo.join("unseen.md").exists());
+            shell.read_with(cx, |shell, _| assert!(shell.tasks.merge.error.is_some(), "says why"));
+        }
     }
 
     #[test]

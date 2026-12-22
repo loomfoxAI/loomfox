@@ -491,3 +491,24 @@ fn a_page_whose_diff_failed_to_read_cannot_land() {
     assert!(why.contains("didn't record which commit you reviewed"), "{why}");
     assert_eq!(head(&repo, "main"), before, "nothing landed");
 }
+
+/// The bug: the page read no diff for a task with no base of its own (it has none to diff
+/// against), yet kept the head, and landing found a base for it all the same.
+#[test]
+fn a_task_whose_diff_the_page_could_not_show_cannot_land() {
+    let (_dir, project) = project(true);
+    let repo = project.path.join("repo");
+    let task = reviewed(&project, "Add terms page", "terms.md", "# Terms\n");
+    let task = task::set_base(&project, &task, None).unwrap();
+    let (looked, files) = seen_with_diff(&project, &task);
+    assert!(files.is_none(), "nothing shown");
+    assert_eq!((looked.target.as_deref(), looked.head.as_deref()), (Some("main"), None), "so no head");
+    let before = head(&repo, "main");
+    assert!(approve(&project, &task, &looked).is_err());
+    assert_eq!(head(&repo, "main"), before, "nothing landed");
+    // With its base, the page shows the diff and binds the head.
+    let task = task::set_base(&project, &task, Some("main")).unwrap();
+    let (looked, files) = seen_with_diff(&project, &task);
+    assert_eq!(files.map(|files| files.len()), Some(1));
+    assert!(looked.head.is_some());
+}

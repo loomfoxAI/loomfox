@@ -516,6 +516,12 @@ pub fn create(project: &Project, new: &NewTask) -> Result<Task, String> {
     }
 }
 
+/// Sets a task's stored base, for tests of tasks made before bases were kept.
+#[cfg(test)]
+pub(crate) fn set_base(project: &Project, task: &Task, base: Option<&str>) -> Result<Task, String> {
+    update(project, task, |meta| meta.base = base.map(str::to_string))
+}
+
 /// Changes a task's stored fields: re-reads its file, applies `change`, writes it back. A
 /// folder from before tasks gets a file first (taking it over, so it keeps its folder).
 fn update(project: &Project, task: &Task, change: impl FnOnce(&mut Meta)) -> Result<Task, String> {
