@@ -747,6 +747,8 @@ fn run(command: &mut std::process::Command) -> Result<Vec<u8>, String> {
 /// recordVideo finishes its file only then), else killed.
 struct Process {
     child: Option<Child>,
+    // Windows has no SIGINT: there the child is always killed.
+    #[cfg_attr(not(unix), allow(dead_code))]
     interrupt: bool,
 }
 

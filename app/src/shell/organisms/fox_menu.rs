@@ -193,7 +193,7 @@ fn finished_today(ix: usize, company: &CompanyView, today: &str, name_company: b
                 .max_by_key(|(at, ..)| *at);
             let mut line = match last {
                 Some((_, title, hm)) => format!("{title} · {hm}"),
-                None => "Idle".to_string(),
+                None => crate::shell::atoms::glyphs::Glyph::Idle.label().to_string(),
             };
             if name_company {
                 line = format!("{line} · {}", company.name);

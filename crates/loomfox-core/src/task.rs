@@ -43,6 +43,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::project::ProjectKind;
+use crate::record_lock::RecordLock;
 use crate::{Project, activity, git, time};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -522,47 +523,41 @@ pub(crate) fn set_base(project: &Project, task: &Task, base: Option<&str>) -> Re
     update(project, task, |meta| meta.base = base.map(str::to_string))
 }
 
-/// Changes a task's stored fields: re-reads its file, applies `change`, writes it back. A
-/// folder from before tasks gets a file first (taking it over, so it keeps its folder).
+/// Changes a task's stored fields: re-reads its file, applies `change` to what it says now,
+/// writes it back, all under the task's lock ([`RecordLock`]), so an edit made meanwhile by the
+/// app, a bot's `loomfox` or the session host is never written over. A folder from before tasks
+/// gets a file first (taking it over, so it keeps its folder).
 fn update(project: &Project, task: &Task, change: impl FnOnce(&mut Meta)) -> Result<Task, String> {
     update_with_body(project, task, |meta, _| change(meta))
 }
 
 /// [`update`], where `change` may also rewrite the description.
 fn update_with_body(project: &Project, task: &Task, change: impl FnOnce(&mut Meta, &mut String)) -> Result<Task, String> {
-    let (n, stem, file, mut meta, mut body) = match &task.file {
-        Some(file) => {
-            let (meta, body) = crate::read_regular(file)
-                .as_deref()
-                .and_then(parse_file)
-                .ok_or_else(|| format!("{} can't be read as a task.", file.display()))?;
-            (task.n.unwrap_or(0), task.stem.clone(), file.clone(), meta, body)
-        },
-        None => {
-            let dir = canonical(&task.dir);
-            let folder = dir.strip_prefix(canonical(&project.path)).unwrap_or(&dir).to_string_lossy().to_string();
-            let made =
-                create(project, &NewTask { title: task.title.clone(), fox: task.fox.clone(), ..NewTask::default() })?;
-            let file = made.file.clone().unwrap_or_default();
-            let meta = Meta {
-                title: task.title.clone(),
-                status: task.status,
-                fox: task.fox.clone(),
-                base: task.base.clone(),
-                branch: task.branch.clone(),
-                created: made.created.clone(),
-                updated: made.updated.clone(),
-                folder: Some(folder),
-                ..Meta::default()
-            };
-            (made.n.unwrap_or(0), made.stem, file, meta, String::new())
-        },
+    update_if(project, task, |meta, body| {
+        change(meta, body);
+        true
+    })
+}
+
+/// [`update_with_body`], written only when `change` says it changed something.
+fn update_if(project: &Project, task: &Task, change: impl FnOnce(&mut Meta, &mut String) -> bool) -> Result<Task, String> {
+    let (n, stem, file) = match &task.file {
+        Some(file) => (task.n.unwrap_or(0), task.stem.clone(), file.clone()),
+        None => take_over(project, task)?,
     };
-    let (status, fox) = (meta.status, meta.fox.clone());
-    change(&mut meta, &mut body);
-    meta.updated = time::now();
-    crate::write_atomic(&file, render(&meta, &body)?.as_bytes())
-        .map_err(|error| format!("{}: {error}", file.display()))?;
+    let (meta, body, status, fox) = {
+        let _lock = RecordLock::take(&file, "This task")?;
+        let (mut meta, mut body) =
+            crate::read_regular(&file).as_deref().and_then(parse_file).ok_or_else(|| format!("{} can't be read as a task.", file.display()))?;
+        after_read();
+        let (status, fox) = (meta.status, meta.fox.clone());
+        if change(&mut meta, &mut body) {
+            meta.updated = time::now();
+            crate::write_atomic(&file, render(&meta, &body)?.as_bytes()).map_err(|error| format!("{}: {error}", file.display()))?;
+        }
+        (meta, body, status, fox)
+    };
+    // What it sets off comes once the lock is let go: it may change another record.
     let changed_fox = meta.fox != fox;
     let task = task_from(project, n, stem, meta, body, file);
     if task.status != status {
@@ -580,6 +575,49 @@ fn update_with_body(project: &Project, task: &Task, change: impl FnOnce(&mut Met
     }
     Ok(task)
 }
+
+/// The file a folder from before tasks gets the first time it is changed: one only, however
+/// many change it at once. Its number, stem and file.
+fn take_over(project: &Project, task: &Task) -> Result<(u32, String, PathBuf), String> {
+    let dir = canonical(&task.dir);
+    let _lock = RecordLock::take(&dir, "This task")?;
+    let taken = |found: &Task| found.file.is_some() && canonical(&found.dir) == dir;
+    if let Some(found) = list(project, &[], &|id: &str| id.to_string()).into_iter().find(taken) {
+        return Ok((found.n.unwrap_or(0), found.stem, found.file.unwrap_or_default()));
+    }
+    let folder = dir.strip_prefix(canonical(&project.path)).unwrap_or(&dir).to_string_lossy().to_string();
+    let made = create(project, &NewTask { title: task.title.clone(), fox: task.fox.clone(), ..NewTask::default() })?;
+    let file = made.file.clone().unwrap_or_default();
+    let meta = Meta {
+        title: task.title.clone(),
+        status: task.status,
+        fox: task.fox.clone(),
+        base: task.base.clone(),
+        branch: task.branch.clone(),
+        created: made.created.clone(),
+        updated: made.updated.clone(),
+        id: made.id.clone(),
+        by: made.by.clone(),
+        folder: Some(folder),
+        ..Meta::default()
+    };
+    crate::write_atomic(&file, render(&meta, "")?.as_bytes()).map_err(|error| format!("{}: {error}", file.display()))?;
+    Ok((made.n.unwrap_or(0), made.stem, file))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What a test does on this thread between reading a task and writing it back ([`races`]).
+    static AFTER_READ: std::cell::RefCell<Option<Box<dyn FnMut()>>> = std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+fn after_read() {
+    AFTER_READ.with_borrow_mut(|then| then.as_mut().map(|then| then()));
+}
+
+#[cfg(not(test))]
+fn after_read() {}
 
 /// `companies/{co}/` of a project in it.
 pub(crate) fn company_of(project: &Project) -> Option<PathBuf> {
@@ -644,7 +682,11 @@ pub fn company_prefix(company: &Path) -> String {
         .or_else(|| company.file_name().map(|name| name.to_string_lossy().replace('_', " ")))
         .unwrap_or_default();
     let prefix = prefix_for(&name);
-    if let Some(text) = crate::read_regular(&toml) {
+    // Another may have written it a moment ago: a second key would leave a file that can't be
+    // read at all.
+    if let Some(text) = crate::read_regular(&toml)
+        && text.parse::<toml::Table>().is_ok_and(|table| !table.contains_key("prefix"))
+    {
         let _ = crate::write_atomic(&toml, format!("prefix = \"{prefix}\"\n{text}").as_bytes());
     }
     prefix
@@ -688,11 +730,15 @@ pub fn backfill_ids(project: &Project) {
         .filter_map(|entry| parse_name(&entry.name).map(|(n, _)| (n, tasks_dir(project).join(&entry.name))))
         .collect();
     files.sort();
+    let needs_one = |file: &Path| crate::read_regular(file).as_deref().and_then(parse_file).filter(|(meta, _)| meta.id.is_none());
     for (_, file) in files {
-        let Some((mut meta, body)) = crate::read_regular(&file).as_deref().and_then(parse_file) else { continue };
-        if meta.id.is_some() {
+        if needs_one(&file).is_none() {
             continue;
         }
+        // Read again under its lock: one changed meanwhile keeps that change. One being changed
+        // right now gets its id next time.
+        let Ok(_lock) = RecordLock::take(&file, "This task") else { continue };
+        let Some((mut meta, body)) = needs_one(&file) else { continue };
         let Ok(id) = next_id(&company) else { return };
         meta.id = Some(id);
         if let Ok(text) = render(&meta, &body) {
@@ -736,10 +782,25 @@ pub fn assign(project: &Project, task: &Task, fox: Option<&str>) -> Result<Task,
     update(project, task, |meta| meta.fox = fox.map(str::to_string).filter(|fox| !fox.is_empty()))
 }
 
-/// Sets the task's labels.
+/// Sets the task's labels to `labels`: those added to and taken from what `task` showed, so one
+/// added meanwhile elsewhere stays.
 pub fn set_labels(project: &Project, task: &Task, labels: &[String]) -> Result<Task, String> {
     let labels: Vec<String> = labels.iter().map(|label| label.trim().to_string()).filter(|label| !label.is_empty()).collect();
-    update(project, task, |meta| meta.labels = labels)
+    update(project, task, |meta| meta.labels = changed_list(&meta.labels, &task.labels, &labels))
+}
+
+/// `now` with what `wanted` adds to `shown` added and what it takes away taken out, in
+/// `wanted`'s order, then the rest as they were.
+fn changed_list(now: &[String], shown: &[String], wanted: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = wanted.iter().filter(|item| now.contains(item) || !shown.contains(item)).cloned().collect();
+    out.extend(now.iter().filter(|item| !shown.contains(item) && !wanted.contains(item)).cloned());
+    let mut seen = Vec::new();
+    out.retain(|item| {
+        let new = !seen.contains(item);
+        seen.push(item.clone());
+        new
+    });
+    out
 }
 
 /// Sets who reviews the task (a fox id), or nobody.
@@ -747,10 +808,10 @@ pub fn set_reviewer(project: &Project, task: &Task, reviewer: Option<&str>) -> R
     update(project, task, |meta| meta.reviewer = reviewer.map(str::to_string).filter(|fox| !fox.is_empty()))
 }
 
-/// Sets the tasks this one waits for, by short id.
+/// Sets the tasks this one waits for, by short id, as [`set_labels`] does.
 pub fn set_deps(project: &Project, task: &Task, deps: &[String]) -> Result<Task, String> {
     let deps: Vec<String> = deps.iter().map(|dep| dep.trim().to_string()).filter(|dep| !dep.is_empty()).collect();
-    update(project, task, |meta| meta.deps = deps)
+    update(project, task, |meta| meta.deps = changed_list(&meta.deps, &task.deps, &deps))
 }
 
 /// Makes the task a sub-task of `parent` (a short id), or of nothing: "Remove from KTS-1"
@@ -835,6 +896,54 @@ pub fn list_items(body: &str) -> Vec<String> {
     items
 }
 
+/// A link from a task to another, by the other's short id: what [`unhook`] takes out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Hook {
+    /// In its `deps`, at that place.
+    Dep(String, usize),
+    /// Blocked by it.
+    Blocked(Blocked),
+    /// A sub-task of it.
+    Parent(String),
+    /// In its sub-task order, at that place.
+    Order(String, usize),
+}
+
+/// Takes the tasks in `went` (short ids) out of the task as it is now: its `deps`, `blocked`,
+/// parent and sub-task order, in one change. What it took.
+pub(crate) fn unhook(project: &Project, task: &Task, went: &std::collections::HashSet<String>) -> Result<Vec<Hook>, String> {
+    let mut took = Vec::new();
+    update_if(project, task, |meta, _| {
+        took.extend(meta.deps.iter().enumerate().filter(|(_, id)| went.contains(*id)).map(|(at, id)| Hook::Dep(id.clone(), at)));
+        meta.deps.retain(|id| !went.contains(id));
+        took.extend(meta.blocked.take_if(|blocked| went.contains(&blocked.by)).map(Hook::Blocked));
+        took.extend(meta.parent.take_if(|parent| went.contains(parent)).map(Hook::Parent));
+        took.extend(meta.subtasks.iter().enumerate().filter(|(_, id)| went.contains(*id)).map(|(at, id)| Hook::Order(id.clone(), at)));
+        meta.subtasks.retain(|id| !went.contains(id));
+        !took.is_empty()
+    })?;
+    Ok(took)
+}
+
+/// Puts back what [`unhook`] took, where nothing took its place meanwhile.
+pub(crate) fn rehook(project: &Project, task: &Task, hooks: &[Hook]) -> Result<(), String> {
+    update_if(project, task, |meta, _| {
+        let mut changed = false;
+        for hook in hooks {
+            match hook {
+                Hook::Dep(id, at) if !meta.deps.contains(id) => meta.deps.insert((*at).min(meta.deps.len()), id.clone()),
+                Hook::Blocked(was) if meta.blocked.is_none() => meta.blocked = Some(was.clone()),
+                Hook::Parent(was) if meta.parent.is_none() => meta.parent = Some(was.clone()),
+                Hook::Order(id, at) if !meta.subtasks.contains(id) => meta.subtasks.insert((*at).min(meta.subtasks.len()), id.clone()),
+                _ => continue,
+            }
+            changed = true;
+        }
+        changed
+    })
+    .map(|_| ())
+}
+
 /// Marks the task blocked on `blocked` (`by`: `you`, a fox id or a task id), or clears it.
 pub fn set_blocked(project: &Project, task: &Task, blocked: Option<Blocked>) -> Result<Task, String> {
     let blocked = blocked
@@ -891,20 +1000,26 @@ pub fn edit(project: &Project, task: &Task, title: Option<&str>, body: Option<&s
     if title.is_none() && body.is_none() && append.is_none() {
         return Err("Say what to change: --title, --body, --body-file or --append.".into());
     }
-    let (before_title, before_body) = (task.title.clone(), task.body.trim().to_string());
-    let mut after_body = body.map(|body| body.trim().to_string()).unwrap_or_else(|| before_body.clone());
-    if let Some(append) = append.map(str::trim).filter(|append| !append.is_empty()) {
-        after_body = if after_body.is_empty() { append.to_string() } else { format!("{after_body}\n\n{append}") };
-    }
-    let after_title = title.map(str::to_string).unwrap_or_else(|| before_title.clone());
-    let (title_changed, body_changed) = (after_title != before_title, after_body != before_body);
-    if !title_changed && !body_changed {
-        return Ok(task.clone());
-    }
-    let updated = update_with_body(project, task, |meta, text| {
-        meta.title = after_title.clone();
-        *text = after_body.clone();
+    // Worked out from the task as it is now, so an append made meanwhile is kept.
+    let mut made_from = None;
+    let updated = update_if(project, task, |meta, text| {
+        let (before_title, before_body) = (meta.title.clone(), text.trim().to_string());
+        let mut after_body = body.map(|body| body.trim().to_string()).unwrap_or_else(|| before_body.clone());
+        if let Some(append) = append.map(str::trim).filter(|append| !append.is_empty()) {
+            after_body = if after_body.is_empty() { append.to_string() } else { format!("{after_body}\n\n{append}") };
+        }
+        let after_title = title.map(str::to_string).unwrap_or_else(|| before_title.clone());
+        if after_title == before_title && after_body == before_body {
+            return false;
+        }
+        meta.title.clone_from(&after_title);
+        text.clone_from(&after_body);
+        made_from = Some((before_title, before_body, after_title, after_body));
+        true
     })?;
+    // Nothing differs: nothing was written, and nothing is told.
+    let Some((before_title, before_body, after_title, after_body)) = made_from else { return Ok(updated) };
+    let (title_changed, body_changed) = (after_title != before_title, after_body != before_body);
     let ts = time::now();
     let mut made = Vec::new();
     if title_changed {
@@ -1474,6 +1589,9 @@ pub fn unarchive(project: &Project, task: &Task) -> Result<Task, String> {
     }
     update(project, &task, |meta| meta.archived = None)
 }
+
+#[cfg(test)]
+mod races;
 
 #[cfg(test)]
 pub(crate) mod tests {
