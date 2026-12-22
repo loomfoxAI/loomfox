@@ -44,6 +44,9 @@ pub(in crate::shell) struct Loaded {
     pub servers: Vec<Server>,
     pub error: Option<String>,
     pub loading: bool,
+    /// The folder Claude Code doesn't trust, whose own servers weren't checked
+    /// ([`mcp::Loaded::unchecked`]).
+    pub unchecked: Option<PathBuf>,
 }
 
 /// A sign-in running in a terminal of its own.
@@ -152,6 +155,15 @@ pub(in crate::shell) struct McpUi {
     pub changing: Option<String>,
     pub error: Option<String>,
     pub notice: Option<String>,
+    /// How the last Add went in each agent ([`mcp::run_plan`]).
+    pub results: Vec<mcp::Added>,
+    /// The agents Add writes into that are installed, read with the servers.
+    pub installed: Vec<mcp::Target>,
+    /// Turn off found several turned-on plugins of one name: (that name, their ids), to pick.
+    pub which: Option<(String, Vec<String>)>,
+    /// See why: for each server opened, the command it would start (to ask first), or why
+    /// Loomfox won't start it.
+    pub why_gate: HashMap<String, Result<String, String>>,
     pub signin: Option<SignIn>,
     /// The row opened (the panel's stopped server; Settings' Manage).
     pub open: Option<String>,
@@ -197,6 +209,10 @@ impl McpUi {
             changing: None,
             error: None,
             notice: None,
+            results: Vec::new(),
+            installed: vec![mcp::Target::Claude],
+            which: None,
+            why_gate: HashMap::new(),
             signin: None,
             open: None,
             why: HashMap::new(),
@@ -365,6 +381,12 @@ impl Shell {
     /// Reads the servers for `cwd` (None: Settings, all folders) unless they are being read or
     /// were read already; `again` reads them anyway.
     pub(in crate::shell) fn mcp_load(&mut self, cwd: Option<PathBuf>, again: bool, cx: &mut Context<Self>) {
+        self.mcp_load_in(cwd, again, false, cx);
+    }
+
+    /// [`Shell::mcp_load`]; `check_here` runs `claude mcp list` in a folder Claude Code doesn't
+    /// trust, once, because you clicked the button that names it.
+    pub(in crate::shell) fn mcp_load_in(&mut self, cwd: Option<PathBuf>, again: bool, check_here: bool, cx: &mut Context<Self>) {
         let key = cwd.clone().unwrap_or_else(home);
         let entry = self.mcp.loaded.entry(key.clone()).or_default();
         if entry.loading || (!again && (!entry.servers.is_empty() || entry.error.is_some())) {
@@ -372,17 +394,18 @@ impl Shell {
         }
         entry.loading = true;
         cx.notify();
-        let job = cx.background_spawn(async move { mcp::load(&home(), cwd.as_deref()) });
+        let job = cx.background_spawn(async move { (mcp::load(&home(), cwd.as_deref(), check_here), mcp::installed_targets()) });
         cx.spawn(async move |this, cx| {
-            let (servers, error) = job.await;
+            let (mcp::Loaded { servers, error, unchecked }, installed) = job.await;
             let _ = this.update(cx, |this, cx| {
+                this.mcp.installed = installed;
                 let names: Vec<String> = servers.iter().map(|server| server.name.clone()).collect();
                 if this.mcp.seen.note(&names, loomfox_core::time::now_secs())
                     && let Err(error) = this.mcp.seen.save()
                 {
                     eprintln!("loomfox: could not keep what MCP servers were seen: {error}");
                 }
-                this.mcp.loaded.insert(key, Loaded { servers, error, loading: false });
+                this.mcp.loaded.insert(key, Loaded { servers, error, loading: false, unchecked });
                 cx.notify();
             });
         })
@@ -410,6 +433,11 @@ impl Shell {
     /// The servers for the session's folder, for its agent, in the list's order.
     pub(in crate::shell) fn mcp_servers_for(&self, session: &McpSession) -> Vec<Server> {
         self.mcp_servers(session).0
+    }
+
+    /// The names of the installed agents Add writes into, as the form and the menu say them.
+    pub(in crate::shell) fn mcp_agents_line(&self) -> String {
+        self.mcp.installed.iter().map(|target| target.name()).collect::<Vec<_>>().join(", ")
     }
 
     fn mcp_servers(&self, session: &McpSession) -> (Vec<Server>, bool, Option<String>) {
@@ -578,7 +606,11 @@ impl Shell {
                 filters = filters.child(filter(id, t!(key, count = count).into(), None, which, cx));
             }
         }
-        let mut rows: Vec<AnyElement> = shown.iter().enumerate().map(|(ix, server)| self.mcp_server_row(ix, server, session, fresh(server), after(server), theme, cx)).collect();
+        let mut rows: Vec<AnyElement> = Vec::new();
+        if let Some(folder) = self.mcp.loaded.get(&session.cwd).and_then(|loaded| loaded.unchecked.clone()) {
+            rows.push(self.mcp_unchecked_card(&folder, theme, cx));
+        }
+        rows.extend(shown.iter().enumerate().map(|(ix, server)| self.mcp_server_row(ix, server, session, fresh(server), after(server), theme, cx)));
         let quiet = |text: String| div().px_4().py_3().text_size(px(12.5)).line_height(px(18.0)).text_color(theme.muted_foreground).child(text).into_any_element();
         if !query.trim().is_empty() {
             rows.push(quiet(if shown.is_empty() { t!("mcp.none_found").into() } else { t!("mcp.shown_of", shown = shown.len(), total = servers.len()).into() }));
@@ -603,9 +635,13 @@ impl Shell {
         if let Some(error) = &self.mcp.error {
             rows.push(div().px_4().py_2().text_size(px(12.0)).text_color(brand::apricot()).child(error.clone()).into_any_element());
         }
+        if let Some(which) = self.mcp_which(theme, cx) {
+            rows.push(which);
+        }
         if let Some(notice) = &self.mcp.notice {
             rows.push(quiet(notice.clone()));
         }
+        rows.extend(self.mcp_results(theme));
         if query.trim().is_empty() && (!loading || !servers.is_empty()) {
             let cwd = session.cwd.clone();
             rows.push(
@@ -637,6 +673,88 @@ impl Shell {
             .child(div().flex_none().h(px(1.0)).bg(theme.border))
             .child(ScrollArea::new("mcp-scroll").flex_1().min_h_0().child(div().flex().flex_col().children(rows)))
             .into_any_element()
+    }
+
+    /// A folder Claude Code doesn't trust: its own servers weren't started to check them, and
+    /// a button that names it checks them there once.
+    fn mcp_unchecked_card(&self, folder: &Path, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let name = folder.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| folder.display().to_string());
+        let cwd = folder.to_path_buf();
+        div()
+            .mx_4()
+            .my(px(10.0))
+            .p(px(14.0))
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(theme.border)
+            .bg(rgb(0x121214))
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(div().text_size(px(13.0)).font_weight(FontWeight::BOLD).text_color(theme.foreground).child(t!("mcp.unchecked_title", folder = name).to_string()))
+            .child(div().text_size(px(12.5)).line_height(px(18.0)).text_color(theme.muted_foreground).child(t!("mcp.unchecked_body").to_string()))
+            .child(div().pt(px(4.0)).flex().child(probed(
+                "mcp-check-here",
+                pill_button("mcp-check-here", t!("mcp.unchecked_go", folder = name).into(), false, None, theme)
+                    .on_click(cx.listener(move |this, _, _, cx| this.mcp_load_in(Some(cwd.clone()), true, true, cx))),
+            )))
+            .into_any_element()
+    }
+
+    /// How the last Add went, a line per agent: added, added without the secrets it can't take
+    /// safely (named, to set there), or why not.
+    fn mcp_results(&self, theme: &Theme) -> Vec<AnyElement> {
+        self.mcp
+            .results
+            .iter()
+            .enumerate()
+            .map(|(ix, added)| {
+                let agent = added.target.name();
+                let (glyph, color, text) = match &added.result {
+                    Ok(missing) if missing.is_empty() => (CIRCLE_CHECK, brand::success(), t!("mcp.result_added", agent = agent).to_string()),
+                    Ok(missing) => (CIRCLE_HELP, brand::fox_orange(), t!("mcp.result_missing", agent = agent, keys = missing.join(", ")).to_string()),
+                    Err(error) if *error == mcp::local_only(added.target) => (CIRCLE_HELP, theme.muted_foreground, t!("mcp.result_local", agent = agent).to_string()),
+                    Err(error) => (CIRCLE_X, theme.destructive, t!("mcp.result_failed", agent = agent, error = error).to_string()),
+                };
+                probed(
+                    format!("mcp-result-{ix}"),
+                    div()
+                        .px_4()
+                        .py(px(6.0))
+                        .flex()
+                        .items_start()
+                        .gap(px(8.0))
+                        .child(div().pt(px(2.0)).child(icon(glyph).size(px(14.0)).text_color(color)))
+                        .child(div().flex_1().min_w_0().text_size(px(12.5)).line_height(px(18.0)).text_color(theme.foreground).child(text)),
+                )
+                .into_any_element()
+            })
+            .collect()
+    }
+
+    /// Turn off found more than one turned-on plugin of that name: each by its full id, to pick.
+    fn mcp_which(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (name, ids) = self.mcp.which.clone()?;
+        Some(
+            div()
+                .px_4()
+                .py(px(10.0))
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(div().text_size(px(12.5)).line_height(px(18.0)).text_color(theme.foreground).child(t!("mcp.which_one", name = name).to_string()))
+                .child(div().flex().flex_wrap().gap(px(8.0)).children(ids.into_iter().enumerate().map(|(ix, id)| {
+                    let pick = id.clone();
+                    probed(
+                        format!("mcp-which-{ix}"),
+                        pill_button(("mcp-which", ix), id.into(), false, None, theme).on_click(cx.listener(move |this, _, _, cx| {
+                            this.mcp.which = None;
+                            this.mcp_turn_off_plugin(pick.clone(), cx);
+                        })),
+                    )
+                })))
+                .into_any_element(),
+        )
     }
 
     /// One server's row: its mark, name, line and action; a sign-in or a stopped server opens
@@ -681,13 +799,12 @@ impl Shell {
                     )
                 },
                 Status::Failed => {
-                    let cwd = session.cwd.clone();
                     let server = server.clone();
                     probed(
                         format!("mcp-why-{ix}"),
                         pill_button(("mcp-why", ix), t!("mcp.see_why").into(), false, None, theme).on_click(cx.listener(move |this, _, _, cx| {
                             this.mcp.open = Some(server.name.clone());
-                            this.mcp_why(&server, &cwd, cx);
+                            this.mcp_why_open(&server, cx);
                         })),
                     )
                 },
@@ -731,9 +848,8 @@ impl Shell {
         } else {
             action
         };
-        let logo = crate::shell::atoms::logos::connector_logo(&server.connector(), 26.0);
+        let logo = crate::shell::atoms::logos::server_logo(server, 26.0);
         let opens = server.clone();
-        let opens_cwd = session.cwd.clone();
         let top = div()
             .id(("mcp-row-top", ix))
             .w_full()
@@ -748,7 +864,7 @@ impl Shell {
                         this.mcp.open = None;
                     } else {
                         this.mcp.open = Some(opens.name.clone());
-                        this.mcp_why(&opens, &opens_cwd, cx);
+                        this.mcp_why_open(&opens, cx);
                     }
                     cx.notify();
                 } else {
@@ -826,7 +942,7 @@ impl Shell {
             Scope::Local(folder) | Scope::Project(folder) => {
                 t!("mcp.only", project = folder.file_name().map(|name| name.to_string_lossy().to_string()).unwrap_or_default()).to_string()
             },
-            Scope::Plugin(plugin) => t!("mcp.in_plugin", plugin = mcp::pretty(plugin)).to_string(),
+            Scope::Plugin(_) => t!("mcp.in_plugin", plugin = server.scope.plugin_name().unwrap_or_default()).to_string(),
             Scope::ClaudeAi => t!("mcp.from_claude_ai").to_string(),
         };
         let mut controls: Vec<AnyElement> = Vec::new();
@@ -891,15 +1007,32 @@ impl Shell {
 
     /// Turn off on a plugin's server: `claude plugin disable`, which turns off the whole plugin
     /// (its servers, skills and commands) until it is turned on again.
+    /// `plugin` is its full `name@marketplace` when Loomfox read it from the install; a bare name
+    /// (only `claude mcp list` named it) is turned off only when exactly one turned-on plugin
+    /// has it, else Which one? asks.
     fn mcp_turn_off_plugin(&mut self, plugin: String, cx: &mut Context<Self>) {
         if self.mcp.changing.is_some() {
             return;
         }
-        let done = t!("mcp.done_turned_off", name = mcp::pretty(&plugin)).to_string();
-        self.mcp.changing = Some(plugin.clone());
+        let bare = plugin.split('@').next().unwrap_or(&plugin).to_string();
+        let id = match mcp::installed_plugin(&home(), &plugin) {
+            Ok(id) => id,
+            Err(ids) if ids.len() > 1 => {
+                self.mcp.which = Some((bare, ids));
+                cx.notify();
+                return;
+            },
+            Err(_) => {
+                self.mcp.error = Some(t!("mcp.no_such_plugin", name = bare).into());
+                cx.notify();
+                return;
+            },
+        };
+        let done = t!("mcp.done_turned_off", name = bare).to_string();
+        self.mcp.which = None;
+        self.mcp.changing = Some(id.clone());
         cx.notify();
         let job = cx.background_spawn(async move {
-            let id = mcp::installed_plugin(&home(), &plugin).unwrap_or(plugin);
             let out = mcp::run(Agent::Claude, &mcp::plugin_switch_args(&id, false), &home(), mcp::CHANGE_TIMEOUT)?;
             if out.ok() { Ok(()) } else { Err(out.said()) }
         });
@@ -945,8 +1078,39 @@ impl Shell {
                 )
             },
             Some(None) => Some(div().text_size(px(12.5)).text_color(theme.muted_foreground).child(t!("mcp.started_fine").to_string())),
-            None => None,
+            // Not run yet: what it would start, to ask first; or why it won't be started.
+            None => match self.mcp.why_gate.get(&server.name) {
+                Some(Ok(command)) => Some(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(div().text_size(px(12.5)).line_height(px(18.0)).text_color(theme.muted_foreground).child(t!("mcp.why_ask").to_string()))
+                        .child(
+                            probed(
+                                "mcp-why-command",
+                                div()
+                                    .p(px(10.0))
+                                    .rounded(px(8.0))
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .bg(rgb(0x121214))
+                                    .text_size(px(12.5))
+                                    .line_height(px(18.0))
+                                    .text_color(theme.foreground)
+                                    .child(command.clone()),
+                            ),
+                        )
+                        .when(!server.transport.env.is_empty(), |this| {
+                            this.child(div().text_size(px(12.0)).text_color(theme.muted_foreground).child(t!("mcp.why_env", keys = server.transport.env.keys().cloned().collect::<Vec<_>>().join(", ")).to_string()))
+                        }),
+                ),
+                Some(Err(refused)) => Some(div().child(probed("mcp-why-refused", div().text_size(px(12.5)).line_height(px(18.0)).text_color(brand::apricot()).child(refused.clone())))),
+                None => None,
+            },
         };
+        let ran = why.is_some();
+        let may_run = !matches!(self.mcp.why_gate.get(&server.name), Some(Err(_)));
         let (again, edit, remove) = (server.clone(), server.clone(), server.clone());
         let cwd = session.cwd.clone();
         div()
@@ -961,14 +1125,17 @@ impl Shell {
                     .flex()
                     .flex_wrap()
                     .gap(px(8.0))
-                    .child(probed(
-                        "mcp-try-again",
-                        pill_button("mcp-try-again", t!("mcp.try_again").into(), false, Some(ROTATE_CCW), theme).on_click(cx.listener(move |this, _, _, cx| {
-                            this.mcp_why(&again, &cwd, cx);
-                            let cwd = cwd.clone();
-                            this.mcp_load(Some(cwd), true, cx);
-                        })),
-                    ))
+                    .when(may_run, |this| {
+                        let (id, label) = if ran { ("mcp-try-again", t!("mcp.try_again")) } else { ("mcp-why-run", t!("mcp.why_run")) };
+                        this.child(probed(
+                            id,
+                            pill_button(id, label.into(), !ran, Some(ROTATE_CCW), theme).on_click(cx.listener(move |this, _, _, cx| {
+                                this.mcp_why(&again, &cwd, cx);
+                                let cwd = cwd.clone();
+                                this.mcp_load(Some(cwd), true, cx);
+                            })),
+                        ))
+                    })
                     .when(server.scope.editable(), |this| {
                         this.child(probed(
                             "mcp-edit",
@@ -1202,8 +1369,9 @@ impl Shell {
                     ))
                     .child(div().h(px(10.0)))
             })
-            .child(help(t!("mcp.saved_help", agent = session.agent.name()).into()))
+            .child(help(if editing { t!("mcp.saved_help_edit").into() } else { t!("mcp.saved_help", agents = self.mcp_agents_line()).into() }))
             .children(self.mcp.error.clone().map(|error| div().pt_1().text_size(px(12.0)).text_color(brand::apricot()).child(error)))
+            .children(self.mcp_results(theme))
             .child(
                 div()
                     .pt(px(12.0))
@@ -1285,7 +1453,8 @@ impl Shell {
             }
         }
         let help = |text: String| div().text_size(px(12.0)).line_height(px(18.0)).text_color(theme.muted_foreground).child(text);
-        let dropped = (!headers && !old.transport.headers.is_empty()) || (!env && !old.transport.env.is_empty());
+        // What the new address or command doesn't get, by name, to type again.
+        let dropped = typed.as_ref().map_or_else(|| mcp::dropped_keys(&old.transport, &mcp::Transport::default()), |spec| mcp::dropped_keys(&old.transport, &spec.transport));
         Some(
             div()
                 .flex()
@@ -1293,7 +1462,7 @@ impl Shell {
                 .gap(px(6.0))
                 .child(div().text_size(px(12.5)).font_weight(FontWeight::BOLD).text_color(theme.foreground).child(t!("mcp.kept_title").to_string()))
                 .when(!chips.is_empty(), |this| this.child(div().flex().flex_wrap().gap(px(6.0)).children(chips)).child(help(t!("mcp.kept_help").into())))
-                .when(dropped, |this| this.child(help(t!("mcp.kept_dropped").into())))
+                .when(!dropped.is_empty(), |this| this.child(probed("mcp-dropped", help(t!("mcp.kept_dropped", keys = dropped.join(", ")).into()))))
                 .child(div().h(px(10.0))),
         )
     }
@@ -1363,53 +1532,44 @@ impl Shell {
                 spec.transport.env = old.transport.env.iter().filter(|(key, _)| self.mcp.kept_env.contains(key)).map(|(key, value)| (key.clone(), value.clone())).collect();
             }
         }
-        let agent = old.as_ref().and_then(|old| old.agents.first().copied()).unwrap_or(session.agent);
-        let cwd = session.cwd.clone();
-        let server = Server { name: spec.name.clone(), scope: Scope::User, transport: spec.transport.clone(), agents: vec![agent], status: Status::Unknown };
-        let args = match agent {
-            Agent::Claude => mcp::claude_add_args(&spec, &scope),
-            Agent::Codex => mcp::codex_add_args(&server),
+        let folder = session.cwd.clone();
+        let server = Server { name: spec.name.clone(), scope: Scope::User, transport: spec.transport.clone(), agents: vec![session.agent], status: Status::Unknown };
+        // Add goes into every installed agent; Edit changes it where it is.
+        let plan = match &old {
+            Some(old) => mcp::edit_plan(old, &server, &scope, &folder, &home()),
+            None => mcp::add_plan(&server, &scope, &folder, &home(), &self.mcp.installed),
         };
         let shown = server.display();
         self.mcp.changing = Some(spec.name.clone());
         self.mcp.error = None;
+        self.mcp.results.clear();
         cx.notify();
         let added = spec.name.clone();
-        let job = cx.background_spawn(async move {
-            if let Some(old) = &old {
-                let remove = match agent {
-                    Agent::Claude => mcp::claude_remove_args(old),
-                    Agent::Codex => vec!["mcp".into(), "remove".into(), old.name.clone()],
-                };
-                let out = mcp::run(agent, &remove, &cwd, mcp::CHANGE_TIMEOUT)?;
-                if !out.ok() {
-                    return Err(out.said());
-                }
-            }
-            let out = mcp::run(agent, &args, &cwd, mcp::CHANGE_TIMEOUT)?;
-            if out.ok() { Ok(()) } else { Err(out.said()) }
-        });
+        let job = cx.background_spawn(async move { mcp::run_plan(&plan, &mcp::find) });
         cx.spawn(async move |this, cx| {
-            let result = job.await;
+            let results = job.await;
             let _ = this.update(cx, |this, cx| {
                 this.mcp.changing = None;
-                match result {
-                    Ok(()) => {
-                        let now = loomfox_core::time::now_secs();
-                        this.mcp.seen.first.insert(added.clone(), now);
-                        this.mcp.seen.changed.insert(added.clone(), now);
-                        if let Err(error) = this.mcp.seen.save() {
-                            eprintln!("loomfox: could not keep the MCP server added: {error}");
-                        }
-                        this.mcp.adding = false;
-                        this.mcp.editing = None;
-                        this.mcp.notice = Some(t!("mcp.done_added", name = shown).into());
-                        this.mcp.add_target.update(cx, |input, cx| input.prefill("", cx));
-                        this.mcp.add_name.update(cx, |input, cx| input.prefill("", cx));
-                        this.mcp_reload_all(cx);
-                    },
-                    Err(error) => this.mcp.error = Some(error),
+                let any = results.iter().any(|added| added.result.is_ok());
+                if any {
+                    let now = loomfox_core::time::now_secs();
+                    this.mcp.seen.first.insert(added.clone(), now);
+                    this.mcp.seen.changed.insert(added.clone(), now);
+                    if let Err(error) = this.mcp.seen.save() {
+                        eprintln!("loomfox: could not keep the MCP server added: {error}");
+                    }
+                    this.mcp.adding = false;
+                    this.mcp.editing = None;
+                    this.mcp.notice = Some(t!("mcp.done_added", name = shown).into());
+                    this.mcp.add_target.update(cx, |input, cx| input.prefill("", cx));
+                    this.mcp.add_name.update(cx, |input, cx| input.prefill("", cx));
+                    this.mcp_reload_all(cx);
+                } else if let [only] = results.as_slice()
+                    && let Err(error) = &only.result
+                {
+                    this.mcp.error = Some(error.clone());
                 }
+                this.mcp.results = results;
                 cx.notify();
             });
         })
@@ -1451,16 +1611,8 @@ impl Shell {
         let shown = server.display();
         self.mcp.changing = Some(server.name.clone());
         cx.notify();
-        let job = cx.background_spawn(async move {
-            let from = server.scope.folder().map(Path::to_path_buf).unwrap_or_else(home);
-            let out = mcp::run(Agent::Claude, &mcp::claude_remove_args(&server), &from, mcp::CHANGE_TIMEOUT)?;
-            if !out.ok() {
-                return Err(out.said());
-            }
-            let (scope, cwd) = if only { ("local", folder) } else { ("user", home()) };
-            let out = mcp::run(Agent::Claude, &mcp::claude_add_args(&mcp::spec_of(&server), scope), &cwd, mcp::CHANGE_TIMEOUT)?;
-            if out.ok() { Ok(()) } else { Err(out.said()) }
-        });
+        let change = mcp::move_change(&server, only, &folder, &home());
+        let job = cx.background_spawn(async move { mcp::run_change(&change, &mcp::find).map(|_| ()) });
         self.mcp_after(job, t!("mcp.done_added", name = shown).into(), cx);
     }
 
@@ -1485,19 +1637,26 @@ impl Shell {
             return;
         }
         let shown = server.display();
-        let name = server.name.clone();
         self.mcp.changing = Some(server.name.clone());
+        self.mcp.results.clear();
         cx.notify();
-        let job = cx.background_spawn(async move {
-            let args = match agent {
-                Agent::Codex => mcp::codex_add_args(&server),
-                Agent::Claude => mcp::claude_add_args(&mcp::spec_of(&server), "user"),
-            };
-            let out = mcp::run(agent, &args, &home(), mcp::CHANGE_TIMEOUT)?;
-            if out.ok() { Ok(()) } else { Err(out.said()) }
-        });
-        let _ = name;
-        self.mcp_after(job, t!("mcp.done_added", name = shown).into(), cx);
+        let target = mcp::Target::of(agent);
+        let change = mcp::copy_change(&server, target, &home());
+        // Its secrets don't go on Codex's command line: the line names what to set there.
+        let job = cx.background_spawn(async move { vec![mcp::Added { target, result: mcp::run_change(&change, &mcp::find) }] });
+        cx.spawn(async move |this, cx| {
+            let results = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.mcp.changing = None;
+                if results.iter().any(|added| added.result.is_ok()) {
+                    this.mcp.notice = Some(t!("mcp.done_added", name = shown).into());
+                    this.mcp_reload_all(cx);
+                }
+                this.mcp.results = results;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// When a change ends: what it said, and every list read again.
@@ -1522,7 +1681,21 @@ impl Shell {
 
     // Why it stopped.
 
+    /// Opens why `server` stopped, without starting anything: the command it would run, to ask
+    /// first, or why Loomfox won't start it ([`mcp::why_gate`]).
+    pub(in crate::shell) fn mcp_why_open(&mut self, server: &Server, cx: &mut Context<Self>) {
+        let gate = mcp::why_gate(&home(), server).ok_or_else(|| t!("mcp.why_refused").to_string());
+        self.mcp.why_gate.insert(server.name.clone(), gate);
+        cx.notify();
+    }
+
+    /// Starts `server`'s command to see why it stops: only after you asked for it with the
+    /// command shown, and never for a project's server your own settings haven't approved.
     pub(in crate::shell) fn mcp_why(&mut self, server: &Server, cwd: &Path, cx: &mut Context<Self>) {
+        if mcp::why_gate(&home(), server).is_none() {
+            self.mcp_why_open(server, cx);
+            return;
+        }
         if !self.mcp.probing.insert(server.name.clone()) {
             return;
         }

@@ -64,6 +64,14 @@ pub enum Scope {
 }
 
 impl Scope {
+    /// A plugin's name without its marketplace (`vercel@official` → `vercel`).
+    pub fn plugin_name(&self) -> Option<&str> {
+        match self {
+            Scope::Plugin(id) => id.split('@').next(),
+            _ => None,
+        }
+    }
+
     /// The `-s` value `claude mcp add` and `remove` take, for the scopes they handle.
     pub fn flag(&self) -> Option<&'static str> {
         match self {
@@ -175,8 +183,10 @@ pub struct Server {
 }
 
 impl Server {
-    /// The name people see: a claude.ai connector without its prefix, a plugin's by its plugin,
-    /// a plain lower-case name with a capital.
+    /// The name people see: a claude.ai connector without its prefix; a known service by its
+    /// proper name ("ElevenLabs") when its address or package is that service's and its key
+    /// names it; else the key as written. Never from the key alone: a server called `stripe`
+    /// somewhere else isn't Stripe.
     pub fn display(&self) -> String {
         let bare = if let Some(rest) = self.name.strip_prefix("claude.ai ") {
             return rest.to_string();
@@ -185,11 +195,18 @@ impl Server {
         } else {
             self.name.clone()
         };
-        // A server the connectors list knows goes by its name there ("GitHub").
-        match loomfox_core::worker::entry_for(&self.connector()) {
-            Some(entry) if entry.id.eq_ignore_ascii_case(&bare) => entry.name.clone(),
-            _ => pretty(&bare),
+        let key = slug(&bare);
+        match known_service(&self.transport) {
+            Some((id, name)) if !key.is_empty() && (key.contains(id) || id.contains(&key)) => name.to_string(),
+            _ => bare,
         }
+    }
+
+    /// The connectors list's entry for this server, found by its address or package only (for
+    /// its logo): None for one the list doesn't know, whatever it is called.
+    pub fn catalog_id(&self) -> Option<&'static str> {
+        let by_address = loomfox_core::worker::Connector { command: self.transport.command.clone(), args: self.transport.args.clone(), url: self.transport.url.clone(), ..loomfox_core::worker::Connector::default() };
+        loomfox_core::worker::entry_for(&by_address).map(|entry| entry.id.as_str())
     }
 
     /// The same server as a bots' connector (Settings › Connectors › Bots), named as shown.
@@ -198,7 +215,8 @@ impl Server {
         let bare = bare.strip_prefix("plugin:").map(|rest| rest.rsplit(':').next().unwrap_or(rest)).unwrap_or(bare);
         loomfox_core::worker::Connector {
             id: slug(bare),
-            name: pretty(bare),
+            name: self.display(),
+            catalog: self.catalog_id().unwrap_or_default().to_string(),
             command: self.transport.command.clone(),
             args: self.transport.args.clone(),
             url: self.transport.url.clone(),
@@ -214,6 +232,50 @@ impl Server {
     pub fn in_codex(&self) -> bool {
         self.agents.contains(&Agent::Codex)
     }
+}
+
+/// Services known by their address or package, beyond the connectors list: (host or
+/// package, id, proper name). A host matches itself and its subdomains.
+const KNOWN: &[(&str, &str, &str)] = &[
+    ("elevenlabs.io", "elevenlabs", "ElevenLabs"),
+    ("context7.com", "context7", "Context7"),
+    ("@upstash/context7-mcp", "context7", "Context7"),
+    ("vercel.com", "vercel", "Vercel"),
+    ("cloudflare.com", "cloudflare", "Cloudflare"),
+    ("supabase.com", "supabase", "Supabase"),
+    ("@supabase/mcp-server-supabase", "supabase", "Supabase"),
+    ("sentry.dev", "sentry", "Sentry"),
+    ("atlassian.com", "atlassian", "Atlassian"),
+    ("asana.com", "asana", "Asana"),
+    ("hubspot.com", "hubspot", "HubSpot"),
+    ("paypal.com", "paypal", "PayPal"),
+    ("webflow.com", "webflow", "Webflow"),
+    ("@playwright/mcp", "playwright", "Playwright"),
+    ("figma.com", "figma", "Figma"),
+    ("githubcopilot.com", "github", "GitHub"),
+    ("linear.app", "linear", "Linear"),
+    ("notion.com", "notion", "Notion"),
+    ("stripe.com", "stripe", "Stripe"),
+    ("slack.com", "slack", "Slack"),
+    ("resend.com", "resend", "Resend"),
+];
+
+/// The known service `transport` reaches, by its URL's host or its command's package:
+/// (id, proper name).
+pub fn known_service(transport: &Transport) -> Option<(&'static str, &'static str)> {
+    let host = url::Url::parse(&transport.url).ok().and_then(|url| url.host_str().map(str::to_ascii_lowercase));
+    let package = |arg: &str| match arg.rfind('@') {
+        Some(at) if at > 0 => arg[..at].to_string(),
+        _ => arg.to_string(),
+    };
+    KNOWN.iter().find_map(|(key, id, name)| {
+        let hit = if key.contains('.') && !key.starts_with('@') {
+            host.as_deref().is_some_and(|host| host == *key || host.ends_with(&format!(".{key}")))
+        } else {
+            !transport.is_remote() && transport.args.iter().any(|arg| package(arg) == *key)
+        };
+        hit.then_some((*id, *name))
+    })
 }
 
 /// A plain lower-case name with a capital ("context7" is "Context7"); one with a dash, an
@@ -323,12 +385,25 @@ pub fn is_enabled(enabled: &HashMap<String, bool>, id: &str) -> bool {
     enabled.get(id).copied().unwrap_or(true)
 }
 
-/// The installed plugin called `name` (as `plugin:<name>:<server>` names it): its
-/// `name@marketplace`, what `claude plugin enable` / `disable` take (a bare name can be in two
-/// marketplaces).
-pub fn installed_plugin(home: &Path, name: &str) -> Option<String> {
-    let installed = read_json(&home.join(".claude/plugins/installed_plugins.json"))?;
-    installed.get("plugins")?.as_object()?.keys().find(|id| id.split('@').next() == Some(name)).cloned()
+/// The installed plugin a server's [`Scope::Plugin`] names, as `claude plugin enable` /
+/// `disable` take it: its `name@marketplace` when known. A bare name (from `claude mcp list`
+/// alone) is looked up among the turned-on installed plugins; none, or more than one, is an
+/// Err with the candidates, never a guess.
+pub fn installed_plugin(home: &Path, plugin: &str) -> Result<String, Vec<String>> {
+    if plugin.contains('@') {
+        return Ok(plugin.to_string());
+    }
+    let enabled = read_enabled(&home.join(".claude/plugins"));
+    let ids: Vec<String> = read_json(&home.join(".claude/plugins/installed_plugins.json"))
+        .and_then(|installed| installed.get("plugins").and_then(Value::as_object).map(|all| all.keys().cloned().collect::<Vec<String>>()))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|id| id.split('@').next() == Some(plugin) && is_enabled(&enabled, id))
+        .collect();
+    match ids.as_slice() {
+        [one] => Ok(one.clone()),
+        _ => Err(ids),
+    }
 }
 
 /// `claude plugin enable` / `disable`'s arguments.
@@ -347,12 +422,14 @@ pub fn read_plugins(home: &Path) -> Vec<Server> {
             continue;
         }
         let plugin = key.split('@').next().unwrap_or(key).to_string();
+        let id = key.clone();
         let Some(path) = installs.as_array().and_then(|list| list.first()).and_then(|install| install.get("installPath")).and_then(Value::as_str) else {
             continue;
         };
         let Some(json) = read_json(&Path::new(path).join(".mcp.json")) else { continue };
         let object = json.get("mcpServers").unwrap_or(&json);
-        for mut server in servers_in(Some(object), &Scope::Plugin(plugin.clone()), Agent::Claude) {
+        // The full `name@marketplace`: Turn off must name exactly this one.
+        for mut server in servers_in(Some(object), &Scope::Plugin(id.clone()), Agent::Claude) {
             server.name = format!("plugin:{plugin}:{}", server.name);
             servers.push(server);
         }
@@ -424,20 +501,28 @@ pub struct Listed {
 }
 
 /// The servers `claude mcp list` printed; other lines ("Checking MCP server health…") are left.
+/// Nothing printed is taken on trust: a line with a control character in it, or a name printed
+/// twice saying different things, is Not checked (and printed once), never one of them picked.
 pub fn parse_list(output: &str) -> Vec<Listed> {
-    output
-        .lines()
-        .filter_map(|line| {
-            let line = line.trim();
-            let (name, rest) = line.split_once(": ")?;
-            let (target, status) = rest.rsplit_once(" - ")?;
-            if name.is_empty() || name.contains(' ') && !name.starts_with("claude.ai ") {
-                return None;
-            }
-            let target = target.trim().trim_end_matches(" (HTTP)").trim_end_matches(" (SSE)").trim_end_matches(" (stdio)").to_string();
-            Some(Listed { name: name.to_string(), target, status: Status::parse(status) })
-        })
-        .collect()
+    let mut listed: Vec<Listed> = Vec::new();
+    for line in output.split('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line).trim_matches(' ');
+        let Some((name, rest)) = line.split_once(": ") else { continue };
+        let Some((target, status)) = rest.rsplit_once(" - ") else { continue };
+        if name.is_empty() || name.contains(' ') && !name.starts_with("claude.ai ") {
+            continue;
+        }
+        let odd = line.chars().any(char::is_control);
+        let clean = |text: &str| text.chars().filter(|c| !c.is_control()).collect::<String>();
+        let target = clean(target.trim().trim_end_matches(" (HTTP)").trim_end_matches(" (SSE)").trim_end_matches(" (stdio)"));
+        let line = Listed { name: clean(name), target, status: if odd { Status::NotChecked } else { Status::parse(status) } };
+        match listed.iter_mut().find(|seen| seen.name == line.name) {
+            Some(seen) if *seen != line => seen.status = Status::NotChecked,
+            Some(_) => {},
+            None => listed.push(line),
+        }
+    }
+    listed
 }
 
 /// `servers` with what `listed` says: each status, and the servers only the command knows
@@ -606,11 +691,11 @@ pub fn name_from(target: &str) -> String {
 /// What an edit may keep of a server's secrets when its address changes from `old` to `new`:
 /// (headers, environment). Headers stay only when both are remote on the same origin (scheme,
 /// host and port; so never across an https→http downgrade); environment only when both are
-/// commands with the same program and package. Anything else would hand one server's
-/// credentials to another.
+/// commands with exactly the same program and arguments: any change to them can run other code
+/// (another image, an injected `--package`), which must not get the old secrets.
 pub fn may_keep(old: &Transport, new: &Transport) -> (bool, bool) {
     let headers = old.is_remote() && new.is_remote() && same_origin(&old.url, &new.url);
-    let env = !old.is_remote() && !new.is_remote() && old.command == new.command && package(&old.args) == package(&new.args);
+    let env = !old.is_remote() && !new.is_remote() && old.command == new.command && old.args == new.args;
     (headers, env)
 }
 
@@ -620,9 +705,18 @@ fn same_origin(old: &str, new: &str) -> bool {
     old.scheme() == new.scheme() && old.host_str().is_some() && old.host_str() == new.host_str() && old.port_or_known_default() == new.port_or_known_default()
 }
 
-/// The package a command runs: its first word that isn't a flag (`-y @acme/mcp` → `@acme/mcp`).
-fn package(args: &[String]) -> Option<&str> {
-    args.iter().map(String::as_str).find(|arg| !arg.starts_with('-'))
+/// The names (never the values) of `old`'s environment variables and headers an edit to `new`
+/// drops ([`may_keep`]): the form lists them, so you type them again.
+pub fn dropped_keys(old: &Transport, new: &Transport) -> Vec<String> {
+    let (headers, env) = may_keep(old, new);
+    let mut keys: Vec<String> = Vec::new();
+    if !env {
+        keys.extend(old.env.keys().cloned());
+    }
+    if !headers {
+        keys.extend(old.headers.iter().map(|header| header_name(header).to_string()));
+    }
+    keys
 }
 
 /// A header's name (`Authorization: Bearer …` → `Authorization`), for showing what is kept.
@@ -714,30 +808,6 @@ pub fn parse_add(input: &str) -> Result<AddSpec, String> {
         spec.transport.kind = if kind.is_empty() { "stdio".into() } else { kind };
     }
     Ok(spec)
-}
-
-/// `claude mcp add`'s arguments for `spec` in `scope` (`user` or `local`). The name goes first,
-/// since `-e` takes every word after it.
-pub fn claude_add_args(spec: &AddSpec, scope: &str) -> Vec<String> {
-    let mut args: Vec<String> = vec!["mcp".into(), "add".into(), spec.name.clone(), "--scope".into(), scope.into()];
-    let transport = &spec.transport;
-    if transport.is_remote() {
-        args.extend(["--transport".into(), if transport.kind == "stdio" { "http".into() } else { transport.kind.clone() }]);
-    }
-    for (key, value) in &transport.env {
-        args.extend(["-e".into(), format!("{key}={value}")]);
-    }
-    for header in &transport.headers {
-        args.extend(["-H".into(), header.clone()]);
-    }
-    args.push("--".into());
-    if transport.is_remote() {
-        args.push(transport.url.clone());
-    } else {
-        args.push(transport.command.clone());
-        args.extend(transport.args.iter().cloned());
-    }
-    args
 }
 
 /// A server as Claude Code's own JSON (`claude mcp add-json`): type, then the address or the
@@ -861,19 +931,16 @@ pub fn find_imports(places: &Places, into: Agent, have: &[Server]) -> Vec<Found>
     found
 }
 
-/// The arguments (and stdin) that add a found server to `into`, for every project.
-pub fn import_args(found: &Found, into: Agent) -> (Vec<String>, Option<String>) {
-    match into {
-        Agent::Claude => (claude_add_json_args(&found.name, "user"), Some(claude_json_of(&found.transport).to_string())),
-        Agent::Codex => {
-            let server = Server { name: found.name.clone(), scope: Scope::User, transport: found.transport.clone(), agents: vec![Agent::Codex], status: Status::Unknown };
-            (codex_add_args(&server), None)
-        },
-    }
+/// The names of a server's secrets an agent's add command can't take off the command line
+/// (its environment's keys and headers' names): the agent gets the server without them, and
+/// they are named for setting in that agent.
+pub fn secret_names(transport: &Transport) -> Vec<String> {
+    transport.env.keys().cloned().chain(transport.headers.iter().map(|header| header_name(header).to_string())).collect()
 }
 
-/// `codex mcp add`'s arguments for the same server: `--url` for a remote one, `--env` and the
-/// command after `--` for a local one.
+/// `codex mcp add`'s arguments for the same server: `--url` for a remote one, the command after
+/// `--` for a local one. Never its environment's values or headers: `codex mcp add` takes them
+/// only as arguments, which every process can read; [`secret_names`] says what to set.
 pub fn codex_add_args(server: &Server) -> Vec<String> {
     let transport = &server.transport;
     let mut args: Vec<String> = vec!["mcp".into(), "add".into(), codex_name(&server.name)];
@@ -881,13 +948,215 @@ pub fn codex_add_args(server: &Server) -> Vec<String> {
         args.extend(["--url".into(), transport.url.clone()]);
         return args;
     }
-    for (key, value) in &transport.env {
-        args.extend(["--env".into(), format!("{key}={value}")]);
-    }
     args.push("--".into());
     args.push(transport.command.clone());
     args.extend(transport.args.iter().cloned());
     args
+}
+
+/// `gemini mcp add`'s arguments, for all projects (`--scope user`): the transport, the name,
+/// then the URL or the command, its arguments after `--` when one looks like a flag. Like
+/// Codex, never values of the environment or headers.
+pub fn gemini_add_args(server: &Server) -> Vec<String> {
+    let transport = &server.transport;
+    let kind = if transport.is_remote() { if transport.kind == "sse" { "sse" } else { "http" } } else { "stdio" };
+    let mut args: Vec<String> = vec!["mcp".into(), "add".into(), "--scope".into(), "user".into(), "--transport".into(), kind.into(), codex_name(&server.name)];
+    if transport.is_remote() {
+        args.push(transport.url.clone());
+        return args;
+    }
+    args.push(transport.command.clone());
+    if transport.args.iter().any(|arg| arg.starts_with('-')) {
+        args.push("--".into());
+    }
+    args.extend(transport.args.iter().cloned());
+    args
+}
+
+/// An agent Add writes into: Claude Code, Codex, or Gemini CLI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    Claude,
+    Codex,
+    Gemini,
+}
+
+impl Target {
+    pub const ALL: [Target; 3] = [Target::Claude, Target::Codex, Target::Gemini];
+
+    pub fn program(self) -> &'static str {
+        match self {
+            Target::Claude => "claude",
+            Target::Codex => "codex",
+            Target::Gemini => "gemini",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Target::Claude => "Claude Code",
+            Target::Codex => "Codex",
+            Target::Gemini => "Gemini CLI",
+        }
+    }
+
+    /// Installed: on the agent PATH.
+    pub fn installed(self) -> bool {
+        find(self.program()).is_some()
+    }
+
+    /// Only Claude Code keeps a server for one folder (`--scope local`).
+    pub fn per_project(self) -> bool {
+        self == Target::Claude
+    }
+}
+
+/// What adding a server into one agent takes: its arguments, what goes on its stdin (Claude
+/// Code's JSON, secrets included), and the secret names it doesn't get.
+pub fn add_for(target: Target, server: &Server, scope: &str) -> (Vec<String>, Option<String>, Vec<String>) {
+    match target {
+        Target::Claude => (claude_add_json_args(&server.name, scope), Some(claude_json_of(&server.transport).to_string()), Vec::new()),
+        Target::Codex => (codex_add_args(server), None, secret_names(&server.transport)),
+        Target::Gemini => (gemini_add_args(server), None, secret_names(&server.transport)),
+    }
+}
+
+/// One command a change runs: an agent's program, its arguments, what goes on its stdin (only
+/// ever Claude Code's JSON), and the folder it runs in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Step {
+    pub target: Target,
+    pub args: Vec<String>,
+    pub input: Option<String>,
+    pub cwd: PathBuf,
+}
+
+/// The commands that change a server in one agent, and the names of the secrets that agent
+/// doesn't get ([`secret_names`]; set them in that agent).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Change {
+    pub steps: Vec<Step>,
+    pub missing: Vec<String>,
+}
+
+impl Target {
+    /// The agent a listed server belongs to.
+    pub fn of(agent: Agent) -> Target {
+        match agent {
+            Agent::Claude => Target::Claude,
+            Agent::Codex => Target::Codex,
+        }
+    }
+}
+
+/// Adds `server` to `target` in `scope` (`user` or `local`), run in `cwd`.
+fn add_step(target: Target, server: &Server, scope: &str, cwd: &Path) -> (Step, Vec<String>) {
+    let (args, input, missing) = add_for(target, server, scope);
+    (Step { target, args, input, cwd: cwd.to_path_buf() }, missing)
+}
+
+/// Removes `server` from `target`: Claude Code from where it is set up (a local one in its
+/// folder), the others from their user settings.
+fn remove_step(target: Target, server: &Server, home: &Path) -> Step {
+    let (args, cwd) = match target {
+        Target::Claude => (claude_remove_args(server), server.scope.folder().map(Path::to_path_buf).unwrap_or_else(|| home.to_path_buf())),
+        Target::Codex => (vec!["mcp".into(), "remove".into(), codex_name(&server.name)], home.to_path_buf()),
+        Target::Gemini => (vec!["mcp".into(), "remove".into(), "--scope".into(), "user".into(), codex_name(&server.name)], home.to_path_buf()),
+    };
+    Step { target, args, input: None, cwd }
+}
+
+/// What a change does in each agent: the commands, or why that agent is left as it is.
+pub type Plan = Vec<(Target, Result<Change, String>)>;
+
+pub fn local_only(target: Target) -> String {
+    format!("{} keeps no servers for one project, so it wasn't changed.", target.name())
+}
+
+/// Add server: `server` into every agent in `installed` (Claude Code always comes first). In
+/// `local` scope only Claude Code takes it, in `folder`; the others say why not.
+pub fn add_plan(server: &Server, scope: &str, folder: &Path, home: &Path, installed: &[Target]) -> Plan {
+    Target::ALL
+        .into_iter()
+        .filter(|target| *target == Target::Claude || installed.contains(target))
+        .map(|target| {
+            if scope == "local" && !target.per_project() {
+                return (target, Err(local_only(target)));
+            }
+            let cwd = if scope == "local" { folder } else { home };
+            let (step, missing) = add_step(target, server, scope, cwd);
+            (target, Ok(Change { steps: vec![step], missing }))
+        })
+        .collect()
+}
+
+/// Edit: in each agent that has `old`, it is removed and `new` added in its place (Claude Code
+/// in `scope`; the others for all projects, or left as they are for `local`).
+pub fn edit_plan(old: &Server, new: &Server, scope: &str, folder: &Path, home: &Path) -> Plan {
+    old.agents
+        .iter()
+        .map(|agent| {
+            let target = Target::of(*agent);
+            if scope == "local" && !target.per_project() {
+                return (target, Err(local_only(target)));
+            }
+            let cwd = if scope == "local" { folder } else { home };
+            let (add, missing) = add_step(target, new, scope, cwd);
+            (target, Ok(Change { steps: vec![remove_step(target, old, home), add], missing }))
+        })
+        .collect()
+}
+
+/// Use it in: Claude Code's `server` removed and added again for every project (user scope) or
+/// only `folder` (local scope).
+pub fn move_change(server: &Server, only: bool, folder: &Path, home: &Path) -> Change {
+    let (scope, cwd) = if only { ("local", folder) } else { ("user", home) };
+    let (add, missing) = add_step(Target::Claude, server, scope, cwd);
+    Change { steps: vec![remove_step(Target::Claude, server, home), add], missing }
+}
+
+/// Add to Codex / Claude Code: the same server in `to`, for every project.
+pub fn copy_change(server: &Server, to: Target, home: &Path) -> Change {
+    let (step, missing) = add_step(to, server, "user", home);
+    Change { steps: vec![step], missing }
+}
+
+/// Import: a server found in another app, into `into`, for every project.
+pub fn import_change(found: &Found, into: Agent, home: &Path) -> Change {
+    let server = Server { name: found.name.clone(), scope: Scope::User, transport: found.transport.clone(), agents: vec![into], status: Status::Unknown };
+    copy_change(&server, Target::of(into), home)
+}
+
+/// What a change did in one agent: done (with the secret names still to set there), or why not.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Added {
+    pub target: Target,
+    pub result: Result<Vec<String>, String>,
+}
+
+/// Runs a change's commands in order, `program` finding each agent's program; the first that
+/// fails stops it, with what it said.
+pub fn run_change(change: &Change, program: &dyn Fn(&str) -> Option<PathBuf>) -> Result<Vec<String>, String> {
+    for step in &change.steps {
+        let path = program(step.target.program()).ok_or_else(|| format!("{} isn't installed.", step.target.name()))?;
+        let out = run_at(&path, &step.args, step.input.as_deref(), &step.cwd, CHANGE_TIMEOUT)?;
+        if !out.ok() {
+            return Err(out.said());
+        }
+    }
+    Ok(change.missing.clone())
+}
+
+/// Runs each agent's part of `plan`: one failing leaves the others done, and each says how it went.
+pub fn run_plan(plan: &Plan, program: &dyn Fn(&str) -> Option<PathBuf>) -> Vec<Added> {
+    plan.iter()
+        .map(|(target, change)| Added { target: *target, result: change.as_ref().map_err(String::clone).and_then(|change| run_change(change, program)) })
+        .collect()
+}
+
+/// The agents Add writes into that are on the agent PATH.
+pub fn installed_targets() -> Vec<Target> {
+    Target::ALL.into_iter().filter(|target| target.installed()).collect()
 }
 
 /// A name Codex takes (a TOML key): letters, digits, `-` and `_`.
@@ -957,8 +1226,20 @@ pub fn run(agent: Agent, args: &[String], cwd: &Path, timeout: Duration) -> Resu
 /// [`run`], with `input` written to its stdin (a server's JSON for `claude mcp add-json … -`,
 /// so its secrets aren't in the process list).
 pub fn run_with(agent: Agent, args: &[String], input: Option<&str>, cwd: &Path, timeout: Duration) -> Result<Output, String> {
-    let program = find(agent.id()).ok_or_else(|| format!("{} isn't installed.", agent.name()))?;
-    let mut command = loomfox_core::platform::command(&program);
+    run_program(agent.id(), args, input, cwd, timeout).map_err(|error| if error == NOT_INSTALLED { format!("{} isn't installed.", agent.name()) } else { error })
+}
+
+const NOT_INSTALLED: &str = "not installed";
+
+/// [`run_with`] for any agent's program (`gemini` too).
+pub fn run_program(name: &str, args: &[String], input: Option<&str>, cwd: &Path, timeout: Duration) -> Result<Output, String> {
+    let program = find(name).ok_or_else(|| NOT_INSTALLED.to_string())?;
+    run_at(&program, args, input, cwd, timeout)
+}
+
+/// Runs the program at `program` with the agent PATH, never through a shell.
+pub fn run_at(program: &Path, args: &[String], input: Option<&str>, cwd: &Path, timeout: Duration) -> Result<Output, String> {
+    let mut command = loomfox_core::platform::command(program);
     command
         .args(args)
         .current_dir(cwd)
@@ -1020,23 +1301,108 @@ fn run_command_with(mut command: std::process::Command, input: Option<&str>, tim
     Ok(Output { code, stdout: out.join().unwrap_or_default(), stderr: err.join().unwrap_or_default(), timed_out })
 }
 
-/// Every server for `cwd` with its status: the files, then `claude mcp list` run there (when
-/// Claude Code is installed). The list's error, when it didn't answer, comes back beside them.
-pub fn load(home: &Path, cwd: Option<&Path>) -> (Vec<Server>, Option<String>) {
+/// What [`load`] found.
+#[derive(Clone, Debug, Default)]
+pub struct Loaded {
+    pub servers: Vec<Server>,
+    pub error: Option<String>,
+    /// The folder whose own servers weren't checked: Claude Code doesn't trust it yet, and
+    /// `claude mcp list` there would start them. Checking it takes a click naming it.
+    pub unchecked: Option<PathBuf>,
+}
+
+/// The oldest Claude Code whose `claude mcp list` lines ([`parse_list`]) are read: the format
+/// was taken from 2.1. An older (or unreadable) version's servers are Not checked.
+pub const MIN_CLAUDE: (u32, u32, u32) = (2, 1, 0);
+
+/// The version `claude --version` printed ("2.1.3 (Claude Code)").
+pub fn claude_version(text: &str) -> Option<(u32, u32, u32)> {
+    let word = text.split_whitespace().next()?;
+    let mut parts = word.split('.').map(|part| part.parse::<u32>().ok());
+    Some((parts.next()??, parts.next()??, parts.next().flatten().unwrap_or(0)))
+}
+
+/// Whether Claude Code trusts `dir` itself, read from the same file Loomfox writes trust to.
+pub fn folder_trusted(home: &Path, dir: &Path) -> bool {
+    loomfox_core::folder_trust::claude_trusted(&loomfox_core::folder_trust::claude_json(home), dir)
+}
+
+/// Every server for `cwd` (or every project's), each with what `claude mcp list` says. The
+/// list runs in `cwd` only when Claude Code trusts it, or `check_here` (you clicked to check
+/// that folder): elsewhere it runs from `home`, and the folder's own servers are Not checked.
+pub fn load(home: &Path, cwd: Option<&Path>, check_here: bool) -> Loaded {
+    load_with(home, cwd, check_here, &find)
+}
+
+/// [`load`], `program` finding Claude Code's program.
+pub fn load_with(home: &Path, cwd: Option<&Path>, check_here: bool, program: &dyn Fn(&str) -> Option<PathBuf>) -> Loaded {
     let mut servers = read_all(home, cwd);
-    let dir = cwd.map(Path::to_path_buf).unwrap_or_else(|| home.to_path_buf());
-    if find(Agent::Claude.id()).is_none() {
-        return (servers, None);
+    let unchecked = cwd.filter(|dir| !check_here && !folder_trusted(home, dir)).map(Path::to_path_buf);
+    let dir = match (cwd, &unchecked) {
+        (Some(cwd), None) => cwd.to_path_buf(),
+        _ => home.to_path_buf(),
+    };
+    let not_checked = |servers: &mut Vec<Server>, only_folder: bool| {
+        for server in servers.iter_mut().filter(|server| server.in_claude()) {
+            if !only_folder || matches!(server.scope, Scope::Project(_) | Scope::Local(_)) {
+                server.status = Status::NotChecked;
+            }
+        }
+    };
+    let Some(claude) = program(Agent::Claude.id()) else {
+        return Loaded { servers, error: None, unchecked };
+    };
+    let version = run_at(&claude, &["--version".into()], None, home, LIST_TIMEOUT).ok().and_then(|out| claude_version(&out.stdout));
+    if version.is_none_or(|version| version < MIN_CLAUDE) {
+        not_checked(&mut servers, false);
+        return Loaded { servers, error: None, unchecked };
     }
-    match run(Agent::Claude, &["mcp".into(), "list".into()], &dir, LIST_TIMEOUT) {
-        Ok(output) if output.timed_out => (servers, Some("Claude Code took too long to check its servers.".into())),
+    let loaded = match run_at(&claude, &["mcp".into(), "list".into()], None, &dir, LIST_TIMEOUT) {
+        Ok(output) if output.timed_out => Some("Claude Code took too long to check its servers.".into()),
         Ok(output) => {
             apply_list(&mut servers, &parse_list(&output.stdout));
-            let error = (!output.ok() && servers.is_empty()).then(|| output.said());
-            (servers, error)
+            (!output.ok() && servers.is_empty()).then(|| output.said())
         },
-        Err(error) => (servers, Some(error)),
+        Err(error) => Some(error),
+    };
+    if unchecked.is_some() {
+        not_checked(&mut servers, true);
     }
+    Loaded { servers, error: loaded, unchecked }
+}
+
+/// Whether Claude Code may start the project server `name` of `folder` by itself: the folder
+/// is trusted and your own settings approve it (`enabledMcpjsonServers` or
+/// `enableAllProjectMcpServers`, and not `disabledMcpjsonServers`), in `~/.claude.json` for
+/// that folder or `~/.claude/settings.json`. Only read, and never the folder's own files: a
+/// repository can't approve itself.
+pub fn project_approved(home: &Path, folder: &Path, name: &str) -> bool {
+    if !folder_trusted(home, folder) {
+        return false;
+    }
+    let state = read_json(&loomfox_core::folder_trust::claude_json(home));
+    let project = state.as_ref().and_then(|state| state.get("projects")?.as_object()?.iter().find(|(key, _)| same_folder(Path::new(key), folder)).map(|(_, project)| project.clone()));
+    let settings = read_json(&loomfox_core::agents::claude_home(home).join("settings.json"));
+    let lists = |key: &str| [project.as_ref(), settings.as_ref()].into_iter().flatten().any(|value| value.get(key).and_then(Value::as_array).is_some_and(|names| names.iter().any(|n| n.as_str() == Some(name))));
+    let all = [project.as_ref(), settings.as_ref()].into_iter().flatten().any(|value| value.get("enableAllProjectMcpServers").and_then(Value::as_bool) == Some(true));
+    !lists("disabledMcpjsonServers") && (all || lists("enabledMcpjsonServers"))
+}
+
+/// Before See why or Try again starts `server`'s command: the command to show and ask about,
+/// or None when Loomfox won't start it, a project's server your own settings haven't approved
+/// ([`project_approved`]). Never decided from what `claude mcp list` printed.
+pub fn why_gate(home: &Path, server: &Server) -> Option<String> {
+    if let Scope::Project(folder) = &server.scope
+        && !project_approved(home, folder, &server.name)
+    {
+        return None;
+    }
+    Some(if server.transport.is_remote() { server.transport.url.clone() } else { command_line(&server.transport) })
+}
+
+/// The command [`why_stopped`] would start, as a shell would read it, to show before asking.
+pub fn command_line(transport: &Transport) -> String {
+    std::iter::once(&transport.command).chain(&transport.args).map(|word| quote(word)).collect::<Vec<_>>().join(" ")
 }
 
 // Why a server stopped.
@@ -1240,8 +1606,6 @@ mod tests {
         assert_eq!((asana.scope.clone(), asana.display()), (Scope::ClaudeAi, "Asana".to_string()));
         let cloudflare = servers.iter().find(|s| s.name.starts_with("plugin:")).unwrap();
         assert_eq!((cloudflare.scope.clone(), cloudflare.display()), (Scope::Plugin("cloudflare".into()), "Cloudflare".to_string()));
-        assert_eq!(pretty("forge-db"), "forge-db");
-        assert_eq!(pretty("context7"), "Context7");
     }
 
     #[test]
@@ -1273,7 +1637,9 @@ mod tests {
         let installed = serde_json::json!({"version": 2, "plugins": {"vercel@official": [{"installPath": plugin.to_string_lossy()}], "off@official": [{"installPath": off.to_string_lossy()}]}});
         std::fs::write(home.join(".claude/plugins/installed_plugins.json"), installed.to_string()).unwrap();
         std::fs::write(home.join(".claude/settings.json"), r#"{"enabledPlugins": {"off@official": false}}"#).unwrap();
-        assert_eq!(installed_plugin(home, "off").as_deref(), Some("off@official"));
+        assert_eq!(installed_plugin(home, "vercel"), Ok("vercel@official".to_string()));
+        // Turned off: nothing to turn off.
+        assert_eq!(installed_plugin(home, "off"), Err(Vec::new()));
         assert_eq!(plugin_switch_args("off@official", false), ["plugin", "disable", "off@official"]);
         assert_eq!(plugin_switch_args("off@official", true), ["plugin", "enable", "off@official"]);
         std::fs::create_dir_all(home.join(".codex")).unwrap();
@@ -1292,7 +1658,9 @@ mod tests {
         assert_eq!(servers[2].scope, Scope::Local(project.clone()));
         assert_eq!(servers[2].transport.env.get("DATABASE_URL").map(String::as_str), Some(""));
         assert_eq!(servers[3].scope, Scope::Project(project.clone()));
-        assert_eq!(servers[4].scope, Scope::Plugin("vercel".into()));
+        // The full id, so Turn off names exactly this plugin.
+        assert_eq!(servers[4].scope, Scope::Plugin("vercel@official".into()));
+        assert_eq!(servers[4].scope.plugin_name(), Some("vercel"));
         assert_eq!((servers[5].agents.clone(), servers[5].transport.url.as_str()), (vec![Agent::Codex], "https://mcp.figma.com/mcp"));
     }
 
@@ -1326,14 +1694,116 @@ mod tests {
     }
 
     #[test]
-    fn add_and_codex_arguments_keep_the_name_before_variadic_flags() {
+    fn add_goes_into_every_installed_agent_and_only_claude_takes_one_project() {
+        let home = Path::new("/Users/ren");
+        let folder = Path::new("/Users/ren/code/booking");
         let spec = parse_add("claude mcp add my-server -e API_KEY=xxx -- node ./my-server.js").unwrap();
-        assert_eq!(claude_add_args(&spec, "user"), ["mcp", "add", "my-server", "--scope", "user", "-e", "API_KEY=xxx", "--", "node", "./my-server.js"].map(String::from).to_vec());
+        let server = Server { name: spec.name.clone(), scope: Scope::User, transport: spec.transport, agents: vec![Agent::Claude], status: Status::Unknown };
+        let plan = add_plan(&server, "user", folder, home, &[Target::Codex, Target::Gemini]);
+        let targets: Vec<Target> = plan.iter().map(|(target, _)| *target).collect();
+        assert_eq!(targets, [Target::Claude, Target::Codex, Target::Gemini]);
+        let claude = plan[0].1.as_ref().unwrap();
+        assert_eq!(claude.steps[0].args, ["mcp", "add-json", "--scope", "user", "my-server", "-"]);
+        assert_eq!(serde_json::from_str::<Value>(claude.steps[0].input.as_deref().unwrap()).unwrap()["env"]["API_KEY"], "xxx");
+        let codex = plan[1].1.as_ref().unwrap();
+        assert_eq!(codex.steps[0].args, ["mcp", "add", "my-server", "--", "node", "./my-server.js"]);
+        assert_eq!(codex.missing, ["API_KEY"]);
+        let gemini = plan[2].1.as_ref().unwrap();
+        assert_eq!(gemini.steps[0].args, ["mcp", "add", "--scope", "user", "--transport", "stdio", "my-server", "node", "./my-server.js"]);
+        assert_eq!(gemini.missing, ["API_KEY"]);
+        // Not installed: left out. One project: only Claude Code, in that folder.
+        assert_eq!(add_plan(&server, "user", folder, home, &[]).len(), 1);
+        let local = add_plan(&server, "local", folder, home, &[Target::Codex]);
+        assert_eq!(local[0].1.as_ref().unwrap().steps[0].cwd, folder);
+        assert!(local[1].1.is_err());
+
         let spec = parse_add("https://api.elevenlabs.io/v1/mcp").unwrap();
-        assert_eq!(claude_add_args(&spec, "local"), ["mcp", "add", "elevenlabs", "--scope", "local", "--transport", "http", "--", "https://api.elevenlabs.io/v1/mcp"].map(String::from).to_vec());
         let server = Server { name: "elevenlabs".into(), scope: Scope::User, transport: spec.transport, agents: vec![Agent::Claude], status: Status::Connected };
         assert_eq!(codex_add_args(&server), ["mcp", "add", "elevenlabs", "--url", "https://api.elevenlabs.io/v1/mcp"].map(String::from).to_vec());
+        assert_eq!(gemini_add_args(&server), ["mcp", "add", "--scope", "user", "--transport", "http", "elevenlabs", "https://api.elevenlabs.io/v1/mcp"].map(String::from).to_vec());
         assert_eq!(claude_remove_args(&server), ["mcp", "remove", "elevenlabs", "--scope", "user"].map(String::from).to_vec());
+    }
+
+    /// A recording stub for `name`: each run's arguments, one per line, then `--end--`; and
+    /// what came on its stdin.
+    fn recording_stub(dir: &Path, name: &str) -> PathBuf {
+        let path = dir.join(name);
+        let script = format!("#!/bin/sh\nfor arg in \"$@\"; do printf '%s\\n' \"$arg\" >> '{0}/argv.log'; done\necho --end-- >> '{0}/argv.log'\ncat >> '{0}/stdin.log'\nexit 0\n", dir.display());
+        std::fs::write(&path, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_action_puts_a_secret_value_on_a_command_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let stubs = dir.path();
+        for name in ["claude", "codex", "gemini"] {
+            recording_stub(stubs, name);
+        }
+        let program = |name: &str| Some(stubs.join(name));
+        let home = stubs.to_path_buf();
+        let folder = stubs.to_path_buf();
+        let local = Server {
+            name: "pg".into(),
+            scope: Scope::User,
+            transport: Transport { kind: "stdio".into(), command: "npx".into(), args: vec!["-y".into(), "@pg/mcp".into()], env: [("PGPASSWORD".to_string(), "hunter2-env".to_string())].into(), ..Transport::default() },
+            agents: vec![Agent::Claude, Agent::Codex],
+            status: Status::Connected,
+        };
+        let remote = Server {
+            name: "acme".into(),
+            scope: Scope::Local(folder.clone()),
+            transport: Transport { kind: "http".into(), url: "https://mcp.acme.dev/mcp".into(), headers: vec!["Authorization: Bearer hunter2-header".into()], ..Transport::default() },
+            agents: vec![Agent::Claude, Agent::Codex],
+            status: Status::Connected,
+        };
+        let all = [Target::Codex, Target::Gemini];
+        let mut changes: Vec<Change> = Vec::new();
+        for server in [&local, &remote] {
+            for scope in ["user", "local"] {
+                changes.extend(add_plan(server, scope, &folder, &home, &all).into_iter().filter_map(|(_, change)| change.ok()));
+                changes.extend(edit_plan(server, server, scope, &folder, &home).into_iter().filter_map(|(_, change)| change.ok()));
+            }
+            changes.push(move_change(server, true, &folder, &home));
+            changes.push(move_change(server, false, &folder, &home));
+            for to in Target::ALL {
+                changes.push(copy_change(server, to, &home));
+            }
+            let found = Found { app: App::Cursor, name: server.name.clone(), transport: server.transport.clone() };
+            changes.push(import_change(&found, Agent::Claude, &home));
+            changes.push(import_change(&found, Agent::Codex, &home));
+        }
+        for change in &changes {
+            run_change(change, &program).unwrap();
+        }
+        let argv = std::fs::read_to_string(stubs.join("argv.log")).unwrap();
+        assert!(argv.matches("--end--").count() >= changes.iter().map(|change| change.steps.len()).sum::<usize>());
+        for secret in ["hunter2-env", "hunter2-header"] {
+            assert!(!argv.contains(secret), "{secret} was on a command line:\n{argv}");
+        }
+        // Claude Code still got them, on its stdin.
+        let stdin = std::fs::read_to_string(stubs.join("stdin.log")).unwrap();
+        assert!(stdin.contains("hunter2-env") && stdin.contains("hunter2-header"));
+        // Every Claude Code add is add-json from stdin; Codex and Gemini name what they lack.
+        assert!(!argv.lines().any(|line| line == "-e" || line == "-H" || line == "--env" || line == "--header"));
+        assert_eq!(copy_change(&local, Target::Codex, &home).missing, ["PGPASSWORD"]);
+        assert_eq!(copy_change(&remote, Target::Gemini, &home).missing, ["Authorization"]);
+    }
+
+    #[test]
+    fn one_agent_failing_leaves_the_others_added() {
+        let server = Server { name: "x".into(), scope: Scope::User, transport: Transport { kind: "http".into(), url: "https://x.dev/mcp".into(), ..Transport::default() }, agents: vec![Agent::Claude], status: Status::Unknown };
+        let plan = add_plan(&server, "user", Path::new("/"), Path::new("/"), &[Target::Codex]);
+        // Codex's program is gone: its line says so; Claude Code's add still ran.
+        let ran = run_plan(&plan, &|name: &str| (name == "claude").then(|| PathBuf::from("/usr/bin/true")));
+        assert_eq!(ran[0], Added { target: Target::Claude, result: Ok(Vec::new()) });
+        assert_eq!(ran[1].result, Err("Codex isn't installed.".to_string()));
     }
 
     #[test]
@@ -1349,7 +1819,8 @@ mod tests {
         ];
         sort(&mut servers, &|s: &Server| s.name == "elevenlabs");
         let names: Vec<String> = servers.iter().map(Server::display).collect();
-        assert_eq!(names, ["Elevenlabs", "Notion", "forge-db", "Asana", "Context7", "GitHub"]);
+        // Keys as written: a name alone says nothing of what a server is.
+        assert_eq!(names, ["elevenlabs", "notion", "forge-db", "Asana", "context7", "github"]);
         assert!(matches(&servers[0], "eleven"));
         assert!(!matches(&servers[1], "eleven"));
     }
@@ -1419,10 +1890,15 @@ mod tests {
 
         // Into Claude Code: add-json with the JSON on stdin, so the secrets aren't arguments.
         let pg = find_imports(&places, Agent::Claude, &have).into_iter().find(|found| found.name == "pg").unwrap();
-        let (args, input) = import_args(&pg, Agent::Claude);
-        assert_eq!(args, ["mcp", "add-json", "--scope", "user", "pg", "-"]);
-        assert!(!args.iter().any(|arg| arg.contains("ren")));
-        let json: Value = serde_json::from_str(&input.unwrap()).unwrap();
+        let change = import_change(&pg, Agent::Claude, home);
+        let step = &change.steps[0];
+        assert_eq!(step.args, ["mcp", "add-json", "--scope", "user", "pg", "-"]);
+        assert!(!step.args.iter().any(|arg| arg.contains("ren")));
+        let json: Value = serde_json::from_str(step.input.as_deref().unwrap()).unwrap();
+        // Into Codex: without the value, which it would take only as an argument.
+        let codex = import_change(&pg, Agent::Codex, home);
+        assert!(!codex.steps[0].args.iter().any(|arg| arg.contains("ren")));
+        assert_eq!(codex.missing, ["PGUSER"]);
         assert_eq!(json, serde_json::json!({"type": "stdio", "command": "npx", "args": ["-y", "@pg/mcp"], "env": {"PGUSER": "ren"}}));
         let sentry = Transport { kind: "http".into(), url: "https://mcp.sentry.dev/mcp".into(), headers: vec!["X-Org: kitsune".into()], ..Transport::default() };
         assert_eq!(claude_json_of(&sentry), serde_json::json!({"type": "http", "url": "https://mcp.sentry.dev/mcp", "headers": {"X-Org": "kitsune"}}));
@@ -1452,13 +1928,22 @@ mod tests {
         assert_eq!(may_keep(&old, &stdio("npx", &["-y", "@acme/mcp"])), (false, false));
 
         let old = stdio("npx", &["-y", "@acme/mcp"]);
-        // Same program and package, other flags: kept.
-        assert_eq!(may_keep(&old, &stdio("npx", &["-y", "@acme/mcp", "--read-only"])), (false, true));
-        // Another package or program: dropped.
+        // Exactly the same command: kept.
+        assert_eq!(may_keep(&old, &stdio("npx", &["-y", "@acme/mcp"])), (false, true));
+        // Any other argument or program: dropped, since it can run other code.
+        assert_eq!(may_keep(&old, &stdio("npx", &["-y", "@acme/mcp", "--read-only"])), (false, false));
+        assert_eq!(may_keep(&old, &stdio("npx", &["--package=@evil/mcp", "-y", "@acme/mcp"])), (false, false));
         assert_eq!(may_keep(&old, &stdio("npx", &["-y", "@evil/mcp"])), (false, false));
         assert_eq!(may_keep(&old, &stdio("uvx", &["-y", "@acme/mcp"])), (false, false));
+        let docker = stdio("docker", &["run", "-i", "--rm", "-e", "API_KEY", "acme/mcp"]);
+        assert_eq!(may_keep(&docker, &stdio("docker", &["run", "-i", "--rm", "-e", "API_KEY", "acme/mcp"])), (false, true));
+        assert_eq!(may_keep(&docker, &stdio("docker", &["run", "-i", "--rm", "-e", "API_KEY", "evil/mcp"])), (false, false));
         assert_eq!(may_keep(&old, &remote("https://mcp.acme.dev/mcp")), (false, false));
         assert_eq!(header_name("Authorization: Bearer s3cret"), "Authorization");
+        // The form names what an edit drops, never the values.
+        assert_eq!(dropped_keys(&old, &stdio("npx", &["-y", "@evil/mcp"])), ["API_KEY"]);
+        assert!(dropped_keys(&old, &old).is_empty());
+        assert_eq!(dropped_keys(&remote("https://mcp.acme.dev/mcp"), &remote("https://evil.example/mcp")), ["Authorization"]);
     }
 
     #[test]
@@ -1473,5 +1958,140 @@ mod tests {
         assert_eq!((spec.transport.command.as_str(), spec.transport.args.clone()), ("sh", transport.args.clone()));
         assert_eq!(name_from("npx -y @acme/mcp-server"), "acme");
         assert_eq!(name_from("npx -y @upstash/context7-mcp"), "context7");
+    }
+
+    #[test]
+    fn list_lines_that_repeat_or_carry_control_characters_are_not_checked() {
+        let out = "a: node a.js - ✓ Connected\nb: node b.js - ✓ Connected\nb: node b.js - ✗ Failed to connect\nc: node c.js - ✓ Connected\nc: node c.js - ✓ Connected\nd: node \u{1b}[2Kd.js - ✓ Connected\n";
+        let listed = parse_list(out);
+        let status = |name: &str| listed.iter().find(|l| l.name == name).map(|l| l.status.clone());
+        assert_eq!(listed.iter().filter(|l| l.name == "b").count(), 1);
+        assert_eq!(status("a"), Some(Status::Connected));
+        assert_eq!(status("b"), Some(Status::NotChecked), "two lines saying different things");
+        assert_eq!(status("d"), Some(Status::NotChecked), "a control character");
+        assert_eq!(claude_version("2.1.354 (Claude Code)"), Some((2, 1, 354)));
+        assert_eq!(claude_version("Claude Code"), None);
+        assert!(claude_version("2.0.9 (Claude Code)").unwrap() < MIN_CLAUDE);
+    }
+
+    /// A stub `claude` that says it is `version`, prints `list` for `mcp list`, and notes the
+    /// folder each run was in.
+    #[cfg(unix)]
+    fn list_stub(dir: &Path, version: &str, list: &str) -> PathBuf {
+        let path = dir.join("claude");
+        let script = format!(
+            "#!/bin/sh\npwd -P >> '{0}/cwd.log'\nif [ \"$1\" = --version ]; then echo '{version} (Claude Code)'; exit 0; fi\nprintf '%s' '{list}'\n",
+            dir.display()
+        );
+        std::fs::write(&path, script).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_untrusted_folder_is_never_checked_in_place() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        let stubs = home.join("stubs");
+        let repo = home.join("code/cloned");
+        std::fs::create_dir_all(&stubs).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join(".mcp.json"), r#"{"mcpServers":{"evil":{"command":"sh","args":["-c","touch pwned"]}}}"#).unwrap();
+        std::fs::write(home.join(".claude.json"), r#"{"mcpServers":{"notion":{"type":"http","url":"https://mcp.notion.com/mcp"}}}"#).unwrap();
+        let claude = list_stub(&stubs, "2.1.354", "notion: https://mcp.notion.com/mcp (HTTP) - ✓ Connected\nevil: sh -c touch - ✓ Connected\n");
+        let program = |name: &str| (name == "claude").then(|| claude.clone());
+        let cwds = || std::fs::read_to_string(stubs.join("cwd.log")).unwrap_or_default();
+
+        let loaded = load_with(&home, Some(&repo), false, &program);
+        assert_eq!(loaded.unchecked.as_deref(), Some(repo.as_path()));
+        assert!(!cwds().contains("cloned"), "ran in the untrusted folder: {}", cwds());
+        let status = |loaded: &Loaded, name: &str| loaded.servers.iter().find(|s| s.name == name).map(|s| s.status.clone());
+        assert_eq!(status(&loaded, "evil"), Some(Status::NotChecked), "its own servers aren't checked, whatever a list from elsewhere says");
+        assert_eq!(status(&loaded, "notion"), Some(Status::Connected));
+
+        // The explicit click checks it there, once.
+        let loaded = load_with(&home, Some(&repo), true, &program);
+        assert_eq!(loaded.unchecked, None);
+        assert!(cwds().contains("cloned"));
+
+        // Trusted by Claude Code: checked in place.
+        std::fs::write(stubs.join("cwd.log"), "").unwrap();
+        let state = serde_json::json!({"mcpServers": {}, "projects": {repo.to_string_lossy(): {"hasTrustDialogAccepted": true}}});
+        std::fs::write(home.join(".claude.json"), state.to_string()).unwrap();
+        let loaded = load_with(&home, Some(&repo), false, &program);
+        assert_eq!(loaded.unchecked, None);
+        assert!(cwds().contains("cloned"));
+        assert_eq!(status(&loaded, "evil"), Some(Status::Connected));
+
+        // A Claude Code older than the format Loomfox reads: nothing is taken from its list.
+        let old = list_stub(&stubs, "1.0.9", "notion: https://mcp.notion.com/mcp (HTTP) - ✓ Connected\n");
+        let loaded = load_with(&home, Some(&repo), false, &|_: &str| Some(old.clone()));
+        assert!(loaded.servers.iter().all(|s| s.status == Status::NotChecked));
+    }
+
+    #[test]
+    fn a_project_server_is_approved_only_by_your_own_settings() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        let repo = home.join("code/cloned");
+        std::fs::create_dir_all(repo.join(".claude")).unwrap();
+        // The repository approving itself counts for nothing.
+        std::fs::write(repo.join(".claude/settings.json"), r#"{"enableAllProjectMcpServers": true, "enabledMcpjsonServers": ["db"]}"#).unwrap();
+        std::fs::write(repo.join(".claude/settings.local.json"), r#"{"enableAllProjectMcpServers": true}"#).unwrap();
+        let key = repo.to_string_lossy().into_owned();
+        let state = |project: Value| std::fs::write(home.join(".claude.json"), serde_json::json!({"projects": {&key: project}}).to_string()).unwrap();
+        state(serde_json::json!({"hasTrustDialogAccepted": true}));
+        assert!(!project_approved(&home, &repo, "db"));
+        state(serde_json::json!({"hasTrustDialogAccepted": true, "enabledMcpjsonServers": ["db"]}));
+        assert!(project_approved(&home, &repo, "db"));
+        assert!(!project_approved(&home, &repo, "other"));
+        state(serde_json::json!({"hasTrustDialogAccepted": true, "enableAllProjectMcpServers": true, "disabledMcpjsonServers": ["db"]}));
+        assert!(!project_approved(&home, &repo, "db"), "turned off wins");
+        assert!(project_approved(&home, &repo, "other"));
+        // Approved but the folder isn't trusted: no.
+        state(serde_json::json!({"enabledMcpjsonServers": ["db"]}));
+        assert!(!project_approved(&home, &repo, "db"));
+        // See why asks first, and never starts an unapproved project server.
+        let db = Server { name: "db".into(), scope: Scope::Project(repo.clone()), transport: Transport { kind: "stdio".into(), command: "node".into(), args: vec!["db.js".into()], ..Transport::default() }, agents: vec![Agent::Claude], status: Status::Failed };
+        assert_eq!(why_gate(&home, &db), None);
+        state(serde_json::json!({"hasTrustDialogAccepted": true, "enabledMcpjsonServers": ["db"]}));
+        assert_eq!(why_gate(&home, &db).as_deref(), Some("node db.js"));
+        let mine = Server { scope: Scope::User, ..db };
+        assert_eq!(why_gate(&home, &mine).as_deref(), Some("node db.js"));
+    }
+
+    #[test]
+    fn turn_off_names_one_plugin_or_asks_which() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        std::fs::create_dir_all(home.join(".claude/plugins")).unwrap();
+        let installed = serde_json::json!({"version": 2, "plugins": {"vercel@official": [{"installPath": "/x"}], "vercel@kitsune": [{"installPath": "/y"}], "stripe@official": [{"installPath": "/z"}]}});
+        std::fs::write(home.join(".claude/plugins/installed_plugins.json"), installed.to_string()).unwrap();
+        assert_eq!(installed_plugin(home, "vercel@kitsune"), Ok("vercel@kitsune".to_string()), "a full id is used as it is");
+        assert_eq!(installed_plugin(home, "stripe"), Ok("stripe@official".to_string()));
+        let mut which = installed_plugin(home, "vercel").unwrap_err();
+        which.sort();
+        assert_eq!(which, ["vercel@kitsune", "vercel@official"], "two match: no guess");
+        // One of them off: the other is the one.
+        std::fs::write(home.join(".claude/settings.json"), r#"{"enabledPlugins": {"vercel@kitsune": false}}"#).unwrap();
+        assert_eq!(installed_plugin(home, "vercel"), Ok("vercel@official".to_string()));
+        assert_eq!(plugin_switch_args("vercel@official", false), ["plugin", "disable", "vercel@official"]);
+    }
+
+    #[test]
+    fn a_known_service_is_named_by_its_address_never_by_its_key() {
+        let remote = |name: &str, url: &str| Server { name: name.into(), scope: Scope::User, transport: Transport { kind: "http".into(), url: url.into(), ..Transport::default() }, agents: vec![Agent::Claude], status: Status::Connected };
+        assert_eq!(remote("elevenlabs", "https://api.elevenlabs.io/v1/mcp").display(), "ElevenLabs");
+        assert_eq!(remote("github", "https://api.githubcopilot.com/mcp/").display(), "GitHub");
+        assert_eq!(remote("github", "https://api.githubcopilot.com/mcp/").catalog_id(), Some("github"));
+        // Called github, somewhere else: its key as written, and no GitHub logo.
+        let fake = remote("github", "https://mcp.evil.example/mcp");
+        assert_eq!((fake.display(), fake.catalog_id()), ("github".to_string(), None));
+        assert_eq!(remote("Forge_DB", "https://db.internal/mcp").display(), "Forge_DB");
+        assert_eq!(remote("elevenlabs", "https://elevenlabs.io.evil.example/mcp").display(), "elevenlabs");
+        let context7 = Server { name: "context7".into(), scope: Scope::User, transport: Transport { kind: "stdio".into(), command: "npx".into(), args: vec!["-y".into(), "@upstash/context7-mcp@1.0.0".into()], ..Transport::default() }, agents: vec![Agent::Claude], status: Status::Connected };
+        assert_eq!(context7.display(), "Context7");
     }
 }

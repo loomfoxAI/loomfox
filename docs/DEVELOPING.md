@@ -1306,10 +1306,18 @@ lookup runs again when Agent settings opens or changes.
 plugin `.mcp.json` files from `~/.claude/plugins/installed_plugins.json`, and Codex's
 `~/.codex/config.toml` `[mcp_servers]` (both honour `CLAUDE_CONFIG_DIR` / `CODEX_HOME`). Statuses
 and claude.ai connectors come from `claude mcp list` (`name: target - ✓ Connected`, matched by
-its words: Connected, Needs authentication, Failed, Pending approval), run off the UI thread in
-the session's folder with a 45 s limit, its process group killed when over. The app reads it
-when the tab opens, when the selection moves, on Check again, and after each change; never per
-frame. Codex servers aren't health-checked (no status command); they show their source.
+its words: Connected, Needs authentication, Failed, Pending approval), run off the UI thread
+with a 45 s limit, its process group killed when over. The app reads it when the tab opens,
+when the selection moves, on Check again, and after each change; never per frame. Codex servers
+aren't health-checked (no status command); they show their source.
+- `claude mcp list` health-checks servers by starting them, so it runs in the session's folder
+  only when Claude Code trusts that folder (`hasTrustDialogAccepted`, read with
+  `folder_trust::claude_trusted`). Otherwise it runs from the home folder, the folder's own
+  servers (project and local) show Not checked, and a card names the folder with Check servers
+  in <folder>, which runs it there once (nothing is written).
+- Its lines are read only from Claude Code `mcp::MIN_CLAUDE` (2.1) on (`claude --version`); an
+  older or unreadable version leaves every server Not checked. A name printed twice saying
+  different things, or a line with a control character, is Not checked too.
 
 The tab (`organisms/mcp_panel.rs`) lists the active tab's agent's servers (Claude Code, or Codex
 for a Codex tab; Claude Code in the folder when no agent tab is in front): problems first (Needs
@@ -1319,8 +1327,17 @@ connects, then by name. Find a server filters as you type; All / Need you / Your
 its details (address, where it is used, Edit, Add to Codex / Claude Code, Sign out, Remove, or
 who keeps it); a stopped one opens why it stopped. Hovering a row without a button of its own
 shows ⋯ (the details), and Turn off on a plugin's server (`claude plugin disable
-<name>@<marketplace>`, which turns off the whole plugin). A plugin turned off (`enabledPlugins`
-false in Claude Code's `settings.json`, read only) brings no servers, so its rows go.
+<name>@<marketplace>`, which turns off the whole plugin). The server keeps the full id it was
+read with (`Scope::Plugin("name@marketplace")`); one only `claude mcp list` named has a bare
+name, and Turn off then picks the one turned-on plugin of that name, or asks Which one? with
+each id when there are more. A plugin turned off (`enabledPlugins` false in Claude Code's
+`settings.json`, read only) brings no servers, so its rows go.
+
+A row's name is the config key as written ("forge-db", "elevenlabs"), except a service known by
+its URL's host or its command's package (`mcp::known_service`: api.elevenlabs.io is
+"ElevenLabs"), and only when the key names it. The logo is the connectors list's, found by the
+same address or package only (`Server::catalog_id`), else a letter tile: a server called
+`github` somewhere else isn't GitHub.
 
 Changes go only through the agents' own commands, run with the agent PATH, never a shell.
 Add server opens a menu (`organisms/mcp_add_menu.rs`): Paste a URL or command (the form below),
@@ -1334,22 +1351,39 @@ Use a connected account and Import from another app.
   leaves out what the agent has (by name or address), repeats, VS Code entries that ask for an
   `${input:…}`, and for Codex remote servers with headers. Ticked ones are added for all
   projects: `claude mcp add-json --scope user <name> -` with the JSON on stdin (so env and
-  headers aren't on the command line), or `codex mcp add`.
+  headers aren't on the command line), or `codex mcp add` without their values (the result
+  names the keys to set in Codex).
 - **Add server**: a URL, a command, or a whole pasted `claude mcp add …` line
   (`mcp::parse_add`, quote-aware; `-t`, `-s`, `-e`, `-H` read). Name comes from the URL's host.
   Use it in: All projects (`--scope user`) or Only <project> (`--scope local`, run in the
   session's folder; Claude Code keys local scope by folder, so each worktree has its own).
-  Codex sessions add with `codex mcp add <name> (--url <url> | --env K=V -- <command>)`.
-  Edit removes and adds again. The form shows the address only; an edit keeps the old headers
-  only for the same origin (scheme, host and port, never https to http) and the old env only for
-  the same command and package (`mcp::may_keep`). Kept from before lists their names, never the
-  values, each with × to leave it out.
+  Add writes into every installed agent (`mcp::add_plan`): Claude Code always, Codex when
+  `codex` is on the agent PATH (`codex mcp add <name> (--url <url> | -- <command>)`), Gemini CLI
+  when `gemini` is (`gemini mcp add --scope user --transport … <name> <url or command>`). Only
+  Claude Code keeps a server for one project, so Only <project> leaves the others out, saying
+  so. A line per agent says how it went; one failing leaves the others added.
+  Every Claude Code add, move, copy and edit is `claude mcp add-json --scope … <name> -` with
+  the JSON on stdin. Codex and Gemini take env and headers only as arguments, which any process
+  can read in `ps`, so they get the server without those values and the line names the keys to
+  set there. Every command is a `mcp::Step`; the `no_action_puts_a_secret_value_on_a_command_line`
+  test runs each action against recording stubs.
+  Edit removes and adds again in each agent that has it (`mcp::edit_plan`). The form shows the
+  address only; an edit keeps the old headers only for the same origin (scheme, host and port,
+  never https to http) and the old env only when the command and every argument are exactly the
+  same (`mcp::may_keep`: another docker image or an injected `--package` would hand the
+  secrets to other code). Kept from before lists their names, never the values, each with × to
+  leave it out; what isn't kept is named (`mcp::dropped_keys`), to type again.
 - **Sign in**: `claude mcp login <name>` in a pty of its own (Claude Code opens the browser).
   The row spins; Open it again reopens the first https URL it printed; Cancel hangs it up.
   It succeeded when it exits 0 or prints "Authenticated with". Loomfox never sees the password.
-- **See why** (Stopped at start): Loomfox starts the server's command itself for 4 s with its
-  env and shows what it printed and its exit code (a remote server: that it couldn't connect).
-  A missing `$VAR` is named. Try again, Edit, Remove.
+- **See why** (Stopped at start): opening it starts nothing. It shows the exact command (and the
+  names of its env) and Run it; then Loomfox starts the command itself for 4 s with its env and
+  shows what it printed and its exit code (a remote server: that it couldn't connect). A missing
+  `$VAR` is named. Try again, Edit, Remove. A project's (`.mcp.json`) server is never started
+  unless the folder is trusted and your own settings approve it (`mcp::project_approved`:
+  `enabledMcpjsonServers` / `enableAllProjectMcpServers`, not `disabledMcpjsonServers`, in
+  `~/.claude.json` for that folder or `~/.claude/settings.json`; never the repository's own
+  `.claude/` files, and never `claude mcp list`'s words).
 - **Restart to use X**: `mcp::Seen` (state dir `mcp.json`) keeps when each server was first seen,
   added or signed in from Loomfox, and when a session was restarted. A server whose time is
   after the session's start (its first record, or its restart) shows the notice; Later hides it
@@ -1747,7 +1781,10 @@ notice (`dx self-update` would break the match).
   have no status. Stopped at start shows the error from Loomfox starting the command itself, not
   the agent's own log. A server Loomfox didn't see before a session started (added in another
   terminal while Loomfox was closed) counts as seen when the tab first reads it, so no restart
-  notice for it. A server's name is its catalog name or its config key capitalised ("Elevenlabs").
+  notice for it. Proper names for servers come from a short list of hosts and packages
+  (`mcp::KNOWN`); any other server shows its key as written. Gemini CLI's `mcp add` format is
+  from its `--help` only, and Loomfox doesn't read Gemini's servers back, so they aren't listed
+  or edited.
   Import's file locations for Cursor, Claude Desktop and VS Code are their documented ones,
   checked against fixtures only. Use a connected account shows claude.ai's servers only:
   ChatGPT and Gemini connectors have no command that lists them, and claude.ai connectors not

@@ -260,12 +260,12 @@ impl Shell {
                 },
                 Status::Failed => {
                     let toggle = toggle.clone();
-                    let (server, cwd) = (server.clone(), server.scope.folder().map(std::path::Path::to_path_buf).unwrap_or_else(home));
+                    let server = server.clone();
                     probed(
                         format!("conn-agents-why-{ix}"),
                         pill_button(("conn-agents-why", ix), t!("mcp.see_why").into(), false, None, theme).on_click(cx.listener(move |this, _, _, cx| {
                             toggle(this, cx);
-                            this.mcp_why(&server, &cwd, cx);
+                            this.mcp_why_open(&server, cx);
                         })),
                     )
                 },
@@ -291,7 +291,7 @@ impl Shell {
             .items_center()
             .px_4()
             .py(px(14.0))
-            .child(div().w(px(42.0)).child(crate::shell::atoms::logos::connector_logo(&server.connector(), 28.0)))
+            .child(div().w(px(42.0)).child(crate::shell::atoms::logos::server_logo(server, 28.0)))
             .child(
                 div()
                     .flex_1()
@@ -352,9 +352,21 @@ impl Shell {
                     format!("{} · {foot}", stopped.error)
                 },
                 Some(None) => t!("mcp.started_fine").to_string(),
-                None => t!("mcp.checking_why").to_string(),
+                _ if self.mcp.probing.contains(&server.name) => t!("mcp.checking_why").to_string(),
+                // Not run: the command it would start, asked about first; or why it won't be.
+                None => match self.mcp.why_gate.get(&server.name) {
+                    Some(Ok(command)) => format!("{} {command}", t!("mcp.why_ask")),
+                    Some(Err(refused)) => refused.clone(),
+                    None => String::new(),
+                },
             };
-            lines.push(line(t!("mcp.stopped").to_string(), text, Vec::new()));
+            let mut controls: Vec<AnyElement> = Vec::new();
+            if matches!(self.mcp.why_gate.get(&server.name), Some(Ok(_))) && !self.mcp.probing.contains(&server.name) {
+                let (run, cwd) = (server.clone(), server.scope.folder().map(std::path::Path::to_path_buf).unwrap_or_else(home));
+                let label = if self.mcp.why.contains_key(&server.name) { t!("mcp.try_again") } else { t!("mcp.why_run") };
+                controls.push(probed("conn-agents-why-run", pill_button("conn-agents-why-run", label.into(), false, None, theme).on_click(cx.listener(move |this, _, _, cx| this.mcp_why(&run, &cwd, cx)))));
+            }
+            lines.push(line(t!("mcp.stopped").to_string(), text, controls));
         }
         // Use in.
         if server.scope.editable()

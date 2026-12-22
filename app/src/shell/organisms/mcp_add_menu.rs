@@ -162,7 +162,7 @@ impl Shell {
                     .text_size(px(12.0))
                     .line_height(px(17.0))
                     .text_color(theme.muted_foreground)
-                    .child(t!("mcp.menu_foot", agent = session.agent.name()).to_string()),
+                    .child(t!("mcp.menu_foot", agents = self.mcp_agents_line()).to_string()),
             );
         // Last in the tab's (relative) box: it paints over the list and takes the clicks. The
         // full-width holder gives the text a width to wrap in.
@@ -337,10 +337,10 @@ impl Shell {
         let job = cx.background_spawn(async move {
             let mut failed = Vec::new();
             for found in &picked {
-                let (args, input) = mcp::import_args(found, agent);
-                match mcp::run_with(agent, &args, input.as_deref(), &home(), mcp::CHANGE_TIMEOUT) {
-                    Ok(out) if out.ok() => {},
-                    Ok(out) => failed.push(format!("{}: {}", found.name, out.said())),
+                // Into Codex without secret values, which it would take only as arguments.
+                match mcp::run_change(&mcp::import_change(found, agent, &home()), &mcp::find) {
+                    Ok(missing) if missing.is_empty() => {},
+                    Ok(missing) => failed.push(t!("mcp.import_missing", name = found.name, agent = agent.name(), keys = missing.join(", ")).to_string()),
                     Err(error) => failed.push(format!("{}: {error}", found.name)),
                 }
             }
