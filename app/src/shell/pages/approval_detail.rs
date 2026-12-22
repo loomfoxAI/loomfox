@@ -828,7 +828,7 @@ impl Shell {
                     .gap(px(6.0))
                     .text_color(theme.foreground)
                     .font_weight(FontWeight::MEDIUM)
-                    .child(icon(CHEVRON_LEFT).size(px(14.0)))
+                    .child(icon(CHEVRON_LEFT).size(px(14.0)).text_color(theme.foreground))
                     .on_click(cx.listener(|this, _, _, cx| this.go(Page::Inbox, cx))),
             ))
             .child(div().text_color(theme.muted_foreground).child("/"))
