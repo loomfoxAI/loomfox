@@ -95,12 +95,12 @@ fn write_all(rules: &[CommandRule]) -> Result<(), String> {
     write_private(&file, &rules)
 }
 
-/// Changes the rules under their lock ([`RecordLock`]): reads the file, lets `change` change
-/// what it says now and writes it back when `change` says it changed something. So two
-/// companies' answers, Settings and a firing at once each keep their change.
+/// Changes the rules under their lock: reads the file, lets `change` change what it says now and
+/// writes it back when `change` says it changed something. So two companies' answers, Settings
+/// and a firing at once each keep their change. It is a last lock ([`RecordLock::take_last`]):
+/// an Always allow answer adds its rule while it holds the approval's.
 fn edit<T>(change: impl FnOnce(&mut Vec<CommandRule>) -> (bool, T)) -> Result<T, String> {
-    let file = rules_file().ok_or("No folder for Loomfox's own settings: set HOME.")?;
-    let _lock = RecordLock::take(&file, "Always allow")?;
+    let _lock = RecordLock::take_last("command-rules", "Always allow")?;
     let mut all = read_all();
     after_read();
     let (changed, out) = change(&mut all);

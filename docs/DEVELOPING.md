@@ -697,7 +697,9 @@ loomfox hook --session <file> --status needs_you [--detail <text>]
   them back (Undo drops any rule for the bot first and refuses if one is left). Every change to
   `command-rules.json` (an Always allow answer, Remove, a firing) takes its lock, reads the file
   and changes what it says now (`command_rules::edit`), so two companies' answers at once both
-  keep their rule; one that can't get the lock saves nothing and says so. A request's hash
+  keep their rule; one that can't get the lock saves nothing and says so. It is a last lock
+  (`RecordLock::take_last`, `locks/command-rules.lock`, never one a record shares): the answer
+  adds its rule while it holds the approval's lock, and nothing is locked under it. A request's hash
   covers every input field besides the description, so a call that changed isn't the one you
   pressed for; one with any field besides `timeout` opens on its own page before it can be
   answered. The bot's page has no list of them yet.

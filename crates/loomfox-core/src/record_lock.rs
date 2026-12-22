@@ -8,7 +8,9 @@
 //! make them ahead ([`prepare`]), and nothing here deletes or replaces one.
 //!
 //! Two records can share a lock file, so a thread holds one lock at most: what an edit sets off
-//! (mail, a hire, another record) comes after its lock is let go.
+//! (mail, a hire, another record) comes after its lock is let go. The one exception is a last
+//! lock ([`RecordLock::take_last`]): a file of its own, which may be taken while a record's lock
+//! is held, and under which nothing else is taken, so no two threads can wait for each other.
 //!
 //! A record you change in an editor isn't locked: an edit of Loomfox's at that very moment can
 //! still replace yours, or yours its.
@@ -36,7 +38,12 @@ thread_local! {
     static WAITED: Cell<Option<(Option<Instant>, Duration)>> = const { Cell::new(None) };
     /// Whether this thread holds a lock.
     static HELD: Cell<bool> = const { Cell::new(false) };
+    /// Whether this thread holds a last lock ([`RecordLock::take_last`]).
+    static LAST: Cell<bool> = const { Cell::new(false) };
 }
+
+/// The records with a last lock ([`RecordLock::take_last`]), each its `locks/{name}.lock`.
+const LAST_LOCKS: &[&str] = &["command-rules"];
 
 /// Edits on this thread give up after a tenth of a second between them, enough for another's
 /// ordinary save: the app's window is drawn on it.
@@ -65,6 +72,8 @@ fn note_wait(wait: Duration) {
 #[must_use = "the record is locked only while this is held"]
 pub struct RecordLock {
     file: File,
+    /// A last lock ([`RecordLock::take_last`]).
+    last: bool,
 }
 
 impl RecordLock {
@@ -73,9 +82,9 @@ impl RecordLock {
     /// written.
     pub fn take(record: &Path, what: &str) -> Result<Self, String> {
         // It could wait for itself, or two threads for each other: a mistake in the code.
-        debug_assert!(!HELD.get(), "this thread holds a record's lock already");
+        debug_assert!(!HELD.get() && !LAST.get(), "this thread holds a record's lock already");
         let busy = || format!("{what} is being changed elsewhere in Loomfox, so nothing was saved. Try again.");
-        if HELD.get() {
+        if HELD.get() || LAST.get() {
             return Err(busy());
         }
         let path = lock_path(record)?;
@@ -89,7 +98,42 @@ impl RecordLock {
                 Ok(()) if platform::still_at(&file, &path).map_err(failed)? => {
                     HELD.set(true);
                     note_wait(started.elapsed());
-                    return Ok(Self { file });
+                    return Ok(Self { file, last: false });
+                },
+                Ok(()) | Err(TryLockError::WouldBlock) => {},
+                Err(TryLockError::Error(error)) => return Err(failed(error)),
+            }
+            if Instant::now() >= deadline {
+                note_wait(started.elapsed());
+                return Err(busy());
+            }
+            std::thread::sleep(RETRY);
+        }
+    }
+}
+
+impl RecordLock {
+    /// Locks record `name` (one of [`LAST_LOCKS`]) with a lock file of its own, never one a record
+    /// shares, waiting as [`take`](Self::take) does. It may be taken while this thread holds one
+    /// record's lock; while it is held this thread takes no other.
+    pub fn take_last(name: &str, what: &str) -> Result<Self, String> {
+        debug_assert!(LAST_LOCKS.contains(&name), "{name} has no last lock");
+        debug_assert!(!LAST.get(), "this thread holds a last lock already");
+        let busy = || format!("{what} is being changed elsewhere in Loomfox, so nothing was saved. Try again.");
+        if LAST.get() {
+            return Err(busy());
+        }
+        let path = dir().ok_or("No folder for Loomfox's own settings: set HOME.")?.join(format!("{name}.lock"));
+        let failed = |error: std::io::Error| format!("Nothing was saved: {}: {error}", path.display());
+        let started = Instant::now();
+        let deadline = started + may_wait();
+        loop {
+            let file = open(&path).map_err(failed)?;
+            match file.try_lock() {
+                Ok(()) if platform::still_at(&file, &path).map_err(failed)? => {
+                    LAST.set(true);
+                    note_wait(started.elapsed());
+                    return Ok(Self { file, last: true });
                 },
                 Ok(()) | Err(TryLockError::WouldBlock) => {},
                 Err(TryLockError::Error(error)) => return Err(failed(error)),
@@ -105,7 +149,11 @@ impl RecordLock {
 
 impl Drop for RecordLock {
     fn drop(&mut self) {
-        HELD.set(false);
+        if self.last {
+            LAST.set(false);
+        } else {
+            HELD.set(false);
+        }
         // Said, not left to closing it: a program being started may hold a copy for a moment.
         let _ = self.file.unlock();
     }
@@ -117,6 +165,9 @@ pub fn prepare() {
     if let Some(dir) = dir() {
         for n in 0..FILES {
             let _ = make(&file(&dir, n));
+        }
+        for name in LAST_LOCKS {
+            let _ = make(&dir.join(format!("{name}.lock")));
         }
     }
 }
@@ -211,6 +262,38 @@ mod tests {
         drop(held);
         drop(RecordLock::take(&record, "An approval").unwrap());
         drop(RecordLock::take(&record, "An approval").unwrap());
+    }
+
+    #[test]
+    fn a_last_lock_is_taken_under_a_records_and_held_for_one_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        // Its own locks: tests running beside it share none of them.
+        crate::git::use_trust_file_on_this_thread(dir.path().join("state/trusted-repos.toml"));
+        let record = RecordLock::take(&dir.path().join("1-a.md"), "An approval").unwrap();
+        let last = RecordLock::take_last("command-rules", "Always allow").unwrap();
+        let state = dir.path().join("state");
+        let other = std::thread::spawn(move || {
+            crate::git::use_trust_file_on_this_thread(state.join("trusted-repos.toml"));
+            wait_briefly_on_this_thread();
+            RecordLock::take_last("command-rules", "Always allow").unwrap_err()
+        });
+        assert_eq!(other.join().unwrap(), "Always allow is being changed elsewhere in Loomfox, so nothing was saved. Try again.");
+        drop(last);
+        drop(record);
+        // Let go, both may be taken again, in either order.
+        let last = RecordLock::take_last("command-rules", "Always allow").unwrap();
+        drop(last);
+        drop(RecordLock::take(&dir.path().join("1-a.md"), "An approval").unwrap());
+    }
+
+    #[test]
+    #[should_panic(expected = "holds a record's lock already")]
+    fn an_edit_under_a_last_lock_is_a_mistake() {
+        let dir = tempfile::tempdir().unwrap();
+        // Its own locks: tests running beside it share none of them.
+        crate::git::use_trust_file_on_this_thread(dir.path().join("state/trusted-repos.toml"));
+        let _last = RecordLock::take_last("command-rules", "Always allow").unwrap();
+        let _ = RecordLock::take(&dir.path().join("1-a.md"), "An approval");
     }
 
     #[test]
