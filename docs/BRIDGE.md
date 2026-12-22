@@ -5,7 +5,8 @@ Linux; "the Mac" below). Bots, files, memory and connectors stay there. The phon
 Tailscale. There is no relay and no Loomfox server in between. This page covers the protocol
 (version 1) and the threat model.
 
-Code: `crates/loomfox-bridge` (`proto`, `pairing`, `store`, `listen`, `Service`),
+Code: `crates/loomfox-bridge` (`pairing`, `store`, `listen`, `Service`), `crates/loomfox-link`
+(the wire format both ends share, the pairing code and the phone's client),
 the phone-facing actions in `crates/loomfox-host/src/actions.rs` (`Caller::Phone`), and
 Settings › Phones in `app/src/shell/pages/phones.rs`. Only the app listens for phones, and only
 while it runs. No command starts a listener. A listener that runs without the app could come
@@ -52,7 +53,8 @@ only calls the same functions the desktop calls.
 1. In Settings › Phones you press Show code. The app starts the listener, if it isn't already
    running, and makes a 32-byte random token. The token lives only in the app's memory, lasts
    10 minutes and works once.
-2. The QR code is `loomfox://pair?v=1&key=<Mac public key, hex>&token=<base64url>&at=<addr:port,…>`.
+2. The QR code is `loomfox://pair?v=1&key=<Mac public key, hex>&token=<base64url>&name=<computer name>&at=<addr:port,…>`.
+   The name lets the phone say which computer it is pairing with, even before it can reach it.
 3. The phone makes its own static key pair and connects. Its first handshake message carries
    its name and the token, encrypted to the Mac key it read from the QR code.
 4. The Mac pairs the phone only when the phone's first request arrives after the handshake.
