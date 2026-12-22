@@ -1178,18 +1178,23 @@ pub fn work_tree_id(dir: &Path) -> Result<String, String> {
     // Submodules: whatever their own HEAD is now (git doesn't look inside them).
     let staged = call(&["ls-files", "-z", "--stage"], None)?;
     let mut gitlinks = std::collections::HashSet::new();
+    let mut modes = std::collections::HashMap::new();
     let mut sha_len = 40;
     for entry in staged.split('\0').filter(|entry| !entry.is_empty()) {
         let Some((info, path)) = entry.split_once('\t') else { continue };
         let mut parts = info.split_whitespace();
         let (mode, sha) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
         sha_len = sha.len();
+        modes.insert(path.to_string(), mode.to_string());
         if mode == "160000" {
             gitlinks.insert(path.to_string());
             let head = head(&dir.join(path)).ok_or_else(|| format!("Couldn't read the HEAD of submodule {path}."))?;
             lines.push(format!("160000 {head}\t{path}"));
         }
     }
+    // As `git add` takes a file's mode: without core.fileMode (Windows sets it false, and there
+    // every file reads as runnable) the index's mode, else 100644; with it, the execute bit.
+    let file_mode = call(&["config", "--bool", "core.fileMode"], None).map_or(true, |value| value.trim() != "false");
     let listed = call(&["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames", "--ignore-submodules=all"], None)?;
     // A name that isn't UTF-8 wouldn't be found again by the name read here: refuse, never skip.
     if listed.contains('\u{FFFD}') || staged.contains('\u{FFFD}') {
@@ -1224,7 +1229,11 @@ pub fn work_tree_id(dir: &Path) -> Result<String, String> {
             }
             lines.push(format!("120000 {}\t{path}", hash(held, None)?));
         } else if meta.is_file() {
-            let mode = if crate::platform::is_executable(&at) { "100755" } else { "100644" };
+            let mode = match modes.get(path).map(String::as_str) {
+                _ if file_mode => if crate::platform::is_executable(&at) { "100755" } else { "100644" },
+                Some("100755") => "100755",
+                _ => "100644",
+            };
             lines.push(format!("{mode} {}\t{path}", hash(open_no_follow(&at)?, Some(path))?));
         } else {
             return Err(format!("{} isn't a file, folder or link.", at.display()));
@@ -2576,6 +2585,31 @@ prunable gitdir file points to non-existent location
         assert_eq!(parse_git_version("git version 2.50.1 (Apple Git-155)\n"), Some((2, 50)));
         assert_eq!(parse_git_version("git version 2.39.5\n"), Some((2, 39)));
         assert_eq!(parse_git_version("nonsense"), None);
+    }
+
+    /// The bug: on Windows every file reads as runnable, so a new file went in the reviewed tree
+    /// as 100755 while `git add` (core.fileMode false there) commits it as 100644, and a merge of
+    /// exactly what was reviewed was refused as changed. core.fileMode false here does the same.
+    #[cfg(unix)]
+    #[test]
+    fn without_core_file_mode_a_file_has_the_mode_git_add_gives_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = project_with_repo();
+        let repo = dir.path().join("repo");
+        run(&repo, &["config", "core.fileMode", "false"]);
+        std::fs::write(repo.join("tracked.sh"), "echo hi\n").unwrap();
+        run(&repo, &["add", "tracked.sh"]);
+        run(&repo, &["update-index", "--chmod=+x", "tracked.sh"]);
+        run(&repo, &["commit", "-qm", "tracked"]);
+        // A new file with its execute bit set, and the tracked one with its bit off on disk.
+        std::fs::write(repo.join("new.md"), "late\n").unwrap();
+        std::fs::set_permissions(repo.join("new.md"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(repo.join("tracked.sh"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::write(repo.join("tracked.sh"), "echo bye\n").unwrap();
+        let reviewed = work_tree_id(&repo).unwrap();
+        run(&repo, &["add", "-A"]);
+        run(&repo, &["commit", "-qm", "all"]);
+        assert_eq!(run(&repo, &["rev-parse", "HEAD^{tree}"]).trim(), reviewed);
     }
 
     /// The bug: names went to `hash-object --stdin-paths` one per line, so a name holding a
