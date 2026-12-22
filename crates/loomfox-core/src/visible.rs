@@ -19,6 +19,18 @@ pub fn escaped(text: &str) -> String {
         .collect()
 }
 
+/// [`escaped`], for a line of a file's text: tabs stay as they are, and so does the `\r` that
+/// ends a CRLF line; every other control and every [`invisible`] character shows as an escape.
+pub fn escaped_line(text: &str) -> String {
+    let body = text.strip_suffix('\r');
+    let shown: String = body
+        .unwrap_or(text)
+        .chars()
+        .map(|c| if (c.is_control() && c != '\t') || invisible(c) { c.escape_unicode().to_string() } else { c.to_string() })
+        .collect();
+    if body.is_some() { shown + "\r" } else { shown }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -28,5 +40,6 @@ mod tests {
         assert_eq!(escaped("rm -rf ~ #\u{202e}efas ohce\u{200b}"), "rm -rf ~ #\\u{202e}efas ohce\\u{200b}");
         assert_eq!(escaped("a\u{2028}b\tc\nd"), "a\\u{2028}b\\u{9}c\nd");
         assert!(!invisible('a') && invisible('\u{2029}'));
+        assert_eq!(escaped_line("\tif x\u{202e} {\u{7}\r"), "\tif x\\u{202e} {\\u{7}\r");
     }
 }
