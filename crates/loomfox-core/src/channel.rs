@@ -1993,10 +1993,9 @@ mod tests {
         let gone = archived_channel(&company);
         crate::folder_trust::grant_folder(&company.path, "fern", &gone.dir, &claude_json, true).unwrap();
         let key = crate::folder_trust::folder_key(&gone.dir);
-        let trusted = || {
-            let value: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&claude_json).unwrap()).unwrap();
-            value["projects"][&key]["hasTrustDialogAccepted"] == serde_json::Value::Bool(true)
-        };
+        // As Claude Code reads its file (on Windows it keys the folder C:/…, not as grants do),
+        // by the key taken while the folder was there.
+        let trusted = || crate::folder_trust::claude_trusts_key(&claude_json, &key);
         assert!(trusted() && crate::folder_trust::granted(&company, "fern", &gone.dir), "set up: granted and trusted");
 
         // With no Claude Code file to take its trust back from, nothing is deleted.

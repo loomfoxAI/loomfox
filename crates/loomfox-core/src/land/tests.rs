@@ -778,3 +778,20 @@ fn a_repository_made_again_where_one_was_deleted_starts_off() {
         assert_eq!(turned_on(&Project::open(project.path.clone())), None, "round {round}: a different repository reads as on");
     }
 }
+
+/// A file made executable binds, and the page's files carry the change, so it is named beside
+/// the file (the page lists names and counts, never only the mode bits in diff text).
+#[cfg(unix)]
+#[test]
+fn a_mode_change_is_carried_to_the_page() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_dir, project) = project(true);
+    let repo = project.path.join("repo");
+    let task = reviewed(&project, "Add run script", "run.sh", "echo run\n");
+    std::fs::set_permissions(task.dir.join("run.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    commit_all(&task.dir, "Executable");
+    let (looked, files) = seen_with_diff(&project, &task);
+    assert_eq!(looked.head.as_deref(), Some(head(&repo, task.branch.as_deref().unwrap()).as_str()), "bound");
+    let modes: Vec<_> = files.unwrap().iter().map(crate::review::read_file).map(|file| file.mode).collect();
+    assert_eq!(modes, [Some(crate::review::ModeChange::NewExecutable)]);
+}

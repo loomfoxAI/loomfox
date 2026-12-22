@@ -1736,6 +1736,8 @@ The screenshot run also understands these variables:
 - `LOOMFOX_SCREENSHOT_NEEDS=<fox or branch text>` runs the real `loomfox hook --status needs_you` against
   that row's first tab.
 - `LOOMFOX_SCREENSHOT_SELECT=<fox or branch text>` selects a row.
+- `LOOMFOX_SCREENSHOT_MERGE=<fox or branch text>` opens that task row's Merge… form, as its menu
+  does: its commits, files and every line of the merge it binds.
 - `LOOMFOX_SCREENSHOT_ADD_FOX=<fox>` adds that fox to the selected project.
 - `LOOMFOX_SCREENSHOT_NEW_FOX=1` opens New fox, and `LOOMFOX_SCREENSHOT_REPORTS=1` also opens its
   Reports to menu. Any other value creates a fox of that name through the dialog, with role
