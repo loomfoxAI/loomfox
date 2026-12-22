@@ -245,12 +245,19 @@ fn resume_conversation(spec: &mut AgentSpec, conversation: Option<&str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use loomfox_agents::catalog::Hooks;
+    #[cfg(unix)]
     use loomfox_core::approval::{Kind, NewApproval, Status};
+    // The tests that start stand-in agents run on Unix only; so do their helpers.
+    #[cfg(unix)]
     use loomfox_core::mail::{self, Mailbox};
+    #[cfg(unix)]
     use loomfox_core::{decided, dispatch, task};
+    #[cfg(unix)]
     use std::time::{Duration, Instant};
 
+    #[cfg(unix)]
     /// A stand-in agent: says who it is and waits.
     fn stub() -> AgentSpec {
         AgentSpec {
@@ -269,6 +276,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn fixture() -> (tempfile::TempDir, std::path::PathBuf, Arc<Host>, Company) {
         // Socket paths are limited to about 100 bytes.
         let base = if cfg!(unix) { std::path::PathBuf::from("/tmp") } else { std::env::temp_dir() };
@@ -294,6 +302,7 @@ mod tests {
         (tmp, host_dir.clone(), Host::connect(&host_dir).unwrap(), Company::open(&company).unwrap())
     }
 
+    #[cfg(unix)]
     fn step(company: &Company, title: &str, n: u32, assignee: Option<&str>) -> Approval {
         approval::create(&company.path, &NewApproval {
             kind: Kind::Decision,
@@ -308,6 +317,7 @@ mod tests {
         .unwrap()
     }
 
+    #[cfg(unix)]
     /// What the app and the CLI do on a decision: decide, write what follows, start its runs.
     fn decide(host: &Arc<Host>, dir: &Path, company: &Company, item: &Approval, status: Status, note: Option<&str>) -> (Approval, Started) {
         let decided = approval::decide(&company.path, item, status, note, None).unwrap();
@@ -315,6 +325,7 @@ mod tests {
         start(|| Ok(host.clone()), Some(dir), &dir.join("claude.json"), company, follow, |_| Ok(stub()))
     }
 
+    #[cfg(unix)]
     fn tasks(company: &Company) -> Vec<task::Task> {
         company.projects().iter().flat_map(|project| task::list(project, &[], &|id: &str| id.to_string())).collect()
     }

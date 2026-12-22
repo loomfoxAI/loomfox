@@ -814,6 +814,7 @@ mod tests {
 
     #[test]
     fn a_linked_file_is_written_where_it_is_and_the_link_stays() {
+        #[cfg_attr(not(unix), allow(unused_variables))]
         let (tmp, file, dir) = scratch();
         let real = tmp.path().join("dotfiles.json");
         std::fs::write(&real, "{}").unwrap();
