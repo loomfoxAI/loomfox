@@ -1140,6 +1140,8 @@ pub fn merge_commits(project: &Project, task: &Task) -> Result<Vec<String>, Stri
 /// diff from one to the other ([`git::diff_trees`]: checked bytes, untracked files included).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MergeShown {
+    /// The branch it merges into ([`merge_target`] of the task's base), and its commit.
+    pub target: String,
     pub base: String,
     pub tree: String,
     pub files: Vec<git::FileDiff>,
@@ -1161,7 +1163,7 @@ pub fn merge_shown(project: &Project, task: &Task, reviewed: &Reviewed) -> Resul
         .map_err(|files| format!("Merging would conflict in {}.", files.iter().map(|file| crate::visible::escaped(file)).collect::<Vec<_>>().join(", ")))?;
     let shown = git::diff_trees(&repo, &base_sha, &tree)?;
     let hidden = shown.files.iter().any(|file| crate::review::read_file(file).hidden);
-    Ok(MergeShown { base: base_sha, tree, complete: shown.complete && !hidden, files: shown.files })
+    Ok(MergeShown { target: target.to_string(), base: base_sha, tree, complete: shown.complete && !hidden, files: shown.files })
 }
 
 /// The task's changes against its base, one entry per file.
@@ -1246,7 +1248,10 @@ pub fn merge_reviewed(
     // Checked again below; here too, so nothing is committed for a merge that can't go ahead.
     if let Some(shown) = shown {
         let target = merge_target(&base);
-        if !shown.complete || git::commit_of(&repo, &format!("refs/heads/{target}")).as_deref() != Some(shown.base.as_str()) {
+        if !shown.complete
+            || target != shown.target
+            || git::commit_of(&repo, &format!("refs/heads/{target}")).as_deref() != Some(shown.base.as_str())
+        {
             return Err(TaskError::Moved(format!("Task {}'s changes can't be merged as they were shown, so nothing was merged.", task.key)));
         }
     }
@@ -1293,9 +1298,9 @@ pub fn merge_reviewed(
             return Err(TaskError::Message("Some of these changes can't be shown exactly, so nothing was merged.".into()));
         },
         (Some(shown), Some(tip)) => {
-            let target = merge_target(&base);
             let gone = || TaskError::Moved(format!("Task {}'s base moved after its changes were read, so nothing was merged. Look them over again, then merge.", task.key));
-            if git::commit_of(&repo, &format!("refs/heads/{target}")).as_deref() != Some(shown.base.as_str()) {
+            let target = shown.target.as_str();
+            if merge_target(&base) != target || git::commit_of(&repo, &format!("refs/heads/{target}")).as_deref() != Some(shown.base.as_str()) {
                 return Err(gone());
             }
             match git::merge_tree(&repo, &shown.base, tip)? {
@@ -1760,6 +1765,32 @@ pub(crate) mod tests {
         assert!(log.starts_with("Merge task 1: Add terms page "), "{log}");
         assert_eq!(log.split_whitespace().count(), 8, "a merge commit with two parents: {log}");
         assert_eq!(done.merged_commit.as_deref(), Some(git::tests::run(&repo, &["rev-parse", "HEAD"]).trim()));
+    }
+
+    /// The bug: what was shown didn't say which branch it merged into, so a task whose base
+    /// changed after the read merged the shown tree somewhere else.
+    #[test]
+    fn a_merge_shown_for_another_branch_merges_nothing() {
+        let (_dir, project) = setup();
+        let repo = project.path.join("repo");
+        let task = create(&project, &NewTask { title: "Add terms page".into(), ..NewTask::default() }).unwrap();
+        let task = start(&project, &task).unwrap();
+        write(&task.dir, "terms.md", "# Terms\n");
+        git::tests::run(&task.dir, &["add", "."]);
+        git::tests::run(&task.dir, &["commit", "-qm", "Terms"]);
+        let seen = Reviewed { head: git::head(&task.dir).unwrap(), tree: git::work_tree_id(&task.dir).unwrap() };
+        let mut shown = merge_shown(&project, &task, &seen).unwrap();
+        assert_eq!(shown.target, "main");
+        let main_before = git::commit_of(&repo, "main").unwrap();
+        // Another branch at the very same commit: the shown tree must still not go there.
+        git::tests::run(&repo, &["branch", "release", "main"]);
+        shown.target = "release".into();
+        assert!(matches!(merge_reviewed(&project, &task, true, Some(&seen), Some(&shown)), Err(TaskError::Moved(_))));
+        assert_eq!(git::commit_of(&repo, "main").unwrap(), main_before, "nothing merged");
+        assert_eq!(git::commit_of(&repo, "release").unwrap(), main_before, "nor elsewhere");
+        shown.target = "main".into();
+        let done = merge_reviewed(&project, &task, true, Some(&seen), Some(&shown)).unwrap();
+        assert_eq!(git::tree_of(&repo, done.merged_commit.as_deref().unwrap()).unwrap(), shown.tree);
     }
 
     /// The bug: Merge checked what was reviewed when pressed, then merged whatever the branch

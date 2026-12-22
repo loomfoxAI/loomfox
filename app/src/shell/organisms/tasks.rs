@@ -603,11 +603,20 @@ impl Shell {
 
     /// Merge…: what would be merged, in a confirm dialog.
     pub(in crate::shell) fn open_merge(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_merge_reviewed(path, None, window, cx);
+        self.open_merge_reviewed(path, None, None, window, cx);
     }
 
     /// The merge dialog, bound to `reviewed` (where the folder stood in the diff shown) if given.
-    pub(in crate::shell) fn open_merge_reviewed(&mut self, path: PathBuf, reviewed: Option<loomfox_core::task::Reviewed>, window: &mut Window, cx: &mut Context<Self>) {
+    /// `read`: what Review changes showed for `reviewed` ([`task::merge_shown`]); Merge goes
+    /// ahead only if the preview works out exactly the same.
+    pub(in crate::shell) fn open_merge_reviewed(
+        &mut self,
+        path: PathBuf,
+        reviewed: Option<loomfox_core::task::Reviewed>,
+        read: Option<task::MergeShown>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some((project, row, foxes)) = self.task_parts(&path) else { return };
         let Some(info) = row.task.clone() else { return };
         let item = task_of(&row, &info);
@@ -657,7 +666,9 @@ impl Shell {
             // A file that can't be shown exactly (what doesn't print as itself, lines padded out
             // of view, a submodule): nothing is bound, the same rule as landing.
             let hidden = !shown.complete;
-            let seen = (steady && !hidden && reviewed.as_ref().is_none_or(|reviewed| *reviewed == before)).then_some(before);
+            // What Review changes showed must be this very result.
+            let same = reviewed.is_none() || read.as_ref() == Some(&shown);
+            let seen = (steady && !hidden && same && reviewed.as_ref().is_none_or(|reviewed| *reviewed == before)).then_some(before);
             let names = shown.files.iter().map(|file| loomfox_core::visible::escaped(&file.path)).collect::<Vec<_>>();
             let dirty = dirty.iter().map(|name| loomfox_core::visible::escaped(name)).collect::<Vec<_>>();
             Ok(Some((base, commits, names, dirty, seen.map(|seen| (seen, shown)), hidden)))
@@ -1605,7 +1616,8 @@ mod tests {
             cx.run_until_parked();
             let path = row_of(&shell, &made.key, cx);
             let spot = crate::shell::organisms::review_changes::spot_now(&made.dir).unwrap();
-            shell.update_in(cx, |shell, window, cx| shell.open_merge_reviewed(path.clone(), Some(spot), window, cx));
+            let read = task::merge_shown(&project, &task::get(&project, &[], &made.key).unwrap(), &spot).ok();
+                shell.update_in(cx, |shell, window, cx| shell.open_merge_reviewed(path.clone(), Some(spot), read, window, cx));
             cx.run_until_parked();
             shell.read_with(cx, |shell, _| {
                 let form = &shell.tasks.merge;
@@ -1630,7 +1642,8 @@ mod tests {
                 cx.run_until_parked();
                 let path = row_of(&shell, &made.key, cx);
                 let spot = crate::shell::organisms::review_changes::spot_now(&made.dir).unwrap();
-                shell.update_in(cx, |shell, window, cx| shell.open_merge_reviewed(path.clone(), Some(spot), window, cx));
+                let read = task::merge_shown(&project, &task::get(&project, &[], &made.key).unwrap(), &spot).ok();
+                shell.update_in(cx, |shell, window, cx| shell.open_merge_reviewed(path.clone(), Some(spot), read, window, cx));
                 cx.run_until_parked();
                 shell.read_with(cx, |shell, _| {
                     let form = &shell.tasks.merge;
@@ -1656,7 +1669,8 @@ mod tests {
             cx.run_until_parked();
             let path = row_of(&shell, &made.key, cx);
             let spot = crate::shell::organisms::review_changes::spot_now(&made.dir).unwrap();
-            shell.update_in(cx, |shell, window, cx| shell.open_merge_reviewed(path.clone(), Some(spot), window, cx));
+            let read = task::merge_shown(&project, &task::get(&project, &[], &made.key).unwrap(), &spot).ok();
+                shell.update_in(cx, |shell, window, cx| shell.open_merge_reviewed(path.clone(), Some(spot), read, window, cx));
             cx.run_until_parked();
             let shown = shell.read_with(cx, |shell, _| {
                 let form = &shell.tasks.merge;
@@ -1668,6 +1682,59 @@ mod tests {
             cx.run_until_parked();
             let main = loomfox_core::git::commit_of(&repo, "main").unwrap();
             assert_eq!(loomfox_core::git::tree_of(&repo, &main).unwrap(), shown.tree);
+        }
+
+        /// Names git would quote in text (`é`, `"`) are read from trees as they are: Review
+        /// changes, the Merge form and the merge all name the same files, and it merges.
+        #[gpui::test]
+        fn untracked_names_git_quotes_merge_as_read(cx: &mut TestAppContext) {
+            let (_dir, project, made, root) = booking(cx);
+            let repo = project.path.join("repo");
+            std::fs::write(made.dir.join("é.sh"), "echo e\n").unwrap();
+            std::fs::write(made.dir.join("a\"b.sh"), "echo q\n").unwrap();
+            let (shell, cx): (_, &mut VisualTestContext) = cx.add_window_view(move |window, cx| Shell::new(Some(root), "Menlo".into(), window, cx));
+            cx.run_until_parked();
+            let path = row_of(&shell, &made.key, cx);
+            let spot = crate::shell::organisms::review_changes::spot_now(&made.dir).unwrap();
+            let read = task::merge_shown(&project, &task::get(&project, &[], &made.key).unwrap(), &spot).unwrap();
+            assert!(read.complete);
+            let names: Vec<&str> = read.files.iter().map(|file| file.path.as_str()).collect();
+            assert_eq!(names, ["a\"b.sh", "terms.md", "é.sh"]);
+            shell.update_in(cx, |shell, window, cx| shell.open_merge_reviewed(path.clone(), Some(spot), Some(read.clone()), window, cx));
+            cx.run_until_parked();
+            shell.read_with(cx, |shell, _| {
+                let form = &shell.tasks.merge;
+                assert!(form.previewed, "{:?}", form.error);
+                assert_eq!(form.files, ["a\"b.sh", "terms.md", "é.sh"]);
+            });
+            shell.update_in(cx, |shell, window, cx| {
+                shell.tasks.merge.commit_all = true;
+                shell.confirm_merge(window, cx)
+            });
+            cx.run_until_parked();
+            let main = loomfox_core::git::commit_of(&repo, "main").unwrap();
+            assert_eq!(loomfox_core::git::tree_of(&repo, &main).unwrap(), read.tree);
+        }
+
+        /// The bug: Review changes read the folder one way and the gate checked another; the
+        /// form now refuses unless its preview is exactly what the pane showed.
+        #[gpui::test]
+        fn a_merge_whose_preview_differs_from_what_review_changes_showed_merges_nothing(cx: &mut TestAppContext) {
+            let (_dir, project, made, root) = booking(cx);
+            let repo = project.path.join("repo");
+            let main_before = loomfox_core::git::commit_of(&repo, "main").unwrap();
+            let (shell, cx): (_, &mut VisualTestContext) = cx.add_window_view(move |window, cx| Shell::new(Some(root), "Menlo".into(), window, cx));
+            cx.run_until_parked();
+            let path = row_of(&shell, &made.key, cx);
+            let spot = crate::shell::organisms::review_changes::spot_now(&made.dir).unwrap();
+            let mut read = task::merge_shown(&project, &task::get(&project, &[], &made.key).unwrap(), &spot).unwrap();
+            read.files.clear();
+            shell.update_in(cx, |shell, window, cx| shell.open_merge_reviewed(path.clone(), Some(spot), Some(read), window, cx));
+            cx.run_until_parked();
+            shell.read_with(cx, |shell, _| assert!(!shell.tasks.merge.previewed && shell.tasks.merge.shown.is_none()));
+            shell.update_in(cx, |shell, window, cx| shell.confirm_merge(window, cx));
+            cx.run_until_parked();
+            assert_eq!(loomfox_core::git::commit_of(&repo, "main").unwrap(), main_before, "nothing merged");
         }
 
         /// A task merged before and moved back out of Done (folder and branch gone) only
