@@ -1456,9 +1456,18 @@ pub fn work_tree_id(dir: &Path) -> Result<String, String> {
     let scratch = tempfile::Builder::new().prefix("loomfox-index").tempdir().map_err(|error| format!("no scratch folder: {error}"))?;
     let copy = scratch.path().join("index");
     // A copy keeps git's record of each file's size and time, so status reads only changed
-    // files again (and any whose record it can't trust).
+    // files again (and any whose record it can't trust). It keeps the index's own time too, which
+    // tells git which records it can't trust (a file changed in the second the index was
+    // written): Linux's copy gives the copy a new time, and status would then take such a file
+    // from its record where `git add` reads it again.
     if Path::new(&index).is_file() {
         std::fs::copy(&index, &copy).map_err(|error| format!("{index}: {error}"))?;
+        let written = std::fs::metadata(&index).and_then(|meta| meta.modified()).map_err(|error| format!("{index}: {error}"))?;
+        std::fs::File::options()
+            .write(true)
+            .open(&copy)
+            .and_then(|file| file.set_modified(written))
+            .map_err(|error| format!("{index}: {error}"))?;
     }
     // Every call reads its input from a file and writes to files, so no pipe can fill up and
     // stall it, and one that runs too long is killed.
@@ -2243,11 +2252,18 @@ pub fn move_worktree(repo: &Path, from: &Path, to: &Path) -> Result<(), String> 
 
 
 /// One file's changes.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FileDiff {
     pub path: String,
     /// Unified diff text, starting at its `diff --git` line.
     pub text: String,
+    /// From a tree walk ([`diff_trees`]): each side's mode as the tree holds it (`100644`,
+    /// `100755`, `120000`), none for a side that isn't there. Never read from `text`; a diff
+    /// read as git text leaves both empty.
+    pub old_mode: Option<String>,
+    pub new_mode: Option<String>,
+    /// For a new side that is a symlink: where it points, its blob's bytes as UTF-8.
+    pub link_target: Option<String>,
 }
 
 /// What the folder `dir` changed since it left `base`: committed and uncommitted changes to
@@ -2269,7 +2285,7 @@ fn split_diff(text: &str) -> Vec<FileDiff> {
     for chunk in text.split("diff --git ").filter(|chunk| !chunk.trim().is_empty()) {
         let header = chunk.lines().next().unwrap_or_default();
         let path = header.rsplit_once(" b/").map(|(_, path)| path).unwrap_or(header).to_string();
-        files.push(FileDiff { path, text: format!("diff --git {chunk}") });
+        files.push(FileDiff { path, text: format!("diff --git {chunk}"), ..FileDiff::default() });
     }
     files
 }
@@ -2534,7 +2550,7 @@ pub fn diff_trees(repo: &Path, from: &str, to: &str) -> Result<TreeDiff, String>
         if gitlink(&change.old) || gitlink(&change.new) {
             // A submodule's pointer: the commits it names aren't shown here.
             complete = false;
-            files.push(FileDiff { text: format!("diff --git a/{path} b/{path}\n"), path });
+            files.push(FileDiff { text: format!("diff --git a/{path} b/{path}\n"), path, ..FileDiff::default() });
             continue;
         }
         let mut bytes = |side: &Option<(String, String)>| -> Result<Vec<u8>, String> {
@@ -2550,6 +2566,13 @@ pub fn diff_trees(repo: &Path, from: &str, to: &str) -> Result<TreeDiff, String>
             }
         };
         let (old_bytes, new_bytes) = (bytes(&change.old)?, bytes(&change.new)?);
+        // Only the modes a file can be shown with: a regular file, an executable one, a link.
+        let known = |side: &Option<(String, String)>| side.as_ref().is_none_or(|(mode, _)| matches!(mode.as_str(), "100644" | "100755" | "120000"));
+        complete &= known(&change.old) && known(&change.new);
+        let link = |side: &Option<(String, String)>| side.as_ref().is_some_and(|(mode, _)| mode == "120000");
+        let link_target = if link(&change.new) { String::from_utf8(new_bytes.clone()).ok() } else { None };
+        // A link whose target isn't text can't be shown as one.
+        complete &= !link(&change.new) || link_target.is_some();
         let (body, whole) = line_diff(&old_bytes, &new_bytes);
         complete &= whole;
         let mut text = format!("diff --git a/{path} b/{path}\n");
@@ -2565,7 +2588,8 @@ pub fn diff_trees(repo: &Path, from: &str, to: &str) -> Result<TreeDiff, String>
             text.push_str(&format!("--- {}\n+++ {}\n", side(change.old.is_some(), "a"), side(change.new.is_some(), "b")));
             text.push_str(&body);
         }
-        files.push(FileDiff { path, text });
+        let mode = |side: &Option<(String, String)>| side.as_ref().map(|(mode, _)| mode.clone());
+        files.push(FileDiff { path, text, old_mode: mode(&change.old), new_mode: mode(&change.new), link_target });
     }
     Ok(TreeDiff { files, complete })
 }
@@ -3616,6 +3640,8 @@ prunable gitdir file points to non-existent location
     fn a_crlf_file_has_the_bytes_git_add_stores() {
         let dir = project_with_repo();
         let repo = dir.path().join("repo");
+        // Trusted, so the work tree's `.gitattributes` counts, as for plain git.
+        assert!(trusted(&repo));
         run(&repo, &["config", "core.autocrlf", "true"]);
         std::fs::write(repo.join("notes.md"), "one\r\ntwo\r\n").unwrap();
         std::fs::write(repo.join("data.bin"), b"a\r\n\0b\r\n").unwrap();
@@ -3631,6 +3657,49 @@ prunable gitdir file points to non-existent location
         let reviewed = work_tree_id(&repo).unwrap();
         run(&repo, &["add", "-A"]);
         run(&repo, &["commit", "-qm", "attributes"]);
+        assert_eq!(run(&repo, &["rev-parse", "HEAD^{tree}"]).trim(), reviewed);
+    }
+
+    /// A repository that isn't trusted reads no `.gitattributes` ([`untrusted_overrides`]): the
+    /// reviewed tree is what Loomfox's own commit there stores, CRs kept.
+    #[test]
+    fn an_untrusted_repositorys_attributes_count_for_neither_the_review_nor_the_commit() {
+        let dir = project_with_repo();
+        let repo = dir.path().join("repo");
+        untrust(&repo).unwrap();
+        assert!(!trusted(&repo));
+        run(&repo, &["config", "core.autocrlf", "false"]);
+        std::fs::write(repo.join(".gitattributes"), "*.txt text eol=lf\n").unwrap();
+        std::fs::write(repo.join("readme.txt"), "a\r\nb\r\n").unwrap();
+        let reviewed = work_tree_id(&repo).unwrap();
+        commit_all(&repo, "attributes").unwrap();
+        assert_eq!(run(&repo, &["rev-parse", "HEAD^{tree}"]).trim(), reviewed);
+        assert_eq!(run(&repo, &["cat-file", "blob", "HEAD:readme.txt"]), "a\r\nb\r\n");
+    }
+
+    /// The bug: the index's copy got a new time, so a file written in the same clock tick as
+    /// the index (Linux file times move in ticks of a few ms), which `git add` reads again as
+    /// git can't trust its record, was taken from the record here: with core.autocrlf just
+    /// turned off, `git add` stored the file's CRLF bytes while the reviewed tree kept the LF.
+    #[test]
+    fn a_file_as_new_as_the_index_is_read_again_as_git_add_does() {
+        let dir = project_with_repo();
+        let repo = dir.path().join("repo");
+        assert!(trusted(&repo));
+        run(&repo, &["config", "core.autocrlf", "true"]);
+        std::fs::write(repo.join("notes.md"), "one\r\ntwo\r\n").unwrap();
+        run(&repo, &["add", "-A"]);
+        run(&repo, &["commit", "-qm", "notes"]);
+        run(&repo, &["config", "core.autocrlf", "false"]);
+        // The index written in the second the file was (git compares whole seconds), and the
+        // review a second or more later.
+        let made = std::fs::metadata(repo.join("notes.md")).unwrap().modified().unwrap();
+        std::fs::File::options().write(true).open(repo.join(".git/index")).unwrap().set_modified(made).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let reviewed = work_tree_id(&repo).unwrap();
+        run(&repo, &["add", "-A"]);
+        run(&repo, &["commit", "-qm", "again", "--allow-empty"]);
+        assert_eq!(run(&repo, &["cat-file", "blob", "HEAD:notes.md"]), "one\r\ntwo\r\n", "git add read it again");
         assert_eq!(run(&repo, &["rev-parse", "HEAD^{tree}"]).trim(), reviewed);
     }
 

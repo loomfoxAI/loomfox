@@ -105,7 +105,7 @@ mod tests {
 
     #[test]
     fn the_summary_counts_added_and_removed_lines_not_file_headers() {
-        let file = FileDiff { path: "a.css".into(), text: "diff --git a/a.css b/a.css\n--- a/a.css\n+++ b/a.css\n@@ -1,2 +1,3 @@\n-old\n+new\n+more\n same\n".into() };
+        let file = FileDiff { path: "a.css".into(), text: "diff --git a/a.css b/a.css\n--- a/a.css\n+++ b/a.css\n@@ -1,2 +1,3 @@\n-old\n+new\n+more\n same\n".into(), ..FileDiff::default() };
         assert_eq!(line_counts(&[file]), (2, 1));
         assert_eq!(summary(3, 24, 7), "3 files changed · +24 −7");
         assert_eq!(summary(1, 1, 0), "1 file changed · +1 −0");

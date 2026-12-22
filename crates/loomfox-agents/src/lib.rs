@@ -11,6 +11,7 @@ pub mod front;
 pub mod hook;
 pub mod jobs;
 pub mod mcp;
+pub mod plugins;
 pub mod session;
 
 /// Where a session stands, in the order the UI sorts them: what needs you first.
