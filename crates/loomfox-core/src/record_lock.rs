@@ -103,6 +103,25 @@ impl RecordLock {
     }
 }
 
+impl RecordLock {
+    /// The lock if nobody has it right now, without waiting, and without counting towards a
+    /// click's wait: for tidying that can as well happen next time.
+    pub fn try_take(record: &Path) -> Option<Self> {
+        if HELD.get() {
+            return None;
+        }
+        let path = lock_path(record).ok()?;
+        let file = open(&path).ok()?;
+        match file.try_lock() {
+            Ok(()) if platform::still_at(&file, &path).unwrap_or(false) => {
+                HELD.set(true);
+                Some(Self { file })
+            },
+            _ => None,
+        }
+    }
+}
+
 impl Drop for RecordLock {
     fn drop(&mut self) {
         HELD.set(false);
@@ -184,6 +203,30 @@ mod tests {
                 assert_eq!(path, lock_path(&dir.path().join(format!("link{n}/approvals"))).unwrap());
             }
         }
+    }
+
+    #[test]
+    fn tidying_tries_once_and_leaves_a_click_its_whole_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        // Its own locks: tests running beside it share none of them.
+        crate::git::use_trust_file_on_this_thread(dir.path().join("state/trusted-repos.toml"));
+        let record = dir.path().join("1-a.md");
+        let held = open(&lock_path(&record).unwrap()).unwrap();
+        held.lock().unwrap();
+        wait_briefly_on_this_thread();
+        let started = Instant::now();
+        assert!(RecordLock::try_take(&record).is_none());
+        assert!(started.elapsed() < RETRY * 5, "{:?}", started.elapsed());
+        // The click after it still waits its whole tenth of a second.
+        let started = Instant::now();
+        RecordLock::take(&record, "An approval").unwrap_err();
+        assert!(started.elapsed() >= BRIEF, "{:?}", started.elapsed());
+        held.unlock().unwrap();
+        drop(held);
+        let taken = RecordLock::try_take(&record).expect("free");
+        assert!(RecordLock::try_take(&record).is_none(), "this thread holds it");
+        drop(taken);
+        assert!(RecordLock::try_take(&record).is_some());
     }
 
     #[test]

@@ -168,6 +168,25 @@ pub fn process_alive(pid: u32) -> bool {
     }
 }
 
+/// The process's creation time.
+pub fn process_born(pid: u32) -> Option<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut born, mut exit, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: a handle opened here is closed here; the four times are ours and outlive the call.
+    let ok = unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let ok = GetProcessTimes(handle, &mut born, &mut exit, &mut kernel, &mut user) != 0;
+        CloseHandle(handle);
+        ok
+    };
+    ok.then(|| (u64::from(born.dwHighDateTime) << 32 | u64::from(born.dwLowDateTime)).to_string())
+}
+
 pub fn kill_group(pid: u32) {
     let _ = command(system_program("taskkill.exe").as_os_str())
         .args(["/F", "/T", "/PID", &pid.to_string()])

@@ -526,25 +526,40 @@ pub fn answer_command(company: &Path, n: u32, answer: CommandAnswer, shown_hash:
         meta.decision_note = Some(note.into());
         meta.decided_at = Some(time::now());
         meta.snoozed_until = None;
+        super::outcome::telling(meta);
     })?;
-    let tell = || {
+    super::outcome::stop_here("answer-saved");
+    let mut added = false;
+    let mut tell = || {
         let Some(record) = &record else { return Ok(()) };
         if note == ALWAYS_ALLOWED {
-            super::command_rules::add_rule(company, &record.fox, &record.cwd, &record.target)?;
+            added = super::command_rules::add_rule(company, &record.fox, &record.cwd, &record.target)?;
         }
+        super::outcome::fault("tell")?;
         let file = answer_file(company, n, &record.session).ok_or("No folder for Loomfox's own settings: set HOME.")?;
         write_private(&file, &serde_json::json!({ "n": n, "session": record.session, "hash": record.hash, "allow": status == Status::Approved }))
     };
-    if let Err(why) = tell() {
-        // The bot heard nothing, so nothing was answered.
-        super::update_locked(&saved, |meta| {
-            meta.status = Status::Pending;
-            meta.decision_note = None;
-            meta.decided_at = None;
-        })?;
+    if let Err(mut why) = tell() {
+        // The bot heard nothing, so nothing was answered: a rule this answer made goes too. One
+        // that was there before stays.
+        if added
+            && let Some(record) = &record
+            && let Err(kept) = super::command_rules::take_back(company, &record.fox, &record.cwd, &record.target)
+        {
+            why = format!("{why} The rule to always allow it couldn't be taken back either, so remove it in Settings: {kept}");
+        }
+        let put_back = super::outcome::fault("put-back").and_then(|()| super::update_locked(&saved, |meta| super::outcome::not_told(meta, &current, &why)));
+        if let Err(stuck) = put_back {
+            // It still says allowed. Its outcome says too that the bot was never told, which the
+            // bot's own wait, once over, settles as told no ([`close`]). Failing that, this
+            // Loomfox's outcome is left, read as cut short once it is gone.
+            let _ = super::outcome::fault("mark").and_then(|()| super::update_locked(&saved, |meta| super::outcome::not_told_and_stuck(meta, &why)));
+            return Err(format!("{why} It couldn't wait for you again either: {stuck}"));
+        }
         return Err(why);
     }
-    Ok(saved)
+    // The bot has it, and reading it is enough to settle this too ([`heard`]).
+    Ok(super::update_locked(&saved, super::outcome::told).unwrap_or(saved))
 }
 
 /// Your answer to request `n`, as the hook may trust it: only from Loomfox's own state folder,
@@ -593,29 +608,48 @@ pub fn timed_out_note(minutes: u64) -> String {
     format!("{TIMED_OUT} {minutes} {unit}, so the bot was told no.")
 }
 
-/// Nobody answered in time: denied, saying so. One answered meanwhile is left as it is.
+/// The bot read your answer to request `n`, so it was carried out, even if Loomfox stopped
+/// before saying so.
+pub fn heard(company: &Path, n: u32) {
+    if let Ok(item) = super::get(company, &n.to_string())
+        && item.outcome.is_some()
+    {
+        let _ = update(&item, super::outcome::told);
+    }
+}
+
+/// Answered by a Loomfox that stopped before the bot was told: there is no answer for it to read.
+/// Only for whoever holds the lock, so no answer is on its way.
+fn never_told(item: &Approval, meta: &super::Meta) -> bool {
+    let Some(company) = item.file.parent().and_then(Path::parent) else { return false };
+    let told = record(company, item.n).and_then(|record| answer_file(company, item.n, &record.session)).is_some_and(|file| file.exists());
+    meta.outcome.is_some() && !told
+}
+
+/// The bot was told no, or stopped waiting, for `why`.
+fn close(item: &Approval, meta: &mut super::Meta, why: String) {
+    if never_told(item, meta) {
+        super::outcome::never_told(meta);
+    } else if meta.status != Status::Pending {
+        return;
+    }
+    meta.status = Status::Declined;
+    meta.decision_note = Some(why);
+    meta.decided_at = Some(time::now());
+}
+
+/// Nobody answered in time: denied, saying so. One answered meanwhile is left as it is, unless
+/// Loomfox stopped before the bot could be told: that bot is told no, so the request says so.
 pub fn expire_command(item: &Approval, minutes: u64) -> Result<Approval, String> {
-    update(item, |meta| {
-        if meta.status == Status::Pending {
-            meta.status = Status::Declined;
-            meta.decision_note = Some(timed_out_note(minutes));
-            meta.decided_at = Some(time::now());
-        }
-    })
+    update(item, |meta| close(item, meta, timed_out_note(minutes)))
 }
 
 /// Session `session` ended its turn: its command requests still pending wait on nothing now.
 pub fn close_session_commands(company: &Path, session: &str) {
-    for item in list(company).into_iter().filter(|item| item.status == Status::Pending) {
+    for item in list(company).into_iter().filter(|item| item.status == Status::Pending || item.unfinished()) {
         if command_of(&item).is_some() && record(company, item.n).is_some_and(|record| record.session == session) {
-            let _ = update(&item, |meta| {
-                // Answered meanwhile: your answer stays.
-                if meta.status == Status::Pending {
-                    meta.status = Status::Declined;
-                    meta.decision_note = Some(GONE.into());
-                    meta.decided_at = Some(time::now());
-                }
-            });
+            // Answered meanwhile: your answer stays.
+            let _ = update(&item, |meta| close(&item, meta, GONE.into()));
             forget(company, item.n);
         }
     }
@@ -861,6 +895,67 @@ mod tests {
         let item = ask_command(&company, &date("uname -a", true, true)).unwrap();
         assert!(answer_command(&company, item.n, CommandAnswer::Always, &hash("date -u")).is_err());
         assert_eq!(rules(&company).len(), 1);
+    }
+
+    #[test]
+    fn an_always_answer_the_bot_never_heard_takes_back_only_the_rule_it_made() {
+        use super::super::command_rules::{add_rule, rules};
+        use super::super::outcome::FAULT;
+        use super::super::Carried;
+        let (dir, company) = company();
+        // Its own answers and rules, so the ones below can be made to fail.
+        crate::git::use_trust_file_on_this_thread(dir.path().join("state/trusted-repos.toml"));
+        let cwd = company.join("projects").to_string_lossy().into_owned();
+        let hash = call_hash("Bash", &cwd, "date -u", &json!({"command": "date -u"}));
+        let asked = |session: &str| {
+            let new = NewCommandAsk { target: "date -u".into(), input: json!({"command": "date -u"}), bound: true, cwd_usual: true, cwd: cwd.clone(), session: Some(session.into()), ..ask() };
+            ask_command(&company, &new).unwrap()
+        };
+        let fail = |points: &[&'static str]| FAULT.with_borrow_mut(|now| *now = points.to_vec());
+        let always = |item: &Approval| answer_command(&company, item.n, CommandAnswer::Always, &hash);
+
+        // The bot wasn't told: the request waits again, and the rule went with it.
+        let item = asked("/s/a.jsonl");
+        fail(&["tell"]);
+        assert!(always(&item).is_err());
+        let after = get(&company, item.n);
+        assert_eq!((after.status, after.tries.len()), (Status::Pending, 1));
+        assert!(rules(&company).is_empty());
+
+        // A rule there before the answer stays.
+        fail(&[]);
+        add_rule(&company, "nadia", &cwd, "date -u").unwrap();
+        let item = asked("/s/b.jsonl");
+        fail(&["tell"]);
+        assert!(always(&item).is_err());
+        assert_eq!(rules(&company).len(), 1);
+        fail(&[]);
+        super::super::command_rules::remove_rule(&company, "nadia", &rules(&company)[0].cwd, "date -u").unwrap();
+
+        // Nor could it wait again: it says allowed and cut short, never done, and the bot's wait,
+        // once over, settles it as told no with the try kept.
+        let item = asked("/s/c.jsonl");
+        fail(&["tell", "put-back"]);
+        let why = always(&item).unwrap_err();
+        assert!(why.ends_with("It couldn't wait for you again either: Stopped at put-back for the test."), "{why}");
+        let after = get(&company, item.n);
+        assert_eq!((after.status, after.carried()), (Status::Approved, Carried::Failed));
+        assert!(rules(&company).is_empty());
+        fail(&[]);
+        expire_command(&after, 9).unwrap();
+        let after = get(&company, item.n);
+        assert_eq!((after.status, after.carried(), after.tries.len()), (Status::Declined, Carried::Done, 1));
+
+        // Not even that: it says it is being carried out while this Loomfox runs, and the bot's
+        // wait settles it the same.
+        let item = asked("/s/d.jsonl");
+        fail(&["tell", "put-back", "mark"]);
+        assert!(always(&item).is_err());
+        let after = get(&company, item.n);
+        assert_eq!((after.status, after.carried()), (Status::Approved, Carried::Doing));
+        fail(&[]);
+        expire_command(&after, 9).unwrap();
+        assert_eq!(get(&company, item.n).status, Status::Declined);
     }
 
     #[test]

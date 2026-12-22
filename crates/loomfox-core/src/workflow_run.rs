@@ -620,12 +620,19 @@ pub fn begin_step(company: &Company, workflow: &Workflow, run: &mut Run) -> Resu
                 .map(|(ix, step)| format!("{}. {}: {}", ix + 1, step.title, step.rule.trim()))
                 .collect::<Vec<_>>()
                 .join("\n");
-            let made = task::create(&project, &NewTask {
-                title: format!("{} · {date}", workflow.name),
-                body: format!("A run of the workflow \"{}\".\n\n{body}", workflow.name),
-                fox: Some(worker.clone()),
-                ..NewTask::default()
-            })?;
+            // Made by a start of this step that was cut short before the run said so: that one.
+            let mark = format!("Run {}/{}.", workflow.id, run.id);
+            let found = task::list(&project, &[], &|id: &str| id.to_string()).into_iter().find(|task| task.body.lines().any(|line| line.trim() == mark));
+            let made = match found {
+                Some(found) => found,
+                None => task::create(&project, &NewTask {
+                    title: format!("{} · {date}", workflow.name),
+                    body: format!("A run of the workflow \"{}\".\n\n{body}\n\n{mark}", workflow.name),
+                    fox: Some(worker.clone()),
+                    ..NewTask::default()
+                })?,
+            };
+            crate::approval::outcome::stop_here("run-task");
             let key = made.id.clone().unwrap_or(made.key.clone());
             run.task = Some(key.clone());
             key
@@ -637,7 +644,9 @@ pub fn begin_step(company: &Company, workflow: &Workflow, run: &mut Run) -> Resu
             (Some(worker), Some(n)) => (format!("dispatch:{n}"), worker_name(company, worker)),
             _ => (crate::fox::GOD.to_string(), "You".to_string()),
         };
-        mail::post(&company.path, &Mailbox::Worker(worker.clone()), NewMail {
+        // Once for each time a step is taken: the steps taken so far count them.
+        let what = format!("hand-off {}/{} {}", workflow.id, run.id, run.steps.len());
+        mail::post_once(&company.path, &Mailbox::Worker(worker.clone()), NewMail {
             from: handle,
             from_name: name,
             to: format!("worker:{worker}"),
@@ -648,7 +657,7 @@ pub fn begin_step(company: &Company, workflow: &Workflow, run: &mut Run) -> Resu
             task: Some(key.clone()),
             interrupt: false,
             about: None,
-        })?;
+        }, &what)?;
     }
     let prompt = step_prompt(company, workflow, run.step, handoff.as_deref());
     run.steps.push(StepRun { step: run.step, worker: Some(worker.clone()), started: time::now(), ..StepRun::default() });

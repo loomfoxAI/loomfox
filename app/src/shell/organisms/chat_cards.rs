@@ -1091,6 +1091,8 @@ mod tests {
             told: None,
             not_started: None,
             questions: Vec::new(),
+            outcome: None,
+            tries: Vec::new(),
             body: String::new(),
             file: std::path::PathBuf::new(),
         }
