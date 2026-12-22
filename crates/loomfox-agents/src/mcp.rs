@@ -1437,7 +1437,7 @@ pub fn project_approved(home: &Path, folder: &Path, name: &str) -> bool {
         return false;
     }
     let state = read_json(&loomfox_core::folder_trust::claude_json(home));
-    let project = state.as_ref().and_then(|state| state.get("projects")?.as_object()?.iter().find(|(key, _)| same_folder(Path::new(key), folder)).map(|(_, project)| project.clone()));
+    let project = state.as_ref().and_then(|state| loomfox_core::folder_trust::claude_entry(state, folder).cloned());
     let settings = read_json(&loomfox_core::agents::claude_home(home).join("settings.json"));
     let lists = |key: &str| [project.as_ref(), settings.as_ref()].into_iter().flatten().any(|value| value.get(key).and_then(Value::as_array).is_some_and(|names| names.iter().any(|n| n.as_str() == Some(name))));
     let all = [project.as_ref(), settings.as_ref()].into_iter().flatten().any(|value| value.get("enableAllProjectMcpServers").and_then(Value::as_bool) == Some(true));
