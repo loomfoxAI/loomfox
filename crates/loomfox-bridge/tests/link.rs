@@ -592,14 +592,26 @@ fn removing_all_phones_during_a_pairing_pairs_nothing() {
 #[test]
 fn stopping_during_a_pairing_pairs_nothing() {
     for point in ["pair", "burned"] {
-        let (pause, reached, go) = pause_at(point);
+        let (reached_tx, reached) = std::sync::mpsc::channel();
+        let (stopped_tx, stopped) = std::sync::mpsc::channel();
+        let (go, wait) = std::sync::mpsc::channel();
+        let wait = std::sync::Mutex::new(wait);
+        let pause: loomfox_bridge::listen::Pause = std::sync::Arc::new(move |at| {
+            if at == point {
+                let _ = reached_tx.send(());
+                let _ = wait.lock().unwrap().recv();
+            } else if at == "stopping" {
+                let _ = stopped_tx.send(());
+            }
+        });
         let fixture = fixture_with(Some(pause));
         let (_phone, _qr, trying) = try_pairing(&fixture);
         reached.recv_timeout(Duration::from_secs(10)).unwrap();
         let Fixture { _tmp, listener, store, .. } = fixture;
         let stopping = std::thread::spawn(move || drop(listener));
+        // Wait until Listener::drop has set `stop = true` before unblocking the pairing.
+        stopped.recv_timeout(Duration::from_secs(10)).unwrap();
         if point == "burned" {
-            std::thread::sleep(Duration::from_millis(300));
             assert!(!stopping.is_finished(), "{point}: stopping waits for the pairing");
         }
         go.send(()).unwrap();

@@ -326,16 +326,13 @@ mod tests {
     }
 
     #[test]
-    fn mark_as_read_hides_the_bar_and_the_line() {
+    fn marking_read_or_sending_your_message_clears_unread() {
         let scroll = ChatScroll::default();
         scroll.frame("launch", 1, false, &[100, 200], 50, 400);
         scroll.mark_read(400);
         let frame = scroll.frame("launch", 1, false, &[100, 200], 50, 400);
         assert_eq!((frame.unread, frame.line), (0, None));
-    }
 
-    #[test]
-    fn your_message_reads_the_list() {
         let scroll = ChatScroll::default();
         scroll.frame("launch", 1, false, &[100, 200], 50, 400);
         scroll.yours();

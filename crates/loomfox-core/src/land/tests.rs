@@ -435,11 +435,15 @@ fn another_repository_in_the_same_place_starts_off() {
     run(&repo, &["remote", "remove", "origin"]);
     assert_eq!(turned_on(&project).as_deref(), Some("main"));
 
+    // Create the replacement repository before removing the original so the filesystem cannot
+    // reuse the freed `.git` inode for the new repository.
+    let other = dir.path().join("other-repo");
+    std::fs::create_dir_all(&other).unwrap();
+    run(&other, &["init", "-q", "-b", "main"]);
+    std::fs::write(other.join("README.md"), "another repository\n").unwrap();
+    commit_all(&other, "Someone else's");
     std::fs::remove_dir_all(&repo).unwrap();
-    std::fs::create_dir_all(&repo).unwrap();
-    run(&repo, &["init", "-q", "-b", "main"]);
-    std::fs::write(repo.join("README.md"), "another repository\n").unwrap();
-    commit_all(&repo, "Someone else's");
+    std::fs::rename(&other, &repo).unwrap();
     let swapped = Project::open(project.path.clone());
     assert!(swapped.land_on_main, "project.toml still says so");
     assert_eq!(turned_on(&swapped), None, "a different repository: off");

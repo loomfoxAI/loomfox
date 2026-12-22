@@ -757,6 +757,7 @@ mod tests {
         assert!(!dir.join("gone.jsonl.lock").exists(), "cleared");
         assert!(dir.join("held.jsonl.lock").exists(), "held");
         assert!(dir.join("recent.jsonl.lock").exists(), "recent");
+        held.unlock().unwrap();
         drop(held);
         assert!(super::claim(host.path(), std::path::Path::new("held.jsonl"), std::time::Duration::ZERO).is_ok(), "let go");
     }

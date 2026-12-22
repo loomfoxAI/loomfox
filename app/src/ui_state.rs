@@ -819,25 +819,39 @@ mod tests {
     }
 
     #[test]
-    fn the_task_panel_width_round_trips_through_ui_json_and_is_absent_until_dragged() {
-        let mut state = UiState::default();
-        assert!(!serde_json::to_string(&state).unwrap().contains("task_panel_width"));
-        state.view.task_panel_width = Some(480.0);
-        let back: UiState = serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
-        assert_eq!(back.view.task_panel_width, Some(480.0));
-        let old: UiState = serde_json::from_str(r#"{"view":{"task_panel":true}}"#).unwrap();
-        assert_eq!(old.view.task_panel_width, None);
-    }
-
-    #[test]
-    fn the_thread_width_round_trips_through_ui_json_and_is_absent_until_dragged() {
-        let mut state = UiState::default();
-        assert!(!serde_json::to_string(&state).unwrap().contains("thread_width"));
-        state.view.thread_width = Some(540.0);
-        let back: UiState = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
-        assert_eq!(back.view.thread_width, Some(540.0));
-        let old: UiState = serde_json::from_str(r#"{"view":{"zoom":1.1}}"#).unwrap();
-        assert_eq!(old.view.thread_width, None);
+    fn panel_widths_round_trip_through_ui_json_and_are_absent_until_dragged() {
+        struct WidthCase {
+            field: &'static str,
+            width: f32,
+            old_json: &'static str,
+            set: fn(&mut UiState, Option<f32>),
+            get: fn(&UiState) -> Option<f32>,
+        }
+        let cases = [
+            WidthCase {
+                field: "task_panel_width",
+                width: 480.0,
+                old_json: r#"{"view":{"task_panel":true}}"#,
+                set: |s, v| s.view.task_panel_width = v,
+                get: |s| s.view.task_panel_width,
+            },
+            WidthCase {
+                field: "thread_width",
+                width: 540.0,
+                old_json: r#"{"view":{"zoom":1.1}}"#,
+                set: |s, v| s.view.thread_width = v,
+                get: |s| s.view.thread_width,
+            },
+        ];
+        for case in cases {
+            let mut state = UiState::default();
+            assert!(!serde_json::to_string(&state).unwrap().contains(case.field));
+            (case.set)(&mut state, Some(case.width));
+            let back: UiState = serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+            assert_eq!((case.get)(&back), Some(case.width));
+            let old: UiState = serde_json::from_str(case.old_json).unwrap();
+            assert_eq!((case.get)(&old), None);
+        }
     }
 
     #[test]

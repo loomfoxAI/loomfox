@@ -4267,6 +4267,7 @@ dependencies = [
  "getrandom 0.3.4",
  "libc",
  "loomfox-testenv",
+ "proptest",
  "rusqlite",
  "security-framework",
  "security-framework-sys",

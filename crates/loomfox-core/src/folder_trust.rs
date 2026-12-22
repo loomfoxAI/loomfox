@@ -1159,4 +1159,64 @@ mod tests {
         channel_created(&crate::Company::open(&company).unwrap(), &third, &file).unwrap();
         assert!(claude_trusted(&file, &third.dir));
     }
+
+    mod proptests {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn with_trust_sets_accepted_and_preserves_existing_keys(
+                other_key in "[a-zA-Z0-9_]{1,12}",
+                other_val in -1000i64..1000,
+                folder in "/[a-z0-9/_-]{1,24}",
+                existing_accepted in proptest::option::of(any::<bool>()),
+            ) {
+                prop_assume!(other_key != "projects");
+                let input = match existing_accepted {
+                    None => serde_json::json!({ other_key.clone(): other_val }).to_string(),
+                    Some(flag) => serde_json::json!({
+                        other_key.clone(): other_val,
+                        "projects": {
+                            folder.clone(): { "hasTrustDialogAccepted": flag, "keep": 42 }
+                        }
+                    }).to_string(),
+                };
+                let out = with_trust(&input, &folder).expect("valid object must succeed");
+                let parsed: serde_json::Value = serde_json::from_str(&out).expect("output must be valid JSON");
+                prop_assert_eq!(parsed[&other_key].as_i64(), Some(other_val));
+                prop_assert_eq!(parsed["projects"][&folder]["hasTrustDialogAccepted"].as_bool(), Some(true));
+                if existing_accepted.is_some() {
+                    prop_assert_eq!(parsed["projects"][&folder]["keep"].as_i64(), Some(42));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn skip_ws_and_string_end_stay_in_bounds() {
+        let len: usize = kani::any();
+        kani::assume(len <= 8);
+        let bytes: [u8; 8] = kani::any();
+        let slice = &bytes[..len];
+        let at: usize = kani::any();
+        kani::assume(at <= len);
+        let ws = skip_ws(slice, at);
+        assert!(ws >= at && ws <= len);
+        if ws < len {
+            assert!(!slice[ws].is_ascii_whitespace());
+        }
+        if let Some(end) = string_end(slice, at) {
+            assert!(at < len);
+            assert_eq!(slice[at], b'"');
+            assert!(end > at && end <= len);
+            assert_eq!(slice[end - 1], b'"');
+        }
+    }
 }

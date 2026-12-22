@@ -555,12 +555,8 @@ mod tests {
         assert_eq!(copied_text(&texts, (1, 0), (1, 6)), "second");
         // A selection ending at the start of a piece copies an empty last line.
         assert_eq!(copied_text(&texts, (0, 0), (1, 0)), "first post\n");
-    }
-
-    #[test]
-    fn code_is_copied_verbatim() {
-        let texts = ["Run this:", "  cargo test --workspace\n    && echo ok", "Then push."];
-        assert_eq!(copied_text(&texts, (0, 0), (2, 10)), "Run this:\n  cargo test --workspace\n    && echo ok\nThen push.");
+        let code = ["Run this:", "  cargo test --workspace\n    && echo ok", "Then push."];
+        assert_eq!(copied_text(&code, (0, 0), (2, 10)), "Run this:\n  cargo test --workspace\n    && echo ok\nThen push.");
     }
 
     #[test]
@@ -590,13 +586,9 @@ mod tests {
         assert_eq!(&text[word_at(text, 22)], "it_now");
         assert_eq!(&text[word_at(text, text.len())], "please");
         assert_eq!(&"한국어 텍스트"[word_at("한국어 텍스트", 3)], "한국어");
-    }
-
-    #[test]
-    fn a_word_stops_at_a_newline() {
-        let text = "one\ntwo";
-        assert_eq!(&text[word_at(text, 4)], "two");
-        assert_eq!(word_at(text, 3), 3..3);
+        let lines = "one\ntwo";
+        assert_eq!(&lines[word_at(lines, 4)], "two");
+        assert_eq!(word_at(lines, 3), 3..3);
         assert_eq!(word_at("", 0), 0..0);
     }
 

@@ -489,23 +489,20 @@ mod tests {
     }
 
     #[test]
-    fn a_new_budget_alerts_at_the_usual_share() {
-        let (_dir, globe) = globe();
-        let new = NewCompany { name: "Northwind".into(), monthly_usd: Some(100.0), ..NewCompany::default() };
-        let made = create(&globe, &new).unwrap();
-        let budget = crate::usage::budget_settings(&made.dir.join("company.toml")).unwrap();
-        assert_eq!((budget.monthly_usd, budget.soft_alert_pct), (100.0, SOFT_ALERT_PCT));
-    }
-
-    #[test]
-    fn a_copied_alert_share_stays_when_the_amount_is_typed() {
+    fn new_company_budget_keeps_default_or_copied_alert_share() {
         let (_dir, globe) = globe();
         let from = crate::project::create_company(&globe, "Kitsune Studio").unwrap();
         crate::usage::set_company_budget(&from, 250.0, 70).unwrap();
-        let new = NewCompany { name: "Harbor".into(), copy_from: Some(from), monthly_usd: Some(300.0), ..NewCompany::default() };
-        let made = create(&globe, &new).unwrap();
-        let budget = crate::usage::budget_settings(&made.dir.join("company.toml")).unwrap();
-        assert_eq!((budget.monthly_usd, budget.soft_alert_pct), (300.0, 70));
+        let cases = [
+            ("Northwind", None, 100.0, SOFT_ALERT_PCT),
+            ("Harbor", Some(from), 300.0, 70),
+        ];
+        for (name, copy_from, monthly_usd, want_pct) in cases {
+            let new = NewCompany { name: name.into(), copy_from, monthly_usd: Some(monthly_usd), ..NewCompany::default() };
+            let made = create(&globe, &new).unwrap();
+            let budget = crate::usage::budget_settings(&made.dir.join("company.toml")).unwrap();
+            assert_eq!((budget.monthly_usd, budget.soft_alert_pct), (monthly_usd, want_pct));
+        }
     }
 
     #[test]
