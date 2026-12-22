@@ -225,7 +225,17 @@ pub enum TaskError {
     Conflicts(Vec<String>),
     /// Its branch has commits its base doesn't (and the folder these uncommitted files).
     Unmerged { branch: String, commits: usize, dirty: Vec<String> },
+    /// Its folder or branch changed after its work was reviewed: why. Nothing was merged.
+    Moved(String),
     Message(String),
+}
+
+/// Where a task's folder stood when its work was reviewed: HEAD's commit and the id of the
+/// tree its working files made ([`git::work_tree_id`]). A merge bound to it merges only that.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reviewed {
+    pub head: String,
+    pub tree: String,
 }
 
 impl std::fmt::Display for TaskError {
@@ -236,7 +246,7 @@ impl std::fmt::Display for TaskError {
             Self::Unmerged { branch, commits, .. } => {
                 write!(f, "{branch} has {commits} commit{} not merged", if *commits == 1 { "" } else { "s" })
             },
-            Self::Message(message) => f.write_str(message),
+            Self::Moved(message) | Self::Message(message) => f.write_str(message),
         }
     }
 }
@@ -1267,6 +1277,13 @@ pub(crate) fn git_parts(project: &Project, task: &Task) -> Result<(PathBuf, Stri
 /// {n}: {title}", removes the folder and branch, and marks it Done with the merge commit. In a
 /// folder project, or for a task merged before and reopened, it only marks the task Done.
 pub fn merge(project: &Project, task: &Task, commit_all: bool) -> Result<Task, TaskError> {
+    merge_reviewed(project, task, commit_all, None)
+}
+
+/// [`merge`], bound to what was `reviewed` when given: its folder must still be at the
+/// reviewed commit with the reviewed files (checked here, just before merging), what Commit
+/// all commits must be exactly those files, and the branch merges only at that commit.
+pub fn merge_reviewed(project: &Project, task: &Task, commit_all: bool, reviewed: Option<&Reviewed>) -> Result<Task, TaskError> {
     if project.kind != ProjectKind::Code {
         return Ok(set_status(project, task, TaskStatus::Done)?);
     }
@@ -1282,6 +1299,18 @@ pub fn merge(project: &Project, task: &Task, commit_all: bool) -> Result<Task, T
     if task.merged_commit.is_some() && !git::has_branch(&repo, &branch) {
         return Ok(set_status(project, task, TaskStatus::Done)?);
     }
+    let moved = || TaskError::Moved(format!("Task {}'s folder changed after its work was reviewed, so nothing was merged. Look it over again, then merge.", task.key));
+    if let Some(reviewed) = reviewed {
+        if !task.started() {
+            return Err(moved());
+        }
+        let head = git::head(&task.dir).ok_or_else(moved)?;
+        let tree = git::work_tree_id(&task.dir)?;
+        if head != reviewed.head || tree != reviewed.tree {
+            return Err(moved());
+        }
+    }
+    let mut committed = false;
     if task.started() {
         let dirty = git::dirty_files(&task.dir)?;
         if !dirty.is_empty() {
@@ -1289,25 +1318,49 @@ pub fn merge(project: &Project, task: &Task, commit_all: bool) -> Result<Task, T
                 return Err(TaskError::Dirty(dirty));
             }
             git::commit_all(&task.dir, &task.title)?;
+            committed = true;
         }
     }
-    let commit = merge_commit(&repo, &base, &branch, task)?;
+    // The commit that merges: the reviewed one, or the one Commit all just made on it,
+    // holding exactly the reviewed files.
+    let expected = match reviewed {
+        Some(reviewed) => {
+            let tip = git::head(&task.dir).ok_or_else(moved)?;
+            let parent_ok = if committed {
+                git::commit_of(&task.dir, "HEAD^").as_deref() == Some(reviewed.head.as_str())
+            } else {
+                tip == reviewed.head
+            };
+            if !parent_ok || git::tree_of(&task.dir, &tip)? != reviewed.tree || git::current_branch(&task.dir).as_deref() != Some(branch.as_str()) {
+                return Err(moved());
+            }
+            Some(tip)
+        },
+        None => None,
+    };
+    let commit = merge_commit(&repo, &base, &branch, task, expected.as_deref())?;
     finish_merge(project, task, &repo, &branch, commit)
 }
 
 /// The merge itself, the folder and branch left as they are: the commit "Merge task {n}:
-/// {title}" on the base ([`git::merge_branch`]), or, when the task already records a merge
-/// whose base has its branch (merged here, then a push failed), that merge again, so a second
-/// try never makes a second merge commit.
-pub(crate) fn merge_commit(repo: &Path, base: &str, branch: &str, task: &Task) -> Result<String, TaskError> {
+/// {title}" on the base ([`git::merge_branch_at`], of `branch` only at `expected` when given),
+/// or, when the task already records a merge whose base has its branch (merged here, then a
+/// push failed), that merge again, so a second try never makes a second merge commit.
+pub(crate) fn merge_commit(repo: &Path, base: &str, branch: &str, task: &Task, expected: Option<&str>) -> Result<String, TaskError> {
     // A task from origin/main lands on your main.
     let target = merge_target(base);
     let in_target = || git::is_ancestor(repo, &format!("refs/heads/{branch}"), &format!("refs/heads/{target}")) == Some(true);
     if let Some(commit) = task.merged_commit.clone().filter(|_| in_target()) {
         return Ok(commit);
     }
-    git::merge_branch(repo, target, branch, &merge_message(task)).map_err(|error| match error {
+    git::merge_branch_at(repo, target, branch, expected, &merge_message(task)).map_err(|error| match error {
         git::MergeError::Conflicts(files) => TaskError::Conflicts(files),
+        // The branch left the reviewed commit: look again. The base moving is only a refusal.
+        git::MergeError::Moved(message)
+            if expected.is_some_and(|expected| git::commit_of(repo, &format!("refs/heads/{branch}")).as_deref() != Some(expected)) =>
+        {
+            TaskError::Moved(message)
+        },
         git::MergeError::Moved(message) | git::MergeError::Git(message) => TaskError::Message(message),
     })
 }
@@ -1738,6 +1791,48 @@ pub(crate) mod tests {
         assert!(log.starts_with("Merge task 1: Add terms page "), "{log}");
         assert_eq!(log.split_whitespace().count(), 8, "a merge commit with two parents: {log}");
         assert_eq!(done.merged_commit.as_deref(), Some(git::tests::run(&repo, &["rev-parse", "HEAD"]).trim()));
+    }
+
+    /// The bug: Merge checked what was reviewed when pressed, then merged whatever the branch
+    /// held when its job ran.
+    #[test]
+    fn a_reviewed_merge_takes_only_the_reviewed_commit_and_files() {
+        let (_dir, project) = setup();
+        let repo = project.path.join("repo");
+        let task = create(&project, &NewTask { title: "Add terms page".into(), ..NewTask::default() }).unwrap();
+        let task = start(&project, &task).unwrap();
+        let branch = task.branch.clone().unwrap();
+        write(&task.dir, "terms.md", "# Terms\n");
+        git::tests::run(&task.dir, &["add", "."]);
+        git::tests::run(&task.dir, &["commit", "-qm", "Terms"]);
+        let reviewed = |dir: &std::path::Path| Reviewed { head: git::head(dir).unwrap(), tree: git::work_tree_id(dir).unwrap() };
+        let seen = reviewed(&task.dir);
+        let main_before = git::commit_of(&repo, "main").unwrap();
+        // The form opened on that; then the bot commits more before the job runs.
+        write(&task.dir, "terms.md", "# Terms, and more\n");
+        git::tests::run(&task.dir, &["commit", "-qam", "More"]);
+        assert!(matches!(merge_reviewed(&project, &task, true, Some(&seen)), Err(TaskError::Moved(_))));
+        assert_eq!(git::commit_of(&repo, "main").unwrap(), main_before, "nothing merged");
+        assert!(git::has_branch(&repo, &branch) && task.dir.exists());
+        // An uncommitted edit after the review: refused too, Commit all or not.
+        let seen = reviewed(&task.dir);
+        write(&task.dir, "extra.md", "late\n");
+        assert!(matches!(merge_reviewed(&project, &task, true, Some(&seen)), Err(TaskError::Moved(_))));
+        // The branch moving at the last moment: merge_branch_at merges only the reviewed commit.
+        assert!(matches!(
+            git::merge_branch_at(&repo, "main", &branch, Some(&main_before), "Merge"),
+            Err(git::MergeError::Moved(_))
+        ));
+        assert_eq!(git::commit_of(&repo, "main").unwrap(), main_before);
+        // Through the task's own merge step, that is "look again", not a plain refusal.
+        assert!(matches!(merge_commit(&repo, "main", &branch, &task, Some(&main_before)), Err(TaskError::Moved(_))));
+        assert_eq!(git::commit_of(&repo, "main").unwrap(), main_before);
+        // Reviewed with that uncommitted file, Commit all: merges exactly what was reviewed.
+        let seen = reviewed(&task.dir);
+        let done = merge_reviewed(&project, &task, true, Some(&seen)).unwrap();
+        assert_eq!(done.status, TaskStatus::Done);
+        assert!(repo.join("extra.md").is_file());
+        assert_eq!(git::tree_of(&repo, &format!("{}^2", done.merged_commit.clone().unwrap())).unwrap(), seen.tree);
     }
 
     #[test]

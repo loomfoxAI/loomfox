@@ -97,6 +97,7 @@ pub(in crate::shell) fn reached_words(name: &str, reached: &crate::host::decided
         Reached::Asks => t!("task.after_answer", name = name).into_owned(),
         Reached::Woken(_) => format!("{name} was woken to read it"),
         Reached::AtTurnEnd => format!("{name} gets it when its turn ends"),
+        Reached::AfterDraft => format!("{name} gets it once you send or clear what you typed in its session"),
         Reached::Waits(why) => format!("{name} reads it at its next run ({why})"),
     }
 }
@@ -1608,6 +1609,7 @@ mod tests {
         use crate::host::decided::Reached;
         assert_eq!(reached_words("Reed", &Reached::Woken(12)), "Reed was woken to read it");
         assert_eq!(reached_words("Reed", &Reached::AtTurnEnd), "Reed gets it when its turn ends");
+        assert_eq!(reached_words("Reed", &Reached::AfterDraft), "Reed gets it once you send or clear what you typed in its session");
         assert_eq!(reached_words("Reed", &Reached::Typed), "Reed is reading it now");
         assert_eq!(reached_words("Reed", &Reached::Asks), "Reed is asking you something, and reads this after your answer");
     }

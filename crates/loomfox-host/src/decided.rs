@@ -82,6 +82,9 @@ pub enum Reached {
     Asks,
     /// Its session is on something else, or can't be stopped: it reads the mail when the turn ends.
     AtTurnEnd,
+    /// Its session is at its prompt with something you typed and haven't sent: it reads the mail
+    /// once that is sent or cleared.
+    AfterDraft,
     /// No run of it was live: this run was started with it.
     Woken(u32),
     /// Nothing started (why); the mail waits for its next run.
@@ -111,6 +114,8 @@ pub fn reach(
             Reached::Typed
         } else if now.iter().any(|delivery| matches!(delivery, crate::wake::Delivery::Waiting(_, why) if crate::wake::waits_on_you(why))) {
             Reached::Asks
+        } else if now.iter().any(|delivery| matches!(delivery, crate::wake::Delivery::Waiting(_, why) if why == crate::wake::DRAFT)) {
+            Reached::AfterDraft
         } else {
             Reached::AtTurnEnd
         };
