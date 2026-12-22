@@ -161,6 +161,23 @@ impl Shell {
         self.plugins_after(job, t!("plugins.done_installed", name = shown).into(), cx);
     }
 
+    /// Turn on a plugin that was turned off: `claude plugin enable`.
+    fn plugins_turn_on(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.mcp.changing.is_some() {
+            return;
+        }
+        let shown = mcp::pretty(id.split('@').next().unwrap_or(&id));
+        self.mcp.changing = Some(id.clone());
+        self.mcp.error = None;
+        self.mcp.notice = None;
+        cx.notify();
+        let job = cx.background_spawn(async move {
+            let out = mcp::run(Agent::Claude, &mcp::plugin_switch_args(&id, true), &home(), mcp::CHANGE_TIMEOUT)?;
+            if out.ok() { Ok(()) } else { Err(out.said()) }
+        });
+        self.plugins_after(job, t!("plugins.done_on", name = shown).into(), cx);
+    }
+
     pub(in crate::shell) fn plugins_add_market(&mut self, cx: &mut Context<Self>) {
         let source = self.mcp.market_input.read(cx).text().trim().to_string();
         if source.is_empty() || self.mcp.changing.is_some() {
@@ -402,7 +419,19 @@ impl Shell {
             tags.push(tag(t!("plugins.hook", when = hook_words(event)).into(), Some(orange)));
         }
         let installing = self.mcp.changing.as_deref() == Some(plugin.id().as_str());
-        let action: AnyElement = if plugin.installed {
+        let action: AnyElement = if plugin.installed && !plugin.enabled && !installing {
+            let id = plugin.id();
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(div().text_size(px(12.5)).text_color(theme.muted_foreground).child(t!("plugins.off").to_string()))
+                .child(probed(
+                    format!("plugins-turn-on-{ix}"),
+                    pill_button(("plugins-turn-on", ix), t!("plugins.turn_on").into(), false, None, theme).on_click(cx.listener(move |this, _, _, cx| this.plugins_turn_on(id.clone(), cx))),
+                ))
+                .into_any_element()
+        } else if plugin.installed && !installing {
             div().flex().items_center().gap(px(5.0)).text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(green).child(icon(CHECK).size(px(13.0)).text_color(green)).child(t!("plugins.installed").to_string()).into_any_element()
         } else if installing {
             crate::shell::glyph_mark(crate::shell::atoms::glyphs::Glyph::Working, 14.0, format!("plugins-installing-{ix}"), theme, cx).into_any_element()

@@ -1480,7 +1480,11 @@ set). A card counts what the plugin holds from its folder when it is on disk (th
 catalog entry declares. All agents: only MCP servers and skills; else Claude Code only. Chips:
 All, Claude Code, Codex and Gemini (the last two: All agents plugins). Install runs
 `claude plugin install <name>@<marketplace>`; Add marketplace runs
-`claude plugin marketplace add <source>`. Probes: `mcp-title`, `mcp-switch-servers|plugins`,
+`claude plugin marketplace add <source>`. A plugin turned off shows Off and Turn on
+(`claude plugin enable <name>@<marketplace>`). Install runs with no terminal: a plugin that
+installs by running a command its marketplace declares makes Claude Code ask first, which it
+can't without a terminal, so it fails and its error shows (Loomfox never passes `-y`).
+Probes: `plugins-turn-on-<n>`, `mcp-title`, `mcp-switch-servers|plugins`,
 `mcp-menu-plugin`, `plugins-install-<n>`, `plugins-filter-…`, `plugins-add-market`,
 `plugins-market-input`, `plugins-market-go`, `plugins-search`.
 
@@ -1884,7 +1888,9 @@ notice (`dx self-update` would break the match).
   so Turn off is on plugin servers only. Plugins install in Claude Code only: Codex and Gemini
   have no plugin command, so nothing is written for them, and the Codex and Gemini chips only
   filter. The marketplace and install formats are from `claude plugin --help` and fixtures,
-  not a real install.
+  not a real install. A plugin that installs by running a marketplace-declared command, or
+  needs `--config` values, can't be installed from Loomfox yet: Claude Code refuses without a
+  terminal and the card shows its error; install it with `claude plugin install` in a terminal.
 
 - **Land on main when approved:** only the task page's Approve lands, and it lands only the
   commit the page read; a page left open while the bot commits more refuses until it is read

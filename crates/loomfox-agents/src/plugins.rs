@@ -47,6 +47,8 @@ pub struct Plugin {
     pub description: String,
     pub parts: Parts,
     pub installed: bool,
+    /// Installed and not turned off (`enabledPlugins` in Claude Code's settings).
+    pub enabled: bool,
 }
 
 impl Plugin {
@@ -156,6 +158,7 @@ pub fn parts_of(root: Option<&Path>, entry: &Value) -> Parts {
 /// marketplace isn't known any more. By marketplace, then name.
 pub fn read_catalog(plugins: &Path) -> Vec<Plugin> {
     let installed = read_installed(plugins);
+    let enabled = crate::mcp::read_enabled(plugins);
     let mut seen: HashSet<String> = HashSet::new();
     let mut all = Vec::new();
     for market in read_marketplaces(plugins) {
@@ -169,7 +172,8 @@ pub fn read_catalog(plugins: &Path) -> Vec<Plugin> {
             let local = entry.get("source").and_then(Value::as_str).map(|source| market.dir.join(source.trim_start_matches("./")));
             let root = install.clone().or(local);
             let description = entry.get("description").and_then(Value::as_str).unwrap_or_default().to_string();
-            all.push(Plugin { name: name.to_string(), marketplace: market.name.clone(), description, parts: parts_of(root.as_deref(), entry), installed: install.is_some() });
+            let on = install.is_some() && crate::mcp::is_enabled(&enabled, &id);
+            all.push(Plugin { name: name.to_string(), marketplace: market.name.clone(), description, parts: parts_of(root.as_deref(), entry), installed: install.is_some(), enabled: on });
             seen.insert(id);
         }
     }
@@ -180,7 +184,8 @@ pub fn read_catalog(plugins: &Path) -> Vec<Plugin> {
         let (name, market) = id.split_once('@').unwrap_or((&id, ""));
         let manifest = read_json(&path.join(".claude-plugin/plugin.json")).unwrap_or(Value::Null);
         let description = manifest.get("description").and_then(Value::as_str).unwrap_or_default().to_string();
-        all.push(Plugin { name: name.to_string(), marketplace: market.to_string(), description, parts: parts_of(Some(&path), &manifest), installed: true });
+        let on = crate::mcp::is_enabled(&enabled, &id);
+        all.push(Plugin { name: name.to_string(), marketplace: market.to_string(), description, parts: parts_of(Some(&path), &manifest), installed: true, enabled: on });
     }
     all
 }
@@ -256,6 +261,9 @@ mod tests {
             .to_string(),
         );
 
+        // Stripe is turned off; the rest Claude Code's settings don't name are on.
+        write(&plugins.parent().unwrap().join("settings.json"), r#"{"enabledPlugins": {"stripe@gone": false, "vercel@official": true}}"#);
+
         let markets = read_marketplaces(&plugins);
         assert_eq!(markets.iter().map(|m| (m.name.as_str(), m.source.as_str())).collect::<Vec<_>>(), [("kitsune", "/Users/ren/kitsune-plugins"), ("official", "anthropics/claude-plugins-official")]);
 
@@ -274,6 +282,7 @@ mod tests {
         let stripe = find("stripe@gone");
         assert_eq!((stripe.installed, stripe.description.as_str()), (true, "Payments, customers and test cards"));
         assert_eq!(stripe.parts.hooks, ["PreToolUse", "Stop"]);
+        assert_eq!((vercel.enabled, stripe.enabled, eleven.enabled), (true, false, false));
 
         assert_eq!(install_args(eleven), ["plugin", "install", "elevenlabs@kitsune"]);
         assert_eq!(add_marketplace_args(" acme/plugins "), ["plugin", "marketplace", "add", "acme/plugins"]);
