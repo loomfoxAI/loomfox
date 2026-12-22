@@ -114,6 +114,11 @@ pub(in crate::shell) struct McpUi {
     pub name_typed: bool,
     /// Use it in: only this project (local scope) rather than all.
     pub only_project: bool,
+    /// Edit: the names of the server's environment variables and headers still to be kept
+    /// (each can be cleared; values are never shown). Kept only for the same server, by
+    /// [`mcp::may_keep`].
+    pub kept_env: Vec<String>,
+    pub kept_headers: Vec<String>,
     /// A change running, by server name, and what the last one said.
     pub changing: Option<String>,
     pub error: Option<String>,
@@ -153,6 +158,8 @@ impl McpUi {
             add_name: cx.new(TextInput::new),
             name_typed: false,
             only_project: false,
+            kept_env: Vec::new(),
+            kept_headers: Vec::new(),
             changing: None,
             error: None,
             notice: None,
@@ -952,6 +959,7 @@ impl Shell {
             .child(probed("mcp-add-name", self.mcp.add_name.clone()))
             .child(help(t!("mcp.name_help").into()))
             .child(div().h(px(10.0)))
+            .children(self.mcp_kept(theme, cx))
             .when_some(session.project.clone(), |this, project| {
                 this.child(label(t!("mcp.use_in").into()))
                     .child(segmented(
@@ -989,6 +997,79 @@ impl Shell {
             )
     }
 
+    /// Edit's Kept: the names of the headers and environment variables the edit keeps (never
+    /// their values), each with a way to clear it; or that they aren't kept for a new address.
+    fn mcp_kept(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<Div> {
+        let old = self.mcp.editing.as_ref()?;
+        if old.transport.env.is_empty() && old.transport.headers.is_empty() {
+            return None;
+        }
+        let typed = mcp::parse_add(&self.mcp.add_target.read(cx).text()).ok();
+        let (headers, env) = typed.as_ref().map_or((false, false), |spec| mcp::may_keep(&old.transport, &spec.transport));
+        let mut chips: Vec<AnyElement> = Vec::new();
+        let chip = |ix: usize, name: String, header: bool, cx: &mut Context<Self>| {
+            let id = if header { "mcp-kept-header" } else { "mcp-kept-env" };
+            let gone = name.clone();
+            div()
+                .h(px(28.0))
+                .pl(px(10.0))
+                .pr(px(4.0))
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .rounded_full()
+                .border_1()
+                .border_color(theme.border)
+                .text_size(px(12.5))
+                .text_color(theme.foreground)
+                .child(name.clone())
+                .child(probed(
+                    format!("{id}-{ix}"),
+                    div()
+                        .id((id, ix))
+                        .size(px(20.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .cursor_pointer()
+                        .hover(|this| this.bg(brand::panel_raised()))
+                        .child(icon(X).size(px(12.0)).text_color(theme.muted_foreground))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if header {
+                                this.mcp.kept_headers.retain(|kept| kept != &gone);
+                            } else {
+                                this.mcp.kept_env.retain(|kept| kept != &gone);
+                            }
+                            cx.notify();
+                        })),
+                ))
+                .into_any_element()
+        };
+        if headers {
+            for (ix, name) in self.mcp.kept_headers.clone().into_iter().enumerate() {
+                chips.push(chip(ix, name, true, cx));
+            }
+        }
+        if env {
+            for (ix, name) in self.mcp.kept_env.clone().into_iter().enumerate() {
+                chips.push(chip(ix, name, false, cx));
+            }
+        }
+        let help = |text: String| div().text_size(px(12.0)).line_height(px(18.0)).text_color(theme.muted_foreground).child(text);
+        let dropped = (!headers && !old.transport.headers.is_empty()) || (!env && !old.transport.env.is_empty());
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(div().text_size(px(12.5)).font_weight(FontWeight::BOLD).text_color(theme.foreground).child(t!("mcp.kept_title").to_string()))
+                .when(!chips.is_empty(), |this| this.child(div().flex().flex_wrap().gap(px(6.0)).children(chips)).child(help(t!("mcp.kept_help").into())))
+                .when(dropped, |this| this.child(help(t!("mcp.kept_dropped").into())))
+                .child(div().h(px(10.0))),
+        )
+    }
+
     /// Opens Add server, or Edit for `server` (its address and name filled in).
     pub(in crate::shell) fn mcp_open_add(&mut self, server: Option<Server>, window: &mut Window, cx: &mut Context<Self>) {
         let (target, name, only) = match &server {
@@ -999,6 +1080,8 @@ impl Shell {
         self.mcp.editing = server;
         self.mcp.name_typed = false;
         self.mcp.only_project = only;
+        self.mcp.kept_env = self.mcp.editing.iter().flat_map(|server| server.transport.env.keys().cloned()).collect();
+        self.mcp.kept_headers = self.mcp.editing.iter().flat_map(|server| server.transport.headers.iter().map(|header| mcp::header_name(header).to_string())).collect();
         self.mcp.error = None;
         self.mcp.notice = None;
         self.mcp.add_target.update(cx, |input, cx| input.set_text(target, window, cx));
@@ -1041,13 +1124,15 @@ impl Shell {
         }
         let scope = if self.mcp.only_project { "local".to_string() } else { spec.scope.clone().filter(|scope| scope == "user" || scope == "local").unwrap_or_else(|| "user".into()) };
         let old = self.mcp.editing.clone();
-        // The form shows only the address: an edit keeps the server's environment and headers.
+        // An edit keeps what the form doesn't show (its secrets) only for the same server, and
+        // only those still listed under Kept.
         if let Some(old) = &old {
-            if spec.transport.env.is_empty() {
-                spec.transport.env = old.transport.env.clone();
+            let (headers, env) = mcp::may_keep(&old.transport, &spec.transport);
+            if headers && spec.transport.headers.is_empty() {
+                spec.transport.headers = old.transport.headers.iter().filter(|header| self.mcp.kept_headers.iter().any(|name| name == mcp::header_name(header))).cloned().collect();
             }
-            if spec.transport.headers.is_empty() {
-                spec.transport.headers = old.transport.headers.clone();
+            if env && spec.transport.env.is_empty() {
+                spec.transport.env = old.transport.env.iter().filter(|(key, _)| self.mcp.kept_env.contains(key)).map(|(key, value)| (key.clone(), value.clone())).collect();
             }
         }
         let agent = old.as_ref().and_then(|old| old.agents.first().copied()).unwrap_or(session.agent);

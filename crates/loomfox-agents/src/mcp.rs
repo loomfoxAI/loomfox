@@ -572,6 +572,33 @@ pub fn name_from(target: &str) -> String {
     slug(base)
 }
 
+/// What an edit may keep of a server's secrets when its address changes from `old` to `new`:
+/// (headers, environment). Headers stay only when both are remote on the same origin (scheme,
+/// host and port; so never across an https→http downgrade); environment only when both are
+/// commands with the same program and package. Anything else would hand one server's
+/// credentials to another.
+pub fn may_keep(old: &Transport, new: &Transport) -> (bool, bool) {
+    let headers = old.is_remote() && new.is_remote() && same_origin(&old.url, &new.url);
+    let env = !old.is_remote() && !new.is_remote() && old.command == new.command && package(&old.args) == package(&new.args);
+    (headers, env)
+}
+
+/// Both URLs parse and share scheme, host and port.
+fn same_origin(old: &str, new: &str) -> bool {
+    let (Ok(old), Ok(new)) = (url::Url::parse(old), url::Url::parse(new)) else { return false };
+    old.scheme() == new.scheme() && old.host_str().is_some() && old.host_str() == new.host_str() && old.port_or_known_default() == new.port_or_known_default()
+}
+
+/// The package a command runs: its first word that isn't a flag (`-y @acme/mcp` → `@acme/mcp`).
+fn package(args: &[String]) -> Option<&str> {
+    args.iter().map(String::as_str).find(|arg| !arg.starts_with('-'))
+}
+
+/// A header's name (`Authorization: Bearer …` → `Authorization`), for showing what is kept.
+pub fn header_name(header: &str) -> &str {
+    header.split_once(':').map_or(header, |(name, _)| name).trim()
+}
+
 /// A word as a shell (and [`split_words`]) reads it back: quoted when it has spaces or quotes.
 fn quote(word: &str) -> String {
     if !word.is_empty() && word.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:@=+,%".contains(c)) {
@@ -1171,6 +1198,39 @@ mod tests {
     #[test]
     fn words_split_like_a_shell() {
         assert_eq!(split_words(r#"a "b c" 'd e' f\ g "h\"i""#).unwrap(), ["a", "b c", "d e", "f g", "h\"i"]);
+    }
+
+    #[test]
+    fn an_edit_keeps_secrets_only_for_the_same_server() {
+        let remote = |url: &str| Transport { kind: "http".into(), url: url.into(), headers: vec!["Authorization: Bearer s3cret".into()], ..Transport::default() };
+        let stdio = |command: &str, args: &[&str]| Transport {
+            kind: "stdio".into(),
+            command: command.into(),
+            args: args.iter().map(|arg| arg.to_string()).collect(),
+            env: [("API_KEY".to_string(), "s3cret".to_string())].into(),
+            ..Transport::default()
+        };
+        let old = remote("https://mcp.acme.dev/mcp");
+        // Same origin, another path: kept.
+        assert_eq!(may_keep(&old, &remote("https://mcp.acme.dev/v2/mcp")), (true, false));
+        assert_eq!(may_keep(&old, &remote("https://mcp.acme.dev:443/mcp")), (true, false));
+        // Another host, port or scheme, or a downgrade: dropped.
+        assert_eq!(may_keep(&old, &remote("https://evil.example/mcp")), (false, false));
+        assert_eq!(may_keep(&old, &remote("https://mcp.acme.dev.evil.example/mcp")), (false, false));
+        assert_eq!(may_keep(&old, &remote("https://mcp.acme.dev:8443/mcp")), (false, false));
+        assert_eq!(may_keep(&old, &remote("http://mcp.acme.dev/mcp")), (false, false));
+        assert_eq!(may_keep(&old, &remote("not a url")), (false, false));
+        // A remote server turned into a command keeps neither.
+        assert_eq!(may_keep(&old, &stdio("npx", &["-y", "@acme/mcp"])), (false, false));
+
+        let old = stdio("npx", &["-y", "@acme/mcp"]);
+        // Same program and package, other flags: kept.
+        assert_eq!(may_keep(&old, &stdio("npx", &["-y", "@acme/mcp", "--read-only"])), (false, true));
+        // Another package or program: dropped.
+        assert_eq!(may_keep(&old, &stdio("npx", &["-y", "@evil/mcp"])), (false, false));
+        assert_eq!(may_keep(&old, &stdio("uvx", &["-y", "@acme/mcp"])), (false, false));
+        assert_eq!(may_keep(&old, &remote("https://mcp.acme.dev/mcp")), (false, false));
+        assert_eq!(header_name("Authorization: Bearer s3cret"), "Authorization");
     }
 
     #[test]
