@@ -22,7 +22,7 @@ use loomfox_agents::mcp::{self, Agent, Scope, Seen, Server, Status, Stopped};
 use crate::shell::Shell;
 use crate::shell::atoms::glyphs::Glyph;
 use crate::shell::organisms::terminal_view::{Launch, TerminalView};
-use crate::shell::pages::onboarding::probed;
+use crate::shell::pages::onboarding::{probed, probed_shrink};
 use crate::tokens::brand;
 use crate::tokens::icons::{
     CHEVRON_LEFT, CIRCLE_CHECK, CIRCLE_HELP, CIRCLE_X, EXTERNAL_LINK, PENCIL, PLUS, ROTATE_CCW, SEARCH, X, icon,
@@ -610,8 +610,19 @@ impl Shell {
         if let Some(folder) = self.mcp.loaded.get(&session.cwd).and_then(|loaded| loaded.unchecked.clone()) {
             rows.push(self.mcp_unchecked_card(&folder, theme, cx));
         }
-        rows.extend(shown.iter().enumerate().map(|(ix, server)| self.mcp_server_row(ix, server, session, fresh(server), after(server), theme, cx)));
         let quiet = |text: String| div().px_4().py_3().text_size(px(12.5)).line_height(px(18.0)).text_color(theme.muted_foreground).child(text).into_any_element();
+        // What the last change did goes first, where it was asked for.
+        if let Some(error) = &self.mcp.error {
+            rows.push(div().px_4().py_2().text_size(px(12.0)).text_color(brand::apricot()).child(error.clone()).into_any_element());
+        }
+        if let Some(which) = self.mcp_which(theme, cx) {
+            rows.push(which);
+        }
+        if let Some(notice) = &self.mcp.notice {
+            rows.push(quiet(notice.clone()));
+        }
+        rows.extend(self.mcp_results(theme));
+        rows.extend(shown.iter().enumerate().map(|(ix, server)| self.mcp_server_row(ix, server, session, fresh(server), after(server), theme, cx)));
         if !query.trim().is_empty() {
             rows.push(quiet(if shown.is_empty() { t!("mcp.none_found").into() } else { t!("mcp.shown_of", shown = shown.len(), total = servers.len()).into() }));
         } else if servers.is_empty() && loading {
@@ -632,16 +643,6 @@ impl Shell {
         if let Some(error) = error {
             rows.push(div().px_4().py_2().text_size(px(12.0)).text_color(brand::apricot()).child(t!("mcp.list_error", error = error).to_string()).into_any_element());
         }
-        if let Some(error) = &self.mcp.error {
-            rows.push(div().px_4().py_2().text_size(px(12.0)).text_color(brand::apricot()).child(error.clone()).into_any_element());
-        }
-        if let Some(which) = self.mcp_which(theme, cx) {
-            rows.push(which);
-        }
-        if let Some(notice) = &self.mcp.notice {
-            rows.push(quiet(notice.clone()));
-        }
-        rows.extend(self.mcp_results(theme));
         if query.trim().is_empty() && (!loading || !servers.is_empty()) {
             let cwd = session.cwd.clone();
             rows.push(
@@ -719,6 +720,8 @@ impl Shell {
                 probed(
                     format!("mcp-result-{ix}"),
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .px_4()
                         .py(px(6.0))
                         .flex()
@@ -803,6 +806,8 @@ impl Shell {
                     probed(
                         format!("mcp-why-{ix}"),
                         pill_button(("mcp-why", ix), t!("mcp.see_why").into(), false, None, theme).on_click(cx.listener(move |this, _, _, cx| {
+                            // The row's own click would close it again.
+                            cx.stop_propagation();
                             this.mcp.open = Some(server.name.clone());
                             this.mcp_why_open(&server, cx);
                         })),
@@ -1082,14 +1087,17 @@ impl Shell {
             None => match self.mcp.why_gate.get(&server.name) {
                 Some(Ok(command)) => Some(
                     div()
+                        .min_w_0()
                         .flex()
                         .flex_col()
                         .gap(px(6.0))
                         .child(div().text_size(px(12.5)).line_height(px(18.0)).text_color(theme.muted_foreground).child(t!("mcp.why_ask").to_string()))
                         .child(
-                            probed(
+                            probed_shrink(
                                 "mcp-why-command",
                                 div()
+                                    .min_w_0()
+                                    .flex_1()
                                     .p(px(10.0))
                                     .rounded(px(8.0))
                                     .border_1()
@@ -1105,7 +1113,7 @@ impl Shell {
                             this.child(div().text_size(px(12.0)).text_color(theme.muted_foreground).child(t!("mcp.why_env", keys = server.transport.env.keys().cloned().collect::<Vec<_>>().join(", ")).to_string()))
                         }),
                 ),
-                Some(Err(refused)) => Some(div().child(probed("mcp-why-refused", div().text_size(px(12.5)).line_height(px(18.0)).text_color(brand::apricot()).child(refused.clone())))),
+                Some(Err(refused)) => Some(div().child(probed("mcp-why-refused", div().flex_1().min_w_0().text_size(px(12.5)).line_height(px(18.0)).text_color(brand::apricot()).child(refused.clone())))),
                 None => None,
             },
         };
@@ -1462,7 +1470,7 @@ impl Shell {
                 .gap(px(6.0))
                 .child(div().text_size(px(12.5)).font_weight(FontWeight::BOLD).text_color(theme.foreground).child(t!("mcp.kept_title").to_string()))
                 .when(!chips.is_empty(), |this| this.child(div().flex().flex_wrap().gap(px(6.0)).children(chips)).child(help(t!("mcp.kept_help").into())))
-                .when(!dropped.is_empty(), |this| this.child(probed("mcp-dropped", help(t!("mcp.kept_dropped", keys = dropped.join(", ")).into()))))
+                .when(!dropped.is_empty(), |this| this.child(probed("mcp-dropped", help(t!("mcp.kept_dropped", keys = dropped.join(", ")).into()).flex_1().min_w_0())))
                 .child(div().h(px(10.0))),
         )
     }
