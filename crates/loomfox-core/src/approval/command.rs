@@ -62,14 +62,48 @@ fn session_key(session: &Path) -> String {
     }
 }
 
+/// `value` as JSON with every object's keys in order, however it was parsed: serde_json keeps
+/// them as written when a build turns on its `preserve_order` (gpui does, in the app).
+fn sorted_json(value: &serde_json::Value, out: &mut String) {
+    use serde_json::Value;
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            out.push('{');
+            for (n, key) in keys.into_iter().enumerate() {
+                if n > 0 {
+                    out.push(',');
+                }
+                out.push_str(&Value::String(key.clone()).to_string());
+                out.push(':');
+                sorted_json(&map[key.as_str()], out);
+            }
+            out.push('}');
+        },
+        Value::Array(items) => {
+            out.push('[');
+            for (n, item) in items.iter().enumerate() {
+                if n > 0 {
+                    out.push(',');
+                }
+                sorted_json(item, out);
+            }
+            out.push(']');
+        },
+        other => out.push_str(&other.to_string()),
+    }
+}
+
 /// What names one call exactly, wherever it is read (the hook's PermissionRequest, the agent's
 /// transcript): its tool and its whole input, keys in order. Claude Code gives a permission
 /// request no call id; two calls with the same key are the same request.
 pub fn call_key(tool: &str, input: &serde_json::Value) -> String {
     use sha2::Digest;
     let mut hasher = sha2::Sha256::new();
-    // serde_json's objects keep their keys sorted, so the same input is the same text.
-    for part in [tool.to_string(), input.to_string()] {
+    let mut text = String::new();
+    sorted_json(input, &mut text);
+    for part in [tool.to_string(), text] {
         hasher.update((part.len() as u64).to_be_bytes());
         hasher.update(part.as_bytes());
     }
@@ -765,6 +799,11 @@ mod tests {
         let one = parse(r#"{"command": "rm -rf build\necho done", "timeout": 5000}"#);
         let other_order = parse(r#"{"timeout": 5000, "command": "rm -rf build\necho done"}"#);
         assert_eq!(call_key("Bash", &one), call_key("Bash", &other_order));
+        let nested = |text: &str| call_key("MultiEdit", &parse(text));
+        assert_eq!(nested(r#"{"edits": [{"old_string": "a", "new_string": "b"}], "file_path": "x"}"#), nested(r#"{"file_path": "x", "edits": [{"new_string": "b", "old_string": "a"}]}"#));
+        let mut sorted = String::new();
+        sorted_json(&parse(r#"{"b": [1, {"d": null, "c": "\u00e9\n"}], "a": true}"#), &mut sorted);
+        assert_eq!(sorted, r#"{"a":true,"b":[1,{"c":"é\n","d":null}]}"#);
         assert_ne!(call_key("Bash", &one), call_key("Bash", &parse(r#"{"command": "rm -rf build\necho done"}"#)));
         assert_ne!(call_key("Bash", &one), call_key("Write", &one));
         let (session, other) = (dir.path().join("a.jsonl"), dir.path().join("b.jsonl"));
