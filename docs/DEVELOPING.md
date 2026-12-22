@@ -289,6 +289,9 @@ Reads the `~/loomfox` folder described in `~/loomfox/README.md`:
     A change that can't get the lock writes nothing and says "This task is being changed
     elsewhere in Loomfox, so nothing was saved. Try again." A task file changed by hand in an
     editor isn't locked: a change of Loomfox's at that moment can replace yours, or yours its.
+  - A channel's settings (`channel.toml`: project link, members, archived, kept) are changed the
+    same way, in `channel::edit`: under the channel's lock, on what the file says now, never on
+    the copy the caller read before. A channel whose file is gone says so and isn't made again.
   - What follows a decision is one path for the app (approval page, chat cards, Approve plan)
     and `loomfox approval approve|request-changes|decline`: `decided::follow_up` (core) writes
     it, `loomfox_host::decided::start` starts its runs. An approved plan step (a kickoff's
