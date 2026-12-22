@@ -149,19 +149,21 @@ pub fn decide(env: &impl Env, company: &Company, item: &Approval, status: Status
     if item.kind == Kind::Access || is_command(&company.path, item) {
         return Err("This request has its own answers.".into());
     }
-    let decided = approval::decide(&company.path, item, status, note, trash)?;
-    // A held message to everyone goes out once you approve it: the one you saw. It is typed
-    // into idle sessions with what follows ([`start_follow_up`]), which waits on the host.
-    let mut sent_held = false;
-    if status == Status::Approved
-        && let Some(held) = &item.mail
-    {
-        loomfox_core::orchestrate::send_held(company, held, &env.live())?;
-        sent_held = true;
+    Ok(answered(loomfox_core::decided::answer(company, item, status, note, trash, &env.live())?))
+}
+
+/// Try again on an answer that was cut short ([`loomfox_core::decided::retry`]): what isn't done
+/// yet. Only the desk.
+pub fn retry(env: &impl Env, company: &Company, item: &Approval, unsure: bool, trash: Option<&Path>, caller: Caller) -> Result<Decided, String> {
+    if caller == Caller::Phone {
+        return Err(ON_YOUR_MAC.into());
     }
-    let mut follow = loomfox_core::decided::follow_up(company, &decided, &env.live())?;
-    follow.deliver |= sent_held;
-    Ok(Decided { approval: decided, follow })
+    Ok(answered(loomfox_core::decided::retry(company, item, unsure, trash, &env.live())?))
+}
+
+fn answered(answered: loomfox_core::decided::Answered) -> Decided {
+    // A held message is typed into idle sessions with what follows ([`start_follow_up`]).
+    Decided { approval: answered.follow.approval.clone(), follow: answered.follow }
 }
 
 /// Starts what a decision leaves to start ([`crate::decided::start`]): an approved step's task

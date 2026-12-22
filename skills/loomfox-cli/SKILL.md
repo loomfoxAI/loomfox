@@ -130,8 +130,9 @@ loomfox approval show 4                                # status: pending, approv
   each PR on GitHub before review."`. The answer is kept with the approval, the user sees it
   there, and the approval still waits for their decision. `loomfox approval show 6` lists
   what was asked.
-- Never run `approval approve`, `decline`, `request-changes` or `snooze`: only the user decides
-  ("Only you can decide approvals." is the answer you get).
+- Never run `approval approve`, `decline`, `request-changes`, `snooze` or `retry`: only the user
+  decides, and only the user tries an answer again that was cut short ("Only you can decide
+  approvals." is the answer you get).
 - A bot paused at its monthly budget can't be launched; tell the user instead of retrying.
 
 ## Answering in a task's chat
@@ -274,7 +275,7 @@ can reply, and the user sees only what you send this way.
 - `loomfox project` (list, show, create, rename, hide, unhide, trust, land-on-main, remove) and `loomfox import`: projects, one at a time or many at once (see above).
 - `loomfox worker` (list, show, create, rename, set, soul, skill add, skill remove): bots; `set` changes who one reports to or its monthly budget.
 - `loomfox task` (list, show, ready, create, start, move, assign, block, unblock, parent, order, say, edit, diff, merge, pr, archive, unarchive, delete, discard): a task's whole life; `ready` lists the ones whose waits are done, `pr` opens or shows its pull request, `archive` keeps the branch, `discard` drops it, `delete` moves it to the Trash (its own branch kept as `trash/<id>`; `--keep-subtasks` keeps its sub-tasks as top-level tasks; refused while a session runs on it).
-- `loomfox approval` (request, list, show, answer, approve, decline, request-changes, snooze, folder-access, revoke-folders): bots request and answer; approve, decline, request-changes, snooze and revoke-folders are the user's alone. `folder-access` shows what bots may do in folders unasked.
+- `loomfox approval` (request, list, show, answer, approve, decline, request-changes, snooze, retry, folder-access, revoke-folders): bots request and answer; approve, decline, request-changes, snooze, retry and revoke-folders are the user's alone. `folder-access` shows what bots may do in folders unasked.
 - `loomfox connector` (list, request): connectors a bot can ask for.
 - `loomfox channel` (list, read, post, allow): channels; `allow` is the user's OK for bots to work in channel folders.
 - `loomfox goal` (list, create, done) and `loomfox dispatch list`, `loomfox send`, `loomfox ask`, `loomfox reply`, `loomfox done`, `loomfox inbox`: goals and the mail loop (loomfox-orchestration).

@@ -12,9 +12,10 @@ use crate::approval::{self, Approval};
 use crate::mail::{self, Mail, Mailbox};
 use crate::{Company, Loomfox};
 
-/// The approvals of `approvals` waiting on you now, oldest (lowest number) first.
+/// The approvals of `approvals` waiting on you now, oldest (lowest number) first: those to
+/// answer, and those whose answer stopped short ([`Approval::needs_you`]).
 pub fn approvals_waiting(approvals: &[Approval], now: u64) -> Vec<&Approval> {
-    let mut waiting: Vec<&Approval> = approvals.iter().filter(|item| item.waiting(now)).collect();
+    let mut waiting: Vec<&Approval> = approvals.iter().filter(|item| item.needs_you(now)).collect();
     waiting.sort_by_key(|item| item.n);
     waiting
 }

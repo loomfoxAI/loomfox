@@ -12,7 +12,7 @@ use std::cell::Cell;
 use std::path::Path;
 
 use gpui::{AnyElement, Context, Div, Entity, FocusHandle, Focusable, FontWeight, Hsla, Window, div, prelude::*, px};
-use loomfox_core::approval::{Approval, Kind, Status};
+use loomfox_core::approval::{Approval, Carried, Kind, Status};
 use loomfox_core::fox::GOD;
 
 use crate::data::{CompanyView, FoxView, TaskRow};
@@ -217,6 +217,101 @@ fn follow_up_line(item: &Approval, task: Option<&str>, name: &dyn Fn(&str) -> St
     Some(line)
 }
 
+/// Your earlier answers that didn't go through, one line each, oldest first; None when there
+/// were none.
+fn approval_tries(item: &Approval, now: u64, theme: &Theme) -> Option<AnyElement> {
+    if item.tries.is_empty() {
+        return None;
+    }
+    let lines = item.tries.iter().map(|each| {
+        let at = loomfox_core::time::parse_rfc3339(&each.at).map(|at| clock(at, now)).unwrap_or_default();
+        div().text_size(px(13.0)).text_color(theme.muted_foreground).child(t!("appr.tried_before", at = at, why = sentence(&plain_reason(&each.reason))).into_owned())
+    });
+    Some(probed_wide("approval-tries", div().flex().flex_col().gap(px(4.0)).children(lines)).into_any_element())
+}
+
+/// How far your answer got when it isn't all done, in words: still going, didn't go through
+/// (who didn't get the message, and whose mailbox failed), or not known. None once it is done.
+/// `name` gives a mailbox's owner by its handle (`worker:theo`).
+pub(in crate::shell) fn carried_line(item: &Approval, name: &dyn Fn(&str) -> String) -> Option<String> {
+    let carried = item.carried();
+    let missing: Vec<String> = item
+        .outcome
+        .as_ref()
+        .map(|outcome| outcome.to.iter().filter(|to| !outcome.sent.contains(to)).map(|handle| name(handle)).collect())
+        .unwrap_or_default();
+    let mut line = match carried {
+        Carried::Done => return None,
+        Carried::Doing => t!("appr.carrying").into_owned(),
+        // Sent one at a time, in order: the first not sent is the one that failed.
+        Carried::Failed if !missing.is_empty() => {
+            t!("appr.not_got", who = crate::shell::templates::companies::and_list(&missing), first = missing[0]).into_owned()
+        },
+        Carried::Failed => t!("appr.not_through_plain").into_owned(),
+        Carried::Unknown => t!("appr.unknown").into_owned(),
+        Carried::CantCheck => t!("appr.cant_check").into_owned(),
+    };
+    if carried != Carried::Failed
+        && let Some((sent, all)) = loomfox_core::approval::outcome::sent_of(item)
+    {
+        line.push(' ');
+        line.push_str(&t!("appr.sent_of", sent = sent, all = all));
+    }
+    Some(line)
+}
+
+/// The error behind an answer that didn't go through (a file by its name), for the small line
+/// under the plain words. None unless it failed.
+pub(in crate::shell) fn carried_detail(item: &Approval) -> Option<String> {
+    let outcome = item.outcome.as_ref().filter(|_| item.carried() == Carried::Failed)?;
+    Some(plain_reason(&outcome.reason)).filter(|reason| !reason.trim().is_empty())
+}
+
+/// The owner of a mailbox, by its handle: a bot's name, "you", or the handle itself.
+pub(in crate::shell) fn mailbox_owner(company: &CompanyView, handle: &str) -> String {
+    match loomfox_core::mail::Mailbox::parse(handle) {
+        Some(loomfox_core::mail::Mailbox::Worker(id)) => company.profile(&id).map(|fox| fox.name.clone()).unwrap_or(id),
+        Some(loomfox_core::mail::Mailbox::God) => t!("common.you").into_owned(),
+        _ => handle.to_string(),
+    }
+}
+
+/// The pill of an answered approval: its status once what follows is done, else how far that
+/// got ("Didn't go through", "Being carried out", "Not sure it went through").
+pub(in crate::shell) fn outcome_glyph(item: &Approval) -> (Glyph, String) {
+    match item.carried() {
+        Carried::Done => status_glyph(item.status),
+        Carried::Doing => (Glyph::Working, t!("appr.pill_doing").into_owned()),
+        Carried::Failed => (Glyph::Failed, t!("appr.pill_failed").into_owned()),
+        Carried::Unknown | Carried::CantCheck => (Glyph::Interrupted, t!("appr.pill_unsure").into_owned()),
+    }
+}
+
+/// `text` ending as a sentence does, so another can follow it.
+fn sentence(text: &str) -> String {
+    let text = text.trim();
+    if text.is_empty() || text.ends_with(['.', '!', '?', '。']) { text.to_string() } else { format!("{text}.") }
+}
+
+/// Why something didn't go through, as the page says it: a file named by its name, never its
+/// whole path.
+pub(in crate::shell) fn plain_reason(reason: &str) -> String {
+    reason
+        .split(' ')
+        .map(|word| {
+            let bare = word.trim_end_matches([':', ',', '.', ')']);
+            let path = std::path::Path::new(bare);
+            if bare.len() > 1 && (bare.starts_with('/') || bare.starts_with('~') || path.is_absolute()) {
+                let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+                format!("{name}{}", &word[bare.len()..])
+            } else {
+                word.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// What the page's heading reads: the title, without "Start: " on a step that starts a task
 /// (the line above says so).
 pub(in crate::shell) fn heading(item: &Approval) -> &str {
@@ -283,7 +378,7 @@ pub(in crate::shell) fn access_heading(item: &Approval, who: &str) -> Option<Str
 /// What ‹ › and J / K step through: the approvals waiting on you, oldest first as Needs you
 /// lists them, with the one shown kept in its place even once decided.
 pub(in crate::shell) fn step_order(approvals: &[Approval], current: u32, now: u64) -> Vec<u32> {
-    let mut order: Vec<u32> = approvals.iter().filter(|item| item.waiting(now) || item.n == current).map(|item| item.n).collect();
+    let mut order: Vec<u32> = approvals.iter().filter(|item| item.needs_you(now) || item.n == current).map(|item| item.n).collect();
     order.sort_unstable();
     order.dedup();
     order
@@ -700,6 +795,7 @@ impl Shell {
                     .flex_col()
                     .gap(px(16.0))
                     .children(self.approval_questions(company, item, &who, now, theme, cx))
+                    .children(approval_tries(item, now, theme))
                     .child(self.approval_decision(company, item, &who, now, theme, cx)),
             );
         div()
@@ -868,7 +964,7 @@ impl Shell {
                 line.push(t!("appr.waiting_for", age = crate::i18n::age(now.saturating_sub(asked))).into_owned());
             }
         }
-        let (glyph, word) = status_glyph(item.status);
+        let (glyph, word) = outcome_glyph(item);
         let word = match self.question_state(company, item) {
             Some(QuestionState::Answering) => t!("appr.word_answering", word = word, who = who).into_owned(),
             Some(QuestionState::Asked) => t!("appr.word_asked", word = word, who = who).into_owned(),
@@ -879,21 +975,31 @@ impl Shell {
             .flex()
             .flex_col()
             .gap(px(14.0))
+            // With no room beside the line (Korean at 900), the pill goes under it, never over it.
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(10.0))
-                    .child(self.bot_link("approval-face", &item.requested_by, LinkLook::Face, fox_badge(who, portrait.as_ref(), 28.0), cx))
                     .child(
                         div()
                             .flex_1()
-                            .min_w_0()
-                            .text_size(px(13.5))
+                            .min_w(px(240.0))
                             .flex()
-                            .gap(px(4.0))
-                            .child(self.bot_link("approval-name", &item.requested_by, LinkLook::Name, div().font_weight(FontWeight::SEMIBOLD).child(who.to_string()), cx))
-                            .child(div().text_color(theme.muted_foreground).child(line.join(" · "))),
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(self.bot_link("approval-face", &item.requested_by, LinkLook::Face, fox_badge(who, portrait.as_ref(), 28.0), cx))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(13.5))
+                                    .flex()
+                                    .gap(px(4.0))
+                                    .child(self.bot_link("approval-name", &item.requested_by, LinkLook::Name, div().flex_none().font_weight(FontWeight::SEMIBOLD).child(who.to_string()), cx))
+                                    .child(div().flex_1().min_w_0().text_color(theme.muted_foreground).child(line.join(" · "))),
+                            ),
                     )
                     .child(glyph_badge(glyph, word, format!("approval-{}", item.n), theme, cx)),
             )
@@ -1646,8 +1752,11 @@ impl Shell {
             (_, false) => "appr.outcome_declined",
         };
         let mut text = t!(key, at = at.unwrap_or_default()).into_owned();
-        // Only what deciding itself does (`approval::decide` and the app's decide).
+        let carried = item.carried();
+        // Only what deciding itself does (`approval::decide` and the app's decide), and only
+        // once it is all done.
         match (item.status, item.kind) {
+            _ if carried != Carried::Done => {},
             (Status::Approved, Kind::Hire) => {
                 if let Some(hire) = &item.hire {
                     text.push_str(&t!("appr.joined", name = hire.name));
@@ -1670,21 +1779,57 @@ impl Shell {
         let task = linked_task(company, item);
         let name = |id: &str| company.profile(id).map(|fox| fox.name.clone()).unwrap_or_else(|| id.to_string());
         let followed = follow_up_line(item, task.as_ref().and_then(|(_, task)| task.id.as_deref()).or(item.task.as_deref()), &name);
-        let (glyph, _) = status_glyph(item.status);
+        let short = carried_line(item, &|handle| mailbox_owner(company, handle));
+        let detail = carried_detail(item);
+        let glyph = match carried {
+            Carried::Done => status_glyph(item.status).0,
+            Carried::Doing => Glyph::Working,
+            Carried::Failed => Glyph::Failed,
+            Carried::Unknown | Carried::CantCheck => Glyph::Interrupted,
+        };
+        let n = item.n;
+        let retry = item.can_retry().then(|| {
+            let label = if carried == Carried::Failed { t!("appr.try_again") } else { t!("appr.try_again_anyway") };
+            let busy = self.co.nyd.decisions.busy(&company.path, n);
+            probed(
+                "approval-try-again",
+                Button::new("approval-try-again", label)
+                    .disabled(busy)
+                    .on_click(cx.listener(move |this, _, _, cx| this.retry_approval(n, cx))),
+            )
+        });
+        let open_task = task.map(|(project, task)| {
+            let key = task.key.clone();
+            let label = match task.id.clone() {
+                Some(id) => t!("appr.open_id", id = id).into_owned(),
+                None => t!("appr.open_task").into_owned(),
+            };
+            probed(
+                "approval-open-task",
+                Button::new("approval-open-task", label)
+                    .variant(ButtonVariant::Outline)
+                    .on_click(cx.listener(move |this, _, window, cx| this.open_task_page(&project, &key, window, cx))),
+            )
+        });
+        let buttons: Vec<AnyElement> = retry.into_iter().chain(open_task).collect();
+        // The status icon, then the words with the buttons under them: nothing beside the words
+        // takes their room on a narrow page.
         probed_wide(
             "approval-outcome",
             div()
                 .flex()
-                .items_center()
+                .items_start()
                 .gap(px(12.0))
                 .px(px(16.0))
                 .py(px(14.0))
                 .rounded(px(12.0))
                 .border_1()
-                .border_color(brand::done().opacity(0.22))
+                .border_color(match carried {
+                    Carried::Done | Carried::Doing => brand::done().opacity(0.22),
+                    _ => brand::review().opacity(0.4),
+                })
                 .bg(brand::panel_raised())
-                .child(you_avatar(20.0, theme))
-                .child(crate::shell::glyph_mark(glyph, 14.0, "approval-outcome-mark", theme, cx))
+                .child(div().flex_none().mt(px(3.0)).child(crate::shell::glyph_mark(glyph, 14.0, "approval-outcome-mark", theme, cx)))
                 .child(
                     div()
                         .flex_1()
@@ -1693,26 +1838,23 @@ impl Shell {
                         .flex_col()
                         .gap(px(4.0))
                         .child(div().text_size(px(14.0)).font_weight(FontWeight::MEDIUM).child(text))
+                        .when_some(short, |this, line| {
+                            this.child(probed_wide("approval-carried", div().text_size(px(13.0)).child(line)))
+                        })
+                        .when_some(detail, |this, line| {
+                            this.child(probed_wide(
+                                "approval-carried-detail",
+                                div().text_size(px(12.0)).text_color(theme.muted_foreground).child(line),
+                            ))
+                        })
                         .when_some(followed, |this, line| {
                             this.child(probed_wide("approval-follow-up", div().text_size(px(13.0)).child(line)))
                         })
                         .when_some(item.decision_note.clone(), |this, note| {
                             this.child(div().text_size(px(13.0)).text_color(theme.muted_foreground).child(t!("appr.your_note", note = note)))
-                        }),
-                )
-                .children(task.map(|(project, task)| {
-                    let key = task.key.clone();
-                    let label = match task.id.clone() {
-                        Some(id) => t!("appr.open_id", id = id).into_owned(),
-                        None => t!("appr.open_task").into_owned(),
-                    };
-                    probed(
-                        "approval-open-task",
-                        Button::new("approval-open-task", label)
-                            .variant(ButtonVariant::Outline)
-                            .on_click(cx.listener(move |this, _, window, cx| this.open_task_page(&project, &key, window, cx))),
-                    )
-                })),
+                        })
+                        .when(!buttons.is_empty(), |this| this.child(div().mt(px(8.0)).flex().flex_wrap().gap(px(8.0)).children(buttons))),
+                ),
         )
     }
 
@@ -1748,7 +1890,6 @@ impl Shell {
                 .border_1()
                 .border_color(theme.border)
                 .bg(brand::panel_raised())
-                .child(you_avatar(20.0, theme))
                 .child(crate::shell::glyph_mark(glyph, 14.0, "approval-outcome-mark", theme, cx))
                 .child(div().flex_1().min_w_0().text_size(px(14.0)).child(text)),
         )
@@ -1793,7 +1934,6 @@ impl Shell {
                 .border_1()
                 .border_color(if allowed { brand::done().opacity(0.22) } else { theme.border })
                 .bg(brand::panel_raised())
-                .child(you_avatar(20.0, theme))
                 .child(crate::shell::glyph_mark(if allowed { Glyph::Done } else { Glyph::Paused }, 14.0, "approval-outcome-mark", theme, cx))
                 .child(div().flex_1().min_w_0().text_size(px(14.0)).font_weight(FontWeight::MEDIUM).child(text))
                 .when(still_open, |this| {
@@ -2406,6 +2546,8 @@ mod tests {
             told: None,
             not_started: None,
             questions: Vec::new(),
+            outcome: None,
+            tries: Vec::new(),
             body: String::new(),
             file: std::path::PathBuf::new(),
         }
@@ -2461,5 +2603,30 @@ mod tests {
         assert_eq!(follow_up_line(&changes, None, &name).unwrap(), "Reed was told, with your note. Nothing starts until a new step is filed.");
         let declined = Approval { told: Some("reed".into()), ..item(8, Status::Declined) };
         assert_eq!(follow_up_line(&declined, None, &name).unwrap(), "Reed was told.");
+    }
+    /// An answer that stopped short says how far it got, never a whole path, and nothing about
+    /// what didn't happen.
+    #[test]
+    fn an_answer_cut_short_says_how_far_it_got_in_plain_words() {
+        use loomfox_core::approval::outcome::State;
+        use loomfox_core::approval::Outcome;
+        assert_eq!(plain_reason("/var/tmp/x/co/trash: File exists (os error 17)"), "trash: File exists (os error 17)");
+        assert_eq!(plain_reason("Theo is paused."), "Theo is paused.");
+        let failed = Outcome { state: State::Failed, reason: "/Users/me/co/mail/worker-c: Not a directory".into(), to: vec!["a".into(), "b".into(), "c".into()], sent: vec!["a".into(), "b".into()], ..Outcome::default() };
+        let item = Approval { outcome: Some(failed.clone()), ..item(9, Status::Approved) };
+        let name = |handle: &str| handle.to_uppercase();
+        assert_eq!(carried_line(&item, &name).unwrap(), "C didn’t get it: Loomfox couldn’t open C’s mailbox.");
+        assert_eq!(carried_detail(&item).unwrap(), "worker-c: Not a directory");
+        assert_eq!(outcome_glyph(&item), (Glyph::Failed, "Didn’t go through".to_string()));
+        let two = Outcome { sent: vec!["a".into()], ..failed.clone() };
+        let item = Approval { outcome: Some(two), ..item };
+        assert_eq!(carried_line(&item, &name).unwrap(), "B and C didn’t get it: Loomfox couldn’t open B’s mailbox.");
+        // Begun by a Loomfox that is gone.
+        let gone = Outcome { state: State::Doing, pid: 0x7fff_fff0, born: Some("long ago".into()), ..failed };
+        let item = Approval { outcome: Some(gone), ..item };
+        assert!(carried_line(&item, &name).unwrap().starts_with("Loomfox stopped partway"));
+        assert_eq!(outcome_glyph(&item).1, "Not sure it went through");
+        assert_eq!(carried_line(&Approval { outcome: None, ..item.clone() }, &name), None);
+        assert_eq!(outcome_glyph(&Approval { outcome: None, ..item }).1, "Approved");
     }
 }
