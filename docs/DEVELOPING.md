@@ -2435,7 +2435,9 @@ loomfox browser click N | fill N --text T | send N | pay N | download N
   (`origin/HEAD`), the one checked out in the repository, a base of this or any other task, or a
   branch another task names. Anything git can't answer (detached HEAD is told apart from an
   error, `git::head_branch`) leaves it alone, and the sheet says "Kept branch X: it isn't only
-  this task's". Other tasks drop it from `deps`, `blocked`, `parent` and their `subtasks` order;
+  this task's". Other tasks drop it from `deps`, `blocked`, `parent` and their `subtasks` order,
+  each asked under its lock on what its file says then, so one that came to name it while the
+  delete ran drops it too;
   each linked session gets a `{"event":"relinked","task":null}` line (the session itself is
   untouched; the host's wake and turn clocks don't count it as activity, recovery honours it);
   its approvals lose their task. The Undo toast shows for 10 s and restores from the snapshot
