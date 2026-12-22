@@ -2815,7 +2815,7 @@ impl Shell {
                                     format!("ch-step-{}-{n}", flow.id),
                                     div().flex_none().text_xs().child(crate::shell::molecules::task_state::glyph_word(
                                         glyph,
-                                        glyph.word(),
+                                        glyph.label(),
                                         format!("ch-step-{}-{n}", flow.id),
                                         theme,
                                         cx,
@@ -4313,7 +4313,7 @@ impl Shell {
                         .child(div().flex_1().min_w_0().flex().flex_wrap().gap_2().children(buttons))
                         .child(crate::shell::molecules::task_state::glyph_badge(
                             crate::shell::atoms::glyphs::Glyph::NeedsYou,
-                            crate::shell::atoms::glyphs::Glyph::NeedsYou.word(),
+                            crate::shell::atoms::glyphs::Glyph::NeedsYou.label(),
                             format!("ch-ask-{ix}"),
                             theme,
                             cx,
