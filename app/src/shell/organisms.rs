@@ -24,6 +24,7 @@ pub(super) mod fox_menu;
 pub(crate) mod diff_view;
 pub(crate) mod mcp_add_menu;
 pub(crate) mod mcp_panel;
+pub(crate) mod mcp_plugins;
 pub(crate) mod files_panel;
 pub(super) mod fire_sheet;
 pub(super) mod globes;

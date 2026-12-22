@@ -245,6 +245,11 @@ pub fn server_logo(server: &loomfox_agents::mcp::Server, size: f32) -> Div {
     }
 }
 
+/// A letter tile for a name no list vouches for (a plugin of someone's marketplace).
+pub fn letter_mark(id: &str, name: &str, size: f32) -> Div {
+    letter_tile(id, name, size)
+}
+
 /// The first letter of a name's first two words, skipping marks: "Devin (cloud)" is "DC".
 fn letters(name: &str) -> String {
     name.split_whitespace().filter_map(|word| word.chars().find(|c| c.is_alphanumeric())).take(2).collect()

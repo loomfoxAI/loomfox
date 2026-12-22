@@ -1470,6 +1470,56 @@ Use a connected account and Import from another app.
   with no conversation to resume isn't restarted. While the agent is Working it asks first:
   Restart when it's done (waits for it to stop working), Restart now, Cancel.
 
+The tab's title ("MCP servers ⌄") switches to **Plugins** (`organisms/mcp_plugins.rs`;
+Install a plugin in Add server's menu opens it too). `loomfox_agents::plugins` reads Claude
+Code's `~/.claude/plugins/known_marketplaces.json`, each marketplace's
+`.claude-plugin/marketplace.json` and `installed_plugins.json` (under `$CLAUDE_CONFIG_DIR` when
+set). A card counts what the plugin holds from its folder when it is on disk (the install, or a
+`./…` source inside the marketplace): `.mcp.json` servers, `skills/*/SKILL.md`,
+`commands/*.md`, `agents/*.md` (subagents) and `hooks/hooks.json` events, with its
+`.claude-plugin/plugin.json` and catalog entry merged in. Hooks fail closed: `hooks` may be an
+object of events, a file of the plugin's folder, or a list of either; any other shape, a file
+that can't be read, or a `hooks/hooks.json` or `plugin.json` that is there but isn't JSON counts
+as Can run hooks. `commands`, `agents` and `skills` given as a path, a list or an object by name
+all count; any other shape (or an unreadable `plugin.json`) sets `Parts::unrecognised`, and the
+plugin is not All agents.
+A plugin not on disk shows Contents unknown until installed (`Parts::known` false): its entry's
+claims aren't shown, and it is never All agents. A `./…` source is used only when it is plain
+names and, links followed, still inside the marketplace's folder (`plugins::inside`); anything
+else (absolute, `..`, `\\`, a drive) leaves the contents unknown. Plugin and marketplace names
+must match `^[A-Za-z0-9][A-Za-z0-9._-]*$`, others are skipped, so none reads as a flag
+(`claude plugin`'s `--help` documents no `--`), and Add marketplace refuses a source starting
+with `-`. A plugin's `source` is parsed once into `plugins::Source` by its kind: a string is a
+folder of its marketplace; `github` gives repo (and ref), `url` a URL, `git-subdir` a URL
+and path, `npm` a package (and registry), `directory`/`file` a path. Any other kind, or an
+object missing what its kind needs, is Unknown source, never replaced with the marketplace's
+source. Each card shows its marketplace and where that comes from; brand logos and proper
+names only for `claude-plugins-official` from `anthropics/claude-plugins-official`
+(`plugins::OFFICIAL`), any other plugin a letter tile and its name as written. All agents: its
+files hold only MCP servers and skills; else Claude Code only. Such a plugin, once installed,
+offers Add its servers to Codex: it first lists each server, named `<plugin>-<name>`, with its
+command or address, and adds them (copied as Add copies them, secret values left out and named)
+only when confirmed. If Codex's config already has one of those names it adds nothing and says
+which (`mcp::plugin_codex_servers`), and it checks again when it runs, so nothing of yours is
+overwritten. Chips: All, Claude Code, Codex and Gemini (the last two: All agents plugins; they
+only filter), and the selected company's name: the marketplaces added from Plugins while that
+company was selected, kept in its folder's `plugins.toml`. Install asks first, naming the full
+`name@marketplace`, where the plugin itself comes from and, on its own line, its marketplace and
+that marketplace's source, and Can run hooks or Contents unknown; then runs
+`claude plugin install <name>@<marketplace>`; Add marketplace runs
+`claude plugin marketplace add <source>`. A plugin turned off shows Off and Turn on
+(`claude plugin enable <name>@<marketplace>`). Install runs with no terminal: a plugin that
+installs by running a command its marketplace declares makes Claude Code ask first, which it
+can't without a terminal, so it fails and its error shows (Loomfox never passes `-y`).
+Probes: `plugins-turn-on-<n>`, `mcp-title`, `mcp-switch-servers|plugins`,
+`mcp-menu-plugin`, `plugins-install-<n>`, `plugins-confirm-<n>`, `plugins-confirm-go`,
+`plugins-confirm-cancel`, `plugins-confirm-source`, `plugins-confirm-market`,
+`plugins-origin-<n>`, `plugins-to-codex-<n>`, `plugins-codex-confirm-<n>`,
+`plugins-codex-server-<n>`, `plugins-codex-taken`, `plugins-codex-go`, `plugins-codex-cancel`,
+`plugins-filter-…`
+(`plugins-filter-company`), `plugins-add-market`, `plugins-market-input`, `plugins-market-go`,
+`plugins-search`.
+
 Settings › Connectors has Bots (the company's connectors, unchanged) and Your agents: the same
 servers for the whole Mac in a table (Server, Set up in, Use in, Status), filters and search, Add
 server. Manage opens a row: Use it in (remove and add in the other scope), Add to Codex / Claude
@@ -1853,6 +1903,11 @@ notice (`dx self-update` would break the match).
 
 ## Stubbed and known gaps
 
+- **See why and Plugins prompts**: the See why folder line and its refusals (`Scope::Listed`,
+  untrusted folder, changed since asked), Install's two source lines and Add its servers to
+  Codex's list and refusal are covered by tests only, not yet clicked in the app. A parent
+  folder's `.mcp.json` is approved by that folder's entry in `~/.claude.json`; if Claude Code
+  keys it by the session's folder instead, such a server shows as not approved (it fails closed).
 - **MCP servers**: checked only against stub `claude` / `codex` scripts; the `claude mcp list`,
   `add` and `login` formats are from `--help` and Claude Code 2.1, not a real run. Codex servers
   have no status. Stopped at start shows the error from Loomfox starting the command itself, not
@@ -1867,7 +1922,12 @@ notice (`dx self-update` would break the match).
   ChatGPT and Gemini connectors have no command that lists them, and claude.ai connectors not
   yet added to the account aren't listed anywhere Loomfox can read. Hover actions have no
   general Turn off: Claude Code has no command to turn one server off (only `/mcp` in a session),
-  so Turn off is on plugin servers only.
+  so Turn off is on plugin servers only. Plugins install in Claude Code only: Codex and Gemini
+  have no plugin command, so nothing is written for them, and the Codex and Gemini chips only
+  filter. The marketplace and install formats are from `claude plugin --help` and fixtures,
+  not a real install. A plugin that installs by running a marketplace-declared command, or
+  needs `--config` values, can't be installed from Loomfox yet: Claude Code refuses without a
+  terminal and the card shows its error; install it with `claude plugin install` in a terminal.
 
 - **Land on main when approved:** only the task page's Approve lands, and it lands only the
   commit the page read; a page left open while the bot commits more refuses until it is read
