@@ -2,6 +2,7 @@
 //! means, and `send`, `ask`, `reply` and `done`. The model (handles, the reply id, done reports
 //! moving work to review, a done dependency unblocking) follows Orca's orchestration skill.
 
+use crate::approval::Approval;
 use crate::platform::RealPath;
 use std::path::{Path, PathBuf};
 
@@ -222,10 +223,15 @@ pub struct Message<'a> {
 }
 
 pub fn send(company: &Company, sender: &Sender, message: Message, live: Live) -> Result<Sent, String> {
-    send_to(company, sender, message, live, None)
+    send_to(company, sender, message, live, None, None)
 }
 
-fn send_to(company: &Company, sender: &Sender, message: Message, live: Live, free: Option<&Mailbox>) -> Result<Sent, String> {
+/// [`send`], once for `what` ([`mail::post_once`]).
+pub fn send_once(company: &Company, sender: &Sender, message: Message, live: Live, what: &str) -> Result<Sent, String> {
+    send_to(company, sender, message, live, None, Some(what))
+}
+
+fn send_to(company: &Company, sender: &Sender, message: Message, live: Live, free: Option<&Mailbox>, once: Option<&str>) -> Result<Sent, String> {
     let boxes = route(company, sender, message.to, live)?;
     if boxes.is_empty() {
         return Err(format!("Nobody running matches {}.", message.to));
@@ -275,22 +281,22 @@ fn send_to(company: &Company, sender: &Sender, message: Message, live: Live, fre
     }
     let mut posted = Vec::new();
     for mailbox in boxes {
-        let mail = mail::post(
-            &company.path,
-            &mailbox,
-            NewMail {
-                from: sender.handle(),
-                from_name: sender.name(company),
-                to: message.to.to_string(),
-                kind: message.kind,
-                subject: message.subject.clone(),
-                body: message.body.clone(),
-                reply_to: message.reply_to.clone(),
-                task: message.task.clone(),
-                interrupt: message.interrupt,
-                about: message.about.clone(),
-            },
-        )?;
+        let new = NewMail {
+            from: sender.handle(),
+            from_name: sender.name(company),
+            to: message.to.to_string(),
+            kind: message.kind,
+            subject: message.subject.clone(),
+            body: message.body.clone(),
+            reply_to: message.reply_to.clone(),
+            task: message.task.clone(),
+            interrupt: message.interrupt,
+            about: message.about.clone(),
+        };
+        let mail = match once {
+            Some(what) => mail::post_once(&company.path, &mailbox, new, what)?,
+            None => mail::post(&company.path, &mailbox, new)?,
+        };
         if let Mailbox::Dispatch(n) = &mailbox {
             crate::run_end::posted(company, *n);
         }
@@ -299,21 +305,32 @@ fn send_to(company: &Company, sender: &Sender, message: Message, live: Live, fre
     Ok(Sent::Posted(posted))
 }
 
-/// Sends a held message you approved: to the mailboxes it was sent to, or (for `@company`) to
-/// every live session but its sender's. Returns how many it went to.
-pub fn send_held(company: &Company, held: &crate::approval::HeldMail, live: Live) -> Result<usize, String> {
+/// Sends the held message of approval `item`, being carried out ([`crate::approval::outcome`]): to
+/// the mailboxes it was sent to, or (for `@company`) to every live session but its sender's. Who
+/// it goes to and who has it is kept on the approval as it goes, and a mailbox that has it doesn't
+/// get it again. Returns the approval as it now is, or as it was left and why.
+pub fn send_held(company: &Company, item: &Approval, live: Live) -> Result<Approval, (Box<Approval>, String)> {
+    let mut item = item.clone();
+    let Some(held) = item.mail.clone() else { return Ok(item) };
     let from_run = held.from.strip_prefix("dispatch:").and_then(|n| n.parse::<u32>().ok());
-    let boxes: Vec<Mailbox> = if held.boxes.is_empty() {
-        live_runs(company, live).into_iter().filter(|run| Some(run.n) != from_run).map(|run| Mailbox::Dispatch(run.n)).collect()
+    // Known from a try before this one: the same ones, whoever runs by now.
+    let known = item.outcome.as_ref().map(|outcome| outcome.to.clone()).unwrap_or_default();
+    let boxes: Vec<String> = if !known.is_empty() {
+        known
+    } else if held.boxes.is_empty() {
+        live_runs(company, live).into_iter().filter(|run| Some(run.n) != from_run).map(|run| Mailbox::Dispatch(run.n).handle()).collect()
     } else {
-        held.boxes.iter().filter_map(|handle| Mailbox::parse(handle)).collect()
+        held.boxes.clone()
     };
     let to = if held.to.is_empty() { "@company".to_string() } else { held.to.clone() };
-    for mailbox in &boxes {
-        mail::post(
-            &company.path,
-            mailbox,
-            NewMail {
+    let step = |item: &mut Approval| -> Result<(), String> {
+        *item = crate::approval::outcome::goes_to(item, &boxes)?;
+        for mailbox in boxes.iter().filter_map(|handle| Mailbox::parse(handle)) {
+            let handle = mailbox.handle();
+            if item.outcome.as_ref().is_some_and(|outcome| outcome.sent.contains(&handle)) {
+                continue;
+            }
+            let new = NewMail {
                 from: held.from.clone(),
                 from_name: held.from_name.clone(),
                 to: to.clone(),
@@ -324,10 +341,17 @@ pub fn send_held(company: &Company, held: &crate::approval::HeldMail, live: Live
                 task: held.task.clone(),
                 interrupt: false,
                 about: None,
-            },
-        )?;
+            };
+            mail::post_once(&company.path, &mailbox, new, &format!("held {}", item.key()))?;
+            crate::approval::outcome::stop_here("held-sent");
+            *item = crate::approval::outcome::sent_to(item, &handle)?;
+        }
+        Ok(())
+    };
+    match step(&mut item) {
+        Ok(()) => Ok(item),
+        Err(why) => Err((Box::new(item), why)),
     }
-    Ok(boxes.len())
 }
 
 /// Who a question or report from `run` goes to: whoever handed the work out, if one of its runs
@@ -384,7 +408,7 @@ pub fn reply(company: &Company, sender: &Sender, id: &str, body: String, live: L
     let about = to.strip_prefix("dispatch:").filter(|_| matches!(sender, Sender::You)).and_then(|n| dispatch::get(company, n.parse().ok()?));
     let about = about.map(|run| crate::turn::of(&company.path, &run).home);
     let message = Message { to: &to, kind: Kind::Reply, subject, body, reply_to: Some(original.id.clone()), task: original.task.clone(), interrupt: false, about };
-    let sent = send_to(company, sender, message, live, free.as_ref())?;
+    let sent = send_to(company, sender, message, live, free.as_ref(), None)?;
     if free.is_some() && matches!(sent, Sent::Posted(_)) {
         mail::mark_answered(&original)?;
     }
@@ -649,8 +673,8 @@ mod tests {
 
         // Approved, the held message goes to just the mailboxes it named.
         let held = crate::approval::list(&company.path).into_iter().find(|item| item.title.starts_with("Message @project:p")).unwrap();
-        let n = send_held(&company, held.mail.as_ref().unwrap(), &live).unwrap();
-        assert_eq!(n, 2);
+        let answered = crate::decided::answer(&company, &held, crate::approval::Status::Approved, None, None, &live).unwrap();
+        assert_eq!(answered.sent, Some(2));
         let released = mail::waiting(&company.path, &Mailbox::Dispatch(3));
         assert_eq!(released.iter().filter(|mail| mail.to == "@project:p" && mail.from == "dispatch:1").count(), 1);
     }

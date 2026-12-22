@@ -268,6 +268,26 @@ fn tasks_that_wait_for_it_stop_waiting_and_wait_again_after_undo() {
 }
 
 #[test]
+fn a_task_that_starts_waiting_for_it_after_the_list_was_made_stops_waiting_too() {
+    let s = setup();
+    let first = s.make("Pick a supplier");
+    let next = s.make("Order clay");
+    let held = s.make("Glaze");
+    let untouched = std::fs::read(first.file.as_ref().unwrap()).unwrap();
+    let listed = all_tasks(&s.company);
+    let id = first.id.clone().unwrap();
+    task::set_deps(&s.project, &next, std::slice::from_ref(&id)).unwrap();
+    task::set_blocked(&s.project, &held, Some(Blocked { by: id.clone(), reason: String::new() })).unwrap();
+
+    let (changes, missed) = unhook_listed(listed, &HashSet::from([id]));
+    assert!(missed.is_empty(), "{missed:?}");
+    assert_eq!(changes.len(), 2, "{changes:?}");
+    assert!(s.get(&next).unwrap().deps.is_empty());
+    assert_eq!(s.get(&held).unwrap().blocked, None);
+    assert_eq!(std::fs::read(first.file.as_ref().unwrap()).unwrap(), untouched, "a task naming nothing that went isn't written");
+}
+
+#[test]
 fn undo_is_refused_for_another_company_or_a_reused_number() {
     let s = setup();
     let task = s.make("Newest");

@@ -1229,7 +1229,9 @@ impl Shell {
         };
         // What the row and its button do.
         let (open, act): (Page, NeedAction) = match need {
-            Need::Approval(item) if command_to_read(item) || crate::shell::pages::access_blockers::blocker_ask(item).is_some() => (Page::Approval(item.n), NeedAction::ReadFirst(item.n)),
+            Need::Approval(item) if command_to_read(item) || crate::shell::pages::access_blockers::blocker_ask(item).is_some() || item.can_retry() => {
+                (Page::Approval(item.n), NeedAction::ReadFirst(item.n))
+            },
             Need::Approval(item) => (Page::Approval(item.n), NeedAction::Approve(item.n)),
             Need::Question(run) => (
                 Page::Home,
@@ -1822,6 +1824,35 @@ impl Shell {
         }
         cx.notify();
         false
+    }
+
+    /// Try again on your answer to approval `n` that stopped short, as the page showed it: what
+    /// isn't done yet runs, once ([`crate::host::actions::retry`]). The page said what is known
+    /// first, so an unknown one goes on.
+    pub(in crate::shell) fn retry_approval(&mut self, n: u32, cx: &mut Context<Self>) {
+        use crate::shell::pages::approval_detail::now_ms;
+        let Some(company) = self.current_company().map(|company| company.path.clone()) else { return };
+        let shown = self.companies.iter().find(|view| view.path == company).and_then(|view| view.home.approvals.iter().find(|item| item.n == n).cloned());
+        let Some(item) = shown.filter(Approval::can_retry) else { return };
+        if !self.co.nyd.decisions.begin(&company, n, now_ms()) {
+            return;
+        }
+        let result = (|| {
+            let view = loomfox_core::Company::open(&company).ok_or_else(|| t!("co.company_folder_gone").into_owned())?;
+            let env = crate::host::AppEnv { no_host: t!("co.no_host").into_owned() };
+            let trash = crate::data::trash_for_discovery();
+            let decided = crate::host::actions::retry(&env, &view, &item, true, trash.as_deref(), crate::host::actions::Caller::Desktop)?;
+            self.start_follow_up(view, decided.follow, cx);
+            Ok::<_, String>(decided.approval)
+        })();
+        let workflow = result.as_ref().is_ok_and(|done| done.workflow.is_some());
+        self.co.nyd.decisions.finish(&company, n, now_ms());
+        self.co.error = result.err();
+        self.reload(cx);
+        if workflow {
+            self.advance_workflows(cx);
+        }
+        cx.notify();
     }
 
     /// What a decision just written changes in the companies shown, before they are read again:

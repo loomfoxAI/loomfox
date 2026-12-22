@@ -62,89 +62,38 @@ fn session_key(session: &Path) -> String {
     }
 }
 
-/// Where the ids of a session's calls with this exact tool and input are kept (Claude Code's
-/// PreToolUse gives a call's id, its PermissionRequest doesn't).
-fn call_ids_file(session: &Path, tool: &str, input: &serde_json::Value) -> Option<PathBuf> {
+/// What names one call exactly, wherever it is read (the hook's PermissionRequest, the agent's
+/// transcript): its tool and its whole input, keys in order. Claude Code gives a permission
+/// request no call id; two calls with the same key are the same request.
+pub fn call_key(tool: &str, input: &serde_json::Value) -> String {
     use sha2::Digest;
     let mut hasher = sha2::Sha256::new();
+    // serde_json's objects keep their keys sorted, so the same input is the same text.
     for part in [tool.to_string(), input.to_string()] {
         hasher.update((part.len() as u64).to_be_bytes());
         hasher.update(part.as_bytes());
     }
-    let call: String = hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
-    state_path("call-ids", &format!("{}\0{call}", session_key(session)))
+    hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// The ids kept for this session's calls with this tool and input ([`note_call`]).
-fn call_ids(file: &Path, session: &Path) -> Vec<String> {
-    let Some(value) = crate::read_regular(file).and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok()) else { return Vec::new() };
-    if value["session"].as_str() != Some(session_key(session).as_str()) {
-        return Vec::new();
-    }
-    value["ids"].as_array().into_iter().flatten().filter_map(|id| id.as_str().map(str::to_string)).collect()
+fn refusal_file(session: &Path, key: &str) -> Option<PathBuf> {
+    state_path("command-refusals", &format!("{}\0{key}", session_key(session)))
 }
 
-/// Most ids kept for one tool and input in one session.
-const MAX_CALL_IDS: usize = 16;
-
-/// A call of `session`'s agent is about to run (Claude Code's PreToolUse): its id, kept in
-/// Loomfox's own state with the call's exact tool and input, so a permission request about it
-/// can name it ([`call_id`]).
-pub fn note_call(session: &Path, tool: &str, input: &serde_json::Value, id: &str) -> Result<(), String> {
-    let file = call_ids_file(session, tool, input).ok_or("No folder for Loomfox's own settings: set HOME.")?;
-    let mut ids = call_ids(&file, session);
-    if ids.iter().any(|known| known == id) {
-        return Ok(());
-    }
-    ids.push(id.to_string());
-    let from = ids.len().saturating_sub(MAX_CALL_IDS);
-    write_private(&file, &serde_json::json!({ "session": session_key(session), "ids": &ids[from..] }))
+/// The hook refused the call `key` ([`call_key`]) of `session`'s as [`TOO_LONG`]: kept in
+/// Loomfox's own state, so the chat can say Loomfox refused it ([`refused`]).
+pub fn note_refusal(session: &Path, key: &str) -> Result<(), String> {
+    let file = refusal_file(session, key).ok_or("No folder for Loomfox's own settings: set HOME.")?;
+    write_private(&file, &serde_json::json!({ "session": session_key(session), "key": key }))
 }
 
-/// The call ran (Claude Code's PostToolUse): its id is no longer kept.
-pub fn ran_call(session: &Path, tool: &str, input: &serde_json::Value, id: &str) {
-    let Some(file) = call_ids_file(session, tool, input) else { return };
-    let mut ids = call_ids(&file, session);
-    let before = ids.len();
-    ids.retain(|known| known != id);
-    if ids.len() == before {
-        return;
-    }
-    if ids.is_empty() {
-        let _ = std::fs::remove_file(&file);
-    } else {
-        let _ = write_private(&file, &serde_json::json!({ "session": session_key(session), "ids": ids }));
-    }
-}
-
-/// The id of the call a permission request (`tool`, `input`) is about: the one call of
-/// `session`'s with exactly that tool and input waiting to run. None when there is none, or
-/// more than one (which can't be told apart).
-pub fn call_id(session: &Path, tool: &str, input: &serde_json::Value) -> Option<String> {
-    match call_ids(&call_ids_file(session, tool, input)?, session).as_slice() {
-        [id] => Some(id.clone()),
-        _ => None,
-    }
-}
-
-fn refusal_file(session: &Path, id: &str) -> Option<PathBuf> {
-    state_path("command-refusals", &format!("{}\0{id}", session_key(session)))
-}
-
-/// The hook refused call `id` of `session`'s as [`TOO_LONG`]: kept in Loomfox's own state, where
-/// its agent can't write, so the chat can say Loomfox refused it ([`refused`]).
-pub fn note_refusal(session: &Path, id: &str) -> Result<(), String> {
-    let file = refusal_file(session, id).ok_or("No folder for Loomfox's own settings: set HOME.")?;
-    write_private(&file, &serde_json::json!({ "session": session_key(session), "id": id }))
-}
-
-/// Whether the hook refused call `id` of `session`'s ([`note_refusal`]). Words in the call's
-/// result never say so: an agent can write those.
-pub fn refused(session: &Path, id: &str) -> bool {
-    let Some(value) = refusal_file(session, id).and_then(|file| crate::read_regular(&file)).and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok()) else {
+/// Whether the hook refused the call `key` of `session`'s ([`note_refusal`]). Words in a call's
+/// result never say so alone: an agent can write those.
+pub fn refused(session: &Path, key: &str) -> bool {
+    let Some(value) = refusal_file(session, key).and_then(|file| crate::read_regular(&file)).and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok()) else {
         return false;
     };
-    value["session"].as_str() == Some(session_key(session).as_str()) && value["id"].as_str() == Some(id)
+    value["session"].as_str() == Some(session_key(session).as_str()) && value["key"].as_str() == Some(key)
 }
 
 /// How long a command request waits for you before its hook denies it: 9 minutes, under
@@ -636,25 +585,40 @@ pub fn answer_command(company: &Path, n: u32, answer: CommandAnswer, shown_hash:
         meta.decision_note = Some(note.into());
         meta.decided_at = Some(time::now());
         meta.snoozed_until = None;
+        super::outcome::telling(meta);
     })?;
-    let tell = || {
+    super::outcome::stop_here("answer-saved");
+    let mut added = false;
+    let mut tell = || {
         let Some(record) = &record else { return Ok(()) };
         if note == ALWAYS_ALLOWED {
-            super::command_rules::add_rule(company, &record.fox, &record.cwd, &record.target)?;
+            added = super::command_rules::add_rule(company, &record.fox, &record.cwd, &record.target)?;
         }
+        super::outcome::fault("tell")?;
         let file = answer_file(company, n, &record.session).ok_or("No folder for Loomfox's own settings: set HOME.")?;
         write_private(&file, &serde_json::json!({ "n": n, "session": record.session, "hash": record.hash, "allow": status == Status::Approved }))
     };
-    if let Err(why) = tell() {
-        // The bot heard nothing, so nothing was answered.
-        super::update_locked(&saved, |meta| {
-            meta.status = Status::Pending;
-            meta.decision_note = None;
-            meta.decided_at = None;
-        })?;
+    if let Err(mut why) = tell() {
+        // The bot heard nothing, so nothing was answered: a rule this answer made goes too. One
+        // that was there before stays.
+        if added
+            && let Some(record) = &record
+            && let Err(kept) = super::command_rules::take_back(company, &record.fox, &record.cwd, &record.target)
+        {
+            why = format!("{why} The rule to always allow it couldn't be taken back either, so remove it in Settings: {kept}");
+        }
+        let put_back = super::outcome::fault("put-back").and_then(|()| super::update_locked(&saved, |meta| super::outcome::not_told(meta, &current, &why)));
+        if let Err(stuck) = put_back {
+            // It still says allowed. Its outcome says too that the bot was never told, which the
+            // bot's own wait, once over, settles as told no ([`close`]). Failing that, this
+            // Loomfox's outcome is left, read as cut short once it is gone.
+            let _ = super::outcome::fault("mark").and_then(|()| super::update_locked(&saved, |meta| super::outcome::not_told_and_stuck(meta, &why)));
+            return Err(format!("{why} It couldn't wait for you again either: {stuck}"));
+        }
         return Err(why);
     }
-    Ok(saved)
+    // The bot has it, and reading it is enough to settle this too ([`heard`]).
+    Ok(super::update_locked(&saved, super::outcome::told).unwrap_or(saved))
 }
 
 /// Your answer to request `n`, as the hook may trust it: only from Loomfox's own state folder,
@@ -703,29 +667,48 @@ pub fn timed_out_note(minutes: u64) -> String {
     format!("{TIMED_OUT} {minutes} {unit}, so the bot was told no.")
 }
 
-/// Nobody answered in time: denied, saying so. One answered meanwhile is left as it is.
+/// The bot read your answer to request `n`, so it was carried out, even if Loomfox stopped
+/// before saying so.
+pub fn heard(company: &Path, n: u32) {
+    if let Ok(item) = super::get(company, &n.to_string())
+        && item.outcome.is_some()
+    {
+        let _ = update(&item, super::outcome::told);
+    }
+}
+
+/// Answered by a Loomfox that stopped before the bot was told: there is no answer for it to read.
+/// Only for whoever holds the lock, so no answer is on its way.
+fn never_told(item: &Approval, meta: &super::Meta) -> bool {
+    let Some(company) = item.file.parent().and_then(Path::parent) else { return false };
+    let told = record(company, item.n).and_then(|record| answer_file(company, item.n, &record.session)).is_some_and(|file| file.exists());
+    meta.outcome.is_some() && !told
+}
+
+/// The bot was told no, or stopped waiting, for `why`.
+fn close(item: &Approval, meta: &mut super::Meta, why: String) {
+    if never_told(item, meta) {
+        super::outcome::never_told(meta);
+    } else if meta.status != Status::Pending {
+        return;
+    }
+    meta.status = Status::Declined;
+    meta.decision_note = Some(why);
+    meta.decided_at = Some(time::now());
+}
+
+/// Nobody answered in time: denied, saying so. One answered meanwhile is left as it is, unless
+/// Loomfox stopped before the bot could be told: that bot is told no, so the request says so.
 pub fn expire_command(item: &Approval, minutes: u64) -> Result<Approval, String> {
-    update(item, |meta| {
-        if meta.status == Status::Pending {
-            meta.status = Status::Declined;
-            meta.decision_note = Some(timed_out_note(minutes));
-            meta.decided_at = Some(time::now());
-        }
-    })
+    update(item, |meta| close(item, meta, timed_out_note(minutes)))
 }
 
 /// Session `session` ended its turn: its command requests still pending wait on nothing now.
 pub fn close_session_commands(company: &Path, session: &str) {
-    for item in list(company).into_iter().filter(|item| item.status == Status::Pending) {
+    for item in list(company).into_iter().filter(|item| item.status == Status::Pending || item.unfinished()) {
         if command_of(&item).is_some() && record(company, item.n).is_some_and(|record| record.session == session) {
-            let _ = update(&item, |meta| {
-                // Answered meanwhile: your answer stays.
-                if meta.status == Status::Pending {
-                    meta.status = Status::Declined;
-                    meta.decision_note = Some(GONE.into());
-                    meta.decided_at = Some(time::now());
-                }
-            });
+            // Answered meanwhile: your answer stays.
+            let _ = update(&item, |meta| close(&item, meta, GONE.into()));
             forget(company, item.n);
         }
     }
@@ -772,32 +755,24 @@ mod tests {
         super::super::get(company, &n.to_string()).unwrap()
     }
 
-    /// A permission request is matched to its call by the id its PreToolUse gave, kept in
-    /// Loomfox's own state: only when exactly one call of that session has its tool and input.
-    /// A refusal is kept the same way, for that session and call alone.
+    /// A call's key is its tool and whole input, whatever order its keys were written in; a
+    /// refusal is kept for that session and call alone.
     #[test]
-    fn a_request_names_its_call_only_when_one_call_is_it() {
+    fn a_calls_key_is_its_whole_input_and_a_refusal_is_its_own() {
         let dir = tempfile::tempdir().unwrap();
         crate::git::use_trust_file_on_this_thread(dir.path().join("state/trusted-repos.toml"));
+        let parse = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();
+        let one = parse(r#"{"command": "rm -rf build\necho done", "timeout": 5000}"#);
+        let other_order = parse(r#"{"timeout": 5000, "command": "rm -rf build\necho done"}"#);
+        assert_eq!(call_key("Bash", &one), call_key("Bash", &other_order));
+        assert_ne!(call_key("Bash", &one), call_key("Bash", &parse(r#"{"command": "rm -rf build\necho done"}"#)));
+        assert_ne!(call_key("Bash", &one), call_key("Write", &one));
         let (session, other) = (dir.path().join("a.jsonl"), dir.path().join("b.jsonl"));
-        let input = json!({"command": "rm -rf build\necho done"});
-        assert_eq!(call_id(&session, "Bash", &input), None, "nothing kept yet");
-        note_call(&session, "Bash", &input, "toolu_1").unwrap();
-        assert_eq!(call_id(&session, "Bash", &input).as_deref(), Some("toolu_1"));
-        assert_eq!(call_id(&other, "Bash", &input), None, "another session's");
-        assert_eq!(call_id(&session, "Bash", &json!({"command": "rm -rf build"})), None, "another input");
-        assert_eq!(call_id(&session, "Bash", &json!({"command": "rm -rf build\necho done", "run_in_background": true})), None);
-        // Two calls alike can't be told apart; once one has run, the other is the one.
-        note_call(&session, "Bash", &input, "toolu_2").unwrap();
-        assert_eq!(call_id(&session, "Bash", &input), None);
-        ran_call(&session, "Bash", &input, "toolu_1");
-        assert_eq!(call_id(&session, "Bash", &input).as_deref(), Some("toolu_2"));
-        ran_call(&session, "Bash", &input, "toolu_2");
-        assert_eq!(call_id(&session, "Bash", &input), None);
-        assert!(!refused(&session, "toolu_2"));
-        note_refusal(&session, "toolu_2").unwrap();
-        assert!(refused(&session, "toolu_2"));
-        assert!(!refused(&session, "toolu_1") && !refused(&other, "toolu_2"));
+        let key = call_key("Bash", &one);
+        assert!(!refused(&session, &key));
+        note_refusal(&session, &key).unwrap();
+        assert!(refused(&session, &key));
+        assert!(!refused(&other, &key) && !refused(&session, &call_key("Write", &one)));
     }
 
     #[test]
@@ -999,6 +974,67 @@ mod tests {
         let item = ask_command(&company, &date("uname -a", true, true)).unwrap();
         assert!(answer_command(&company, item.n, CommandAnswer::Always, &hash("date -u")).is_err());
         assert_eq!(rules(&company).len(), 1);
+    }
+
+    #[test]
+    fn an_always_answer_the_bot_never_heard_takes_back_only_the_rule_it_made() {
+        use super::super::command_rules::{add_rule, rules};
+        use super::super::outcome::FAULT;
+        use super::super::Carried;
+        let (dir, company) = company();
+        // Its own answers and rules, so the ones below can be made to fail.
+        crate::git::use_trust_file_on_this_thread(dir.path().join("state/trusted-repos.toml"));
+        let cwd = company.join("projects").to_string_lossy().into_owned();
+        let hash = call_hash("Bash", &cwd, "date -u", &json!({"command": "date -u"}));
+        let asked = |session: &str| {
+            let new = NewCommandAsk { target: "date -u".into(), input: json!({"command": "date -u"}), bound: true, cwd_usual: true, cwd: cwd.clone(), session: Some(session.into()), ..ask() };
+            ask_command(&company, &new).unwrap()
+        };
+        let fail = |points: &[&'static str]| FAULT.with_borrow_mut(|now| *now = points.to_vec());
+        let always = |item: &Approval| answer_command(&company, item.n, CommandAnswer::Always, &hash);
+
+        // The bot wasn't told: the request waits again, and the rule went with it.
+        let item = asked("/s/a.jsonl");
+        fail(&["tell"]);
+        assert!(always(&item).is_err());
+        let after = get(&company, item.n);
+        assert_eq!((after.status, after.tries.len()), (Status::Pending, 1));
+        assert!(rules(&company).is_empty());
+
+        // A rule there before the answer stays.
+        fail(&[]);
+        add_rule(&company, "nadia", &cwd, "date -u").unwrap();
+        let item = asked("/s/b.jsonl");
+        fail(&["tell"]);
+        assert!(always(&item).is_err());
+        assert_eq!(rules(&company).len(), 1);
+        fail(&[]);
+        super::super::command_rules::remove_rule(&company, "nadia", &rules(&company)[0].cwd, "date -u").unwrap();
+
+        // Nor could it wait again: it says allowed and cut short, never done, and the bot's wait,
+        // once over, settles it as told no with the try kept.
+        let item = asked("/s/c.jsonl");
+        fail(&["tell", "put-back"]);
+        let why = always(&item).unwrap_err();
+        assert!(why.ends_with("It couldn't wait for you again either: Stopped at put-back for the test."), "{why}");
+        let after = get(&company, item.n);
+        assert_eq!((after.status, after.carried()), (Status::Approved, Carried::Failed));
+        assert!(rules(&company).is_empty());
+        fail(&[]);
+        expire_command(&after, 9).unwrap();
+        let after = get(&company, item.n);
+        assert_eq!((after.status, after.carried(), after.tries.len()), (Status::Declined, Carried::Done, 1));
+
+        // Not even that: it says it is being carried out while this Loomfox runs, and the bot's
+        // wait settles it the same.
+        let item = asked("/s/d.jsonl");
+        fail(&["tell", "put-back", "mark"]);
+        assert!(always(&item).is_err());
+        let after = get(&company, item.n);
+        assert_eq!((after.status, after.carried()), (Status::Approved, Carried::Doing));
+        fail(&[]);
+        expire_command(&after, 9).unwrap();
+        assert_eq!(get(&company, item.n).status, Status::Declined);
     }
 
     #[test]

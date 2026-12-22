@@ -65,6 +65,35 @@ pub fn process_alive(pid: u32) -> bool {
     pid != 0 && sys::process_alive(pid)
 }
 
+/// When the process with this id started, in a form only good for comparing with itself (it
+/// differs between systems, and between starts of the computer). None when it can't be told.
+pub fn process_born(pid: u32) -> Option<String> {
+    if pid == 0 { None } else { sys::process_born(pid) }
+}
+
+/// Whether a process seen before still runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Running {
+    Yes,
+    No,
+    CantTell,
+}
+
+/// Whether the process that had the id `pid` and started at `born` ([`process_born`]) still runs,
+/// and not another one that has its id by now.
+pub fn still_running(pid: u32, born: Option<&str>) -> Running {
+    if !process_alive(pid) {
+        return Running::No;
+    }
+    match (born, process_born(pid)) {
+        (Some(then), Some(now)) if then == now => Running::Yes,
+        (Some(_), Some(_)) => Running::No,
+        // It may have ended between the two looks.
+        _ if !process_alive(pid) => Running::No,
+        _ => Running::CantTell,
+    }
+}
+
 /// Starts `command` in a process group of its own, so [`kill_group`] ends what it starts too.
 pub fn own_group(command: &mut Command) -> &mut Command {
     sys::own_group(command)
@@ -155,6 +184,11 @@ pub fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
 /// extension is chosen by [`executable_names`]).
 pub fn is_executable(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && sys::runnable(&meta))
+}
+
+/// Whether a file with this metadata runs as a program (as [`is_executable`] tells).
+pub(crate) fn runnable(meta: &std::fs::Metadata) -> bool {
+    sys::runnable(meta)
 }
 
 /// The file names `command` may have on disk: itself; on Windows also with each `PATHEXT`

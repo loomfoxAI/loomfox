@@ -11,6 +11,9 @@
 //! task, or waking the one who asked) needs the session host: `loomfox_host::decided` does that
 //! with what [`follow_up`] returns.
 
+use std::path::Path;
+
+use crate::approval::outcome::Carrying;
 use crate::approval::{self, Approval, Kind, Status};
 use crate::fox::GOD;
 use crate::mail::{self, Mailbox};
@@ -87,6 +90,73 @@ pub struct FollowUp {
     pub deliver: bool,
 }
 
+/// Your answer, written, and what is left to start after it.
+#[derive(Clone, Debug)]
+pub struct Answered {
+    /// Its approval says it is being carried out until `loomfox_host::decided::start` has
+    /// started the rest; nothing left to start, it is done.
+    pub follow: FollowUp,
+    /// How many a held message went to.
+    pub sent: Option<usize>,
+}
+
+/// Your answer to approval `item` (as you were shown it), carried out: saved, what it does by
+/// itself, a held message sent once approved, and what follows ([`follow_up`]). One nothing could
+/// be done of isn't kept: it waits for you again, saying what went wrong. One cut short stays, to
+/// be tried again when you say so ([`retry`]). `trash` is where a declined hire's folder goes.
+pub fn answer(company: &Company, item: &Approval, status: Status, note: Option<&str>, trash: Option<&Path>, live: Live) -> Result<Answered, String> {
+    let taken = approval::outcome::answer(&company.path, item, status, note, trash)?;
+    carry_on(company, taken, Some(item), live)
+}
+
+/// Does what is left of your answer to approval `item` (as you were shown it), which was cut
+/// short: only because you said so. What was done isn't done again. `unsure` is that you were
+/// told Loomfox can't tell how far it got ([`approval::outcome::warning`]) and want it anyway.
+pub fn retry(company: &Company, item: &Approval, unsure: bool, trash: Option<&Path>, live: Live) -> Result<Answered, String> {
+    let taken = approval::outcome::take_up(&company.path, item, unsure, trash)?;
+    carry_on(company, taken, None, live)
+}
+
+/// What an answer leaves to do once it is saved and has done what it does by itself. `before` is
+/// the approval as it waited, on a first try.
+fn carry_on(company: &Company, mut item: Approval, before: Option<&Approval>, live: Live) -> Result<Answered, String> {
+    let watched = Carrying::new(&item);
+    let mut sent = None;
+    if item.status == Status::Approved && item.mail.is_some() {
+        match orchestrate::send_held(company, &item, live) {
+            Ok(now) => {
+                sent = Some(now.outcome.as_ref().map_or(0, |outcome| outcome.to.len()));
+                item = now;
+            },
+            Err((now, why)) => {
+                // One in a box the approval doesn't say has it counts too.
+                let none = mail::sent_once(&company.path, &format!("held {}", now.key())).is_empty();
+                match before {
+                    Some(before) if none => approval::outcome::undone(&now, before, &why)?,
+                    _ => approval::outcome::failed(&now, &why)?,
+                };
+                watched.over();
+                return Err(why);
+            },
+        }
+    }
+    match follow_up(company, &item, live) {
+        Ok(mut follow) => {
+            follow.deliver |= sent.is_some();
+            if follow.work.is_none() && follow.wake.is_none() {
+                follow.approval = approval::outcome::done(&follow.approval, None)?;
+            }
+            watched.over();
+            Ok(Answered { follow, sent })
+        },
+        Err(why) => {
+            approval::outcome::failed(&item, &why)?;
+            watched.over();
+            Err(why)
+        },
+    }
+}
+
 /// Writes what follows your decision on `item` (already decided): the step's task, linked from
 /// the approval, and the mail to the one who asked. Safe to run again: a linked task, or one
 /// carrying this approval's line, is used again, and the mail goes once.
@@ -104,10 +174,13 @@ pub fn follow_up(company: &Company, item: &Approval, live: Live) -> Result<Follo
                 if item.task.as_deref() != Some(id.as_str()) {
                     item = approval::set_task(&item, Some(&id))?;
                 }
-                // Already being worked on (a run of this task is live): nothing more to start.
-                let running = crate::dispatch::list(company)
-                    .into_iter()
-                    .any(|run| run.task.as_deref().is_some_and(|run_task| run_task == id || run_task == task.key) && orchestrate::is_live(&run, live));
+                // Already being worked on (a run of this task is live): nothing more to start. Nor
+                // when an answer tried again had one started before: the task goes on from there.
+                let again = !item.tries.is_empty();
+                let running = crate::dispatch::list(company).into_iter().any(|run| {
+                    run.task.as_deref().is_some_and(|run_task| run_task == id || run_task == task.key)
+                        && (orchestrate::is_live(&run, live) || (again && run.ended_how.as_deref() != Some("spawn_failed")))
+                });
                 if !running {
                     let by = company.foxes().iter().any(|fox| fox.id == item.requested_by).then(|| item.requested_by.clone());
                     work = Some(Work { project, task, assignee, by, channel: item.channel.clone(), approved: None });
@@ -118,8 +191,11 @@ pub fn follow_up(company: &Company, item: &Approval, live: Live) -> Result<Follo
     }
     let mut wake = None;
     let mut deliver = false;
+    // Told once. On an answer tried again, mail that still waits for its bot can wake it now.
+    let what = format!("answer {}", item.key());
+    let unread = || mail::sent_once(&company.path, &what).iter().any(|(mailbox, mail)| matches!(mailbox, Mailbox::Worker(_)) && mail::is_waiting(mail));
     if let Some(text) = tell
-        && item.told.is_none()
+        && (item.told.is_none() || (!item.tries.is_empty() && unread()))
         && let Some(to) = handle(company, &item.requested_by)
     {
         let message = Message {
@@ -132,9 +208,17 @@ pub fn follow_up(company: &Company, item: &Approval, live: Live) -> Result<Follo
             interrupt: false,
             about: None,
         };
-        let Sent::Posted(posted) = orchestrate::send(company, &Sender::You, message, live)? else {
-            return Err("Your message to them was held for approval.".into());
+        // Sent before it was noted, on a try cut short: that one counts.
+        let before = mail::sent_once(&company.path, &what);
+        let posted = if before.is_empty() {
+            let Sent::Posted(posted) = orchestrate::send_once(company, &Sender::You, message, live, &what)? else {
+                return Err("Your message to them was held for approval.".into());
+            };
+            posted
+        } else {
+            before.into_iter().filter(|(_, mail)| mail::is_waiting(mail)).collect()
         };
+        approval::outcome::stop_here("told");
         item = approval::set_told(&item, &item.requested_by)?;
         deliver = posted.iter().any(|(mailbox, _)| matches!(mailbox, Mailbox::Dispatch(_)));
         // Held for its next run. That run is started now, unless the step's own task starts (the

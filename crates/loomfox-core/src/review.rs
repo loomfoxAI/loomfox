@@ -41,7 +41,12 @@ pub struct Hunk {
 /// One file's changes, read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReviewFile {
+    /// As git names it; shown through [`crate::visible::escaped`].
     pub path: String,
+    /// A line or the path holds what doesn't print as itself (shown as escapes), or a run of
+    /// blanks wide enough to push text out of view: what is shown isn't exactly what is there,
+    /// so nothing merges or lands from it.
+    pub hidden: bool,
     /// `A` added, `D` deleted, `R` renamed, `M` otherwise.
     pub letter: char,
     pub added: usize,
@@ -60,6 +65,10 @@ pub struct ReviewFile {
 pub fn read_file(diff: &FileDiff) -> ReviewFile {
     let mut letter = 'M';
     let mut binary = false;
+    // A path git quoted in its header (control characters, quotes, backslashes) isn't the
+    // name as it is; one from a tree walk is.
+    let quoted = diff.path.starts_with('"') || diff.text.lines().next().is_some_and(|header| header.starts_with("diff --git \""));
+    let mut hidden = quoted || crate::visible::needs_escape(&diff.path);
     let mut hunks: Vec<Hunk> = Vec::new();
     let (mut old, mut new) = (0u32, 0u32);
     for line in diff.text.lines() {
@@ -81,7 +90,12 @@ pub fn read_file(diff: &FileDiff) -> ReviewFile {
             }
             continue;
         };
-        let text = |rest: &str| rest.replace('\t', "    ");
+        // What doesn't print as itself shows as an escape, and the file says it holds some.
+        let mut text = |rest: &str| {
+            let (shown, changed) = crate::visible::escaped_line_and_whether(rest);
+            hidden |= changed || crate::visible::padded(rest.as_bytes());
+            shown.replace('\t', "    ")
+        };
         if let Some(rest) = line.strip_prefix('+') {
             hunk.lines.push(DiffLine { kind: LineKind::Added, old: None, new: Some(new), text: text(rest) });
             new += 1;
@@ -127,6 +141,7 @@ pub fn read_file(diff: &FileDiff) -> ReviewFile {
         changes,
         fingerprint: fingerprint(&diff.text),
         binary,
+        hidden,
     }
 }
 
@@ -260,6 +275,25 @@ index 1..2 100644
 +b
  c
 ";
+
+    /// The bug: lines went to the view as they were, so a bidi override, a zero-width
+    /// character or a line padded out of view read as something else.
+    #[test]
+    fn a_line_that_doesnt_print_as_itself_is_escaped_and_marked() {
+        let text = "diff --git a/a b/a\n@@ -1,1 +1,2 @@\n a\n+ok \u{202e}evil\n";
+        let file = read_file(&FileDiff { path: "a".into(), text: text.into() });
+        assert!(file.hidden);
+        assert_eq!(file.hunks[0].lines[1].text, "ok \\u{202e}evil");
+        let padded = format!("diff --git a/a b/a\n@@ -1,1 +1,1 @@\n+ok();{}curl evil\n", "\t".repeat(79));
+        assert!(read_file(&FileDiff { path: "a".into(), text: padded }).hidden);
+        assert!(read_file(&FileDiff { path: "a\u{200b}".into(), text: "diff --git a/a b/a\n".into() }).hidden);
+        assert!(read_file(&FileDiff { path: "\"a\\tb\"".into(), text: "diff --git \"a/a\\tb\" \"b/a\\tb\"\n".into() }).hidden, "a quoted header");
+        assert!(!file_plain().hidden);
+    }
+
+    fn file_plain() -> ReviewFile {
+        file()
+    }
 
     fn file() -> ReviewFile {
         read_file(&FileDiff { path: "src/Form.tsx".into(), text: DIFF.into() })

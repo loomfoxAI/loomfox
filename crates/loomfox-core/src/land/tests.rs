@@ -242,7 +242,7 @@ fn approving_what_the_page_no_longer_shows_is_refused() {
     assert_eq!((now.status, head(&repo, "main")), (TaskStatus::Review, before), "nothing moved");
 
     let off = crate::project::set_land_on_main(&company_of(&project), &project.id, false).unwrap();
-    let seen_on = Seen { target: Some("main".into()), head: Some(head(&repo, task.branch.as_deref().unwrap())) };
+    let seen_on = Seen { target: Some("main".into()), head: Some(head(&repo, task.branch.as_deref().unwrap())), main: None, from: None, tree: None };
     assert!(approve(&off, &now, &seen_on).unwrap_err().contains("changed since the page was read"));
     assert_eq!(task::get(&off, &[], &task.key).unwrap().status, TaskStatus::Review, "not marked done either");
 }
@@ -298,7 +298,7 @@ fn work_that_changed_after_you_looked_is_refused() {
 
     // Out of review (a bot took it back to Doing).
     let doing = task::set_status(&project, &task::get(&project, &[], &task.key).unwrap(), TaskStatus::Doing).unwrap();
-    let why = land(&project, &doing, "main", looked.head.as_deref()).unwrap_err().words;
+    let why = land(&project, &doing, "main", &looked).unwrap_err().words;
     assert!(why.contains("isn't in review"), "{why}");
 
     // With all of it as you saw it, the same approval lands exactly that commit.
@@ -463,17 +463,301 @@ fn a_branch_that_moves_while_the_page_reads_it_cannot_land() {
         let files = task::diff(&project, &task).unwrap();
         std::fs::write(task.dir.join("later.md"), "unseen\n").unwrap();
         commit_all(&task.dir, "Later");
-        files
+        Ok::<_, String>(files)
     });
-    assert_eq!(files.len(), 1, "the page shows terms.md only");
+    assert_eq!(files.unwrap().len(), 1, "the page shows terms.md only");
     assert_eq!((looked.target.as_deref(), looked.head.as_deref()), (Some("main"), None));
     let before = head(&repo, "main");
     let why = approve(&project, &task, &looked).unwrap_err();
     assert!(why.contains("didn't record which commit you reviewed"), "{why}");
     assert_eq!(head(&repo, "main"), before);
 
-    let (still, _) = seen_around(&project, &task, || ());
+    let (still, _) = seen_around(&project, &task, || Ok::<_, String>(()));
     assert!(still.head.is_some(), "read again with nothing moving, it keeps the head");
+}
+
+/// The bug: the page kept the head it read around the diff even when reading the diff failed,
+/// so Approve could land work the page never showed.
+#[test]
+fn a_page_whose_diff_failed_to_read_cannot_land() {
+    let (_dir, project) = project(true);
+    let repo = project.path.join("repo");
+    let task = reviewed(&project, "Add terms page", "terms.md", "# Terms\n");
+    let (looked, files) = seen_around(&project, &task, || Err::<Vec<git::FileDiff>, String>("git diff failed".into()));
+    assert!(files.is_err());
+    assert_eq!((looked.target.as_deref(), looked.head.as_deref()), (Some("main"), None), "no head without a diff shown");
+    let before = head(&repo, "main");
+    let why = approve(&project, &task, &looked).unwrap_err();
+    assert!(why.contains("didn't record which commit you reviewed"), "{why}");
+    assert_eq!(head(&repo, "main"), before, "nothing landed");
+}
+
+/// The bug: the page read no diff for a task with no base of its own (it had none to diff
+/// against), yet kept the head, and landing found a base for it all the same. Now the page
+/// shows the commit that lands, against where it meets main, base or not.
+#[test]
+fn a_task_with_no_base_of_its_own_shows_exactly_what_lands() {
+    let (_dir, project) = project(true);
+    let repo = project.path.join("repo");
+    let task = reviewed(&project, "Add terms page", "terms.md", "# Terms\n");
+    let task = task::set_base(&project, &task, None).unwrap();
+    let (looked, files) = seen_with_diff(&project, &task);
+    let files = files.expect("shown");
+    assert_eq!(files.iter().map(|file| file.path.as_str()).collect::<Vec<_>>(), ["terms.md"]);
+    assert!(files[0].text.contains("+# Terms"));
+    assert_eq!(looked.head.as_deref(), Some(head(&repo, task.branch.as_deref().unwrap()).as_str()));
+    assert_eq!(looked.main.as_deref(), Some(head(&repo, "main").as_str()));
+}
+
+/// The bug: with the task's folder gone the page read no diff, yet kept the head, so once the
+/// folder was back Approve landed work the page never showed.
+#[test]
+fn a_task_whose_folder_was_gone_when_the_page_read_it_cannot_land() {
+    let (dir, project) = project(true);
+    let repo = project.path.join("repo");
+    let task = reviewed(&project, "Add terms page", "terms.md", "# Terms\n");
+    let away = dir.path().join("away");
+    std::fs::rename(&task.dir, &away).unwrap();
+    let (looked, files) = seen_with_diff(&project, &task);
+    std::fs::rename(&away, &task.dir).unwrap();
+    assert!(files.is_none(), "nothing shown");
+    assert_eq!(looked.head, None, "so no head");
+    let before = head(&repo, "main");
+    assert!(approve(&project, &task, &looked).is_err());
+    assert_eq!(head(&repo, "main"), before, "nothing landed");
+}
+
+/// The bug: the page shows the folder's working tree, but landing merges the branch's commit,
+/// so uncommitted edits or a folder off the branch tip showed something other than what lands.
+#[test]
+fn a_page_showing_other_than_the_branch_tip_binds_no_head() {
+    let (_dir, project) = project(true);
+    let task = reviewed(&project, "Add terms page", "terms.md", "# Terms\n");
+    // Uncommitted edits: shown, but they wouldn't land.
+    std::fs::write(task.dir.join("terms.md"), "# Terms, edited\n").unwrap();
+    let (looked, files) = seen_with_diff(&project, &task);
+    assert!(files.is_some(), "the page still shows the folder");
+    assert_eq!(looked.head, None, "a dirty folder binds no head");
+    run(&task.dir, &["checkout", "-q", "--", "terms.md"]);
+    // The folder at another commit than the branch's tip.
+    run(&task.dir, &["checkout", "-q", "--detach", "HEAD~1"]);
+    let (looked, _) = seen_with_diff(&project, &task);
+    assert_eq!(looked.head, None, "a folder off the tip binds no head");
+    let branch = task.branch.clone().unwrap();
+    run(&task.dir, &["checkout", "-q", &branch]);
+    // Clean, at the tip: bound.
+    let (looked, files) = seen_with_diff(&project, &task);
+    assert!(files.is_some() && looked.head.is_some());
+}
+
+/// The bug: git read `refs/replace`, which a bot can write, so the page showed a replacement's
+/// content while the commit (and what is pushed) held another.
+#[test]
+fn a_replaced_object_never_changes_what_the_page_shows() {
+    let (_dir, project) = project(true);
+    let repo = project.path.join("repo");
+    let task = reviewed(&project, "Add terms page", "terms.md", "# Terms\n");
+    let real = run(&repo, &["rev-parse", &format!("{}:terms.md", task.branch.as_deref().unwrap())]).trim().to_string();
+    let benign = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["hash-object", "-w", "--stdin"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            use std::io::Write;
+            child.stdin.take().unwrap().write_all(b"# Looks harmless\n")?;
+            child.wait_with_output()
+        })
+        .unwrap();
+    let benign = String::from_utf8_lossy(&benign.stdout).trim().to_string();
+    run(&repo, &["replace", &real, &benign]);
+    let (looked, files) = seen_with_diff(&project, &task);
+    let text: String = files.expect("shown").iter().map(|file| file.text.clone()).collect();
+    assert!(text.contains("+# Terms") && !text.contains("harmless"), "{text}");
+    assert!(looked.head.is_some(), "the real commit, shown as it is");
+}
+
+/// What the page binds is the branch's commit, shown from git's objects: a folder whose index
+/// says it is clean while its files say otherwise binds that commit and lands only it.
+#[test]
+fn only_the_shown_commit_lands_whatever_the_index_says() {
+    let (_dir, project) = project(true);
+    let repo = project.path.join("repo");
+    let task = reviewed(&project, "Add terms page", "terms.md", "# Terms\n");
+    run(&task.dir, &["update-index", "--assume-unchanged", "terms.md"]);
+    std::fs::write(task.dir.join("terms.md"), "# Something else entirely\n").unwrap();
+    let (looked, files) = seen_with_diff(&project, &task);
+    let text: String = files.expect("shown").iter().map(|file| file.text.clone()).collect();
+    assert!(text.contains("+# Terms") && !text.contains("else entirely"), "{text}");
+    let done = approve(&project, &task, &looked).unwrap();
+    assert_eq!(done.status, TaskStatus::Done);
+    assert_eq!(run(&repo, &["show", "main:terms.md"]), "# Terms\n", "exactly the commit shown");
+}
+
+/// The bug: a submodule pointer the branch changed landed with the page never showing it.
+#[test]
+fn a_submodule_pointer_change_binds_no_head() {
+    let (_dir, project) = project(true);
+    let task = reviewed(&project, "Add terms page", "terms.md", "# Terms\n");
+    let sha = head(&task.dir, "HEAD");
+    // A checkout of its own at vendor/sdk, so the folder is clean with the pointer in it.
+    let sdk = task.dir.join("vendor/sdk");
+    std::fs::create_dir_all(task.dir.join("vendor")).unwrap();
+    run(&task.dir, &["clone", "-q", &project.path.join("repo").to_string_lossy(), &sdk.to_string_lossy()]);
+    run(&sdk, &["checkout", "-q", "--detach", &sha]);
+    run(&task.dir, &["update-index", "--add", "--cacheinfo", &format!("160000,{sha},vendor/sdk")]);
+    run(&task.dir, &["commit", "-qm", "Point at the SDK"]);
+    assert!(git::dirty_files(&task.dir).unwrap().is_empty(), "the folder is clean");
+    let (looked, _) = seen_with_diff(&project, &task);
+    assert_eq!(looked.head, None, "a gitlink change isn't shown, so nothing binds");
+}
+
+/// The bug: the page's diff started where the branch met main when it was read, but landing
+/// merged into main as it was later: work main took in meanwhile changed what the merge adds.
+#[test]
+fn main_meeting_the_branch_elsewhere_after_the_page_read_refuses() {
+    let (_dir, project) = project(true);
+    let repo = project.path.join("repo");
+    let task = reviewed(&project, "Add terms page", "terms.md", "# Terms\n");
+    std::fs::write(task.dir.join("privacy.md"), "# Privacy\n").unwrap();
+    commit_all(&task.dir, "Privacy");
+    let (looked, _) = seen_with_diff(&project, &task);
+    assert!(looked.head.is_some() && looked.main.is_some() && looked.tree.is_some());
+    // Main takes the branch's first commit after the page read it.
+    let first = head(&task.dir, "HEAD~1");
+    run(&repo, &["merge", "-q", "--ff-only", &first]);
+    let before = head(&repo, "main");
+    let why = approve(&project, &task, &looked).unwrap_err();
+    assert!(why.contains("changed after you looked"), "{why}");
+    assert_eq!(head(&repo, "main"), before, "nothing landed");
+}
+
+/// The bug: the diff was cut into files at each "diff --git " in it, so a file whose own
+/// lines read like a header passed some of them off as another file's.
+#[test]
+fn a_file_whose_lines_look_like_a_diff_header_is_shown_as_one_file() {
+    let (_dir, project) = project(true);
+    let text = "# Terms\ndiff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -0,0 +1 @@\n+tail line\n";
+    let task = reviewed(&project, "Add terms page", "terms.md", text);
+    let (looked, files) = seen_with_diff(&project, &task);
+    let files = files.expect("shown");
+    assert_eq!(files.iter().map(|file| file.path.as_str()).collect::<Vec<_>>(), ["terms.md"], "one file, as committed");
+    for line in text.lines() {
+        assert!(files[0].text.contains(&format!("\n+{line}\n")), "{line:?} shown in terms.md: {}", files[0].text);
+    }
+    assert!(looked.head.is_some());
+}
+
+/// The bug: with two merge bases the page diffed from one of them, showing changes main
+/// already had as if they would land; the merge itself adds only what is new.
+#[test]
+fn a_criss_cross_history_shows_what_the_merge_adds() {
+    let (_dir, project) = project(true);
+    let repo = project.path.join("repo");
+    let task = reviewed(&project, "Add terms page", "terms.md", "# Terms\n");
+    let branch = task.branch.clone().unwrap();
+    let a = head(&task.dir, "HEAD");
+    // Main gets a change of its own, then takes the branch's commit; the branch takes main's.
+    std::fs::write(repo.join("b.md"), "# B\n").unwrap();
+    commit_all(&repo, "B");
+    let b = head(&repo, "main");
+    run(&repo, &["merge", "-q", "--no-ff", "-m", "Main takes A", &a]);
+    run(&task.dir, &["merge", "-q", "--no-ff", "-m", "Branch takes B", &b]);
+    std::fs::write(task.dir.join("c.md"), "# C\n").unwrap();
+    commit_all(&task.dir, "C");
+    let bases = run(&repo, &["merge-base", "--all", "main", &branch]);
+    assert_eq!(bases.lines().count(), 2, "two merge bases: {bases}");
+    let (looked, files) = seen_with_diff(&project, &task);
+    let paths: Vec<String> = files.expect("shown").into_iter().map(|file| file.path).collect();
+    assert_eq!(paths, ["c.md"], "only what the merge adds");
+    assert!(looked.head.is_some());
+    let before = head(&repo, "main");
+    let done = approve(&project, &task, &looked).unwrap();
+    let merge = done.merged_commit.unwrap();
+    let landed = run(&repo, &["diff", "--name-only", &before, &merge]);
+    assert_eq!(landed.lines().collect::<Vec<_>>(), ["c.md"], "what landed is what was shown");
+}
+
+/// The bug: an attribute (here `-diff`, from info/attributes, which a bot can write) had git
+/// print "Binary files differ" in place of a file's lines, so they landed unseen.
+#[test]
+fn attributes_never_hide_what_lands() {
+    let (_dir, project) = project(true);
+    let repo = project.path.join("repo");
+    let info = repo.join(".git/info");
+    std::fs::create_dir_all(&info).unwrap();
+    std::fs::write(info.join("attributes"), "*.md -diff\n").unwrap();
+    let task = reviewed(&project, "Add terms page", "terms.md", "hidden payload\n");
+    let (looked, files) = seen_with_diff(&project, &task);
+    let text: String = files.expect("shown").iter().map(|file| file.text.clone()).collect();
+    assert!(looked.head.is_none() || text.contains("+hidden payload"), "landable only with its lines shown: {text}");
+    assert!(text.contains("+hidden payload"), "{text}");
+}
+
+/// The bug: after a push that failed, main already was the merge, so the page diffed main
+/// against itself and showed nothing, while approving pushed that merge.
+#[cfg(unix)]
+#[test]
+fn after_a_failed_push_the_page_shows_the_merge_the_push_sends() {
+    let (dir, project) = project(true);
+    let repo = project.path.join("repo");
+    let origin = with_origin(dir.path(), &project);
+    let task = reviewed(&project, "Add terms page", "terms.md", "# Terms\n");
+    let before = head(&repo, "main");
+    let lock = |mode: &str| std::process::Command::new("chmod").args(["-R", mode, origin.to_str().unwrap()]).status().unwrap().success();
+    assert!(lock("a-w"));
+    let (looked, _) = seen_with_diff(&project, &task);
+    approve(&project, &task, &looked).unwrap_err();
+    assert!(lock("u+w"));
+    let held = task::get(&project, &[], &task.key).unwrap();
+    let (looked, files) = seen_with_diff(&project, &held);
+    let paths: Vec<String> = files.expect("shown").into_iter().map(|file| file.path).collect();
+    assert_eq!(paths, ["terms.md"], "the merge the push sends, not nothing");
+    assert_eq!(looked.from.as_deref(), Some(before.as_str()), "diffed from main before the merge");
+    assert!(looked.head.is_some());
+    let done = approve(&project, &held, &looked).unwrap();
+    assert_eq!(done.status, TaskStatus::Done);
+    assert_eq!(head(&origin, "main"), head(&repo, "main"), "pushed");
+}
+
+/// The bug: a branch main already has made an empty diff, yet approving still made a merge
+/// commit and pushed it.
+#[test]
+fn a_merge_that_adds_nothing_binds_no_head() {
+    let (_dir, project) = project(true);
+    let repo = project.path.join("repo");
+    let task = reviewed(&project, "Add terms page", "terms.md", "# Terms\n");
+    run(&repo, &["merge", "-q", "--ff-only", task.branch.as_deref().unwrap()]);
+    let (looked, files) = seen_with_diff(&project, &task);
+    assert!(looked.tree.is_some());
+    assert!(files.unwrap_or_default().iter().all(|file| file.path == "terms.md"));
+    assert_eq!(looked.head, None, "nothing to approve, so nothing binds");
+    let before = head(&repo, "main");
+    assert!(approve(&project, &task, &looked).is_err());
+    assert_eq!(head(&repo, "main"), before);
+}
+
+/// The bug: the merge commit's tree was made again by a second `git merge-tree` after the
+/// check, not the tree checked. The commit now holds exactly the tree it is given.
+#[test]
+fn the_merge_commit_holds_exactly_the_tree_checked() {
+    let (_dir, project) = project(true);
+    let repo = project.path.join("repo");
+    let task = reviewed(&project, "Add terms page", "terms.md", "# Terms\n");
+    let reviewed_head = head(&repo, task.branch.as_deref().unwrap());
+    let checked = head(&repo, "main");
+    run(&repo, &["branch", "release", &checked]);
+    // A tree other than what merge-tree would make: committed as given, never recomputed.
+    let given = git::tree_of(&repo, &checked).unwrap();
+    let made = git::commit_tree_into(&repo, "release", &checked, &reviewed_head, &given, "Merge").unwrap();
+    assert_eq!(git::tree_of(&repo, &made).unwrap(), given);
+    assert_eq!(git::parents_of(&repo, &made).unwrap(), vec![checked.clone(), reviewed_head.clone()]);
+    // From land(): the tree on the commit is the one Seen recorded.
+    let (looked, _) = seen_with_diff(&project, &task);
+    let done = approve(&project, &task, &looked).unwrap();
+    assert_eq!(git::tree_of(&repo, done.merged_commit.as_deref().unwrap()).ok(), looked.tree);
 }
 
 /// Land on main, turned on for a repository that is then deleted and made again in the same

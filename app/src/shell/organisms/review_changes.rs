@@ -45,6 +45,9 @@ pub(in crate::shell) struct Work {
     /// Where it stood when read: HEAD's commit and the tree of its working files. Merge
     /// acts on that reading only, never on a worktree that moved since.
     pub at: Option<Spot>,
+    /// For a task's worktree: what merging `at` puts on its base ([`loomfox_core::task::merge_shown`]),
+    /// which `files` shows. Merge goes ahead only on this, and only if it reads the same again.
+    pub shown: Option<loomfox_core::task::MergeShown>,
 }
 
 /// A worktree's HEAD commit and the tree its working files make: what Merge binds to.
@@ -62,6 +65,7 @@ pub(in crate::shell) fn spot_now(dir: &Path) -> Result<Spot, String> {
 pub(in crate::shell) fn settle_spot(work: &mut Work, after: Option<Spot>) {
     if work.error.is_some() || work.changes_error.is_some() || work.at != after {
         work.at = None;
+        work.shown = None;
     }
 }
 
@@ -208,19 +212,30 @@ impl Shell {
                 read_changes(&dir, &mut work);
                 return work;
             }
-            match loomfox_core::review::read(&dir, &base) {
-                Ok(files) => work.files = files,
-                Err(error) => work.error = Some(error),
+            let task_key = row.as_ref().and_then(|row| row.task.as_ref()).map(|task| task.key.clone());
+            let project = loomfox_core::Project::open(project_dir);
+            let task = task_key.and_then(|key| loomfox_core::task::get(&project, &foxes, &key).ok());
+            match (&task, &work.at) {
+                // A task's worktree: what merging it would put on its base, from objects (as
+                // Merge checks and commits it), so what is read is what merges.
+                (Some(task), Some(at)) => match loomfox_core::task::merge_shown(&project, task, at) {
+                    Ok(shown) => {
+                        work.files = shown.files.iter().map(loomfox_core::review::read_file).collect();
+                        work.shown = Some(shown);
+                    },
+                    Err(error) => work.error = Some(error),
+                },
+                // Not a task (nothing merges from here), or no spot read (Merge refuses).
+                _ => match loomfox_core::review::read(&dir, &base) {
+                    Ok(files) => work.files = files,
+                    Err(error) => work.error = Some(error),
+                },
             }
             read_changes(&dir, &mut work);
             work.ahead = loomfox_core::git::ahead_of(&dir, &base, "HEAD");
-            let task_key = row.as_ref().and_then(|row| row.task.as_ref()).map(|task| task.key.clone());
-            if let Some(key) = task_key {
-                let project = loomfox_core::Project::open(project_dir);
-                if let Ok(task) = loomfox_core::task::get(&project, &foxes, &key) {
-                    let report = loomfox_core::orchestrate::report_file(&project, &task);
-                    work.report = std::fs::read_to_string(report).ok().map(|text| text.trim().to_string()).filter(|text| !text.is_empty());
-                }
+            if let Some(task) = &task {
+                let report = loomfox_core::orchestrate::report_file(&project, task);
+                work.report = std::fs::read_to_string(report).ok().map(|text| text.trim().to_string()).filter(|text| !text.is_empty());
             }
             settle_spot(&mut work, spot_now(&dir).ok());
             work
@@ -359,21 +374,30 @@ impl Shell {
     /// reads the worktree again, so you merge what you looked at.
     pub(in crate::shell) fn merge_as_read(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let shown = self.right.work.get(&path).and_then(|work| work.at.clone());
+        let read = self.right.work.get(&path).and_then(|work| work.shown.clone());
         let dir = path.clone();
         let job = cx.background_spawn(async move { spot_now(&dir) });
         let window = self.window;
         cx.spawn(async move |this, cx| {
             let now = job.await;
             let _ = cx.update_window(window, |_, window, cx| {
-                let _ = this.update(cx, |this, cx| this.merge_checked(path, shown, now, window, cx));
+                let _ = this.update(cx, |this, cx| this.merge_checked(path, shown, read, now, window, cx));
             });
         })
         .detach();
     }
 
-    fn merge_checked(&mut self, path: PathBuf, shown: Option<Spot>, now: Result<Spot, String>, window: &mut Window, cx: &mut Context<Self>) {
+    fn merge_checked(
+        &mut self,
+        path: PathBuf,
+        shown: Option<Spot>,
+        read: Option<loomfox_core::task::MergeShown>,
+        now: Result<Spot, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match merge_refusal(shown.as_ref(), now.as_ref().map_err(String::as_str)) {
-            None => self.open_merge_reviewed(path, shown, window, cx),
+            None => self.open_merge_reviewed(path, shown, read, window, cx),
             Some(why) => {
                 self.right.error = Some(why.clone());
                 self.flash(why, cx);

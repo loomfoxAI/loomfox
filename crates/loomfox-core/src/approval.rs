@@ -104,7 +104,9 @@ use crate::time;
 pub mod blocks;
 pub mod command;
 pub mod command_rules;
+pub mod outcome;
 pub use command::{ALLOWED_ONCE, ALWAYS_ALLOWED, CommandAnswer, NewCommandAsk, answer_command, ask_command};
+pub use outcome::{Carried, Outcome, Try};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -552,9 +554,13 @@ struct Meta {
     access: Option<AccessRequest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     simulator: Option<SimulatorAsk>,
-    // An array of tables: last, after every other table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    outcome: Option<Outcome>,
+    // Arrays of tables: last, after every other table.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     questions: Vec<Question>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tries: Vec<Try>,
 }
 
 /// An approval, read from its file.
@@ -601,6 +607,11 @@ pub struct Approval {
     pub not_started: Option<String>,
     /// What you asked before deciding, oldest first, with their answers.
     pub questions: Vec<Question>,
+    /// Your answer, while it isn't carried out to the end: being carried out, or stopped partway.
+    /// None once it is, and for one still waiting.
+    pub outcome: Option<Outcome>,
+    /// Your answers that didn't work, oldest first.
+    pub tries: Vec<Try>,
     pub body: String,
     pub file: PathBuf,
 }
@@ -752,8 +763,11 @@ fn from(n: u32, stem: String, meta: Meta, body: String, file: PathBuf) -> Approv
         step: meta.step,
         assignee: meta.assignee,
         told: meta.told,
-        not_started: meta.not_started,
+        // The line for a Loomfox that knows no outcome says nothing beside one.
+        not_started: meta.not_started.filter(|why| meta.outcome.is_none() || why != outcome::CANT_TELL),
         questions: meta.questions,
+        outcome: meta.outcome,
+        tries: meta.tries,
         body,
         file,
     }
@@ -935,7 +949,7 @@ fn undecided(n: u32, meta: &Meta) -> Result<(), String> {
 
 /// Whether `a` and `b` ask the same thing: every field an action uses (what it asks, for whom,
 /// where, its body), apart from bookkeeping (its status, when it was answered or set aside, its
-/// questions, why nothing came of an answer).
+/// questions, what came of an answer).
 pub fn same_for_action(a: &Approval, b: &Approval) -> bool {
     let plain = |item: &Approval| Approval {
         status: Status::Pending,
@@ -944,6 +958,8 @@ pub fn same_for_action(a: &Approval, b: &Approval) -> bool {
         asked: None,
         decision_note: None,
         decided_at: None,
+        outcome: None,
+        tries: Vec::new(),
         ..item.clone()
     };
     plain(a) == plain(b)
@@ -954,8 +970,9 @@ pub fn same_for_action(a: &Approval, b: &Approval) -> bool {
 /// declining moves its folder to the Trash (`trash`). `approval` is what you decided on: one
 /// whose file says anything else is refused.
 ///
-/// The lock is held from the check to the save, so of two answers only the one that stands is
-/// carried out. One that can't be carried out isn't saved: the request still waits for you.
+/// One that can't be carried out at all isn't kept: the request still waits for you
+/// ([`outcome`]). A held message and what follows are [`crate::decided::answer`]'s, which is
+/// what the app, the host and the CLI call.
 pub fn decide(
     company: &Path,
     approval: &Approval,
@@ -963,79 +980,59 @@ pub fn decide(
     note: Option<&str>,
     trash: Option<&Path>,
 ) -> Result<Approval, String> {
-    if !status.decided() {
-        return Err("Decide with approve, request-changes or decline.".into());
-    }
-    let _lock = lock(&dir(company))?;
-    let current = get(company, &approval.n.to_string())?;
-    if current.status.decided() {
-        return Err(format!("Approval {} was already decided: {}.", current.n, current.status.label().to_lowercase()));
-    }
-    // What you decided on is what is decided: a file changed since then is refused.
-    let changed = || format!("Approval {} changed since it was shown, so nothing was decided. Look at it again.", current.n);
-    if !same_for_action(approval, &current) {
-        return Err(changed());
-    }
-    // Allow grants the folder and wakes the bot again; Not now sets it aside (`access_not_now`).
-    if current.kind == Kind::Access {
-        return Err("An access request is answered with Allow or Not now, in Needs you or the channel.".into());
-    }
-    let acted = carry_out(company, &current, status, trash)?;
-    let note = note.map(str::trim).filter(|note| !note.is_empty()).map(str::to_string);
-    let decided = edit_locked(&current, |meta| {
-        undecided(current.n, meta)?;
-        // Changed in an editor since, which takes no lock.
-        let now = from(current.n, current.stem.clone(), meta.clone(), current.body.clone(), current.file.clone());
-        if !same_for_action(&now, approval) {
-            return Err(changed());
-        }
-        meta.status = status;
-        meta.decision_note = note;
-        meta.decided_at = Some(time::now());
-        meta.snoozed_until = None;
-        Ok(())
-    });
-    match decided {
-        Err(why) if acted => Err(format!("Your answer to approval {} was carried out but couldn't be saved, so it still waits. {why}", current.n)),
-        decided => decided,
-    }
+    outcome::done(&outcome::answer(company, approval, status, note, trash)?, None)
 }
 
-/// What your decision does by itself: the bot joins, or its folder goes to the Trash; the
-/// connector is given. Whether there was anything to do.
-fn carry_out(company: &Path, item: &Approval, status: Status, trash: Option<&Path>) -> Result<bool, String> {
-    match (item.kind, status, &item.hire, &item.connector) {
+fn changed(n: u32) -> String {
+    format!("Approval {n} changed since it was shown, so nothing was decided. Look at it again.")
+}
+
+/// What your decision on `item` does by itself: the bot joins, or its folder goes to the Trash;
+/// the connector is given. What is done already is left as it is.
+fn carry_out(company: &Path, item: &Approval, trash: Option<&Path>) -> Result<(), outcome::Stop> {
+    use outcome::Stop;
+    match (item.kind, item.status, &item.hire, &item.connector) {
         (Kind::Hire, Status::Approved, Some(hire), _) => {
-            crate::fox::set_pending(company, &hire.fox, false)?;
-            let event = crate::activity::Event::new(crate::activity::verb::HIRED).fox(Some(&hire.fox));
-            crate::activity::append(company, &event.detail(hire.name.clone()));
+            // Each is one write, so it failed whole.
+            if crate::fox::is_pending(company, &hire.fox).map_err(Stop::Nothing)? {
+                crate::fox::set_pending(company, &hire.fox, false).map_err(Stop::Nothing)?;
+                let event = crate::activity::Event::new(crate::activity::verb::HIRED).fox(Some(&hire.fox));
+                crate::activity::append(company, &event.detail(hire.name.clone()));
+            }
         },
-        (Kind::Hire, Status::Declined, Some(hire), _) => match trash {
-            Some(trash) => crate::fox::trash_pending(company, &hire.fox, trash)?,
-            None => return Ok(false),
+        (Kind::Hire, Status::Declined, Some(hire), _) => {
+            // Gone already on a try before this one.
+            let gone = !item.tries.is_empty() && crate::fox::is_pending(company, &hire.fox).is_err();
+            if let Some(trash) = trash.filter(|_| !gone) {
+                crate::fox::trash_pending(company, &hire.fox, trash).map_err(Stop::Nothing)?;
+            }
         },
         (Kind::Connector, Status::Approved, _, Some(ask)) => grant_connector(company, ask)?,
-        _ => return Ok(false),
+        _ => {},
     }
-    Ok(true)
+    Ok(())
 }
 
 /// Gives `ask.fox` the connector `ask.id` at its access level: the company's own if it has it,
 /// the globe's switched on for the company if the globe has it, else added from the connectors
 /// list (its URL; a local package is a choice made on the Connectors page).
-fn grant_connector(company: &Path, ask: &ConnectorAsk) -> Result<(), String> {
+fn grant_connector(company: &Path, ask: &ConnectorAsk) -> Result<(), outcome::Stop> {
     use crate::worker;
-    let entry = worker::entry(&ask.id).ok_or_else(|| format!("{} isn't in the connectors list.", ask.id))?;
+    use outcome::Stop;
+    let entry = worker::entry(&ask.id).ok_or_else(|| Stop::Nothing(format!("{} isn't in the connectors list.", ask.id)))?;
+    let mut stop: fn(String) -> Stop = Stop::Nothing;
     if !worker::usable_connectors(company).iter().any(|connector| connector.id == ask.id) {
         let globe_has = worker::globe_of(company).is_some_and(|globe| worker::globe_connectors(&globe).iter().any(|connector| connector.id == ask.id));
         if globe_has {
-            worker::set_shared(company, &ask.id, true)?;
+            worker::set_shared(company, &ask.id, true).map_err(stop)?;
         } else {
-            worker::add_connector(company, worker::Connector::from_entry(entry, false))?;
+            worker::add_connector(company, worker::Connector::from_entry(entry, false)).map_err(stop)?;
         }
+        // The company has it from here on.
+        stop = Stop::Partway;
     }
-    worker::set_connector(company, &ask.fox, &ask.id, true)?;
-    worker::set_access_level(company, &ask.fox, &ask.id, &ask.access)
+    worker::set_connector(company, &ask.fox, &ask.id, true).map_err(stop)?;
+    worker::set_access_level(company, &ask.fox, &ask.id, &ask.access).map_err(Stop::Partway)
 }
 
 /// What a folder-trust request starts with ([`ask_folder`]).
@@ -1304,9 +1301,10 @@ fn apply_copy(meta: &mut Meta, group: &AccessRequest, names: &[String], channel:
 /// asked for the whole folder), become one: the oldest keeps every waiting bot, the others are
 /// closed with "Merged into n". Safe to run again; reading the list never calls it.
 pub fn merge_folder_asks(company: &Path) {
-    // Being changed right now: next time.
+    // Being changed right now: next time. Tried once, so it never holds up the window, nor uses
+    // a click's wait.
     if dir(company).is_dir()
-        && let Ok(_lock) = lock(&dir(company))
+        && let Some(_lock) = RecordLock::try_take(&dir(company))
     {
         merge_locked(company);
     }
@@ -1724,6 +1722,9 @@ pub fn edit_hire(approval: &Approval, hire: Hire) -> Result<Approval, String> {
 
 #[cfg(test)]
 mod races;
+
+#[cfg(test)]
+mod unfinished;
 
 #[cfg(test)]
 mod tests {

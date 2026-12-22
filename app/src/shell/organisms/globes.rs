@@ -138,7 +138,7 @@ impl Shell {
             None,
             |this, window, cx| {
                 let now = loomfox_core::time::now_secs();
-                if let Some(company) = this.companies.iter().position(|company| company.home.approvals.iter().any(|item| item.waiting(now)))
+                if let Some(company) = this.companies.iter().position(|company| company.home.approvals.iter().any(|item| item.needs_you(now)))
                     && company != this.company
                 {
                     this.select_company(company, window, cx);
