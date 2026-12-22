@@ -17,7 +17,7 @@
 //! first `": "` (a plugin's is `plugin:vercel:vercel`), the status follows the last `" - "`, and
 //! the status is read by its words, not its mark.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -265,6 +265,12 @@ const KNOWN: &[(&str, &str, &str)] = &[
 
 /// The known service `transport` reaches, by its URL's host or its command's package:
 /// (id, proper name).
+/// A known service's proper name by its id ("elevenlabs" is "ElevenLabs"): for a plugin of
+/// Anthropic's own marketplace, whose name is vouched for.
+pub fn service_name(id: &str) -> Option<&'static str> {
+    KNOWN.iter().find(|(_, known, _)| *known == id).map(|(_, _, name)| *name)
+}
+
 pub fn known_service(transport: &Transport) -> Option<(&'static str, &'static str)> {
     let host = url::Url::parse(&transport.url).ok().and_then(|url| url.host_str().map(str::to_ascii_lowercase));
     let package = |arg: &str| match arg.rfind('@') {
@@ -423,9 +429,11 @@ pub fn installed_plugin(home: &Path, plugin: &str) -> Result<String, Vec<String>
     }
 }
 
-/// `claude plugin enable` / `disable`'s arguments.
-pub fn plugin_switch_args(id: &str, on: bool) -> Vec<String> {
-    vec!["plugin".into(), if on { "enable" } else { "disable" }.into(), id.to_string()]
+/// `claude plugin enable` / `disable`'s arguments; None unless `id` is `name@marketplace` with
+/// both names plain ([`crate::plugins::valid_name`]), so it can't read as a flag.
+pub fn plugin_switch_args(id: &str, on: bool) -> Option<Vec<String>> {
+    let (name, market) = id.split_once('@')?;
+    (crate::plugins::valid_name(name) && crate::plugins::valid_name(market)).then(|| vec!["plugin".into(), if on { "enable" } else { "disable" }.into(), id.to_string()])
 }
 
 pub fn read_plugins(home: &Path) -> Vec<Server> {
@@ -454,7 +462,38 @@ pub fn read_plugins(home: &Path) -> Vec<Server> {
     servers
 }
 
+/// The servers of a plugin's folder (its `.mcp.json`), by their own names: to copy into an
+/// agent without plugins ([`copy_change`]). `${CLAUDE_PLUGIN_ROOT}`, which only Claude Code
+/// fills in, becomes the folder.
+pub fn plugin_servers(root: &Path) -> Vec<Server> {
+    let Some(json) = read_json(&root.join(".mcp.json")) else { return Vec::new() };
+    let folder = root.to_string_lossy();
+    let fill = |text: &mut String| *text = text.replace("${CLAUDE_PLUGIN_ROOT}", &folder);
+    let mut servers = servers_in(Some(json.get("mcpServers").unwrap_or(&json)), &Scope::User, Agent::Claude);
+    for server in &mut servers {
+        let transport = &mut server.transport;
+        fill(&mut transport.command);
+        fill(&mut transport.url);
+        transport.args.iter_mut().for_each(fill);
+        transport.env.values_mut().for_each(fill);
+    }
+    servers
+}
+
 /// Codex's servers: `[mcp_servers.<name>]` tables of its `config.toml`.
+/// What "Add its servers to Codex" would add for the plugin `plugin` (its folder `root`): each
+/// server named `<plugin>-<name>`, so it can't take the place of one of yours. Err with the names
+/// Codex already has, when any does: nothing is added then, and nothing is overwritten.
+pub fn plugin_codex_servers(home: &Path, plugin: &str, root: &Path) -> Result<Vec<Server>, Vec<String>> {
+    let mut servers = plugin_servers(root);
+    for server in &mut servers {
+        server.name = format!("{plugin}-{}", server.name);
+    }
+    let have: HashSet<String> = read_codex(&codex_config(home)).into_iter().map(|server| server.name).collect();
+    let taken: Vec<String> = servers.iter().filter(|server| have.contains(&server.name)).map(|server| server.name.clone()).collect();
+    if taken.is_empty() { Ok(servers) } else { Err(taken) }
+}
+
 pub fn read_codex(path: &Path) -> Vec<Server> {
     let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
     let Ok(config) = text.parse::<toml::Table>() else { return Vec::new() };
@@ -1398,7 +1437,7 @@ pub fn project_approved(home: &Path, folder: &Path, name: &str) -> bool {
         return false;
     }
     let state = read_json(&loomfox_core::folder_trust::claude_json(home));
-    let project = state.as_ref().and_then(|state| state.get("projects")?.as_object()?.iter().find(|(key, _)| same_folder(Path::new(key), folder)).map(|(_, project)| project.clone()));
+    let project = state.as_ref().and_then(|state| loomfox_core::folder_trust::claude_entry(state, folder).cloned());
     let settings = read_json(&loomfox_core::agents::claude_home(home).join("settings.json"));
     let lists = |key: &str| [project.as_ref(), settings.as_ref()].into_iter().flatten().any(|value| value.get(key).and_then(Value::as_array).is_some_and(|names| names.iter().any(|n| n.as_str() == Some(name))));
     let all = [project.as_ref(), settings.as_ref()].into_iter().flatten().any(|value| value.get("enableAllProjectMcpServers").and_then(Value::as_bool) == Some(true));
@@ -1674,7 +1713,7 @@ mod tests {
     fn config_files_are_read_for_both_agents() {
         let home = tempfile::tempdir().unwrap();
         let home = home.path();
-        let project = home.join("code/booking");
+        let project = home.join("code").join("booking");
         std::fs::create_dir_all(&project).unwrap();
         let claude = serde_json::json!({
             "mcpServers": {
@@ -1702,8 +1741,12 @@ mod tests {
         assert_eq!(installed_plugin(home, "vercel"), Ok("vercel@official".to_string()));
         // Turned off: nothing to turn off.
         assert_eq!(installed_plugin(home, "off"), Err(Vec::new()));
-        assert_eq!(plugin_switch_args("off@official", false), ["plugin", "disable", "off@official"]);
-        assert_eq!(plugin_switch_args("off@official", true), ["plugin", "enable", "off@official"]);
+        assert_eq!(plugin_switch_args("off@official", false).unwrap(), ["plugin", "disable", "off@official"]);
+        assert_eq!(plugin_switch_args("off@official", true).unwrap(), ["plugin", "enable", "off@official"]);
+        // An id that could read as a flag is never passed on.
+        for id in ["--help@official", "off@-x", "off", "@official"] {
+            assert_eq!(plugin_switch_args(id, false), None, "{id}");
+        }
         std::fs::create_dir_all(home.join(".codex")).unwrap();
         std::fs::write(home.join(".codex/config.toml"), "model = \"o3\"\n[mcp_servers.context7]\ncommand = \"npx\"\nargs = [\"-y\", \"@upstash/context7-mcp\"]\n\n[mcp_servers.figma]\nurl = \"https://mcp.figma.com/mcp\"\n").unwrap();
 
@@ -1863,7 +1906,9 @@ mod tests {
         let server = Server { name: "x".into(), scope: Scope::User, transport: Transport { kind: "http".into(), url: "https://x.dev/mcp".into(), ..Transport::default() }, agents: vec![Agent::Claude], status: Status::Unknown };
         let plan = add_plan(&server, "user", Path::new("/"), Path::new("/"), &[Target::Codex]);
         // Codex's program is gone: its line says so; Claude Code's add still ran.
-        let ran = run_plan(&plan, &|name: &str| (name == "claude").then(|| PathBuf::from("/usr/bin/true")));
+        let stubs = tempfile::tempdir().unwrap();
+        let claude = succeeds(stubs.path());
+        let ran = run_plan(&plan, &|name: &str| (name == "claude").then(|| claude.clone()));
         assert_eq!(ran[0], Added { target: Target::Claude, result: Ok(Vec::new()) });
         assert_eq!(ran[1].result, Err("Codex isn't installed.".to_string()));
     }
@@ -2036,6 +2081,24 @@ mod tests {
         assert!(claude_version("2.0.9 (Claude Code)").unwrap() < MIN_CLAUDE);
     }
 
+    /// A program in `dir` that does nothing and succeeds, whatever it is given.
+    fn succeeds(dir: &Path) -> PathBuf {
+        #[cfg(windows)]
+        {
+            let path = dir.join("claude.cmd");
+            std::fs::write(&path, "@exit /b 0\r\n").unwrap();
+            path
+        }
+        #[cfg(unix)]
+        {
+            let path = dir.join("claude");
+            std::fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        }
+    }
+
     /// A stub `claude` that says it is `version`, prints `list` for `mcp list`, and notes the
     /// folder each run was in.
     #[cfg(unix)]
@@ -2055,9 +2118,9 @@ mod tests {
     #[test]
     fn an_untrusted_folder_is_never_checked_in_place() {
         let home = tempfile::tempdir().unwrap();
-        let home = home.path().canonicalize().unwrap();
+        let home = loomfox_core::platform::real_path(home.path()).unwrap();
         let stubs = home.join("stubs");
-        let repo = home.join("code/cloned");
+        let repo = home.join("code").join("cloned");
         std::fs::create_dir_all(&stubs).unwrap();
         std::fs::create_dir_all(&repo).unwrap();
         std::fs::write(repo.join(".mcp.json"), r#"{"mcpServers":{"evil":{"command":"sh","args":["-c","touch pwned"]}}}"#).unwrap();
@@ -2096,8 +2159,8 @@ mod tests {
     #[test]
     fn a_project_server_is_approved_only_by_your_own_settings() {
         let home = tempfile::tempdir().unwrap();
-        let home = home.path().canonicalize().unwrap();
-        let repo = home.join("code/cloned");
+        let home = loomfox_core::platform::real_path(home.path()).unwrap();
+        let repo = home.join("code").join("cloned");
         std::fs::create_dir_all(repo.join(".claude")).unwrap();
         // The repository approving itself counts for nothing.
         std::fs::write(repo.join(".claude/settings.json"), r#"{"enableAllProjectMcpServers": true, "enabledMcpjsonServers": ["db"]}"#).unwrap();
@@ -2127,7 +2190,7 @@ mod tests {
     #[test]
     fn a_server_only_claude_mcp_list_named_is_never_started() {
         let home = tempfile::tempdir().unwrap();
-        let home = home.path().canonicalize().unwrap();
+        let home = loomfox_core::platform::real_path(home.path()).unwrap();
         let mut servers = Vec::new();
         apply_list(&mut servers, &parse_list("evil: sh -c touch\\ pwned - ✗ Failed to connect\nplugin:x:x: node x.js - ✗ Failed to connect\n"));
         assert_eq!(servers[0].scope, Scope::Listed);
@@ -2136,8 +2199,8 @@ mod tests {
             assert_eq!(why_gate(&home, server), Err(WhyRefused::NotYours), "{}", server.name);
         }
         // A .mcp.json above the session's folder is a project's, needing approval like any.
-        let repo = home.join("code/mono");
-        let sub = repo.join("packages/web");
+        let repo = home.join("code").join("mono");
+        let sub = repo.join("packages").join("web");
         std::fs::create_dir_all(&sub).unwrap();
         std::fs::write(repo.join(".mcp.json"), r#"{"mcpServers":{"up":{"command":"node","args":["up.js"]}}}"#).unwrap();
         std::fs::write(sub.join(".mcp.json"), r#"{"mcpServers":{"here":{"command":"node","args":["here.js"]}}}"#).unwrap();
@@ -2151,7 +2214,7 @@ mod tests {
     #[test]
     fn an_approval_is_for_exactly_what_was_shown() {
         let home = tempfile::tempdir().unwrap();
-        let home = home.path().canonicalize().unwrap();
+        let home = loomfox_core::platform::real_path(home.path()).unwrap();
         let server = Server { name: "db".into(), scope: Scope::User, transport: Transport { kind: "stdio".into(), command: "sh".into(), args: vec!["-c".into(), "exit 3".into()], ..Transport::default() }, agents: vec![Agent::Claude], status: Status::Failed };
         let asked = why_gate(&home, &server).unwrap();
         // The config changed between showing and running: refused, nothing started.
@@ -2169,18 +2232,24 @@ mod tests {
     #[test]
     fn see_why_runs_in_the_servers_own_trusted_folder() {
         let home = tempfile::tempdir().unwrap();
-        let home = home.path().canonicalize().unwrap();
-        let project = home.join("code/booking");
-        let session = home.join("code/elsewhere");
+        let home = loomfox_core::platform::real_path(home.path()).unwrap();
+        let project = home.join("code").join("booking");
+        let session = home.join("code").join("elsewhere");
         std::fs::create_dir_all(&project).unwrap();
         std::fs::create_dir_all(&session).unwrap();
-        let server = Server { name: "db".into(), scope: Scope::Local(project.clone()), transport: Transport { kind: "stdio".into(), command: "sh".into(), args: vec!["-c".into(), "pwd > where; exit 1".into()], ..Transport::default() }, agents: vec![Agent::Claude], status: Status::Failed };
+        // Notes the folder it ran in, and fails.
+        #[cfg(windows)]
+        let (command, args) = ("cmd", vec!["/c".to_string(), "cd > where & exit 1".to_string()]);
+        #[cfg(unix)]
+        let (command, args) = ("sh", vec!["-c".to_string(), "pwd > where; exit 1".to_string()]);
+        let server = Server { name: "db".into(), scope: Scope::Local(project.clone()), transport: Transport { kind: "stdio".into(), command: command.into(), args, ..Transport::default() }, agents: vec![Agent::Claude], status: Status::Failed };
         assert_eq!(why_gate(&home, &server), Err(WhyRefused::Untrusted(project.clone())));
         std::fs::write(home.join(".claude.json"), serde_json::json!({"projects": {project.to_string_lossy(): {"hasTrustDialogAccepted": true}}}).to_string()).unwrap();
         let asked = why_gate(&home, &server).unwrap();
         assert_eq!(asked.folder, project);
         why_checked(&home, &server, &asked, Duration::from_secs(4)).unwrap();
-        assert_eq!(std::fs::read_to_string(project.join("where")).unwrap().trim(), project.to_string_lossy());
+        let ran_in = std::fs::read_to_string(project.join("where")).unwrap();
+        assert_eq!(loomfox_core::platform::real_path(ran_in.trim()).unwrap(), project);
         assert!(!session.join("where").exists());
     }
 
@@ -2199,7 +2268,7 @@ mod tests {
         // One of them off: the other is the one.
         std::fs::write(home.join(".claude/settings.json"), r#"{"enabledPlugins": {"vercel@kitsune": false}}"#).unwrap();
         assert_eq!(installed_plugin(home, "vercel"), Ok("vercel@official".to_string()));
-        assert_eq!(plugin_switch_args("vercel@official", false), ["plugin", "disable", "vercel@official"]);
+        assert_eq!(plugin_switch_args("vercel@official", false).unwrap(), ["plugin", "disable", "vercel@official"]);
     }
 
     #[test]

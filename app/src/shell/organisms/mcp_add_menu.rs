@@ -10,7 +10,7 @@ use crate::shell::Shell;
 use crate::shell::organisms::mcp_panel::{FRESH_SECS, McpSession, Pane, home, pill_button};
 use crate::shell::pages::onboarding::probed;
 use crate::tokens::brand;
-use crate::tokens::icons::{CHEVRON_LEFT, CIRCLE_FADING_PLUS, DOWNLOAD, EXTERNAL_LINK, LINK, icon};
+use crate::tokens::icons::{BLOCKS, CHEVRON_LEFT, CIRCLE_FADING_PLUS, DOWNLOAD, EXTERNAL_LINK, LINK, icon};
 use crate::tokens::theme::Theme;
 use crate::ui::checkbox::Checkbox;
 use crate::ui::scroll_area::ScrollArea;
@@ -21,6 +21,7 @@ const CLAUDE_AI_CONNECTORS: &str = "https://claude.ai/settings/connectors";
 impl Shell {
     pub(in crate::shell) fn mcp_toggle_add_menu(&mut self, cx: &mut Context<Self>) {
         self.mcp.add_menu = !self.mcp.add_menu;
+        self.mcp.title_menu = false;
         if self.mcp.add_menu {
             self.mcp_find_imports(cx);
         }
@@ -137,6 +138,14 @@ impl Shell {
                 this.mcp.add_menu = false;
                 this.mcp_open_add(None, window, cx);
             }))
+            .child(item(
+                "mcp-menu-plugin",
+                BLOCKS,
+                t!("mcp.menu_plugin").into(),
+                t!("mcp.menu_plugin_help").into(),
+                Some(t!("mcp.browse").into()),
+                |this, _, cx| this.plugins_open(cx),
+            ))
             .child(item(
                 "mcp-menu-accounts",
                 CIRCLE_FADING_PLUS,
