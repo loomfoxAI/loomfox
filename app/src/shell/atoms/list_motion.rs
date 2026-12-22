@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AnimationExt, AnyElement, App, Bounds, Element, ElementId, GlobalElementId, InspectorElementId, IntoElement, LayoutId,
-    ParentElement, Pixels, Styled, Window, div, point, px,
+    ParentElement, Pixels, Styled, Window, canvas, div, point, px,
 };
 
 use crate::shell::atoms::changes::paced;
@@ -128,20 +128,20 @@ fn motion_column(list: &str, rows: Vec<(String, Option<String>, AnyElement)>, ga
             }
         };
         let row = div().on_children_prepainted(measure).child(row);
-        let row = match arrived.get(&key) {
-            Some(at) => {
-                // Timed from when it arrived (the animation only asks for the frames), so a
-                // redraw mid-entrance never restarts it.
-                let at = *at;
-                let length = if reduced { paced(motion::REDUCED) } else { paced(motion::ENTER) };
+        let length = if reduced { paced(motion::REDUCED) } else { paced(motion::ENTER) };
+        let row = match arrived.get(&key).map(Instant::elapsed).filter(|ago| *ago < length) {
+            Some(ago) => {
+                // Timed from when it arrived, each frame asked for while it plays, so a redraw
+                // mid-entrance never restarts it. No element id: the row inside stays the same
+                // element when the entrance ends, so a press held across that moment lands.
+                let t = (ago.as_secs_f32() / length.as_secs_f32()).min(1.0);
+                let t = if reduced { t } else { motion::ease_out(t) };
                 div()
                     .relative()
+                    .top(px(motion::slide(ARRIVE, t, reduced)))
+                    .opacity(t)
                     .child(row)
-                    .with_animation(ElementId::Name(format!("arrive-{list}-{key}").into()), gpui::Animation::new(length), move |this, _| {
-                        let t = (at.elapsed().as_secs_f32() / length.as_secs_f32()).min(1.0);
-                        let t = if reduced { t } else { motion::ease_out(t) };
-                        this.top(px(motion::slide(ARRIVE, t, reduced))).opacity(t)
-                    })
+                    .child(canvas(|_, window, _| window.request_animation_frame(), |_, _, _, _| {}).absolute().size_0())
                     .into_any_element()
             },
             None => row.into_any_element(),
@@ -280,6 +280,56 @@ impl Element for Flip {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A list of rows to press, each telling which was pressed.
+    struct Rows {
+        keys: Vec<&'static str>,
+        pressed: Vec<&'static str>,
+    }
+
+    impl gpui::Render for Rows {
+        fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+            use gpui::InteractiveElement;
+            use gpui::StatefulInteractiveElement;
+            let rows = self
+                .keys
+                .iter()
+                .map(|key| {
+                    let key = *key;
+                    let row = div()
+                        .id(key)
+                        .debug_selector(move || format!("row-{key}"))
+                        .h(px(40.0))
+                        .w(px(200.0))
+                        .on_click(cx.listener(move |this, _, _, _| this.pressed.push(key)))
+                        .into_any_element();
+                    (key.to_string(), row)
+                })
+                .collect();
+            div().size_full().child(motion_list("test-press", rows, cx))
+        }
+    }
+
+    #[gpui::test]
+    fn a_press_held_while_a_new_row_settles_still_lands(cx: &mut gpui::TestAppContext) {
+        let (rows, cx) = cx.add_window_view(|_, _| Rows { keys: vec!["a"], pressed: Vec::new() });
+        cx.run_until_parked();
+        rows.update(cx, |rows, cx| {
+            rows.keys.push("b");
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let row = cx.debug_bounds("row-b").expect("the new row, coming in");
+        cx.simulate_mouse_down(row.center(), gpui::MouseButton::Left, gpui::Modifiers::default());
+        // Past its entrance.
+        std::thread::sleep(paced(motion::ENTER) * 2);
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let row = cx.debug_bounds("row-b").expect("the row, settled");
+        cx.simulate_mouse_up(row.center(), gpui::MouseButton::Left, gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(rows.read_with(cx, |rows, _| rows.pressed.clone()), ["b"]);
+    }
 
     #[test]
     fn a_move_eases_from_its_old_place_to_none() {
