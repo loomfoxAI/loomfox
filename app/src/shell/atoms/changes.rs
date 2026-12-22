@@ -201,14 +201,13 @@ pub(crate) fn confirmation<V: 'static>(key: &str, element: impl IntoElement, cx:
 pub(crate) fn fade_in_after<V: 'static>(key: &str, element: impl IntoElement, cx: &mut gpui::Context<V>) -> AnyElement {
     let length = paced(if motion::reduced(cx) { motion::REDUCED } else { motion::ENTER });
     let Some(ago) = since(key, length, cx) else { return element.into_any_element() };
-    let generation = MARKS.with(|marks| marks.borrow().get(key).map(|(at, _)| *at));
+    // Drawn from when it was marked, each frame asked for while it plays. No element id: what
+    // it wraps stays the same element when the fade ends, so a press held across that moment
+    // on the action beside it lands.
     div()
+        .opacity(motion::ease_out(ago.as_secs_f32() / length.as_secs_f32()))
         .child(element)
-        .with_animation(
-            gpui::ElementId::Name(format!("fade-in-{key}-{generation:?}").into()),
-            gpui::Animation::new(length - ago),
-            move |this, t| this.opacity(motion::ease_out((ago + (length - ago).mul_f32(t)).as_secs_f32() / length.as_secs_f32())),
-        )
+        .child(gpui::canvas(|_, window, _| window.request_animation_frame(), |_, _, _, _| {}).absolute().size_0())
         .into_any_element()
 }
 
