@@ -197,6 +197,7 @@ pub fn bridge_permission(session: &Path, payload: &Value, wait: Duration, poll: 
         // Only your answer in Loomfox's own state, bound to this request, session and call,
         // decides: the item in the company folder is for showing, and the agent can write it.
         if let Some(allow) = command::private_decision(&company, item.n, &session_key, &hash) {
+            command::heard(&company, item.n);
             command::forget(&company, item.n);
             let why = if allow { String::new() } else { "The person said no to this. Go on without it, or explain why it is needed.".to_string() };
             return Some(permission_output(allow, &why));
@@ -207,6 +208,7 @@ pub fn bridge_permission(session: &Path, payload: &Value, wait: Duration, poll: 
             let _ = command::expire_command(&item, minutes);
             // Answered just as it timed out: that answer stands.
             if let Some(allow) = command::private_decision(&company, item.n, &session_key, &hash) {
+                command::heard(&company, item.n);
                 command::forget(&company, item.n);
                 return Some(permission_output(allow, if allow { "" } else { "The person said no to this." }));
             }

@@ -238,6 +238,7 @@ fn agent_context_is_json_covering_every_command() {
         "approval approve",
         "approval request-changes",
         "approval decline",
+        "approval retry",
         "approval snooze",
         "approval answer",
         "usage",
@@ -318,7 +319,7 @@ fn agent_context_is_json_covering_every_command() {
     ] {
         assert!(commands.contains(&format!("loomfox {expected}").as_str()), "agent-context lacks {expected}");
     }
-    assert_eq!(commands.len(), 111, "a command was added: list it above too");
+    assert_eq!(commands.len(), 112, "a command was added: list it above too");
     let merge = context["commands"].as_array().unwrap().iter().find(|c| c["command"] == "loomfox task merge").unwrap();
     assert!(merge["args"].as_array().unwrap().iter().any(|arg| arg["long"] == "--commit-all"));
     assert!(context["global_options"].as_array().unwrap().iter().any(|arg| arg["long"] == "--json"));
@@ -964,7 +965,7 @@ esac"#,
         std::fs::read_to_string(&log).unwrap().lines().filter(|line| line.contains(" push ")).map(str::to_string).collect();
     assert_eq!(pushes.len(), 1, "{pushes:?}");
     assert!(
-        pushes[0].ends_with(" push -u --end-of-options origin refs/heads/task/1-add-terms-page:refs/heads/task/1-add-terms-page"),
+        pushes[0].ends_with(" push -u --receive-pack=git-receive-pack --end-of-options origin refs/heads/task/1-add-terms-page:refs/heads/task/1-add-terms-page"),
         "{pushes:?}"
     );
     assert_eq!((opened["pr"].as_u64(), opened["pull_request"]["state"].as_str()), (Some(7), Some("open")));
@@ -1463,6 +1464,60 @@ fn a_bot_answers_what_you_asked_on_an_approval() {
     assert_eq!(shown["questions"][0]["text"], "Local or remote?");
     assert_eq!(shown["questions"][0]["answer"], "Remote: checked on GitHub before review.");
     assert!(shown["questions"][0]["answered_at"].is_string());
+}
+
+/// The mail in the company that names `text`, wherever it waits or went.
+fn mails_naming(company: &Path, text: &str) -> usize {
+    fn walk(dir: &Path, text: &str) -> usize {
+        std::fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| {
+            let path = entry.path();
+            if path.is_dir() { walk(&path, text) } else { usize::from(std::fs::read_to_string(&path).is_ok_and(|body| body.contains(text))) }
+        }).sum()
+    }
+    walk(&company.join("mail"), text)
+}
+
+/// Loomfox stops partway through your answer: the approval says what is known, only you can
+/// try it again, and trying again does nothing twice.
+#[test]
+fn an_answer_cut_short_is_tried_again_only_by_you_and_only_once() {
+    let env = Env::new();
+    let agent = session_file(&env, "claude", "ren");
+    let as_agent = |args: &[&str]| {
+        let mut command = env.cmd(args);
+        command.env("LOOMFOX_SESSION", &agent).env("LOOMFOX_FOX", "ren");
+        command.output().unwrap()
+    };
+    let note = "Swap the music clip in the second half.";
+    for (n, stop) in [(1, "answer-saved"), (2, "told")] {
+        let out = as_agent(&["approval", "request", "--kind", "publish", "--title", &format!("Publish Episode {n}")]);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let n = n.to_string();
+        let out = env.cmd(&["approval", "request-changes", &n, "--note", note]).env("LOOMFOX_TEST_STOP_AT", stop).output().unwrap();
+        assert!(!out.status.success(), "{stop}: it stopped");
+        let shown = env.json(&["approval", "show", &n]);
+        assert_eq!((shown["status"].as_str(), shown["outcome"]["state"].as_str()), (Some("changes_requested"), Some("unknown")), "{stop}: {shown}");
+        assert_eq!(shown["outcome"]["can_retry"], true);
+        // Another answer is refused: yours stands.
+        assert!(env.fails(&["approval", "approve", &n], 1).contains("already decided"));
+        // A bot can't try it again.
+        let refused = as_agent(&["approval", "retry", &n, "--yes"]);
+        assert_eq!(refused.status.code(), Some(3), "{stop}");
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("Only you can try an approval again."));
+        // You are told how far it got first.
+        let warned = env.fails(&["approval", "retry", &n], 1);
+        assert!(warned.contains("can't tell how far it got") && warned.contains("--yes"), "{stop}: {warned}");
+        assert_eq!(env.json(&["approval", "show", &n])["outcome"]["state"], "unknown", "a warning changes nothing");
+        let shown = env.ok(&["approval", "show", &n]);
+        assert!(shown.contains("can't tell how far it got") && shown.contains(&format!("To try again: loomfox approval retry {n} --yes")), "{shown}");
+        let out = env.ok(&["approval", "retry", &n, "--yes"]);
+        assert!(out.contains("Ren was told."), "{stop}: {out}");
+        let done = env.json(&["approval", "show", &n]);
+        assert_eq!((done["outcome"].is_null(), done["told"].as_str()), (true, Some("ren")), "{stop}: {done}");
+        assert!(env.fails(&["approval", "retry", &n, "--yes"], 1).contains("nothing to try again"), "{stop}");
+    }
+    // Told once each, though the second stopped after the mail went.
+    assert_eq!(mails_naming(&env.company(), note), 2);
 }
 
 #[test]

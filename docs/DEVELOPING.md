@@ -274,10 +274,46 @@ Reads the `~/loomfox` folder described in `~/loomfox/README.md`:
     can't get the lock in 5 seconds (a tenth of one on the app's drawing thread) writes nothing and
     says so. The locks are a fixed set of files in Loomfox's state folder (`locks/`), made by the
     app and the host and opened only to read, so a sandboxed bot can lock them. Two records can
-    share one, so no thread takes a second (debug builds stop on it). What a decision does by itself
-    (a hire, a connector) is done with the lock held, just before the answer is saved: if it fails
-    you are told why, and the request still waits. An approval's file changed by hand in an editor isn't locked:
-    a change of Loomfox's at that moment can replace yours.
+    share one, so no thread takes a second (debug builds stop on it). Tidying at launch
+    (`merge_folder_asks`) tries once (`RecordLock::try_take`): it never waits, nor counts towards
+    a click's tenth of a second. An approval's file changed by
+    hand in an editor isn't locked: a change of Loomfox's at that moment can replace yours.
+  - An answer is carried out in steps (`approval/outcome.rs`). Under the lock it is saved with an
+    `[outcome]` of `state = "doing"`, the pid and the start time of the process carrying it out
+    (`platform::process_born`: pids are used again), and what the decision does by itself (a hire
+    joins or goes to the Trash, a connector is given) is done. The rest runs after the lock is let
+    go: a held message (`[outcome] to`/`sent` list its mailboxes and those that have it; each mail
+    has a fixed id, `mail::post_once`, so it is never put in a box twice), telling the one who asked
+    (once, also by fixed id), the task and its run. Done clears `[outcome]`.
+    - Nothing done (it was refused before anything changed, or all of it was undone): the request
+      waits again, and the try is kept in `[[tries]]` (who, when, the answer and its note, why).
+    - Partly done, or not done after something changed: the answer stands, `state = "failed"`
+      with the reason. A second answer is refused ("already decided").
+    - Read back, `doing` is worked out (`Approval::carried`): its process is alive, so it is still
+      being carried out, however old; that process is gone, so it is unknown; it can't be
+      checked (no start time, or the system won't say), so it says that. Nothing reruns by itself.
+    - Needs you lists failed, unknown and can't-check answers (`Approval::needs_you`) with Open;
+      the approval page says how far it got ("The message went to 3 of 5") and has Try again, or
+      Try again anyway when it isn't known. `loomfox approval retry N` does the same, with `--yes`
+      when it isn't known. Only you: a bot's `loomfox` is refused, and so is the phone. A retry
+      takes the record under the lock first (`outcome::take_up`), refuses if it changed since it
+      was shown, and runs only what isn't done: mail already in a box, the bot already told, the
+      run's task already made (found by its "Run {workflow}/{run}." line) aren't done again.
+    - A command request's answer is saved as being told; once its hook has the answer it is
+      cleared (`command::heard`). Cut short before that, it times out as declined (with a try
+      kept), as the bot was never told yes. Command and folder requests can't be tried again.
+      If the answer can't be written for the hook, the request waits again, and an Always
+      allow rule that answer made is taken back (one there before stays). If it can't wait
+      again either, it stays allowed with `state = "failed"`, and the hook's wait, once over,
+      settles it as declined.
+    - A Loomfox from before this reads `not_started` and not `[outcome]`: while an answer isn't
+      done, `not_started` says "Loomfox can't tell whether this was carried out. Check before you
+      do it again." (hidden by this version). If that Loomfox saves the file, `[outcome]` and
+      `[[tries]]` are dropped and only the line is left, which that app may clear later: it can then
+      show the answer as carried out. This gap is accepted.
+    - Debug builds only: `LOOMFOX_TEST_STOP_AT=answer-saved|held-sent|told|started|run-task`
+      stops the process there, for the tests that kill it partway (`outcome::stop_here`; a
+      release build has no such check, and the name isn't in its binary).
   - A task's file is changed the same way: every setter goes through `task::update`, which
     takes the task's lock, reads the file, applies the change to what it says now and writes it
     back; what that sets off (the activity log, channels) comes after the lock is let go. So the
@@ -702,7 +738,12 @@ loomfox hook --session <file> --status needs_you [--detail <text>]
   (`dispatch::record_launch_bot`, not the run record in the company folder). The hook answers a
   covered call, in exactly the rule's folder, without filing it. Rules are listed in Settings ›
   Access with Remove; firing a bot drops its rules (`fire::revoke_all`) and Undo doesn't bring
-  them back (Undo drops any rule for the bot first and refuses if one is left). A request's hash
+  them back (Undo drops any rule for the bot first and refuses if one is left). Every change to
+  `command-rules.json` (an Always allow answer and its take-back, Remove, a firing) takes its lock, reads the file
+  and changes what it says now (`command_rules::edit`), so two companies' answers at once both
+  keep their rule; one that can't get the lock saves nothing and says so. It is a last lock
+  (`RecordLock::take_last`, `locks/command-rules.lock`, never one a record shares): the answer
+  adds its rule while it holds the approval's lock, and nothing is locked under it. A request's hash
   covers every input field besides the description, so a call that changed isn't the one you
   pressed for; one with any field besides `timeout` opens on its own page before it can be
   answered. The bot's page has no list of them yet.
@@ -2443,7 +2484,9 @@ loomfox browser click N | fill N --text T | send N | pay N | download N
   (`origin/HEAD`), the one checked out in the repository, a base of this or any other task, or a
   branch another task names. Anything git can't answer (detached HEAD is told apart from an
   error, `git::head_branch`) leaves it alone, and the sheet says "Kept branch X: it isn't only
-  this task's". Other tasks drop it from `deps`, `blocked`, `parent` and their `subtasks` order;
+  this task's". Other tasks drop it from `deps`, `blocked`, `parent` and their `subtasks` order,
+  each asked under its lock on what its file says then, so one that came to name it while the
+  delete ran drops it too;
   each linked session gets a `{"event":"relinked","task":null}` line (the session itself is
   untouched; the host's wake and turn clocks don't count it as activity, recovery honours it);
   its approvals lose their task. The Undo toast shows for 10 s and restores from the snapshot

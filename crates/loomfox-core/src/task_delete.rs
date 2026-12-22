@@ -538,18 +538,25 @@ fn put_back(project: &Project, one: &Gone, bundle: &Path) -> Result<(), String> 
 /// `blocked`, its parent and its sub-task order. Each change is returned for [`undo`], and each
 /// task that couldn't be changed is said in the second list.
 fn unhook(company: &Company, went: &HashSet<String>) -> (Vec<Change>, Vec<String>) {
-    let (mut changes, mut missed) = (Vec::new(), Vec::new());
     if went.is_empty() {
-        return (changes, missed);
+        return (Vec::new(), Vec::new());
     }
-    for (project, found) in all_tasks(company) {
-        let points = found.deps.iter().any(|id| went.contains(id))
-            || found.blocked.as_ref().is_some_and(|blocked| went.contains(&blocked.by))
-            || found.parent.as_ref().is_some_and(|parent| went.contains(parent))
-            || task::subtask_order(&found).iter().any(|id| went.contains(id));
-        if !points {
-            continue;
-        }
+    unhook_listed(all_tasks(company), went)
+}
+
+/// [`unhook`] over `listed`. Whether a task names what went is asked of its file under its
+/// lock, never of the listed copy: a task that came to name it after the list was made loses
+/// it too. A task that names nothing in `went` isn't written. One whose lock can't be had is
+/// said only when the listed copy named what went.
+fn unhook_listed(listed: Vec<(Project, Task)>, went: &HashSet<String>) -> (Vec<Change>, Vec<String>) {
+    let (mut changes, mut missed) = (Vec::new(), Vec::new());
+    for (project, found) in listed {
+        let named = || {
+            found.deps.iter().any(|id| went.contains(id))
+                || found.blocked.as_ref().is_some_and(|blocked| went.contains(&blocked.by))
+                || found.parent.as_ref().is_some_and(|parent| went.contains(parent))
+                || task::subtask_order(&found).iter().any(|id| went.contains(id))
+        };
         let (pid, key) = (project.id.clone(), found.key.clone());
         match task::unhook(&project, &found, went) {
             Ok(took) => changes.extend(took.into_iter().map(|hook| match hook {
@@ -558,7 +565,8 @@ fn unhook(company: &Company, went: &HashSet<String>) -> (Vec<Change>, Vec<String
                 task::Hook::Parent(was) => Change::Parent { project: pid.clone(), key: key.clone(), was },
                 task::Hook::Order(id, at) => Change::Order { project: pid.clone(), key: key.clone(), id, at },
             })),
-            Err(error) => missed.push(format!("{} still names what was deleted: {error}", found.id.as_deref().unwrap_or(&found.key))),
+            Err(error) if named() => missed.push(format!("{} still names what was deleted: {error}", found.id.as_deref().unwrap_or(&found.key))),
+            Err(_) => {},
         }
     }
     (changes, missed)

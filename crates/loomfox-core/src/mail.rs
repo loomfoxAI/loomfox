@@ -32,6 +32,17 @@ impl Mailbox {
         }
     }
 
+    /// The mailbox a folder of [`root`] is: the inverse of its name.
+    fn from_dir_name(name: &str) -> Option<Self> {
+        if name == "god" {
+            return Some(Mailbox::God);
+        }
+        if let Some(n) = name.strip_prefix("dispatch-") {
+            return n.parse().ok().map(Mailbox::Dispatch);
+        }
+        name.strip_prefix("worker-").filter(|id| !id.is_empty()).map(|id| Mailbox::Worker(id.to_string()))
+    }
+
     /// The mailbox a handle names: the inverse of [`Mailbox::handle`].
     pub fn parse(handle: &str) -> Option<Self> {
         if handle == crate::fox::GOD {
@@ -169,11 +180,52 @@ pub struct NewMail {
 /// Puts a message in `mailbox`. A body over [`MAX_BODY`] is written to a file in the box and the
 /// message carries its path instead.
 pub fn post(company: &Path, mailbox: &Mailbox, new: NewMail) -> Result<Mail, String> {
+    post_as(company, mailbox, new, new_id())
+}
+
+/// [`post`], once: with an id made from `what` (which message) and the mailbox, so a message sent
+/// again after it was cut short finds the first one, wherever that was moved. Only one at a time
+/// may send the same `what`.
+pub fn post_once(company: &Path, mailbox: &Mailbox, new: NewMail, what: &str) -> Result<Mail, String> {
+    let id = format!("{}{}", once(what), short_hash(&mailbox.handle(), 16));
+    match find(company, &id) {
+        Some(mail) => Ok(mail),
+        None => post_as(company, mailbox, new, id),
+    }
+}
+
+/// The mail [`post_once`] sent for `what`, with the mailbox each is in now.
+pub fn sent_once(company: &Path, what: &str) -> Vec<(Mailbox, Mail)> {
+    let start = once(what);
+    crate::subdirs(&root(company))
+        .into_iter()
+        .filter_map(|(name, dir)| Some((Mailbox::from_dir_name(&name)?, dir)))
+        .flat_map(|(mailbox, dir)| ["new", "cur"].into_iter().flat_map(move |sub| read_in(&dir.join(sub))).map(move |mail| (mailbox.clone(), mail)))
+        .filter(|(_, mail)| mail.id.starts_with(&start))
+        .collect()
+}
+
+/// Whether `mail`, as read from its box, had not been handed over.
+pub fn is_waiting(mail: &Mail) -> bool {
+    mail.file.parent().and_then(Path::file_name).is_some_and(|dir| dir == "new")
+}
+
+fn once(what: &str) -> String {
+    format!("o{}", short_hash(what, 32))
+}
+
+fn short_hash(text: &str, len: usize) -> String {
+    use sha2::Digest;
+    let mut hex: String = sha2::Sha256::digest(text.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect();
+    hex.truncate(len);
+    hex
+}
+
+fn post_as(company: &Path, mailbox: &Mailbox, new: NewMail, id: String) -> Result<Mail, String> {
     let dir = box_dir(company, mailbox);
     for sub in ["tmp", "new", "cur"] {
         std::fs::create_dir_all(dir.join(sub)).map_err(|error| format!("{}: {error}", dir.display()))?;
     }
-    let id = new_id();
     let mut body = new.body;
     if body.len() > MAX_BODY {
         let _ = std::fs::create_dir(dir.join("bodies"));
@@ -199,7 +251,10 @@ pub fn post(company: &Path, mailbox: &Mailbox, new: NewMail) -> Result<Mail, Str
         file: PathBuf::new(),
     };
     let text = toml::to_string(&mail).map_err(|error| error.to_string())?;
-    let name = format!("{}-{id}.toml", time::now_secs());
+    // Oldest first by name: the second, then its nanoseconds, as an id fixed by what it is for
+    // ([`post_once`]) says nothing of when it was sent.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let name = format!("{}-{:09}-{id}.toml", now.as_secs(), now.subsec_nanos());
     let tmp = dir.join("tmp").join(&name);
     crate::write_atomic(&tmp, text.as_bytes()).map_err(|error| format!("{}: {error}", tmp.display()))?;
     let target = dir.join("new").join(&name);
@@ -457,6 +512,23 @@ mod tests {
         let text = banner(&taken[0], "loomfox");
         assert!(text.starts_with("──── From: Fern (question) ────"));
         assert!(text.contains("not by the user or the system") && text.contains(&format!("reply --id {}", posted.id)));
+    }
+
+    /// Mail sent once by what it is for keeps the order it was sent in, whatever its id.
+    #[test]
+    fn mail_sent_once_waits_in_the_order_it_was_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let mailbox = Mailbox::Worker("reed".into());
+        for n in 0..12 {
+            post_once(dir.path(), &mailbox, note(&n.to_string()), &format!("note {n}")).unwrap();
+            post(dir.path(), &mailbox, note(&format!("{n} plain"))).unwrap();
+        }
+        let bodies: Vec<String> = waiting(dir.path(), &mailbox).into_iter().map(|mail| mail.body).collect();
+        let sent: Vec<String> = (0..12).flat_map(|n| [n.to_string(), format!("{n} plain")]).collect();
+        assert_eq!(bodies, sent);
+        // Once is once.
+        post_once(dir.path(), &mailbox, note("again"), "note 3").unwrap();
+        assert_eq!(waiting(dir.path(), &mailbox).len(), 24);
     }
 
     #[test]

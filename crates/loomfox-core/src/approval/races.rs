@@ -215,7 +215,9 @@ fn an_answer_that_cant_be_carried_out_leaves_the_request_waiting() {
     std::fs::write(&trash, "in the way").unwrap();
     let why = decide(&place.company, &item, Status::Declined, None, Some(&trash)).unwrap_err();
     assert!(why.contains("trash"), "{why}");
-    assert_eq!(place.now(&item), item);
+    let after = place.now(&item);
+    assert_eq!(Approval { tries: Vec::new(), ..after.clone() }, item);
+    assert_eq!((after.tries.len(), after.tries[0].answer), (1, Status::Declined), "the try is kept");
     std::fs::remove_file(&trash).unwrap();
     let done = decide(&place.company, &item, Status::Declined, None, Some(&trash)).unwrap();
     assert_eq!((done.status, done.not_started), (Status::Declined, None));
