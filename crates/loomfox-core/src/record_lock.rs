@@ -42,6 +42,23 @@ thread_local! {
     static LAST: Cell<bool> = const { Cell::new(false) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test on this thread sees what a release build does with a lock taken where it may not be.
+    static AS_RELEASE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// A lock taken where it may not be (`it` is true) could wait for itself, or two threads for each
+/// other: a mistake in the code, which debug builds stop on. Release builds go on, and the lock
+/// is refused at once without waiting.
+fn a_mistake(it: bool, said: &str) {
+    #[cfg(test)]
+    if AS_RELEASE.get() {
+        return;
+    }
+    debug_assert!(!it, "{said}");
+}
+
 /// The records with a last lock ([`RecordLock::take_last`]), each its `locks/{name}.lock`.
 const LAST_LOCKS: &[&str] = &["command-rules"];
 
@@ -82,7 +99,7 @@ impl RecordLock {
     /// written.
     pub fn take(record: &Path, what: &str) -> Result<Self, String> {
         // It could wait for itself, or two threads for each other: a mistake in the code.
-        debug_assert!(!HELD.get() && !LAST.get(), "this thread holds a record's lock already");
+        a_mistake(HELD.get() || LAST.get(), "this thread holds a record's lock already");
         let busy = || format!("{what} is being changed elsewhere in Loomfox, so nothing was saved. Try again.");
         if HELD.get() || LAST.get() {
             return Err(busy());
@@ -118,7 +135,7 @@ impl RecordLock {
     /// record's lock; while it is held this thread takes no other.
     pub fn take_last(name: &str, what: &str) -> Result<Self, String> {
         debug_assert!(LAST_LOCKS.contains(&name), "{name} has no last lock");
-        debug_assert!(!LAST.get(), "this thread holds a last lock already");
+        a_mistake(LAST.get(), "this thread holds a last lock already");
         let busy = || format!("{what} is being changed elsewhere in Loomfox, so nothing was saved. Try again.");
         if LAST.get() {
             return Err(busy());
@@ -284,6 +301,26 @@ mod tests {
         let last = RecordLock::take_last("command-rules", "Always allow").unwrap();
         drop(last);
         drop(RecordLock::take(&dir.path().join("1-a.md"), "An approval").unwrap());
+    }
+
+    #[test]
+    fn in_a_release_build_a_lock_under_a_last_lock_is_refused_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        // Its own locks: tests running beside it share none of them.
+        crate::git::use_trust_file_on_this_thread(dir.path().join("state/trusted-repos.toml"));
+        AS_RELEASE.set(true);
+        let busy = "Always allow is being changed elsewhere in Loomfox, so nothing was saved. Try again.";
+        let last = RecordLock::take_last("command-rules", "Always allow").unwrap();
+        let started = Instant::now();
+        assert_eq!(RecordLock::take(&dir.path().join("1-a.md"), "Always allow").unwrap_err(), busy);
+        assert_eq!(RecordLock::take_last("command-rules", "Always allow").unwrap_err(), busy);
+        // Refused, not waited for: a wait would be the whole WAIT.
+        assert!(started.elapsed() < Duration::from_millis(500), "{:?}", started.elapsed());
+        drop(last);
+        // The last lock was kept until let go, and nothing else was left held.
+        drop(RecordLock::take(&dir.path().join("1-a.md"), "An approval").unwrap());
+        drop(RecordLock::take_last("command-rules", "Always allow").unwrap());
+        AS_RELEASE.set(false);
     }
 
     #[test]
