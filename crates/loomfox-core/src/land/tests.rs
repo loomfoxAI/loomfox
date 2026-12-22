@@ -512,3 +512,44 @@ fn a_task_whose_diff_the_page_could_not_show_cannot_land() {
     assert_eq!(files.map(|files| files.len()), Some(1));
     assert!(looked.head.is_some());
 }
+
+/// The bug: with the task's folder gone the page read no diff, yet kept the head, so once the
+/// folder was back Approve landed work the page never showed.
+#[test]
+fn a_task_whose_folder_was_gone_when_the_page_read_it_cannot_land() {
+    let (dir, project) = project(true);
+    let repo = project.path.join("repo");
+    let task = reviewed(&project, "Add terms page", "terms.md", "# Terms\n");
+    let away = dir.path().join("away");
+    std::fs::rename(&task.dir, &away).unwrap();
+    let (looked, files) = seen_with_diff(&project, &task);
+    std::fs::rename(&away, &task.dir).unwrap();
+    assert!(files.is_none(), "nothing shown");
+    assert_eq!(looked.head, None, "so no head");
+    let before = head(&repo, "main");
+    assert!(approve(&project, &task, &looked).is_err());
+    assert_eq!(head(&repo, "main"), before, "nothing landed");
+}
+
+/// The bug: the page shows the folder's working tree, but landing merges the branch's commit,
+/// so uncommitted edits or a folder off the branch tip showed something other than what lands.
+#[test]
+fn a_page_showing_other_than_the_branch_tip_binds_no_head() {
+    let (_dir, project) = project(true);
+    let task = reviewed(&project, "Add terms page", "terms.md", "# Terms\n");
+    // Uncommitted edits: shown, but they wouldn't land.
+    std::fs::write(task.dir.join("terms.md"), "# Terms, edited\n").unwrap();
+    let (looked, files) = seen_with_diff(&project, &task);
+    assert!(files.is_some(), "the page still shows the folder");
+    assert_eq!(looked.head, None, "a dirty folder binds no head");
+    run(&task.dir, &["checkout", "-q", "--", "terms.md"]);
+    // The folder at another commit than the branch's tip.
+    run(&task.dir, &["checkout", "-q", "--detach", "HEAD~1"]);
+    let (looked, _) = seen_with_diff(&project, &task);
+    assert_eq!(looked.head, None, "a folder off the tip binds no head");
+    let branch = task.branch.clone().unwrap();
+    run(&task.dir, &["checkout", "-q", &branch]);
+    // Clean, at the tip: bound.
+    let (looked, files) = seen_with_diff(&project, &task);
+    assert!(files.is_some() && looked.head.is_some());
+}

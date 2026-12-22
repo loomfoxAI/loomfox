@@ -194,14 +194,37 @@ pub fn seen_around<T, E>(project: &Project, task: &Task, read: impl FnOnce() -> 
 }
 
 /// [`seen_around`] the diff the task page shows of `task`: only a diff actually read binds a
-/// head, so a task whose changes couldn't be shown (no base to diff against, a git error)
-/// can't land from that page. None for the diff when there was none to read.
+/// head, and only when it is exactly what would land. No head when there was no diff to read
+/// (folder gone, no base to diff against, a git error), or when the folder isn't the branch's
+/// tip as committed: uncommitted edits, or HEAD at another commit, before or after the read.
+/// None for the diff when there was none to read.
 pub fn seen_with_diff(project: &Project, task: &Task) -> (Seen, Option<Vec<git::FileDiff>>) {
-    let (seen, files) = seen_around(project, task, || {
+    // Whether the folder is committed and clean, at the commit it names (asked only where
+    // Approve lands: elsewhere no head is kept anyway).
+    let binds = lands(project, task);
+    let clean = || -> Option<String> {
+        if !binds {
+            return None;
+        }
+        git::dirty_files(&task.dir).ok().filter(|dirty| dirty.is_empty())?;
+        git::head(&task.dir)
+    };
+    let (mut seen, read) = seen_around(project, task, || {
+        if !task.started() || project.repo().is_none() {
+            return Ok(None);
+        }
+        let before = clean();
         // No base to diff against is an error here, not an empty page: landing finds one.
-        if task.started() && project.repo().is_some() { task::diff(project, task).map(Some) } else { Ok(None) }
+        let files = task::diff(project, task)?;
+        let at = before.filter(|before| clean().as_ref() == Some(before));
+        Ok::<_, String>(Some((files, at)))
     });
-    (seen, files.ok().flatten())
+    let read = read.ok().flatten();
+    let shows_what_lands = read.as_ref().and_then(|(_, at)| at.as_ref()).is_some_and(|at| seen.head.as_ref() == Some(at));
+    if !shows_what_lands {
+        seen.head = None;
+    }
+    (seen, read.map(|(files, _)| files))
 }
 
 /// Approve: the task moves to Done as it stands, as before, unless it [`lands`]. Then it lands
