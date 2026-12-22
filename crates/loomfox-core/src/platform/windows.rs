@@ -18,6 +18,10 @@ pub fn home() -> Option<OsString> {
     std::env::var_os("HOME").filter(|home| !home.is_empty()).or_else(|| std::env::var_os("USERPROFILE"))
 }
 
+pub fn app_support(home: &Path) -> PathBuf {
+    std::env::var_os("APPDATA").filter(|dir| !dir.is_empty()).map(PathBuf::from).unwrap_or_else(|| home.join("AppData").join("Roaming"))
+}
+
 pub fn state_dir() -> Option<PathBuf> {
     let local = std::env::var_os("LOCALAPPDATA")
         .filter(|dir| !dir.is_empty())
@@ -166,6 +170,25 @@ pub fn process_alive(pid: u32) -> bool {
         CloseHandle(handle);
         ok && code == STILL_ACTIVE as u32
     }
+}
+
+/// The process's creation time.
+pub fn process_born(pid: u32) -> Option<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut born, mut exit, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: a handle opened here is closed here; the four times are ours and outlive the call.
+    let ok = unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let ok = GetProcessTimes(handle, &mut born, &mut exit, &mut kernel, &mut user) != 0;
+        CloseHandle(handle);
+        ok
+    };
+    ok.then(|| (u64::from(born.dwHighDateTime) << 32 | u64::from(born.dwLowDateTime)).to_string())
 }
 
 pub fn kill_group(pid: u32) {

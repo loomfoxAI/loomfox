@@ -1045,25 +1045,24 @@ mod tests {
         let error = wait_for_child(&mut slow, &mut clock, "slow", Duration::from_millis(300)).unwrap_err();
         assert!(error.contains("longer") && slow.killed, "{error}");
 
-        // Real process smoke test with Duration::MAX (never races wall-clock timeouts under load).
+        // Real process smoke test run through `/bin/sh` (avoids ETXTBSY on Linux) with Duration::MAX.
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
             let dir = tempfile::tempdir().unwrap();
-            let ok = dir.path().join("ok");
-            std::fs::write(&ok, "#!/bin/sh\ncat\n").unwrap();
-            let bad = dir.path().join("bad");
-            std::fs::write(&bad, "#!/bin/sh\necho 'not signed in' >&2\nexit 1\n").unwrap();
-            for file in [&ok, &bad] {
-                std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755)).unwrap();
-            }
+            let script = |name: &str, body: &str| {
+                let file = dir.path().join(name);
+                std::fs::write(&file, body).unwrap();
+                vec![file.to_string_lossy().into_owned()]
+            };
+            let sh = Path::new("/bin/sh");
+            let ok = script("ok", "cat\n");
+            let bad = script("bad", "echo 'not signed in' >&2\nexit 1\n");
             let scratch = dir.path().join("scratch");
             let path = "/usr/bin:/bin";
-            assert_eq!(run(&ok, &[], "hello", path, &scratch, Duration::MAX).unwrap(), "hello");
-            let error = run(&bad, &[], "", path, &scratch, Duration::MAX).unwrap_err();
+            assert_eq!(run(sh, &ok, "hello", path, &scratch, Duration::MAX).unwrap(), "hello");
+            let error = run(sh, &bad, "", path, &scratch, Duration::MAX).unwrap_err();
             assert!(error.contains("signed in"), "{error}");
             let call = one_shot_call(&crate::agents::CLAUDE, "", "", "", "ping", None, &scratch).unwrap();
-            assert_eq!(run_call(&ok, &call, path, Duration::MAX).unwrap(), "ping");
             drop(call);
             assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0, "scratch folders are removed");
         }

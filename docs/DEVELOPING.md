@@ -274,10 +274,60 @@ Reads the `~/loomfox` folder described in `~/loomfox/README.md`:
     can't get the lock in 5 seconds (a tenth of one on the app's drawing thread) writes nothing and
     says so. The locks are a fixed set of files in Loomfox's state folder (`locks/`), made by the
     app and the host and opened only to read, so a sandboxed bot can lock them. Two records can
-    share one, so no thread takes a second (debug builds stop on it). What a decision does by itself
-    (a hire, a connector) is done with the lock held, just before the answer is saved: if it fails
-    you are told why, and the request still waits. An approval's file changed by hand in an editor isn't locked:
-    a change of Loomfox's at that moment can replace yours.
+    share one, so no thread takes a second (debug builds stop on it). Tidying at launch
+    (`merge_folder_asks`) tries once (`RecordLock::try_take`): it never waits, nor counts towards
+    a click's tenth of a second. An approval's file changed by
+    hand in an editor isn't locked: a change of Loomfox's at that moment can replace yours.
+  - An answer is carried out in steps (`approval/outcome.rs`). Under the lock it is saved with an
+    `[outcome]` of `state = "doing"`, the pid and the start time of the process carrying it out
+    (`platform::process_born`: pids are used again), and what the decision does by itself (a hire
+    joins or goes to the Trash, a connector is given) is done. The rest runs after the lock is let
+    go: a held message (`[outcome] to`/`sent` list its mailboxes and those that have it; each mail
+    has a fixed id, `mail::post_once`, so it is never put in a box twice), telling the one who asked
+    (once, also by fixed id), the task and its run. Done clears `[outcome]`.
+    - Nothing done (it was refused before anything changed, or all of it was undone): the request
+      waits again, and the try is kept in `[[tries]]` (who, when, the answer and its note, why).
+    - Partly done, or not done after something changed: the answer stands, `state = "failed"`
+      with the reason. A second answer is refused ("already decided").
+    - Read back, `doing` is worked out (`Approval::carried`): its process is alive, so it is still
+      being carried out, however old; that process is gone, so it is unknown; it can't be
+      checked (no start time, or the system won't say), so it says that. Nothing reruns by itself.
+    - Needs you lists failed, unknown and can't-check answers (`Approval::needs_you`) with Open;
+      the approval page says how far it got ("The message went to 3 of 5") and has Try again, or
+      Try again anyway when it isn't known. `loomfox approval retry N` does the same, with `--yes`
+      when it isn't known. Only you: a bot's `loomfox` is refused, and so is the phone. A retry
+      takes the record under the lock first (`outcome::take_up`), refuses if it changed since it
+      was shown, and runs only what isn't done: mail already in a box, the bot already told, the
+      run's task already made (found by its "Run {workflow}/{run}." line) aren't done again.
+    - A command request's answer is saved as being told; once its hook has the answer it is
+      cleared (`command::heard`). Cut short before that, it times out as declined (with a try
+      kept), as the bot was never told yes. Command and folder requests can't be tried again.
+      If the answer can't be written for the hook, the request waits again, and an Always
+      allow rule that answer made is taken back (one there before stays). If it can't wait
+      again either, it stays allowed with `state = "failed"`, and the hook's wait, once over,
+      settles it as declined.
+    - A Loomfox from before this reads `not_started` and not `[outcome]`: while an answer isn't
+      done, `not_started` says "Loomfox can't tell whether this was carried out. Check before you
+      do it again." (hidden by this version). If that Loomfox saves the file, `[outcome]` and
+      `[[tries]]` are dropped and only the line is left, which that app may clear later: it can then
+      show the answer as carried out. This gap is accepted.
+    - Debug builds only: `LOOMFOX_TEST_STOP_AT=answer-saved|held-sent|told|started|run-task`
+      stops the process there, for the tests that kill it partway (`outcome::stop_here`; a
+      release build has no such check, and the name isn't in its binary).
+  - A task's file is changed the same way: every setter goes through `task::update`, which
+    takes the task's lock, reads the file, applies the change to what it says now and writes it
+    back; what that sets off (the activity log, channels) comes after the lock is let go. So the
+    app, a bot's `loomfox` and the host can change one task at once and each change stays: an
+    append (`task edit --append`) adds to what is there, and a label or a dependency you add or
+    take off is added to or taken from the list as it is now, so one added meanwhile elsewhere
+    stays. Deleting a task moves its file under the same lock, so an edit that read it just before
+    can't write it back. A folder from before tasks gets one file however many change it at once.
+    A change that can't get the lock writes nothing and says "This task is being changed
+    elsewhere in Loomfox, so nothing was saved. Try again." A task file changed by hand in an
+    editor isn't locked: a change of Loomfox's at that moment can replace yours, or yours its.
+  - A channel's settings (`channel.toml`: project link, members, archived, kept) are changed the
+    same way, in `channel::edit`: under the channel's lock, on what the file says now, never on
+    the copy the caller read before. A channel whose file is gone says so and isn't made again.
   - What follows a decision is one path for the app (approval page, chat cards, Approve plan)
     and `loomfox approval approve|request-changes|decline`: `decided::follow_up` (core) writes
     it, `loomfox_host::decided::start` starts its runs. An approved plan step (a kickoff's
@@ -429,6 +479,11 @@ Reads the `~/loomfox` folder described in `~/loomfox/README.md`:
   - `status` parses `git status --porcelain=v1 -b` into ahead, behind and a changed-file count.
   - `check_branch_name` runs `git check-ref-format --branch`.
   - `add_fox_worktree`, as above. (`add_worktree`, for a named branch, is kept for scripts.)
+  - `work_tree_id` is the tree a task's folder would commit as now, for a reviewed Merge: each
+    file's bytes as `git add` stores them (line endings converted by core.autocrlf and `text`/`eol`
+    attributes, no filter programs) and its mode as `git add` gives it. Review and commit read the
+    same config: on Windows that includes Git for Windows' system config, where core.autocrlf
+    usually lives; elsewhere the system config is left out of both.
 - `task_state` says where a task stands, from facts Loomfox has (its status, its latest
   session's record, whether the session host still runs it, its own last change, what holds it
   up). Each state has one name (`TaskState::name`): Queued, Working, Monitoring, No update,
@@ -683,7 +738,12 @@ loomfox hook --session <file> --status needs_you [--detail <text>]
   (`dispatch::record_launch_bot`, not the run record in the company folder). The hook answers a
   covered call, in exactly the rule's folder, without filing it. Rules are listed in Settings ›
   Access with Remove; firing a bot drops its rules (`fire::revoke_all`) and Undo doesn't bring
-  them back (Undo drops any rule for the bot first and refuses if one is left). A request's hash
+  them back (Undo drops any rule for the bot first and refuses if one is left). Every change to
+  `command-rules.json` (an Always allow answer and its take-back, Remove, a firing) takes its lock, reads the file
+  and changes what it says now (`command_rules::edit`), so two companies' answers at once both
+  keep their rule; one that can't get the lock saves nothing and says so. It is a last lock
+  (`RecordLock::take_last`, `locks/command-rules.lock`, never one a record shares): the answer
+  adds its rule while it holds the approval's lock, and nothing is locked under it. A request's hash
   covers every input field besides the description, so a call that changed isn't the one you
   pressed for; one with any field besides `timeout` opens on its own page before it can be
   answered. The bot's page has no list of them yet.
@@ -1309,6 +1369,164 @@ The login shell's PATH is read once in the background (`$SHELL -lc`, between mar
 output such as conda's `(base)` doesn't matter). Each agent's command is looked up on it. The
 lookup runs again when Agent settings opens or changes.
 
+### MCP servers (the right panel's plug tab, Settings › Connectors › Your agents)
+
+`loomfox_agents::mcp` reads every MCP server Claude Code and Codex have: `~/.claude.json`
+(`mcpServers`, and `projects[<folder>].mcpServers` for local scope), the folder's `.mcp.json`,
+plugin `.mcp.json` files from `~/.claude/plugins/installed_plugins.json`, and Codex's
+`~/.codex/config.toml` `[mcp_servers]` (both honour `CLAUDE_CONFIG_DIR` / `CODEX_HOME`). Statuses
+and claude.ai connectors come from `claude mcp list` (`name: target - ✓ Connected`, matched by
+its words: Connected, Needs authentication, Failed, Pending approval), run off the UI thread
+with a 45 s limit, its process group killed when over. The app reads it when the tab opens,
+when the selection moves, on Check again, and after each change; never per frame. Codex servers
+aren't health-checked (no status command); they show their source.
+- `claude mcp list` health-checks servers by starting them, so it runs in the session's folder
+  only when Claude Code trusts that folder (`hasTrustDialogAccepted`, read with
+  `folder_trust::claude_trusted`). Otherwise it runs from the home folder, the folder's own
+  servers (project and local) show Not checked, and a card names the folder with Check servers
+  in <folder>, which runs it there once (nothing is written).
+- Its lines are read only from Claude Code `mcp::MIN_CLAUDE` (2.1) on (`claude --version`); an
+  older or unreadable version leaves every server Not checked. A name printed twice saying
+  different things, or a line with a control character, is Not checked too.
+
+The tab (`organisms/mcp_panel.rs`) lists the active tab's agent's servers (Claude Code, or Codex
+for a Codex tab; Claude Code in the folder when no agent tab is in front): problems first (Needs
+sign-in, Stopped at start), a server added from Loomfox in the last 30 minutes on top until it
+connects, then by name. Find a server filters as you type; All / Need you / Yours / Accounts
+(claude.ai) / Plugins filter (a source chip shows only when it has servers). Clicking a row opens
+its details (address, where it is used, Edit, Add to Codex / Claude Code, Sign out, Remove, or
+who keeps it); a stopped one opens why it stopped. Hovering a row without a button of its own
+shows ⋯ (the details), and Turn off on a plugin's server (`claude plugin disable
+<name>@<marketplace>`, which turns off the whole plugin). The server keeps the full id it was
+read with (`Scope::Plugin("name@marketplace")`); one only `claude mcp list` named has a bare
+name, and Turn off then picks the one turned-on plugin of that name, or asks Which one? with
+each id when there are more. A plugin turned off (`enabledPlugins` false in Claude Code's
+`settings.json`, read only) brings no servers, so its rows go.
+
+A row's name is the config key as written ("forge-db", "elevenlabs"), except a service known by
+its URL's host or its command's package (`mcp::known_service`: api.elevenlabs.io is
+"ElevenLabs"), and only when the key names it. The logo is the connectors list's, found by the
+same address or package only (`Server::catalog_id`), else a letter tile: a server called
+`github` somewhere else isn't GitHub.
+
+Changes go only through the agents' own commands, run with the agent PATH, never a shell.
+Add server opens a menu (`organisms/mcp_add_menu.rs`): Paste a URL or command (the form below),
+Use a connected account and Import from another app.
+- **Use a connected account**: the claude.ai servers `claude mcp list` shows, as rows with Sign
+  in, and Open claude.ai connectors (claude.ai/settings/connectors) to add more. Codex has none.
+- **Import from another app**: `mcp::find_imports` reads, and only reads, Codex's config (Claude
+  Code's for a Codex session), Cursor's `~/.cursor/mcp.json`, Claude Desktop's
+  `claude_desktop_config.json` and VS Code's `Code/User/mcp.json` (`servers`) under
+  `platform::app_support` (`~/Library/Application Support`, `%APPDATA%`, `~/.config`). It
+  leaves out what the agent has (by name or address), repeats, VS Code entries that ask for an
+  `${input:…}`, and for Codex remote servers with headers. Ticked ones are added for all
+  projects: `claude mcp add-json --scope user <name> -` with the JSON on stdin (so env and
+  headers aren't on the command line), or `codex mcp add` without their values (the result
+  names the keys to set in Codex).
+- **Add server**: a URL, a command, or a whole pasted `claude mcp add …` line
+  (`mcp::parse_add`, quote-aware; `-t`, `-s`, `-e`, `-H` read). Name comes from the URL's host.
+  Use it in: All projects (`--scope user`) or Only <project> (`--scope local`, run in the
+  session's folder; Claude Code keys local scope by folder, so each worktree has its own).
+  Add writes into every installed agent (`mcp::add_plan`): Claude Code always, Codex when
+  `codex` is on the agent PATH (`codex mcp add <name> (--url <url> | -- <command>)`), Gemini CLI
+  when `gemini` is (`gemini mcp add --scope user --transport … <name> <url or command>`). Only
+  Claude Code keeps a server for one project, so Only <project> leaves the others out, saying
+  so. A line per agent says how it went; one failing leaves the others added.
+  Every Claude Code add, move, copy and edit is `claude mcp add-json --scope … <name> -` with
+  the JSON on stdin. Codex and Gemini take env and headers only as arguments, which any process
+  can read in `ps`, so they get the server without those values and the line names the keys to
+  set there. Every command is a `mcp::Step`; the `no_action_puts_a_secret_value_on_a_command_line`
+  test runs each action against recording stubs.
+  Edit removes and adds again in each agent that has it (`mcp::edit_plan`). The form shows the
+  address only; an edit keeps the old headers only for the same origin (scheme, host and port,
+  never https to http) and the old env only when the command and every argument are exactly the
+  same (`mcp::may_keep`: another docker image or an injected `--package` would hand the
+  secrets to other code). Kept from before lists their names, never the values, each with × to
+  leave it out; what isn't kept is named (`mcp::dropped_keys`), to type again.
+- **Sign in**: `claude mcp login <name>` in a pty of its own (Claude Code opens the browser).
+  The row spins; Open it again reopens the first https URL it printed; Cancel hangs it up.
+  It succeeded when it exits 0 or prints "Authenticated with". Loomfox never sees the password.
+- **See why** (Stopped at start): opening it starts nothing. It shows the exact command (and the
+  names of its env) and Run it; then Loomfox starts the command itself for 4 s with its env and
+  shows what it printed and its exit code (a remote server: that it couldn't connect). A missing
+  `$VAR` is named. Try again, Edit, Remove. `mcp::why_gate` decides what may be started:
+  only servers read from your own settings files (`~/.claude.json`, Codex's `config.toml`), and
+  a project's (`.mcp.json`, in the session's folder or any folder above it) only when that folder
+  is trusted and your own settings approve it (`mcp::project_approved`: `enabledMcpjsonServers` /
+  `enableAllProjectMcpServers`, not `disabledMcpjsonServers`, in `~/.claude.json` for that folder
+  or `~/.claude/settings.json`; never the repository's own `.claude/` files). A server only
+  `claude mcp list` named (`Scope::Listed`), a plugin's or claude.ai's is never started. It runs
+  in its own folder (a local or project server's, which Claude Code must trust; home for every
+  project's), never the session's, and the question names that folder. What was asked and seen
+  is kept by `mcp::server_key` (folder, scope, name and transport) and dropped on reload for any
+  server that changed; Run it passes what you were shown, and `mcp::why_checked` refuses and asks
+  again unless the gate still gives exactly that.
+- **Restart to use X**: `mcp::Seen` (state dir `mcp.json`) keeps when each server was first seen,
+  added or signed in from Loomfox, and when a session was restarted. A server whose time is
+  after the session's start (its first record, or its restart) shows the notice; Later hides it
+  for that session. Restart and continue (`loomfox_host::recover::stop_for_restart`, then
+  `start_restarted` on the UI thread) marks the session host_lost, stops its agent and starts it
+  again in the same tab with its resume flag, as an interrupted session is recovered. A session
+  with no conversation to resume isn't restarted. While the agent is Working it asks first:
+  Restart when it's done (waits for it to stop working), Restart now, Cancel.
+
+The tab's title ("MCP servers ⌄") switches to **Plugins** (`organisms/mcp_plugins.rs`;
+Install a plugin in Add server's menu opens it too). `loomfox_agents::plugins` reads Claude
+Code's `~/.claude/plugins/known_marketplaces.json`, each marketplace's
+`.claude-plugin/marketplace.json` and `installed_plugins.json` (under `$CLAUDE_CONFIG_DIR` when
+set). A card counts what the plugin holds from its folder when it is on disk (the install, or a
+`./…` source inside the marketplace): `.mcp.json` servers, `skills/*/SKILL.md`,
+`commands/*.md`, `agents/*.md` (subagents) and `hooks/hooks.json` events, with its
+`.claude-plugin/plugin.json` and catalog entry merged in. Hooks fail closed: `hooks` may be an
+object of events, a file of the plugin's folder, or a list of either; any other shape, a file
+that can't be read, or a `hooks/hooks.json` or `plugin.json` that is there but isn't JSON counts
+as Can run hooks. `commands`, `agents` and `skills` given as a path, a list or an object by name
+all count; any other shape (or an unreadable `plugin.json`) sets `Parts::unrecognised`, and the
+plugin is not All agents.
+A plugin not on disk shows Contents unknown until installed (`Parts::known` false): its entry's
+claims aren't shown, and it is never All agents. A `./…` source is used only when it is plain
+names and, links followed, still inside the marketplace's folder (`plugins::inside`); anything
+else (absolute, `..`, `\\`, a drive) leaves the contents unknown. Plugin and marketplace names
+must match `^[A-Za-z0-9][A-Za-z0-9._-]*$`, others are skipped, so none reads as a flag
+(`claude plugin`'s `--help` documents no `--`), and Add marketplace refuses a source starting
+with `-`. A plugin's `source` is parsed once into `plugins::Source` by its kind: a string is a
+folder of its marketplace; `github` gives repo (and ref), `url` a URL, `git-subdir` a URL
+and path, `npm` a package (and registry), `directory`/`file` a path. Any other kind, or an
+object missing what its kind needs, is Unknown source, never replaced with the marketplace's
+source. Each card shows its marketplace and where that comes from; brand logos and proper
+names only for `claude-plugins-official` from `anthropics/claude-plugins-official`
+(`plugins::OFFICIAL`), any other plugin a letter tile and its name as written. All agents: its
+files hold only MCP servers and skills; else Claude Code only. Such a plugin, once installed,
+offers Add its servers to Codex: it first lists each server, named `<plugin>-<name>`, with its
+command or address, and adds them (copied as Add copies them, secret values left out and named)
+only when confirmed. If Codex's config already has one of those names it adds nothing and says
+which (`mcp::plugin_codex_servers`), and it checks again when it runs, so nothing of yours is
+overwritten. Chips: All, Claude Code, Codex and Gemini (the last two: All agents plugins; they
+only filter), and the selected company's name: the marketplaces added from Plugins while that
+company was selected, kept in its folder's `plugins.toml`. Install asks first, naming the full
+`name@marketplace`, where the plugin itself comes from and, on its own line, its marketplace and
+that marketplace's source, and Can run hooks or Contents unknown; then runs
+`claude plugin install <name>@<marketplace>`; Add marketplace runs
+`claude plugin marketplace add <source>`. A plugin turned off shows Off and Turn on
+(`claude plugin enable <name>@<marketplace>`). Install runs with no terminal: a plugin that
+installs by running a command its marketplace declares makes Claude Code ask first, which it
+can't without a terminal, so it fails and its error shows (Loomfox never passes `-y`).
+Probes: `plugins-turn-on-<n>`, `mcp-title`, `mcp-switch-servers|plugins`,
+`mcp-menu-plugin`, `plugins-install-<n>`, `plugins-confirm-<n>`, `plugins-confirm-go`,
+`plugins-confirm-cancel`, `plugins-confirm-source`, `plugins-confirm-market`,
+`plugins-origin-<n>`, `plugins-to-codex-<n>`, `plugins-codex-confirm-<n>`,
+`plugins-codex-server-<n>`, `plugins-codex-taken`, `plugins-codex-go`, `plugins-codex-cancel`,
+`plugins-filter-…`
+(`plugins-filter-company`), `plugins-add-market`, `plugins-market-input`, `plugins-market-go`,
+`plugins-search`.
+
+Settings › Connectors has Bots (the company's connectors, unchanged) and Your agents: the same
+servers for the whole Mac in a table (Server, Set up in, Use in, Status), filters and search, Add
+server. Manage opens a row: Use it in (remove and add in the other scope), Add to Codex / Claude
+Code, Give to bots (what Bots' Add MCP server does), the open sessions that started before it with
+Restart and continue, and Sign out (`claude mcp logout`) / Remove. claude.ai and plugin servers
+can't be signed out or removed from here; the row says who keeps them.
+
 ### Agent settings and `agents.toml`
 
 The dialog lists every agent with its mark, command, "Found at /path" or "Not installed", and an
@@ -1518,6 +1736,8 @@ The screenshot run also understands these variables:
 - `LOOMFOX_SCREENSHOT_NEEDS=<fox or branch text>` runs the real `loomfox hook --status needs_you` against
   that row's first tab.
 - `LOOMFOX_SCREENSHOT_SELECT=<fox or branch text>` selects a row.
+- `LOOMFOX_SCREENSHOT_MERGE=<fox or branch text>` opens that task row's Merge… form, as its menu
+  does: its commits, files and every line of the merge it binds.
 - `LOOMFOX_SCREENSHOT_ADD_FOX=<fox>` adds that fox to the selected project.
 - `LOOMFOX_SCREENSHOT_NEW_FOX=1` opens New fox, and `LOOMFOX_SCREENSHOT_REPORTS=1` also opens its
   Reports to menu. Any other value creates a fox of that name through the dialog, with role
@@ -1542,6 +1762,14 @@ The screenshot run also understands these variables:
   `LOOMFOX_SCREENSHOT_SUBMENU=<agent id>` also opens that agent's submenu.
 - `LOOMFOX_SCREENSHOT_AGENTS=1` opens Agent settings.
 - `LOOMFOX_SCREENSHOT_SETUP=project:<n>` opens Settings › the company's nth project (0 first).
+- `LOOMFOX_SCREENSHOT_SETUP=connectors` opens Settings › Connectors; `connectors:agents` its
+  Your agents tab. `LOOMFOX_SCREENSHOT_RIGHT_TAB=4` opens the MCP servers tab. Their controls are
+  named `mcp-…` (panel: `mcp-add`, `mcp-menu-paste|accounts|import`, `mcp-import-<n>`,
+  `mcp-import-go`, `mcp-pane-back`, `mcp-search`, `mcp-filter-…`, `mcp-row-<row>`,
+  `mcp-more-<row>`, `mcp-turn-off-<row>`, `mcp-details-…`, `mcp-kept-env-<n>`,
+  `mcp-signin-<row>`, `mcp-why-<row>`, `mcp-restart`, `mcp-restart-now`, `mcp-later`…) and `conn-agents-…` (Settings). Point
+  `LOOMFOX_AGENT_PATH` at stub `claude` / `codex` scripts that answer `mcp list`, `mcp add`
+  and `mcp login`, with a scratch `HOME` holding the `.claude.json` to read.
 - `LOOMFOX_SCREENSHOT_SKILLS=<fox id>` opens that fox's Skills & memories sheet (`ss-…` names).
 - `LOOMFOX_SCREENSHOT_OPEN=<path>` opens a file as Files does.
 - `LOOMFOX_SCREENSHOT_PAGE=<page>` opens a Companies page: `inbox` (Needs you; `inbox:<row>` selects the nth row, 0 first, `inbox:history` opens History, and `LOOMFOX_SCREENSHOT_COMPOSE` types into the selected question's answer box), `approval:<n>` (approval n’s page), `workers`, `org`, `workflows`,
@@ -1676,6 +1904,32 @@ notice (`dx self-update` would break the match).
   version with the dark palette edited.
 
 ## Stubbed and known gaps
+
+- **See why and Plugins prompts**: the See why folder line and its refusals (`Scope::Listed`,
+  untrusted folder, changed since asked), Install's two source lines and Add its servers to
+  Codex's list and refusal are covered by tests only, not yet clicked in the app. A parent
+  folder's `.mcp.json` is approved by that folder's entry in `~/.claude.json`; if Claude Code
+  keys it by the session's folder instead, such a server shows as not approved (it fails closed).
+- **MCP servers**: checked only against stub `claude` / `codex` scripts; the `claude mcp list`,
+  `add` and `login` formats are from `--help` and Claude Code 2.1, not a real run. Codex servers
+  have no status. Stopped at start shows the error from Loomfox starting the command itself, not
+  the agent's own log. A server Loomfox didn't see before a session started (added in another
+  terminal while Loomfox was closed) counts as seen when the tab first reads it, so no restart
+  notice for it. Proper names for servers come from a short list of hosts and packages
+  (`mcp::KNOWN`); any other server shows its key as written. Gemini CLI's `mcp add` format is
+  from its `--help` only, and Loomfox doesn't read Gemini's servers back, so they aren't listed
+  or edited.
+  Import's file locations for Cursor, Claude Desktop and VS Code are their documented ones,
+  checked against fixtures only. Use a connected account shows claude.ai's servers only:
+  ChatGPT and Gemini connectors have no command that lists them, and claude.ai connectors not
+  yet added to the account aren't listed anywhere Loomfox can read. Hover actions have no
+  general Turn off: Claude Code has no command to turn one server off (only `/mcp` in a session),
+  so Turn off is on plugin servers only. Plugins install in Claude Code only: Codex and Gemini
+  have no plugin command, so nothing is written for them, and the Codex and Gemini chips only
+  filter. The marketplace and install formats are from `claude plugin --help` and fixtures,
+  not a real install. A plugin that installs by running a marketplace-declared command, or
+  needs `--config` values, can't be installed from Loomfox yet: Claude Code refuses without a
+  terminal and the card shows its error; install it with `claude plugin install` in a terminal.
 
 - **Land on main when approved:** only the task page's Approve lands, and it lands only the
   commit the page read; a page left open while the bot commits more refuses until it is read
@@ -2424,7 +2678,9 @@ loomfox browser click N | fill N --text T | send N | pay N | download N
   (`origin/HEAD`), the one checked out in the repository, a base of this or any other task, or a
   branch another task names. Anything git can't answer (detached HEAD is told apart from an
   error, `git::head_branch`) leaves it alone, and the sheet says "Kept branch X: it isn't only
-  this task's". Other tasks drop it from `deps`, `blocked`, `parent` and their `subtasks` order;
+  this task's". Other tasks drop it from `deps`, `blocked`, `parent` and their `subtasks` order,
+  each asked under its lock on what its file says then, so one that came to name it while the
+  delete ran drops it too;
   each linked session gets a `{"event":"relinked","task":null}` line (the session itself is
   untouched; the host's wake and turn clocks don't count it as activity, recovery honours it);
   its approvals lose their task. The Undo toast shows for 10 s and restores from the snapshot

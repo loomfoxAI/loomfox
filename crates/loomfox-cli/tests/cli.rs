@@ -238,6 +238,7 @@ fn agent_context_is_json_covering_every_command() {
         "approval approve",
         "approval request-changes",
         "approval decline",
+        "approval retry",
         "approval snooze",
         "approval answer",
         "usage",
@@ -318,7 +319,7 @@ fn agent_context_is_json_covering_every_command() {
     ] {
         assert!(commands.contains(&format!("loomfox {expected}").as_str()), "agent-context lacks {expected}");
     }
-    assert_eq!(commands.len(), 111, "a command was added: list it above too");
+    assert_eq!(commands.len(), 112, "a command was added: list it above too");
     let merge = context["commands"].as_array().unwrap().iter().find(|c| c["command"] == "loomfox task merge").unwrap();
     assert!(merge["args"].as_array().unwrap().iter().any(|arg| arg["long"] == "--commit-all"));
     assert!(context["global_options"].as_array().unwrap().iter().any(|arg| arg["long"] == "--json"));
@@ -964,7 +965,7 @@ esac"#,
         std::fs::read_to_string(&log).unwrap().lines().filter(|line| line.contains(" push ")).map(str::to_string).collect();
     assert_eq!(pushes.len(), 1, "{pushes:?}");
     assert!(
-        pushes[0].ends_with(" push -u --end-of-options origin refs/heads/task/1-add-terms-page:refs/heads/task/1-add-terms-page"),
+        pushes[0].ends_with(" push -u --receive-pack=git-receive-pack --end-of-options origin refs/heads/task/1-add-terms-page:refs/heads/task/1-add-terms-page"),
         "{pushes:?}"
     );
     assert_eq!((opened["pr"].as_u64(), opened["pull_request"]["state"].as_str()), (Some(7), Some("open")));
@@ -1292,6 +1293,46 @@ fn answers_from_two_commands_at_once_leave_the_first() {
     assert_eq!(approval::get(&company, &item.n.to_string()).unwrap().status, Status::Pending);
 }
 
+/// Many `loomfox` commands change one task at once, and this process too: every change stays.
+/// One that can't get in says so and changes nothing.
+#[test]
+fn changes_to_one_task_from_many_commands_at_once_all_stay() {
+    use loomfox_core::task;
+    let env = Env::new();
+    env.booking();
+    let state = env.home.join("state");
+    loomfox_core::git::use_trust_file_on_this_thread(state.join("trusted-repos.toml"));
+    let id = env.json(&["task", "create", "--project", "booking", "--title", "Lower-thirds"])["id"].as_str().unwrap().to_string();
+    let start = |line: String| {
+        let mut command = env.cmd(&["task", "edit", &id, "--project", "booking", "--append", &line]);
+        command.env("LOOMFOX_STATE_DIR", &state);
+        std::thread::spawn(move || command.output().unwrap())
+    };
+    let runs: Vec<_> = (0..8).map(|n| start(format!("line {n}"))).collect();
+    let project = loomfox_core::Project::open(env.company().join("projects/booking"));
+    for label in ["a", "b", "c"] {
+        let now = task::get(&project, &[], &id).unwrap();
+        let labels: Vec<String> = now.labels.iter().cloned().chain([label.to_string()]).collect();
+        task::set_labels(&project, &now, &labels).unwrap();
+    }
+    for run in runs {
+        let out = run.join().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+    let now = task::get(&project, &[], &id).unwrap();
+    for n in 0..8 {
+        assert!(now.body.contains(&format!("line {n}")), "{}", now.body);
+    }
+    assert_eq!(now.labels, ["a", "b", "c"]);
+    assert_eq!(task::edits(&project, &now).len(), 8);
+    let held = loomfox_core::record_lock::RecordLock::take(now.file.as_ref().unwrap(), "This task").unwrap();
+    let out = start("late".into()).join().unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && said.contains("This task is being changed elsewhere in Loomfox, so nothing was saved. Try again."), "{said}");
+    drop(held);
+    assert!(!task::get(&project, &[], &id).unwrap().body.contains("late"));
+}
+
 /// A bot's session, started through the host, uses the same locks as this process: while this
 /// holds one, the bot's own `loomfox` can't edit, with the default state folder and with
 /// `LOOMFOX_STATE_DIR`.
@@ -1423,6 +1464,60 @@ fn a_bot_answers_what_you_asked_on_an_approval() {
     assert_eq!(shown["questions"][0]["text"], "Local or remote?");
     assert_eq!(shown["questions"][0]["answer"], "Remote: checked on GitHub before review.");
     assert!(shown["questions"][0]["answered_at"].is_string());
+}
+
+/// The mail in the company that names `text`, wherever it waits or went.
+fn mails_naming(company: &Path, text: &str) -> usize {
+    fn walk(dir: &Path, text: &str) -> usize {
+        std::fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| {
+            let path = entry.path();
+            if path.is_dir() { walk(&path, text) } else { usize::from(std::fs::read_to_string(&path).is_ok_and(|body| body.contains(text))) }
+        }).sum()
+    }
+    walk(&company.join("mail"), text)
+}
+
+/// Loomfox stops partway through your answer: the approval says what is known, only you can
+/// try it again, and trying again does nothing twice.
+#[test]
+fn an_answer_cut_short_is_tried_again_only_by_you_and_only_once() {
+    let env = Env::new();
+    let agent = session_file(&env, "claude", "ren");
+    let as_agent = |args: &[&str]| {
+        let mut command = env.cmd(args);
+        command.env("LOOMFOX_SESSION", &agent).env("LOOMFOX_FOX", "ren");
+        command.output().unwrap()
+    };
+    let note = "Swap the music clip in the second half.";
+    for (n, stop) in [(1, "answer-saved"), (2, "told")] {
+        let out = as_agent(&["approval", "request", "--kind", "publish", "--title", &format!("Publish Episode {n}")]);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let n = n.to_string();
+        let out = env.cmd(&["approval", "request-changes", &n, "--note", note]).env("LOOMFOX_TEST_STOP_AT", stop).output().unwrap();
+        assert!(!out.status.success(), "{stop}: it stopped");
+        let shown = env.json(&["approval", "show", &n]);
+        assert_eq!((shown["status"].as_str(), shown["outcome"]["state"].as_str()), (Some("changes_requested"), Some("unknown")), "{stop}: {shown}");
+        assert_eq!(shown["outcome"]["can_retry"], true);
+        // Another answer is refused: yours stands.
+        assert!(env.fails(&["approval", "approve", &n], 1).contains("already decided"));
+        // A bot can't try it again.
+        let refused = as_agent(&["approval", "retry", &n, "--yes"]);
+        assert_eq!(refused.status.code(), Some(3), "{stop}");
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("Only you can try an approval again."));
+        // You are told how far it got first.
+        let warned = env.fails(&["approval", "retry", &n], 1);
+        assert!(warned.contains("can't tell how far it got") && warned.contains("--yes"), "{stop}: {warned}");
+        assert_eq!(env.json(&["approval", "show", &n])["outcome"]["state"], "unknown", "a warning changes nothing");
+        let shown = env.ok(&["approval", "show", &n]);
+        assert!(shown.contains("can't tell how far it got") && shown.contains(&format!("To try again: loomfox approval retry {n} --yes")), "{shown}");
+        let out = env.ok(&["approval", "retry", &n, "--yes"]);
+        assert!(out.contains("Ren was told."), "{stop}: {out}");
+        let done = env.json(&["approval", "show", &n]);
+        assert_eq!((done["outcome"].is_null(), done["told"].as_str()), (true, Some("ren")), "{stop}: {done}");
+        assert!(env.fails(&["approval", "retry", &n, "--yes"], 1).contains("nothing to try again"), "{stop}");
+    }
+    // Told once each, though the second stopped after the mail went.
+    assert_eq!(mails_naming(&env.company(), note), 2);
 }
 
 #[test]
@@ -2776,8 +2871,10 @@ fn start_one(env: &Env, claude: &str) -> (u64, PathBuf) {
 
 /// A bot that moves its task the moment it starts keeps that status: `task start` writes nothing
 /// to the task once the agent runs, since a write that had read the task before the bot's would
-/// undo it. A relay stands in for the session host here, and holds back its answer to the launch
-/// until the bot has moved the task: the file must still be the one the bot wrote.
+/// undo it. A relay stands in for the session host here: as it passes on the host's answer to the
+/// launch, it moves the task as the bot would, and the file must still be the one it wrote. The
+/// move is made here, not by the stub agent through a second `loomfox`, so it is done well inside
+/// the time `task start` waits for that answer, however busy the machine.
 #[cfg(unix)]
 #[test]
 fn a_status_set_as_the_agent_starts_is_kept() {
@@ -2785,9 +2882,7 @@ fn a_status_set_as_the_agent_starts_is_kept() {
     use std::os::unix::net::{UnixListener, UnixStream};
     let env = Env::new();
     env.booking();
-    let cli = assert_cmd::cargo::cargo_bin("loomfox");
-    env.stub("claude", &format!("\"{}\" task move \"$LOOMFOX_TASK\" --status review\ntouch \"$0.moved\"\nsleep 1", cli.display()));
-    let moved = env.stubs.join("claude.moved");
+    env.stub("claude", "sleep 1");
     let task = env.json(&["task", "create", "--project", "booking", "--title", "Calendar API", "--fox", "ren"]);
     let id = task["id"].as_str().unwrap().to_string();
     let project = loomfox_core::Project::open(env.company().join("projects/booking"));
@@ -2806,6 +2901,8 @@ fn a_status_set_as_the_agent_starts_is_kept() {
     let launching = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (written, bots) = std::sync::mpsc::channel();
     let moved_file = file.clone();
+    let locks = env.home.join("state/trusted-repos.toml");
+    let (relay_project, relay_id) = (project.clone(), id.clone());
     std::thread::spawn(move || {
         for client in relay.incoming() {
             let (mut client, mut host) = (client.unwrap(), UnixStream::connect(&real).unwrap());
@@ -2823,12 +2920,18 @@ fn a_status_set_as_the_agent_starts_is_kept() {
                 }
                 let _ = asked.shutdown(std::net::Shutdown::Both);
             });
-            let (moved, file, written) = (moved.clone(), moved_file.clone(), written.clone());
+            let (file, written, project, id, locks) = (moved_file.clone(), written.clone(), relay_project.clone(), relay_id.clone(), locks.clone());
             std::thread::spawn(move || {
+                // Its locks in the test's own folder, never the machine's.
+                loomfox_core::git::use_trust_file_on_this_thread(locks);
+                let mut moved = false;
                 let mut bytes = [0; 64 << 10];
                 while let Ok(n @ 1..) = host.read(&mut bytes) {
-                    if seen.load(std::sync::atomic::Ordering::SeqCst) {
-                        wait_until("the bot to move its task", || moved.exists());
+                    if seen.load(std::sync::atomic::Ordering::SeqCst) && !moved {
+                        // The bot, just started, moves its task.
+                        let task = loomfox_core::task::get(&project, &["ren".into()], &id).unwrap();
+                        loomfox_core::task::set_status(&project, &task, loomfox_core::task::TaskStatus::Review).unwrap();
+                        moved = true;
                         let _ = written.send(inode(&file));
                     }
                     if client.write_all(&bytes[..n]).is_err() {

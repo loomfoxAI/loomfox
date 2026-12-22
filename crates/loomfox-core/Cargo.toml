@@ -23,6 +23,8 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 getrandom = "0.3"
 sha1 = "0.10"
 sha2 = "0.10"
+# Review diffs of checked object bytes, made here with no git (land::seen_with_diff).
+similar = "3"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

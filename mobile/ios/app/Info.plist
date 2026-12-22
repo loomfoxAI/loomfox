@@ -18,6 +18,10 @@
 	<string>0.1.0</string>
 	<key>CFBundleVersion</key>
 	<string>1</string>
+	<key>NSCameraUsageDescription</key>
+	<string>Loomfox uses the camera to scan the pairing code your computer shows.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Loomfox talks straight to your computer over your Wi-Fi.</string>
 	<key>MinimumOSVersion</key>
 	<string>15.0</string>
 	<key>UIApplicationSceneManifest</key>

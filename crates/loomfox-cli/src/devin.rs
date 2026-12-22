@@ -329,7 +329,10 @@ fn attach_pr(global: &Global, url: &str) -> Option<String> {
     }
     let foxes: Vec<String> = here.company.foxes().into_iter().map(|fox| fox.id).collect();
     let task = loomfox_core::task::get(&project, &foxes, &key).ok().filter(|task| task.pr.is_none())?;
-    loomfox_core::task::set_pr_on_github(&project, &task, number).ok()?;
+    if let Err(error) = loomfox_core::task::set_pr_on_github(&project, &task, number) {
+        eprintln!("loomfox: {key} doesn't name pull request #{number} yet: {error}");
+        return None;
+    }
     Some(key)
 }
 

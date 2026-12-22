@@ -6,7 +6,9 @@
 //! - Review changes ([`Mode::Full`]), shown in the centre in place of the tabs: the bar with
 //!   Unified / Split and how many files are viewed, the bot's summary and checks, each file with
 //!   a Viewed box (only the current one open), comments on lines, and Request changes / Commit /
-//!   Merge into main at the bottom.
+//!   Merge into main at the bottom;
+//! - the Merge form's ([`Mode::Merge`]): every file of the merge it binds, read only, each one
+//!   folding up from its header, in a column the form scrolls.
 //!
 //! Lines, hunks and changes come from [`loomfox_core::review`]; viewed files and comments are
 //! kept in the worktree's git folder by the same module.
@@ -33,6 +35,7 @@ use crate::ui::input::TextInput;
 pub enum Mode {
     Tab,
     Full,
+    Merge,
 }
 
 /// What the view asks of the shell.
@@ -97,6 +100,15 @@ pub struct Summary {
 /// A file this long or longer folds in the tab until it is expanded or current.
 const FOLD_LINES: usize = 40;
 
+/// In the Merge form, files open until this many lines are shown; the rest start folded, each
+/// still saying how many changes and lines it holds (never left out).
+const MERGE_OPEN_LINES: usize = 3_000;
+
+/// How many lines a file's hunks show.
+pub fn line_count(file: &ReviewFile) -> usize {
+    file.hunks.iter().map(|hunk| hunk.lines.len()).sum()
+}
+
 pub struct DiffView {
     mode: Mode,
     /// The worktree, where notes are kept; none for a diff with nowhere to keep them.
@@ -112,6 +124,8 @@ pub struct DiffView {
     change: usize,
     split: bool,
     expanded: HashSet<usize>,
+    /// The Merge form's files folded up to their header.
+    collapsed: HashSet<usize>,
     /// The line a comment is being written on: file, line, old side.
     draft: Option<(String, u32, bool)>,
     draft_input: gpui::Entity<TextInput>,
@@ -150,6 +164,35 @@ impl DiffView {
         view
     }
 
+    /// The Merge form's view of exactly `files`, as read: nothing kept, no comments, nothing to
+    /// act on. Files past [`MERGE_OPEN_LINES`] start folded.
+    pub fn for_merge(base: String, files: Vec<ReviewFile>, mono: SharedString, cx: &mut Context<Self>) -> Self {
+        let mut view = Self::empty(Mode::Merge, mono, cx);
+        let mut open = 0;
+        for (ix, file) in files.iter().enumerate() {
+            open += line_count(file);
+            if open > MERGE_OPEN_LINES && ix > 0 {
+                view.collapsed.insert(ix);
+            }
+        }
+        view.base = base;
+        view.files = files;
+        view.read = true;
+        view
+    }
+
+    /// Whether the Merge form's file `ix` is folded up to its header.
+    pub fn is_collapsed(&self, ix: usize) -> bool {
+        self.collapsed.contains(&ix)
+    }
+
+    pub fn toggle_collapsed(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if !self.collapsed.remove(&ix) {
+            self.collapsed.insert(ix);
+        }
+        cx.notify();
+    }
+
     fn empty(mode: Mode, mono: SharedString, cx: &mut Context<Self>) -> Self {
         Self {
             mode,
@@ -163,6 +206,7 @@ impl DiffView {
             change: 0,
             split: false,
             expanded: HashSet::new(),
+            collapsed: HashSet::new(),
             draft: None,
             draft_input: cx.new(|cx| TextInput::new(cx).multi_line(2).placeholder("Leave a comment")),
             summary: None,
@@ -176,7 +220,7 @@ impl DiffView {
     /// "Form.tsx · diff": the current file's.
     pub fn title(&self) -> String {
         match self.files.get(self.file) {
-            Some(file) => format!("{} · diff", file_name(&file.path)),
+            Some(file) => format!("{} · diff", loomfox_core::visible::escaped(file_name(&file.path))),
             None => "Changes".into(),
         }
     }
@@ -347,6 +391,19 @@ impl DiffView {
     }
 }
 
+/// A file's mode change in its header's words: what Merge would make executable or a link
+/// is said, never only in the diff text. A link's target is shown escaped.
+pub(in crate::shell) fn mode_label(mode: &review::ModeChange) -> String {
+    match mode {
+        review::ModeChange::NewExecutable => t!("diff.mode_new_executable").into_owned(),
+        review::ModeChange::NowExecutable => t!("diff.mode_now_executable").into_owned(),
+        review::ModeChange::NoLongerExecutable => t!("diff.mode_no_longer_executable").into_owned(),
+        review::ModeChange::SymlinkTo(target) => t!("diff.mode_symlink", target = loomfox_core::visible::escaped(target)).into_owned(),
+        review::ModeChange::NoLongerSymlink => t!("diff.mode_no_longer_symlink").into_owned(),
+        review::ModeChange::SymlinkToExecutable => t!("diff.mode_symlink_to_executable").into_owned(),
+    }
+}
+
 fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
@@ -425,7 +482,7 @@ impl DiffView {
             Mode::Tab => div()
                 .px_1()
                 .child(div().flex().gap_1().child(div().font_weight(FontWeight::SEMIBOLD).text_color(brand::done()).child(format!("{}", self.file + 1))).child(format!("of {total}"))),
-            Mode::Full => div().px_1().text_color(theme.foreground).child(format!("File {}/{total}", self.file + 1)),
+            Mode::Full | Mode::Merge => div().px_1().text_color(theme.foreground).child(format!("File {}/{total}", self.file + 1)),
         };
         div()
             .flex()
@@ -448,7 +505,7 @@ impl DiffView {
                 .gap_1()
                 .child(div().font_weight(FontWeight::SEMIBOLD).text_color(brand::done()).child(format!("{at}")))
                 .child(format!("of {total}")),
-            Mode::Full => div().px_1().child(format!("Change {at}/{total}")),
+            Mode::Full | Mode::Merge => div().px_1().child(format!("Change {at}/{total}")),
         };
         div()
             .flex()
@@ -480,7 +537,7 @@ impl DiffView {
                 .text_size(px(12.0))
                 .text_color(if on { theme.foreground } else { theme.muted_foreground })
                 .cursor_pointer()
-                .child(file_name(&file.path).to_string())
+                .child(loomfox_core::visible::escaped(file_name(&file.path)))
                 .child(plus_minus(file.added, file.removed, 12.0))
                 .on_click(cx.listener(move |this, _, _, cx| this.go_file(ix, cx)))
         }).collect::<Vec<_>>();
@@ -600,7 +657,12 @@ impl DiffView {
     fn file_header(&self, ix: usize, file: &ReviewFile, theme: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
         let viewed = self.notes.is_viewed(file);
         let full = self.mode == Mode::Full;
-        let viewed_control = if full {
+        let merge = self.mode == Mode::Merge;
+        let viewed_control = if merge {
+            // Folds the file up to this header, or opens it again.
+            let glyph = if self.is_collapsed(ix) { CHEVRON_RIGHT } else { CHEVRON_DOWN };
+            div().flex().items_center().child(icon(glyph).size(px(14.0)).text_color(theme.muted_foreground)).into_any_element()
+        } else if full {
             div()
                 .child(
                     Checkbox::new(("diff-viewed", ix), viewed)
@@ -630,15 +692,23 @@ impl DiffView {
             .bg(header_bg())
             .border_b_1()
             .border_color(theme.border)
-            .when(!full, |this| this.border_t_1())
+            .when(!full && !merge, |this| this.border_t_1())
+            .when(merge && self.is_collapsed(ix), |this| this.border_b_0())
             .font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric())
             .text_size(px(12.5))
             .text_color(theme.foreground)
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| this.go_file(ix, cx)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if this.mode == Mode::Merge {
+                    this.toggle_collapsed(ix, cx);
+                } else {
+                    this.go_file(ix, cx);
+                }
+            }))
             .child(div().w(px(10.0)).text_color(letter_color(file.letter)).child(file.letter.to_string()))
-            .child(file.path.clone())
+            .child(div().min_w_0().whitespace_normal().child(loomfox_core::visible::escaped(&file.path)))
             .child(plus_minus(file.added, file.removed, 12.5))
+            .children(file.mode.as_ref().map(|mode| div().min_w_0().whitespace_normal().text_color(brand::apricot()).child(mode_label(mode))))
             .child(div().flex_1())
             .child(div().font_family(crate::tokens::fonts::SANS).text_size(px(12.0)).child(viewed_control))
     }
@@ -647,7 +717,8 @@ impl DiffView {
     /// the mark and the text.
     #[allow(clippy::too_many_arguments)]
     fn line_row(&self, file: &ReviewFile, key: usize, line: &DiffLine, current: bool, theme: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
-        let full = self.mode == Mode::Full;
+        // Both line numbers, except in the tab.
+        let full = self.mode != Mode::Tab;
         let (bg, fg, mark) = match line.kind {
             LineKind::Added => (Some(added_bg()), added_fg(), "+"),
             LineKind::Removed => (Some(removed_bg()), removed_fg(), "-"),
@@ -664,13 +735,14 @@ impl DiffView {
         div()
             .id(("diff-line", key))
             .flex()
-            .h(px(21.0))
-            .items_center()
+            // A line wraps, never clips: what a reviewer can't see would still land.
+            .min_h(px(21.0))
+            .items_start()
             .font_family(self.mono.clone())
             .text_size(px(12.5))
-            .whitespace_nowrap()
+            .line_height(px(21.0))
             .when_some(bg, |this, bg| this.bg(bg))
-            .when(current && !full, |this| this.border_l(px(3.0)).border_color(brand::fox_orange()))
+            .when(current && self.mode == Mode::Tab, |this| this.border_l(px(3.0)).border_color(brand::fox_orange()))
             .child(
                 div()
                     .id(("diff-gutter", key))
@@ -685,7 +757,7 @@ impl DiffView {
                     .when(!full, |this| this.child(number(line.new.or(line.old)))),
             )
             .child(div().flex_none().w(px(14.0)).text_color(mark_color).child(mark))
-            .child(div().flex_1().min_w_0().text_color(fg).child(line.text.clone()))
+            .child(div().flex_1().min_w_0().whitespace_normal().text_color(fg).child(line.text.clone()))
     }
 
     /// A comment under its line, or the box to write one.
@@ -774,7 +846,7 @@ impl DiffView {
             return self.split_body(ix, theme, cx);
         }
         for (h, hunk) in file.hunks.iter().enumerate() {
-            let pad = if self.mode == Mode::Full { 98.0 } else { 58.0 };
+            let pad = if self.mode == Mode::Tab { 58.0 } else { 98.0 };
             out.push(
                 div()
                     .h(px(21.0))
@@ -791,7 +863,7 @@ impl DiffView {
                     .into_any_element(),
             );
             for (l, line) in hunk.lines.iter().enumerate() {
-                let in_current = current.is_some_and(|(ch, from, to)| ch == h && (from..=to).contains(&l));
+                let in_current = self.mode != Mode::Merge && current.is_some_and(|(ch, from, to)| ch == h && (from..=to).contains(&l));
                 let key = ix * 1_000_000 + h * 10_000 + l;
                 let mut row = self.line_row(file, key, line, in_current, theme, cx);
                 if self.mode == Mode::Tab && current.is_some_and(|(ch, from, _)| ch == h && from == l) {
@@ -837,9 +909,10 @@ impl DiffView {
                 .flex_1()
                 .min_w_0()
                 .flex()
-                .h(px(21.0))
-                .items_center()
-                .overflow_hidden()
+                // Wraps, never clips (as in the unified view).
+                .min_h(px(21.0))
+                .items_start()
+                .line_height(px(21.0))
                 .when_some(bg, |this, bg| this.bg(bg))
                 .child(
                     div()
@@ -851,7 +924,7 @@ impl DiffView {
                         .text_color(number_fg())
                         .child(line.and_then(|line| if line.kind == LineKind::Added { line.new } else { line.old.or(line.new) }).map(|n| n.to_string()).unwrap_or_default()),
                 )
-                .child(div().flex_1().min_w_0().text_color(fg).child(line.map(|line| line.text.clone()).unwrap_or_default()))
+                .child(div().flex_1().min_w_0().whitespace_normal().text_color(fg).child(line.map(|line| line.text.clone()).unwrap_or_default()))
         };
         let mut out = Vec::new();
         for hunk in &file.hunks {
@@ -928,6 +1001,7 @@ impl DiffView {
             .child(div().text_color(brand::apricot()).child("Expand"))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.expanded.insert(ix);
+                this.collapsed.remove(&ix);
                 cx.notify();
             }))
             .into_any_element()
@@ -941,6 +1015,14 @@ impl DiffView {
                 Mode::Full => {
                     section = section.mx_5().mt_3().rounded(px(10.0)).border_1().border_color(theme.border).overflow_hidden();
                     if ix == self.file && !self.notes.is_viewed(file) {
+                        section = section.child(div().flex().flex_col().pb_1().bg(theme.background).children(self.file_body(ix, theme, cx)));
+                    }
+                },
+                Mode::Merge => {
+                    section = section.rounded(px(10.0)).border_1().border_color(theme.border).overflow_hidden();
+                    if self.is_collapsed(ix) {
+                        section = section.child(self.folded(ix, theme, cx));
+                    } else {
                         section = section.child(div().flex().flex_col().pb_1().bg(theme.background).children(self.file_body(ix, theme, cx)));
                     }
                 },
@@ -1026,9 +1108,18 @@ impl DiffView {
 impl Render for DiffView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        if self.mode == Mode::Merge {
+            // A plain column the form scrolls: no bar, no focus of its own, so Enter, Tab and
+            // Escape stay the form's.
+            let base = if self.base.is_empty() { t!("diff.its_base").into_owned() } else { self.base.clone() };
+            if self.files.is_empty() {
+                return div().text_sm().text_color(theme.muted_foreground).child(t!("diff.no_changes", base = base).into_owned());
+            }
+            return div().flex().flex_col().gap_2().children(self.files_column(&theme, cx));
+        }
         let bar = match self.mode {
             Mode::Tab => self.tab_bar(&theme, cx),
-            Mode::Full => self.full_bar(&theme, cx),
+            Mode::Full | Mode::Merge => self.full_bar(&theme, cx),
         };
         let root = div()
             .track_focus(&self.focus)

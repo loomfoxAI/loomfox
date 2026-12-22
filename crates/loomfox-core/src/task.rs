@@ -43,6 +43,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::project::ProjectKind;
+use crate::record_lock::RecordLock;
 use crate::{Project, activity, git, time};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -516,47 +517,47 @@ pub fn create(project: &Project, new: &NewTask) -> Result<Task, String> {
     }
 }
 
-/// Changes a task's stored fields: re-reads its file, applies `change`, writes it back. A
-/// folder from before tasks gets a file first (taking it over, so it keeps its folder).
+/// Sets a task's stored base, for tests of tasks made before bases were kept.
+#[cfg(test)]
+pub(crate) fn set_base(project: &Project, task: &Task, base: Option<&str>) -> Result<Task, String> {
+    update(project, task, |meta| meta.base = base.map(str::to_string))
+}
+
+/// Changes a task's stored fields: re-reads its file, applies `change` to what it says now,
+/// writes it back, all under the task's lock ([`RecordLock`]), so an edit made meanwhile by the
+/// app, a bot's `loomfox` or the session host is never written over. A folder from before tasks
+/// gets a file first (taking it over, so it keeps its folder).
 fn update(project: &Project, task: &Task, change: impl FnOnce(&mut Meta)) -> Result<Task, String> {
     update_with_body(project, task, |meta, _| change(meta))
 }
 
 /// [`update`], where `change` may also rewrite the description.
 fn update_with_body(project: &Project, task: &Task, change: impl FnOnce(&mut Meta, &mut String)) -> Result<Task, String> {
-    let (n, stem, file, mut meta, mut body) = match &task.file {
-        Some(file) => {
-            let (meta, body) = crate::read_regular(file)
-                .as_deref()
-                .and_then(parse_file)
-                .ok_or_else(|| format!("{} can't be read as a task.", file.display()))?;
-            (task.n.unwrap_or(0), task.stem.clone(), file.clone(), meta, body)
-        },
-        None => {
-            let dir = canonical(&task.dir);
-            let folder = dir.strip_prefix(canonical(&project.path)).unwrap_or(&dir).to_string_lossy().to_string();
-            let made =
-                create(project, &NewTask { title: task.title.clone(), fox: task.fox.clone(), ..NewTask::default() })?;
-            let file = made.file.clone().unwrap_or_default();
-            let meta = Meta {
-                title: task.title.clone(),
-                status: task.status,
-                fox: task.fox.clone(),
-                base: task.base.clone(),
-                branch: task.branch.clone(),
-                created: made.created.clone(),
-                updated: made.updated.clone(),
-                folder: Some(folder),
-                ..Meta::default()
-            };
-            (made.n.unwrap_or(0), made.stem, file, meta, String::new())
-        },
+    update_if(project, task, |meta, body| {
+        change(meta, body);
+        true
+    })
+}
+
+/// [`update_with_body`], written only when `change` says it changed something.
+fn update_if(project: &Project, task: &Task, change: impl FnOnce(&mut Meta, &mut String) -> bool) -> Result<Task, String> {
+    let (n, stem, file) = match &task.file {
+        Some(file) => (task.n.unwrap_or(0), task.stem.clone(), file.clone()),
+        None => take_over(project, task)?,
     };
-    let (status, fox) = (meta.status, meta.fox.clone());
-    change(&mut meta, &mut body);
-    meta.updated = time::now();
-    crate::write_atomic(&file, render(&meta, &body)?.as_bytes())
-        .map_err(|error| format!("{}: {error}", file.display()))?;
+    let (meta, body, status, fox) = {
+        let _lock = RecordLock::take(&file, "This task")?;
+        let (mut meta, mut body) =
+            crate::read_regular(&file).as_deref().and_then(parse_file).ok_or_else(|| format!("{} can't be read as a task.", file.display()))?;
+        after_read();
+        let (status, fox) = (meta.status, meta.fox.clone());
+        if change(&mut meta, &mut body) {
+            meta.updated = time::now();
+            crate::write_atomic(&file, render(&meta, &body)?.as_bytes()).map_err(|error| format!("{}: {error}", file.display()))?;
+        }
+        (meta, body, status, fox)
+    };
+    // What it sets off comes once the lock is let go: it may change another record.
     let changed_fox = meta.fox != fox;
     let task = task_from(project, n, stem, meta, body, file);
     if task.status != status {
@@ -574,6 +575,49 @@ fn update_with_body(project: &Project, task: &Task, change: impl FnOnce(&mut Met
     }
     Ok(task)
 }
+
+/// The file a folder from before tasks gets the first time it is changed: one only, however
+/// many change it at once. Its number, stem and file.
+fn take_over(project: &Project, task: &Task) -> Result<(u32, String, PathBuf), String> {
+    let dir = canonical(&task.dir);
+    let _lock = RecordLock::take(&dir, "This task")?;
+    let taken = |found: &Task| found.file.is_some() && canonical(&found.dir) == dir;
+    if let Some(found) = list(project, &[], &|id: &str| id.to_string()).into_iter().find(taken) {
+        return Ok((found.n.unwrap_or(0), found.stem, found.file.unwrap_or_default()));
+    }
+    let folder = dir.strip_prefix(canonical(&project.path)).unwrap_or(&dir).to_string_lossy().to_string();
+    let made = create(project, &NewTask { title: task.title.clone(), fox: task.fox.clone(), ..NewTask::default() })?;
+    let file = made.file.clone().unwrap_or_default();
+    let meta = Meta {
+        title: task.title.clone(),
+        status: task.status,
+        fox: task.fox.clone(),
+        base: task.base.clone(),
+        branch: task.branch.clone(),
+        created: made.created.clone(),
+        updated: made.updated.clone(),
+        id: made.id.clone(),
+        by: made.by.clone(),
+        folder: Some(folder),
+        ..Meta::default()
+    };
+    crate::write_atomic(&file, render(&meta, "")?.as_bytes()).map_err(|error| format!("{}: {error}", file.display()))?;
+    Ok((made.n.unwrap_or(0), made.stem, file))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What a test does on this thread between reading a task and writing it back ([`races`]).
+    static AFTER_READ: std::cell::RefCell<Option<Box<dyn FnMut()>>> = std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+fn after_read() {
+    AFTER_READ.with_borrow_mut(|then| then.as_mut().map(|then| then()));
+}
+
+#[cfg(not(test))]
+fn after_read() {}
 
 /// `companies/{co}/` of a project in it.
 pub(crate) fn company_of(project: &Project) -> Option<PathBuf> {
@@ -638,7 +682,11 @@ pub fn company_prefix(company: &Path) -> String {
         .or_else(|| company.file_name().map(|name| name.to_string_lossy().replace('_', " ")))
         .unwrap_or_default();
     let prefix = prefix_for(&name);
-    if let Some(text) = crate::read_regular(&toml) {
+    // Another may have written it a moment ago: a second key would leave a file that can't be
+    // read at all.
+    if let Some(text) = crate::read_regular(&toml)
+        && text.parse::<toml::Table>().is_ok_and(|table| !table.contains_key("prefix"))
+    {
         let _ = crate::write_atomic(&toml, format!("prefix = \"{prefix}\"\n{text}").as_bytes());
     }
     prefix
@@ -682,11 +730,15 @@ pub fn backfill_ids(project: &Project) {
         .filter_map(|entry| parse_name(&entry.name).map(|(n, _)| (n, tasks_dir(project).join(&entry.name))))
         .collect();
     files.sort();
+    let needs_one = |file: &Path| crate::read_regular(file).as_deref().and_then(parse_file).filter(|(meta, _)| meta.id.is_none());
     for (_, file) in files {
-        let Some((mut meta, body)) = crate::read_regular(&file).as_deref().and_then(parse_file) else { continue };
-        if meta.id.is_some() {
+        if needs_one(&file).is_none() {
             continue;
         }
+        // Read again under its lock: one changed meanwhile keeps that change. One being changed
+        // right now gets its id next time.
+        let Ok(_lock) = RecordLock::take(&file, "This task") else { continue };
+        let Some((mut meta, body)) = needs_one(&file) else { continue };
         let Ok(id) = next_id(&company) else { return };
         meta.id = Some(id);
         if let Ok(text) = render(&meta, &body) {
@@ -730,10 +782,25 @@ pub fn assign(project: &Project, task: &Task, fox: Option<&str>) -> Result<Task,
     update(project, task, |meta| meta.fox = fox.map(str::to_string).filter(|fox| !fox.is_empty()))
 }
 
-/// Sets the task's labels.
+/// Sets the task's labels to `labels`: those added to and taken from what `task` showed, so one
+/// added meanwhile elsewhere stays.
 pub fn set_labels(project: &Project, task: &Task, labels: &[String]) -> Result<Task, String> {
     let labels: Vec<String> = labels.iter().map(|label| label.trim().to_string()).filter(|label| !label.is_empty()).collect();
-    update(project, task, |meta| meta.labels = labels)
+    update(project, task, |meta| meta.labels = changed_list(&meta.labels, &task.labels, &labels))
+}
+
+/// `now` with what `wanted` adds to `shown` added and what it takes away taken out, in
+/// `wanted`'s order, then the rest as they were.
+fn changed_list(now: &[String], shown: &[String], wanted: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = wanted.iter().filter(|item| now.contains(item) || !shown.contains(item)).cloned().collect();
+    out.extend(now.iter().filter(|item| !shown.contains(item) && !wanted.contains(item)).cloned());
+    let mut seen = Vec::new();
+    out.retain(|item| {
+        let new = !seen.contains(item);
+        seen.push(item.clone());
+        new
+    });
+    out
 }
 
 /// Sets who reviews the task (a fox id), or nobody.
@@ -741,10 +808,10 @@ pub fn set_reviewer(project: &Project, task: &Task, reviewer: Option<&str>) -> R
     update(project, task, |meta| meta.reviewer = reviewer.map(str::to_string).filter(|fox| !fox.is_empty()))
 }
 
-/// Sets the tasks this one waits for, by short id.
+/// Sets the tasks this one waits for, by short id, as [`set_labels`] does.
 pub fn set_deps(project: &Project, task: &Task, deps: &[String]) -> Result<Task, String> {
     let deps: Vec<String> = deps.iter().map(|dep| dep.trim().to_string()).filter(|dep| !dep.is_empty()).collect();
-    update(project, task, |meta| meta.deps = deps)
+    update(project, task, |meta| meta.deps = changed_list(&meta.deps, &task.deps, &deps))
 }
 
 /// Makes the task a sub-task of `parent` (a short id), or of nothing: "Remove from KTS-1"
@@ -829,6 +896,54 @@ pub fn list_items(body: &str) -> Vec<String> {
     items
 }
 
+/// A link from a task to another, by the other's short id: what [`unhook`] takes out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Hook {
+    /// In its `deps`, at that place.
+    Dep(String, usize),
+    /// Blocked by it.
+    Blocked(Blocked),
+    /// A sub-task of it.
+    Parent(String),
+    /// In its sub-task order, at that place.
+    Order(String, usize),
+}
+
+/// Takes the tasks in `went` (short ids) out of the task as it is now: its `deps`, `blocked`,
+/// parent and sub-task order, in one change. What it took.
+pub(crate) fn unhook(project: &Project, task: &Task, went: &std::collections::HashSet<String>) -> Result<Vec<Hook>, String> {
+    let mut took = Vec::new();
+    update_if(project, task, |meta, _| {
+        took.extend(meta.deps.iter().enumerate().filter(|(_, id)| went.contains(*id)).map(|(at, id)| Hook::Dep(id.clone(), at)));
+        meta.deps.retain(|id| !went.contains(id));
+        took.extend(meta.blocked.take_if(|blocked| went.contains(&blocked.by)).map(Hook::Blocked));
+        took.extend(meta.parent.take_if(|parent| went.contains(parent)).map(Hook::Parent));
+        took.extend(meta.subtasks.iter().enumerate().filter(|(_, id)| went.contains(*id)).map(|(at, id)| Hook::Order(id.clone(), at)));
+        meta.subtasks.retain(|id| !went.contains(id));
+        !took.is_empty()
+    })?;
+    Ok(took)
+}
+
+/// Puts back what [`unhook`] took, where nothing took its place meanwhile.
+pub(crate) fn rehook(project: &Project, task: &Task, hooks: &[Hook]) -> Result<(), String> {
+    update_if(project, task, |meta, _| {
+        let mut changed = false;
+        for hook in hooks {
+            match hook {
+                Hook::Dep(id, at) if !meta.deps.contains(id) => meta.deps.insert((*at).min(meta.deps.len()), id.clone()),
+                Hook::Blocked(was) if meta.blocked.is_none() => meta.blocked = Some(was.clone()),
+                Hook::Parent(was) if meta.parent.is_none() => meta.parent = Some(was.clone()),
+                Hook::Order(id, at) if !meta.subtasks.contains(id) => meta.subtasks.insert((*at).min(meta.subtasks.len()), id.clone()),
+                _ => continue,
+            }
+            changed = true;
+        }
+        changed
+    })
+    .map(|_| ())
+}
+
 /// Marks the task blocked on `blocked` (`by`: `you`, a fox id or a task id), or clears it.
 pub fn set_blocked(project: &Project, task: &Task, blocked: Option<Blocked>) -> Result<Task, String> {
     let blocked = blocked
@@ -885,20 +1000,26 @@ pub fn edit(project: &Project, task: &Task, title: Option<&str>, body: Option<&s
     if title.is_none() && body.is_none() && append.is_none() {
         return Err("Say what to change: --title, --body, --body-file or --append.".into());
     }
-    let (before_title, before_body) = (task.title.clone(), task.body.trim().to_string());
-    let mut after_body = body.map(|body| body.trim().to_string()).unwrap_or_else(|| before_body.clone());
-    if let Some(append) = append.map(str::trim).filter(|append| !append.is_empty()) {
-        after_body = if after_body.is_empty() { append.to_string() } else { format!("{after_body}\n\n{append}") };
-    }
-    let after_title = title.map(str::to_string).unwrap_or_else(|| before_title.clone());
-    let (title_changed, body_changed) = (after_title != before_title, after_body != before_body);
-    if !title_changed && !body_changed {
-        return Ok(task.clone());
-    }
-    let updated = update_with_body(project, task, |meta, text| {
-        meta.title = after_title.clone();
-        *text = after_body.clone();
+    // Worked out from the task as it is now, so an append made meanwhile is kept.
+    let mut made_from = None;
+    let updated = update_if(project, task, |meta, text| {
+        let (before_title, before_body) = (meta.title.clone(), text.trim().to_string());
+        let mut after_body = body.map(|body| body.trim().to_string()).unwrap_or_else(|| before_body.clone());
+        if let Some(append) = append.map(str::trim).filter(|append| !append.is_empty()) {
+            after_body = if after_body.is_empty() { append.to_string() } else { format!("{after_body}\n\n{append}") };
+        }
+        let after_title = title.map(str::to_string).unwrap_or_else(|| before_title.clone());
+        if after_title == before_title && after_body == before_body {
+            return false;
+        }
+        meta.title.clone_from(&after_title);
+        text.clone_from(&after_body);
+        made_from = Some((before_title, before_body, after_title, after_body));
+        true
     })?;
+    // Nothing differs: nothing was written, and nothing is told.
+    let Some((before_title, before_body, after_title, after_body)) = made_from else { return Ok(updated) };
+    let (title_changed, body_changed) = (after_title != before_title, after_body != before_body);
     let ts = time::now();
     let mut made = Vec::new();
     if title_changed {
@@ -1122,12 +1243,42 @@ fn start_unchecked(project: &Project, task: &Task) -> Result<(Task, Option<Strin
     Ok((task, note))
 }
 
-/// What merging would bring in: commit summaries and changed files.
-pub fn merge_preview(project: &Project, task: &Task) -> Result<(Vec<String>, Vec<git::FileDiff>), String> {
+/// The summaries of the commits merging would bring in. What it changes is [`merge_shown`].
+pub fn merge_commits(project: &Project, task: &Task) -> Result<Vec<String>, String> {
     let (repo, base, branch) = git_parts(project, task)?;
-    let commits = git::commits_between(&repo, &base, &branch)?;
-    let files = if task.started() { git::diff_from(&task.dir, &base)? } else { Vec::new() };
-    Ok((commits, files))
+    git::commits_between(&repo, &base, &branch)
+}
+
+/// What merging the reviewed spot would put on the task's base, worked out from objects as
+/// landing does ([`crate::land::seen_with_diff`]): the base's commit now, the merge of it with
+/// the reviewed commit (uncommitted work as a commit of the reviewed tree on its HEAD), and the
+/// diff from one to the other ([`git::diff_trees`]: checked bytes, untracked files included).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MergeShown {
+    /// The branch it merges into ([`merge_target`] of the task's base), and its commit.
+    pub target: String,
+    pub base: String,
+    pub tree: String,
+    pub files: Vec<git::FileDiff>,
+    /// Every change shown exactly: false when a file can't be (see [`git::TreeDiff`]) or holds
+    /// what doesn't print as itself ([`crate::review::ReviewFile::hidden`]). Merge refuses then.
+    pub complete: bool,
+}
+
+pub fn merge_shown(project: &Project, task: &Task, reviewed: &Reviewed) -> Result<MergeShown, String> {
+    let (repo, base, _) = git_parts(project, task)?;
+    let target = merge_target(&base);
+    let base_sha = git::commit_of(&repo, &format!("refs/heads/{target}")).ok_or_else(|| format!("{target} isn't a branch here."))?;
+    let commit = if git::tree_of(&repo, &reviewed.head)? == reviewed.tree {
+        reviewed.head.clone()
+    } else {
+        git::commit_of_tree(&repo, &reviewed.tree, &reviewed.head)?
+    };
+    let tree = git::merge_tree(&repo, &base_sha, &commit)?
+        .map_err(|files| format!("Merging would conflict in {}.", files.iter().map(|file| crate::visible::escaped(file)).collect::<Vec<_>>().join(", ")))?;
+    let shown = git::diff_trees(&repo, &base_sha, &tree)?;
+    let hidden = shown.files.iter().any(|file| crate::review::read_file(file).hidden);
+    Ok(MergeShown { target: target.to_string(), base: base_sha, tree, complete: shown.complete && !hidden, files: shown.files })
 }
 
 /// The task's changes against its base, one entry per file.
@@ -1156,19 +1307,43 @@ pub(crate) fn git_parts(project: &Project, task: &Task) -> Result<(PathBuf, Stri
     Ok((repo, base, branch))
 }
 
+/// Whether merging `task` only marks it Done, with nothing to merge or review: a folder
+/// project's task, or one merged before and moved back out of Done (its branch gone), as
+/// [`merge_reviewed`] does for them.
+pub fn merge_only_marks_done(project: &Project, task: &Task) -> bool {
+    if project.kind != ProjectKind::Code {
+        return true;
+    }
+    if task.pr.is_some() && task.merges_on_github {
+        return false;
+    }
+    let Ok((repo, _, branch)) = git_parts(project, task) else { return false };
+    task.merged_commit.is_some() && !git::has_branch(&repo, &branch)
+}
+
 /// Merges the task into its base and tidies up: refuses while its folder has uncommitted
 /// changes (unless `commit_all`, which commits them with the task title as the message) or when
 /// its branch and base changed the same files; otherwise makes the merge commit "Merge task
 /// {n}: {title}", removes the folder and branch, and marks it Done with the merge commit. In a
 /// folder project, or for a task merged before and reopened, it only marks the task Done.
 pub fn merge(project: &Project, task: &Task, commit_all: bool) -> Result<Task, TaskError> {
-    merge_reviewed(project, task, commit_all, None)
+    merge_reviewed(project, task, commit_all, None, None)
 }
 
 /// [`merge`], bound to what was `reviewed` when given: its folder must still be at the
 /// reviewed commit with the reviewed files (checked here, just before merging), what Commit
 /// all commits must be exactly those files, and the branch merges only at that commit.
-pub fn merge_reviewed(project: &Project, task: &Task, commit_all: bool, reviewed: Option<&Reviewed>) -> Result<Task, TaskError> {
+///
+/// With `shown` ([`merge_shown`] of `reviewed`): only while the base is still `shown.base` and
+/// the reviewed commit merges with it to `shown.tree`, and the merge commit holds exactly that
+/// tree (never merged again). Refused when `shown` isn't complete.
+pub fn merge_reviewed(
+    project: &Project,
+    task: &Task,
+    commit_all: bool,
+    reviewed: Option<&Reviewed>,
+    shown: Option<&MergeShown>,
+) -> Result<Task, TaskError> {
     if project.kind != ProjectKind::Code {
         return Ok(set_status(project, task, TaskStatus::Done)?);
     }
@@ -1185,6 +1360,16 @@ pub fn merge_reviewed(project: &Project, task: &Task, commit_all: bool, reviewed
         return Ok(set_status(project, task, TaskStatus::Done)?);
     }
     let moved = || TaskError::Moved(format!("Task {}'s folder changed after its work was reviewed, so nothing was merged. Look it over again, then merge.", task.key));
+    // Checked again below; here too, so nothing is committed for a merge that can't go ahead.
+    if let Some(shown) = shown {
+        let target = merge_target(&base);
+        if !shown.complete
+            || target != shown.target
+            || git::commit_of(&repo, &format!("refs/heads/{target}")).as_deref() != Some(shown.base.as_str())
+        {
+            return Err(TaskError::Moved(format!("Task {}'s changes can't be merged as they were shown, so nothing was merged.", task.key)));
+        }
+    }
     if let Some(reviewed) = reviewed {
         if !task.started() {
             return Err(moved());
@@ -1223,7 +1408,29 @@ pub fn merge_reviewed(project: &Project, task: &Task, commit_all: bool, reviewed
         },
         None => None,
     };
-    let commit = merge_commit(&repo, &base, &branch, task, expected.as_deref())?;
+    let commit = match (shown, expected.as_deref()) {
+        (Some(shown), _) if !shown.complete => {
+            return Err(TaskError::Message("Some of these changes can't be shown exactly, so nothing was merged.".into()));
+        },
+        (Some(shown), Some(tip)) => {
+            let gone = || TaskError::Moved(format!("Task {}'s base moved after its changes were read, so nothing was merged. Look them over again, then merge.", task.key));
+            let target = shown.target.as_str();
+            if merge_target(&base) != target || git::commit_of(&repo, &format!("refs/heads/{target}")).as_deref() != Some(shown.base.as_str()) {
+                return Err(gone());
+            }
+            match git::merge_tree(&repo, &shown.base, tip)? {
+                Ok(tree) if tree == shown.tree => {},
+                _ => return Err(gone()),
+            }
+            git::commit_tree_into(&repo, target, &shown.base, tip, &shown.tree, &merge_message(task)).map_err(|error| match error {
+                git::MergeError::Conflicts(files) => TaskError::Conflicts(files),
+                git::MergeError::Moved(_) => gone(),
+                git::MergeError::Git(message) => TaskError::Message(message),
+            })?
+        },
+        (Some(_), None) => return Err(TaskError::Message("What was shown names no reviewed commit, so nothing was merged.".into())),
+        (None, _) => merge_commit(&repo, &base, &branch, task, expected.as_deref())?,
+    };
     finish_merge(project, task, &repo, &branch, commit)
 }
 
@@ -1382,6 +1589,9 @@ pub fn unarchive(project: &Project, task: &Task) -> Result<Task, String> {
     }
     update(project, &task, |meta| meta.archived = None)
 }
+
+#[cfg(test)]
+mod races;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -1675,6 +1885,68 @@ pub(crate) mod tests {
         assert_eq!(done.merged_commit.as_deref(), Some(git::tests::run(&repo, &["rev-parse", "HEAD"]).trim()));
     }
 
+    /// The bug: a file made executable, or swapped for a symlink, merged with no word of it in
+    /// what was shown. Each now names its mode change from the tree's own modes.
+    #[cfg(unix)]
+    #[test]
+    fn a_mode_change_is_named_in_what_merging_shows() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_dir, project) = setup();
+        let repo = project.path.join("repo");
+        write(&repo, "run.sh", "echo run\n");
+        write(&repo, "notes.md", "notes\n");
+        git::tests::run(&repo, &["add", "."]);
+        git::tests::run(&repo, &["commit", "-qm", "Run and notes"]);
+        let task = create(&project, &NewTask { title: "Modes".into(), ..NewTask::default() }).unwrap();
+        let task = start(&project, &task).unwrap();
+        std::fs::set_permissions(task.dir.join("run.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_file(task.dir.join("notes.md")).unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", task.dir.join("notes.md")).unwrap();
+        let seen = Reviewed { head: git::head(&task.dir).unwrap(), tree: git::work_tree_id(&task.dir).unwrap() };
+        let shown = merge_shown(&project, &task, &seen).unwrap();
+        let modes: Vec<(String, Option<crate::review::ModeChange>)> =
+            shown.files.iter().map(crate::review::read_file).map(|file| (file.path, file.mode)).collect();
+        assert_eq!(
+            modes,
+            [
+                ("notes.md".to_string(), Some(crate::review::ModeChange::SymlinkTo("/etc/passwd".into()))),
+                ("run.sh".to_string(), Some(crate::review::ModeChange::NowExecutable)),
+            ]
+        );
+        assert!(shown.complete, "named, so shown");
+        // A mode no header can name is never complete.
+        let odd = git::FileDiff { path: "x".into(), old_mode: Some("100644".into()), new_mode: Some("100664".into()), ..git::FileDiff::default() };
+        assert!(crate::review::read_file(&odd).hidden);
+        let link = git::FileDiff { path: "x".into(), new_mode: Some("120000".into()), link_target: Some("a\u{202e}b".into()), ..git::FileDiff::default() };
+        assert!(crate::review::read_file(&link).hidden, "a target that doesn't print as itself");
+    }
+
+    /// The bug: what was shown didn't say which branch it merged into, so a task whose base
+    /// changed after the read merged the shown tree somewhere else.
+    #[test]
+    fn a_merge_shown_for_another_branch_merges_nothing() {
+        let (_dir, project) = setup();
+        let repo = project.path.join("repo");
+        let task = create(&project, &NewTask { title: "Add terms page".into(), ..NewTask::default() }).unwrap();
+        let task = start(&project, &task).unwrap();
+        write(&task.dir, "terms.md", "# Terms\n");
+        git::tests::run(&task.dir, &["add", "."]);
+        git::tests::run(&task.dir, &["commit", "-qm", "Terms"]);
+        let seen = Reviewed { head: git::head(&task.dir).unwrap(), tree: git::work_tree_id(&task.dir).unwrap() };
+        let mut shown = merge_shown(&project, &task, &seen).unwrap();
+        assert_eq!(shown.target, "main");
+        let main_before = git::commit_of(&repo, "main").unwrap();
+        // Another branch at the very same commit: the shown tree must still not go there.
+        git::tests::run(&repo, &["branch", "release", "main"]);
+        shown.target = "release".into();
+        assert!(matches!(merge_reviewed(&project, &task, true, Some(&seen), Some(&shown)), Err(TaskError::Moved(_))));
+        assert_eq!(git::commit_of(&repo, "main").unwrap(), main_before, "nothing merged");
+        assert_eq!(git::commit_of(&repo, "release").unwrap(), main_before, "nor elsewhere");
+        shown.target = "main".into();
+        let done = merge_reviewed(&project, &task, true, Some(&seen), Some(&shown)).unwrap();
+        assert_eq!(git::tree_of(&repo, done.merged_commit.as_deref().unwrap()).unwrap(), shown.tree);
+    }
+
     /// The bug: Merge checked what was reviewed when pressed, then merged whatever the branch
     /// held when its job ran.
     #[test]
@@ -1693,13 +1965,13 @@ pub(crate) mod tests {
         // The form opened on that; then the bot commits more before the job runs.
         write(&task.dir, "terms.md", "# Terms, and more\n");
         git::tests::run(&task.dir, &["commit", "-qam", "More"]);
-        assert!(matches!(merge_reviewed(&project, &task, true, Some(&seen)), Err(TaskError::Moved(_))));
+        assert!(matches!(merge_reviewed(&project, &task, true, Some(&seen), None), Err(TaskError::Moved(_))));
         assert_eq!(git::commit_of(&repo, "main").unwrap(), main_before, "nothing merged");
         assert!(git::has_branch(&repo, &branch) && task.dir.exists());
         // An uncommitted edit after the review: refused too, Commit all or not.
         let seen = reviewed(&task.dir);
         write(&task.dir, "extra.md", "late\n");
-        assert!(matches!(merge_reviewed(&project, &task, true, Some(&seen)), Err(TaskError::Moved(_))));
+        assert!(matches!(merge_reviewed(&project, &task, true, Some(&seen), None), Err(TaskError::Moved(_))));
         // The branch moving at the last moment: merge_branch_at merges only the reviewed commit.
         assert!(matches!(
             git::merge_branch_at(&repo, "main", &branch, Some(&main_before), "Merge"),
@@ -1711,7 +1983,7 @@ pub(crate) mod tests {
         assert_eq!(git::commit_of(&repo, "main").unwrap(), main_before);
         // Reviewed with that uncommitted file, Commit all: merges exactly what was reviewed.
         let seen = reviewed(&task.dir);
-        let done = merge_reviewed(&project, &task, true, Some(&seen)).unwrap();
+        let done = merge_reviewed(&project, &task, true, Some(&seen), None).unwrap();
         assert_eq!(done.status, TaskStatus::Done);
         assert!(repo.join("extra.md").is_file());
         assert_eq!(git::tree_of(&repo, &format!("{}^2", done.merged_commit.clone().unwrap())).unwrap(), seen.tree);

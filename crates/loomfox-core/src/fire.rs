@@ -142,6 +142,8 @@ pub struct Fired {
 pub struct BroughtBack {
     /// Workflow steps changed since the firing, left as they are, by title.
     pub steps_left: Vec<String>,
+    /// Its tasks that couldn't be given back to it, by short id.
+    pub tasks_left: Vec<String>,
     /// The folder grants it had (all channel folders counts as one): it asks for them again.
     pub grants_dropped: usize,
 }
@@ -519,8 +521,11 @@ fn hand_back(company: &Company, fired: &Fired) -> BroughtBack {
     for open in &fired.tasks {
         let Some(project) = projects.iter().find(|project| project.id == open.project) else { continue };
         let Ok(found) = task::get(project, &ids, &open.key) else { continue };
-        if found.fox.as_deref() == successor && !matches!(found.status, TaskStatus::Done | TaskStatus::Discarded) {
-            let _ = task::assign(project, &found, Some(&fired.id));
+        if found.fox.as_deref() == successor
+            && !matches!(found.status, TaskStatus::Done | TaskStatus::Discarded)
+            && task::assign(project, &found, Some(&fired.id)).is_err()
+        {
+            back.tasks_left.push(found.id.clone().unwrap_or_else(|| found.key.clone()));
         }
     }
     // A step comes back only from a workflow nobody has saved since, and only while it reads

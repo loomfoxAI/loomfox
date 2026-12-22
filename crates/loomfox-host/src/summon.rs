@@ -1754,14 +1754,24 @@ mod tests {
     fn a_direct_message_right_after_stop_starts_a_fresh_run() {
         let (tmp, host, company) = fixture();
         let claude_json = tmp.path().join("claude.json");
-        let slow = AgentSpec { args: vec!["-c".into(), "trap '' HUP; echo up; while :; do sleep 0.1; done".into()], ..stub() };
+        // It says when it ignores the hangup a stop sends, so the stop below finds it still going.
+        let up = tmp.path().join("up");
+        let script = format!("trap '' HUP; touch '{}'; while :; do sleep 0.1; done", up.display());
+        let slow = AgentSpec { args: vec!["-c".into(), script], ..stub() };
         let DmStart::Run(n) = dm_wake(&host, &company, "fern", "one".into(), Some("one".into()), None, slow.clone(), &claude_json, None).unwrap() else { panic!("held") };
-        std::thread::sleep(Duration::from_millis(500));
+        let start = std::time::Instant::now();
+        while !up.exists() {
+            assert!(start.elapsed() < Duration::from_secs(20), "the agent never started");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let info = host.list().unwrap().remove(0);
         host.kill_session(info.id).unwrap();
+        // You write while it is still going away: the gap this is about. Checked before the
+        // message, as the host ends it for good after `KILL_GRACE`, which a slow machine may pass
+        // while the message is handled.
+        assert!(loomfox_core::platform::process_alive(info.pid), "the stopped one still goes");
         let DmStart::Run(m) = dm_wake(&host, &company, "fern", "two".into(), Some("two".into()), None, slow, &claude_json, None).unwrap() else { panic!("held") };
         assert_ne!(m, n, "a fresh run, not the stopped one");
-        assert!(loomfox_core::platform::process_alive(info.pid), "the stopped one still goes: the gap this is about");
         assert_eq!(dispatch::get(&company, n).unwrap().ended_how.as_deref(), Some("closed"));
         assert!(loomfox_core::mail::waiting(&company.path, &loomfox_core::mail::Mailbox::Dispatch(n)).is_empty());
     }
@@ -2315,8 +2325,20 @@ mod tests {
         }
 
         /// What was typed after the run's first prompt: Esc as `<esc>`, a paste as its text, Enter
-        /// as `<enter>`.
+        /// as `<enter>`. Waits for its first prompt to go in, however slow the machine, then until
+        /// nothing more comes for a moment.
         fn typed(keys: &Path) -> String {
+            typed_once(keys, |_| true)
+        }
+
+        /// [`typed`] once what was typed so far is `done`: for what a slow machine may type in
+        /// pieces further apart than [`typed`]'s moment.
+        fn typed_once(keys: &Path, done: impl Fn(&str) -> bool) -> String {
+            let start = std::time::Instant::now();
+            while !keys_so_far(keys).is_some_and(|text| done(&text)) {
+                assert!(start.elapsed() < Duration::from_secs(20), "never typed as expected: {:?}", keys_so_far(keys));
+                std::thread::sleep(Duration::from_millis(10));
+            }
             // Once the agent has taken in all it was sent: nothing more for a moment.
             let mut text = String::new();
             for _ in 0..20 {
@@ -2327,8 +2349,17 @@ mod tests {
                 }
                 text = now;
             }
-            let text = text.replace("\x1b[200~\r\r", "<paste>").replace("\x1b[200~", "<paste>").replace("\x1b[201~\r", "</paste><enter>").replace('\x1b', "<esc>");
-            text.split_once("<enter>").map(|(_, rest)| rest.to_string()).expect("its first prompt")
+            shown(&text).expect("its first prompt")
+        }
+
+        /// What was typed after the first prompt, as [`typed`] shows it, once that prompt is in.
+        fn keys_so_far(keys: &Path) -> Option<String> {
+            shown(&String::from_utf8_lossy(&std::fs::read(keys).unwrap_or_default()))
+        }
+
+        fn shown(raw: &str) -> Option<String> {
+            let text = raw.replace("\x1b[200~\r\r", "<paste>").replace("\x1b[200~", "<paste>").replace("\x1b[201~\r", "</paste><enter>").replace('\x1b', "<esc>");
+            text.split_once("<enter>").map(|(_, rest)| rest.to_string())
         }
 
         /// Your message `text` to Fern, as every DM box sends it.
@@ -2486,6 +2517,20 @@ mod tests {
             text.split_terminator('\0').map(|prompt| prompt.replace('\r', "\n")).collect()
         }
 
+        /// [`prompts`] once there are at least `n`: the agent may take its time to read what was
+        /// sent.
+        fn prompts_once(keys: &Path, n: usize) -> Vec<String> {
+            let start = std::time::Instant::now();
+            loop {
+                let prompts = prompts(keys);
+                if prompts.len() >= n {
+                    return prompts;
+                }
+                assert!(start.elapsed() < Duration::from_secs(20), "{} of {n} prompts went in: {prompts:?}", prompts.len());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
         const REWIND: &str = "  Rewind\n  Restore the code and/or conversation to the point before…\n    Reply with only: OK\n    No code changes\n  ❯ (current)\n  ↑/↓ to navigate · enter to continue · esc to cancel\n";
         const MENU: &str = "  Teach auto mode about your environment?\n  ❯ 1. Yes\n    2. Not now\n    3. Don't show again\n  enter to confirm · esc to cancel\n────────────────────────────────\n❯ \n────────────────────────────────\n  ⏵⏵ auto mode on (shift+tab to cycle) · ← 1 agent\n";
 
@@ -2525,6 +2570,7 @@ mod tests {
             let run = dm(tmp.path(), &host, &company, &spec, "1. message-one\n2. and this");
             says(&run, Working);
             dm(tmp.path(), &host, &company, &spec, "message-two");
+            prompts_once(&keys, 2);
             let (text, prompts) = (typed(&keys), prompts(&keys));
             assert_eq!((text.matches("<esc>").count(), prompts.len(), left(&company, &run)), (1, 2, 0), "{text}");
             let new = prompts[1].strip_prefix(prompts[0].as_str()).expect("the first is still there, whole");
@@ -2576,17 +2622,13 @@ mod tests {
             assert_eq!(left(&company, &run), 2);
             let info = host.list().unwrap().into_iter().find(|info| info.exited.is_none()).unwrap();
             host.inject(info.id, b"\x1b").unwrap();
-            let start = std::time::Instant::now();
-            while prompts(&keys).len() < 2 && start.elapsed() < Duration::from_secs(20) {
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            let yours = &prompts(&keys)[1];
+            let yours = &prompts_once(&keys, 2)[1];
             assert!(yours.contains("The user wrote again while you worked") && yours.contains("message-two") && !yours.contains("go with blue"), "{yours}");
             assert_eq!(left(&company, &run), 1);
             says(&run, Working);
             says(&run, Ready);
             assert_eq!(wake::deliver(&host.dir, &run.session_file, false), Delivery::Typed(1));
-            let theirs = &prompts(&keys)[2];
+            let theirs = &prompts_once(&keys, 3)[2];
             assert!(theirs.contains("go with blue") && !theirs.contains("The user wrote again") && !theirs.contains("was stopped"), "{theirs}");
         }
 
@@ -2601,7 +2643,7 @@ mod tests {
             from_nadia(&company, &run, "go with blue");
             std::thread::sleep(wake::QUIET_FOR);
             assert_eq!(wake::deliver(&host.dir, &run.session_file, true), Delivery::Typed(1));
-            let prompts = prompts(&keys);
+            let prompts = prompts_once(&keys, 2);
             let new = prompts[1].strip_prefix(prompts[0].as_str()).unwrap();
             assert!(new.starts_with("\n\nYour last step was stopped") && new.contains("From: Nadia") && !new.contains("The user wrote again"), "{new}");
         }
@@ -2628,6 +2670,7 @@ mod tests {
             while left(&company, &run) > 0 && start.elapsed() < Duration::from_secs(20) {
                 std::thread::sleep(Duration::from_millis(100));
             }
+            prompts_once(&keys, 2);
             assert_eq!((typed(&keys).matches("<esc>").count(), prompts(&keys).len()), (1, 2));
         }
 
@@ -2673,7 +2716,7 @@ mod tests {
             let run = dm(tmp.path(), &host, &company, &spec, "message-one");
             says(&run, Working);
             dm(tmp.path(), &host, &company, &spec, "message-two");
-            let text = typed(&keys);
+            let text = typed_once(&keys, |text| text.contains("message-two") && text.ends_with("<enter>"));
             assert!(text.starts_with("<esc><esc><paste>") && text.contains("message-two") && text.matches("<enter>").count() == 1, "{text}");
             assert_eq!(left(&company, &run), 0);
         }
@@ -2751,7 +2794,7 @@ mod tests {
             // You answered: it works again, and both go in, in order, in one paste.
             says(&run, Working);
             assert_eq!(wake::answer_now(&host.dir, &run.session_file, turn::DM), Delivery::Typed(2));
-            let text = typed(&keys);
+            let text = typed_once(&keys, |text| text.contains("message-three") && text.ends_with("<enter>"));
             assert!(text.find("message-two") < text.rfind("message-three") && text.matches("<enter>").count() == 1, "{text}");
         }
 

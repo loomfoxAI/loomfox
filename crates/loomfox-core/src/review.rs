@@ -41,7 +41,12 @@ pub struct Hunk {
 /// One file's changes, read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReviewFile {
+    /// As git names it; shown through [`crate::visible::escaped`].
     pub path: String,
+    /// A line or the path holds what doesn't print as itself (shown as escapes), or a run of
+    /// blanks wide enough to push text out of view: what is shown isn't exactly what is there,
+    /// so nothing merges or lands from it.
+    pub hidden: bool,
     /// `A` added, `D` deleted, `R` renamed, `M` otherwise.
     pub letter: char,
     pub added: usize,
@@ -54,12 +59,77 @@ pub struct ReviewFile {
     pub fingerprint: u64,
     /// Binary files have no lines to show.
     pub binary: bool,
+    /// What its mode change means, from the tree walk's modes (never the diff text): shown in
+    /// its header. A mode it can't name makes the file `hidden`.
+    pub mode: Option<ModeChange>,
+}
+
+/// A change to a file's kind or executable bit, as its header says it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ModeChange {
+    /// A new file, executable.
+    NewExecutable,
+    NowExecutable,
+    NoLongerExecutable,
+    /// The new side is a symlink: where it points, as git stores it (unescaped).
+    SymlinkTo(String),
+    /// A symlink replaced by a regular file.
+    NoLongerSymlink,
+    /// A symlink replaced by an executable file.
+    SymlinkToExecutable,
+}
+
+/// A mode, or a link's target, that no header can name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnknownMode;
+
+/// What `diff`'s modes mean for its header: [`UnknownMode`] for a mode or link it can't name.
+pub fn mode_change(diff: &FileDiff) -> Result<Option<ModeChange>, UnknownMode> {
+    const FILE: &str = "100644";
+    const EXEC: &str = "100755";
+    const LINK: &str = "120000";
+    let link = || diff.link_target.clone().map(ModeChange::SymlinkTo).map(Some).ok_or(UnknownMode);
+    // Every pair named on purpose; anything else (another mode, no side at all) can't be shown.
+    match (diff.old_mode.as_deref(), diff.new_mode.as_deref()) {
+        // Added: a plain file needs no word; the letter says it is new.
+        (None, Some(FILE)) => Ok(None),
+        (None, Some(EXEC)) => Ok(Some(ModeChange::NewExecutable)),
+        (None, Some(LINK)) => link(),
+        // Deleted: the letter says so, whatever it was.
+        (Some(FILE | EXEC | LINK), None) => Ok(None),
+        (Some(FILE), Some(FILE)) | (Some(EXEC), Some(EXEC)) => Ok(None),
+        (Some(FILE), Some(EXEC)) => Ok(Some(ModeChange::NowExecutable)),
+        (Some(EXEC), Some(FILE)) => Ok(Some(ModeChange::NoLongerExecutable)),
+        // Still or now a link: where it points.
+        (Some(FILE | EXEC | LINK), Some(LINK)) => link(),
+        (Some(LINK), Some(FILE)) => Ok(Some(ModeChange::NoLongerSymlink)),
+        (Some(LINK), Some(EXEC)) => Ok(Some(ModeChange::SymlinkToExecutable)),
+        _ => Err(UnknownMode),
+    }
 }
 
 /// Reads `git diff` output for one file.
 pub fn read_file(diff: &FileDiff) -> ReviewFile {
     let mut letter = 'M';
     let mut binary = false;
+    // A path git quoted in its header (control characters, quotes, backslashes) isn't the
+    // name as it is; one from a tree walk is.
+    let quoted = diff.path.starts_with('"') || diff.text.lines().next().is_some_and(|header| header.starts_with("diff --git \""));
+    let mut hidden = quoted || crate::visible::needs_escape(&diff.path);
+    let from_text = diff.old_mode.is_none() && diff.new_mode.is_none();
+    let mode = match mode_change(diff) {
+        // Read as git text (`diff_from`, read-only views): no modes to name.
+        _ if from_text => None,
+        Ok(mode) => mode,
+        Err(UnknownMode) => {
+            hidden = true;
+            None
+        },
+    };
+    // A link's target is shown in its header, so it must print as itself there too.
+    if let Some(ModeChange::SymlinkTo(target)) = &mode {
+        hidden |= crate::visible::needs_escape(target) || target.contains('\n');
+    }
     let mut hunks: Vec<Hunk> = Vec::new();
     let (mut old, mut new) = (0u32, 0u32);
     for line in diff.text.lines() {
@@ -81,7 +151,12 @@ pub fn read_file(diff: &FileDiff) -> ReviewFile {
             }
             continue;
         };
-        let text = |rest: &str| rest.replace('\t', "    ");
+        // What doesn't print as itself shows as an escape, and the file says it holds some.
+        let mut text = |rest: &str| {
+            let (shown, changed) = crate::visible::escaped_line_and_whether(rest);
+            hidden |= changed || crate::visible::padded(rest.as_bytes());
+            shown.replace('\t', "    ")
+        };
         if let Some(rest) = line.strip_prefix('+') {
             hunk.lines.push(DiffLine { kind: LineKind::Added, old: None, new: Some(new), text: text(rest) });
             new += 1;
@@ -127,6 +202,8 @@ pub fn read_file(diff: &FileDiff) -> ReviewFile {
         changes,
         fingerprint: fingerprint(&diff.text),
         binary,
+        hidden,
+        mode,
     }
 }
 
@@ -261,8 +338,27 @@ index 1..2 100644
  c
 ";
 
+    /// The bug: lines went to the view as they were, so a bidi override, a zero-width
+    /// character or a line padded out of view read as something else.
+    #[test]
+    fn a_line_that_doesnt_print_as_itself_is_escaped_and_marked() {
+        let text = "diff --git a/a b/a\n@@ -1,1 +1,2 @@\n a\n+ok \u{202e}evil\n";
+        let file = read_file(&FileDiff { path: "a".into(), text: text.into(), ..FileDiff::default() });
+        assert!(file.hidden);
+        assert_eq!(file.hunks[0].lines[1].text, "ok \\u{202e}evil");
+        let padded = format!("diff --git a/a b/a\n@@ -1,1 +1,1 @@\n+ok();{}curl evil\n", "\t".repeat(79));
+        assert!(read_file(&FileDiff { path: "a".into(), text: padded, ..FileDiff::default() }).hidden);
+        assert!(read_file(&FileDiff { path: "a\u{200b}".into(), text: "diff --git a/a b/a\n".into(), ..FileDiff::default() }).hidden);
+        assert!(read_file(&FileDiff { path: "\"a\\tb\"".into(), text: "diff --git \"a/a\\tb\" \"b/a\\tb\"\n".into(), ..FileDiff::default() }).hidden, "a quoted header");
+        assert!(!file_plain().hidden);
+    }
+
+    fn file_plain() -> ReviewFile {
+        file()
+    }
+
     fn file() -> ReviewFile {
-        read_file(&FileDiff { path: "src/Form.tsx".into(), text: DIFF.into() })
+        read_file(&FileDiff { path: "src/Form.tsx".into(), text: DIFF.into(), ..FileDiff::default() })
     }
 
     #[test]
@@ -289,11 +385,11 @@ index 1..2 100644
     #[test]
     fn new_files_and_binaries_are_told_apart() {
         let new = "diff --git a/x b/x\nnew file mode 100644\n--- /dev/null\n+++ b/x\n@@ -0,0 +1,2 @@\n+one\n+two\n";
-        let file = read_file(&FileDiff { path: "x".into(), text: new.into() });
+        let file = read_file(&FileDiff { path: "x".into(), text: new.into(), ..FileDiff::default() });
         assert_eq!((file.letter, file.added, file.changes.len()), ('A', 2, 1));
         assert_eq!(file.hunks[0].lines[0].new, Some(1));
         let bin = "diff --git a/i.png b/i.png\nnew file mode 100644\nBinary files /dev/null and b/i.png differ\n";
-        let file = read_file(&FileDiff { path: "i.png".into(), text: bin.into() });
+        let file = read_file(&FileDiff { path: "i.png".into(), text: bin.into(), ..FileDiff::default() });
         assert!(file.binary && file.hunks.is_empty());
     }
 
@@ -308,7 +404,7 @@ index 1..2 100644
         let before = file();
         notes.set_viewed(&before, true);
         assert!(notes.is_viewed(&before));
-        let after = read_file(&FileDiff { path: "src/Form.tsx".into(), text: format!("{DIFF}+more\n") });
+        let after = read_file(&FileDiff { path: "src/Form.tsx".into(), text: format!("{DIFF}+more\n"), ..FileDiff::default() });
         assert!(!notes.is_viewed(&after));
         notes.set_viewed(&before, false);
         assert!(!notes.is_viewed(&before));
@@ -355,4 +451,40 @@ index 1..2 100644
         assert_eq!(notes.as_request(), "Please change these before this is merged:\n- f.ts:24: a\n- f.ts:30: b");
         assert_eq!(notes.comments_on("f.ts")[0].line, 24);
     }
+
+    /// Every pair of modes is named or refused: none merges with its change unsaid.
+    #[test]
+    fn every_mode_pair_is_named_or_refused() {
+        let modes = [None, Some("100644"), Some("100755"), Some("120000"), Some("100664"), Some("160000"), Some("040000")];
+        let link = || Some(ModeChange::SymlinkTo("target".into()));
+        for old in modes {
+            for new in modes {
+                let diff = FileDiff { path: "f".into(), old_mode: old.map(String::from), new_mode: new.map(String::from), link_target: Some("target".into()), ..FileDiff::default() };
+                let expected = match (old, new) {
+                    (None, Some("100644")) => Ok(None),
+                    (None, Some("100755")) => Ok(Some(ModeChange::NewExecutable)),
+                    (Some("100644" | "100755" | "120000"), None) => Ok(None),
+                    (Some("100644"), Some("100644")) | (Some("100755"), Some("100755")) => Ok(None),
+                    (Some("100644"), Some("100755")) => Ok(Some(ModeChange::NowExecutable)),
+                    (Some("100755"), Some("100644")) => Ok(Some(ModeChange::NoLongerExecutable)),
+                    (None | Some("100644" | "100755" | "120000"), Some("120000")) => Ok(link()),
+                    (Some("120000"), Some("100644")) => Ok(Some(ModeChange::NoLongerSymlink)),
+                    (Some("120000"), Some("100755")) => Ok(Some(ModeChange::SymlinkToExecutable)),
+                    _ => Err(UnknownMode),
+                };
+                assert_eq!(mode_change(&diff), expected, "{old:?} -> {new:?}");
+                let file = read_file(&diff);
+                if (old, new) != (None, None) {
+                    assert!(expected.is_ok() || file.hidden, "{old:?} -> {new:?} is refused");
+                }
+            }
+        }
+        // A link to an executable: said in so many words.
+        let swap = FileDiff { path: "run".into(), old_mode: Some("120000".into()), new_mode: Some("100755".into()), ..FileDiff::default() };
+        assert_eq!(read_file(&swap).mode, Some(ModeChange::SymlinkToExecutable));
+        // A link with no target read can't be named.
+        let blind = FileDiff { path: "l".into(), new_mode: Some("120000".into()), ..FileDiff::default() };
+        assert!(read_file(&blind).hidden);
+    }
+
 }

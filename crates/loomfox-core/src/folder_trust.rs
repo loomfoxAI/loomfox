@@ -41,14 +41,105 @@ fn key_of(dir: &Path) -> String {
     dir.real_path().unwrap_or_else(|_| dir.to_path_buf()).to_string_lossy().into_owned()
 }
 
+/// The key Loomfox writes for `dir` in Claude Code's file: [`key_of`], with forward slashes on
+/// Windows, as Claude Code keys a folder there now (it moved from `C:\Users\…` to `C:/Users/…`;
+/// anthropics/claude-code#73317, #86685, #88418). Elsewhere the same as [`key_of`].
+fn claude_key(dir: &Path) -> String {
+    let key = key_of(dir);
+    if cfg!(windows) { key.replace('\\', "/") } else { key }
+}
+
+/// A key of Claude Code's file as Windows names a folder: no `\\?\` prefix, backslashes, and the
+/// drive letter in capitals, so `C:\x`, `C:/x` and `c:/x` read as one folder. Only used on Windows:
+/// elsewhere a backslash is a character of a file's name, and keys match exactly.
+fn windows_form(key: &str) -> String {
+    let key = key.strip_prefix(r"\\?\").unwrap_or(key);
+    let mut out = key.replace('/', "\\");
+    if out.as_bytes().get(1) == Some(&b':') && out.as_bytes()[0].is_ascii_alphabetic() {
+        out[..1].make_ascii_uppercase();
+    }
+    out
+}
+
+/// Whether `file_key`, a key of Claude Code's file, names the folder Loomfox keys as `key` (on
+/// Windows, `windows`: however it is spelt).
+fn names_folder_on(file_key: &str, key: &str, windows: bool) -> bool {
+    file_key == key || (windows && windows_form(file_key) == windows_form(key))
+}
+
+/// The entries of Claude Code's `projects` that name `dir`, the ones Claude Code goes by first:
+/// the key Loomfox writes ([`claude_key`]) when it is there, else other forward-slash spellings
+/// (another drive letter case), else the old backslash ones. Claude Code goes by the
+/// forward-slash entry on Windows now, whatever an older backslash one says.
+fn entries_for<'a>(projects: &'a serde_json::Map<String, serde_json::Value>, dir: &Path) -> Vec<(&'a String, &'a serde_json::Value)> {
+    entries_named(projects, &key_of(dir), &claude_key(dir), cfg!(windows))
+}
+
+/// [`entries_for`] the folder Loomfox keys as `key` and writes as `written`.
+fn entries_named<'a>(
+    projects: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    written: &str,
+    windows: bool,
+) -> Vec<(&'a String, &'a serde_json::Value)> {
+    let found: Vec<(&String, &serde_json::Value)> = projects.iter().filter(|(file_key, _)| names_folder_on(file_key, key, windows)).collect();
+    let rank = |file_key: &str| if file_key == written { 0 } else if !file_key.contains('\\') { 1 } else { 2 };
+    let Some(best) = found.iter().map(|(file_key, _)| rank(file_key)).min() else { return Vec::new() };
+    found.into_iter().filter(|(file_key, _)| rank(file_key) == best).collect()
+}
+
+/// The entry of Claude Code's state `state` (`~/.claude.json`, parsed) that Claude Code goes by
+/// for `dir` ([`entries_for`]).
+pub fn claude_entry<'a>(state: &'a serde_json::Value, dir: &Path) -> Option<&'a serde_json::Value> {
+    entries_for(state.get("projects")?.as_object()?, dir).into_iter().next().map(|(_, entry)| entry)
+}
+
+/// Whether the entries Claude Code goes by for the folder in `state` trust it: one says so and
+/// none says it isn't.
+fn trusted_named(state: &serde_json::Value, key: &str, written: &str, windows: bool) -> bool {
+    let Some(projects) = state.get("projects").and_then(|projects| projects.as_object()) else { return false };
+    let said: Vec<Option<bool>> = entries_named(projects, key, written, windows).iter().map(|(_, entry)| entry.get(ACCEPTED).and_then(|v| v.as_bool())).collect();
+    said.contains(&Some(true)) && !said.contains(&Some(false))
+}
+
+/// The key [`trust_claude`] sets for the folder Loomfox keys as `key` and writes as `written`:
+/// the entry Claude Code goes by when there is one (no second spelling), else `written`.
+fn write_key(state: Option<&serde_json::Value>, key: &str, written: &str, windows: bool) -> String {
+    state
+        .and_then(|state| state.get("projects")?.as_object())
+        .and_then(|projects| entries_named(projects, key, written, windows).first().map(|(file_key, _)| (*file_key).clone()))
+        .unwrap_or_else(|| written.to_string())
+}
+
+/// Every key of `state`'s `projects` that names the folder Loomfox keys as `key` and trusts it,
+/// spelt as the file spells it: what [`untrust_claude`] turns false.
+fn trusting_keys(state: &serde_json::Value, key: &str, windows: bool) -> Vec<String> {
+    state
+        .get("projects")
+        .and_then(|projects| projects.as_object())
+        .map(|projects| {
+            projects
+                .iter()
+                .filter(|(file_key, entry)| names_folder_on(file_key, key, windows) && entry.get(ACCEPTED).and_then(|v| v.as_bool()) == Some(true))
+                .map(|(file_key, _)| file_key.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Whether `file` records Claude Code's trust for `dir` itself.
 pub fn claude_trusted(file: &Path, dir: &Path) -> bool {
+    claude_trusts_key(file, &key_of(dir))
+}
+
+/// [`claude_trusted`] for the folder Loomfox keys as `key` ([`folder_key`]): one that may be gone.
+pub(crate) fn claude_trusts_key(file: &Path, key: &str) -> bool {
     let file = file.real_path().unwrap_or_else(|_| file.to_path_buf());
     let Some(value) = crate::read_regular(&file).and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok()) else {
         return false;
     };
-    value.get("projects").and_then(|projects| projects.get(key_of(dir))).and_then(|entry| entry.get(ACCEPTED)).and_then(|v| v.as_bool())
-        == Some(true)
+    let written = if cfg!(windows) { key.replace('\\', "/") } else { key.to_string() };
+    trusted_named(&value, key, &written, cfg!(windows))
 }
 
 /// What [`trust_claude`] did.
@@ -76,7 +167,10 @@ pub fn trust_claude(file: &Path, dir: &Path) -> Result<Trusted, String> {
     if claude_trusted(&file, dir) {
         return Ok(Trusted::Already);
     }
-    let key = key_of(dir);
+    // The entry Claude Code goes by when there is one (no second spelling of the folder),
+    // else a new one in the form it uses now.
+    let parsed: Option<serde_json::Value> = serde_json::from_str(&text).ok();
+    let key = write_key(parsed.as_ref(), &key_of(dir), &claude_key(dir), cfg!(windows));
     let changed = with_trust(&text, &key).ok_or_else(|| format!("{} isn't a settings file Loomfox can change safely.", file.display()))?;
     // Read back: the same document with that one key set, or nothing is written.
     let mut expected: serde_json::Value = serde_json::from_str(&text).map_err(|error| format!("{}: {error}", file.display()))?;
@@ -241,27 +335,15 @@ pub fn untrust_claude(file: &Path, dir: &Path) -> Result<bool, String> {
     };
     let text = crate::read_regular(&file).ok_or_else(|| format!("{} can't be read.", file.display()))?;
     let parsed: serde_json::Value = serde_json::from_str(&text).map_err(|error| format!("{}: {error}", file.display()))?;
-    let key = key_of(dir);
-    if parsed.get("projects").and_then(|projects| projects.get(&key)).and_then(|entry| entry.get(ACCEPTED)).and_then(|v| v.as_bool()) != Some(true) {
+    // Every spelling of the folder that trusts it, so none is left for Claude Code to go by.
+    let trusting = trusting_keys(&parsed, &key_of(dir), cfg!(windows));
+    if trusting.is_empty() {
         return Ok(false);
     }
-    let bytes = text.as_bytes();
     let unsafe_file = || format!("{} isn't a settings file Loomfox can change safely.", file.display());
-    let root = skip_ws(bytes, 0);
-    let found = members(bytes, root).ok_or_else(unsafe_file)?;
-    let projects = found.iter().find(|member| member.key == "projects").ok_or_else(unsafe_file)?;
-    let listed = members(bytes, projects.value).ok_or_else(unsafe_file)?;
-    let this = listed.iter().find(|member| member.key == key).ok_or_else(unsafe_file)?;
-    let fields = members(bytes, this.value).ok_or_else(unsafe_file)?;
-    let field = fields.iter().find(|member| member.key == ACCEPTED).ok_or_else(unsafe_file)?;
-    let changed = format!("{}false{}", &text[..field.value], &text[field.end..]);
-    let mut expected: serde_json::Value = serde_json::from_str(&text).map_err(|error| format!("{}: {error}", file.display()))?;
-    match expected.pointer_mut(&format!("/projects/{}/{ACCEPTED}", key.replace('~', "~0").replace('/', "~1"))) {
-        Some(value) => *value = serde_json::Value::Bool(false),
-        None => return Err(unsafe_file()),
-    }
-    if serde_json::from_str::<serde_json::Value>(&changed).ok() != Some(expected) {
-        return Err(unsafe_file());
+    let mut changed = text.clone();
+    for file_key in &trusting {
+        changed = without_trust(&changed, file_key).ok_or_else(unsafe_file)?;
     }
     crate::write_atomic(&file, changed.as_bytes()).map_err(|error| format!("{}: {error}", file.display()))?;
     Ok(true)
@@ -622,6 +704,24 @@ pub fn channel_created(company: &crate::Company, channel: &crate::channel::Chann
     Ok(())
 }
 
+/// `text` (a JSON object) with `projects[key].hasTrustDialogAccepted` (`key` exactly as the file
+/// spells it) turned from true to false and every other byte as it was. None when `text` isn't
+/// of that shape, or the result wouldn't read back as exactly that one change.
+fn without_trust(text: &str, key: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let root = skip_ws(bytes, 0);
+    let found = members(bytes, root)?;
+    let projects = found.iter().find(|member| member.key == "projects")?;
+    let listed = members(bytes, projects.value)?;
+    let this = listed.iter().find(|member| member.key == key)?;
+    let fields = members(bytes, this.value)?;
+    let field = fields.iter().find(|member| member.key == ACCEPTED)?;
+    let changed = format!("{}false{}", &text[..field.value], &text[field.end..]);
+    let mut expected: serde_json::Value = serde_json::from_str(text).ok()?;
+    *expected.pointer_mut(&format!("/projects/{}/{ACCEPTED}", key.replace('~', "~0").replace('/', "~1")))? = serde_json::Value::Bool(false);
+    (serde_json::from_str::<serde_json::Value>(&changed).ok()? == expected).then_some(changed)
+}
+
 /// `text` (a JSON object) with `projects[key].hasTrustDialogAccepted` set to true and every
 /// other byte as it was. None when `text` isn't an object of that shape.
 fn with_trust(text: &str, key: &str) -> Option<String> {
@@ -756,6 +856,124 @@ fn members(bytes: &[u8], at: usize) -> Option<Vec<Member>> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_windows_key_is_one_folder_however_it_is_spelt() {
+        assert_eq!(windows_form(r"C:\Users\ren\code"), r"C:\Users\ren\code");
+        assert_eq!(windows_form("c:/Users/ren/code"), r"C:\Users\ren\code");
+        assert_eq!(windows_form(r"\\?\C:\Users\ren\code"), r"C:\Users\ren\code");
+        assert!(names_folder_on("c:/Users/ren/code", r"C:\Users\ren\code", true));
+        assert!(!names_folder_on("C:/Users/ren/other", r"C:\Users\ren\code", true));
+        // Elsewhere a backslash is part of a name: only the exact key.
+        assert!(!names_folder_on(r"/home/ren\code", "/home/ren/code", false));
+        assert!(names_folder_on("/home/ren/code", "/home/ren/code", false));
+    }
+
+    #[test]
+    fn claude_code_goes_by_its_forward_slash_entry_on_windows() {
+        let (key, written) = (r"C:\Users\ren\code", "C:/Users/ren/code");
+        let trusted = |projects: serde_json::Value| trusted_named(&serde_json::json!({ "projects": projects }), key, written, true);
+        // Either spelling alone, any drive letter case.
+        assert!(trusted(serde_json::json!({ key: { ACCEPTED: true } })));
+        assert!(trusted(serde_json::json!({ written: { ACCEPTED: true } })));
+        assert!(trusted(serde_json::json!({ "c:/Users/ren/code": { ACCEPTED: true } })));
+        // The old backslash entry trusted and the forward-slash one not (#88418): Claude Code
+        // asks, so it isn't trusted.
+        assert!(!trusted(serde_json::json!({ key: { ACCEPTED: true }, written: { ACCEPTED: false } })));
+        assert!(trusted(serde_json::json!({ key: { ACCEPTED: false }, written: { ACCEPTED: true } })));
+        // Two drive letter cases that disagree (#86685): the one Loomfox writes decides.
+        assert!(trusted(serde_json::json!({ written: { ACCEPTED: true }, "c:/Users/ren/code": { ACCEPTED: false } })));
+        assert!(trusted(serde_json::json!({ "c:/Users/ren/code": { ACCEPTED: true }, key: { ACCEPTED: false } })));
+        assert!(!trusted(serde_json::json!({ "c:/Users/ren/code": { ACCEPTED: false }, key: { ACCEPTED: true } })));
+        assert!(!trusted(serde_json::json!({ "C:/Users/ren/other": { ACCEPTED: true } })));
+    }
+
+    /// Trust written, read and taken back with Windows keys, on every platform: what a grant and
+    /// a channel's delete do on Windows, from a file Claude Code has keyed either way or not at all.
+    #[test]
+    fn windows_keys_make_the_round_trip_trust_read_and_take_back() {
+        let (key, written) = (r"C:\Users\ren\co\channels\gone", "C:/Users/ren/co/channels/gone");
+        let starts = [
+            "{\"projects\": {}}\n".to_string(),
+            "{}".to_string(),
+            serde_json::json!({ "projects": { key: { ACCEPTED: false, "x": 1 } } }).to_string(),
+            serde_json::json!({ "projects": { "c:/Users/ren/co/channels/gone": { ACCEPTED: false } } }).to_string(),
+            serde_json::json!({ "projects": { key: { ACCEPTED: true }, written: { ACCEPTED: false } } }).to_string(),
+        ];
+        for text in starts {
+            let parse = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();
+            assert!(!trusted_named(&parse(&text), key, written, true), "{text}");
+            // Trust: the entry Claude Code goes by, or a new one as it keys folders now.
+            let set = write_key(Some(&parse(&text)), key, written, true);
+            let trusted = with_trust(&text, &set).unwrap();
+            assert!(trusted_named(&parse(&trusted), key, written, true), "{text} → {trusted}");
+            let spellings = parse(&trusted)["projects"].as_object().unwrap().len();
+            assert_eq!(spellings, parse(&text).get("projects").and_then(|p| p.as_object()).map_or(0, |p| p.len()).max(1), "no second spelling: {trusted}");
+            // Taken back: every spelling that trusts it.
+            let mut back = trusted.clone();
+            for file_key in trusting_keys(&parse(&trusted), key, true) {
+                back = without_trust(&back, &file_key).unwrap();
+            }
+            assert!(!trusted_named(&parse(&back), key, written, true), "{trusted} → {back}");
+            assert!(trusting_keys(&parse(&back), key, true).is_empty(), "{back}");
+        }
+    }
+
+    /// Claude Code's file keyed as Loomfox keys the folder, and as Claude Code on Windows does now
+    /// (forward slashes, drive letter in lower case): read, taken back and written to as one.
+    #[test]
+    fn trust_is_read_taken_back_and_written_in_either_key_form() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("code");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = tmp.path().join(".claude.json");
+        let forward = {
+            let key = key_of(&dir).replace('\\', "/");
+            if cfg!(windows) { key[..1].to_ascii_lowercase() + &key[1..] } else { key }
+        };
+        for form in [key_of(&dir), forward] {
+            let other = serde_json::json!({ "x": 1 });
+            std::fs::write(&file, serde_json::json!({ "projects": { &form: { ACCEPTED: true, "other": other } } }).to_string()).unwrap();
+            assert!(claude_trusted(&file, &dir), "{form}");
+            assert_eq!(trust_claude(&file, &dir).unwrap(), Trusted::Already, "{form}");
+            assert!(untrust_claude(&file, &dir).unwrap(), "{form}");
+            assert!(!claude_trusted(&file, &dir), "{form}");
+            let read = |file: &Path| serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(file).unwrap()).unwrap();
+            assert_eq!(read(&file)["projects"][&form][ACCEPTED], false, "{form}");
+            assert_eq!(read(&file)["projects"][&form]["other"]["x"], 1, "{form}");
+            // Trusted again: in that same entry, with no second spelling added.
+            assert_eq!(trust_claude(&file, &dir).unwrap(), Trusted::Written, "{form}");
+            assert!(claude_trusted(&file, &dir), "{form}");
+            assert_eq!(read(&file)["projects"][&form][ACCEPTED], true, "{form}");
+            assert_eq!(read(&file)["projects"].as_object().unwrap().len(), 1, "{form}");
+        }
+        // None yet: written as Claude Code keys it now.
+        std::fs::write(&file, "{}").unwrap();
+        trust_claude(&file, &dir).unwrap();
+        let read = serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(read["projects"][&claude_key(&dir)][ACCEPTED], true);
+        assert!(!claude_key(&dir).contains('\\'));
+    }
+
+    /// The two spellings disagreeing as in anthropics/claude-code#88418: not trusted; trust sets
+    /// the forward-slash entry Claude Code goes by, and taking it back clears both.
+    #[cfg(windows)]
+    #[test]
+    fn an_old_backslash_entry_never_passes_for_the_one_claude_code_reads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("code");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = tmp.path().join(".claude.json");
+        let (old, new) = (key_of(&dir), claude_key(&dir));
+        std::fs::write(&file, serde_json::json!({ "projects": { &old: { ACCEPTED: true }, &new: { ACCEPTED: false } } }).to_string()).unwrap();
+        assert!(!claude_trusted(&file, &dir));
+        assert_eq!(trust_claude(&file, &dir).unwrap(), Trusted::Written);
+        let read = || serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!((read()["projects"][&old][ACCEPTED].clone(), read()["projects"][&new][ACCEPTED].clone()), (true.into(), true.into()));
+        assert!(claude_trusted(&file, &dir));
+        assert!(untrust_claude(&file, &dir).unwrap());
+        assert_eq!((read()["projects"][&old][ACCEPTED].clone(), read()["projects"][&new][ACCEPTED].clone()), (false.into(), false.into()));
+    }
+
     fn scratch() -> (tempfile::TempDir, PathBuf, PathBuf) {
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join(".claude.json");
@@ -767,7 +985,6 @@ mod tests {
     #[test]
     fn trust_changes_only_its_own_key_and_keeps_every_other_byte() {
         let (_tmp, file, dir) = scratch();
-        let key = key_of(&dir);
         let before = "{\n  \"numStartups\": 42,\n  \"tipsHistory\": {\"a\": 1},\n  \"projects\": {\n    \"/Users/x/repo\": {\n      \"allowedTools\": [],\n      \"hasTrustDialogAccepted\": true\n    }\n  },\n  \"userID\": \"ab\\\"c\"\n}\n";
         std::fs::write(&file, before).unwrap();
         assert!(!claude_trusted(&file, &dir));
@@ -779,7 +996,7 @@ mod tests {
         assert!(after.starts_with(&before[..at]) && after.ends_with(&before[at..]), "{after}");
         let value: serde_json::Value = serde_json::from_str(&after).unwrap();
         assert_eq!(value["projects"]["/Users/x/repo"]["hasTrustDialogAccepted"], true);
-        assert_eq!(value["projects"][key.as_str()]["hasTrustDialogAccepted"], true);
+        assert_eq!(value["projects"][claude_key(&dir).as_str()]["hasTrustDialogAccepted"], true);
         assert_eq!((value["numStartups"].as_u64(), value["userID"].as_str()), (Some(42), Some("ab\"c")));
         assert_eq!(trust_claude(&file, &dir).unwrap(), Trusted::Already);
     }

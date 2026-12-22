@@ -62,6 +62,9 @@ pub(in crate::shell) enum PanelTab {
     Tasks,
 }
 
+/// A file the task's branch changed: its path, lines added and removed, and its mode change.
+pub(in crate::shell) type ChangedFile = (String, usize, usize, Option<loomfox_core::review::ModeChange>);
+
 /// What the page loads off the UI thread when it opens, and again after a change.
 pub(in crate::shell) struct TaskPageData {
     pub project_id: String,
@@ -75,8 +78,9 @@ pub(in crate::shell) struct TaskPageData {
     pub events: Vec<loomfox_core::activity::Event>,
     /// Its sub-tasks' runs, for the total with sub-tasks.
     pub child_runs: Vec<Run>,
-    /// Files its branch changed against its base; None when that can't be known.
-    pub files: Option<Vec<(String, usize, usize)>>,
+    /// Files its branch changed against its base, each with lines added and removed and its
+    /// mode change (named beside it); None when that can't be known.
+    pub files: Option<Vec<ChangedFile>>,
     /// Files its runs' agents changed, from their transcripts: (path in the worktree, when last,
     /// the bot), newest first.
     pub edits: Vec<(String, u64, Option<String>)>,
@@ -1017,8 +1021,9 @@ impl Shell {
             let changed = |item: &Task| -> Option<Vec<loomfox_core::git::FileDiff>> {
                 (item.started() && item.base.is_some() && project.repo().is_some()).then(|| task::diff(&project, item).ok()).flatten()
             };
-            // What Approve is bound to, read around the diff the page shows.
-            let (seen, files) = loomfox_core::land::seen_around(&project, &task, || changed(&task));
+            // What Approve is bound to, read around the diff the page shows: a diff that
+            // couldn't be read binds no head, so Approve can't land what wasn't shown.
+            let (seen, files) = loomfox_core::land::seen_with_diff(&project, &task);
             let report = std::fs::read_to_string(loomfox_core::orchestrate::report_file(&project, &task))
                 .ok()
                 .map(|text| text.trim().to_string())
@@ -1074,7 +1079,8 @@ impl Shell {
                 project_id,
                 files: files.map(|files| files.into_iter().map(|file| {
                     let (added, removed) = line_counts(&file.text);
-                    (file.path, added, removed)
+                    let mode = loomfox_core::review::read_file(&file).mode;
+                    (file.path, added, removed, mode)
                 }).collect()),
                 edits,
                 task,
@@ -2745,9 +2751,9 @@ impl Shell {
             let open = company.home.sessions.iter().find(|open| open.session.file == session.file);
             let handed = handed_in(session, &events) && !running;
             let (glyph, word) = match open {
-                _ if handed => (Glyph::Done, Glyph::Done.word().to_string()),
+                _ if handed => (Glyph::Done, Glyph::Done.label().to_string()),
                 Some(open) => (Glyph::of(&open.state), open.state.face(now).label),
-                None if running => (Glyph::Working, Glyph::Working.word().to_string()),
+                None if running => (Glyph::Working, Glyph::Working.label().to_string()),
                 None => run_outcome(session),
             };
             let who = session.fox.as_deref().unwrap_or(GOD);
@@ -2845,7 +2851,7 @@ impl Shell {
         if filter != 2 {
             let who = |fox: Option<&str>| fox.or(data.task.fox.as_deref()).map(name_of).unwrap_or_else(|| t!("task.an_agent").into_owned());
             let fallback = runs.iter().map(|run| run.session.last).max().or_else(|| loomfox_core::time::parse_rfc3339(&data.task.updated)).unwrap_or(now);
-            for (path, added, removed) in data.files.iter().flatten() {
+            for (path, added, removed, _) in data.files.iter().flatten() {
                 let edit = data.edits.iter().find(|(edited, ..)| edited == path);
                 let when = edit.map(|(_, at, _)| *at).unwrap_or(fallback);
                 let by = edit.and_then(|(_, _, fox)| fox.clone()).or_else(|| data.task.fox.clone());
@@ -3780,15 +3786,27 @@ impl Shell {
             (Some(_), true) => note(t!("task.no_changes").into_owned()),
             // Changed on its branch.
             (Some(branch), false) => group()
-                .children(files.iter().map(|(path, added, removed)| {
+                .children(files.iter().map(|(path, added, removed, mode)| {
                     div()
                         .flex()
                         .items_center()
+                        .when(mode.is_some(), |this| this.items_start())
                         .gap_2()
                         .py(px(4.0))
                         .text_xs()
                         .font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric())
-                        .child(div().flex_1().min_w_0().truncate().child(path.clone()))
+                        .child(match mode {
+                            // The path, then its mode on a line of its own, both wrapping: a long
+                            // link target never pushes the path out of view.
+                            Some(mode) => div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(div().min_w_0().whitespace_normal().child(path.clone()))
+                                .child(div().min_w_0().whitespace_normal().text_color(brand::apricot()).child(crate::shell::organisms::diff_view::mode_label(mode))),
+                            None => div().flex_1().min_w_0().truncate().child(path.clone()),
+                        })
                         .child(div().flex_none().text_color(brand::working()).child(format!("+{added}")))
                         .child(div().flex_none().text_color(gpui::rgb(0xF07A6A)).child(format!("−{removed}")))
                 }))

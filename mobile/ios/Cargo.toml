@@ -14,8 +14,24 @@ path = "src/main.rs"
 
 [dependencies]
 gpui = "0.3"
+# The phone link: wire format, pairing code and client. No GPUI, so its version is ours to pick.
+loomfox-link = { path = "../../crates/loomfox-link" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 # runtime_shaders: compile the Metal shaders at launch, so building needs no Metal Toolchain.
 gpui_platform = { version = "0.3", features = ["runtime_shaders"] }
 
 [target.'cfg(target_os = "ios")'.dependencies]
 gpui_platform_ios = "0.3"
+# The objc2 crates at the versions GPUI 0.3 pins, so they share one set of types with it.
+objc2 = "0.6"
+objc2-foundation = { version = "=0.3.2", features = ["NSArray", "NSDictionary", "NSString", "NSValue", "NSObject", "NSError"] }
+objc2-core-foundation = "=0.3.2"
+objc2-core-video = { version = "=0.3.2", features = ["CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVPixelBufferIOSurface"] }
+objc2-core-media = { version = "=0.3.2", features = ["CMSampleBuffer", "objc2-core-video"] }
+objc2-av-foundation = { version = "=0.3.2", features = ["AVCaptureDevice", "AVCaptureInput", "AVCaptureOutputBase", "AVCaptureMetadataOutput", "AVCaptureVideoDataOutput", "AVCaptureSession", "AVCaptureSessionPreset", "AVMediaFormat", "AVMetadataObject", "AVMetadataIdentifiers", "block2", "dispatch2", "objc2-core-media", "objc2-core-video"] }
+objc2-user-notifications = { version = "=0.3.2", features = ["UNUserNotificationCenter", "block2"] }
+block2 = "0.6"
+dispatch2 = "0.3"
+# The phone's key and the computer it trusts, kept in the Keychain.
+security-framework = "3"
