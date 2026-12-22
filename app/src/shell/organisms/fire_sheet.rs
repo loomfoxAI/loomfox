@@ -292,6 +292,9 @@ impl Shell {
                     if !back.steps_left.is_empty() {
                         said.push(t!("fire.steps_left", name = fired.name, steps = and_list(&back.steps_left)).into_owned());
                     }
+                    if !back.tasks_left.is_empty() {
+                        said.push(t!("fire.tasks_left", name = fired.name, tasks = and_list(&back.tasks_left)).into_owned());
+                    }
                     if back.grants_dropped > 0 {
                         said.push(t!("fire.allow_again", name = fired.name, count = back.grants_dropped).into_owned());
                     }

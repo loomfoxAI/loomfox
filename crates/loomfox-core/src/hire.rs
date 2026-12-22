@@ -433,7 +433,8 @@ pub fn run_call(program: &Path, call: &OneShotCall, path: &str, timeout: Duratio
     run_in(program, &call.args, &call.stdin, path, &call.cwd(), &call.env, timeout)
 }
 
-/// Makes `dir` the owner's alone (0700).
+/// Makes `dir` the owner's alone (0700). Windows folders are the user's already (no mode bits).
+#[cfg_attr(not(unix), allow(unused_variables))]
 fn private_dir(dir: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {

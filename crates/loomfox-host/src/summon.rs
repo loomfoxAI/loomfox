@@ -1717,6 +1717,7 @@ mod tests {
     }
 
     /// Claude Code's trust, for a stand-in agent.
+    #[cfg(unix)]
     static CLAUDE_TRUST: loomfox_core::agents::Caps = loomfox_core::agents::Caps { folder_trust: FolderTrust::ClaudeJson, ..loomfox_core::agents::NONE };
 
     /// A bot's next DM goes to its DM session still open from the last one, as mail: one

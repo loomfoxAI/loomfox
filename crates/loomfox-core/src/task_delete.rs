@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::platform::RealPath;
 use crate::project::ProjectKind;
+use crate::record_lock::RecordLock;
 use crate::task::{self, Blocked, Task};
 use crate::{Company, Project, activity, git, time};
 
@@ -157,6 +158,9 @@ pub struct Deleted {
     pub gone: Vec<Gone>,
     #[serde(default)]
     pub changes: Vec<Change>,
+    /// Tasks that still name what went, as they couldn't be changed: said to you, not kept.
+    #[serde(skip)]
+    pub missed: Vec<String>,
 }
 
 impl Deleted {
@@ -409,7 +413,7 @@ pub fn delete(company: &Company, project: &Project, key: &str, options: &Options
 
     // Nothing points at what went: tasks stop waiting for it, and sub-tasks kept lose it.
     let went: HashSet<String> = gone.iter().filter_map(|one| one.task.id.clone()).collect();
-    let changes = unhook(company, &went);
+    let (changes, missed) = unhook(company, &went);
     for (one, (p, t)) in gone.iter_mut().zip(&doomed) {
         for file in linked_sessions(p, t) {
             if relink(&file, None).is_ok()
@@ -425,7 +429,7 @@ pub fn delete(company: &Company, project: &Project, key: &str, options: &Options
             }
         }
     }
-    let deleted = Deleted { company: company.path.clone(), at: time::now(), task: TaskRef::of(project, &root), moved_to: bundle, gone, changes };
+    let deleted = Deleted { company: company.path.clone(), at: time::now(), task: TaskRef::of(project, &root), moved_to: bundle, gone, changes, missed };
     for one in &deleted.gone {
         let event = activity::Event::new(activity::verb::DELETED).task(one.task.id.clone().or_else(|| Some(one.task.key.clone())), &one.task.title);
         activity::append(&company.path, &event);
@@ -479,6 +483,12 @@ fn trash_one(project: &Project, task: &Task, bundle: &Path, ix: usize, all: &[(P
 
     let from = task::tasks_dir(project);
     for name in sidecars(project, task) {
+        // The task's own file moves under its lock: an edit that read it a moment ago can't write
+        // it back once it is in the Trash.
+        let lock = (name == format!("{}.md", task.stem)).then(|| RecordLock::take(&from.join(&name), "This task"));
+        if let Some(Err(error)) = lock {
+            return Err(fail(&one, format!("{} wasn't deleted: {error}", one.task.label())));
+        }
         if let Err(error) = std::fs::rename(from.join(&name), dir.join("tasks").join(&name)) {
             return Err(fail(&one, format!("Could not move {name} to the Trash, so {} wasn't deleted: {error}", one.task.label())));
         }
@@ -525,87 +535,63 @@ fn put_back(project: &Project, one: &Gone, bundle: &Path) -> Result<(), String> 
 }
 
 /// Takes the tasks in `went` (short ids) out of every task that stays: its `deps`, its
-/// `blocked`, its parent and its sub-task order. Each change is returned for [`undo`].
-fn unhook(company: &Company, went: &HashSet<String>) -> Vec<Change> {
-    let mut changes = Vec::new();
+/// `blocked`, its parent and its sub-task order. Each change is returned for [`undo`], and each
+/// task that couldn't be changed is said in the second list.
+fn unhook(company: &Company, went: &HashSet<String>) -> (Vec<Change>, Vec<String>) {
+    let (mut changes, mut missed) = (Vec::new(), Vec::new());
     if went.is_empty() {
-        return changes;
+        return (changes, missed);
     }
-    for (project, mut found) in all_tasks(company) {
+    for (project, found) in all_tasks(company) {
+        let points = found.deps.iter().any(|id| went.contains(id))
+            || found.blocked.as_ref().is_some_and(|blocked| went.contains(&blocked.by))
+            || found.parent.as_ref().is_some_and(|parent| went.contains(parent))
+            || task::subtask_order(&found).iter().any(|id| went.contains(id));
+        if !points {
+            continue;
+        }
         let (pid, key) = (project.id.clone(), found.key.clone());
-        let mut kept: Vec<String> = Vec::new();
-        let mut dropped: Vec<(String, usize)> = Vec::new();
-        for (at, dep) in found.deps.iter().enumerate() {
-            if went.contains(dep) { dropped.push((dep.clone(), at)) } else { kept.push(dep.clone()) }
-        }
-        if !dropped.is_empty()
-            && let Ok(updated) = task::set_deps(&project, &found, &kept)
-        {
-            found = updated;
-            changes.extend(dropped.into_iter().map(|(id, at)| Change::Deps { project: pid.clone(), key: key.clone(), id, at }));
-        }
-        if let Some(blocked) = found.blocked.clone().filter(|blocked| went.contains(&blocked.by))
-            && let Ok(updated) = task::set_blocked(&project, &found, None)
-        {
-            found = updated;
-            changes.push(Change::Blocked { project: pid.clone(), key: key.clone(), was: blocked });
-        }
-        if let Some(parent) = found.parent.clone().filter(|parent| went.contains(parent))
-            && let Ok(updated) = task::set_parent(&project, &found, None)
-        {
-            found = updated;
-            changes.push(Change::Parent { project: pid.clone(), key: key.clone(), was: parent });
-        }
-        let order = task::subtask_order(&found);
-        if order.iter().any(|id| went.contains(id)) {
-            let kept: Vec<String> = order.iter().filter(|id| !went.contains(*id)).cloned().collect();
-            if task::set_subtask_order(&project, &found, &kept).is_ok() {
-                for (at, id) in order.iter().enumerate().filter(|(_, id)| went.contains(*id)) {
-                    changes.push(Change::Order { project: pid.clone(), key: key.clone(), id: id.clone(), at });
-                }
-            }
+        match task::unhook(&project, &found, went) {
+            Ok(took) => changes.extend(took.into_iter().map(|hook| match hook {
+                task::Hook::Dep(id, at) => Change::Deps { project: pid.clone(), key: key.clone(), id, at },
+                task::Hook::Blocked(was) => Change::Blocked { project: pid.clone(), key: key.clone(), was },
+                task::Hook::Parent(was) => Change::Parent { project: pid.clone(), key: key.clone(), was },
+                task::Hook::Order(id, at) => Change::Order { project: pid.clone(), key: key.clone(), id, at },
+            })),
+            Err(error) => missed.push(format!("{} still names what was deleted: {error}", found.id.as_deref().unwrap_or(&found.key))),
         }
     }
-    changes
+    (changes, missed)
 }
 
-/// Puts back each change in `changes` that is still as [`unhook`] left it.
-fn rehook(company: &Company, changes: &[Change]) {
+/// Puts back each change in `changes` where nothing took its place since [`unhook`]. Each task
+/// that couldn't be changed is said.
+fn rehook(company: &Company, changes: &[Change]) -> Vec<String> {
     let projects = company.projects();
-    let find = |pid: &str, key: &str| {
-        let project = projects.iter().find(|project| project.id == pid)?;
-        Some((project, task::get(project, &[], key).ok().filter(|found| found.file.is_some())?))
-    };
+    let mut each: Vec<((String, String), Vec<task::Hook>)> = Vec::new();
     for change in changes {
-        match change {
-            Change::Deps { project, key, id, at } => {
-                if let Some((p, found)) = find(project, key).filter(|(_, found)| !found.deps.contains(id)) {
-                    let mut deps = found.deps.clone();
-                    deps.insert((*at).min(deps.len()), id.clone());
-                    let _ = task::set_deps(p, &found, &deps);
-                }
-            },
-            Change::Blocked { project, key, was } => {
-                if let Some((p, found)) = find(project, key).filter(|(_, found)| found.blocked.is_none()) {
-                    let _ = task::set_blocked(p, &found, Some(was.clone()));
-                }
-            },
-            Change::Parent { project, key, was } => {
-                if let Some((p, found)) = find(project, key).filter(|(_, found)| found.parent.is_none()) {
-                    let _ = task::set_parent(p, &found, Some(was));
-                }
-            },
-            Change::Order { project, key, id, at } => {
-                if let Some((p, found)) = find(project, key) {
-                    let mut order = task::subtask_order(&found);
-                    if !order.contains(id) {
-                        order.insert((*at).min(order.len()), id.clone());
-                        let _ = task::set_subtask_order(p, &found, &order);
-                    }
-                }
-            },
+        let (place, hook) = match change {
+            Change::Deps { project, key, id, at } => ((project, key), task::Hook::Dep(id.clone(), *at)),
+            Change::Blocked { project, key, was } => ((project, key), task::Hook::Blocked(was.clone())),
+            Change::Parent { project, key, was } => ((project, key), task::Hook::Parent(was.clone())),
+            Change::Order { project, key, id, at } => ((project, key), task::Hook::Order(id.clone(), *at)),
+        };
+        let place = (place.0.clone(), place.1.clone());
+        match each.iter_mut().find(|(at, _)| *at == place) {
+            Some((_, hooks)) => hooks.push(hook),
+            None => each.push((place, vec![hook])),
         }
     }
+    let mut missed = Vec::new();
+    for ((pid, key), hooks) in each {
+        let Some(project) = projects.iter().find(|project| project.id == pid) else { continue };
+        // Gone since: nothing to put back.
+        let Some(found) = task::get(project, &[], &key).ok().filter(|found| found.file.is_some()) else { continue };
+        if let Err(error) = task::rehook(project, &found, &hooks) {
+            missed.push(format!("{} doesn't name it again: {error}", found.id.as_deref().unwrap_or(&key)));
+        }
+    }
+    missed
 }
 
 /// Appends a `relinked` line to session file `file`: from now on it belongs to `task`.
@@ -693,7 +679,7 @@ pub fn undo(company: &Company, deleted: &Deleted, trash: &Path) -> Result<(), St
             failed.push(error);
         }
     }
-    rehook(company, &deleted.changes);
+    let missed = rehook(company, &deleted.changes);
     let approvals = crate::approval::list(&company.path);
     for (one, project) in deleted.gone.iter().zip(&places) {
         for name in &one.sessions {
@@ -717,6 +703,9 @@ pub fn undo(company: &Company, deleted: &Deleted, trash: &Path) -> Result<(), St
     let _ = std::fs::remove_dir(&deleted.moved_to);
     if let Some(path) = record_path(&company.path, deleted) {
         let _ = std::fs::remove_file(path);
+    }
+    if !missed.is_empty() {
+        return Err(format!("{label} came back, but {}", missed.join("; ")));
     }
     Ok(())
 }

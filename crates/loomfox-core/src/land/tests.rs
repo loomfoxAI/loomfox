@@ -475,3 +475,22 @@ fn a_branch_that_moves_while_the_page_reads_it_cannot_land() {
     let (still, _) = seen_around(&project, &task, || ());
     assert!(still.head.is_some(), "read again with nothing moving, it keeps the head");
 }
+
+/// Land on main, turned on for a repository that is then deleted and made again in the same
+/// place, is off for the new one, however the file system hands out folder numbers.
+#[test]
+fn a_repository_made_again_where_one_was_deleted_starts_off() {
+    let (_dir, project) = project(true);
+    let repo = project.path.join("repo");
+    let company = company_of(&project);
+    for round in 0..20 {
+        crate::project::set_land_on_main(&company, &project.id, true).unwrap();
+        assert_eq!(turned_on(&project).as_deref(), Some("main"), "round {round}");
+        std::fs::remove_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        run(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("README.md"), "another repository\n").unwrap();
+        commit_all(&repo, "Someone else's");
+        assert_eq!(turned_on(&Project::open(project.path.clone())), None, "round {round}: a different repository reads as on");
+    }
+}

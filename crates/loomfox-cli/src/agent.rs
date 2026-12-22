@@ -567,8 +567,9 @@ pub fn launch_agent(
     // undo what it just wrote.
     if let Some(item) = &task
         && item.agent.as_deref() != Some(spec.id.as_str())
+        && let Err(error) = task::set_agent(&project, item, Some(&spec.id))
     {
-        let _ = task::set_agent(&project, item, Some(&spec.id));
+        eprintln!("loomfox: the task still names its earlier agent: {error}");
     }
     let spawned = host.spawn(&plan.spec, GridSize::default(), meta);
     let (_terminal, info) = match spawned {

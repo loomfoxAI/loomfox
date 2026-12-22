@@ -210,7 +210,7 @@ impl Shell {
                                 .gap(px(8.0))
                                 .cursor_pointer()
                                 .hover(|this| this.text_color(theme.foreground))
-                                .child(icon(FOLDER).size(px(14.0)))
+                                .child(icon(FOLDER).size(px(14.0)).text_color(theme.muted_foreground))
                                 .child(div().min_w_0().truncate().child(project))
                                 .on_click(cx.listener(move |this, _, _, cx| this.open_project_page(&id, cx))),
                         )
@@ -270,7 +270,7 @@ impl Shell {
                         .rounded_full()
                         .height(px(30.0))
                         .padding_x(px(14.0))
-                        .leading(icon(CHECK).size(px(14.0)))
+                        .leading(icon(CHECK).size(px(14.0)).text_color(brand::ink()))
                         .disabled(self.tp.landing)
                         .on_click(cx.listener(|this, _, _, cx| this.approve_review(cx))),
                 ))
@@ -298,7 +298,7 @@ impl Shell {
                     .variant(ButtonVariant::Ghost)
                     .size(ButtonSize::Sm)
                     .rounded_full()
-                    .leading(icon(ROTATE_CCW).size(px(14.0)))
+                    .leading(icon(ROTATE_CCW).size(px(14.0)).text_color(crate::tokens::theme::ActiveTheme::theme(&**cx).foreground))
                     .on_click(cx.listener(|this, _, _, cx| this.reopen_review(cx))),
             )),
             _ => None,
@@ -407,7 +407,7 @@ impl Shell {
                     .gap(px(5.0))
                     .cursor_pointer()
                     .hover(|this| this.text_color(theme.foreground))
-                    .child(icon(FOLDER).size(px(13.0)))
+                    .child(icon(FOLDER).size(px(13.0)).text_color(theme.muted_foreground))
                     .child(name)
                     .on_click(cx.listener(move |this, _, _, cx| this.open_project_page(&id, cx))),
                 )
