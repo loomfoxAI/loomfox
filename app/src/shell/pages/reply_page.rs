@@ -771,7 +771,7 @@ impl Shell {
         let item = context.approval?;
         let title = full_title(item, context.task.map(|(_, _, task)| task));
         let (text, bold) = context_words(item, &title, context.question, now);
-        let (glyph, _) = crate::shell::pages::approval_detail::status_glyph(item.status);
+        let (glyph, _) = crate::shell::pages::approval_detail::outcome_glyph(item);
         let n = item.n;
         let strong = HighlightStyle { font_weight: Some(FontWeight::SEMIBOLD), color: Some(theme.foreground), ..Default::default() };
         Some(probed_wide(
@@ -1442,6 +1442,8 @@ mod tests {
             told: None,
             not_started: None,
             questions: Vec::new(),
+            outcome: None,
+            tries: Vec::new(),
             body: String::new(),
             file: std::path::PathBuf::new(),
         }

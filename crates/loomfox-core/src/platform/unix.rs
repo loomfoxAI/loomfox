@@ -143,6 +143,39 @@ pub fn process_alive(pid: u32) -> bool {
     unsafe { libc::kill(pid, 0) == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) }
 }
 
+/// The start time the kernel keeps, to the microsecond.
+#[cfg(target_os = "macos")]
+pub fn process_born(pid: u32) -> Option<String> {
+    let pid = i32::try_from(pid).ok()?;
+    let size = i32::try_from(size_of::<libc::proc_bsdinfo>()).ok()?;
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+    // SAFETY: the kernel writes at most `size` bytes into `info`, which is that big; it is read
+    // only when all of it was written.
+    let info = unsafe {
+        if libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, info.as_mut_ptr().cast(), size) != size {
+            return None;
+        }
+        info.assume_init()
+    };
+    Some(format!("{}.{:06}", info.pbi_start_tvsec, info.pbi_start_tvusec))
+}
+
+/// Clock ticks from the computer's start to the process's, with which start of the computer.
+#[cfg(target_os = "linux")]
+pub fn process_born(pid: u32) -> Option<String> {
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The second field is the program's name in brackets, which can hold spaces and brackets. The
+    // start is field 22, so the 20th after it.
+    let ticks = stat.rsplit_once(')')?.1.split_whitespace().nth(19)?;
+    Some(format!("{} {ticks}", boot.trim()))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn process_born(_pid: u32) -> Option<String> {
+    None
+}
+
 pub fn kill_group(pid: u32) {
     // killpg, not `/bin/kill -KILL -<pid>`: procps-ng's kill (Ubuntu 24.04) reads `-<pid>` after a
     // signal as another option and kills nothing. Never group 0 or 1, nor our own group.

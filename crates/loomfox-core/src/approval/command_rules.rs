@@ -182,26 +182,40 @@ pub fn rules(company: &Path) -> Vec<CommandRule> {
 }
 
 /// Lets `fox` in `company` run exactly `command` in folder `cwd` from now on. Refused unless it
-/// can have a rule.
-pub fn add_rule(company: &Path, fox: &str, cwd: &str, command: &str) -> Result<(), String> {
+/// can have a rule. Whether it is new: there was no such rule yet.
+pub fn add_rule(company: &Path, fox: &str, cwd: &str, command: &str) -> Result<bool, String> {
+    let (company, cwd, command) = rule_of(company, fox, cwd, command)?;
+    edit(|all| {
+        if all.iter().any(|rule| rule.company == company && rule.fox == fox && rule.cwd == cwd && rule.command == command) {
+            return (false, false);
+        }
+        all.push(CommandRule { company, fox: fox.to_string(), cwd, command, added: crate::time::now() });
+        (true, true)
+    })
+}
+
+/// Takes back the rule [`add_rule`] made from the same words.
+pub(super) fn take_back(company: &Path, fox: &str, cwd: &str, command: &str) -> Result<bool, String> {
+    let (company, cwd, command) = rule_of(company, fox, cwd, command)?;
+    remove_exact(&company, fox, &cwd, &command)
+}
+
+/// The company, folder and command a rule holds for these words.
+fn rule_of(company: &Path, fox: &str, cwd: &str, command: &str) -> Result<(String, String, String), String> {
     let Some(command) = simple_command(command) else { return Err("Always allow is only for one plain read-only command.".into()) };
     if fox.is_empty() {
         return Err("Always allow needs the bot.".into());
     }
     let Some(cwd) = canonical_cwd(cwd) else { return Err("Always allow needs the folder the command runs in.".into()) };
-    let company = canonical(company);
-    edit(|all| {
-        if all.iter().any(|rule| rule.company == company && rule.fox == fox && rule.cwd == cwd && rule.command == command) {
-            return (false, ());
-        }
-        all.push(CommandRule { company, fox: fox.to_string(), cwd, command: command.to_string(), added: crate::time::now() });
-        (true, ())
-    })
+    Ok((canonical(company), cwd, command.to_string()))
 }
 
 /// Takes back `fox`'s rule for `command` in `cwd`: it asks again next time. Whether there was one.
 pub fn remove_rule(company: &Path, fox: &str, cwd: &str, command: &str) -> Result<bool, String> {
-    let company = canonical(company);
+    remove_exact(&canonical(company), fox, cwd, command)
+}
+
+fn remove_exact(company: &str, fox: &str, cwd: &str, command: &str) -> Result<bool, String> {
     edit(|all| {
         let before = all.len();
         all.retain(|rule| !(rule.company == company && rule.fox == fox && rule.cwd == cwd && rule.command == command));
@@ -306,7 +320,7 @@ mod tests {
         let trust = own_state();
         let ((_one, north), (_two, south)) = (new_company(), new_company());
         let (a, b) = (north.clone(), south.clone());
-        meet(&trust, move || add_rule(&a, "nadia", &forge(&a), "date -u").unwrap(), move || add_rule(&b, "reed", &forge(&b), "uname -a").unwrap());
+        meet(&trust, move || assert!(add_rule(&a, "nadia", &forge(&a), "date -u").unwrap()), move || assert!(add_rule(&b, "reed", &forge(&b), "uname -a").unwrap()));
         assert_eq!(commands(&north), ["date -u"]);
         assert_eq!(commands(&south), ["uname -a"]);
     }
@@ -318,8 +332,23 @@ mod tests {
         add_rule(&company, "nadia", &forge(&company), "date -u").unwrap();
         let cwd = rules(&company)[0].cwd.clone();
         let (a, b) = (company.clone(), company.clone());
-        meet(&trust, move || add_rule(&a, "nadia", &forge(&a), "pwd").unwrap(), move || assert!(remove_rule(&b, "nadia", &cwd, "date -u").unwrap()));
+        meet(&trust, move || assert!(add_rule(&a, "nadia", &forge(&a), "pwd").unwrap()), move || assert!(remove_rule(&b, "nadia", &cwd, "date -u").unwrap()));
         assert_eq!(commands(&company), ["pwd"]);
+    }
+
+    #[test]
+    fn a_rule_taken_back_and_one_added_at_the_same_moment_both_end_up_right() {
+        let trust = own_state();
+        let (_dir, company) = new_company();
+        // Taken back while it reads, added meanwhile: the added one stays.
+        add_rule(&company, "nadia", &forge(&company), "date -u").unwrap();
+        let (a, b) = (company.clone(), company.clone());
+        meet(&trust, move || assert!(take_back(&a, "nadia", &forge(&a), "date -u").unwrap()), move || assert!(add_rule(&b, "nadia", &forge(&b), "pwd").unwrap()));
+        assert_eq!(commands(&company), ["pwd"]);
+        // Added while it reads, taken back meanwhile: the taken one stays gone.
+        let (a, b) = (company.clone(), company.clone());
+        meet(&trust, move || assert!(add_rule(&a, "nadia", &forge(&a), "uname -a").unwrap()), move || assert!(take_back(&b, "nadia", &forge(&b), "pwd").unwrap()));
+        assert_eq!(commands(&company), ["uname -a"]);
     }
 
     #[test]
