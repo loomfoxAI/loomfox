@@ -135,6 +135,17 @@ pub(in crate::shell) struct McpUi {
     /// Import: what other apps have that this agent doesn't, and the ones ticked.
     pub imports: Vec<mcp::Found>,
     pub import_off: HashSet<usize>,
+    /// The title's switch: Plugins rather than MCP servers, and its menu while open.
+    pub plugins_view: bool,
+    pub title_menu: bool,
+    /// The marketplaces' plugins (None: being read), Find a plugin, the agent chip (0 all,
+    /// 1 Claude Code, 2 Codex, 3 Gemini), Add marketplace's field while open, and the plugin
+    /// being installed.
+    pub plugins: Option<Vec<loomfox_agents::plugins::Plugin>>,
+    pub plugin_search: Entity<TextInput>,
+    pub plugin_filter: usize,
+    pub adding_market: bool,
+    pub market_input: Entity<TextInput>,
     pub loaded: HashMap<PathBuf, Loaded>,
     pub seen: Seen,
     /// Add server, while open; Edit opens it too, with the server it changes.
@@ -197,6 +208,13 @@ impl McpUi {
             pane: Pane::List,
             imports: Vec::new(),
             import_off: HashSet::new(),
+            plugins_view: false,
+            title_menu: false,
+            plugins: None,
+            plugin_search: cx.new(|cx| TextInput::new(cx).bare().placeholder(t!("plugins.find").to_string())),
+            plugin_filter: 0,
+            adding_market: false,
+            market_input: cx.new(|cx| TextInput::new(cx).placeholder(t!("plugins.market_placeholder").to_string())),
             loaded: HashMap::new(),
             seen: Seen::load(),
             adding: false,
@@ -340,6 +358,12 @@ impl Shell {
         vec![
             cx.subscribe(&self.mcp.search, |_, _, _: &InputEvent, cx| cx.notify()),
             cx.subscribe(&self.mcp.table_search, |_, _, _: &InputEvent, cx| cx.notify()),
+            cx.subscribe(&self.mcp.plugin_search, |_, _, _: &InputEvent, cx| cx.notify()),
+            cx.subscribe(&self.mcp.market_input, |this, _, event: &InputEvent, cx| {
+                if let InputEvent::Submit(_) = event {
+                    this.plugins_add_market(cx);
+                }
+            }),
             cx.subscribe(&self.mcp.add_target, |this, _, event: &InputEvent, cx| match event {
                 InputEvent::Change(text) => {
                     if !this.mcp.name_typed && this.mcp.editing.is_none() {
@@ -492,6 +516,7 @@ impl Shell {
         };
         let body = match (self.mcp.adding, self.mcp.pane) {
             (true, _) => self.mcp_add_form(&session, theme, cx),
+            (false, Pane::List) if self.mcp.plugins_view => self.plugins_pane(theme, cx),
             (false, Pane::Accounts) => self.mcp_accounts_pane(&session, theme, cx),
             (false, Pane::Import) => self.mcp_import_pane(&session, theme, cx),
             (false, Pane::List) => self.mcp_list(&session, theme, cx),
@@ -503,6 +528,7 @@ impl Shell {
             .flex_col()
             .child(body)
             .children(self.mcp_add_menu(&session, theme, cx))
+            .children(self.mcp_title_menu(&session, theme, cx))
             .children(self.mcp_toast(theme))
             .into_any_element()
     }
@@ -539,7 +565,7 @@ impl Shell {
                 div()
                     .flex()
                     .items_center()
-                    .child(div().flex_1().text_size(px(15.0)).font_weight(FontWeight::BOLD).text_color(brand::done()).child(t!("mcp.title").to_string()))
+                    .child(div().flex_1().flex().child(self.mcp_title_switch(t!("mcp.title").into(), theme, cx)))
                     .child(probed(
                         "mcp-add",
                         pill_button("mcp-add", t!("mcp.add_server").into(), false, Some(PLUS), theme).on_click(cx.listener(|this, _, _, cx| this.mcp_toggle_add_menu(cx))),

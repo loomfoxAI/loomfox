@@ -1470,6 +1470,20 @@ Use a connected account and Import from another app.
   with no conversation to resume isn't restarted. While the agent is Working it asks first:
   Restart when it's done (waits for it to stop working), Restart now, Cancel.
 
+The tab's title ("MCP servers ⌄") switches to **Plugins** (`organisms/mcp_plugins.rs`;
+Install a plugin in Add server's menu opens it too). `loomfox_agents::plugins` reads Claude
+Code's `~/.claude/plugins/known_marketplaces.json`, each marketplace's
+`.claude-plugin/marketplace.json` and `installed_plugins.json` (under `$CLAUDE_CONFIG_DIR` when
+set). A card counts what the plugin holds from its folder when it is on disk (the install, or a
+`./…` source inside the marketplace): `.mcp.json` servers, `skills/*/SKILL.md`,
+`commands/*.md`, `agents/*.md` (subagents) and `hooks/hooks.json` events; otherwise what the
+catalog entry declares. All agents: only MCP servers and skills; else Claude Code only. Chips:
+All, Claude Code, Codex and Gemini (the last two: All agents plugins). Install runs
+`claude plugin install <name>@<marketplace>`; Add marketplace runs
+`claude plugin marketplace add <source>`. Probes: `mcp-title`, `mcp-switch-servers|plugins`,
+`mcp-menu-plugin`, `plugins-install-<n>`, `plugins-filter-…`, `plugins-add-market`,
+`plugins-market-input`, `plugins-market-go`, `plugins-search`.
+
 Settings › Connectors has Bots (the company's connectors, unchanged) and Your agents: the same
 servers for the whole Mac in a table (Server, Set up in, Use in, Status), filters and search, Add
 server. Manage opens a row: Use it in (remove and add in the other scope), Add to Codex / Claude
@@ -1867,7 +1881,10 @@ notice (`dx self-update` would break the match).
   ChatGPT and Gemini connectors have no command that lists them, and claude.ai connectors not
   yet added to the account aren't listed anywhere Loomfox can read. Hover actions have no
   general Turn off: Claude Code has no command to turn one server off (only `/mcp` in a session),
-  so Turn off is on plugin servers only.
+  so Turn off is on plugin servers only. Plugins install in Claude Code only: Codex and Gemini
+  have no plugin command, so nothing is written for them, and the Codex and Gemini chips only
+  filter. The marketplace and install formats are from `claude plugin --help` and fixtures,
+  not a real install.
 
 - **Land on main when approved:** only the task page's Approve lands, and it lands only the
   commit the page read; a page left open while the bot commits more refuses until it is read
