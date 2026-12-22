@@ -265,6 +265,12 @@ const KNOWN: &[(&str, &str, &str)] = &[
 
 /// The known service `transport` reaches, by its URL's host or its command's package:
 /// (id, proper name).
+/// A known service's proper name by its id ("elevenlabs" is "ElevenLabs"): for a plugin of
+/// Anthropic's own marketplace, whose name is vouched for.
+pub fn service_name(id: &str) -> Option<&'static str> {
+    KNOWN.iter().find(|(_, known, _)| *known == id).map(|(_, _, name)| *name)
+}
+
 pub fn known_service(transport: &Transport) -> Option<(&'static str, &'static str)> {
     let host = url::Url::parse(&transport.url).ok().and_then(|url| url.host_str().map(str::to_ascii_lowercase));
     let package = |arg: &str| match arg.rfind('@') {
@@ -423,9 +429,11 @@ pub fn installed_plugin(home: &Path, plugin: &str) -> Result<String, Vec<String>
     }
 }
 
-/// `claude plugin enable` / `disable`'s arguments.
-pub fn plugin_switch_args(id: &str, on: bool) -> Vec<String> {
-    vec!["plugin".into(), if on { "enable" } else { "disable" }.into(), id.to_string()]
+/// `claude plugin enable` / `disable`'s arguments; None unless `id` is `name@marketplace` with
+/// both names plain ([`crate::plugins::valid_name`]), so it can't read as a flag.
+pub fn plugin_switch_args(id: &str, on: bool) -> Option<Vec<String>> {
+    let (name, market) = id.split_once('@')?;
+    (crate::plugins::valid_name(name) && crate::plugins::valid_name(market)).then(|| vec!["plugin".into(), if on { "enable" } else { "disable" }.into(), id.to_string()])
 }
 
 pub fn read_plugins(home: &Path) -> Vec<Server> {
@@ -455,10 +463,21 @@ pub fn read_plugins(home: &Path) -> Vec<Server> {
 }
 
 /// The servers of a plugin's folder (its `.mcp.json`), by their own names: to copy into an
-/// agent without plugins ([`copy_change`]).
+/// agent without plugins ([`copy_change`]). `${CLAUDE_PLUGIN_ROOT}`, which only Claude Code
+/// fills in, becomes the folder.
 pub fn plugin_servers(root: &Path) -> Vec<Server> {
     let Some(json) = read_json(&root.join(".mcp.json")) else { return Vec::new() };
-    servers_in(Some(json.get("mcpServers").unwrap_or(&json)), &Scope::User, Agent::Claude)
+    let folder = root.to_string_lossy();
+    let fill = |text: &mut String| *text = text.replace("${CLAUDE_PLUGIN_ROOT}", &folder);
+    let mut servers = servers_in(Some(json.get("mcpServers").unwrap_or(&json)), &Scope::User, Agent::Claude);
+    for server in &mut servers {
+        let transport = &mut server.transport;
+        fill(&mut transport.command);
+        fill(&mut transport.url);
+        transport.args.iter_mut().for_each(fill);
+        transport.env.values_mut().for_each(fill);
+    }
+    servers
 }
 
 /// Codex's servers: `[mcp_servers.<name>]` tables of its `config.toml`.
@@ -1709,8 +1728,12 @@ mod tests {
         assert_eq!(installed_plugin(home, "vercel"), Ok("vercel@official".to_string()));
         // Turned off: nothing to turn off.
         assert_eq!(installed_plugin(home, "off"), Err(Vec::new()));
-        assert_eq!(plugin_switch_args("off@official", false), ["plugin", "disable", "off@official"]);
-        assert_eq!(plugin_switch_args("off@official", true), ["plugin", "enable", "off@official"]);
+        assert_eq!(plugin_switch_args("off@official", false).unwrap(), ["plugin", "disable", "off@official"]);
+        assert_eq!(plugin_switch_args("off@official", true).unwrap(), ["plugin", "enable", "off@official"]);
+        // An id that could read as a flag is never passed on.
+        for id in ["--help@official", "off@-x", "off", "@official"] {
+            assert_eq!(plugin_switch_args(id, false), None, "{id}");
+        }
         std::fs::create_dir_all(home.join(".codex")).unwrap();
         std::fs::write(home.join(".codex/config.toml"), "model = \"o3\"\n[mcp_servers.context7]\ncommand = \"npx\"\nargs = [\"-y\", \"@upstash/context7-mcp\"]\n\n[mcp_servers.figma]\nurl = \"https://mcp.figma.com/mcp\"\n").unwrap();
 
@@ -2206,7 +2229,7 @@ mod tests {
         // One of them off: the other is the one.
         std::fs::write(home.join(".claude/settings.json"), r#"{"enabledPlugins": {"vercel@kitsune": false}}"#).unwrap();
         assert_eq!(installed_plugin(home, "vercel"), Ok("vercel@official".to_string()));
-        assert_eq!(plugin_switch_args("vercel@official", false), ["plugin", "disable", "vercel@official"]);
+        assert_eq!(plugin_switch_args("vercel@official", false).unwrap(), ["plugin", "disable", "vercel@official"]);
     }
 
     #[test]

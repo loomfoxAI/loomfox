@@ -178,7 +178,8 @@ impl Shell {
         self.mcp.notice = None;
         cx.notify();
         let job = cx.background_spawn(async move {
-            let out = mcp::run(Agent::Claude, &mcp::plugin_switch_args(&id, true), &home(), mcp::CHANGE_TIMEOUT)?;
+            let args = mcp::plugin_switch_args(&id, true).ok_or_else(|| t!("mcp.no_such_plugin", name = id).to_string())?;
+            let out = mcp::run(Agent::Claude, &args, &home(), mcp::CHANGE_TIMEOUT)?;
             if out.ok() { Ok(()) } else { Err(out.said()) }
         });
         self.plugins_after(job, t!("plugins.done_on", name = shown).into(), cx);
@@ -521,13 +522,13 @@ impl Shell {
         };
         // A brand's mark and name only for Anthropic's own marketplace.
         let mark = if plugin.official {
-            crate::shell::atoms::logos::connector_logo(&loomfox_core::worker::Connector { id: plugin.name.clone(), name: mcp::pretty(&plugin.name), ..Default::default() }, 26.0)
+            crate::shell::atoms::logos::connector_logo(&loomfox_core::worker::Connector { id: plugin.name.clone(), name: shown_name(plugin), ..Default::default() }, 26.0)
         } else {
             crate::shell::atoms::logos::letter_mark(&plugin.id(), &plugin.name, 26.0)
         };
         let description = if plugin.description.is_empty() { None } else { Some(plugin.description.clone()) };
         let origin = if plugin.market_source.is_empty() { plugin.marketplace.clone() } else { format!("{} · {}", plugin.marketplace, plugin.market_source) };
-        let to_codex = (plugin.installed && parts.every_agent() && parts.servers > 0 && plugin.root.is_some() && !installing).then(|| {
+        let to_codex = (self.mcp.installed.contains(&mcp::Target::Codex) && plugin.installed && parts.every_agent() && parts.servers > 0 && plugin.root.is_some() && !installing).then(|| {
             let copy = plugin.clone();
             probed(
                 format!("plugins-to-codex-{ix}"),
@@ -574,14 +575,11 @@ impl Shell {
     /// Before Install: the plugin's full id, where it comes from, and whether it can run hooks
     /// or its contents are unknown; Install only from here.
     fn plugin_confirm(&self, ix: usize, plugin: &Plugin, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let source = if plugin.source.is_empty() { plugin.market_source.clone() } else { plugin.source.clone() };
-        let warning = if !plugin.parts.known {
-            Some(t!("plugins.confirm_unknown"))
-        } else if plugin.parts.runs_hooks() {
-            Some(t!("plugins.confirm_hooks"))
-        } else {
-            None
-        };
+        let source = plugin.origin();
+        let warning = plugin.caution().map(|caution| match caution {
+            plugins::Caution::Unknown => t!("plugins.confirm_unknown"),
+            plugins::Caution::Hooks => t!("plugins.confirm_hooks"),
+        });
         let install = plugin.clone();
         probed(
             format!("plugins-confirm-{ix}"),
@@ -625,5 +623,8 @@ impl Shell {
 /// A plugin's name as shown: a brand's proper name only for Anthropic's marketplace, else as
 /// written.
 fn shown_name(plugin: &Plugin) -> String {
-    if plugin.official { mcp::pretty(&plugin.name) } else { plugin.name.clone() }
+    if !plugin.official {
+        return plugin.name.clone();
+    }
+    mcp::service_name(&plugin.name).map_or_else(|| mcp::pretty(&plugin.name), str::to_string)
 }

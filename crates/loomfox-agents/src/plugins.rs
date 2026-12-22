@@ -73,10 +73,41 @@ pub struct Plugin {
     pub official: bool,
 }
 
+/// What Install warns of before it runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Caution {
+    /// Not on disk: nothing about it is known until Claude Code fetches it.
+    Unknown,
+    /// Its files run hooks (or name hook files that couldn't be read).
+    Hooks,
+}
+
 impl Plugin {
     /// `name@marketplace`, what `claude plugin install` takes.
     pub fn id(&self) -> String {
         format!("{}@{}", self.name, self.marketplace)
+    }
+
+    /// What Install asks you to weigh first, if anything.
+    pub fn caution(&self) -> Option<Caution> {
+        if !self.parts.known {
+            Some(Caution::Unknown)
+        } else if self.parts.runs_hooks() {
+            Some(Caution::Hooks)
+        } else {
+            None
+        }
+    }
+
+    /// Where its code comes from, as Install says it: a folder of its marketplace with the
+    /// marketplace's source, else its own repo or URL.
+    pub fn origin(&self) -> String {
+        let folder = self.source.is_empty() || self.source.starts_with("./") || !self.source.contains(['/', ':']);
+        match (folder, self.market_source.is_empty()) {
+            (true, false) if self.source.is_empty() => self.market_source.clone(),
+            (true, false) => format!("{} ({})", self.market_source, self.source),
+            _ => self.source.clone(),
+        }
     }
 }
 
@@ -340,7 +371,7 @@ pub fn note_company_market(company: &Path, name: &str) -> std::io::Result<()> {
 /// The marketplace an add of `source` brought: a name not in `before`, else the one already
 /// known from that source.
 pub fn added_market(before: &[Marketplace], after: &[Marketplace], source: &str) -> Option<String> {
-    let source = source.trim().trim_end_matches('/').trim_end_matches(".git");
+    let source = source.trim().trim_start_matches("https://github.com/").trim_end_matches('/').trim_end_matches(".git");
     after
         .iter()
         .find(|market| !before.iter().any(|old| old.name == market.name))
@@ -555,6 +586,9 @@ mod tests {
         let plugins = other.path().join(".claude/plugins");
         market(&plugins, "claude-plugins-official", "someone/claude-plugins-official", serde_json::json!([{"name": "vercel"}]));
         assert!(!read_catalog(&plugins)[0].official);
+        // An official plugin of a known service takes its proper name.
+        assert_eq!(crate::mcp::service_name("elevenlabs"), Some("ElevenLabs"));
+        assert_eq!(crate::mcp::service_name("kitsune-tools"), None);
     }
 
     #[test]
@@ -570,19 +604,36 @@ mod tests {
         let after = [at("official", "anthropics/claude-plugins-official"), at("kitsune", "kitsune/plugins")];
         assert_eq!(added_market(&before, &after, "kitsune/plugins").as_deref(), Some("kitsune"));
         // Added before: found by where it comes from.
-        assert_eq!(added_market(&after, &after, "https://github.com/kitsune/plugins.git".trim_start_matches("https://github.com/")).as_deref(), Some("kitsune"));
+        assert_eq!(added_market(&after, &after, "https://github.com/kitsune/plugins.git").as_deref(), Some("kitsune"));
         assert_eq!(added_market(&after, &after, "nobody/else"), None);
     }
 
     #[test]
     fn a_plugins_servers_go_to_codex_without_their_secrets() {
         let root = tempfile::tempdir().unwrap();
-        write(&root.path().join(".mcp.json"), r#"{"mcpServers": {"voice": {"command": "npx", "args": ["-y", "voice-mcp"], "env": {"VOICE_KEY": "sk-secret"}}}}"#);
+        write(&root.path().join(".mcp.json"), r#"{"mcpServers": {"voice": {"command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/server.js"], "env": {"VOICE_KEY": "sk-secret"}}}}"#);
         let servers = crate::mcp::plugin_servers(root.path());
         assert_eq!(servers.iter().map(|server| server.name.as_str()).collect::<Vec<_>>(), ["voice"]);
+        // Only Claude Code fills in the plugin's folder; Codex gets it written out.
+        assert_eq!(servers[0].transport.args, [format!("{}/server.js", root.path().display())]);
         let change = crate::mcp::copy_change(&servers[0], crate::mcp::Target::Codex, root.path());
         assert_eq!(change.missing, ["VOICE_KEY"]);
         assert!(change.steps.iter().all(|step| step.target == crate::mcp::Target::Codex && !step.args.iter().any(|arg| arg.contains("sk-secret"))));
+    }
+
+    #[test]
+    fn install_names_where_a_plugin_comes_from_and_what_it_may_do() {
+        let plugin = |source: &str, parts: Parts| Plugin { name: "x".into(), marketplace: "kitsune".into(), market_source: "kitsune-studio/plugins".into(), source: source.into(), parts, ..Plugin::default() };
+        let known = Parts { known: true, servers: 1, ..Parts::default() };
+        assert_eq!(plugin("./tools", known.clone()).caution(), None);
+        assert_eq!(plugin("./tools", known.clone()).origin(), "kitsune-studio/plugins (./tools)");
+        assert_eq!(plugin("acme/remote", Parts::default()).caution(), Some(Caution::Unknown));
+        assert_eq!(plugin("acme/remote", Parts::default()).origin(), "acme/remote");
+        assert_eq!(plugin("", known.clone()).origin(), "kitsune-studio/plugins");
+        let hooked = Parts { hooks: vec!["Stop".into()], ..known.clone() };
+        assert_eq!(plugin("./tools", hooked).caution(), Some(Caution::Hooks));
+        let unread = Parts { unread_hooks: true, ..known };
+        assert_eq!(plugin("./tools", unread).caution(), Some(Caution::Hooks));
     }
 
     #[test]
