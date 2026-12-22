@@ -335,6 +335,8 @@ mod tests {
             meta: json!({"session": file.to_string_lossy()}),
             input_idle_ms: None,
             last_input_ms: None,
+            draft: None,
+            sent_ms: None,
             at_trust: false,
         }
     }

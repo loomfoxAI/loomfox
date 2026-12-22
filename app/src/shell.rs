@@ -1526,6 +1526,13 @@ pub(in crate::shell) fn launch_of(id: Option<&str>, name: Option<&str>) -> Launc
 // Screenshot check hooks.
 #[cfg(feature = "screenshot")]
 impl Shell {
+    /// `count` messages wait for what is typed in the active tab.
+    pub(crate) fn screenshot_mail_waits(&self, count: usize, cx: &mut Context<Self>) {
+        if let Some(view) = self.active_tab().and_then(OpenTab::terminal) {
+            view.update(cx, |view, cx| view.screenshot_mail_waits(count, cx));
+        }
+    }
+
     /// Types `text` into the active tab.
     pub fn type_into_active(&self, text: &str, cx: &App) {
         if let Some(view) = self.active_tab().and_then(OpenTab::terminal) {

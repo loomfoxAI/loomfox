@@ -196,6 +196,8 @@ pub struct CellSnapshot {
     pub italic: bool,
     pub underline: bool,
     pub strikeout: bool,
+    /// Drawn faint (SGR 2), as agents draw the hint in an empty prompt.
+    pub dim: bool,
     /// The first half of a double-width character; the next cell is its spacer.
     pub wide: bool,
     /// The second half of a double-width character: draw nothing.
@@ -215,6 +217,7 @@ impl Default for CellSnapshot {
             italic: false,
             underline: false,
             strikeout: false,
+            dim: false,
             wide: false,
             spacer: false,
             link: 0,
@@ -518,6 +521,7 @@ impl Terminal {
                 italic: flags.contains(Flags::ITALIC),
                 underline: flags.intersects(Flags::ALL_UNDERLINES),
                 strikeout: flags.contains(Flags::STRIKEOUT),
+                dim: flags.contains(Flags::DIM),
                 wide: flags.contains(Flags::WIDE_CHAR),
                 spacer,
                 link,
