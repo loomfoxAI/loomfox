@@ -661,6 +661,64 @@ pub fn respawn(host: &Arc<Host>, file: &Path, agents: &[AgentSpec], size: GridSi
     spawn(host, file, plan_in(&host.dir, file, agents)?, size)
 }
 
+/// What [`restart`] says when the session's agent can't resume its conversation: restarting it
+/// would lose it, so it isn't.
+pub const NO_CONVERSATION: &str = "Its conversation can't be resumed, so it wasn't restarted.";
+
+/// How the running session in `file` restarts in place ([`restart`]): planned as a lost one is,
+/// refused unless its agent resumes its own conversation. Nothing is stopped or written.
+pub fn plan_restart(host_dir: &Path, file: &Path, agents: &[AgentSpec]) -> Result<Recovery, String> {
+    let recovery = plan_in(host_dir, file, agents)?;
+    if !recovery.restored || recovery.agent.is_none() {
+        return Err(NO_CONVERSATION.into());
+    }
+    Ok(recovery)
+}
+
+/// Before its program is stopped for a restart: its end on file as one that went with the host,
+/// so its run isn't ended (the stop then records nothing new, as an end on file stands) and
+/// [`spawn`] reopens it.
+pub fn mark_restarting(file: &Path) {
+    loomfox_core::run_end::end_session(file, loomfox_core::run_end::How::HostLost);
+}
+
+/// A session stopped to restart in place ([`stop_for_restart`]), ready to start again
+/// ([`start_restarted`]); its claim is held until then.
+pub struct Restart {
+    recovery: Recovery,
+    _claim: std::fs::File,
+}
+
+/// Stops the session in `file`, which `host` runs as `id`, to restart it in place: refused, with
+/// nothing stopped, when its agent can't resume its conversation. Waits for the program to go,
+/// so two never run on one conversation. Off the UI thread: it waits.
+pub fn stop_for_restart(host: &Arc<Host>, file: &Path, id: u64, agents: &[AgentSpec]) -> Result<Restart, String> {
+    let claim = claim(&host.dir, file, std::time::Duration::ZERO)?;
+    let recovery = plan_restart(&host.dir, file, agents)?;
+    mark_restarting(file);
+    host.kill_session(id).map_err(|error| error.to_string())?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let listed = host.list().map_err(|error| error.to_string())?;
+        if !listed.iter().any(|info| info.id == id && info.exited.is_none()) {
+            break;
+        }
+        if std::time::Instant::now() > deadline {
+            return Err("Its agent didn't stop.".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    Ok(Restart { recovery, _claim: claim })
+}
+
+/// Starts a session [`stop_for_restart`] stopped, in its place: the same session file, run,
+/// folder and conversation (Claude Code's `--resume <id>`), so it picks up what changed in its
+/// settings (an MCP server added or signed in to). The terminal, the host's word on it, and
+/// whether it resumed its conversation.
+pub fn start_restarted(host: &Arc<Host>, file: &Path, restart: Restart, size: GridSize) -> Result<(Terminal, Info, bool), String> {
+    spawn(host, file, restart.recovery, size)
+}
+
 /// What [`respawn`] says of a session the host runs again by the time it would start it.
 pub const RUNS_AGAIN: &str = "It runs again already.";
 
@@ -844,6 +902,34 @@ mod tests {
         let chosen = restart.plan.conversation.clone().expect("a new id of Loomfox's choosing");
         assert_eq!(restart.plan.args[..2], ["--session-id".to_string(), chosen]);
         assert!(!restart.plan.args.iter().any(|arg| arg == "--resume"));
+    }
+
+    /// A restart for an MCP server resumes the same conversation in the same file, and its run
+    /// isn't ended by the stop: one whose conversation can't be resumed isn't restarted at all.
+    #[test]
+    fn a_restart_resumes_its_own_conversation_or_does_not_happen() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = "47ce54bd-0000-4000-8000-000000000001";
+        let lines = vec![
+            start("'claude' '--session-id' '47ce54bd-0000-4000-8000-000000000001'"),
+            serde_json::json!({"ts": "2026-12-12T15:40:00Z", "event": "status", "status": "idle", "detail": "Stop"}),
+        ];
+        let file = session_file(dir.path(), &lines);
+        let recovery = plan_restart(dir.path(), &file, &catalog::builtins()).unwrap();
+        assert!(recovery.restored);
+        assert_eq!(recovery.plan.args[..2], ["--resume".to_string(), id.to_string()]);
+        mark_restarting(&file);
+        assert_eq!(loomfox_core::run_end::exit_line(&file).and_then(|(_, how)| how).as_deref(), Some("host_lost"));
+        assert!(lost_with_host(&file), "read as one to start again in its place");
+        // The program's own end, recorded when it stops, doesn't change that.
+        loomfox_core::run_end::end_session(&file, loomfox_core::run_end::How::Exited(Some(0)));
+        assert_eq!(loomfox_core::run_end::exit_line(&file).and_then(|(_, how)| how).as_deref(), Some("host_lost"));
+
+        let fresh = tempfile::tempdir().unwrap();
+        let none = session_file(fresh.path(), &[start("'claude' --settings '{}'")]);
+        assert_eq!(plan_restart(fresh.path(), &none, &catalog::builtins()).err().as_deref(), Some(NO_CONVERSATION));
+        let shell = session_file(&fresh.path().join("shell"), &[serde_json::json!({"ts": "2026-12-12T15:39:02Z", "event": "start", "session": "s", "agent": "shell", "cmd": "zsh"})]);
+        assert!(plan_restart(fresh.path(), &shell, &catalog::builtins()).is_err(), "a shell has no conversation to keep");
     }
 
     /// A bot's session cut off with the host comes back on Ollama when the bot runs there: the
