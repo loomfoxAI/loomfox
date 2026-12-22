@@ -1105,6 +1105,9 @@ pub fn task(global: &Global, command: TaskCommand) -> Result<Out> {
             if stopped > 0 {
                 text.push_str(&format!(" {stopped} task{} stopped waiting for it.", if stopped == 1 { "" } else { "s" }));
             }
+            for missed in &gone.missed {
+                text.push_str(&format!(" {missed}"));
+            }
             let value = json!({
                 "deleted": gone.gone.iter().map(|one| json!({ "project": one.task.project, "key": one.task.key, "id": one.task.id, "title": one.task.title })).collect::<Vec<_>>(),
                 "trash": gone.moved_to,

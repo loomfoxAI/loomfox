@@ -355,12 +355,13 @@ pub fn land(project: &Project, task: &Task, target: &str, head: Option<&str>) ->
 /// the screen shows.
 fn hold(project: &Project, task: &Task, why: &Refused) -> String {
     let id = task.id.clone().unwrap_or_else(|| task.key.clone());
-    let words = format!("{id} didn't land on main. {} Merge it or open a pull request from Code mode.", why.words.trim_end());
+    let mut words = format!("{id} didn't land on main. {} Merge it or open a pull request from Code mode.", why.words.trim_end());
     let reason = format!("{HELD} {}", why.words.trim_end());
     if let Ok(current) = task::get(project, &[], &task.key)
         && current.status == TaskStatus::Review
+        && let Err(error) = task::set_blocked(project, &current, Some(Blocked { by: "you".into(), reason }))
     {
-        let _ = task::set_blocked(project, &current, Some(Blocked { by: "you".into(), reason }));
+        words = format!("{words} It couldn't be marked as waiting on you: {error}");
     }
     if !why.filed
         && let Some(company) =

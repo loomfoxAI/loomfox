@@ -278,6 +278,17 @@ Reads the `~/loomfox` folder described in `~/loomfox/README.md`:
     (a hire, a connector) is done with the lock held, just before the answer is saved: if it fails
     you are told why, and the request still waits. An approval's file changed by hand in an editor isn't locked:
     a change of Loomfox's at that moment can replace yours.
+  - A task's file is changed the same way: every setter goes through `task::update`, which
+    takes the task's lock, reads the file, applies the change to what it says now and writes it
+    back; what that sets off (the activity log, channels) comes after the lock is let go. So the
+    app, a bot's `loomfox` and the host can change one task at once and each change stays: an
+    append (`task edit --append`) adds to what is there, and a label or a dependency you add or
+    take off is added to or taken from the list as it is now, so one added meanwhile elsewhere
+    stays. Deleting a task moves its file under the same lock, so an edit that read it just before
+    can't write it back. A folder from before tasks gets one file however many change it at once.
+    A change that can't get the lock writes nothing and says "This task is being changed
+    elsewhere in Loomfox, so nothing was saved. Try again." A task file changed by hand in an
+    editor isn't locked: a change of Loomfox's at that moment can replace yours, or yours its.
   - What follows a decision is one path for the app (approval page, chat cards, Approve plan)
     and `loomfox approval approve|request-changes|decline`: `decided::follow_up` (core) writes
     it, `loomfox_host::decided::start` starts its runs. An approved plan step (a kickoff's
