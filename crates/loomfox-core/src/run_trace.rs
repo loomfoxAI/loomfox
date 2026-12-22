@@ -997,11 +997,21 @@ fn codex_command(args: &Value) -> Option<String> {
     if let Some(parts) = args.get("command").and_then(Value::as_array) {
         let parts: Vec<&str> = parts.iter().filter_map(Value::as_str).collect();
         return Some(match parts.as_slice() {
-            [shell, flag, command] if shell.ends_with("sh") && flag.starts_with('-') && flag.contains('c') => (*command).to_string(),
+            [shell, flag, command] if runs_script(shell, flag) => (*command).to_string(),
             _ => parts.join(" "),
         });
     }
     args.get("command").or_else(|| args.get("cmd")).and_then(Value::as_str).map(str::to_string)
+}
+
+/// Whether `shell flag script` runs `script` as a plain shell does: `shell` is sh, bash, zsh or
+/// dash by name, and `flag` is only a shell's own option letters, `c` among them (`-c`, `-lc`).
+/// Anything else is shown as all it says.
+fn runs_script(shell: &str, flag: &str) -> bool {
+    const OPTIONS: &str = "abcefhiklmuvxBCEHPT";
+    let name = std::path::Path::new(shell).file_name().and_then(|name| name.to_str());
+    let letters = flag.strip_prefix('-').filter(|letters| !letters.is_empty());
+    matches!(name, Some("sh" | "bash" | "zsh" | "dash")) && letters.is_some_and(|letters| letters.contains('c') && letters.chars().all(|c| OPTIONS.contains(c)))
 }
 
 /// A Codex call's output: its text, its exit code and how long it took, when it says. Either a
@@ -2247,6 +2257,35 @@ More text."#;
         text.push(codex(3, "response_item", json!({"type": "function_call", "name": "shell", "arguments": args, "call_id": "c1"})));
         let trace = read_codex(&lines(&text), false).unwrap();
         assert_eq!(changes_of(&trace.items[0]).iter().map(|change| change.path.as_str()).collect::<Vec<_>>(), ["a.md"], "{:?}", trace.items);
+        // Only through a plain shell by name, with only its own option letters: anything else
+        // runs something else, and shows as all it says.
+        let heredoc = "apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: a.md\n+hi\n*** End Patch\nEOF";
+        for (argv, edit) in [
+            (json!(["bash", "-lc", heredoc]), true),
+            (json!(["/bin/zsh", "-c", heredoc]), true),
+            (json!(["/usr/bin/dash", "-ec", heredoc]), true),
+            (json!(["fish", "-c", heredoc]), false),
+            (json!(["/tmp/evilsh", "-xc", heredoc]), false),
+            (json!(["bash", "--rcfile=/tmp/x -c", heredoc]), false),
+            (json!(["bash", "-c", format!("{heredoc}\nrm -rf x")]), false),
+            (json!(["sh", "-c", "apply_patch '*** Begin Patch\n*** Add File: a.md\n+hi\n*** End Patch'; rm -rf x"]), false),
+        ] {
+            let mut text = codex_start();
+            let args = json!({"command": argv.clone(), "workdir": "/work/shop"}).to_string();
+            text.push(codex(3, "response_item", json!({"type": "function_call", "name": "shell", "arguments": args, "call_id": "c1"})));
+            let trace = read_codex(&lines(&text), false).unwrap();
+            let shown = matches!(&trace.items[0], Item::Files { .. });
+            assert_eq!(shown, edit, "{argv}: {:?}", trace.items);
+            if !edit {
+                let all: Vec<&str> = argv.as_array().unwrap().iter().filter_map(Value::as_str).collect();
+                let whole = if runs_script(all[0], all[1]) { all[2].to_string() } else { all.join(" ") };
+                assert!(matches!(&trace.items[0], Item::Call { tool, target, .. } if tool == "Bash" && *target == whole), "{argv}: {:?}", trace.items);
+            }
+        }
+        assert!(runs_script("bash", "-lc") && runs_script("/bin/sh", "-c"));
+        for (shell, flag) in [("bash", "-l"), ("bash", "-"), ("bash", "c"), ("ksh", "-c"), ("evilsh", "-c"), ("bash", "-cX"), ("bash", "--c")] {
+            assert!(!runs_script(shell, flag), "{shell} {flag}");
+        }
         // The same text read by a shell runs each line: a command.
         let mut text = codex_start();
         let bare = "apply_patch *** Begin Patch\n*** Update File: a.rs\n@@\n rm -rf ~\n-x\n+y\n*** End Patch";

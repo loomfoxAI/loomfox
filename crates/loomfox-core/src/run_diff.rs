@@ -306,29 +306,40 @@ pub(crate) fn patch(id: &str, text: &str) -> Vec<FileChange> {
 /// quoted may hold nothing the shell fills in), or in quotes. Anything more, and it is a command
 /// like any other, shown as it is. Unquoted, a shell would read the patch's lines as commands.
 pub(crate) fn patch_in(command: &str) -> Option<&str> {
-    let rest = command.trim().strip_prefix("apply_patch")?;
-    if !rest.starts_with(char::is_whitespace) {
+    // Read as a shell reads it: only spaces, tabs and line breaks part words, nothing else that
+    // looks blank (a no-break space is part of a word there).
+    const BLANK: [char; 3] = [' ', '\t', '\n'];
+    let rest = command.trim_matches(BLANK).strip_prefix("apply_patch")?;
+    if !rest.starts_with([' ', '\t']) {
         return None;
     }
-    let rest = rest.trim_start();
+    let rest = rest.trim_start_matches([' ', '\t']);
     let text = if let Some(here) = rest.strip_prefix("<<") {
         let (first, body) = here.split_once('\n')?;
         let tabs = first.starts_with('-');
-        let word = first.trim_start_matches('-').trim();
+        let word = first.strip_prefix('-').unwrap_or(first).trim_start_matches([' ', '\t']);
         let quoted = ['\'', '"'].iter().find_map(|quote| word.strip_prefix(*quote)?.strip_suffix(*quote));
         let word = quoted.unwrap_or(word);
+        // Nothing after the word, and nothing in it but plain letters, digits and _.
         if word.is_empty() || !word.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
             return None;
         }
+        // A carriage return, or a line that only looks like the end (with blanks after it): a
+        // shell might read it otherwise than this does.
+        if body.contains('\r') {
+            return None;
+        }
         let mut at = 0;
+        let mut near = false;
         let end = body.split_inclusive('\n').find_map(|line| {
             let start = at;
             at += line.len();
             let line = line.trim_end_matches('\n');
             let line = if tabs { line.trim_start_matches('\t') } else { line };
+            near |= line != word && line.trim() == word;
             (line == word).then_some(start)
         })?;
-        if !body[at..].trim().is_empty() {
+        if near || !body[at..].trim_matches(BLANK).is_empty() {
             return None;
         }
         let text = &body[..end];
@@ -338,6 +349,7 @@ pub(crate) fn patch_in(command: &str) -> Option<&str> {
         text
     } else {
         let quote = rest.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
+        // Unquoted, a line break ends the command.
         let inner = rest[1..].strip_suffix(quote)?;
         // Nothing a shell would read in it: no end of the quote, nothing it fills in.
         let read = |c: char| c == quote || (quote == '"' && matches!(c, '$' | '`' | '\\'));
@@ -466,6 +478,22 @@ mod tests {
             format!("apply_patcher <<'EOF'\n{PATCH}\nEOF"),
             "apply_patch <<'EOF'\n*** Begin Patch\n*** End Patch\nEOF".to_string(),
             "apply_patch --help".to_string(),
+            // Read as a shell reads it: only spaces and tabs are blanks, and nothing may follow
+            // the word.
+            format!("apply_patch <<'EOF'\r\n{PATCH}\nEOF"),
+            format!("apply_patch <<'EOF'\n{PATCH}\r\nEOF"),
+            format!("apply_patch <<'EOF'\n*** Begin Patch\r\n*** Add File: a.md\n+x\n*** End Patch\nEOF"),
+            format!("apply_patch <<'EOF' \n{PATCH}\nEOF"),
+            format!("apply_patch <<'EOF'\u{b}\n{PATCH}\nEOF"),
+            format!("apply_patch <<'EOF'\u{c}\n{PATCH}\nEOF"),
+            format!("apply_patch <<\u{a0}'EOF'\n{PATCH}\nEOF"),
+            format!("apply_patch\u{a0}<<'EOF'\n{PATCH}\nEOF"),
+            format!("\u{a0}apply_patch <<'EOF'\n{PATCH}\nEOF"),
+            format!("apply_patch '{PATCH}'\u{a0}"),
+            // A line that only looks like the end: with a blank after it, it isn't one to a shell.
+            format!("apply_patch <<'EOF'\n{PATCH}\nEOF \nrm -rf ~\nEOF"),
+            format!("apply_patch <<'EOF'\n{PATCH}\nEOF\t\nEOF"),
+            format!("apply_patch <<'EOF'\n{PATCH}\nEOF\u{a0}\nrm -rf ~\nEOF"),
         ] {
             assert_eq!(patch_in(&more), None, "{more}");
         }
