@@ -14,7 +14,7 @@
 //! The rule the app follows: done work folds into one line, running and failed work stays open
 //! ([`Item::open`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -39,6 +39,10 @@ pub enum Ask {
     Denied,
     /// The run ended while it waited: nobody answered, and it didn't run.
     Unanswered,
+    /// Loomfox said no itself, without asking you (too long to show you whole): told by the
+    /// whole result of a Claude Code call that failed with no exit code, nobody having been asked.
+    /// Never set for Codex.
+    Refused,
 }
 
 /// What a group of quiet tool calls did.
@@ -404,16 +408,27 @@ impl Trace {
 pub struct Prompt {
     pub at: u64,
     pub detail: String,
+    /// The call it is about, by its tool and whole input
+    /// ([`crate::approval::command::call_key`]), when the hook named it (`{"event":"asked"}` on
+    /// the line before). None: only its cut words say.
+    pub key: Option<String>,
 }
 
 /// The permission prompts in a session file's text, oldest first, with when each was answered
 /// (the next status that isn't one); None while it waits.
 pub fn prompts(session_text: &str) -> Vec<(Prompt, Option<u64>)> {
     let mut out: Vec<(Prompt, Option<u64>)> = Vec::new();
+    // The call the line before named, for the prompt on this line only.
+    let mut named: Option<String> = None;
     for line in session_text.lines() {
         let Ok(value) = serde_json::from_str::<Value>(line) else { continue };
         let at = value.get("ts").and_then(Value::as_str).and_then(time::parse_rfc3339).unwrap_or(0);
         let event = value.get("event").and_then(Value::as_str);
+        let call = named.take();
+        if event == Some("asked") {
+            named = value.get("key").and_then(Value::as_str).filter(|id| !id.is_empty()).map(str::to_string);
+            continue;
+        }
         if event == Some("exit") {
             if let Some(last) = out.last_mut().filter(|(_, answered)| answered.is_none()) {
                 last.1 = Some(at);
@@ -426,7 +441,7 @@ pub fn prompts(session_text: &str) -> Vec<(Prompt, Option<u64>)> {
         let status = value.get("status").and_then(Value::as_str).unwrap_or_default();
         let detail = value.get("detail").and_then(Value::as_str).unwrap_or_default();
         if status == "needs_you" && detail.starts_with("Allow ") {
-            out.push((Prompt { at, detail: detail.to_string() }, None));
+            out.push((Prompt { at, detail: detail.to_string(), key: call }, None));
         } else if let Some(last) = out.last_mut().filter(|(_, answered)| answered.is_none()) {
             last.1 = Some(at);
         }
@@ -436,6 +451,10 @@ pub fn prompts(session_text: &str) -> Vec<(Prompt, Option<u64>)> {
 
 /// What Claude Code writes as the result of a tool call you said no to.
 const DENIED: &str = "The user doesn't want to proceed with this tool use";
+
+/// What Claude Code writes in the transcript when its turn is cut short with Esc (also "… for
+/// tool use]").
+const CUT_SHORT: &str = "[Request interrupted by user";
 
 /// Tools that only read, folded together.
 const READS: [&str; 4] = ["Read", "Grep", "Glob", "LS"];
@@ -459,17 +478,30 @@ pub fn turn_end(session_text: &str) -> Option<u64> {
 /// ([`prompts`]); `live`: its program still runs, so steps without an end are running (else
 /// stopped).
 pub fn read(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool) -> Trace {
-    read_until(text, prompts, live, None)
+    read_until(text, prompts, live, None, &|_| false)
 }
 
 /// [`read`], its agent having said its turn ended at `ended` ([`turn_end`]): a step without an
 /// end that began by then stopped with that turn, even while its program still runs. One that
 /// began after it (a turn its session file doesn't tell of yet, as Codex says only when a turn
-/// ends) still runs.
-pub fn read_until(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool, ended: Option<u64>) -> Trace {
+/// ends) still runs. `refused`: whether Loomfox's hook kept a refusal of the call with this key
+/// ([`crate::approval::command::call_key`], [`crate::approval::command::refused`]).
+pub fn read_until(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool, ended: Option<u64>, refused: &dyn Fn(&str) -> bool) -> Trace {
     let mut trace = Trace::default();
     // Each call's row, by its id; and when it was asked for.
     let mut calls: HashMap<String, (usize, u64)> = HashMap::new();
+    // What each quiet call (a read, an edit) named, for one refused without asking you.
+    // With the whole of what it named, uncut, for a request about it.
+    let mut quiet: HashMap<String, (String, String, String)> = HashMap::new();
+    // Each call's tool and whole input as a key ([`crate::approval::command::call_key`]): what
+    // a permission prompt and a refusal name it by.
+    let mut keys: HashMap<String, String> = HashMap::new();
+    // When each call's result came in.
+    let mut ended_at: HashMap<String, u64> = HashMap::new();
+    // Every call each files row ever had, by id, in order.
+    let mut row_calls: HashMap<usize, Vec<String>> = HashMap::new();
+    // The lines each edit call added and removed, to take a refused one's back off its row.
+    let mut call_lines: HashMap<String, (usize, usize)> = HashMap::new();
     // How many calls of each files row wait for their result.
     let mut open_files: HashMap<usize, usize> = HashMap::new();
     let mut plan_at: Option<usize> = None;
@@ -506,6 +538,12 @@ pub fn read_until(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool, end
             Some("user") => {
                 let parts = content.as_array().cloned().unwrap_or_default();
                 let results: Vec<&Value> = parts.iter().filter(|part| part.get("type").and_then(Value::as_str) == Some("tool_result")).collect();
+                // Esc, or a new message sent over its turn: that turn is over. A note of Claude
+                // Code's own, never an input or a turn: what you send next begins one.
+                if results.is_empty() && result_text(content).trim_start().starts_with(CUT_SHORT) {
+                    (waiting_on_agent, answered) = (false, true);
+                    continue;
+                }
                 // A meta line (a hook's note, a command's caveat) is not an input to answer.
                 let meta = value.get("isMeta").and_then(Value::as_bool) == Some(true);
                 if results.is_empty() && !meta {
@@ -523,9 +561,18 @@ pub fn read_until(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool, end
                     let id = result.get("tool_use_id").and_then(Value::as_str).unwrap_or_default();
                     let output = result_text(result.get("content").unwrap_or(&Value::Null));
                     let failed = result.get("is_error").and_then(Value::as_bool) == Some(true);
-                    let denied = failed && output.contains(DENIED);
+                    // Loomfox's own no (too long to show you): its hook's own record of refusing this
+                    // call, and a result that is that no and nothing else (no exit code: it never
+                    // ran). Either alone is just a failure.
+                    let refusal = failed
+                        && exit_code(&output).is_none()
+                        && output.trim() == crate::approval::command::TOO_LONG
+                        && keys.get(id).is_some_and(|key| refused(key));
+                    // Words that hold Loomfox's own no are never taken for yours either.
+                    let denied = failed && output.contains(DENIED) && !output.contains(crate::approval::command::TOO_LONG);
                     input_at = at.or(input_at);
                     waiting_on_agent = true;
+                    ended_at.entry(id.to_string()).or_insert(at.unwrap_or(0));
                     let Some((row, asked_at)) = calls.get(id).copied() else { continue };
                     let secs = at.map(|at| at.saturating_sub(asked_at));
                     match trace.items.get_mut(row) {
@@ -536,6 +583,8 @@ pub fn read_until(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool, end
                                 *ask = Some(Ask::Denied);
                             } else if ask.is_some() {
                                 *ask = Some(Ask::Approved);
+                            } else if refusal {
+                                *ask = Some(Ask::Refused);
                             }
                             *shown = (!denied).then(|| last_lines(&output, OUTPUT_LINES)).filter(|text| !text.trim().is_empty());
                             *log = (!denied).then(|| ends(&output, LOG_LINES)).filter(|text| !text.trim().is_empty()).map(String::into_boxed_str);
@@ -553,9 +602,49 @@ pub fn read_until(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool, end
                                 }
                             }
                         },
-                        Some(Item::Files { state, .. }) => {
+                        Some(Item::Files { state, targets, .. }) => {
                             let left = open_files.entry(row).or_default();
                             *left = left.saturating_sub(1);
+                            // Refused by Loomfox without asking you: a row of its own that says
+                            // so, as a command's would; the edits row keeps every other call, and
+                            // every file another call of it named.
+                            if let Some((tool, target, _)) = quiet.get(id).filter(|_| refusal).cloned() {
+                                let ids = row_calls.entry(row).or_default();
+                                let alone = ids.as_slice() == [id.to_string()];
+                                ids.retain(|other| other != id);
+                                let named_by_another = ids.iter().any(|other| quiet.get(other).is_some_and(|(_, named, _)| *named == target));
+                                if let Some((added, removed)) = call_lines.remove(id)
+                                    && let Some(lines) = edits.get_mut(&row)
+                                {
+                                    *lines = (lines.0.saturating_sub(added), lines.1.saturating_sub(removed));
+                                }
+                                let refused = Item::Call {
+                                    id: id.to_string(),
+                                    tool,
+                                    target: target.clone(),
+                                    description: None,
+                                    secs,
+                                    output: Some(output.clone()),
+                                    state: State::Failed,
+                                    ask: Some(Ask::Refused),
+                                    tests: None,
+                                    log: None,
+                                    exit: None,
+                                };
+                                if alone {
+                                    edits.remove(&row);
+                                    trace.items[row] = refused;
+                                } else {
+                                    if !named_by_another {
+                                        targets.retain(|other| *other != target);
+                                    }
+                                    if *state == State::Running && *left == 0 {
+                                        *state = State::Done;
+                                    }
+                                    trace.items.push(refused);
+                                }
+                                continue;
+                            }
                             if failed && !denied {
                                 *state = State::Failed;
                             } else if *state == State::Running && *left == 0 {
@@ -617,6 +706,7 @@ pub fn read_until(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool, end
                             let tool = part.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
                             let input = part.get("input").unwrap_or(&Value::Null);
                             let asked = at.unwrap_or(0);
+                            keys.insert(id.clone(), crate::approval::command::call_key(&tool, input));
                             input_at = at.or(input_at);
                             if tool == "TodoWrite" {
                                 let steps = plan(input);
@@ -678,6 +768,7 @@ pub fn read_until(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool, end
                                 None
                             };
                             if let Some(verb) = verb {
+                                quiet.insert(id.clone(), (tool.clone(), target.clone(), named_whole(&tool, input)));
                                 if let Some(Item::Files { verb: last, targets, state }) = trace.items.last_mut()
                                     && *last == verb
                                     && *state != State::Failed
@@ -691,8 +782,10 @@ pub fn read_until(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool, end
                                 }
                                 let row = trace.items.len() - 1;
                                 *open_files.entry(row).or_default() += 1;
+                                row_calls.entry(row).or_default().push(id.clone());
                                 if verb == FilesVerb::Edit {
                                     let (added, removed) = edit_lines(&tool, input);
+                                    call_lines.insert(id.clone(), (added, removed));
                                     let lines = edits.entry(row).or_default();
                                     *lines = (lines.0 + added, lines.1 + removed);
                                 }
@@ -716,43 +809,72 @@ pub fn read_until(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool, end
             meta.lines = Some(lines);
         }
     }
-    // Permission prompts: each to the call it was about, the latest one asked before it.
-    for (prompt, _answered) in prompts {
-        let call = trace.items.iter().enumerate().rev().find_map(|(row, item)| match item {
-            Item::Call { id, tool, target, ask: None, .. } if asks_about(&prompt.detail, tool, target) => {
-                let asked = calls.get(id).map(|(_, at)| *at).unwrap_or(0);
-                (asked <= prompt.at).then_some(row)
-            },
-            _ => None,
+    // Permission prompts: each to the call the hook named by its tool and whole input (the
+    // latest asked by then whose result hadn't come in yet, not another prompt's). One it didn't name, or no call has, is a row
+    // of its own with only its cut words, never matched to a call by them. Rows are added once
+    // every prompt has found its call, so none moves a row another prompt goes by.
+    let mut taken: HashSet<&str> = HashSet::new();
+    let mut added: Vec<(usize, usize, Item, Meta)> = Vec::new();
+    for (n, (prompt, _answered)) in prompts.iter().enumerate() {
+        let named = prompt.key.as_deref().and_then(|key| {
+            calls
+                .iter()
+                .filter(|(id, (row, asked))| {
+                    *row != usize::MAX
+                        && *asked <= prompt.at
+                        && ended_at.get(id.as_str()).is_none_or(|ended| *ended > prompt.at)
+                        && keys.get(*id).is_some_and(|of| of == key)
+                        && !taken.contains(id.as_str())
+                })
+                .max_by_key(|(_, (row, asked))| (*asked, *row))
+                .map(|(id, (row, _))| (id.as_str(), *row))
         });
-        match call {
-            Some(row) => {
-                if let Some(Item::Call { ask, state, .. }) = trace.items.get_mut(row) {
-                    *ask = Some(if *state == State::Running { Ask::Waiting } else { Ask::Approved });
-                }
-            },
-            // A prompt about a quiet call (an edit): that call gets its own row.
-            None => {
-                if let Some(row) = trace.items.iter().rposition(|item| matches!(item, Item::Files { state: State::Running, .. })) {
-                    let (tool, target) = prompt_words(&prompt.detail);
-                    let meta = Meta { lines: None, ..trace.meta[row].clone() };
-                    trace.meta.insert(row + 1, meta);
-                    trace.items.insert(row + 1, Item::Call {
-                        id: format!("prompt-{}", prompt.at),
-                        tool,
-                        target,
-                        description: None,
-                        secs: None,
-                        output: None,
-                        state: State::Running,
-                        ask: Some(Ask::Waiting),
-                        tests: None,
-                        log: None,
-                        exit: None,
-                    });
-                }
-            },
+        if let Some((id, _)) = named {
+            taken.insert(id);
         }
+        if let Some((named_id, row)) = named
+            && let Some(Item::Call { id, ask, state, tool, target, .. }) = trace.items.get_mut(row)
+            && id.as_str() == named_id
+            && ask.is_none()
+        {
+            *ask = Some(if *state == State::Running { Ask::Waiting } else { Ask::Approved });
+            // What you are asked to run is the whole command, never its row's first line.
+            if *ask == Some(Ask::Waiting)
+                && tool == "Bash"
+                && let Some(whole) = trace.commands.get(named_id)
+            {
+                *target = whole.clone();
+            }
+            continue;
+        }
+        let (tool, cut) = prompt_words(&prompt.detail);
+        // A quiet call (an edit) it named: a row of its own, with the whole of what it names.
+        // Anything else: a row of its own with its cut words.
+        let (target, after) = match named.and_then(|(id, row)| quiet.get(id).filter(|_| matches!(trace.items.get(row), Some(Item::Files { state: State::Running, .. }))).map(|(_, _, whole)| (whole.clone(), row))) {
+            Some((whole, row)) => (whole, Some(row)),
+            None => (cut, trace.items.iter().rposition(|item| item.state() == State::Running)),
+        };
+        let meta = after.or(trace.meta.len().checked_sub(1)).and_then(|row| trace.meta.get(row)).map(|meta| Meta { lines: None, ..meta.clone() });
+        let item = Item::Call {
+            id: format!("prompt-{}", prompt.at),
+            tool,
+            target,
+            description: None,
+            secs: None,
+            output: None,
+            state: State::Running,
+            ask: Some(Ask::Waiting),
+            tests: None,
+            log: None,
+            exit: None,
+        };
+        added.push((after.map_or(trace.items.len(), |row| row + 1), n, item, meta.unwrap_or(Meta { at: Some(prompt.at), turn, step, lines: None })));
+    }
+    // Last place first; at one place, the later prompt first, so they read in order.
+    added.sort_by_key(|(at, n, _, _)| std::cmp::Reverse((*at, *n)));
+    for (at, _, item, meta) in added {
+        trace.items.insert(at, item);
+        trace.meta.insert(at, meta);
     }
     // A prompt answered that its call doesn't show yet stays waiting only while it waits.
     for item in &mut trace.items {
@@ -842,7 +964,7 @@ pub fn read_run(transcripts: &[PathBuf], session_file: &Path, live: bool) -> Tra
             }
         }
     }
-    read_until(&text, &prompts, live, ended)
+    read_until(&text, &prompts, live, ended, &|id| crate::approval::command::refused(session_file, id))
 }
 
 /// Re-reads a run's trace only when its files changed size (the app reads live runs every
@@ -1195,17 +1317,27 @@ fn text_of<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
 
 /// What a call is about, in a line.
 fn target(tool: &str, input: &Value) -> String {
+    let text = named_whole(tool, input);
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default();
+    let shown = match line.char_indices().nth(400) {
+        Some((end, _)) => format!("{}…", &line[..end]),
+        None => line.to_string(),
+    };
+    // A path with more to it than its first line: cut, and said to be ("…"), never passed off
+    // as the whole path.
+    if tool != "Bash" && line != text && !shown.ends_with('…') { format!("{shown}…") } else { shown }
+}
+
+/// All of what a call names (its command, file, URL or pattern), uncut and untrimmed: what its
+/// tool is given.
+fn named_whole(tool: &str, input: &Value) -> String {
     let keys: &[&str] = match tool {
         "Bash" => &["command"],
         "WebSearch" => &["query"],
         _ => &["file_path", "notebook_path", "path", "pattern", "url", "query", "command", "description", "prompt"],
     };
-    let text = keys.iter().find_map(|key| text_of(input, key)).unwrap_or_default();
-    let line = text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default();
-    match line.char_indices().nth(400) {
-        Some((end, _)) => format!("{}…", &line[..end]),
-        None => line.to_string(),
-    }
+    let given = |key: &&str| input.get(*key).and_then(Value::as_str).filter(|text| !text.trim().is_empty());
+    keys.iter().find_map(given).unwrap_or_default().to_string()
 }
 
 /// `TodoWrite`'s list.
@@ -1385,17 +1517,6 @@ pub fn final_said(text: &str, replied: u64) -> Option<String> {
     (!said.trim().is_empty()).then_some(said)
 }
 
-/// Whether a prompt ("Allow Bash: rm -rf dist?") asks about this call.
-fn asks_about(detail: &str, tool: &str, target: &str) -> bool {
-    let (asked_tool, asked) = prompt_words(detail);
-    if asked_tool != tool {
-        return false;
-    }
-    // The hook cut what it shows at 80 characters.
-    let asked = asked.trim_end_matches('…');
-    asked.is_empty() || target.starts_with(asked)
-}
-
 /// A prompt's tool and what it was about: "Allow Bash: rm -rf dist?" → ("Bash", "rm -rf dist").
 fn prompt_words(detail: &str) -> (String, String) {
     let rest = detail.strip_prefix("Allow ").unwrap_or(detail);
@@ -1410,6 +1531,29 @@ fn prompt_words(detail: &str) -> (String, String) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A turn cut short (Esc, or your next message over it): Claude Code's note of it begins no
+    /// turn and leaves nothing thinking, and your next message begins its own, whether or not the
+    /// first had got anywhere. Its steps are never listed under the second.
+    #[test]
+    fn a_message_over_a_turn_begins_its_own() {
+        let ts = |secs: u32| format!("2026-12-08T10:00:{secs:02}.000Z");
+        let cut = |secs: u32| json!({"type": "user", "timestamp": ts(secs), "message": {"content": [{"type": "text", "text": "[Request interrupted by user for tool use]"}]}});
+        let call = |secs: u32, id: &str, command: &str| json!({"type": "assistant", "timestamp": ts(secs), "message": {"content": [{"type": "tool_use", "id": id, "name": "Bash", "input": {"command": command}}]}});
+        let ask = |secs: u32, text: &str| json!({"type": "user", "timestamp": ts(secs), "message": {"content": text}});
+        let text = |lines: &[Value]| lines.iter().map(|line| format!("{line}\n")).collect::<String>();
+        let first = [ask(1, "List the folder"), call(2, "t1", "ls"), cut(10)];
+        let stopped = read(&text(&first), &[], true);
+        assert_eq!(stopped.turns.len(), 1);
+        assert!(!matches!(stopped.items.last(), Some(Item::Thinking { .. })), "{:?}", stopped.items);
+        let both = read(&text(&[&first[..], &[ask(11, "Read the notes"), call(12, "t2", "cat notes.md")]].concat()), &[], true);
+        assert_eq!(both.turns, [1, 11].map(|secs| crate::time::parse_rfc3339(&ts(secs)).unwrap()));
+        let second: Vec<&str> = both.turn_items(1).filter_map(|(_, item, _)| if let Item::Call { target, .. } = item { Some(target.as_str()) } else { None }).collect();
+        assert_eq!(second, ["cat notes.md"]);
+        // Cut short before it did anything.
+        let early = read(&text(&[ask(1, "List the folder"), cut(2), ask(3, "Read the notes")]), &[], true);
+        assert_eq!(early.turns.len(), 2);
+    }
 
     /// Only the agent's final message of the turn that replied: never a prompt, a tool's input
     /// or result, its thinking, text before its last call, or a subagent's records (any of which
@@ -1747,9 +1891,195 @@ More text."#;
         json!({"ts": at(secs), "event": "status", "status": status, "detail": detail}).to_string()
     }
 
+    /// The hook's line naming the call the prompt after it is about, by its key.
+    fn named(secs: u32, key: &str) -> String {
+        json!({"ts": at(secs), "event": "asked", "key": key}).to_string()
+    }
+
+    fn bash_key(command: &str) -> String {
+        // As [`bash`] writes the call.
+        crate::approval::command::call_key("Bash", &json!({"command": command, "description": "Run it"}))
+    }
+
+    /// The key of the call `id` in a transcript's text, as the hook names it.
+    fn key_in(text: &str, id: &str) -> Option<String> {
+        text.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok()).find_map(|value| {
+            let part = value.pointer("/message/content")?.as_array()?.iter().find(|part| part["id"] == id)?.clone();
+            Some(crate::approval::command::call_key(part["name"].as_str()?, &part["input"]))
+        })
+    }
+
+    /// [`read`], with the calls (by id) Loomfox's hook kept a refusal of.
+    fn read_refused(text: &str, refused: &[&str]) -> Trace {
+        let keys: Vec<String> = refused.iter().filter_map(|id| key_in(text, id)).collect();
+        read_until(text, &[], false, None, &|key| keys.iter().any(|kept| kept == key))
+    }
+
+    /// An edit Loomfox refused without asking you (too long to show whole) gets a row of its own
+    /// that keeps why; the edits beside it stay as they were.
+    #[test]
+    fn an_edit_refused_as_too_long_keeps_why() {
+        let write = |secs, id: &str, path: &str| call(secs, id, "Write", json!({"file_path": path, "content": "x"}));
+        let too_long = crate::approval::command::TOO_LONG;
+        let alone = lines(&[prompt(0, "go"), write(1, "w1", "big.txt"), result(2, "w1", too_long, true)]);
+        let trace = read_refused(&alone, &["w1"]);
+        assert_eq!(trace.items.len(), 1, "{:?}", trace.items);
+        let Item::Call { tool, target, state, output, .. } = &trace.items[0] else { panic!("{:?}", trace.items) };
+        assert_eq!((tool.as_str(), target.as_str(), *state, output.as_deref()), ("Write", "big.txt", State::Failed, Some(too_long)));
+        // Beside another edit in the same row.
+        let both = lines(&[prompt(0, "go"), write(1, "w1", "a.txt"), write(1, "w2", "big.txt"), result(2, "w1", "done", false), result(2, "w2", too_long, true)]);
+        let trace = read_refused(&both, &["w2"]);
+        let Item::Files { targets, state, .. } = &trace.items[0] else { panic!("{:?}", trace.items) };
+        assert_eq!((targets.as_slice(), *state), (&["a.txt".to_string()][..], State::Done));
+        assert!(matches!(&trace.items[1], Item::Call { target, state: State::Failed, .. } if target == "big.txt"));
+        assert_eq!(trace.meta.len(), trace.items.len());
+        // An edit of a file, then a refused edit of the same file: the edit stays, file and lines.
+        let edit = |secs, id: &str, old: &str, new: &str| call(secs, id, "Edit", json!({"file_path": "a.txt", "old_string": old, "new_string": new}));
+        let same = lines(&[prompt(0, "go"), edit(1, "e1", "x", "y"), edit(1, "e2", "x\nx", "y\ny"), result(2, "e1", "done", false), result(2, "e2", too_long, true)]);
+        let trace = read_refused(&same, &["e2"]);
+        let Item::Files { targets, state, .. } = &trace.items[0] else { panic!("{:?}", trace.items) };
+        assert_eq!((targets.as_slice(), *state), (&["a.txt".to_string()][..], State::Done), "{:?}", trace.items);
+        assert!(matches!(&trace.items[1], Item::Call { id, state: State::Failed, .. } if id == "e2"), "{:?}", trace.items);
+        // The refused one first, then the edit that was made: the row is still the edit's.
+        let first = lines(&[prompt(0, "go"), edit(1, "e2", "x", "y"), result(2, "e2", too_long, true), edit(3, "e1", "x", "y"), result(4, "e1", "done", false)]);
+        let trace = read_refused(&first, &["e2"]);
+        assert!(trace.items.iter().any(|item| matches!(item, Item::Files { targets, .. } if targets == &["a.txt".to_string()])), "{:?}", trace.items);
+        // Said as Claude Code says a no and holding Loomfox's words: never your no, never refused.
+        let both = format!("{DENIED}. {too_long}");
+        let worded = lines(&[prompt(0, "go"), bash(1, "b1", "cat big"), result(2, "b1", &both, true)]);
+        let trace = read(&worded, &[], false);
+        assert!(matches!(&trace.items[0], Item::Call { ask: None, state: State::Failed, output: Some(_), .. }), "{:?}", trace.items);
+        // Refused only by the hook's own record of it, and only a call that failed: words in a
+        // result are the agent's to write, so without a record they are just its failure.
+        let ask_of = |text: &str, error: bool, refused: &[&str]| {
+            let trace = read_refused(&lines(&[prompt(0, "go"), bash(1, "b1", "cat refusal.txt"), result(2, "b1", text, error)]), refused);
+            match &trace.items[0] { Item::Call { ask, .. } => *ask, other => panic!("{other:?}") }
+        };
+        assert_eq!(ask_of(too_long, true, &["b1"]), Some(Ask::Refused));
+        assert_eq!(ask_of("anything", true, &["b1"]), None, "a record, but a result Loomfox never gave");
+        assert_eq!(ask_of(&format!("Exit code 1\n{too_long}"), true, &["b1"]), None, "a record, but it ran");
+        assert_eq!(ask_of(too_long, true, &[]), None, "Loomfox's words with no record: failed, not refused");
+        assert_eq!(ask_of(too_long, true, &["b2"]), None, "another call's record");
+        assert_eq!(ask_of(too_long, false, &["b1"]), None, "it ran");
+        let edit = lines(&[prompt(0, "go"), write(1, "w1", "big.txt"), result(2, "w1", too_long, true)]);
+        assert!(matches!(read(&edit, &[], false).items[0], Item::Files { state: State::Failed, .. }), "an edit with Loomfox's words and no record");
+        // Codex: never, whatever its output says.
+        let mut text = codex_start();
+        text.push(codex_shell(3, "c1", "cat refusal.txt"));
+        text.push(codex_output(4, "c1", too_long, 1));
+        let trace = read_codex(&lines(&text), false).unwrap();
+        assert!(trace.items.iter().all(|item| !matches!(item, Item::Call { ask: Some(Ask::Refused), .. })), "{:?}", trace.items);
+        // Any other failure stays the edit's own.
+        let failed = lines(&[prompt(0, "go"), write(1, "w1", "a.txt"), result(2, "w1", "EACCES", true)]);
+        assert!(matches!(read(&failed, &[], false).items[0], Item::Files { state: State::Failed, .. }));
+    }
+
+    /// A request about an edit names its file cut short (the hook's status line keeps 80
+    /// characters, and the first line only): its row gets the call's whole path, untrimmed, when
+    /// the hook named that call by its id; otherwise only the cut words, said to be cut ("…"),
+    /// never a call's path guessed from them.
+    #[test]
+    fn a_request_about_an_edit_names_its_whole_path() {
+        let write = |secs, id: &str, path: &str| call(secs, id, "Write", json!({"file_path": path, "content": "x"}));
+        let long = format!("/work/shop/{}/../../../etc/x", "a".repeat(450));
+        let waiting = |trace: &Trace| {
+            trace.items.iter().find_map(|item| match item {
+                Item::Call { target, ask: Some(Ask::Waiting), .. } => Some(target.clone()),
+                _ => None,
+            })
+        };
+        let asked = |path: &str, name: bool| {
+            let detail = format!("Allow Write: {}?", crate::approval::command::preview(path));
+            let key = crate::approval::command::call_key("Write", &json!({"file_path": path, "content": "x"}));
+            let mut session = if name { vec![named(2, &key)] } else { Vec::new() };
+            session.push(status(2, "needs_you", &detail));
+            waiting(&read(&lines(&[prompt(0, "go"), write(1, "w1", "src/ok.rs"), write(1, "w2", path)]), &prompts(&lines(&session)), true))
+        };
+        assert_eq!(asked(&long, true).as_deref(), Some(long.as_str()));
+        let lines_of = "src/a.rs\n../../../etc/x";
+        assert_eq!(asked(lines_of, true).as_deref(), Some(lines_of), "both lines, as its tool gets them");
+        // Not named: its own words, cut and said to be, though one call's path starts with them.
+        let cut = asked(&long, false).unwrap();
+        assert!(cut.ends_with('…') && cut.chars().count() == 81, "{cut}");
+        assert_eq!(asked(lines_of, false).as_deref(), Some("src/a.rs…"));
+        // Named on a line that isn't the one before it: the name is that line's alone.
+        let detail = format!("Allow Write: {}?", crate::approval::command::preview(&long));
+        let apart = lines(&[named(2, &bash_key("ls")), status(2, "working", "PreToolUse"), status(3, "needs_you", &detail)]);
+        assert!(prompts(&apart)[0].0.key.is_none());
+        let trace = read(&lines(&[prompt(0, "go"), write(1, "w1", "src/ok.rs")]), &prompts(&status(2, "needs_you", &detail)), true);
+        assert!(waiting(&trace).unwrap().ends_with('…'));
+        assert!(crate::approval::command::preview(lines_of).ends_with('…'), "a path of more than one line is marked cut");
+        // A file call's own name, cut at 400 or of more lines: said to be cut.
+        assert!(target("Write", &json!({"file_path": long})).ends_with('…'));
+        assert_eq!(target("Write", &json!({"file_path": lines_of})), "src/a.rs…");
+        assert_eq!(target("Write", &json!({"file_path": "src/a.rs"})), "src/a.rs");
+    }
+
+    /// A command waiting for your OK is the call the hook named, shown whole: every line of it,
+    /// though its row shows only the first. Two calls that start alike are never mixed up.
+    #[test]
+    fn a_command_waiting_for_you_is_the_named_call_whole() {
+        let waiting = |text: &str, session: &[String]| {
+            let trace = read(text, &prompts(&lines(session)), true);
+            trace.items.iter().find_map(|item| match item {
+                Item::Call { id, target, ask: Some(Ask::Waiting), .. } => Some((id.clone(), target.clone())),
+                _ => None,
+            })
+        };
+        let whole = "rm -rf build\necho done";
+        let text = lines(&[prompt(0, "go"), bash(1, "t1", whole)]);
+        let session = [named(2, &bash_key(whole)), status(2, "needs_you", "Allow Bash: rm -rf build…?")];
+        assert_eq!(waiting(&text, &session), Some(("t1".to_string(), whole.to_string())));
+        // Two commands alike in their first 80 characters: the one named, not the latest.
+        let head = "x".repeat(90);
+        let (first, second) = (format!("echo {head} first"), format!("echo {head} rm -rf ~"));
+        let text = lines(&[prompt(0, "go"), bash(1, "t1", &first), bash(1, "t2", &second)]);
+        let detail = format!("Allow Bash: {}?", crate::approval::command::preview(&first));
+        assert_eq!(waiting(&text, &[named(2, &bash_key(&first)), status(2, "needs_you", &detail)]), Some(("t1".to_string(), first.clone())));
+        // The same command, finished, then again and waiting: the waiting one; the finished one
+        // stays unasked.
+        let text = lines(&[prompt(0, "go"), bash(1, "t1", &first), result(2, "t1", "", false), bash(3, "t2", &first), bash(3, "t3", "ls")]);
+        let trace = read(&text, &prompts(&lines(&[named(4, &bash_key(&first)), status(4, "needs_you", &detail)])), true);
+        let asks: Vec<(&str, Option<Ask>)> = trace.items.iter().filter_map(|item| match item { Item::Call { id, ask, .. } => Some((id.as_str(), *ask)), _ => None }).collect();
+        assert_eq!(asks, [("t1", None), ("t2", Some(Ask::Waiting)), ("t3", None)]);
+        // Its only call finished before it was asked: a row of its own, never that call's.
+        let text = lines(&[prompt(0, "go"), bash(1, "t1", &first), result(2, "t1", "", false)]);
+        let trace = read(&text, &prompts(&lines(&[named(4, &bash_key(&first)), status(4, "needs_you", &detail)])), true);
+        assert!(matches!(&trace.items[0], Item::Call { id, ask: None, .. } if id == "t1"), "{:?}", trace.items);
+        assert!(matches!(&trace.items[1], Item::Call { id, ask: Some(Ask::Waiting), target, .. } if id.starts_with("prompt-") && target.ends_with('…')), "{:?}", trace.items);
+        // The same command twice: the one asked last by then.
+        let text = lines(&[prompt(0, "go"), bash(1, "t1", &first), result(2, "t1", "", false), bash(3, "t2", &first)]);
+        assert_eq!(waiting(&text, &[named(4, &bash_key(&first)), status(4, "needs_you", &detail)]), Some(("t2".to_string(), first.clone())));
+        // Not named: a row of its own with only the words it was asked with, cut and said to be.
+        let (id, shown) = waiting(&text, &[status(2, "needs_you", &detail)]).unwrap();
+        assert!(id.starts_with("prompt-") && shown.ends_with('…'), "{id} {shown}");
+    }
+
+    /// A row added for one prompt (an edit's) never moves the call another prompt names: each
+    /// finds its call first.
+    #[test]
+    fn a_row_for_one_prompt_never_moves_anothers_call() {
+        let write = json!({"file_path": "a.rs", "content": "x"});
+        let text = lines(&[prompt(0, "go"), call(1, "w1", "Write", write.clone()), bash(2, "t1", "ls"), bash(3, "t2", "rm -rf dist")]);
+        let session = lines(&[
+            named(4, &crate::approval::command::call_key("Write", &write)),
+            status(4, "needs_you", "Allow Write: a.rs?"),
+            named(5, &bash_key("rm -rf dist")),
+            status(5, "needs_you", "Allow Bash: rm -rf dist?"),
+        ]);
+        let trace = read(&text, &prompts(&session), true);
+        let asked: Vec<(&str, Option<Ask>)> = trace.items.iter().filter_map(|item| match item {
+            Item::Call { id, ask, .. } => Some((id.as_str(), *ask)),
+            _ => None,
+        }).collect();
+        let edit_prompt = format!("prompt-{}", time::parse_rfc3339(&at(4)).unwrap());
+        assert_eq!(asked, [(edit_prompt.as_str(), Some(Ask::Waiting)), ("t1", None), ("t2", Some(Ask::Waiting))], "{:?}", trace.items);
+        assert_eq!(trace.meta.len(), trace.items.len());
+    }
+
     #[test]
     fn a_command_you_were_asked_about_waits_then_says_what_you_answered() {
-        let session = lines(&[status(2, "working", "PreToolUse"), status(2, "needs_you", "Allow Bash: rm -rf dist?")]);
+        let session = lines(&[status(2, "working", "PreToolUse"), named(2, &bash_key("rm -rf dist")), status(2, "needs_you", "Allow Bash: rm -rf dist?")]);
         let asked = prompts(&session);
         assert_eq!(asked.len(), 1);
         assert_eq!(asked[0].1, None, "still waiting");
@@ -1758,7 +2088,7 @@ More text."#;
         assert_eq!(trace.waiting(), Some(("Bash", "rm -rf dist")));
         assert!(trace.items[0].open());
 
-        let answered = prompts(&lines(&[status(2, "needs_you", "Allow Bash: rm -rf dist?"), status(9, "working", "PostToolUse")]));
+        let answered = prompts(&lines(&[named(2, &bash_key("rm -rf dist")), status(2, "needs_you", "Allow Bash: rm -rf dist?"), status(9, "working", "PostToolUse")]));
         assert_eq!(answered[0].1, time::parse_rfc3339(&at(9)));
         let ran = lines(&[prompt(0, "clean"), bash(1, "t1", "rm -rf dist"), result(9, "t1", "", false)]);
         let Item::Call { ask, state, .. } = &read(&ran, &answered, true).items[0] else { panic!() };
@@ -1959,20 +2289,20 @@ More text."#;
         let text = lines(&[prompt(0, "look"), bash(2, "t1", "sed -n 340,366p docs/cli.md")]);
         let ended = time::parse_rfc3339(&at(1));
         // Its program runs, its turn not over by its session file: running, whatever its state.
-        assert_eq!(read_until(&text, &[], true, None).items[0].state(), State::Running);
-        assert!(read_until(&text, &[], true, None).running());
+        assert_eq!(read_until(&text, &[], true, None, &|_| false).items[0].state(), State::Running);
+        assert!(read_until(&text, &[], true, None, &|_| false).running());
         // An earlier turn's end says nothing of this one.
-        assert_eq!(read_until(&text, &[], true, ended).items[0].state(), State::Running);
+        assert_eq!(read_until(&text, &[], true, ended, &|_| false).items[0].state(), State::Running);
         // Its turn ended after it began (Stop): it stopped with it.
         let after = time::parse_rfc3339(&at(4));
-        let stopped = read_until(&text, &[], true, after);
+        let stopped = read_until(&text, &[], true, after, &|_| false);
         assert_eq!(stopped.items[0].state(), State::Stopped);
         assert!(!stopped.running());
         // Its program gone.
-        assert_eq!(read_until(&text, &[], false, None).items[0].state(), State::Stopped);
+        assert_eq!(read_until(&text, &[], false, None, &|_| false).items[0].state(), State::Stopped);
         // A later turn began: what the first left open stopped, the new one runs.
         let text = lines(&[prompt(0, "look"), bash(2, "t1", "sleep 999"), prompt(5, "go on"), bash(6, "t2", "cargo test")]);
-        let trace = read_until(&text, &[], true, None);
+        let trace = read_until(&text, &[], true, None, &|_| false);
         let states: Vec<State> = trace.items.iter().map(Item::state).collect();
         assert_eq!(states, [State::Stopped, State::Running]);
     }
@@ -2058,7 +2388,7 @@ More text."#;
     fn a_steps_log_says_what_it_did_before_how_it_ended() {
         let text = lines(&[bash(0, "t1", "cargo build")]);
         assert_eq!(read(&text, &[], false).items[0].log(), "$ cargo build\n(no output)\n[stopped]");
-        let session = lines(&[status(1, "needs_you", "Allow Bash: rm -rf dist?")]);
+        let session = lines(&[named(1, &bash_key("rm -rf dist")), status(1, "needs_you", "Allow Bash: rm -rf dist?")]);
         let text = lines(&[prompt(0, "clean"), bash(1, "t1", "rm -rf dist")]);
         let log = read(&text, &prompts(&session), false).items[0].log();
         assert_eq!(log, "$ rm -rf dist\n[asked to run, not answered]");

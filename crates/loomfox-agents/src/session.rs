@@ -102,6 +102,11 @@ pub enum SessionEvent {
     Relinked {
         task: Option<String>,
     },
+    /// The call the permission prompt on the next line is about: its tool and whole input as a
+    /// key (`loomfox_core::approval::command::call_key`), which the chat finds the call by.
+    Asked {
+        key: String,
+    },
 }
 
 /// One line of a session file.
@@ -296,7 +301,8 @@ impl TurnClock {
             | SessionEvent::Conversation { .. }
             | SessionEvent::Resumed { .. }
             | SessionEvent::Restarted { .. }
-            | SessionEvent::Relinked { .. } => {},
+            | SessionEvent::Relinked { .. }
+            | SessionEvent::Asked { .. } => {},
         }
     }
 

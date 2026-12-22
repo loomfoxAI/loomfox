@@ -407,6 +407,8 @@ pub(in crate::shell) struct CompaniesUi {
     pub review: Option<(u32, crate::shell::organisms::approval_review::Review)>,
     /// Answering a message to you: the message and the answer being written.
     pub answer: Option<(loomfox_core::mail::Mail, Entity<TextInput>)>,
+    /// A run's own terminal, opened from its chat to answer what its agent asks there.
+    pub run_terminal: Option<Entity<crate::shell::organisms::terminal_view::TerminalView>>,
     /// The last action's error, shown on the page.
     pub error: Option<String>,
     /// The CEO's proposed hires unchecked on Home, by approval number.
@@ -706,6 +708,7 @@ impl Shell {
             .child(div().flex_1().min_w_0().h_full().flex().flex_col().child(page))
             .child(self.changes_dialog(theme, cx))
             .child(self.answer_dialog(theme, cx))
+            .child(self.run_terminal_dialog(theme, cx))
             .child(self.fire_dialogs(theme, cx))
             .child(self.fire_toast(theme, cx))
             .child(self.delete_task_dialog(theme, cx))
@@ -1384,6 +1387,15 @@ impl Shell {
                     // Stay in Companies: the task's page shows the question; the live session is in Code.
                     match run.task_key.clone() {
                         Some(key) => self.open_task_page(&run.project, &key, window, cx),
+                        // A chat's run in no project: its chat shows what it asks.
+                        None if run.project.is_empty() => {
+                            let channel = self.current_company().and_then(|company| company.home.dispatch_of(&run.file)?.channel.clone());
+                            match (channel, run.fox.clone()) {
+                                (Some(channel), _) => self.open_channel(&channel, cx),
+                                (None, Some(fox)) => self.open_direct(fox, cx),
+                                (None, None) => {},
+                            }
+                        },
                         None => self.open_project_page(&run.project.clone(), cx),
                     }
                 }
@@ -1545,6 +1557,32 @@ impl Shell {
         self.co.error = result.err();
         self.reload(cx);
         cx.notify();
+    }
+
+    /// The terminal of the live session `file`, which this app keeps for every session the host
+    /// runs, with a row in Code or not.
+    pub(in crate::shell) fn run_terminal(&self, file: &std::path::Path, cx: &gpui::App) -> Option<Entity<crate::shell::organisms::terminal_view::TerminalView>> {
+        let mut views = self.tab_sets.values().flat_map(|set| set.tabs()).filter_map(|tab| tab.terminal());
+        views.find(|view| view.read(cx).session_path() == Some(file)).cloned()
+    }
+
+    /// A run's own terminal over its chat: you answer its agent there yourself. Every key is the
+    /// terminal's (Esc too), so × or a click outside closes it.
+    fn run_terminal_dialog(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let view = self.co.run_terminal.clone();
+        let mut dialog = Dialog::new("run-terminal", view.is_some()).width(px(860.0)).title(t!("turn.its_terminal").into_owned()).on_open_change(cx.listener(|this, open: &bool, _, cx| {
+            if !*open {
+                this.co.run_terminal = None;
+                cx.notify();
+            }
+        }));
+        if let Some(view) = view {
+            dialog = dialog.initial_focus(view.focus_handle(cx)).child(probed(
+                "run-terminal-view",
+                div().w_full().h(px(460.0)).rounded(px(10.0)).border_1().border_color(theme.border).overflow_hidden().child(view),
+            ));
+        }
+        dialog.into_any_element()
     }
 
     pub(in crate::shell) fn answer_dialog(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -2133,6 +2171,7 @@ impl Shell {
             || dm.editing.is_some()
             || self.co.changes.is_some()
             || self.co.answer.is_some()
+            || self.co.run_terminal.is_some()
             || self.co.fire.is_some()
             || self.co.make_lead.is_some()
     }
@@ -2365,7 +2404,10 @@ pub(in crate::shell) fn first_line(text: &str) -> String {
 
 /// "Fix the signup form's time zones · 4 min · $0.38 so far".
 pub(in crate::shell) fn run_line(run: &RunView, now: u64) -> String {
-    let what = run.task.clone().or_else(|| run.said().map(crate::shell::organisms::markdown::plain_line)).unwrap_or_else(|| run.project.clone());
+    let what = run.task.clone().or_else(|| run.said().map(crate::shell::organisms::markdown::plain_line)).unwrap_or_else(|| {
+        // A chat's run may have no project to name: how it stands, then.
+        if run.project.is_empty() { run.state.face(now).label.to_string() } else { run.project.clone() }
+    });
     t!("co.run_line", what = what, time = elapsed(run.started, now), usd = dollars(run.usd)).into_owned()
 }
 

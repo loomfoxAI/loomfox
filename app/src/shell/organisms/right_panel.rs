@@ -201,11 +201,13 @@ impl Shell {
     // Agents.
 
     /// The company's live sessions: needing you, then running.
-    fn live_runs(&self) -> (Vec<RunView>, Vec<RunView>) {
+    pub(in crate::shell) fn live_runs(&self) -> (Vec<RunView>, Vec<RunView>) {
         let now = loomfox_core::time::now_secs();
         let Some(company) = self.current_company() else { return Default::default() };
-        let mut needs: Vec<RunView> = company.home.runs.iter().filter(|run| run.needs_you).cloned().collect();
-        let mut running: Vec<RunView> = company.home.runs.iter().filter(|run| !run.needs_you && run.running(now)).cloned().collect();
+        // A direct message's or a channel folder's run has no tab in Code to open: its chat shows it.
+        let runs = || company.home.runs.iter().filter(|run| !run.project.is_empty());
+        let mut needs: Vec<RunView> = runs().filter(|run| run.needs_you).cloned().collect();
+        let mut running: Vec<RunView> = runs().filter(|run| !run.needs_you && run.running(now)).cloned().collect();
         needs.sort_by_key(|run| std::cmp::Reverse(run.last));
         running.sort_by_key(|run| std::cmp::Reverse(run.last));
         (needs, running)

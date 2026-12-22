@@ -277,12 +277,22 @@ impl Shell {
     /// bot proposed (reports to, agent, budget) with Details and Hire; anything else its title
     /// and summary with Preview (its approval page) and Approve. Once decided, the outcome.
     pub(in crate::shell) fn approval_post(&self, company: &CompanyView, item: &Approval, now: u64, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let n = item.n;
         let at = loomfox_core::time::parse_rfc3339(&item.created).unwrap_or(0);
         let (face, header) = self.card_header(company, &item.requested_by, at, &format!("ch-ask-{}", item.n), theme, cx);
+        let card = self.approval_card(company, item, now, theme, cx);
+        probed(
+            format!("ch-approval-{}", item.n),
+            div().flex().items_start().gap_3().px_2().py_1().child(face).child(div().flex_1().min_w_0().child(header).child(card)),
+        )
+    }
+
+    /// The card of [`approval_post`](Self::approval_post) by itself: under a bot's own row,
+    /// whose face and name are already there.
+    pub(in crate::shell) fn approval_card(&self, company: &CompanyView, item: &Approval, now: u64, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let n = item.n;
         let done = outcome(item, now);
         let asks = done.is_none();
-        let card = match (&item.kind, &item.hire) {
+        match (&item.kind, &item.hire) {
             (Kind::Hire, Some(hire)) => {
                 let fox = company.profile(&hire.fox);
                 let boss = self.boss_name(company, &hire.reports_to);
@@ -428,11 +438,7 @@ impl Shell {
                     .children(approve)
                     .into_any_element()
             },
-        };
-        probed(
-            format!("ch-approval-{n}"),
-            div().flex().items_start().gap_3().px_2().py_1().child(face).child(div().flex_1().min_w_0().child(header).child(card)),
-        )
+        }
     }
 
     /// An approval from the channel that gave something: the bot joined, or the connector is

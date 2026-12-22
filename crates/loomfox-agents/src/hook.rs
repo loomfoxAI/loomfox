@@ -112,6 +112,12 @@ pub const PERMISSION_HOOK_TIMEOUT_SECS: u64 = 600;
 /// How long a bot's permission request waits for you before it is denied.
 pub const PERMISSION_WAIT: Duration = Duration::from_secs(loomfox_core::approval::command::WAIT_SECS);
 
+/// How much of a hook's payload is read.
+const MAX_STDIN: u64 = 1 << 20;
+
+/// Why a call that can't be shown whole is refused.
+const TOO_LONG: &str = loomfox_core::approval::command::TOO_LONG;
+
 /// A bot's agent asks permission (Claude Code's PermissionRequest hook, `payload` its stdin): the
 /// request goes to Needs you as an Access item and this waits, up to `wait`, for your answer,
 /// then returns what to print, Claude Code's decision: allowed this once, or no. None, and nothing printed, when the session isn't a
@@ -134,7 +140,12 @@ pub fn bridge_permission(session: &Path, payload: &Value, wait: Duration, poll: 
     // What you are shown is the whole call, never cut: one too long to read is refused.
     let target = command::target_of(tool, &input);
     if target.len() > command::MAX_TARGET {
-        return Some(permission_output(false, "This call is too long for the person to read in Needs you, so Loomfox said no. Split it into smaller steps."));
+        // Kept in Loomfox's own state, so the chat says Loomfox refused this call.
+        let own = std::env::var_os("LOOMFOX_SESSION");
+        if let Err(why) = keep_refusal(session, &run, &command::call_key(tool, &input), own.as_deref().map(Path::new), std::env::var("LOOMFOX_HOOK_TOKEN").ok().as_deref()) {
+            eprintln!("loomfox: {why}");
+        }
+        return Some(permission_output(false, TOO_LONG));
     }
     let cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or_default().to_string();
     let view = loomfox_core::Company::open(&company)?;
@@ -153,6 +164,7 @@ pub fn bridge_permission(session: &Path, payload: &Value, wait: Duration, poll: 
     let place = match (&run.channel, &project) {
         (_, Some(project)) => project.name.clone(),
         (Some(channel), None) => format!("#{channel}"),
+        (None, None) if loomfox_core::workflow_chat::is_dm_run(&company, &run) => "your chat".to_string(),
         (None, None) => String::new(),
     };
     let new = command::NewCommandAsk {
@@ -205,6 +217,30 @@ pub fn bridge_permission(session: &Path, payload: &Value, wait: Duration, poll: 
         }
         std::thread::sleep(poll);
     }
+}
+
+/// Keeps Loomfox's refusal of the call `key` in `session` ([`loomfox_core::approval::command::note_refusal`]),
+/// only from that run's own agent: its own session (`own`, `LOOMFOX_SESSION`), and the token
+/// it was given at launch, as [`note_conversation`] asks.
+fn keep_refusal(session: &Path, run: &loomfox_core::dispatch::Run, key: &str, own: Option<&Path>, token: Option<&str>) -> Result<(), String> {
+    if !own.is_some_and(|own| same_file(own, session)) || !loomfox_core::dispatch::hook_may_report(run, token) {
+        return Err("not this run's agent: its refusal isn't kept".into());
+    }
+    loomfox_core::approval::command::note_refusal(session, key)
+}
+
+/// What a bot's agent is told when it opens its question box (AskUserQuestion) in a run that
+/// answers in a chat: that box shows only in its own terminal, which a direct message has no way
+/// to open. So it asks in the chat, where you read it and answer. `run` is the chat's run.
+fn ask_in_chat(run: &loomfox_core::dispatch::Run) -> String {
+    let how = match &run.channel {
+        Some(channel) => format!("loomfox channel post {} --thread …", channel.trim_start_matches('#')),
+        None => "loomfox dm reply".to_string(),
+    };
+    let why = format!(
+        "The person can't see this question box. Ask them in this chat instead: send the question and its choices the way you send your answer ({how}), then end your turn. Their answer comes as your next message."
+    );
+    json!({ "hookSpecificOutput": { "hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": why } }).to_string()
 }
 
 /// Claude Code's PermissionRequest decision: allow, or deny with the reason the agent is given.
@@ -270,9 +306,10 @@ pub fn run(args: &[String], stdin: impl Read) -> Result<HookOutput, String> {
         let Some(status) = claude_status(&event) else {
             return Ok(output);
         };
-        let mut input = String::new();
-        let _ = stdin.take(1 << 20).read_to_string(&mut input);
-        let payload: Value = serde_json::from_str(&input).unwrap_or(Value::Null);
+        let mut input = Vec::new();
+        let _ = stdin.take(MAX_STDIN).read_to_end(&mut input);
+        let cut = input.len() as u64 >= MAX_STDIN;
+        let payload: Value = serde_json::from_slice(&input).unwrap_or(Value::Null);
         if let Some(path) = payload.get("transcript_path").and_then(Value::as_str).filter(|path| !path.is_empty()) {
             let known = session::read(Path::new(&session))
                 .unwrap_or_default()
@@ -321,7 +358,29 @@ pub fn run(args: &[String], stdin: impl Read) -> Result<HookOutput, String> {
         // tool call is about to run; a permission prompt says for which tool and on what.
         let tool = payload.get("tool_name").and_then(Value::as_str);
         let input = payload.get("tool_input").unwrap_or(&Value::Null);
-        if tool == Some("AskUserQuestion") && matches!(event.as_str(), "PreToolUse" | "PermissionRequest") {
+        // The bot's run that asks, looked up only when something is asked.
+        let asks = event == "PermissionRequest" || (event == "PreToolUse" && tool == Some("AskUserQuestion"));
+        let run = asks
+            .then(|| loomfox_core::dispatch::by_session_file(Path::new(&session)))
+            .flatten()
+            .filter(|(_, run)| run.worker.is_some() && run.ended.is_none());
+        if event == "PreToolUse"
+            && tool == Some("AskUserQuestion")
+            && let Some((_, run)) = run.as_ref().filter(|(company, run)| loomfox_core::workflow_chat::is_chat_run(company, run))
+        {
+            output.print = Some(ask_in_chat(run));
+        }
+        // A call too big for the hook to read whole (its stdin is capped) is too long to read in
+        // Needs you too: refused as those are, never left waiting where nobody can see it.
+        if event == "PermissionRequest" && cut && payload.is_null() && run.is_some() {
+            output.print = Some(permission_output(false, TOO_LONG));
+            session::append(Path::new(&session), SessionEvent::Status { status: SessionStatus::Working, detail: Some("Too long to ask about".into()) })
+                .map_err(|error| format!("{session}: {error}"))?;
+            return Ok(output);
+        }
+        if output.print.is_some() {
+            SessionEvent::Status { status, detail: Some(event) }
+        } else if tool == Some("AskUserQuestion") && matches!(event.as_str(), "PreToolUse" | "PermissionRequest") {
             let detail = question(input).unwrap_or_else(|| "A question for you".into());
             SessionEvent::Status { status: SessionStatus::NeedsYou, detail: Some(detail) }
         } else if event == "PermissionRequest"
@@ -332,10 +391,14 @@ pub fn run(args: &[String], stdin: impl Read) -> Result<HookOutput, String> {
                 None => format!("Allow {tool}?"),
             };
             let asked = SessionEvent::Status { status, detail: Some(detail) };
+            // Which call it is about, by its tool and whole input, on the line before the prompt
+            // ([`SessionEvent::Asked`]): the chat shows that call's own words, never a guess from
+            // the cut ones.
+            let call = SessionEvent::Asked { key: loomfox_core::approval::command::call_key(tool, input) };
             // A bot's run: the tab shows it needs you while the request waits in Needs you, as
             // waiting on that request ("Waiting for your OK to run …"), never as a question of
             // its own: the request is the one thing to answer.
-            if loomfox_core::dispatch::by_session_file(Path::new(&session)).is_some_and(|(_, run)| run.worker.is_some() && run.ended.is_none()) {
+            if run.is_some() {
                 let what = loomfox_core::approval::command::target_of(tool, input);
                 let waiting = SessionEvent::Status { status, detail: Some(loomfox_core::approval::command::waiting_detail(&what)) };
                 session::append(Path::new(&session), waiting).map_err(|error| format!("{session}: {error}"))?;
@@ -346,11 +409,13 @@ pub fn run(args: &[String], stdin: impl Read) -> Result<HookOutput, String> {
                     },
                     // Nothing filed or answered: the agent asks in its terminal, as itself.
                     None => {
+                        let _ = session::append(Path::new(&session), call);
                         let _ = session::append(Path::new(&session), asked);
                     },
                 }
                 return Ok(output);
             }
+            session::append(Path::new(&session), call).map_err(|error| format!("{session}: {error}"))?;
             asked
         } else if event == "Stop"
             && let Some(question) = ended_asking(Path::new(&session), &payload)
@@ -462,7 +527,7 @@ fn tool_preview(input: &Value) -> Option<String> {
     let text = ["command", "file_path", "path", "url", "pattern", "description"]
         .iter()
         .find_map(|key| input.get(*key).and_then(Value::as_str).filter(|text| !text.trim().is_empty()))?;
-    Some(truncate(text.lines().next().unwrap_or(text).trim(), 80))
+    Some(loomfox_core::approval::command::preview(text))
 }
 
 /// How much of a transcript's end is read for the question a turn ended on.
@@ -572,11 +637,12 @@ mod tests {
         assert_eq!(last().0, SessionStatus::Working);
         let bash = r#"{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"rm -rf build\necho done"}}"#;
         let output = run(&args(&["--session", session, "--claude", "PermissionRequest"]), bash.as_bytes()).unwrap();
-        assert_eq!(last(), (SessionStatus::NeedsYou, "Allow Bash: rm -rf build?".into()));
+        // Its second line is left out, and said to be ("…").
+        assert_eq!(last(), (SessionStatus::NeedsYou, "Allow Bash: rm -rf build…?".into()));
         assert_eq!(output.print, None, "Loomfox never answers a permission prompt");
         let notice = r#"{"hook_event_name":"Notification","message":"Claude needs your permission to use Bash","notification_type":"permission_prompt"}"#;
         run(&args(&["--session", session, "--claude", "Notification"]), notice.as_bytes()).unwrap();
-        assert_eq!(last().1, "Allow Bash: rm -rf build?", "the generic notice doesn't replace it");
+        assert_eq!(last().1, "Allow Bash: rm -rf build…?", "the generic notice doesn't replace it");
         let edit = r#"{"tool_name":"Edit","tool_input":{"file_path":"src/main.rs"}}"#;
         run(&args(&["--session", session, "--claude", "PermissionRequest"]), edit.as_bytes()).unwrap();
         assert_eq!(last().1, "Allow Edit: src/main.rs?");
@@ -611,6 +677,50 @@ mod tests {
         })
         .unwrap();
         (dir, path, file)
+    }
+
+    /// A DM's run asking a question opens no box in a terminal nobody sees: its agent is told to
+    /// ask in the chat, and the session doesn't say it waits on you. A run on no chat still asks
+    /// in its own terminal, as before.
+    #[test]
+    fn a_question_in_a_direct_message_is_asked_in_the_chat() {
+        let (_dir, company, other) = bot_run();
+        let folder = loomfox_core::workflow_chat::folder(&company, "nadia");
+        std::fs::create_dir_all(folder.sessions_dir()).unwrap();
+        let file = folder.sessions_dir().join("2026-12-12-000000-d1.jsonl");
+        std::fs::write(&file, "").unwrap();
+        loomfox_core::dispatch::start(&company, loomfox_core::dispatch::NewRun {
+            project: &folder,
+            task: None,
+            worker: Some("nadia".into()),
+            by: Some("GOD".into()),
+            goal: None,
+            channel: None,
+            agent: "claude".into(),
+            session_id: "d1".into(),
+            session_file: file.clone(),
+        })
+        .unwrap();
+        let ask = json!({"tool_name": "AskUserQuestion", "tool_input": {"questions": [{"question": "Which database?", "options": [{"label": "Postgres"}]}]}}).to_string();
+        let run_hook = |file: &Path| run(&args(&["--session", file.to_str().unwrap(), "--claude", "PreToolUse"]), ask.as_bytes()).unwrap();
+        let said: Value = serde_json::from_str(&run_hook(&file).print.unwrap()).unwrap();
+        assert_eq!(said["hookSpecificOutput"]["permissionDecision"], "deny");
+        assert!(said["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap().contains("loomfox dm reply"), "{said}");
+        assert_eq!(session::latest_status(&session::read(&file).unwrap()), Some(SessionStatus::Working));
+        assert_eq!(run_hook(&other).print, None);
+        assert_eq!(session::latest_status(&session::read(&other).unwrap()), Some(SessionStatus::NeedsYou));
+    }
+
+    /// A call bigger than the hook reads is refused as any call too long to show is, never left
+    /// waiting with nothing in Needs you.
+    #[test]
+    fn a_call_too_big_to_read_is_refused_not_left_waiting() {
+        let (_dir, company, file) = bot_run();
+        let big = json!({"tool_name": "Write", "tool_input": {"file_path": "a.txt", "content": "x".repeat(MAX_STDIN as usize)}}).to_string();
+        let output = run(&args(&["--session", file.to_str().unwrap(), "--claude", "PermissionRequest"]), big.as_bytes()).unwrap();
+        assert!(output.print.is_some_and(|print| print.contains("\"deny\"") && print.contains("too long")));
+        assert!(loomfox_core::approval::list(&company).is_empty());
+        assert_eq!(session::latest_status(&session::read(&file).unwrap()), Some(SessionStatus::Working));
     }
 
     fn push() -> Value {
@@ -746,6 +856,48 @@ mod tests {
         let filed = loomfox_core::approval::list(&company).len();
         assert!(bridge_permission(&file, &long, wait, poll).unwrap().contains("deny"));
         assert_eq!(loomfox_core::approval::list(&company).len(), filed);
+    }
+
+    /// A permission request names its call on the line before its status: the key of its tool
+    /// and whole input, the same key the chat computes from the agent's transcript.
+    #[test]
+    fn a_permission_request_names_its_call_by_its_whole_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("s.jsonl");
+        let session = file.to_str().unwrap();
+        // Keys in another order than the transcript writes them.
+        let payload = r#"{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"timeout":5000,"command":"rm -rf build\necho done"}}"#;
+        run(&args(&["--session", session, "--claude", "PermissionRequest"]), payload.as_bytes()).unwrap();
+        let records = read(&file).unwrap();
+        assert!(matches!(&records.last().unwrap().event, SessionEvent::Status { detail: Some(detail), .. } if detail.starts_with("Allow Bash")));
+        let SessionEvent::Asked { key } = &records[records.len() - 2].event else { panic!("{records:?}") };
+        let transcript: Value = serde_json::from_str(r#"{"command":"rm -rf build\necho done","timeout":5000}"#).unwrap();
+        assert_eq!(*key, loomfox_core::approval::command::call_key("Bash", &transcript));
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(loomfox_core::run_trace::prompts(&text).last().unwrap().0.key.as_deref(), Some(key.as_str()));
+    }
+
+    /// A call refused as too long to read is kept as refused, in Loomfox's own state, only when
+    /// that run's own agent asked: its session and the token it was given at launch.
+    #[test]
+    fn a_refusal_is_kept_only_for_its_own_run() {
+        use loomfox_core::approval::command::{call_key, refused};
+        loomfox_core::git::use_trust_file_on_this_thread(state_file());
+        let (_dir, _company, file) = bot_run();
+        let long = json!({"tool_name":"Bash","tool_input":{"command": "x".repeat(loomfox_core::approval::command::MAX_TARGET + 1)}});
+        let key = call_key("Bash", &long["tool_input"]);
+        // Not from its own agent (no token in this test's process): refused, nothing kept.
+        assert!(bridge_permission(&file, &long, Duration::from_secs(5), Duration::from_millis(10)).unwrap().contains("deny"));
+        assert!(!refused(&file, &key));
+        let token = loomfox_core::dispatch::new_hook_token().unwrap();
+        loomfox_core::dispatch::set_launch(&file, file.parent().unwrap(), &token).unwrap();
+        let (_, run) = loomfox_core::dispatch::by_session_file(&file).unwrap();
+        assert!(keep_refusal(&file, &run, &key, Some(&file), Some("forged")).is_err());
+        assert!(keep_refusal(&file, &run, &key, None, Some(&token)).is_err());
+        assert!(keep_refusal(&file, &run, &key, Some(&file.with_file_name("other.jsonl")), Some(&token)).is_err());
+        assert!(!refused(&file, &key));
+        keep_refusal(&file, &run, &key, Some(&file), Some(&token)).unwrap();
+        assert!(refused(&file, &key));
     }
 
     #[test]

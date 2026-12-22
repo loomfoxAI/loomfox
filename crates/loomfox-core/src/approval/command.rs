@@ -37,6 +37,99 @@ pub const GONE: &str = "The agent stopped waiting for this.";
 /// The most a request may hold for you to read; a longer call is denied without asking.
 pub const MAX_TARGET: usize = 64 * 1024;
 
+/// Why a call too long to show you whole is refused without asking you: the agent is told so,
+/// and the chat finds it in the call's result and shows it as refused, with this reason.
+pub const TOO_LONG: &str = "This call is too long for the person to read in Needs you, so Loomfox said no. Split it into smaller steps.";
+
+/// How a permission request names what it is about in its status line ("Allow Write: …?"): the
+/// first line of `text`, trimmed, at most 80 characters. Anything left out (more characters, more
+/// lines) ends it with "…", so a name that was cut can always be told from a whole one.
+pub fn preview(text: &str) -> String {
+    let first = text.lines().next().unwrap_or(text).trim();
+    let shown = match first.char_indices().nth(80) {
+        Some((end, _)) => format!("{}…", &first[..end]),
+        None => first.to_string(),
+    };
+    if first != text && !shown.ends_with('…') { format!("{shown}…") } else { shown }
+}
+
+/// A session file as its calls' records name it: its real folder and its name, the same before
+/// the file is first written as after.
+fn session_key(session: &Path) -> String {
+    match (session.parent().and_then(|dir| dir.canonicalize().ok()), session.file_name()) {
+        (Some(dir), Some(name)) => dir.join(name).to_string_lossy().into_owned(),
+        _ => canonical(session),
+    }
+}
+
+/// `value` as JSON with every object's keys in order, however it was parsed: serde_json keeps
+/// them as written when a build turns on its `preserve_order` (gpui does, in the app).
+fn sorted_json(value: &serde_json::Value, out: &mut String) {
+    use serde_json::Value;
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            out.push('{');
+            for (n, key) in keys.into_iter().enumerate() {
+                if n > 0 {
+                    out.push(',');
+                }
+                out.push_str(&Value::String(key.clone()).to_string());
+                out.push(':');
+                sorted_json(&map[key.as_str()], out);
+            }
+            out.push('}');
+        },
+        Value::Array(items) => {
+            out.push('[');
+            for (n, item) in items.iter().enumerate() {
+                if n > 0 {
+                    out.push(',');
+                }
+                sorted_json(item, out);
+            }
+            out.push(']');
+        },
+        other => out.push_str(&other.to_string()),
+    }
+}
+
+/// What names one call exactly, wherever it is read (the hook's PermissionRequest, the agent's
+/// transcript): its tool and its whole input, keys in order. Claude Code gives a permission
+/// request no call id; two calls with the same key are the same request.
+pub fn call_key(tool: &str, input: &serde_json::Value) -> String {
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    let mut text = String::new();
+    sorted_json(input, &mut text);
+    for part in [tool.to_string(), text] {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part.as_bytes());
+    }
+    hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn refusal_file(session: &Path, key: &str) -> Option<PathBuf> {
+    state_path("command-refusals", &format!("{}\0{key}", session_key(session)))
+}
+
+/// The hook refused the call `key` ([`call_key`]) of `session`'s as [`TOO_LONG`]: kept in
+/// Loomfox's own state, so the chat can say Loomfox refused it ([`refused`]).
+pub fn note_refusal(session: &Path, key: &str) -> Result<(), String> {
+    let file = refusal_file(session, key).ok_or("No folder for Loomfox's own settings: set HOME.")?;
+    write_private(&file, &serde_json::json!({ "session": session_key(session), "key": key }))
+}
+
+/// Whether the hook refused the call `key` of `session`'s ([`note_refusal`]). Words in a call's
+/// result never say so alone: an agent can write those.
+pub fn refused(session: &Path, key: &str) -> bool {
+    let Some(value) = refusal_file(session, key).and_then(|file| crate::read_regular(&file)).and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok()) else {
+        return false;
+    };
+    value["session"].as_str() == Some(session_key(session).as_str()) && value["key"].as_str() == Some(key)
+}
+
 /// How long a command request waits for you before its hook denies it: 9 minutes, under
 /// the 10 the hook is given ([`WAIT_SECS`] < the hook's timeout).
 pub const WAIT_SECS: u64 = 9 * 60;
@@ -694,6 +787,31 @@ mod tests {
 
     fn get(company: &Path, n: u32) -> Approval {
         super::super::get(company, &n.to_string()).unwrap()
+    }
+
+    /// A call's key is its tool and whole input, whatever order its keys were written in; a
+    /// refusal is kept for that session and call alone.
+    #[test]
+    fn a_calls_key_is_its_whole_input_and_a_refusal_is_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::git::use_trust_file_on_this_thread(dir.path().join("state/trusted-repos.toml"));
+        let parse = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();
+        let one = parse(r#"{"command": "rm -rf build\necho done", "timeout": 5000}"#);
+        let other_order = parse(r#"{"timeout": 5000, "command": "rm -rf build\necho done"}"#);
+        assert_eq!(call_key("Bash", &one), call_key("Bash", &other_order));
+        let nested = |text: &str| call_key("MultiEdit", &parse(text));
+        assert_eq!(nested(r#"{"edits": [{"old_string": "a", "new_string": "b"}], "file_path": "x"}"#), nested(r#"{"file_path": "x", "edits": [{"new_string": "b", "old_string": "a"}]}"#));
+        let mut sorted = String::new();
+        sorted_json(&parse(r#"{"b": [1, {"d": null, "c": "\u00e9\n"}], "a": true}"#), &mut sorted);
+        assert_eq!(sorted, r#"{"a":true,"b":[1,{"c":"é\n","d":null}]}"#);
+        assert_ne!(call_key("Bash", &one), call_key("Bash", &parse(r#"{"command": "rm -rf build\necho done"}"#)));
+        assert_ne!(call_key("Bash", &one), call_key("Write", &one));
+        let (session, other) = (dir.path().join("a.jsonl"), dir.path().join("b.jsonl"));
+        let key = call_key("Bash", &one);
+        assert!(!refused(&session, &key));
+        note_refusal(&session, &key).unwrap();
+        assert!(refused(&session, &key));
+        assert!(!refused(&other, &key) && !refused(&session, &call_key("Write", &one)));
     }
 
     #[test]

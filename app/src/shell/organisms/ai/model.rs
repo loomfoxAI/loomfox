@@ -74,7 +74,7 @@ pub(in crate::shell) fn rows(trace: &Trace, turn: usize) -> Vec<Row> {
 fn step_count(item: &Item) -> usize {
     match item {
         Item::Thinking { .. } | Item::Plan { .. } => 0,
-        Item::Call { ask: Some(Ask::Denied | Ask::Unanswered), .. } => 0,
+        Item::Call { ask: Some(Ask::Denied | Ask::Unanswered | Ask::Refused), .. } => 0,
         Item::Call { .. } => 1,
         Item::Files { targets, .. } => targets.len(),
         Item::Sources { sources } => sources.len(),
@@ -220,12 +220,13 @@ pub(in crate::shell) fn turn_copy(trace: &Trace, turn: Option<usize>, answer: &s
                 }
             },
             Item::Call { id, tool, target, description, secs, output, state, ask, log, exit, .. } => {
-                let unrun = matches!(ask, Some(Ask::Denied | Ask::Unanswered));
+                let unrun = matches!(ask, Some(Ask::Denied | Ask::Unanswered | Ask::Refused));
                 head.push(if unrun { "Asked to run".to_string() } else if tool == "Bash" { "Ran".to_string() } else { tool.clone() });
                 head.extend(meta.and_then(|meta| meta.at).map(at));
                 head.push(match ask {
                     Some(Ask::Denied) => "denied by you".to_string(),
                     Some(Ask::Unanswered) => "not answered".to_string(),
+                    Some(Ask::Refused) => "refused by Loomfox".to_string(),
                     _ => ended(*state).to_string(),
                 });
                 let text = log.as_deref().or(output.as_deref()).map(str::trim_end).filter(|text| !text.trim().is_empty());
@@ -238,7 +239,7 @@ pub(in crate::shell) fn turn_copy(trace: &Trace, turn: Option<usize>, answer: &s
                 }
                 let command = trace.commands.get(id).map(String::as_str).unwrap_or(target);
                 let mut block = vec!["```".to_string(), if tool == "Bash" { format!("$ {command}") } else { command.to_string() }];
-                if !matches!(ask, Some(Ask::Denied | Ask::Unanswered)) {
+                if !matches!(ask, Some(Ask::Denied | Ask::Unanswered | Ask::Refused)) {
                     block.push(text.unwrap_or("(no output)").to_string());
                 }
                 block.push("```".to_string());
@@ -371,6 +372,13 @@ pub(in crate::shell) fn read_words(targets: &[String], running: bool) -> (String
 /// A call's row words: what it does or did first, then the command or what it is about (`shown`;
 /// empty while the agent hasn't said, so "Running a command"), then how it ended, dim. Never
 /// a negative first: "Ran cargo test · stopped", "Asked to run rm -rf dist · denied by you".
+/// Why Loomfox refused a call itself, in its own words: one too long to show you whole is never
+/// asked about. Only what the trace's parser marked so ([`Ask::Refused`], from a Claude Code
+/// call's whole result), never from the text shown. None for anything else.
+pub(in crate::shell) fn refused(state: State, ask: Option<Ask>) -> Option<&'static str> {
+    (state == State::Failed && ask == Some(Ask::Refused)).then_some(loomfox_core::approval::command::TOO_LONG)
+}
+
 pub(in crate::shell) fn call_words(tool: &str, shown: &str, state: State, ask: Option<Ask>, took: Option<String>) -> (String, Option<String>, Option<String>) {
     let shown = shown.trim();
     let command = tool == "Bash";
@@ -380,6 +388,7 @@ pub(in crate::shell) fn call_words(tool: &str, shown: &str, state: State, ask: O
         (_, Some(Ask::Denied)) => ("Asked to run", Some("denied by you".to_string())),
         // Nobody answered before the run ended: it didn't run, and nobody said no.
         (_, Some(Ask::Unanswered)) => ("Asked to run", Some("not answered".to_string())),
+        (_, Some(Ask::Refused)) => ("Asked to run", Some("refused by Loomfox".to_string())),
         (State::Running, _) => ("Running", None),
         (State::Failed, _) => ("Ran", Some("failed".to_string())),
         (State::Stopped, _) => ("Ran", Some("stopped".to_string())),
@@ -610,6 +619,13 @@ mod tests {
         assert_eq!(words(State::Stopped, None, cmd), ("Ran".into(), some(cmd), some("stopped")));
         assert_eq!(words(State::Done, Some(Ask::Denied), cmd), ("Asked to run".into(), some(cmd), some("denied by you")));
         assert_eq!(words(State::Stopped, Some(Ask::Unanswered), cmd), ("Asked to run".into(), some(cmd), some("not answered")));
+        // Refused by Loomfox itself: said so, with why, never "Ran … failed".
+        let too_long = loomfox_core::approval::command::TOO_LONG;
+        // Only as the parser marked it, never from the text.
+        assert_eq!(refused(State::Failed, Some(Ask::Refused)), Some(too_long));
+        assert_eq!(refused(State::Failed, None), None);
+        assert_eq!(refused(State::Failed, Some(Ask::Approved)), None, "you allowed it");
+        assert_eq!(refused(State::Done, Some(Ask::Refused)), None, "only a call that didn't run");
         // No command known yet: never a bare "…".
         assert_eq!(words(State::Running, None, ""), ("Running a command".into(), None, None));
         assert_eq!(words(State::Running, None, "  "), ("Running a command".into(), None, None));

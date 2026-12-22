@@ -72,6 +72,16 @@ pub(in crate::shell) fn trace_of(run: &DispatchView) -> Trace {
     trace_of_session(session, run.live)
 }
 
+/// `trace` without its last call while that waits for your OK: its request says it wants to
+/// run, so no row says it is running.
+pub(in crate::shell) fn before_asked(mut trace: Trace) -> Trace {
+    if matches!(trace.items.last(), Some(Item::Call { state: State::Running, .. })) {
+        trace.items.pop();
+        trace.meta.truncate(trace.items.len());
+    }
+    trace
+}
+
 /// Run `run`'s turn as chat shows it: [`DispatchView::turn`], else Working while its trace has a
 /// step still running ([`Trace::running`]: its program runs and its turn hasn't ended). A Codex
 /// turn begun by a message typed in says nothing until it ends, and a long command's hooks are
@@ -159,6 +169,48 @@ fn short_path(path: &str, worktree: Option<&std::path::Path>) -> String {
         .map(|rest| rest.display().to_string())
         .filter(|rest| !rest.is_empty())
         .unwrap_or_else(|| path.to_string())
+}
+
+/// What a call waiting for your OK names, and whether that is outside the project (`worktree`): a
+/// path in it as it is there; anything else whole, never cut to a name that could pass for one
+/// of its own files. Inside means the real path on disk is the typed one, under the project's real
+/// folder: a symlink anywhere on the way, a `..`, or a path that can't be resolved is outside.
+/// Shown with what doesn't print as itself escaped ([`crate::commands::shown`]).
+fn asked_target(target: &str, worktree: Option<&std::path::Path>) -> (String, bool) {
+    use std::path::{Component, Path, PathBuf};
+    let Some(worktree) = worktree.filter(|_| !target.trim().is_empty()) else { return (target.to_string(), false) };
+    let outside = || (target.to_string(), true);
+    // macOS names one folder both /tmp and /private/tmp; elsewhere /private is a folder like any.
+    let plain = |path: &Path| -> PathBuf {
+        match path.strip_prefix("/private") {
+            Ok(rest) if cfg!(target_os = "macos") => Path::new("/").join(rest),
+            _ => path.to_path_buf(),
+        }
+    };
+    // Cut short ("…", as the trace marks a name it cut) or more than one line: not the whole path.
+    if target.starts_with('~') || target.ends_with('…') || target.contains(['\n', '\r']) {
+        return outside();
+    }
+    let typed = worktree.join(target);
+    let Ok(rel) = plain(&typed).strip_prefix(plain(worktree)).map(Path::to_path_buf) else { return outside() };
+    if rel.components().any(|part| !matches!(part, Component::Normal(_) | Component::CurDir)) {
+        return outside();
+    }
+    let rel: PathBuf = rel.components().filter(|part| matches!(part, Component::Normal(_))).collect();
+    let Ok(home) = std::fs::canonicalize(worktree) else { return outside() };
+    // Its deepest part that exists, resolved; what isn't there yet can't be a symlink.
+    let parts: Vec<Component> = typed.components().collect();
+    let Some(have) = (1..=parts.len()).rev().find(|n| std::fs::symlink_metadata(parts[..*n].iter().collect::<PathBuf>()).is_ok()) else { return outside() };
+    let Ok(real) = std::fs::canonicalize(parts[..have].iter().collect::<PathBuf>()) else { return outside() };
+    let real = parts[have..].iter().fold(real, |path, part| path.join(part));
+    if real != home.join(&rel) {
+        return outside();
+    }
+    if rel.as_os_str().is_empty() {
+        // The project's folder itself.
+        return (target.to_string(), false);
+    }
+    (rel.display().to_string(), false)
 }
 
 /// The byte ranges of a failed command's lines that say what went wrong (an error, a failed
@@ -489,7 +541,10 @@ impl Shell {
             let lines = trace.meta.get(ix).and_then(|meta| meta.lines);
             rows.extend(self.trace_item(company, run, item, lines, &row_key, worktree.as_deref(), theme, cx));
         }
-        rows.extend(self.handed_out(company, run, key, theme, cx));
+        // Of one turn, only what it handed out: a session that lives for hours has many.
+        let from = turn.and_then(|turn| trace.turns.get(turn)).copied().unwrap_or(run.started);
+        let until = turn.and_then(|turn| trace.turns.get(turn + 1)).copied().or(run.ended).unwrap_or(u64::MAX);
+        rows.extend(self.handed_out(company, run, (from, until), key, theme, cx));
         // Every step listed here, folded ones too, with whole commands and outputs (and the
         // answer and status line when given), always there so a failure can be copied.
         if !rows.is_empty() {
@@ -549,16 +604,29 @@ impl Shell {
                 }
                 let shown = if command { target.trim().to_string() } else { format!("{tool} {}", short_path(target, worktree)).trim_end().to_string() };
                 if *ask == Some(Ask::Waiting) && *state == State::Running {
-                    out.push(self.confirmation(company, run, &shown, command, key, theme, cx));
+                    let (asked, outside) = if command { (shown.clone(), false) } else { asked_target(target, worktree) };
+                    let asked = if command { asked } else { format!("{tool} {asked}").trim_end().to_string() };
+                    out.push(self.confirmation(company, run, if command { "Run" } else { "Allow" }, &crate::commands::shown(&format!("{asked}?")), outside, key, theme, cx));
                     return out;
                 }
-                let (label, shown, dim) = crate::shell::organisms::ai::model::call_words(tool, &shown, *state, *ask, took(*secs));
+                let refused = crate::shell::organisms::ai::model::refused(*state, *ask);
+                let (label, shown, dim) = match refused {
+                    Some(_) => ("Asked to run".to_string(), Some(shown.clone()), Some(t!("turn.refused_by_loomfox").into_owned())),
+                    None => crate::shell::organisms::ai::model::call_words(tool, &shown, *state, *ask, took(*secs)),
+                };
+                // Why, under it, from the start.
+                if refused.is_some() {
+                    let mark = icon(CIRCLE_X).size(px(14.0)).text_color(theme.muted_foreground).into_any_element();
+                    out.push(self.trace_row(key, false, false, mark, State::Done, words(label, shown, dim), theme, cx));
+                    out.push(Self::trace_nest(vec![probed(format!("{key}-refused"), self.trace_note(format!("{key}-why"), t!("turn.refused_too_long").into_owned(), theme, false))]));
+                    return out;
+                }
                 let mark_icon = if *state == State::Failed { CIRCLE_X } else { SQUARE_TERMINAL };
                 let mark = match (state, ask) {
-                    (_, Some(Ask::Denied | Ask::Unanswered)) => icon(CIRCLE_X).size(px(14.0)).text_color(theme.muted_foreground).into_any_element(),
+                    (_, Some(Ask::Denied | Ask::Unanswered | Ask::Refused)) => icon(CIRCLE_X).size(px(14.0)).text_color(theme.muted_foreground).into_any_element(),
                     _ => self.trace_mark(key, *state, mark_icon, theme, cx),
                 };
-                let unrun = matches!(ask, Some(Ask::Denied | Ask::Unanswered));
+                let unrun = matches!(ask, Some(Ask::Denied | Ask::Unanswered | Ask::Refused));
                 let more = more && !unrun;
                 out.push(self.trace_row(key, more, open, mark, if unrun { State::Done } else { *state }, words(label, shown, dim), theme, cx));
                 if open && more {
@@ -708,22 +776,41 @@ impl Shell {
     /// in its own session, and Loomfox never answers for you: Answer opens where you answer it
     /// (as Needs you does), which lists it too.
     #[allow(clippy::too_many_arguments)]
-    fn confirmation(&self, company: &CompanyView, run: &DispatchView, shown: &str, command: bool, key: &str, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    /// `outside`: what it names is outside the project, which is said under it.
+    fn confirmation(&self, company: &CompanyView, run: &DispatchView, verb: &'static str, what: &str, outside: bool, key: &str, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let who = run.worker.as_deref().and_then(|id| company.profile(id)).map(|fox| fox.name.clone()).unwrap_or_default();
         let place = company.projects.iter().find(|project| project.id == run.project).map(|project| project.name.clone()).unwrap_or_else(|| run.project.clone());
-        let line = if who.is_empty() { format!("in {place}") } else { format!("{who} · in {place}") };
-        let waiting = run.session.as_ref().and_then(|session| company.home.runs.iter().find(|view| view.file == session.file)).cloned();
-        let (verb, what) = if command { ("Run", shown.to_string()) } else { ("Allow", shown.to_string()) };
-        let answer = waiting.map(|view| {
+        // Answered in its own terminal, opened over the chat. Without it (this app doesn't show
+        // that session), a run with a row in Code is answered there; a direct message's or a
+        // channel folder's has none, and that is said, with no button that would lead nowhere.
+        let terminal = run.session.as_ref().and_then(|session| self.run_terminal(&session.file, cx));
+        let hidden = run.project.is_empty();
+        let line = match (hidden, who.is_empty()) {
+            (true, _) if terminal.is_some() => t!("turn.asks_terminal").into_owned(),
+            (true, _) => t!("turn.asks_hidden").into_owned(),
+            (false, true) => format!("in {place}"),
+            (false, false) => format!("{who} · in {place}"),
+        };
+        let waiting = run.session.as_ref().filter(|_| !hidden).and_then(|session| company.home.runs.iter().find(|view| view.file == session.file)).cloned();
+        // A question is read whole; a command is one line, as its row was.
+        let question = verb.is_empty();
+        let answer = (terminal.is_some() || waiting.is_some()).then(|| {
             probed(
                 format!("{key}-answer"),
-                Button::new(SharedString::from(format!("{key}-answer")), "Answer")
+                Button::new(SharedString::from(format!("{key}-answer")), t!("needs.answer").into_owned())
                     .variant(ButtonVariant::Outline)
                     .size(ButtonSize::Sm)
                     .rounded_full()
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
-                        this.need_action(crate::shell::templates::companies::NeedAction::Answer(view.clone()), window, cx);
+                        if let Some(terminal) = &terminal {
+                            this.co.run_terminal = Some(terminal.clone());
+                            // The dialog focuses it when first drawn; typed keys may come sooner.
+                            window.focus(&gpui::Focusable::focus_handle(terminal, cx), cx);
+                            cx.notify();
+                        } else if let Some(view) = &waiting {
+                            this.need_action(crate::shell::templates::companies::NeedAction::Answer(view.clone()), window, cx);
+                        }
                     })),
             )
         });
@@ -755,13 +842,18 @@ impl Shell {
                                 .gap_1()
                                 .text_sm()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child(div().flex_none().child(verb))
-                                .child(div().min_w_0().truncate().font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).text_size(px(13.0)).child(selectable_text::text(
+                                .children((!question).then(|| div().flex_none().child(verb)))
+                                // Outside the project the whole path is the point: wrapped, never cut.
+                                .child(div().debug_selector({
+                                    let key = key.to_string();
+                                    move || format!("{key}-what")
+                                }).min_w_0().when(!question && !outside, |this| this.truncate()).font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).text_size(px(13.0)).child(selectable_text::text(
                                     &self.ch.select,
                                     format!("{key}-what"),
-                                    StyledText::new(SharedString::from(format!("{what}?"))),
+                                    StyledText::new(SharedString::from(what.to_string())),
                                 ))),
                         )
+                        .children(outside.then(|| probed(format!("{key}-outside"), div().mt_0p5().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(brand::fox_orange()).child(t!("turn.outside_project").into_owned()))))
                         .child(div().mt_0p5().text_xs().text_color(theme.muted_foreground).child(line))
                         .children(answer.map(|answer| div().mt(px(10.0)).flex().gap_2().child(answer))),
                 )
@@ -769,19 +861,39 @@ impl Shell {
         )
     }
 
+    /// What `run`'s agent asks you when nothing else shown says it: a question of its own, or a
+    /// prompt its records don't tie to a step. None while it asks nothing, waits on a command
+    /// request (its own card), or `trace` already shows the prompt.
+    pub(in crate::shell) fn question_card(&self, company: &CompanyView, run: &DispatchView, trace: &Trace, key: &str, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let Some(loomfox_core::task_state::TaskState::NeedsYou { question, .. }) = run.state.as_ref().filter(|_| turn_of(run) == Turn::Asking) else { return None };
+        // Waiting on its request: that request says it, and once you answered it the agent reads
+        // your answer within the second. (A request that couldn't be filed says "Allow …?".)
+        if loomfox_core::approval::command::is_waiting_detail(question) || trace.waiting().is_some() {
+            return None;
+        }
+        let asked = crate::shell::organisms::markdown::plain_line(question);
+        let asked = if asked.is_empty() { t!("turn.asks_you").into_owned() } else { asked };
+        Some(self.confirmation(company, run, "", &asked, false, key, theme, cx))
+    }
+
+    /// The command request in Needs you `run`'s agent waits on.
+    pub(in crate::shell) fn asked_command<'a>(&self, company: &'a CompanyView, run: &DispatchView, now: u64) -> Option<&'a loomfox_core::approval::Approval> {
+        loomfox_core::approval::command::waiting_for(&company.home.approvals, run.worker.as_deref()?, &run.session.as_ref()?.file, now)
+    }
+
     /// Work `run`'s bot handed to other bots while it ran: "Fern is working on it · ALX-14 ·
     /// from Wren" with Fern's latest steps under it, then "Fern finished ALX-14 · 3 commands ·
     /// 2m", which opens the task.
-    fn handed_out(&self, company: &CompanyView, run: &DispatchView, key: &str, theme: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    #[allow(clippy::too_many_arguments)]
+    fn handed_out(&self, company: &CompanyView, run: &DispatchView, (from_at, until): (u64, u64), key: &str, theme: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let Some(by) = run.worker.as_deref() else { return Vec::new() };
-        let until = run.ended.unwrap_or(u64::MAX);
         let from = company.profile(by).map(|fox| fox.name.clone()).unwrap_or_else(|| by.to_string());
         let now = loomfox_core::time::now_secs();
         company
             .home
             .dispatches
             .iter()
-            .filter(|other| other.n != run.n && other.by.as_deref() == Some(by) && other.started >= run.started && other.started <= until)
+            .filter(|other| other.n != run.n && other.by.as_deref() == Some(by) && other.started >= from_at && other.started <= until)
             .map(|other| {
                 let sub_key = format!("{key}-h{}", other.n);
                 let worker = other.worker.clone().unwrap_or_default();
@@ -938,9 +1050,29 @@ impl Shell {
 
     /// "Working for 3m · step 3 of 4" with Stop, timed from `since` (its turn's start).
     fn working_card(&self, trace: &Trace, run: &DispatchView, since: u64, key: &str, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let now = loomfox_core::time::now_secs();
-        let (words, step) = working_words(trace, since, now);
         let stop = run.session.as_ref().and_then(|session| self.current_company()?.home.runs.iter().find(|view| view.file == session.file).cloned());
+        let stop = stop.map(|stop| {
+            self.co.esc_stops.borrow_mut().push(stop.file.clone());
+            crate::shell::molecules::chat::stop_with_esc(probed(
+                format!("{key}-stop"),
+                Button::new(SharedString::from(format!("{key}-stop")), "Stop")
+                    .variant(ButtonVariant::Outline)
+                    .size(ButtonSize::Xs)
+                    .rounded_full()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.stop_run(stop.clone(), cx);
+                        cx.notify();
+                    })),
+            ))
+            .into_any_element()
+        });
+        self.working_line(trace, since, stop, key, theme, cx)
+    }
+
+    /// The card of [`working_card`](Self::working_card) with `stop` at its end.
+    pub(in crate::shell) fn working_line(&self, trace: &Trace, since: u64, stop: Option<AnyElement>, key: &str, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let (words, step) = working_words(trace, since, loomfox_core::time::now_secs());
         chat::card(chat::CardTone::Live, theme)
             .flex()
             .items_center()
@@ -956,21 +1088,7 @@ impl Shell {
                     .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(words))
                     .children(step.map(|step| div().min_w_0().truncate().text_color(theme.muted_foreground).font_features(crate::tokens::fonts::numeric()).child(format!("· {step}")))),
             )
-            .children(stop.map(|stop| {
-                self.co.esc_stops.borrow_mut().push(stop.file.clone());
-                crate::shell::molecules::chat::stop_with_esc(probed(
-                    format!("{key}-stop"),
-                    Button::new(SharedString::from(format!("{key}-stop")), "Stop")
-                        .variant(ButtonVariant::Outline)
-                        .size(ButtonSize::Xs)
-                        .rounded_full()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.stop_run(stop.clone(), cx);
-                            cx.notify();
-                        })),
-                ))
-            }))
+            .children(stop)
             .into_any_element()
     }
 
@@ -1108,6 +1226,60 @@ mod tests {
         cx.simulate_click(point(gpui::px(12.0), gpui::px(8.0)), gpui::Modifiers::default());
         let copied = cx.read_from_clipboard().and_then(|item| item.text());
         assert_eq!(copied.as_deref(), Some("$ cat missing.json\nExit code 1\ncat: missing.json: No such file or directory"));
+    }
+
+    /// What a call waiting for you names: inside the project, the path in it; anywhere else, the
+    /// whole path, marked as outside.
+    #[test]
+    #[cfg(unix)]
+    fn a_target_outside_the_project_is_asked_about_in_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let shop = root.join("wt/shop");
+        let away = root.join("away");
+        std::fs::create_dir_all(shop.join("src")).unwrap();
+        std::fs::create_dir_all(&away).unwrap();
+        std::fs::create_dir_all(root.join("wt/shop-other")).unwrap();
+        let at = |path: &std::path::Path| path.display().to_string();
+        let project = Some(shop.as_path());
+        assert_eq!(asked_target(&at(&shop.join("src/app.rs")), project), ("src/app.rs".to_string(), false));
+        assert_eq!(asked_target("src/app.rs", project), ("src/app.rs".to_string(), false));
+        assert_eq!(asked_target("src/new/deep.rs", project), ("src/new/deep.rs".to_string(), false), "not there yet");
+        assert_eq!(asked_target(&at(&shop), project), (at(&shop), false));
+        // A symlink in the project to a folder outside it, and one to a file in it: the real path
+        // isn't the typed one.
+        std::os::unix::fs::symlink(&away, shop.join("docs")).unwrap();
+        std::os::unix::fs::symlink(shop.join("src"), shop.join("code")).unwrap();
+        let other = at(&root.join("wt/shop-other/a.rs"));
+        let up = format!("{}/../../away/x", at(&shop));
+        for outside in ["docs/notes.md", "docs", "code/app.rs", "/Users/me/.ssh/config", other.as_str(), up.as_str(), "../secrets.env", "~/.zshrc", "./../x"] {
+            assert_eq!(asked_target(outside, project), (outside.to_string(), true), "{outside}");
+        }
+        // Cut short, or of more than one line: never the whole path, so never inside. Cut, this
+        // one would read as a file in the project.
+        let long = format!("{}/{}/../../../etc/x", at(&shop), "a".repeat(450));
+        let cut = format!("{}…", long.chars().take(400).collect::<String>());
+        assert_eq!(asked_target(&cut, project), (cut.clone(), true));
+        assert_eq!(asked_target(&long, project), (long.clone(), true));
+        assert!(asked_target("src/app.rs\n../../x", project).1);
+        assert!(asked_target("src/app.rs…", project).1);
+        // A project folder that can't be resolved: nothing is said to be in it.
+        assert_eq!(asked_target("src/app.rs", Some(std::path::Path::new("/no/such/folder"))), ("src/app.rs".to_string(), true));
+        // With no project folder known, nothing is shortened or said to be outside.
+        assert_eq!(asked_target("/Users/me/.ssh/config", None), ("/Users/me/.ssh/config".to_string(), false));
+        assert_eq!(asked_target("", project), (String::new(), false));
+    }
+
+    /// /tmp and /private/tmp are one folder on macOS only.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn private_tmp_is_tmp_on_a_mac() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let shop = dir.path().join("shop");
+        std::fs::create_dir_all(&shop).unwrap();
+        let shop = std::path::Path::new("/tmp").join(shop.strip_prefix("/private/tmp").or_else(|_| shop.strip_prefix("/tmp")).unwrap());
+        let private = format!("/private{}/a.rs", shop.display());
+        assert_eq!(asked_target(&private, Some(&shop)), ("a.rs".to_string(), false));
     }
 
     #[test]

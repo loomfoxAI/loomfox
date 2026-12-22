@@ -569,10 +569,18 @@ pub fn sessions(company: &Path) -> Vec<Session> {
 }
 
 /// [`sessions`], and the runs of your direct messages to each bot (kept in its DM folder,
-/// `direct/{bot}/sessions`, project empty): what spend, budgets and `loomfox usage` count. Only
-/// spend reads these; the runs and tasks surfaces keep to [`sessions`].
+/// `direct/{bot}/sessions`, project empty): what spend, budgets and `loomfox usage` count.
 pub fn spend_sessions(company: &Path) -> Vec<Session> {
     let mut out = sessions(company);
+    out.extend(direct_sessions(company));
+    out.sort_by_key(|session| session.started);
+    out
+}
+
+/// The sessions of the runs of your direct messages, to every bot, oldest first: what a direct
+/// message shows of its bot's work.
+pub fn direct_sessions(company: &Path) -> Vec<Session> {
+    let mut out = Vec::new();
     for (_, dir) in crate::subdirs(&company.join("direct")) {
         for entry in crate::list_dir(&dir.join("sessions")) {
             if !entry.is_dir

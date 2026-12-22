@@ -1225,6 +1225,8 @@ impl Shell {
         let dm = &self.direct;
         let last = dm.turns.len().saturating_sub(1);
         let (arrivals, keys) = self.dm_arrivals(narrow, cx);
+        // The runs that answered here with their steps, each read once however many it answered.
+        let runs = self.dm_answer_runs();
         let mut rows: Vec<AnyElement> = dm
             .turns
             .iter()
@@ -1258,7 +1260,7 @@ impl Shell {
                             .into_any_element(),
                     );
                 }
-                arrivals.row(&keys[ix], self.dm_turn(lead, ix, extra, theme, cx))
+                arrivals.row(&keys[ix], self.dm_turn(lead, ix, turn.run.and_then(|n| runs.get(&n)), extra, theme, cx))
             })
             .collect();
         // Loomfox's budget warning, among the turns at the time the bot passed its alert.
@@ -1286,7 +1288,7 @@ impl Shell {
         };
         let status = match (&dm.busy, &dm.error) {
             // The answer on its way shows in the conversation, as its last row.
-            (Some(_), _) => None,
+            (Some(_), _) if self.co.error.is_none() || narrow => None,
             (None, Some(error)) => Some(probed(
                 "dm-error",
                 div()
@@ -1307,6 +1309,10 @@ impl Shell {
                 Ok(id) => probed("dm-tasked", div().text_sm().text_color(theme.muted_foreground).child(t!("dm.made_task", id = id).into_owned())),
                 Err(why) => probed("dm-task-error", div().text_sm().text_color(theme.destructive).child(why)),
             }),
+            // Why Allow on a request here did nothing (beside a channel, its page shows this).
+            _ if !narrow && self.co.error.is_some() => {
+                self.co.error.clone().map(|why| probed("dm-refused", div().text_sm().text_color(brand::fox_orange()).child(why)))
+            },
             // Why a `/name` wasn't run (beside a channel, its page shows this).
             _ if !narrow => self.ch.notice.clone().map(|notice| probed("dm-notice", div().text_sm().text_color(brand::fox_orange()).child(notice))),
             _ => None,
@@ -2441,6 +2447,346 @@ mod tests {
             assert_eq!(shell.read_with(cx, |shell, cx| shell.direct.input.text.read(cx).text().to_string()), "Make the tasks and start them");
             assert!(shell.read_with(cx, |shell, _| shell.direct.input.files.is_empty()), "a turn from disk attaches no files");
             assert_eq!(shell.read_with(cx, |shell, _| shell.direct.error.clone()).as_deref(), Some("Attach the files again to resend"));
+        }
+
+        /// A run of a bot's for your messages in the DM: its session file and transcript, as its
+        /// hooks and its agent write them, seconds ago.
+        struct Steps {
+            fox: &'static str,
+            company: std::path::PathBuf,
+            session: std::path::PathBuf,
+            transcript: std::path::PathBuf,
+            n: u32,
+        }
+
+        fn stamp(ago: u64) -> String {
+            loomfox_core::time::rfc3339(std::time::UNIX_EPOCH + std::time::Duration::from_secs(loomfox_core::time::now_secs() - ago))
+        }
+
+        impl Steps {
+            fn start(dir: &std::path::Path, company: &std::path::Path, fox: &'static str, ago: u64) -> Self {
+                let folder = workflow_chat::folder(company, fox);
+                std::fs::create_dir_all(folder.sessions_dir()).unwrap();
+                let session = folder.sessions_dir().join("2026-12-21-100000-aaa111.jsonl");
+                let run = loomfox_core::dispatch::start(company, loomfox_core::dispatch::NewRun {
+                    project: &folder,
+                    task: None,
+                    worker: Some(fox.into()),
+                    by: Some("GOD".into()),
+                    goal: None,
+                    channel: None,
+                    agent: "claude".into(),
+                    session_id: "2026-12-21-100000-aaa111".into(),
+                    session_file: session.clone(),
+                })
+                .unwrap();
+                let steps = Self { fox, company: company.to_path_buf(), session, transcript: dir.join("transcript.jsonl"), n: run.n };
+                steps.add(&steps.session, serde_json::json!({"ts": stamp(ago), "event": "start", "agent": "claude", "fox": fox}));
+                steps.add(&steps.session, serde_json::json!({"ts": stamp(ago), "event": "transcript", "path": steps.transcript}));
+                steps
+            }
+
+            fn add(&self, file: &std::path::Path, line: serde_json::Value) {
+                use std::io::Write;
+                let mut file = std::fs::OpenOptions::new().create(true).append(true).open(file).unwrap();
+                writeln!(file, "{line}").unwrap();
+            }
+
+            fn status(&self, ago: u64, status: &str, detail: &str) {
+                self.add(&self.session, serde_json::json!({"ts": stamp(ago), "event": "status", "status": status, "detail": detail}));
+            }
+
+            fn prompt(&self, ago: u64, text: &str) {
+                self.status(ago, "working", "UserPromptSubmit");
+                self.add(&self.transcript, serde_json::json!({"type": "user", "timestamp": stamp(ago), "message": {"content": text}}));
+            }
+
+            fn call(&self, ago: u64, id: &str, command: &str) {
+                self.status(ago, "working", "PreToolUse");
+                self.add(&self.transcript, serde_json::json!({"type": "assistant", "timestamp": stamp(ago), "message": {"content": [{"type": "tool_use", "id": id, "name": "Bash", "input": {"command": command}}]}}));
+            }
+
+            fn result(&self, ago: u64, id: &str) {
+                self.add(&self.transcript, serde_json::json!({"type": "user", "timestamp": stamp(ago), "message": {"content": [{"type": "tool_result", "tool_use_id": id, "content": "done"}]}}));
+            }
+
+            fn say(&self, ago: u64, by: &str, text: &str) {
+                let run = (by != "GOD").then_some(self.n);
+                let turn = Turn { ts: stamp(ago), by: by.into(), text: text.into(), run, ..Turn::default() };
+                self.add(&workflow_chat::dir(&self.company, self.fox).join("messages.jsonl"), serde_json::to_value(turn).unwrap());
+            }
+        }
+
+        fn redraw(shell: &gpui::Entity<Shell>, cx: &mut gpui::VisualTestContext) {
+            shell.update_in(cx, |shell, _, cx| {
+                shell.reload_now(cx);
+                shell.direct.turns = workflow_chat::turns(&shell.direct.company, &shell.direct.fox);
+                cx.notify();
+            });
+            cx.run_until_parked();
+        }
+
+        /// The report: a bot at work in a DM only ever said "Thinking". Its steps show as they
+        /// come, with Stop, and stay folded above its answer.
+        #[gpui::test]
+        fn a_bot_at_work_in_a_dm_shows_its_steps(cx: &mut TestAppContext) {
+            let (dir, company, shell, cx) = open_dm(cx, "reed");
+            let steps = Steps::start(dir.path(), &company, "reed", 30);
+            steps.say(31, "GOD", "What is in the folder?");
+            steps.prompt(30, "What is in the folder?");
+            thinking(&shell, cx, "");
+            redraw(&shell, cx);
+            assert!(cx.debug_bounds("dm-busy").is_some() && cx.debug_bounds("dm-stop").is_some());
+            assert!(cx.debug_bounds("dm-run-1-0-0").is_none(), "nothing done yet: Thinking");
+            steps.call(20, "t1", "ls notes");
+            redraw(&shell, cx);
+            assert!(cx.debug_bounds("dm-run-1-0-0").is_some(), "its first step, while it runs");
+            assert!(cx.debug_bounds("dm-stop").is_some(), "Stop on the working line");
+            steps.result(15, "t1");
+            steps.call(14, "t2", "cat notes/plan.md");
+            redraw(&shell, cx);
+            assert!(cx.debug_bounds("dm-run-1-0-1").is_some(), "the next, as it comes");
+            steps.result(10, "t2");
+            steps.say(5, "reed", "Two notes and a plan.");
+            steps.status(4, "ready", "Stop");
+            shell.update(cx, |shell, _| (shell.direct.busy, shell.direct.busy_since) = (None, None));
+            redraw(&shell, cx);
+            assert!(cx.debug_bounds("dm-busy").is_none());
+            let folded = cx.debug_bounds("dm-trace-1").expect("its steps, folded over the answer");
+            assert!(folded.top() < cx.debug_bounds("dm-turn-1").unwrap().bottom());
+            assert!(cx.debug_bounds("dm-trace-1-0").is_none(), "folded");
+            cx.simulate_click(folded.center(), gpui::Modifiers::default());
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("dm-trace-1-0").is_some() && cx.debug_bounds("dm-trace-1-1").is_some(), "both steps");
+        }
+
+        /// The same conversation at a channel's side shows the same steps and questions; and Code's
+        /// Agents panel doesn't list its run, which has no tab there to open.
+        #[gpui::test]
+        fn the_conversation_beside_a_channel_shows_its_steps_and_questions(cx: &mut TestAppContext) {
+            let (dir, company, shell, cx) = open_dm(cx, "nadia");
+            let general = company.join("channels/general");
+            std::fs::create_dir_all(&general).unwrap();
+            std::fs::write(general.join("channel.toml"), "name = \"general\"\n").unwrap();
+            let steps = Steps::start(dir.path(), &company, "nadia", 30);
+            steps.say(31, "GOD", "Tidy up");
+            steps.prompt(30, "Tidy up");
+            steps.call(20, "t1", "ls notes");
+            thinking(&shell, cx, "");
+            redraw(&shell, cx);
+            shell.update_in(cx, |shell, _, cx| {
+                shell.go(crate::shell::templates::companies::Page::Channel("general".into()), cx);
+                shell.direct.side = Some("general".into());
+                cx.notify();
+            });
+            redraw(&shell, cx);
+            assert!(cx.debug_bounds("dm-run-1-0-0").is_some() && cx.debug_bounds("dm-stop").is_some(), "its steps, with Stop");
+            shell.read_with(cx, |shell, _| {
+                assert_eq!(shell.current_company().unwrap().home.runs.len(), 1);
+                let (needs, running) = shell.live_runs();
+                assert!(needs.is_empty() && running.is_empty(), "not in Code");
+            });
+            steps.result(15, "t1");
+            steps.status(14, "needs_you", "Claude needs your permission to use Bash");
+            redraw(&shell, cx);
+            assert!(cx.debug_bounds("dm-asks").is_some(), "its question");
+        }
+
+        /// A second message to a session that already answered one shows only its own steps, live
+        /// and once answered.
+        #[gpui::test]
+        fn a_second_message_shows_only_its_own_steps(cx: &mut TestAppContext) {
+            let (dir, company, shell, cx) = open_dm(cx, "reed");
+            let steps = Steps::start(dir.path(), &company, "reed", 90);
+            steps.say(91, "GOD", "What is in the folder?");
+            steps.prompt(90, "What is in the folder?");
+            steps.call(85, "t1", "ls notes");
+            steps.result(84, "t1");
+            steps.say(80, "reed", "Two notes.");
+            steps.status(79, "ready", "Stop");
+            steps.say(39, "GOD", "And the plan?");
+            thinking(&shell, cx, "");
+            redraw(&shell, cx);
+            assert!(cx.debug_bounds("dm-run-1-0-0").is_none() && cx.debug_bounds("dm-busy").is_some(), "the first answer's steps are not this one's");
+            steps.prompt(37, "And the plan?");
+            steps.call(30, "t2", "cat notes/plan.md");
+            redraw(&shell, cx);
+            // Items are numbered over the session: this turn's is the second.
+            assert!(cx.debug_bounds("dm-run-1-1-1").is_some() && cx.debug_bounds("dm-run-1-1-0").is_none());
+        }
+
+        /// Reed's agent asks to run a command: what it wants to run shows in the DM with Allow
+        /// once, under the steps that led to it, and Allow there answers it.
+        #[gpui::test]
+        fn a_permission_request_is_asked_and_answered_in_the_dm(cx: &mut TestAppContext) {
+            use loomfox_core::approval::command::{NewCommandAsk, ask_command, waiting_detail};
+            let (dir, company, shell, cx) = open_dm(cx, "reed");
+            loomfox_core::git::use_trust_file_on_this_thread(dir.path().join("state/trusted-repos.toml"));
+            let steps = Steps::start(dir.path(), &company, "reed", 30);
+            steps.say(31, "GOD", "Publish it");
+            steps.prompt(30, "Publish it");
+            steps.call(25, "t0", "git log -1");
+            steps.result(24, "t0");
+            steps.call(20, "t1", "git push origin main");
+            steps.status(19, "needs_you", &waiting_detail("git push origin main"));
+            let new = NewCommandAsk {
+                fox: "reed".into(),
+                name: "Reed".into(),
+                agent: "Claude Code".into(),
+                tool: "Bash".into(),
+                input: serde_json::json!({ "command": "git push origin main" }),
+                target: "git push origin main".into(),
+                cwd_usual: true,
+                session: Some(steps.session.to_string_lossy().into_owned()),
+                wait_secs: 600,
+                ..Default::default()
+            };
+            let n = ask_command(&company, &new).unwrap().n;
+            thinking(&shell, cx, "");
+            redraw(&shell, cx);
+            assert!(cx.debug_bounds("dm-asks").is_some() && cx.debug_bounds("ch-approval-command-1").is_some(), "what it wants to run");
+            assert!(cx.debug_bounds("dm-run-1-0-0").is_some(), "under its steps");
+            assert!(cx.debug_bounds("dm-run-1-0-1").is_none(), "what it asks for isn't shown as running");
+            let allow = cx.debug_bounds("ch-approval-approve-1").expect("Allow once");
+            cx.simulate_click(allow.center(), gpui::Modifiers::default());
+            cx.run_until_parked();
+            assert_eq!(loomfox_core::approval::get(&company, &n.to_string()).unwrap().status, loomfox_core::approval::Status::Approved);
+            assert!(cx.debug_bounds("dm-asks").is_none(), "asked no more");
+        }
+
+        /// What its agent asks in its own terminal can be answered from the DM: Answer opens that
+        /// terminal over the chat, and Esc there is the terminal's, never Stop. The row says it
+        /// waits on you, also when the step itself shows the prompt.
+        #[gpui::test]
+        fn answer_opens_the_agents_terminal_over_the_dm(cx: &mut TestAppContext) {
+            let (dir, company, shell, cx) = open_dm(cx, "reed");
+            let steps = Steps::start(dir.path(), &company, "reed", 30);
+            steps.say(31, "GOD", "Tidy up");
+            steps.prompt(30, "Tidy up");
+            steps.call(21, "t1", "rm -rf old");
+            steps.status(20, "needs_you", "Claude needs your permission to use Bash");
+            thinking(&shell, cx, "");
+            shell.update_in(cx, |shell, _, cx| {
+                let launch = crate::shell::launch_of(Some("claude"), None);
+                let file = steps.session.clone();
+                let view = cx.new(|cx| crate::shell::organisms::terminal_view::TerminalView::ended(file, launch, "Claude Code".into(), "shown".into(), "".into(), cx));
+                shell.add_terminal_tab(&workflow_chat::folder(&company, "reed").path, view, Some("reed".into()), cx);
+            });
+            redraw(&shell, cx);
+            assert!(cx.debug_bounds("dm-busy-line").is_none(), "never Thinking while it waits on you");
+            let answer = ["dm-run-1-0-0-answer", "dm-run-1-0-ask-answer"].into_iter().find_map(|key| cx.debug_bounds(key)).expect("Answer");
+            cx.simulate_click(answer.center(), gpui::Modifiers::default());
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("run-terminal-view").is_some(), "its terminal, over the chat");
+            redraw(&shell, cx);
+            let typed_into = shell.update_in(cx, |shell, window, cx| {
+                use gpui::Focusable;
+                shell.co.run_terminal.as_ref().is_some_and(|view| view.focus_handle(cx).is_focused(window))
+            });
+            assert!(typed_into, "what you type goes to the agent");
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+            assert!(shell.read_with(cx, |shell, _| shell.direct.busy.is_some()), "Esc there stops nothing");
+            // A list left open there, which only its terminal can close: the same.
+            shell.update_in(cx, |shell, _, _| shell.co.run_terminal = None);
+            steps.status(10, "working", "PreToolUse");
+            steps.status(5, "needs_you", "A list is open in its terminal");
+            redraw(&shell, cx);
+            assert!(cx.debug_bounds("dm-busy-line").is_none(), "never Thinking while a list waits on you");
+            assert!(cx.debug_bounds("run-terminal-view").is_none(), "closed");
+            let answer = ["dm-run-1-0-0-answer", "dm-run-1-0-ask-answer"].into_iter().find_map(|key| cx.debug_bounds(key)).expect("Answer");
+            cx.simulate_click(answer.center(), gpui::Modifiers::default());
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("run-terminal-view").is_some(), "its terminal again");
+        }
+
+        /// A file it asks to write outside its folder is named in full and said to be outside, never
+        /// cut to a name that could pass for one of its own; a call Loomfox refused itself, as too
+        /// long to show you, says so, and why.
+        #[gpui::test]
+        fn a_file_outside_its_folder_is_asked_about_in_full(cx: &mut TestAppContext) {
+            let (dir, company, shell, cx) = open_dm(cx, "reed");
+            let steps = Steps::start(dir.path(), &company, "reed", 30);
+            let work = std::fs::canonicalize(dir.path()).unwrap().join("work/reed");
+            std::fs::create_dir_all(&work).unwrap();
+            let work = work.display().to_string();
+            steps.add(&steps.session, serde_json::json!({"ts": stamp(30), "event": "start", "agent": "claude", "fox": "reed", "worktree": work}));
+            steps.say(31, "GOD", "Tidy up");
+            steps.prompt(30, "Tidy up");
+            let write = |ago, id: &str, path: &str| {
+                let call = serde_json::json!({"type": "tool_use", "id": id, "name": "Write", "input": {"file_path": path, "content": "x"}});
+                steps.add(&steps.transcript, serde_json::json!({"type": "assistant", "timestamp": stamp(ago), "message": {"content": [call]}}));
+            };
+            let rows = || (0..8).map(|ix| format!("dm-run-1-0-{ix}")).chain(["dm-run-1-0-ask".to_string()]);
+            let asked = |cx: &mut gpui::VisualTestContext, what: &str| rows().any(|key| {
+                let id: &'static str = format!("{key}-{what}").leak();
+                cx.debug_bounds(id).is_some()
+            });
+            // The hook names the call each request is about on the line before it: its tool and
+            // whole input as a key.
+            let key = |path: &str| loomfox_core::approval::command::call_key("Write", &serde_json::json!({"file_path": path, "content": "x"}));
+            let named = |ago, path: &str| steps.add(&steps.session, serde_json::json!({"ts": stamp(ago), "event": "asked", "key": key(path)}));
+            write(22, "t1", &format!("{work}/notes.md"));
+            named(21, &format!("{work}/notes.md"));
+            steps.status(21, "needs_you", &format!("Allow Write: {work}/notes.md?"));
+            thinking(&shell, cx, "");
+            redraw(&shell, cx);
+            assert!(asked(cx, "confirm") && !asked(cx, "outside"), "inside its folder");
+            steps.add(&steps.transcript, serde_json::json!({"type": "user", "timestamp": stamp(20), "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "done"}]}}));
+            write(19, "t2", "/Users/me/.ssh/config");
+            named(18, "/Users/me/.ssh/config");
+            steps.status(18, "needs_you", "Allow Write: /Users/me/.ssh/config?");
+            redraw(&shell, cx);
+            assert!(asked(cx, "outside"), "said to be outside");
+            // A long one wraps, whole, never cut short.
+            let long = format!("{work}/../../Users/me/{}notes.md", "deep/".repeat(40));
+            write(17, "t3", &long);
+            named(16, &long);
+            steps.status(16, "needs_you", &format!("Allow Write: {}?", loomfox_core::approval::command::preview(&long)));
+            redraw(&shell, cx);
+            let what = rows().filter_map(|key| cx.debug_bounds(format!("{key}-what").leak())).max_by(|a, b| a.size.height.partial_cmp(&b.size.height).unwrap()).expect("what it asks about");
+            assert!(what.size.height > gpui::px(40.0), "on several lines: {what:?}");
+            // Too long to ask you about: refused by Loomfox before anyone is asked (its hook's own
+            // record), and said so. Loomfox's words in a result without that record: just failed.
+            let too_long = loomfox_core::approval::command::TOO_LONG;
+            let result = |ago, id: &str, content: &str, error: bool| serde_json::json!({"type": "user", "timestamp": stamp(ago), "message": {"content": [{"type": "tool_result", "tool_use_id": id, "content": content, "is_error": error}]}});
+            steps.add(&steps.transcript, result(14, "t2", "done", false));
+            steps.add(&steps.transcript, result(13, "t3", "done", false));
+            write(12, "t4", &format!("{work}/big.md"));
+            steps.add(&steps.transcript, result(10, "t4", too_long, true));
+            steps.status(9, "working", "PostToolUseFailure");
+            redraw(&shell, cx);
+            assert!(!asked(cx, "refused"), "no record of refusing it");
+            loomfox_core::approval::command::note_refusal(std::path::Path::new(&steps.session), &key(&format!("{work}/big.md"))).unwrap();
+            steps.status(8, "working", "PostToolUse");
+            redraw(&shell, cx);
+            assert!(asked(cx, "refused"), "why it didn't run");
+        }
+
+        /// A question Loomfox has no request for (its agent asks in its own terminal) shows in the
+        /// DM and in Needs you, whose Answer opens the DM; never a button that leads nowhere.
+        #[gpui::test]
+        fn a_question_with_no_request_still_shows_in_the_dm(cx: &mut TestAppContext) {
+            let (dir, company, shell, cx) = open_dm(cx, "reed");
+            let steps = Steps::start(dir.path(), &company, "reed", 30);
+            steps.say(31, "GOD", "Tidy up");
+            steps.prompt(30, "Tidy up");
+            steps.status(20, "needs_you", "Claude needs your permission to use Bash");
+            thinking(&shell, cx, "");
+            redraw(&shell, cx);
+            assert!(cx.debug_bounds("dm-asks").is_some());
+            assert!(cx.debug_bounds("dm-run-1-0-ask-answer").is_none(), "no way to open its terminal from here");
+            assert!(cx.debug_bounds("dm-stop").is_some());
+            shell.update_in(cx, |shell, window, cx| {
+                let company = shell.current_company().unwrap();
+                let run = crate::shell::templates::companies::needs(company, loomfox_core::time::now_secs())
+                    .into_iter()
+                    .find_map(|need| if let crate::shell::templates::companies::Need::Question(run) = need { Some(run.clone()) } else { None })
+                    .expect("in Needs you too");
+                shell.go(crate::shell::templates::companies::Page::Inbox, cx);
+                shell.need_action(crate::shell::templates::companies::NeedAction::Answer(run), window, cx);
+                assert_eq!(shell.co.page, crate::shell::templates::companies::Page::Direct("reed".into()));
+            });
         }
 
         /// While a DM's run waits for your OK to work in the bot's DM folder, its line says so
