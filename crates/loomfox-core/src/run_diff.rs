@@ -277,27 +277,80 @@ impl FileChange {
 }
 
 /// The changes a Codex `apply_patch` text makes, one per file. It says no line numbers, and
-/// nothing of what a deleted file held.
-pub(crate) fn patch(id: &str, text: &str) -> Vec<FileChange> {
+/// nothing of what a deleted file held. Read strictly by apply_patch's own grammar: from
+/// `*** Begin Patch` to `*** End Patch`, each file's header at the start of its line, an added
+/// file's lines all `+`, an updated file's an optional `*** Move to:` then hunks (`@@`, ` `, `-`,
+/// `+`, an empty line, `*** End of File`). Anything else (a line it doesn't know, a header with
+/// blanks before it, which apply_patch would still take for one, a carriage return), or no file
+/// at all: None, and the call is shown as it is.
+pub(crate) fn patch(id: &str, text: &str) -> Option<Vec<FileChange>> {
+    // What the last file's header lets come next.
+    enum On {
+        Add,
+        Delete,
+        Update { moved: bool, hunks: bool },
+    }
+    if text.contains('\r') {
+        return None;
+    }
+    let lines: Vec<&str> = text.trim().lines().collect();
+    let (first, rest) = lines.split_first()?;
+    let (last, body) = rest.split_last()?;
+    if *first != "*** Begin Patch" || *last != "*** End Patch" {
+        return None;
+    }
+    // An update says what it changes.
+    let done = |on: &Option<On>| !matches!(on, Some(On::Update { hunks: false, .. }));
     let mut out: Vec<FileChange> = Vec::new();
-    for line in text.lines() {
+    let mut on: Option<On> = None;
+    for line in body {
+        let marker = line.trim_start().starts_with("***");
+        if marker && line.starts_with(char::is_whitespace) {
+            return None;
+        }
         let begins = [("*** Add File: ", ChangeKind::Added), ("*** Update File: ", ChangeKind::Edited), ("*** Delete File: ", ChangeKind::Deleted)]
             .into_iter()
             .find_map(|(mark, kind)| line.strip_prefix(mark).map(|path| (path.trim(), kind)));
         if let Some((path, kind)) = begins {
+            if path.is_empty() || !done(&on) {
+                return None;
+            }
+            on = Some(match kind {
+                ChangeKind::Added => On::Add,
+                ChangeKind::Deleted => On::Delete,
+                _ => On::Update { moved: false, hunks: false },
+            });
             out.push(FileChange::new(id, path, kind));
             continue;
         }
-        let Some(change) = out.last_mut() else { continue };
-        if let Some(to) = line.strip_prefix("*** Move to: ") {
-            change.kind = ChangeKind::Moved(std::mem::replace(&mut change.path, to.trim().to_string()));
-        } else if let Some(place) = line.strip_prefix("@@") {
-            change.hunk(place.trim().to_string());
-        } else if change.kind != ChangeKind::Deleted {
-            change.marked(line, None);
+        let change = out.last_mut()?;
+        match on.as_mut()? {
+            On::Add if line.starts_with('+') => change.marked(line, None),
+            On::Update { moved, hunks } => {
+                if let Some(to) = line.strip_prefix("*** Move to: ") {
+                    if *moved || *hunks || to.trim().is_empty() {
+                        return None;
+                    }
+                    *moved = true;
+                    change.kind = ChangeKind::Moved(std::mem::replace(&mut change.path, to.trim().to_string()));
+                } else if *line == "*** End of File" {
+                    if !*hunks {
+                        return None;
+                    }
+                } else if let Some(place) = line.strip_prefix("@@") {
+                    *hunks = true;
+                    change.hunk(place.trim().to_string());
+                } else if !marker && (line.is_empty() || line.starts_with([' ', '-', '+'])) {
+                    *hunks = true;
+                    change.marked(line, None);
+                } else {
+                    return None;
+                }
+            },
+            _ => return None,
         }
     }
-    out.into_iter().map(FileChange::finished).collect()
+    (!out.is_empty() && done(&on)).then(|| out.into_iter().map(FileChange::finished).collect())
 }
 
 /// The `apply_patch` text a Codex shell command (one a shell reads) hands over, when the whole
@@ -331,15 +384,19 @@ pub(crate) fn patch_in(command: &str) -> Option<&str> {
         }
         let mut at = 0;
         let mut near = false;
+        // `<<-` takes the tabs off the front of each line: apply_patch gets other lines than
+        // those written, so one with any is shown as the command it is.
+        let mut tabbed = false;
         let end = body.split_inclusive('\n').find_map(|line| {
             let start = at;
             at += line.len();
             let line = line.trim_end_matches('\n');
-            let line = if tabs { line.trim_start_matches('\t') } else { line };
-            near |= line != word && line.trim() == word;
-            (line == word).then_some(start)
+            let bare = if tabs { line.trim_start_matches('\t') } else { line };
+            near |= bare != word && bare.trim() == word;
+            tabbed |= tabs && bare != word && line.starts_with('\t');
+            (bare == word).then_some(start)
         })?;
-        if near || !body[at..].trim_matches(BLANK).is_empty() {
+        if near || tabbed || !body[at..].trim_matches(BLANK).is_empty() {
             return None;
         }
         let text = &body[..end];
@@ -367,7 +424,7 @@ pub(crate) fn patch_in(command: &str) -> Option<&str> {
 pub(crate) fn whole_patch(text: &str) -> Option<&str> {
     let text = text.trim();
     let whole = text.starts_with("*** Begin Patch") && text.ends_with("*** End Patch") && text.matches("*** Begin Patch").count() == 1;
-    (whole && !patch("", text).is_empty()).then_some(text)
+    (whole && patch("", text).is_some()).then_some(text)
 }
 
 /// How Codex's `apply_patch` went, from its output: made only when it says so, by its exit code
@@ -494,6 +551,12 @@ mod tests {
             format!("apply_patch <<'EOF'\n{PATCH}\nEOF \nrm -rf ~\nEOF"),
             format!("apply_patch <<'EOF'\n{PATCH}\nEOF\t\nEOF"),
             format!("apply_patch <<'EOF'\n{PATCH}\nEOF\u{a0}\nrm -rf ~\nEOF"),
+            // `<<-` takes tabs off its lines: what apply_patch gets isn't what is written.
+            "apply_patch <<-'EOF'\n*** Begin Patch\n\t*** Update File: other.rs\n@@\n-x\n\t+y\n*** End Patch\nEOF".to_string(),
+            "apply_patch <<-'EOF'\n*** Begin Patch\n*** Update File: a.rs\n@@\n-x\n\t+y\n*** End Patch\n\tEOF".to_string(),
+            // A patch that doesn't read whole by apply_patch's grammar.
+            "apply_patch <<'EOF'\n*** Begin Patch\n*** Update File: a.rs\n@@\n-x\n+y\n  *** Update File: other.rs\n@@\n-x\n+y\n*** End Patch\nEOF".to_string(),
+            "apply_patch <<'EOF'\n*** Begin Patch\n*** Update File: a.rs\n@@\n-x\nrm -rf ~\n+y\n*** End Patch\nEOF".to_string(),
         ] {
             assert_eq!(patch_in(&more), None, "{more}");
         }
@@ -505,6 +568,33 @@ mod tests {
         assert_eq!(whole_patch(PATCH), Some(PATCH));
         assert_eq!(whole_patch(&format!("{PATCH}\n*** Begin Patch\n*** Add File: b.md\n+x\n*** End Patch")), None);
         assert_eq!(whole_patch("*** Begin Patch\n*** End Patch"), None);
+    }
+
+    /// Read by apply_patch's own grammar, or not at all: a header with blanks before it (which
+    /// apply_patch still takes for a new file), a line it doesn't know, a file op with nothing
+    /// after it where something must be, or no file at all.
+    #[test]
+    fn a_patch_reads_whole_by_its_grammar_or_not_at_all() {
+        let two = "*** Begin Patch\n*** Update File: a.rs\n@@ fn a\n x\n-y\n+z\n\n*** End of File\n*** Add File: b.md\n+hi\n*** Delete File: c.rs\n*** Update File: d.rs\n*** Move to: e.rs\n@@\n-1\n+2\n*** End Patch";
+        let changes = patch("p", two).expect("reads whole");
+        assert_eq!(changes.iter().map(|change| change.path.as_str()).collect::<Vec<_>>(), ["a.rs", "b.md", "c.rs", "e.rs"]);
+        for broken in [
+            "*** Begin Patch\n*** Update File: a.rs\n@@\n-x\n+y\n  *** Update File: other.rs\n@@\n-x\n+y\n*** End Patch",
+            "*** Begin Patch\n*** Add File: a.md\n+x\n\t*** Delete File: b.rs\n*** End Patch",
+            "*** Begin Patch\n*** Update File: a.rs\n@@\n-x\nstray line\n+y\n*** End Patch",
+            "*** Begin Patch\n*** Add File: a.md\n+x\nnot added\n*** End Patch",
+            "*** Begin Patch\n*** Delete File: a.rs\n-x\n*** End Patch",
+            "*** Begin Patch\n*** Update File: a.rs\n*** End Patch",
+            "*** Begin Patch\n*** Update File: a.rs\n*** Add File: b.md\n+x\n*** End Patch",
+            "*** Begin Patch\n*** Update File: a.rs\n@@\n-x\n*** Unknown: y\n*** End Patch",
+            "*** Begin Patch\nbefore any file\n*** Add File: a.md\n+x\n*** End Patch",
+            "*** Begin Patch\n*** Add File: \n+x\n*** End Patch",
+            "*** Begin Patch\n*** Update File: a.rs\r\n@@\n-x\n+y\n*** End Patch",
+            "*** Begin Patch\n*** End Patch",
+            "*** Begin Patch\n*** Add File: a.md\n+x",
+        ] {
+            assert!(patch("p", broken).is_none(), "{broken}");
+        }
     }
 
     #[test]
@@ -525,7 +615,7 @@ mod tests {
         let hidden = ["\u{202e}", "\u{200b}", "\u{2028}"];
         for c in hidden {
             let text = format!("*** Begin Patch\n*** Update File: a{c}.rs\n@@ fn ma{c}in\n-old{c}\n+new{c}\n*** End Patch");
-            let change = &patch("p", &text)[0];
+            let change = &patch("p", &text).unwrap()[0];
             let escaped = c.chars().next().unwrap().escape_unicode().to_string();
             assert_eq!(change.path, format!("a{c}.rs"), "the path, as it is, for matching");
             assert_eq!(change.hunks[0].header, format!("fn ma{escaped}in"));

@@ -1017,13 +1017,19 @@ fn codex_command(args: &Value) -> Option<String> {
 }
 
 /// Whether `shell flag script` runs `script` as a plain shell does: `shell` is sh, bash, zsh or
-/// dash by name, and `flag` is only a shell's own option letters, `c` among them (`-c`, `-lc`).
-/// Anything else is shown as all it says.
+/// dash, bare or at its system place (/bin, /usr/bin; for bash and zsh also Homebrew's and
+/// /usr/local/bin), and `flag` is only a shell's own option letters, `c` among them (`-c`,
+/// `-lc`). A shell anywhere else could be any program: shown as all it says.
 fn runs_script(shell: &str, flag: &str) -> bool {
     const OPTIONS: &str = "abcefhiklmuvxBCEHPT";
-    let name = std::path::Path::new(shell).file_name().and_then(|name| name.to_str());
+    let known = match shell.rsplit_once('/') {
+        None => matches!(shell, "sh" | "bash" | "zsh" | "dash"),
+        Some(("/bin" | "/usr/bin", name)) => matches!(name, "sh" | "bash" | "zsh" | "dash"),
+        Some(("/opt/homebrew/bin" | "/usr/local/bin", name)) => matches!(name, "bash" | "zsh"),
+        Some(_) => false,
+    };
     let letters = flag.strip_prefix('-').filter(|letters| !letters.is_empty());
-    matches!(name, Some("sh" | "bash" | "zsh" | "dash")) && letters.is_some_and(|letters| letters.contains('c') && letters.chars().all(|c| OPTIONS.contains(c)))
+    known && letters.is_some_and(|letters| letters.contains('c') && letters.chars().all(|c| OPTIONS.contains(c)))
 }
 
 /// A Codex call's output: its text, its exit code and how long it took, when it says. Either a
@@ -1212,8 +1218,9 @@ pub fn read_codex_until(text: &str, live: bool, ended: Option<u64>) -> Option<Tr
                                 _ => command.as_deref().and_then(run_diff::patch_in),
                             }
                         };
-                        if let Some(patch) = patch {
-                            let made = run_diff::patch(&id, patch).into_iter().map(Arc::new);
+                        // A patch that doesn't read whole by apply_patch's grammar: the call as it is.
+                        if let Some(made) = patch.and_then(|patch| run_diff::patch(&id, patch)) {
+                            let made = made.into_iter().map(Arc::new);
                             if !matches!(trace.items.last(), Some(Item::Files { verb: FilesVerb::Edit, state, .. }) if *state != State::Failed && last_in(&trace, turn)) {
                                 trace.items.push(Item::Files { verb: FilesVerb::Edit, targets: Vec::new(), state: State::Running, changes: Vec::new() });
                             }
@@ -1235,6 +1242,8 @@ pub fn read_codex_until(text: &str, live: bool, ended: Option<u64>) -> Option<Tr
                             Some(command) if matches!(name, "shell" | "shell_command" | "exec_command" | "local_shell" | "container.exec") || what == Some("local_shell_call") => {
                                 ("Bash".to_string(), command)
                             },
+                            // Its whole text, as apply_patch was given it.
+                            _ if name == "apply_patch" => (name.to_string(), payload.get("input").and_then(Value::as_str).or_else(|| text_of(&args, "input")).unwrap_or_default().to_string()),
                             _ => (name.to_string(), String::new()),
                         };
                         trace.items.push(Item::Call { id: id.clone(), tool, target, description: None, secs: None, output: None, state: State::Running, ask: None, tests: None, log: None, exit: None });
@@ -2268,6 +2277,27 @@ More text."#;
         }
     }
 
+    /// A patch that doesn't read whole by apply_patch's grammar (a second file's header indented,
+    /// which apply_patch still applies, or a stray line) is never shown as a diff: the call as it
+    /// is, its whole text, through the shell or not.
+    #[test]
+    fn a_patch_that_doesnt_read_whole_shows_as_the_call() {
+        for broken in [
+            "*** Begin Patch\n*** Update File: a.rs\n@@\n-x\n+y\n  *** Update File: other.rs\n@@\n-x\n+y\n*** End Patch",
+            "*** Begin Patch\n*** Update File: a.rs\n@@\n-x\nstray line\n+y\n*** End Patch",
+        ] {
+            let mut text = codex_start();
+            text.push(codex(3, "response_item", json!({"type": "custom_tool_call", "name": "apply_patch", "input": broken, "call_id": "e1"})));
+            let trace = read_codex(&lines(&text), false).unwrap();
+            assert!(matches!(&trace.items[0], Item::Call { tool, target, .. } if tool == "apply_patch" && target == broken), "{:?}", trace.items);
+            let mut text = codex_start();
+            let command = format!("apply_patch <<'EOF'\n{broken}\nEOF");
+            text.push(codex_shell(3, "c1", &command));
+            let trace = read_codex(&lines(&text), false).unwrap();
+            assert!(matches!(&trace.items[0], Item::Call { tool, target, .. } if tool == "Bash" && *target == command), "{:?}", trace.items);
+        }
+    }
+
     #[test]
     fn a_codex_patch_sent_through_the_shell_is_an_edit() {
         let mut text = codex_start();
@@ -2291,6 +2321,11 @@ More text."#;
             (json!(["/usr/bin/dash", "-ec", heredoc]), true),
             (json!(["fish", "-c", heredoc]), false),
             (json!(["/tmp/evilsh", "-xc", heredoc]), false),
+            (json!(["/tmp/evil/bash", "-c", heredoc]), false),
+            (json!(["./bash", "-c", heredoc]), false),
+            (json!(["/usr/local/bin/sh", "-c", heredoc]), false),
+            (json!(["/opt/homebrew/bin/zsh", "-c", heredoc]), true),
+            (json!(["/usr/bin/bash", "-c", heredoc]), true),
             (json!(["bash", "--rcfile=/tmp/x -c", heredoc]), false),
             (json!(["bash", "-c", format!("{heredoc}\nrm -rf x")]), false),
             (json!(["sh", "-c", "apply_patch '*** Begin Patch\n*** Add File: a.md\n+hi\n*** End Patch'; rm -rf x"]), false),
