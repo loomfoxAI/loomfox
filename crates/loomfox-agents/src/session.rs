@@ -102,10 +102,10 @@ pub enum SessionEvent {
     Relinked {
         task: Option<String>,
     },
-    /// The call the permission prompt in the next line is about: its id in the agent's
-    /// transcript (Claude Code's `tool_use_id`), as the hook matched it exactly.
+    /// The call the permission prompt on the next line is about: its tool and whole input as a
+    /// key (`loomfox_core::approval::command::call_key`), which the chat finds the call by.
     Asked {
-        call: String,
+        key: String,
     },
 }
 

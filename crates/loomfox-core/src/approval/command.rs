@@ -62,89 +62,38 @@ fn session_key(session: &Path) -> String {
     }
 }
 
-/// Where the ids of a session's calls with this exact tool and input are kept (Claude Code's
-/// PreToolUse gives a call's id, its PermissionRequest doesn't).
-fn call_ids_file(session: &Path, tool: &str, input: &serde_json::Value) -> Option<PathBuf> {
+/// What names one call exactly, wherever it is read (the hook's PermissionRequest, the agent's
+/// transcript): its tool and its whole input, keys in order. Claude Code gives a permission
+/// request no call id; two calls with the same key are the same request.
+pub fn call_key(tool: &str, input: &serde_json::Value) -> String {
     use sha2::Digest;
     let mut hasher = sha2::Sha256::new();
+    // serde_json's objects keep their keys sorted, so the same input is the same text.
     for part in [tool.to_string(), input.to_string()] {
         hasher.update((part.len() as u64).to_be_bytes());
         hasher.update(part.as_bytes());
     }
-    let call: String = hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
-    state_path("call-ids", &format!("{}\0{call}", session_key(session)))
+    hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// The ids kept for this session's calls with this tool and input ([`note_call`]).
-fn call_ids(file: &Path, session: &Path) -> Vec<String> {
-    let Some(value) = crate::read_regular(file).and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok()) else { return Vec::new() };
-    if value["session"].as_str() != Some(session_key(session).as_str()) {
-        return Vec::new();
-    }
-    value["ids"].as_array().into_iter().flatten().filter_map(|id| id.as_str().map(str::to_string)).collect()
+fn refusal_file(session: &Path, key: &str) -> Option<PathBuf> {
+    state_path("command-refusals", &format!("{}\0{key}", session_key(session)))
 }
 
-/// Most ids kept for one tool and input in one session.
-const MAX_CALL_IDS: usize = 16;
-
-/// A call of `session`'s agent is about to run (Claude Code's PreToolUse): its id, kept in
-/// Loomfox's own state with the call's exact tool and input, so a permission request about it
-/// can name it ([`call_id`]).
-pub fn note_call(session: &Path, tool: &str, input: &serde_json::Value, id: &str) -> Result<(), String> {
-    let file = call_ids_file(session, tool, input).ok_or("No folder for Loomfox's own settings: set HOME.")?;
-    let mut ids = call_ids(&file, session);
-    if ids.iter().any(|known| known == id) {
-        return Ok(());
-    }
-    ids.push(id.to_string());
-    let from = ids.len().saturating_sub(MAX_CALL_IDS);
-    write_private(&file, &serde_json::json!({ "session": session_key(session), "ids": &ids[from..] }))
+/// The hook refused the call `key` ([`call_key`]) of `session`'s as [`TOO_LONG`]: kept in
+/// Loomfox's own state, so the chat can say Loomfox refused it ([`refused`]).
+pub fn note_refusal(session: &Path, key: &str) -> Result<(), String> {
+    let file = refusal_file(session, key).ok_or("No folder for Loomfox's own settings: set HOME.")?;
+    write_private(&file, &serde_json::json!({ "session": session_key(session), "key": key }))
 }
 
-/// The call ran (Claude Code's PostToolUse): its id is no longer kept.
-pub fn ran_call(session: &Path, tool: &str, input: &serde_json::Value, id: &str) {
-    let Some(file) = call_ids_file(session, tool, input) else { return };
-    let mut ids = call_ids(&file, session);
-    let before = ids.len();
-    ids.retain(|known| known != id);
-    if ids.len() == before {
-        return;
-    }
-    if ids.is_empty() {
-        let _ = std::fs::remove_file(&file);
-    } else {
-        let _ = write_private(&file, &serde_json::json!({ "session": session_key(session), "ids": ids }));
-    }
-}
-
-/// The id of the call a permission request (`tool`, `input`) is about: the one call of
-/// `session`'s with exactly that tool and input waiting to run. None when there is none, or
-/// more than one (which can't be told apart).
-pub fn call_id(session: &Path, tool: &str, input: &serde_json::Value) -> Option<String> {
-    match call_ids(&call_ids_file(session, tool, input)?, session).as_slice() {
-        [id] => Some(id.clone()),
-        _ => None,
-    }
-}
-
-fn refusal_file(session: &Path, id: &str) -> Option<PathBuf> {
-    state_path("command-refusals", &format!("{}\0{id}", session_key(session)))
-}
-
-/// The hook refused call `id` of `session`'s as [`TOO_LONG`]: kept in Loomfox's own state, where
-/// its agent can't write, so the chat can say Loomfox refused it ([`refused`]).
-pub fn note_refusal(session: &Path, id: &str) -> Result<(), String> {
-    let file = refusal_file(session, id).ok_or("No folder for Loomfox's own settings: set HOME.")?;
-    write_private(&file, &serde_json::json!({ "session": session_key(session), "id": id }))
-}
-
-/// Whether the hook refused call `id` of `session`'s ([`note_refusal`]). Words in the call's
-/// result never say so: an agent can write those.
-pub fn refused(session: &Path, id: &str) -> bool {
-    let Some(value) = refusal_file(session, id).and_then(|file| crate::read_regular(&file)).and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok()) else {
+/// Whether the hook refused the call `key` of `session`'s ([`note_refusal`]). Words in a call's
+/// result never say so alone: an agent can write those.
+pub fn refused(session: &Path, key: &str) -> bool {
+    let Some(value) = refusal_file(session, key).and_then(|file| crate::read_regular(&file)).and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok()) else {
         return false;
     };
-    value["session"].as_str() == Some(session_key(session).as_str()) && value["id"].as_str() == Some(id)
+    value["session"].as_str() == Some(session_key(session).as_str()) && value["key"].as_str() == Some(key)
 }
 
 /// How long a command request waits for you before its hook denies it: 9 minutes, under
@@ -772,32 +721,24 @@ mod tests {
         super::super::get(company, &n.to_string()).unwrap()
     }
 
-    /// A permission request is matched to its call by the id its PreToolUse gave, kept in
-    /// Loomfox's own state: only when exactly one call of that session has its tool and input.
-    /// A refusal is kept the same way, for that session and call alone.
+    /// A call's key is its tool and whole input, whatever order its keys were written in; a
+    /// refusal is kept for that session and call alone.
     #[test]
-    fn a_request_names_its_call_only_when_one_call_is_it() {
+    fn a_calls_key_is_its_whole_input_and_a_refusal_is_its_own() {
         let dir = tempfile::tempdir().unwrap();
         crate::git::use_trust_file_on_this_thread(dir.path().join("state/trusted-repos.toml"));
+        let parse = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();
+        let one = parse(r#"{"command": "rm -rf build\necho done", "timeout": 5000}"#);
+        let other_order = parse(r#"{"timeout": 5000, "command": "rm -rf build\necho done"}"#);
+        assert_eq!(call_key("Bash", &one), call_key("Bash", &other_order));
+        assert_ne!(call_key("Bash", &one), call_key("Bash", &parse(r#"{"command": "rm -rf build\necho done"}"#)));
+        assert_ne!(call_key("Bash", &one), call_key("Write", &one));
         let (session, other) = (dir.path().join("a.jsonl"), dir.path().join("b.jsonl"));
-        let input = json!({"command": "rm -rf build\necho done"});
-        assert_eq!(call_id(&session, "Bash", &input), None, "nothing kept yet");
-        note_call(&session, "Bash", &input, "toolu_1").unwrap();
-        assert_eq!(call_id(&session, "Bash", &input).as_deref(), Some("toolu_1"));
-        assert_eq!(call_id(&other, "Bash", &input), None, "another session's");
-        assert_eq!(call_id(&session, "Bash", &json!({"command": "rm -rf build"})), None, "another input");
-        assert_eq!(call_id(&session, "Bash", &json!({"command": "rm -rf build\necho done", "run_in_background": true})), None);
-        // Two calls alike can't be told apart; once one has run, the other is the one.
-        note_call(&session, "Bash", &input, "toolu_2").unwrap();
-        assert_eq!(call_id(&session, "Bash", &input), None);
-        ran_call(&session, "Bash", &input, "toolu_1");
-        assert_eq!(call_id(&session, "Bash", &input).as_deref(), Some("toolu_2"));
-        ran_call(&session, "Bash", &input, "toolu_2");
-        assert_eq!(call_id(&session, "Bash", &input), None);
-        assert!(!refused(&session, "toolu_2"));
-        note_refusal(&session, "toolu_2").unwrap();
-        assert!(refused(&session, "toolu_2"));
-        assert!(!refused(&session, "toolu_1") && !refused(&other, "toolu_2"));
+        let key = call_key("Bash", &one);
+        assert!(!refused(&session, &key));
+        note_refusal(&session, &key).unwrap();
+        assert!(refused(&session, &key));
+        assert!(!refused(&other, &key) && !refused(&session, &call_key("Write", &one)));
     }
 
     #[test]

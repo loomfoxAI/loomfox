@@ -2722,24 +2722,26 @@ mod tests {
                 let id: &'static str = format!("{key}-{what}").leak();
                 cx.debug_bounds(id).is_some()
             });
-            // The hook names the call each request is about on the line before it.
-            let named = |ago, id: &str| steps.add(&steps.session, serde_json::json!({"ts": stamp(ago), "event": "asked", "call": id}));
+            // The hook names the call each request is about on the line before it: its tool and
+            // whole input as a key.
+            let key = |path: &str| loomfox_core::approval::command::call_key("Write", &serde_json::json!({"file_path": path, "content": "x"}));
+            let named = |ago, path: &str| steps.add(&steps.session, serde_json::json!({"ts": stamp(ago), "event": "asked", "key": key(path)}));
             write(22, "t1", &format!("{work}/notes.md"));
-            named(21, "t1");
+            named(21, &format!("{work}/notes.md"));
             steps.status(21, "needs_you", &format!("Allow Write: {work}/notes.md?"));
             thinking(&shell, cx, "");
             redraw(&shell, cx);
             assert!(asked(cx, "confirm") && !asked(cx, "outside"), "inside its folder");
             steps.add(&steps.transcript, serde_json::json!({"type": "user", "timestamp": stamp(20), "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "done"}]}}));
             write(19, "t2", "/Users/me/.ssh/config");
-            named(18, "t2");
+            named(18, "/Users/me/.ssh/config");
             steps.status(18, "needs_you", "Allow Write: /Users/me/.ssh/config?");
             redraw(&shell, cx);
             assert!(asked(cx, "outside"), "said to be outside");
             // A long one wraps, whole, never cut short.
             let long = format!("{work}/../../Users/me/{}notes.md", "deep/".repeat(40));
             write(17, "t3", &long);
-            named(16, "t3");
+            named(16, &long);
             steps.status(16, "needs_you", &format!("Allow Write: {}?", loomfox_core::approval::command::preview(&long)));
             redraw(&shell, cx);
             let what = rows().filter_map(|key| cx.debug_bounds(format!("{key}-what").leak())).max_by(|a, b| a.size.height.partial_cmp(&b.size.height).unwrap()).expect("what it asks about");
@@ -2755,7 +2757,7 @@ mod tests {
             steps.status(9, "working", "PostToolUseFailure");
             redraw(&shell, cx);
             assert!(!asked(cx, "refused"), "no record of refusing it");
-            loomfox_core::approval::command::note_refusal(std::path::Path::new(&steps.session), "t4").unwrap();
+            loomfox_core::approval::command::note_refusal(std::path::Path::new(&steps.session), &key(&format!("{work}/big.md"))).unwrap();
             steps.status(8, "working", "PostToolUse");
             redraw(&shell, cx);
             assert!(asked(cx, "refused"), "why it didn't run");
