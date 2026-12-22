@@ -949,26 +949,31 @@ mod tests {
         assert!(effort_args(&crate::agents::GEMINI, "high").is_empty());
     }
 
+    /// The bug: the stand-ins had 5 s to answer, so a start slowed by a loaded machine (or a
+    /// fork elsewhere in the suite holding the just-written script open, "Text file busy" on
+    /// Linux) read as an error other than the one asked about. Only the slow one is timed now,
+    /// and each runs through `/bin/sh`, so no just-written file is ever started itself.
     #[cfg(unix)]
     #[test]
     fn a_run_returns_its_output_or_a_plain_error() {
         let dir = tempfile::tempdir().unwrap();
-        let ok = dir.path().join("ok");
-        std::fs::write(&ok, "#!/bin/sh\ncat\n").unwrap();
-        let bad = dir.path().join("bad");
-        std::fs::write(&bad, "#!/bin/sh\necho 'not signed in' >&2\nexit 1\n").unwrap();
-        let slow = dir.path().join("slow");
-        std::fs::write(&slow, "#!/bin/sh\nsleep 30\n").unwrap();
-        for file in [&ok, &bad, &slow] {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        let script = |name: &str, body: &str| {
+            let file = dir.path().join(name);
+            std::fs::write(&file, body).unwrap();
+            vec![file.to_string_lossy().into_owned()]
+        };
+        let sh = Path::new("/bin/sh");
+        let ok = script("ok", "cat\n");
+        let bad = script("bad", "echo 'not signed in' >&2\nexit 1\n");
+        let slow = script("slow", "sleep 30\n");
         let scratch = dir.path().join("scratch");
         let path = "/usr/bin:/bin";
-        assert_eq!(run(&ok, &[], "hello", path, &scratch, Duration::from_secs(5)).unwrap(), "hello");
-        let error = run(&bad, &[], "", path, &scratch, Duration::from_secs(5)).unwrap_err();
+        // As long as they take: what is checked is what each says, not how soon.
+        let unhurried = Duration::from_secs(120);
+        assert_eq!(run(sh, &ok, "hello", path, &scratch, unhurried).unwrap(), "hello");
+        let error = run(sh, &bad, "", path, &scratch, unhurried).unwrap_err();
         assert!(error.contains("signed in"), "{error}");
-        let error = run(&slow, &[], "", path, &scratch, Duration::from_millis(300)).unwrap_err();
+        let error = run(sh, &slow, "", path, &scratch, Duration::from_millis(300)).unwrap_err();
         assert!(error.contains("longer"), "{error}");
         assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0, "scratch folders are removed");
     }

@@ -2871,8 +2871,10 @@ fn start_one(env: &Env, claude: &str) -> (u64, PathBuf) {
 
 /// A bot that moves its task the moment it starts keeps that status: `task start` writes nothing
 /// to the task once the agent runs, since a write that had read the task before the bot's would
-/// undo it. A relay stands in for the session host here, and holds back its answer to the launch
-/// until the bot has moved the task: the file must still be the one the bot wrote.
+/// undo it. A relay stands in for the session host here: as it passes on the host's answer to the
+/// launch, it moves the task as the bot would, and the file must still be the one it wrote. The
+/// move is made here, not by the stub agent through a second `loomfox`, so it is done well inside
+/// the time `task start` waits for that answer, however busy the machine.
 #[cfg(unix)]
 #[test]
 fn a_status_set_as_the_agent_starts_is_kept() {
@@ -2880,9 +2882,7 @@ fn a_status_set_as_the_agent_starts_is_kept() {
     use std::os::unix::net::{UnixListener, UnixStream};
     let env = Env::new();
     env.booking();
-    let cli = assert_cmd::cargo::cargo_bin("loomfox");
-    env.stub("claude", &format!("\"{}\" task move \"$LOOMFOX_TASK\" --status review\ntouch \"$0.moved\"\nsleep 1", cli.display()));
-    let moved = env.stubs.join("claude.moved");
+    env.stub("claude", "sleep 1");
     let task = env.json(&["task", "create", "--project", "booking", "--title", "Calendar API", "--fox", "ren"]);
     let id = task["id"].as_str().unwrap().to_string();
     let project = loomfox_core::Project::open(env.company().join("projects/booking"));
@@ -2901,6 +2901,8 @@ fn a_status_set_as_the_agent_starts_is_kept() {
     let launching = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (written, bots) = std::sync::mpsc::channel();
     let moved_file = file.clone();
+    let locks = env.home.join("state/trusted-repos.toml");
+    let (relay_project, relay_id) = (project.clone(), id.clone());
     std::thread::spawn(move || {
         for client in relay.incoming() {
             let (mut client, mut host) = (client.unwrap(), UnixStream::connect(&real).unwrap());
@@ -2918,12 +2920,18 @@ fn a_status_set_as_the_agent_starts_is_kept() {
                 }
                 let _ = asked.shutdown(std::net::Shutdown::Both);
             });
-            let (moved, file, written) = (moved.clone(), moved_file.clone(), written.clone());
+            let (file, written, project, id, locks) = (moved_file.clone(), written.clone(), relay_project.clone(), relay_id.clone(), locks.clone());
             std::thread::spawn(move || {
+                // Its locks in the test's own folder, never the machine's.
+                loomfox_core::git::use_trust_file_on_this_thread(locks);
+                let mut moved = false;
                 let mut bytes = [0; 64 << 10];
                 while let Ok(n @ 1..) = host.read(&mut bytes) {
-                    if seen.load(std::sync::atomic::Ordering::SeqCst) {
-                        wait_until("the bot to move its task", || moved.exists());
+                    if seen.load(std::sync::atomic::Ordering::SeqCst) && !moved {
+                        // The bot, just started, moves its task.
+                        let task = loomfox_core::task::get(&project, &["ren".into()], &id).unwrap();
+                        loomfox_core::task::set_status(&project, &task, loomfox_core::task::TaskStatus::Review).unwrap();
+                        moved = true;
                         let _ = written.send(inode(&file));
                     }
                     if client.write_all(&bytes[..n]).is_err() {
