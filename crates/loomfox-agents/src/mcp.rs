@@ -153,7 +153,7 @@ impl Transport {
         if self.is_remote() {
             return self.url.clone();
         }
-        std::iter::once(self.command.as_str()).chain(self.args.iter().map(String::as_str)).collect::<Vec<_>>().join(" ")
+        std::iter::once(&self.command).chain(&self.args).map(|word| quote(word)).collect::<Vec<_>>().join(" ")
     }
 
     /// The URL's host, for the row's line ("api.elevenlabs.io").
@@ -563,7 +563,21 @@ pub fn name_from(target: &str) -> String {
     let base = base.trim_end_matches(".js").trim_end_matches(".py");
     let base = base.strip_suffix("-mcp-server").or_else(|| base.strip_suffix("-mcp")).unwrap_or(base);
     let base = base.strip_prefix("mcp-server-").or_else(|| base.strip_prefix("mcp-")).unwrap_or(base);
+    // `@acme/mcp-server`: the package says only what it is, its scope says whose.
+    if matches!(base, "" | "server" | "mcp" | "mcp-server")
+        && let Some(scope) = package.strip_prefix('@').and_then(|rest| rest.split('/').next())
+    {
+        return slug(scope);
+    }
     slug(base)
+}
+
+/// A word as a shell (and [`split_words`]) reads it back: quoted when it has spaces or quotes.
+fn quote(word: &str) -> String {
+    if !word.is_empty() && word.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:@=+,%".contains(c)) {
+        return word.to_string();
+    }
+    format!("'{}'", word.replace('\'', "'\\''"))
 }
 
 fn slug(text: &str) -> String {
@@ -1157,5 +1171,19 @@ mod tests {
     #[test]
     fn words_split_like_a_shell() {
         assert_eq!(split_words(r#"a "b c" 'd e' f\ g "h\"i""#).unwrap(), ["a", "b c", "d e", "f g", "h\"i"]);
+    }
+
+    #[test]
+    fn an_edited_command_reads_back_as_it_was() {
+        let transport = Transport {
+            kind: "stdio".into(),
+            command: "sh".into(),
+            args: vec!["-c".into(), "echo 'Error: it's not set' >&2; exit 1".into()],
+            ..Transport::default()
+        };
+        let spec = parse_add(&transport.target()).unwrap();
+        assert_eq!((spec.transport.command.as_str(), spec.transport.args.clone()), ("sh", transport.args.clone()));
+        assert_eq!(name_from("npx -y @acme/mcp-server"), "acme");
+        assert_eq!(name_from("npx -y @upstash/context7-mcp"), "context7");
     }
 }

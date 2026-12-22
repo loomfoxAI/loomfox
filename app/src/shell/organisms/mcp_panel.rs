@@ -1041,6 +1041,15 @@ impl Shell {
         }
         let scope = if self.mcp.only_project { "local".to_string() } else { spec.scope.clone().filter(|scope| scope == "user" || scope == "local").unwrap_or_else(|| "user".into()) };
         let old = self.mcp.editing.clone();
+        // The form shows only the address: an edit keeps the server's environment and headers.
+        if let Some(old) = &old {
+            if spec.transport.env.is_empty() {
+                spec.transport.env = old.transport.env.clone();
+            }
+            if spec.transport.headers.is_empty() {
+                spec.transport.headers = old.transport.headers.clone();
+            }
+        }
         let agent = old.as_ref().and_then(|old| old.agents.first().copied()).unwrap_or(session.agent);
         let cwd = session.cwd.clone();
         let server = Server { name: spec.name.clone(), scope: Scope::User, transport: spec.transport.clone(), agents: vec![agent], status: Status::Unknown };
@@ -1188,7 +1197,6 @@ impl Shell {
                     Ok(()) => {
                         this.mcp.notice = Some(done);
                         this.mcp.error = None;
-                        this.mcp.open = None;
                         this.mcp_reload_all(cx);
                     },
                     Err(error) => this.mcp.error = Some(error),

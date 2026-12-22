@@ -411,8 +411,9 @@ impl Shell {
                         let connector = connector.clone();
                         // What Bots' Add MCP server does: the company's connector list.
                         this.ws_save(&shown, cx, move |co, _| loomfox_core::worker::add_connector(co, connector));
-                        if this.ws.error.is_none() {
-                            this.mcp.notice = Some(t!("mcp.done_given", name = shown).into());
+                        match this.ws.error.clone() {
+                            Some(error) => this.mcp.error = Some(error),
+                            None => this.mcp.notice = Some(t!("mcp.done_given", name = shown).into()),
                         }
                     })),
                 )],
