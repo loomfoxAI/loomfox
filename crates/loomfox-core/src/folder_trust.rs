@@ -61,11 +61,8 @@ fn windows_form(key: &str) -> String {
     out
 }
 
-/// Whether `file_key`, a key of Claude Code's file, names the folder Loomfox keys as `key`.
-fn names_folder(file_key: &str, key: &str) -> bool {
-    names_folder_on(file_key, key, cfg!(windows))
-}
-
+/// Whether `file_key`, a key of Claude Code's file, names the folder Loomfox keys as `key` (on
+/// Windows, `windows`: however it is spelt).
 fn names_folder_on(file_key: &str, key: &str, windows: bool) -> bool {
     file_key == key || (windows && windows_form(file_key) == windows_form(key))
 }
@@ -97,25 +94,52 @@ pub fn claude_entry<'a>(state: &'a serde_json::Value, dir: &Path) -> Option<&'a 
     entries_for(state.get("projects")?.as_object()?, dir).into_iter().next().map(|(_, entry)| entry)
 }
 
-/// Whether the entries Claude Code goes by for `dir` in `state` trust it: one says so and none
-/// says it isn't.
-fn trusted_in(state: &serde_json::Value, dir: &Path) -> bool {
-    trusted_named(state, &key_of(dir), &claude_key(dir), cfg!(windows))
-}
-
+/// Whether the entries Claude Code goes by for the folder in `state` trust it: one says so and
+/// none says it isn't.
 fn trusted_named(state: &serde_json::Value, key: &str, written: &str, windows: bool) -> bool {
     let Some(projects) = state.get("projects").and_then(|projects| projects.as_object()) else { return false };
     let said: Vec<Option<bool>> = entries_named(projects, key, written, windows).iter().map(|(_, entry)| entry.get(ACCEPTED).and_then(|v| v.as_bool())).collect();
     said.contains(&Some(true)) && !said.contains(&Some(false))
 }
 
+/// The key [`trust_claude`] sets for the folder Loomfox keys as `key` and writes as `written`:
+/// the entry Claude Code goes by when there is one (no second spelling), else `written`.
+fn write_key(state: Option<&serde_json::Value>, key: &str, written: &str, windows: bool) -> String {
+    state
+        .and_then(|state| state.get("projects")?.as_object())
+        .and_then(|projects| entries_named(projects, key, written, windows).first().map(|(file_key, _)| (*file_key).clone()))
+        .unwrap_or_else(|| written.to_string())
+}
+
+/// Every key of `state`'s `projects` that names the folder Loomfox keys as `key` and trusts it,
+/// spelt as the file spells it: what [`untrust_claude`] turns false.
+fn trusting_keys(state: &serde_json::Value, key: &str, windows: bool) -> Vec<String> {
+    state
+        .get("projects")
+        .and_then(|projects| projects.as_object())
+        .map(|projects| {
+            projects
+                .iter()
+                .filter(|(file_key, entry)| names_folder_on(file_key, key, windows) && entry.get(ACCEPTED).and_then(|v| v.as_bool()) == Some(true))
+                .map(|(file_key, _)| file_key.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Whether `file` records Claude Code's trust for `dir` itself.
 pub fn claude_trusted(file: &Path, dir: &Path) -> bool {
+    claude_trusts_key(file, &key_of(dir))
+}
+
+/// [`claude_trusted`] for the folder Loomfox keys as `key` ([`folder_key`]): one that may be gone.
+pub(crate) fn claude_trusts_key(file: &Path, key: &str) -> bool {
     let file = file.real_path().unwrap_or_else(|_| file.to_path_buf());
     let Some(value) = crate::read_regular(&file).and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok()) else {
         return false;
     };
-    trusted_in(&value, dir)
+    let written = if cfg!(windows) { key.replace('\\', "/") } else { key.to_string() };
+    trusted_named(&value, key, &written, cfg!(windows))
 }
 
 /// What [`trust_claude`] did.
@@ -146,11 +170,7 @@ pub fn trust_claude(file: &Path, dir: &Path) -> Result<Trusted, String> {
     // The entry Claude Code goes by when there is one (no second spelling of the folder),
     // else a new one in the form it uses now.
     let parsed: Option<serde_json::Value> = serde_json::from_str(&text).ok();
-    let key = parsed
-        .as_ref()
-        .and_then(|state| state.get("projects")?.as_object())
-        .and_then(|projects| entries_for(projects, dir).first().map(|(file_key, _)| (*file_key).clone()))
-        .unwrap_or_else(|| claude_key(dir));
+    let key = write_key(parsed.as_ref(), &key_of(dir), &claude_key(dir), cfg!(windows));
     let changed = with_trust(&text, &key).ok_or_else(|| format!("{} isn't a settings file Loomfox can change safely.", file.display()))?;
     // Read back: the same document with that one key set, or nothing is written.
     let mut expected: serde_json::Value = serde_json::from_str(&text).map_err(|error| format!("{}: {error}", file.display()))?;
@@ -316,18 +336,7 @@ pub fn untrust_claude(file: &Path, dir: &Path) -> Result<bool, String> {
     let text = crate::read_regular(&file).ok_or_else(|| format!("{} can't be read.", file.display()))?;
     let parsed: serde_json::Value = serde_json::from_str(&text).map_err(|error| format!("{}: {error}", file.display()))?;
     // Every spelling of the folder that trusts it, so none is left for Claude Code to go by.
-    let key = key_of(dir);
-    let trusting: Vec<String> = parsed
-        .get("projects")
-        .and_then(|projects| projects.as_object())
-        .map(|projects| {
-            projects
-                .iter()
-                .filter(|(file_key, entry)| names_folder(file_key, &key) && entry.get(ACCEPTED).and_then(|v| v.as_bool()) == Some(true))
-                .map(|(file_key, _)| file_key.clone())
-                .collect()
-        })
-        .unwrap_or_default();
+    let trusting = trusting_keys(&parsed, &key_of(dir), cfg!(windows));
     if trusting.is_empty() {
         return Ok(false);
     }
@@ -876,6 +885,37 @@ mod tests {
         assert!(trusted(serde_json::json!({ "c:/Users/ren/code": { ACCEPTED: true }, key: { ACCEPTED: false } })));
         assert!(!trusted(serde_json::json!({ "c:/Users/ren/code": { ACCEPTED: false }, key: { ACCEPTED: true } })));
         assert!(!trusted(serde_json::json!({ "C:/Users/ren/other": { ACCEPTED: true } })));
+    }
+
+    /// Trust written, read and taken back with Windows keys, on every platform: what a grant and
+    /// a channel's delete do on Windows, from a file Claude Code has keyed either way or not at all.
+    #[test]
+    fn windows_keys_make_the_round_trip_trust_read_and_take_back() {
+        let (key, written) = (r"C:\Users\ren\co\channels\gone", "C:/Users/ren/co/channels/gone");
+        let starts = [
+            "{\"projects\": {}}\n".to_string(),
+            "{}".to_string(),
+            serde_json::json!({ "projects": { key: { ACCEPTED: false, "x": 1 } } }).to_string(),
+            serde_json::json!({ "projects": { "c:/Users/ren/co/channels/gone": { ACCEPTED: false } } }).to_string(),
+            serde_json::json!({ "projects": { key: { ACCEPTED: true }, written: { ACCEPTED: false } } }).to_string(),
+        ];
+        for text in starts {
+            let parse = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();
+            assert!(!trusted_named(&parse(&text), key, written, true), "{text}");
+            // Trust: the entry Claude Code goes by, or a new one as it keys folders now.
+            let set = write_key(Some(&parse(&text)), key, written, true);
+            let trusted = with_trust(&text, &set).unwrap();
+            assert!(trusted_named(&parse(&trusted), key, written, true), "{text} → {trusted}");
+            let spellings = parse(&trusted)["projects"].as_object().unwrap().len();
+            assert_eq!(spellings, parse(&text).get("projects").and_then(|p| p.as_object()).map_or(0, |p| p.len()).max(1), "no second spelling: {trusted}");
+            // Taken back: every spelling that trusts it.
+            let mut back = trusted.clone();
+            for file_key in trusting_keys(&parse(&trusted), key, true) {
+                back = without_trust(&back, &file_key).unwrap();
+            }
+            assert!(!trusted_named(&parse(&back), key, written, true), "{trusted} → {back}");
+            assert!(trusting_keys(&parse(&back), key, true).is_empty(), "{back}");
+        }
     }
 
     /// Claude Code's file keyed as Loomfox keys the folder, and as Claude Code on Windows does now
