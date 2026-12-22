@@ -1314,15 +1314,35 @@ frame. Codex servers aren't health-checked (no status command); they show their 
 The tab (`organisms/mcp_panel.rs`) lists the active tab's agent's servers (Claude Code, or Codex
 for a Codex tab; Claude Code in the folder when no agent tab is in front): problems first (Needs
 sign-in, Stopped at start), a server added from Loomfox in the last 30 minutes on top until it
-connects, then by name. Find a server filters as you type; All / Need you filter.
+connects, then by name. Find a server filters as you type; All / Need you / Yours / Accounts
+(claude.ai) / Plugins filter (a source chip shows only when it has servers). Clicking a row opens
+its details (address, where it is used, Edit, Add to Codex / Claude Code, Sign out, Remove, or
+who keeps it); a stopped one opens why it stopped. Hovering a row without a button of its own
+shows ⋯ (the details), and Turn off on a plugin's server (`claude plugin disable <plugin>`,
+which turns off the whole plugin).
 
-Changes go only through the agents' own commands, run with the agent PATH, never a shell:
+Changes go only through the agents' own commands, run with the agent PATH, never a shell.
+Add server opens a menu (`organisms/mcp_add_menu.rs`): Paste a URL or command (the form below),
+Use a connected account and Import from another app.
+- **Use a connected account**: the claude.ai servers `claude mcp list` shows, as rows with Sign
+  in, and Open claude.ai connectors (claude.ai/settings/connectors) to add more. Codex has none.
+- **Import from another app**: `mcp::find_imports` reads, and only reads, Codex's config (Claude
+  Code's for a Codex session), Cursor's `~/.cursor/mcp.json`, Claude Desktop's
+  `claude_desktop_config.json` and VS Code's `Code/User/mcp.json` (`servers`) under
+  `platform::app_support` (`~/Library/Application Support`, `%APPDATA%`, `~/.config`). It
+  leaves out what the agent has (by name or address), repeats, VS Code entries that ask for an
+  `${input:…}`, and for Codex remote servers with headers. Ticked ones are added for all
+  projects: `claude mcp add-json --scope user <name> -` with the JSON on stdin (so env and
+  headers aren't on the command line), or `codex mcp add`.
 - **Add server**: a URL, a command, or a whole pasted `claude mcp add …` line
   (`mcp::parse_add`, quote-aware; `-t`, `-s`, `-e`, `-H` read). Name comes from the URL's host.
   Use it in: All projects (`--scope user`) or Only <project> (`--scope local`, run in the
   session's folder; Claude Code keys local scope by folder, so each worktree has its own).
   Codex sessions add with `codex mcp add <name> (--url <url> | --env K=V -- <command>)`.
-  Edit removes and adds again.
+  Edit removes and adds again. The form shows the address only; an edit keeps the old headers
+  only for the same origin (scheme, host and port, never https to http) and the old env only for
+  the same command and package (`mcp::may_keep`). Kept from before lists their names, never the
+  values, each with × to leave it out.
 - **Sign in**: `claude mcp login <name>` in a pty of its own (Claude Code opens the browser).
   The row spins; Open it again reopens the first https URL it printed; Cancel hangs it up.
   It succeeded when it exits 0 or prints "Authenticated with". Loomfox never sees the password.
@@ -1580,8 +1600,10 @@ The screenshot run also understands these variables:
 - `LOOMFOX_SCREENSHOT_SETUP=project:<n>` opens Settings › the company's nth project (0 first).
 - `LOOMFOX_SCREENSHOT_SETUP=connectors` opens Settings › Connectors; `connectors:agents` its
   Your agents tab. `LOOMFOX_SCREENSHOT_RIGHT_TAB=4` opens the MCP servers tab. Their controls are
-  named `mcp-…` (panel: `mcp-add`, `mcp-search`, `mcp-signin-<row>`, `mcp-why-<row>`,
-  `mcp-restart`, `mcp-restart-now`, `mcp-later`…) and `conn-agents-…` (Settings). Point
+  named `mcp-…` (panel: `mcp-add`, `mcp-menu-paste|accounts|import`, `mcp-import-<n>`,
+  `mcp-import-go`, `mcp-pane-back`, `mcp-search`, `mcp-filter-…`, `mcp-row-<row>`,
+  `mcp-more-<row>`, `mcp-turn-off-<row>`, `mcp-details-…`, `mcp-kept-env-<n>`,
+  `mcp-signin-<row>`, `mcp-why-<row>`, `mcp-restart`, `mcp-restart-now`, `mcp-later`…) and `conn-agents-…` (Settings). Point
   `LOOMFOX_AGENT_PATH` at stub `claude` / `codex` scripts that answer `mcp list`, `mcp add`
   and `mcp login`, with a scratch `HOME` holding the `.claude.json` to read.
 - `LOOMFOX_SCREENSHOT_SKILLS=<fox id>` opens that fox's Skills & memories sheet (`ss-…` names).
@@ -1725,6 +1747,12 @@ notice (`dx self-update` would break the match).
   the agent's own log. A server Loomfox didn't see before a session started (added in another
   terminal while Loomfox was closed) counts as seen when the tab first reads it, so no restart
   notice for it. A server's name is its catalog name or its config key capitalised ("Elevenlabs").
+  Import's file locations for Cursor, Claude Desktop and VS Code are their documented ones,
+  checked against fixtures only. Use a connected account shows claude.ai's servers only:
+  ChatGPT and Gemini connectors have no command that lists them, and claude.ai connectors not
+  yet added to the account aren't listed anywhere Loomfox can read. Hover actions have no
+  general Turn off: Claude Code has no command to turn one server off (only `/mcp` in a session),
+  so Turn off is on plugin servers only.
 
 - **Land on main when approved:** only the task page's Approve lands, and it lands only the
   commit the page read; a page left open while the bot commits more refuses until it is read

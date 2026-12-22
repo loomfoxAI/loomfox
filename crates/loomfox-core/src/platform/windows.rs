@@ -18,6 +18,10 @@ pub fn home() -> Option<OsString> {
     std::env::var_os("HOME").filter(|home| !home.is_empty()).or_else(|| std::env::var_os("USERPROFILE"))
 }
 
+pub fn app_support(home: &Path) -> PathBuf {
+    std::env::var_os("APPDATA").filter(|dir| !dir.is_empty()).map(PathBuf::from).unwrap_or_else(|| home.join("AppData").join("Roaming"))
+}
+
 pub fn state_dir() -> Option<PathBuf> {
     let local = std::env::var_os("LOCALAPPDATA")
         .filter(|dir| !dir.is_empty())

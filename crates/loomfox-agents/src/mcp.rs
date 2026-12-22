@@ -709,6 +709,138 @@ pub fn claude_add_args(spec: &AddSpec, scope: &str) -> Vec<String> {
     args
 }
 
+/// A server as Claude Code's own JSON (`claude mcp add-json`): type, then the address or the
+/// command with its environment, and headers.
+pub fn claude_json_of(transport: &Transport) -> Value {
+    let mut entry = serde_json::Map::new();
+    if transport.is_remote() {
+        entry.insert("type".into(), Value::from(if transport.kind == "stdio" { "http" } else { transport.kind.as_str() }));
+        entry.insert("url".into(), Value::from(transport.url.clone()));
+        if !transport.headers.is_empty() {
+            let headers = transport
+                .headers
+                .iter()
+                .filter_map(|header| header.split_once(':').map(|(name, value)| (name.trim().to_string(), Value::from(value.trim()))))
+                .collect::<serde_json::Map<_, _>>();
+            entry.insert("headers".into(), Value::Object(headers));
+        }
+    } else {
+        entry.insert("type".into(), Value::from("stdio"));
+        entry.insert("command".into(), Value::from(transport.command.clone()));
+        entry.insert("args".into(), Value::from(transport.args.clone()));
+        if !transport.env.is_empty() {
+            entry.insert("env".into(), Value::Object(transport.env.iter().map(|(key, value)| (key.clone(), Value::from(value.clone()))).collect()));
+        }
+    }
+    Value::Object(entry)
+}
+
+/// `claude mcp add-json`'s arguments, the JSON coming on stdin (`-`).
+pub fn claude_add_json_args(name: &str, scope: &str) -> Vec<String> {
+    vec!["mcp".into(), "add-json".into(), "--scope".into(), scope.into(), name.into(), "-".into()]
+}
+
+// Importing from other apps.
+
+/// An app whose MCP servers can be brought into an agent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum App {
+    ClaudeCode,
+    Codex,
+    Cursor,
+    ClaudeDesktop,
+    VsCode,
+}
+
+impl App {
+    pub fn name(self) -> &'static str {
+        match self {
+            App::ClaudeCode => "Claude Code",
+            App::Codex => "Codex",
+            App::Cursor => "Cursor",
+            App::ClaudeDesktop => "Claude Desktop",
+            App::VsCode => "VS Code",
+        }
+    }
+}
+
+/// A server found in another app's settings.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Found {
+    pub app: App,
+    pub name: String,
+    pub transport: Transport,
+}
+
+/// Where the importers look: the agents' own settings and the apps' folders.
+#[derive(Clone, Debug)]
+pub struct Places {
+    pub home: PathBuf,
+    /// Desktop apps' settings ([`loomfox_core::platform::app_support`]).
+    pub support: PathBuf,
+    pub claude_json: PathBuf,
+    pub codex_config: PathBuf,
+}
+
+impl Places {
+    /// This user's, under `home`.
+    pub fn of(home: &Path) -> Self {
+        Self { home: home.to_path_buf(), support: loomfox_core::platform::app_support(home), claude_json: claude_json(home), codex_config: codex_config(home) }
+    }
+}
+
+/// Servers in a JSON settings file under `key` (`mcpServers`, or VS Code's `servers`). VS Code
+/// entries that ask for an `${input:…}` when they start can't come: no other agent asks.
+fn found_in(path: &Path, key: &str, app: App) -> Vec<Found> {
+    let Some(json) = read_json(path) else { return Vec::new() };
+    let Some(object) = json.get(key).and_then(Value::as_object) else { return Vec::new() };
+    object
+        .iter()
+        .map(|(name, entry)| Found { app, name: name.clone(), transport: transport_of(entry) })
+        .filter(|found| !found.transport.url.is_empty() || !found.transport.command.is_empty())
+        .filter(|found| {
+            let prompts = |text: &str| text.contains("${input:");
+            !found.transport.env.values().any(|value| prompts(value)) && !found.transport.headers.iter().any(|header| prompts(header))
+        })
+        .collect()
+}
+
+/// MCP servers other apps on this machine have that `into` doesn't (by name or by address),
+/// each once: Codex, Cursor, Claude Desktop and VS Code for Claude Code; Claude Code's own for
+/// Codex instead of Codex. Only reads those files. A remote server with headers isn't offered to
+/// Codex, which takes no headers on the command line.
+pub fn find_imports(places: &Places, into: Agent, have: &[Server]) -> Vec<Found> {
+    let (home, support) = (&places.home, &places.support);
+    let mut found: Vec<Found> = Vec::new();
+    match into {
+        Agent::Claude => found.extend(read_codex(&places.codex_config).into_iter().map(|server| Found { app: App::Codex, name: server.name, transport: server.transport })),
+        Agent::Codex => found.extend(read_claude_json(&places.claude_json, Some(&[])).into_iter().map(|server| Found { app: App::ClaudeCode, name: server.name, transport: server.transport })),
+    }
+    found.extend(found_in(&home.join(".cursor/mcp.json"), "mcpServers", App::Cursor));
+    found.extend(found_in(&support.join("Claude/claude_desktop_config.json"), "mcpServers", App::ClaudeDesktop));
+    found.extend(found_in(&support.join("Code/User/mcp.json"), "servers", App::VsCode));
+    let theirs = |found: &Found, server: &Server| server.agents.contains(&into) && (server.name == found.name || server.transport.target() == found.transport.target());
+    let mut seen: Vec<String> = Vec::new();
+    found.retain(|found| {
+        let target = found.transport.target();
+        let keep = !have.iter().any(|server| theirs(found, server)) && !seen.contains(&target) && !(into == Agent::Codex && found.transport.is_remote() && !found.transport.headers.is_empty());
+        seen.push(target);
+        keep
+    });
+    found
+}
+
+/// The arguments (and stdin) that add a found server to `into`, for every project.
+pub fn import_args(found: &Found, into: Agent) -> (Vec<String>, Option<String>) {
+    match into {
+        Agent::Claude => (claude_add_json_args(&found.name, "user"), Some(claude_json_of(&found.transport).to_string())),
+        Agent::Codex => {
+            let server = Server { name: found.name.clone(), scope: Scope::User, transport: found.transport.clone(), agents: vec![Agent::Codex], status: Status::Unknown };
+            (codex_add_args(&server), None)
+        },
+    }
+}
+
 /// `codex mcp add`'s arguments for the same server: `--url` for a remote one, `--env` and the
 /// command after `--` for a local one.
 pub fn codex_add_args(server: &Server) -> Vec<String> {
@@ -788,23 +920,38 @@ pub fn find(program: &str) -> Option<PathBuf> {
 /// Runs `agent`'s command with `args` in `cwd`, stopped after `timeout` (with everything it
 /// started). Off the UI thread: it waits.
 pub fn run(agent: Agent, args: &[String], cwd: &Path, timeout: Duration) -> Result<Output, String> {
+    run_with(agent, args, None, cwd, timeout)
+}
+
+/// [`run`], with `input` written to its stdin (a server's JSON for `claude mcp add-json … -`,
+/// so its secrets aren't in the process list).
+pub fn run_with(agent: Agent, args: &[String], input: Option<&str>, cwd: &Path, timeout: Duration) -> Result<Output, String> {
     let program = find(agent.id()).ok_or_else(|| format!("{} isn't installed.", agent.name()))?;
     let mut command = loomfox_core::platform::command(&program);
     command
         .args(args)
         .current_dir(cwd)
         .env("PATH", crate::catalog::agent_path())
-        .stdin(std::process::Stdio::null())
+        .stdin(if input.is_some() { std::process::Stdio::piped() } else { std::process::Stdio::null() })
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     loomfox_core::platform::own_group(&mut command);
-    run_command(command, timeout)
+    run_command_with(command, input, timeout)
 }
 
 /// Runs `command` until it ends or `timeout` passes.
-pub fn run_command(mut command: std::process::Command, timeout: Duration) -> Result<Output, String> {
+pub fn run_command(command: std::process::Command, timeout: Duration) -> Result<Output, String> {
+    run_command_with(command, None, timeout)
+}
+
+fn run_command_with(mut command: std::process::Command, input: Option<&str>, timeout: Duration) -> Result<Output, String> {
     let mut child = command.spawn().map_err(|error| error.to_string())?;
     let pid = child.id();
+    if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+        use std::io::Write;
+        // Dropped after: the program sees the end of it.
+        let _ = stdin.write_all(input.as_bytes());
+    }
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
     let out = std::thread::spawn(move || {
@@ -1198,6 +1345,48 @@ mod tests {
     #[test]
     fn words_split_like_a_shell() {
         assert_eq!(split_words(r#"a "b c" 'd e' f\ g "h\"i""#).unwrap(), ["a", "b c", "d e", "f g", "h\"i"]);
+    }
+
+    #[test]
+    fn other_apps_servers_are_found_once_and_only_when_new() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let write = |path: &str, text: &str| {
+            let path = home.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write(".cursor/mcp.json", r#"{"mcpServers": {"linear": {"url": "https://mcp.linear.app/mcp"}, "pg": {"command": "npx", "args": ["-y", "@pg/mcp"], "env": {"PGUSER": "ren"}}}}"#);
+        // Every place under the temp home, whatever the environment says.
+        let places = Places { home: home.to_path_buf(), support: home.join("support"), claude_json: home.join(".claude.json"), codex_config: home.join(".codex/config.toml") };
+        let support = "support";
+        write(&format!("{support}/Claude/claude_desktop_config.json"), r#"{"mcpServers": {"pg-copy": {"command": "npx", "args": ["-y", "@pg/mcp"], "env": {"PGUSER": "ren"}}, "fs": {"command": "npx", "args": ["@fs/mcp"]}}}"#);
+        write(&format!("{support}/Code/User/mcp.json"), r#"{"servers": {"gh": {"type": "http", "url": "https://api.githubcopilot.com/mcp/", "headers": {"Authorization": "Bearer ${input:token}"}}, "sentry": {"type": "http", "url": "https://mcp.sentry.dev/mcp", "headers": {"X-Org": "kitsune"}}}}"#);
+        write(".codex/config.toml", "[mcp_servers.context7]\ncommand = \"npx\"\nargs = [\"-y\", \"@upstash/context7-mcp\"]\n");
+        let have = vec![Server {
+            name: "linear".into(),
+            scope: Scope::User,
+            transport: Transport { kind: "http".into(), url: "https://mcp.linear.app/mcp".into(), ..Transport::default() },
+            agents: vec![Agent::Claude],
+            status: Status::Connected,
+        }];
+        let names = |found: &[Found]| found.iter().map(|found| format!("{}:{}", found.app.name(), found.name)).collect::<Vec<_>>();
+        // Linear is had; pg-copy is pg again; gh asks VS Code for its token.
+        let found = find_imports(&places, Agent::Claude, &have);
+        assert_eq!(names(&found), ["Codex:context7", "Cursor:pg", "Claude Desktop:fs", "VS Code:sentry"]);
+        // Codex takes no headers: Sentry isn't offered to it; Linear is, since Codex hasn't it.
+        let found = find_imports(&places, Agent::Codex, &have);
+        assert_eq!(names(&found), ["Cursor:linear", "Cursor:pg", "Claude Desktop:fs"]);
+
+        // Into Claude Code: add-json with the JSON on stdin, so the secrets aren't arguments.
+        let pg = find_imports(&places, Agent::Claude, &have).into_iter().find(|found| found.name == "pg").unwrap();
+        let (args, input) = import_args(&pg, Agent::Claude);
+        assert_eq!(args, ["mcp", "add-json", "--scope", "user", "pg", "-"]);
+        assert!(!args.iter().any(|arg| arg.contains("ren")));
+        let json: Value = serde_json::from_str(&input.unwrap()).unwrap();
+        assert_eq!(json, serde_json::json!({"type": "stdio", "command": "npx", "args": ["-y", "@pg/mcp"], "env": {"PGUSER": "ren"}}));
+        let sentry = Transport { kind: "http".into(), url: "https://mcp.sentry.dev/mcp".into(), headers: vec!["X-Org: kitsune".into()], ..Transport::default() };
+        assert_eq!(claude_json_of(&sentry), serde_json::json!({"type": "http", "url": "https://mcp.sentry.dev/mcp", "headers": {"X-Org": "kitsune"}}));
     }
 
     #[test]

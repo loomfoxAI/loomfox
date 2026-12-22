@@ -33,6 +33,12 @@ pub fn state_dir() -> Option<PathBuf> {
     sys::state_dir()
 }
 
+/// Where desktop apps keep their settings for `home`: `~/Library/Application Support` on a Mac,
+/// `%APPDATA%` on Windows, `$XDG_CONFIG_HOME` or `~/.config` elsewhere.
+pub fn app_support(home: &Path) -> PathBuf {
+    sys::app_support(home)
+}
+
 /// The local clock's offset from UTC at `at` (seconds since the epoch), in seconds.
 pub fn local_offset(at: u64) -> i64 {
     sys::local_offset(at)

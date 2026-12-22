@@ -32,7 +32,7 @@ use crate::ui::input::{InputEvent, TextInput};
 use crate::ui::scroll_area::ScrollArea;
 
 /// How long a server added from Loomfox stays at the top while it isn't connected.
-const FRESH_SECS: u64 = 30 * 60;
+pub(in crate::shell) const FRESH_SECS: u64 = 30 * 60;
 /// How long the restarted toast stays.
 const TOAST_FOR: Duration = Duration::from_secs(8);
 /// How long a stopped server is given to start when Loomfox looks for why it stopped.
@@ -99,10 +99,39 @@ fn strip_escapes(text: &str) -> String {
     out
 }
 
+/// What the panel shows besides its list and Add server's form.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::shell) enum Pane {
+    #[default]
+    List,
+    /// Use a connected account: the servers claude.ai gives Claude Code.
+    Accounts,
+    /// Import from another app.
+    Import,
+}
+
+/// The panel's chips past All and Need you: where a server comes from.
+fn source_of(server: &Server) -> usize {
+    match server.scope {
+        Scope::ClaudeAi => 3,
+        Scope::Plugin(_) => 4,
+        _ => 2,
+    }
+}
+
 /// The MCP servers tab and Settings › Connectors › Your agents.
 pub(in crate::shell) struct McpUi {
     pub search: Entity<TextInput>,
-    pub need_only: bool,
+    /// The panel's chip: 0 all, 1 need you, 2 yours, 3 accounts, 4 plugins.
+    pub filter: usize,
+    /// The row clicked open for its details (a stopped one opens its why instead).
+    pub details: Option<String>,
+    /// Add server's menu, while open, and the pane it opened (Paste is [`McpUi::adding`]).
+    pub add_menu: bool,
+    pub pane: Pane,
+    /// Import: what other apps have that this agent doesn't, and the ones ticked.
+    pub imports: Vec<mcp::Found>,
+    pub import_off: HashSet<usize>,
     pub loaded: HashMap<PathBuf, Loaded>,
     pub seen: Seen,
     /// Add server, while open; Edit opens it too, with the server it changes.
@@ -149,7 +178,12 @@ impl McpUi {
     pub fn new(cx: &mut Context<Shell>) -> Self {
         Self {
             search: cx.new(|cx| TextInput::new(cx).bare().placeholder(t!("mcp.find").to_string())),
-            need_only: false,
+            filter: 0,
+            details: None,
+            add_menu: false,
+            pane: Pane::List,
+            imports: Vec::new(),
+            import_off: HashSet::new(),
             loaded: HashMap::new(),
             seen: Seen::load(),
             adding: false,
@@ -356,7 +390,7 @@ impl Shell {
     }
 
     /// Everything read again: after a change, every folder's list may differ.
-    fn mcp_reload_all(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn mcp_reload_all(&mut self, cx: &mut Context<Self>) {
         let keys: Vec<PathBuf> = self.mcp.loaded.keys().cloned().collect();
         let home = home();
         for key in keys {
@@ -374,6 +408,10 @@ impl Shell {
     }
 
     /// The servers for the session's folder, for its agent, in the list's order.
+    pub(in crate::shell) fn mcp_servers_for(&self, session: &McpSession) -> Vec<Server> {
+        self.mcp_servers(session).0
+    }
+
     fn mcp_servers(&self, session: &McpSession) -> (Vec<Server>, bool, Option<String>) {
         let Some(loaded) = self.mcp.loaded.get(&session.cwd) else { return (Vec::new(), true, None) };
         let now = loomfox_core::time::now_secs();
@@ -399,8 +437,21 @@ impl Shell {
         let Some(session) = self.mcp_session(cx) else {
             return div().p_4().text_size(px(12.5)).text_color(theme.muted_foreground).child(t!("mcp.no_agent").to_string()).into_any_element();
         };
-        let body = if self.mcp.adding { self.mcp_add_form(&session, theme, cx) } else { self.mcp_list(&session, theme, cx) };
-        div().size_full().relative().flex().flex_col().child(body).children(self.mcp_toast(theme)).into_any_element()
+        let body = match (self.mcp.adding, self.mcp.pane) {
+            (true, _) => self.mcp_add_form(&session, theme, cx),
+            (false, Pane::Accounts) => self.mcp_accounts_pane(&session, theme, cx),
+            (false, Pane::Import) => self.mcp_import_pane(&session, theme, cx),
+            (false, Pane::List) => self.mcp_list(&session, theme, cx),
+        };
+        div()
+            .size_full()
+            .relative()
+            .flex()
+            .flex_col()
+            .child(body)
+            .children(self.mcp_add_menu(&session, theme, cx))
+            .children(self.mcp_toast(theme))
+            .into_any_element()
     }
 
     fn mcp_list(&self, session: &McpSession, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -415,7 +466,11 @@ impl Shell {
         let shown: Vec<&Server> = servers
             .iter()
             .filter(|server| mcp::matches(server, &query))
-            .filter(|server| !self.mcp.need_only || server.status.needs_you() || after(server) || fresh(server))
+            .filter(|server| match self.mcp.filter {
+                0 => true,
+                1 => server.status.needs_you() || after(server) || fresh(server),
+                source => source_of(server) == source,
+            })
             .collect();
         let agent_icon = crate::shell::atoms::logos::agent_glyph(session.agent.id(), session.agent.name(), 13.0);
         let subline = if session.view.is_some() { t!("mcp.subline", agent = session.agent.name()) } else { t!("mcp.subline_here", agent = session.agent.name()) };
@@ -434,7 +489,7 @@ impl Shell {
                     .child(div().flex_1().text_size(px(15.0)).font_weight(FontWeight::BOLD).text_color(brand::done()).child(t!("mcp.title").to_string()))
                     .child(probed(
                         "mcp-add",
-                        pill_button("mcp-add", t!("mcp.add_server").into(), false, Some(PLUS), theme).on_click(cx.listener(|this, _, window, cx| this.mcp_open_add(None, window, cx))),
+                        pill_button("mcp-add", t!("mcp.add_server").into(), false, Some(PLUS), theme).on_click(cx.listener(|this, _, _, cx| this.mcp_toggle_add_menu(cx))),
                     )),
             )
             .child(
@@ -476,7 +531,8 @@ impl Shell {
                         })),
                 ))
             });
-        let filter = |id: &'static str, label: String, on: bool, glyph: Option<(&'static [u8], Hsla)>, need: bool, cx: &mut Context<Self>| {
+        let filter = |id: &'static str, label: String, glyph: Option<(&'static [u8], Hsla)>, which: usize, cx: &mut Context<Self>| {
+            let on = self.mcp.filter == which;
             probed(
                 id,
                 div()
@@ -498,7 +554,7 @@ impl Shell {
                     .when_some(glyph, |this, (glyph, color)| this.child(icon(glyph).size(px(13.0)).text_color(color)))
                     .child(label)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.mcp.need_only = need;
+                        this.mcp.filter = which;
                         cx.notify();
                     })),
             )
@@ -509,10 +565,20 @@ impl Shell {
             .pt(px(10.0))
             .pb(px(10.0))
             .flex()
+            .flex_wrap()
             .gap(px(6.0))
-            .child(filter("mcp-filter-all", t!("mcp.all", count = servers.len()).into(), !self.mcp.need_only, None, false, cx))
-            .child(filter("mcp-filter-need", t!("mcp.need_you", count = need).into(), self.mcp.need_only, Some((CIRCLE_HELP, brand::fox_orange())), true, cx));
-        let mut rows: Vec<AnyElement> = shown.iter().enumerate().map(|(ix, server)| self.mcp_row(ix, server, session, fresh(server), after(server), theme, cx)).collect();
+            .child(filter("mcp-filter-all", t!("mcp.all", count = servers.len()).into(), None, 0, cx))
+            .child(filter("mcp-filter-need", t!("mcp.need_you", count = need).into(), Some((CIRCLE_HELP, brand::fox_orange())), 1, cx));
+        let count = |which: usize| servers.iter().filter(|server| source_of(server) == which).count();
+        let mut filters = filters;
+        for (which, id, key) in [(2, "mcp-filter-yours", "mcp.yours"), (3, "mcp-filter-accounts", "mcp.accounts"), (4, "mcp-filter-plugins", "mcp.plugins")] {
+            let count = count(which);
+            // A chip for nothing would only empty the list.
+            if count > 0 || self.mcp.filter == which {
+                filters = filters.child(filter(id, t!(key, count = count).into(), None, which, cx));
+            }
+        }
+        let mut rows: Vec<AnyElement> = shown.iter().enumerate().map(|(ix, server)| self.mcp_server_row(ix, server, session, fresh(server), after(server), theme, cx)).collect();
         let quiet = |text: String| div().px_4().py_3().text_size(px(12.5)).line_height(px(18.0)).text_color(theme.muted_foreground).child(text).into_any_element();
         if !query.trim().is_empty() {
             rows.push(quiet(if shown.is_empty() { t!("mcp.none_found").into() } else { t!("mcp.shown_of", shown = shown.len(), total = servers.len()).into() }));
@@ -576,7 +642,7 @@ impl Shell {
     /// One server's row: its mark, name, line and action; a sign-in or a stopped server opens
     /// beneath it.
     #[allow(clippy::too_many_arguments)]
-    fn mcp_row(&self, ix: usize, server: &Server, session: &McpSession, fresh: bool, after: bool, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    pub(in crate::shell) fn mcp_server_row(&self, ix: usize, server: &Server, session: &McpSession, fresh: bool, after: bool, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let name = server.display();
         let signing = self.mcp.signin.as_ref().filter(|signin| signin.name == server.name);
         let open = self.mcp.open.as_deref() == Some(server.name.as_str()) && server.status == Status::Failed;
@@ -629,12 +695,66 @@ impl Shell {
                 _ => div().into_any_element(),
             }
         };
+        // A row without a button of its own shows ⋯ on hover (and Turn off for a plugin's).
+        let quiet = signing.is_none() && !after && !open && !matches!(server.status, Status::NeedsAuth | Status::Failed);
+        let group = SharedString::from(format!("mcp-row-{ix}"));
+        let shown = self.mcp.details.as_deref() == Some(server.name.as_str()) && quiet;
+        let action: AnyElement = if quiet {
+            let more = server.name.clone();
+            let mut hover = div()
+                .absolute()
+                .right_0()
+                .top(px(-4.0))
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .bg(rgb(0x141416))
+                .when(!shown, |this| this.invisible().group_hover(group.clone(), |this| this.visible()));
+            if let Scope::Plugin(plugin) = &server.scope {
+                let plugin = plugin.clone();
+                hover = hover.child(probed(
+                    format!("mcp-turn-off-{ix}"),
+                    pill_button(("mcp-turn-off", ix), t!("mcp.turn_off").into(), false, None, theme).on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.mcp_turn_off_plugin(plugin.clone(), cx);
+                    })),
+                ));
+            }
+            hover = hover.child(probed(
+                format!("mcp-more-{ix}"),
+                pill_button(("mcp-more", ix), "⋯".into(), shown, None, theme).on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.mcp_toggle_details(&more, cx);
+                })),
+            ));
+            div().relative().flex_none().h(px(15.0)).child(action).child(hover).into_any_element()
+        } else {
+            action
+        };
         let logo = crate::shell::atoms::logos::connector_logo(&server.connector(), 26.0);
+        let opens = server.clone();
+        let opens_cwd = session.cwd.clone();
         let top = div()
+            .id(("mcp-row-top", ix))
             .w_full()
             .flex()
             .items_center()
             .gap(px(10.0))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                // A stopped server opens why it stopped; the rest their details.
+                if opens.status == Status::Failed {
+                    if this.mcp.open.as_deref() == Some(opens.name.as_str()) {
+                        this.mcp.open = None;
+                    } else {
+                        this.mcp.open = Some(opens.name.clone());
+                        this.mcp_why(&opens, &opens_cwd, cx);
+                    }
+                    cx.notify();
+                } else {
+                    this.mcp_toggle_details(&opens.name, cx);
+                }
+            }))
             .child(logo)
             .child(
                 div()
@@ -646,7 +766,18 @@ impl Shell {
                     .child(div().truncate().text_size(px(12.0)).text_color(color).child(line)),
             )
             .child(action);
-        let mut row = div().flex().flex_col().gap(px(10.0)).px_4().py(px(10.0)).border_b_1().border_color(theme.border).child(probed(format!("mcp-row-{ix}"), top));
+        let mut row = div()
+            .group(group)
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .px_4()
+            .py(px(10.0))
+            .border_b_1()
+            .border_color(theme.border)
+            .hover(|this| this.bg(rgb(0x141416)))
+            .when(shown, |this| this.bg(rgb(0x141416)))
+            .child(probed(format!("mcp-row-{ix}"), top));
         if let Some(signin) = signing {
             let url = signin.url();
             row = row.child(
@@ -674,8 +805,104 @@ impl Shell {
             );
         } else if open {
             row = row.child(self.mcp_why_box(server, session, theme, cx));
+        } else if shown {
+            row = row.child(self.mcp_details(server, session, theme, cx));
         }
         row.into_any_element()
+    }
+
+    fn mcp_toggle_details(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.mcp.details = if self.mcp.details.as_deref() == Some(name) { None } else { Some(name.to_string()) };
+        cx.notify();
+    }
+
+    /// A row's details, opened by clicking it: its address, where it is used, and what can be
+    /// done with it (Edit, the other agent, Sign out, Remove), or who keeps it.
+    fn mcp_details(&self, server: &Server, session: &McpSession, theme: &Theme, cx: &mut Context<Self>) -> Div {
+        let muted = |text: String| div().text_size(px(12.5)).line_height(px(18.0)).text_color(theme.muted_foreground).child(text);
+        let target = server.transport.target();
+        let place = match &server.scope {
+            Scope::User => t!("mcp.all_projects").to_string(),
+            Scope::Local(folder) | Scope::Project(folder) => {
+                t!("mcp.only", project = folder.file_name().map(|name| name.to_string_lossy().to_string()).unwrap_or_default()).to_string()
+            },
+            Scope::Plugin(plugin) => t!("mcp.in_plugin", plugin = mcp::pretty(plugin)).to_string(),
+            Scope::ClaudeAi => t!("mcp.from_claude_ai").to_string(),
+        };
+        let mut controls: Vec<AnyElement> = Vec::new();
+        let mut note: Option<(String, String)> = None;
+        match &server.scope {
+            Scope::Plugin(_) => note = Some((t!("mcp.kept_by_plugin").into(), t!("mcp.turn_off_help").into())),
+            Scope::ClaudeAi => note = Some((t!("mcp.kept_by_claude_ai").into(), t!("mcp.kept_by_claude_ai_help").into())),
+            _ => {
+                let edit = server.clone();
+                controls.push(probed(
+                    "mcp-details-edit",
+                    pill_button("mcp-details-edit", t!("mcp.edit").into(), false, Some(PENCIL), theme)
+                        .on_click(cx.listener(move |this, _, window, cx| this.mcp_open_add(Some(edit.clone()), window, cx))),
+                ));
+                let other = match session.agent {
+                    Agent::Claude if !server.in_codex() && mcp::find("codex").is_some() => Some((Agent::Codex, t!("mcp.add_to_codex"))),
+                    Agent::Codex if !server.in_claude() && mcp::find("claude").is_some() => Some((Agent::Claude, t!("mcp.add_to_claude"))),
+                    _ => None,
+                };
+                if let Some((to, label)) = other {
+                    let copy = server.clone();
+                    controls.push(probed(
+                        "mcp-details-copy",
+                        pill_button("mcp-details-copy", label.into(), false, None, theme)
+                            .child(crate::shell::atoms::logos::agent_glyph(to.id(), to.name(), 13.0))
+                            .on_click(cx.listener(move |this, _, _, cx| this.mcp_copy_to(copy.clone(), to, cx))),
+                    ));
+                }
+                if server.in_claude() && server.transport.is_remote() && server.status == Status::Connected {
+                    let out = server.clone();
+                    controls.push(probed(
+                        "mcp-details-sign-out",
+                        pill_button("mcp-details-sign-out", t!("mcp.sign_out").into(), false, None, theme).on_click(cx.listener(move |this, _, _, cx| this.mcp_sign_out(out.clone(), cx))),
+                    ));
+                }
+                let remove = server.clone();
+                controls.push(probed(
+                    "mcp-details-remove",
+                    pill_button("mcp-details-remove", t!("mcp.remove").into(), false, None, theme).on_click(cx.listener(move |this, _, _, cx| this.mcp_remove(remove.clone(), cx))),
+                ));
+            },
+        }
+        div()
+            .pl(px(36.0))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .when(!target.is_empty(), |this| this.child(div().text_size(px(12.5)).line_height(px(18.0)).text_color(theme.foreground).child(target)))
+            .child(muted(place))
+            .when_some(note, |this, (title, help)| {
+                this.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(div().text_size(px(12.5)).font_weight(FontWeight::BOLD).text_color(theme.foreground).child(title))
+                        .child(muted(help)),
+                )
+            })
+            .when(!controls.is_empty(), |this| this.child(div().flex().flex_wrap().gap(px(8.0)).children(controls)))
+    }
+
+    /// Turn off on a plugin's server: `claude plugin disable`, which turns off the whole plugin
+    /// (its servers, skills and commands) until it is turned on again.
+    fn mcp_turn_off_plugin(&mut self, plugin: String, cx: &mut Context<Self>) {
+        if self.mcp.changing.is_some() {
+            return;
+        }
+        let done = t!("mcp.done_turned_off", name = mcp::pretty(&plugin)).to_string();
+        self.mcp.changing = Some(plugin.clone());
+        cx.notify();
+        let job = cx.background_spawn(async move {
+            let out = mcp::run(Agent::Claude, &["plugin".into(), "disable".into(), plugin], &home(), mcp::CHANGE_TIMEOUT)?;
+            if out.ok() { Ok(()) } else { Err(out.said()) }
+        });
+        self.mcp_after(job, done, cx);
     }
 
     /// Why a server stopped at start: the explanation, the error it gave and its exit code,
