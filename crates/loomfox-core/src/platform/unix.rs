@@ -11,6 +11,13 @@ pub fn home() -> Option<OsString> {
     std::env::var_os("HOME")
 }
 
+pub fn app_support(home: &Path) -> PathBuf {
+    if cfg!(target_os = "macos") {
+        return home.join("Library/Application Support");
+    }
+    std::env::var_os("XDG_CONFIG_HOME").filter(|dir| !dir.is_empty()).map(PathBuf::from).unwrap_or_else(|| home.join(".config"))
+}
+
 pub fn state_dir() -> Option<PathBuf> {
     home().filter(|home| !home.is_empty()).map(|home| PathBuf::from(home).join("Library/Application Support/Loomfox"))
 }

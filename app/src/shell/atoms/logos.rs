@@ -236,6 +236,20 @@ pub fn connector_logo(connector: &loomfox_core::worker::Connector, size: f32) ->
     connector_mark(catalog, &connector.name, size)
 }
 
+/// An MCP server's mark: the connectors list's, only when its address or package is that
+/// service's ([`loomfox_agents::mcp::Server::catalog_id`]); else a letter tile of its name.
+pub fn server_logo(server: &loomfox_agents::mcp::Server, size: f32) -> Div {
+    match server.catalog_id() {
+        Some(catalog) => connector_mark(catalog, &server.display(), size),
+        None => letter_tile(&server.name, &server.display(), size),
+    }
+}
+
+/// A letter tile for a name no list vouches for (a plugin of someone's marketplace).
+pub fn letter_mark(id: &str, name: &str, size: f32) -> Div {
+    letter_tile(id, name, size)
+}
+
 /// The first letter of a name's first two words, skipping marks: "Devin (cloud)" is "DC".
 fn letters(name: &str) -> String {
     name.split_whitespace().filter_map(|word| word.chars().find(|c| c.is_alphanumeric())).take(2).collect()
