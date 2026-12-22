@@ -2252,11 +2252,18 @@ pub fn move_worktree(repo: &Path, from: &Path, to: &Path) -> Result<(), String> 
 
 
 /// One file's changes.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FileDiff {
     pub path: String,
     /// Unified diff text, starting at its `diff --git` line.
     pub text: String,
+    /// From a tree walk ([`diff_trees`]): each side's mode as the tree holds it (`100644`,
+    /// `100755`, `120000`), none for a side that isn't there. Never read from `text`; a diff
+    /// read as git text leaves both empty.
+    pub old_mode: Option<String>,
+    pub new_mode: Option<String>,
+    /// For a new side that is a symlink: where it points, its blob's bytes as UTF-8.
+    pub link_target: Option<String>,
 }
 
 /// What the folder `dir` changed since it left `base`: committed and uncommitted changes to
@@ -2278,7 +2285,7 @@ fn split_diff(text: &str) -> Vec<FileDiff> {
     for chunk in text.split("diff --git ").filter(|chunk| !chunk.trim().is_empty()) {
         let header = chunk.lines().next().unwrap_or_default();
         let path = header.rsplit_once(" b/").map(|(_, path)| path).unwrap_or(header).to_string();
-        files.push(FileDiff { path, text: format!("diff --git {chunk}") });
+        files.push(FileDiff { path, text: format!("diff --git {chunk}"), ..FileDiff::default() });
     }
     files
 }
@@ -2543,7 +2550,7 @@ pub fn diff_trees(repo: &Path, from: &str, to: &str) -> Result<TreeDiff, String>
         if gitlink(&change.old) || gitlink(&change.new) {
             // A submodule's pointer: the commits it names aren't shown here.
             complete = false;
-            files.push(FileDiff { text: format!("diff --git a/{path} b/{path}\n"), path });
+            files.push(FileDiff { text: format!("diff --git a/{path} b/{path}\n"), path, ..FileDiff::default() });
             continue;
         }
         let mut bytes = |side: &Option<(String, String)>| -> Result<Vec<u8>, String> {
@@ -2559,6 +2566,13 @@ pub fn diff_trees(repo: &Path, from: &str, to: &str) -> Result<TreeDiff, String>
             }
         };
         let (old_bytes, new_bytes) = (bytes(&change.old)?, bytes(&change.new)?);
+        // Only the modes a file can be shown with: a regular file, an executable one, a link.
+        let known = |side: &Option<(String, String)>| side.as_ref().is_none_or(|(mode, _)| matches!(mode.as_str(), "100644" | "100755" | "120000"));
+        complete &= known(&change.old) && known(&change.new);
+        let link = |side: &Option<(String, String)>| side.as_ref().is_some_and(|(mode, _)| mode == "120000");
+        let link_target = if link(&change.new) { String::from_utf8(new_bytes.clone()).ok() } else { None };
+        // A link whose target isn't text can't be shown as one.
+        complete &= !link(&change.new) || link_target.is_some();
         let (body, whole) = line_diff(&old_bytes, &new_bytes);
         complete &= whole;
         let mut text = format!("diff --git a/{path} b/{path}\n");
@@ -2574,7 +2588,8 @@ pub fn diff_trees(repo: &Path, from: &str, to: &str) -> Result<TreeDiff, String>
             text.push_str(&format!("--- {}\n+++ {}\n", side(change.old.is_some(), "a"), side(change.new.is_some(), "b")));
             text.push_str(&body);
         }
-        files.push(FileDiff { path, text });
+        let mode = |side: &Option<(String, String)>| side.as_ref().map(|(mode, _)| mode.clone());
+        files.push(FileDiff { path, text, old_mode: mode(&change.old), new_mode: mode(&change.new), link_target });
     }
     Ok(TreeDiff { files, complete })
 }

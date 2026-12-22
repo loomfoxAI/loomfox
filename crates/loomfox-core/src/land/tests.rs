@@ -778,3 +778,21 @@ fn a_repository_made_again_where_one_was_deleted_starts_off() {
         assert_eq!(turned_on(&Project::open(project.path.clone())), None, "round {round}: a different repository reads as on");
     }
 }
+
+/// The page lists files by name only, so a file made executable there binds nothing: Approve
+/// can't land a mode change it never showed.
+#[cfg(unix)]
+#[test]
+fn a_mode_change_the_page_does_not_show_cannot_land() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_dir, project) = project(true);
+    let repo = project.path.join("repo");
+    let task = reviewed(&project, "Add run script", "run.sh", "echo run\n");
+    std::fs::set_permissions(task.dir.join("run.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    commit_all(&task.dir, "Executable");
+    let (looked, _) = seen_with_diff(&project, &task);
+    assert_eq!(looked.head, None, "no head bound");
+    let before = head(&repo, "main");
+    assert!(approve(&project, &task, &looked).is_err());
+    assert_eq!(head(&repo, "main"), before, "nothing landed");
+}

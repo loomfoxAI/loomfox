@@ -391,6 +391,18 @@ impl DiffView {
     }
 }
 
+/// A file's mode change in its header's words: what Merge would make executable or a link
+/// is said, never only in the diff text. A link's target is shown escaped.
+pub(in crate::shell) fn mode_label(mode: &review::ModeChange) -> String {
+    match mode {
+        review::ModeChange::NewExecutable => t!("diff.mode_new_executable").into_owned(),
+        review::ModeChange::NowExecutable => t!("diff.mode_now_executable").into_owned(),
+        review::ModeChange::NoLongerExecutable => t!("diff.mode_no_longer_executable").into_owned(),
+        review::ModeChange::SymlinkTo(target) => t!("diff.mode_symlink", target = loomfox_core::visible::escaped(target)).into_owned(),
+        review::ModeChange::NoLongerSymlink => t!("diff.mode_no_longer_symlink").into_owned(),
+    }
+}
+
 fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
@@ -695,6 +707,7 @@ impl DiffView {
             .child(div().w(px(10.0)).text_color(letter_color(file.letter)).child(file.letter.to_string()))
             .child(div().min_w_0().whitespace_normal().child(loomfox_core::visible::escaped(&file.path)))
             .child(plus_minus(file.added, file.removed, 12.5))
+            .children(file.mode.as_ref().map(|mode| div().min_w_0().whitespace_normal().text_color(brand::apricot()).child(mode_label(mode))))
             .child(div().flex_1())
             .child(div().font_family(crate::tokens::fonts::SANS).text_size(px(12.0)).child(viewed_control))
     }

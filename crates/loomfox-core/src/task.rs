@@ -1885,6 +1885,42 @@ pub(crate) mod tests {
         assert_eq!(done.merged_commit.as_deref(), Some(git::tests::run(&repo, &["rev-parse", "HEAD"]).trim()));
     }
 
+    /// The bug: a file made executable, or swapped for a symlink, merged with no word of it in
+    /// what was shown. Each now names its mode change from the tree's own modes.
+    #[cfg(unix)]
+    #[test]
+    fn a_mode_change_is_named_in_what_merging_shows() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_dir, project) = setup();
+        let repo = project.path.join("repo");
+        write(&repo, "run.sh", "echo run\n");
+        write(&repo, "notes.md", "notes\n");
+        git::tests::run(&repo, &["add", "."]);
+        git::tests::run(&repo, &["commit", "-qm", "Run and notes"]);
+        let task = create(&project, &NewTask { title: "Modes".into(), ..NewTask::default() }).unwrap();
+        let task = start(&project, &task).unwrap();
+        std::fs::set_permissions(task.dir.join("run.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_file(task.dir.join("notes.md")).unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", task.dir.join("notes.md")).unwrap();
+        let seen = Reviewed { head: git::head(&task.dir).unwrap(), tree: git::work_tree_id(&task.dir).unwrap() };
+        let shown = merge_shown(&project, &task, &seen).unwrap();
+        let modes: Vec<(String, Option<crate::review::ModeChange>)> =
+            shown.files.iter().map(crate::review::read_file).map(|file| (file.path, file.mode)).collect();
+        assert_eq!(
+            modes,
+            [
+                ("notes.md".to_string(), Some(crate::review::ModeChange::SymlinkTo("/etc/passwd".into()))),
+                ("run.sh".to_string(), Some(crate::review::ModeChange::NowExecutable)),
+            ]
+        );
+        assert!(shown.complete, "named, so shown");
+        // A mode no header can name is never complete.
+        let odd = git::FileDiff { path: "x".into(), old_mode: Some("100644".into()), new_mode: Some("100664".into()), ..git::FileDiff::default() };
+        assert!(crate::review::read_file(&odd).hidden);
+        let link = git::FileDiff { path: "x".into(), new_mode: Some("120000".into()), link_target: Some("a\u{202e}b".into()), ..git::FileDiff::default() };
+        assert!(crate::review::read_file(&link).hidden, "a target that doesn't print as itself");
+    }
+
     /// The bug: what was shown didn't say which branch it merged into, so a task whose base
     /// changed after the read merged the shown tree somewhere else.
     #[test]

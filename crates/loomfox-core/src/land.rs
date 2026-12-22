@@ -256,7 +256,12 @@ pub fn seen_with_diff(project: &Project, task: &Task) -> (Seen, Option<Vec<git::
     };
     let Some(tree) = first.tree.clone() else { return (first, folder()) };
     // A merge that changes nothing would still push its commit: nothing to approve there.
-    let shown = git::diff_trees(&repo, &from, &tree).ok().filter(|shown| shown.complete && !shown.files.is_empty());
+    // The page lists files by name and line counts only: a change to a file's mode (made
+    // executable, turned into a link) isn't shown there, so it binds nothing (merge it from the
+    // Merge form, which shows it).
+    let shown = git::diff_trees(&repo, &from, &tree).ok().filter(|shown| {
+        shown.complete && !shown.files.is_empty() && shown.files.iter().all(|file| crate::review::read_file(file).mode.is_none())
+    });
     // Clean and at the commit shown, before and after: what it holds is what lands.
     let clean = || task.started() && git::head(&task.dir).as_deref() == Some(head.as_str()) && git::dirty_files(&task.dir).is_ok_and(|dirty| dirty.is_empty());
     let was_clean = clean();

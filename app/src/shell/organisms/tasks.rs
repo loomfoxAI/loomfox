@@ -1974,6 +1974,44 @@ mod tests {
             shell.read_with(cx, |shell, _| assert!(shell.tasks.merge.open, "still open, saying why"));
         }
 
+        /// A file made executable, and a file swapped for a symlink: the form's diff names each
+        /// in its file's header (from the tree's modes), and only then lets Merge go ahead.
+        #[cfg(unix)]
+        #[gpui::test]
+        fn the_merge_form_names_a_mode_change_or_merges_nothing(cx: &mut TestAppContext) {
+            use loomfox_core::review::ModeChange;
+            use std::os::unix::fs::PermissionsExt;
+            let (_dir, project, made, root) = booking(cx);
+            let repo = project.path.join("repo");
+            std::fs::write(made.dir.join("notes.md"), "notes\n").unwrap();
+            git(&made.dir, &["add", "."]);
+            git(&made.dir, &["commit", "-qm", "Notes"]);
+            git(&repo, &["merge", "-q", "--ff-only", made.branch.as_deref().unwrap()]);
+            std::fs::set_permissions(made.dir.join("terms.md"), std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::remove_file(made.dir.join("notes.md")).unwrap();
+            std::os::unix::fs::symlink("/etc/passwd", made.dir.join("notes.md")).unwrap();
+            git(&made.dir, &["add", "-A"]);
+            git(&made.dir, &["commit", "-qm", "Link"]);
+            let (shell, cx): (_, &mut VisualTestContext) = cx.add_window_view(move |window, cx| Shell::new(Some(root), "Menlo".into(), window, cx));
+            cx.run_until_parked();
+            let path = row_of(&shell, &made.key, cx);
+            shell.update_in(cx, |shell, window, cx| shell.open_merge(path.clone(), window, cx));
+            cx.run_until_parked();
+            let tree = shell.read_with(cx, |shell, cx| {
+                let form = &shell.tasks.merge;
+                assert!(form.diff_ready(), "{:?}", form.error);
+                let drawn = form.diff.as_ref().unwrap().read(cx).files().to_vec();
+                let modes: Vec<(&str, Option<&ModeChange>)> = drawn.iter().map(|file| (file.path.as_str(), file.mode.as_ref())).collect();
+                assert_eq!(modes, [("notes.md", Some(&ModeChange::SymlinkTo("/etc/passwd".into()))), ("terms.md", Some(&ModeChange::NowExecutable))]);
+                assert_eq!(crate::shell::organisms::diff_view::mode_label(&ModeChange::SymlinkTo("/etc/passwd".into())), "Symlink to /etc/passwd");
+                form.shown.as_ref().unwrap().tree.clone()
+            });
+            shell.update_in(cx, |shell, window, cx| shell.confirm_merge(window, cx));
+            cx.run_until_parked();
+            let main = loomfox_core::git::commit_of(&repo, "main").unwrap();
+            assert_eq!(loomfox_core::git::tree_of(&repo, &main).unwrap(), tree, "merged as shown");
+        }
+
         /// What the form draws is the bound `MergeShown.files`, file for file and line for line,
         /// from the task's menu and from Review changes alike.
         #[gpui::test]
