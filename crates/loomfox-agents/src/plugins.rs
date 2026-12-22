@@ -85,7 +85,7 @@ pub enum Source {
     Folder(String),
     /// `{"source": "github", "repo": "owner/name", "ref"?}`.
     GitHub { repo: String, git_ref: Option<String> },
-    /// `{"source": "url" | "git", "url"}` or `{"source": "git-subdir", "url", "path"}`.
+    /// `{"source": "url", "url"}` or `{"source": "git-subdir", "url", "path"}`.
     Git { url: String, path: Option<String> },
     /// `{"source": "npm", "package", "registry"?}`.
     Npm { package: String, registry: Option<String> },
@@ -103,7 +103,7 @@ impl Source {
         let text = |key: &str| value.get(key).and_then(Value::as_str).filter(|text| !text.trim().is_empty()).map(str::to_string);
         let parsed = match value.get("source").and_then(Value::as_str) {
             Some("github") => text("repo").map(|repo| Source::GitHub { repo, git_ref: text("ref") }),
-            Some("url" | "git") => text("url").map(|url| Source::Git { url, path: None }),
+            Some("url") => text("url").map(|url| Source::Git { url, path: None }),
             Some("git-subdir") => text("url").zip(text("path")).map(|(url, path)| Source::Git { url, path: Some(path) }),
             Some("npm") => text("package").map(|package| Source::Npm { package, registry: text("registry") }),
             Some("directory" | "file") => text("path").map(Source::Path),
@@ -766,6 +766,7 @@ mod tests {
         assert_eq!(parse(serde_json::json!({"source": "directory", "path": "/opt/plugins"})), Source::Path("/opt/plugins".into()));
         assert_eq!(parse(serde_json::json!({"source": "file", "path": "/opt/m.json"})).shown().as_deref(), Some("/opt/m.json"));
         assert_eq!(parse(serde_json::json!({"source": "ftp", "url": "ftp://x"})), Source::Unknown);
+        assert_eq!(parse(serde_json::json!({"source": "git", "url": "https://git.example/x.git"})), Source::Unknown, "not a kind Claude Code documents");
         assert_eq!(parse(serde_json::json!({"source": "url", "url": " "})), Source::Unknown);
     }
 

@@ -1490,7 +1490,7 @@ else (absolute, `..`, `\\`, a drive) leaves the contents unknown. Plugin and mar
 must match `^[A-Za-z0-9][A-Za-z0-9._-]*$`, others are skipped, so none reads as a flag
 (`claude plugin`'s `--help` documents no `--`), and Add marketplace refuses a source starting
 with `-`. A plugin's `source` is parsed once into `plugins::Source` by its kind: a string is a
-folder of its marketplace; `github` gives repo (and ref), `url`/`git` a URL, `git-subdir` a URL
+folder of its marketplace; `github` gives repo (and ref), `url` a URL, `git-subdir` a URL
 and path, `npm` a package (and registry), `directory`/`file` a path. Any other kind, or an
 object missing what its kind needs, is Unknown source, never replaced with the marketplace's
 source. Each card shows its marketplace and where that comes from; brand logos and proper
@@ -1903,6 +1903,11 @@ notice (`dx self-update` would break the match).
 
 ## Stubbed and known gaps
 
+- **See why and Plugins prompts**: the See why folder line and its refusals (`Scope::Listed`,
+  untrusted folder, changed since asked), Install's two source lines and Add its servers to
+  Codex's list and refusal are covered by tests only, not yet clicked in the app. A parent
+  folder's `.mcp.json` is approved by that folder's entry in `~/.claude.json`; if Claude Code
+  keys it by the session's folder instead, such a server shows as not approved (it fails closed).
 - **MCP servers**: checked only against stub `claude` / `codex` scripts; the `claude mcp list`,
   `add` and `login` formats are from `--help` and Claude Code 2.1, not a real run. Codex servers
   have no status. Stopped at start shows the error from Loomfox starting the command itself, not
