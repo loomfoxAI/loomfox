@@ -17,7 +17,7 @@
 //! first `": "` (a plugin's is `plugin:vercel:vercel`), the status follows the last `" - "`, and
 //! the status is read by its words, not its mark.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -481,6 +481,19 @@ pub fn plugin_servers(root: &Path) -> Vec<Server> {
 }
 
 /// Codex's servers: `[mcp_servers.<name>]` tables of its `config.toml`.
+/// What "Add its servers to Codex" would add for the plugin `plugin` (its folder `root`): each
+/// server named `<plugin>-<name>`, so it can't take the place of one of yours. Err with the names
+/// Codex already has, when any does: nothing is added then, and nothing is overwritten.
+pub fn plugin_codex_servers(home: &Path, plugin: &str, root: &Path) -> Result<Vec<Server>, Vec<String>> {
+    let mut servers = plugin_servers(root);
+    for server in &mut servers {
+        server.name = format!("{plugin}-{}", server.name);
+    }
+    let have: HashSet<String> = read_codex(&codex_config(home)).into_iter().map(|server| server.name).collect();
+    let taken: Vec<String> = servers.iter().filter(|server| have.contains(&server.name)).map(|server| server.name.clone()).collect();
+    if taken.is_empty() { Ok(servers) } else { Err(taken) }
+}
+
 pub fn read_codex(path: &Path) -> Vec<Server> {
     let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
     let Ok(config) = text.parse::<toml::Table>() else { return Vec::new() };

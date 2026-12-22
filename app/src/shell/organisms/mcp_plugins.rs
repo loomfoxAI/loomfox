@@ -8,12 +8,12 @@
 //! name, its marketplace and where it comes from.
 
 use gpui::{AnyElement, Context, FontWeight, Hsla, MouseDownEvent, div, prelude::*, px, rgb};
-use loomfox_agents::mcp::{self, Agent};
+use loomfox_agents::mcp::{self, Agent, Server};
 use loomfox_agents::plugins::{self, Plugin};
 
 use crate::shell::Shell;
 use crate::shell::organisms::mcp_panel::{McpSession, Pane, home, pill_button};
-use crate::shell::pages::onboarding::probed;
+use crate::shell::pages::onboarding::{probed, probed_shrink};
 use crate::tokens::brand;
 use crate::tokens::icons::{CHECK, CHEVRON_DOWN, PLUS, SEARCH, X, icon};
 use crate::tokens::theme::Theme;
@@ -223,13 +223,22 @@ impl Shell {
         self.plugins_after(job, t!("plugins.done_market", source = source).into(), cx);
     }
 
-    /// Add its servers to Codex: a plugin of servers and skills read from disk, its servers
-    /// copied without their secret values ([`mcp::copy_change`]).
-    fn plugins_to_codex(&mut self, plugin: Plugin, cx: &mut Context<Self>) {
+    /// Add its servers to Codex, first step: what it would add, named after the plugin, or the
+    /// names Codex already has. Nothing is written until you confirm it.
+    fn plugins_codex_ask(&mut self, plugin: &Plugin, cx: &mut Context<Self>) {
+        let Some(root) = plugin.root.as_deref() else { return };
+        self.mcp.codex_confirm = Some((plugin.id(), mcp::plugin_codex_servers(&home(), &plugin.name, root)));
+        cx.notify();
+    }
+
+    /// Adds the plugin's servers to Codex as you confirmed them (`shown`): only if they are still
+    /// exactly those and none of their names has appeared in Codex meanwhile.
+    fn plugins_to_codex(&mut self, plugin: Plugin, shown: Vec<Server>, cx: &mut Context<Self>) {
         if self.mcp.changing.is_some() || !plugin.parts.every_agent() {
             return;
         }
         let Some(root) = plugin.root.clone() else { return };
+        self.mcp.codex_confirm = None;
         self.mcp.changing = Some(plugin.id());
         self.mcp.error = None;
         self.mcp.notice = None;
@@ -237,17 +246,23 @@ impl Shell {
         cx.notify();
         let job = cx.background_spawn(async move {
             let home = home();
-            let mut results = Vec::new();
-            for server in mcp::plugin_servers(&root) {
-                results.extend(mcp::run_plan(&vec![(mcp::Target::Codex, Ok(mcp::copy_change(&server, mcp::Target::Codex, &home)))], &mcp::find));
+            match mcp::plugin_codex_servers(&home, &plugin.name, &root) {
+                Ok(servers) if servers == shown => {
+                    let plan: mcp::Plan = servers.iter().map(|server| (mcp::Target::Codex, Ok(mcp::copy_change(server, mcp::Target::Codex, &home)))).collect();
+                    Ok(mcp::run_plan(&plan, &mcp::find))
+                },
+                Ok(_) => Err(t!("plugins.codex_changed").to_string()),
+                Err(taken) => Err(t!("plugins.codex_taken", names = taken.join(", ")).to_string()),
             }
-            results
         });
         cx.spawn(async move |this, cx| {
             let results = job.await;
             let _ = this.update(cx, |this, cx| {
                 this.mcp.changing = None;
-                this.mcp.results = results;
+                match results {
+                    Ok(results) => this.mcp.results = results,
+                    Err(error) => this.mcp.error = Some(error),
+                }
                 this.mcp_reload_all(cx);
                 cx.notify();
             });
@@ -532,10 +547,11 @@ impl Shell {
             let copy = plugin.clone();
             probed(
                 format!("plugins-to-codex-{ix}"),
-                pill_button(("plugins-to-codex", ix), t!("plugins.to_codex").into(), false, Some(PLUS), theme).on_click(cx.listener(move |this, _, _, cx| this.plugins_to_codex(copy.clone(), cx))),
+                pill_button(("plugins-to-codex", ix), t!("plugins.to_codex").into(), false, Some(PLUS), theme).on_click(cx.listener(move |this, _, _, cx| this.plugins_codex_ask(&copy, cx))),
             )
         });
         let confirm = (self.mcp.plugin_confirm.as_deref() == Some(plugin.id().as_str())).then(|| self.plugin_confirm(ix, plugin, theme, cx));
+        let codex_confirm = self.mcp.codex_confirm.as_ref().filter(|(id, _)| *id == plugin.id()).map(|(_, servers)| self.codex_confirm(ix, plugin, servers, theme, cx));
         div()
             .px_4()
             .py(px(12.0))
@@ -569,13 +585,70 @@ impl Shell {
             .child(div().pl(px(36.0)).flex().flex_wrap().gap(px(6.0)).children(tags))
             .children(to_codex.map(|button| div().pl(px(36.0)).flex().child(button)))
             .children(confirm)
+            .children(codex_confirm)
             .into_any_element()
+    }
+
+    /// Before Add its servers to Codex: each server's name (after the plugin) and its command or
+    /// address; or, when Codex already has one of those names, why nothing will be added.
+    fn codex_confirm(&self, ix: usize, plugin: &Plugin, servers: &Result<Vec<Server>, Vec<String>>, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let line = |text: String| div().flex_1().min_w_0().text_size(px(12.5)).line_height(px(18.0)).text_color(theme.muted_foreground).child(text);
+        let mut body: Vec<AnyElement> = Vec::new();
+        match servers {
+            Ok(servers) => {
+                for (n, server) in servers.iter().enumerate() {
+                    body.push(probed_shrink(format!("plugins-codex-server-{n}"), div().flex_1().min_w_0().text_size(px(12.5)).line_height(px(18.0)).text_color(theme.foreground).child(format!("{} · {}", server.name, server.transport.target()))).into_any_element());
+                }
+            },
+            Err(taken) => body.push(probed("plugins-codex-taken", line(t!("plugins.codex_taken", names = taken.join(", ")).to_string()).text_color(brand::apricot())).into_any_element()),
+        }
+        let go = servers.as_ref().ok().map(|servers| {
+            let (plugin, servers) = (plugin.clone(), servers.clone());
+            probed(
+                "plugins-codex-go",
+                pill_button("plugins-codex-go", t!("plugins.codex_go").into(), true, None, theme).on_click(cx.listener(move |this, _, _, cx| this.plugins_to_codex(plugin.clone(), servers.clone(), cx))),
+            )
+        });
+        probed(
+            format!("plugins-codex-confirm-{ix}"),
+            div()
+                .ml(px(36.0))
+                .flex_1()
+                .min_w_0()
+                .p(px(12.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(theme.border)
+                .bg(rgb(0x121214))
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(div().text_size(px(13.0)).font_weight(FontWeight::BOLD).text_color(theme.foreground).child(t!("plugins.codex_title").to_string()))
+                .children(body)
+                .child(
+                    div()
+                        .pt(px(4.0))
+                        .flex()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .child(probed(
+                            "plugins-codex-cancel",
+                            pill_button("plugins-codex-cancel", t!("mcp.cancel").into(), false, None, theme).on_click(cx.listener(|this, _, _, cx| {
+                                this.mcp.codex_confirm = None;
+                                cx.notify();
+                            })),
+                        ))
+                        .children(go),
+                ),
+        )
     }
 
     /// Before Install: the plugin's full id, where it comes from, and whether it can run hooks
     /// or its contents are unknown; Install only from here.
     fn plugin_confirm(&self, ix: usize, plugin: &Plugin, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        // Its own source and its marketplace's, apart: one never stands in for the other.
         let source = plugin.origin();
+        let market = if plugin.market_source.is_empty() { t!("plugins.confirm_market", market = plugin.marketplace).to_string() } else { t!("plugins.confirm_market", market = format!("{} · {}", plugin.marketplace, plugin.market_source)).to_string() };
         let warning = plugin.caution().map(|caution| match caution {
             plugins::Caution::Unknown => t!("plugins.confirm_unknown"),
             plugins::Caution::Hooks => t!("plugins.confirm_hooks"),
@@ -596,7 +669,8 @@ impl Shell {
                 .flex_col()
                 .gap(px(6.0))
                 .child(div().text_size(px(13.0)).font_weight(FontWeight::BOLD).text_color(theme.foreground).child(t!("plugins.confirm_title", id = plugin.id()).to_string()))
-                .child(div().text_size(px(12.5)).line_height(px(18.0)).text_color(theme.muted_foreground).child(t!("plugins.confirm_source", source = source).to_string()))
+                .child(probed("plugins-confirm-source", div().flex_1().min_w_0().text_size(px(12.5)).line_height(px(18.0)).text_color(if source.is_some() { theme.muted_foreground } else { brand::fox_orange() }).child(source.map_or_else(|| t!("plugins.unknown_source").to_string(), |source| t!("plugins.confirm_source", source = source).to_string()))))
+                .child(probed("plugins-confirm-market", div().flex_1().min_w_0().text_size(px(12.5)).line_height(px(18.0)).text_color(theme.muted_foreground).child(market)))
                 .children(warning.map(|warning| div().text_size(px(12.5)).line_height(px(18.0)).text_color(brand::fox_orange()).child(warning.to_string())))
                 .child(
                     div()

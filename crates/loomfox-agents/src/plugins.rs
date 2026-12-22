@@ -34,9 +34,12 @@ pub struct Parts {
     pub subagents: usize,
     /// The hook events it runs on (`PreToolUse`, `Stop`…).
     pub hooks: Vec<String>,
-    /// It names hook files that couldn't be read (outside its folder, missing or not JSON):
-    /// it may still run hooks.
+    /// It names hook files that couldn't be read (outside its folder, missing or not JSON), or
+    /// gives hooks in a shape Loomfox doesn't know: it may still run hooks.
     pub unread_hooks: bool,
+    /// A field of its manifest or entry in a shape Loomfox doesn't know, or a manifest that
+    /// can't be read: what it holds isn't all known.
+    pub unrecognised: bool,
 }
 
 impl Parts {
@@ -48,7 +51,7 @@ impl Parts {
     /// Every agent takes MCP servers and skills; commands, subagents and hooks are Claude
     /// Code's own. Only for contents read from disk.
     pub fn every_agent(&self) -> bool {
-        self.known && self.commands == 0 && self.subagents == 0 && !self.runs_hooks()
+        self.known && !self.unrecognised && self.commands == 0 && self.subagents == 0 && !self.runs_hooks()
     }
 }
 
@@ -60,8 +63,8 @@ pub struct Plugin {
     /// Where the marketplace comes from, as shown ([`Marketplace::source`]); empty when it
     /// isn't known any more.
     pub market_source: String,
-    /// Where the plugin itself comes from: a folder of its marketplace, a repo or a URL.
-    pub source: String,
+    /// Where the plugin itself comes from ([`Source`]).
+    pub source: Source,
     pub description: String,
     pub parts: Parts,
     /// Its folder on this machine, when its contents were read.
@@ -71,6 +74,57 @@ pub struct Plugin {
     pub enabled: bool,
     /// Of Anthropic's own marketplace ([`OFFICIAL`]): only these get brand logos and names.
     pub official: bool,
+}
+
+/// Where a plugin (or a marketplace) comes from, read by its `source` field's kind. Nothing is
+/// guessed from how a string looks, and an object Loomfox doesn't know, or one missing what its
+/// kind needs, is [`Source::Unknown`], never filled in from anything else.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Source {
+    /// A plain string: a folder of its marketplace (`./plugins/x`).
+    Folder(String),
+    /// `{"source": "github", "repo": "owner/name", "ref"?}`.
+    GitHub { repo: String, git_ref: Option<String> },
+    /// `{"source": "url" | "git", "url"}` or `{"source": "git-subdir", "url", "path"}`.
+    Git { url: String, path: Option<String> },
+    /// `{"source": "npm", "package", "registry"?}`.
+    Npm { package: String, registry: Option<String> },
+    /// `{"source": "directory" | "file", "path"}`: a folder or file on this machine.
+    Path(String),
+    #[default]
+    Unknown,
+}
+
+impl Source {
+    pub fn parse(value: &Value) -> Source {
+        if let Some(folder) = value.as_str() {
+            return if folder.trim().is_empty() { Source::Unknown } else { Source::Folder(folder.to_string()) };
+        }
+        let text = |key: &str| value.get(key).and_then(Value::as_str).filter(|text| !text.trim().is_empty()).map(str::to_string);
+        let parsed = match value.get("source").and_then(Value::as_str) {
+            Some("github") => text("repo").map(|repo| Source::GitHub { repo, git_ref: text("ref") }),
+            Some("url" | "git") => text("url").map(|url| Source::Git { url, path: None }),
+            Some("git-subdir") => text("url").zip(text("path")).map(|(url, path)| Source::Git { url, path: Some(path) }),
+            Some("npm") => text("package").map(|package| Source::Npm { package, registry: text("registry") }),
+            Some("directory" | "file") => text("path").map(Source::Path),
+            _ => None,
+        };
+        parsed.unwrap_or(Source::Unknown)
+    }
+
+    /// As shown; None for [`Source::Unknown`] ("Unknown source").
+    pub fn shown(&self) -> Option<String> {
+        Some(match self {
+            Source::Folder(folder) | Source::Path(folder) => folder.clone(),
+            Source::GitHub { repo, git_ref: None } => repo.clone(),
+            Source::GitHub { repo, git_ref: Some(git_ref) } => format!("{repo} @ {git_ref}"),
+            Source::Git { url, path: None } => url.clone(),
+            Source::Git { url, path: Some(path) } => format!("{url} · {path}"),
+            Source::Npm { package, registry: None } => format!("npm {package}"),
+            Source::Npm { package, registry: Some(registry) } => format!("npm {package} · {registry}"),
+            Source::Unknown => return None,
+        })
+    }
 }
 
 /// What Install warns of before it runs.
@@ -99,15 +153,10 @@ impl Plugin {
         }
     }
 
-    /// Where its code comes from, as Install says it: a folder of its marketplace with the
-    /// marketplace's source, else its own repo or URL.
-    pub fn origin(&self) -> String {
-        let folder = self.source.is_empty() || self.source.starts_with("./") || !self.source.contains(['/', ':']);
-        match (folder, self.market_source.is_empty()) {
-            (true, false) if self.source.is_empty() => self.market_source.clone(),
-            (true, false) => format!("{} ({})", self.market_source, self.source),
-            _ => self.source.clone(),
-        }
+    /// Where its own code comes from, as Install says it ([`Source::shown`]); None: Unknown
+    /// source. Never the marketplace's source in its place: that is shown apart.
+    pub fn origin(&self) -> Option<String> {
+        self.source.shown()
     }
 }
 
@@ -154,10 +203,9 @@ pub fn plugins_dir(home: &Path) -> PathBuf {
     }
 }
 
-/// A marketplace's source as shown: a GitHub repo, a git URL, a URL or a folder.
+/// A marketplace's source as shown ([`Source::shown`]); empty when unknown.
 fn source_text(source: &Value) -> String {
-    let text = |key: &str| source.get(key).and_then(Value::as_str).map(str::to_string);
-    text("repo").or_else(|| text("url")).or_else(|| text("path")).or_else(|| source.as_str().map(str::to_string)).unwrap_or_default()
+    Source::parse(source).shown().unwrap_or_default()
 }
 
 /// The marketplaces in `known_marketplaces.json` (of [`plugins_dir`]), by name.
@@ -222,31 +270,68 @@ fn paths(value: &Value) -> Vec<&str> {
     }
 }
 
+/// How many things a `commands`, `agents` or `skills` field gives: a path, a list, or an object
+/// of them by name. Any other shape sets `odd`.
+fn field_count(value: &Value, odd: &mut bool) -> usize {
+    match value {
+        Value::Null => 0,
+        Value::String(_) => 1,
+        Value::Array(list) => list.len(),
+        Value::Object(map) => map.len().max(1),
+        _ => {
+            *odd = true;
+            0
+        },
+    }
+}
+
+/// A JSON file that is there: Some(Ok) read, Some(Err) there but unreadable or not JSON.
+fn read_present(path: &Path) -> Option<Result<Value, ()>> {
+    path.exists().then(|| read_json(path).ok_or(()))
+}
+
 /// A plugin's parts, read from its folder (`root`, when on disk; its `.claude-plugin/plugin.json`
 /// merged in) and its catalog entry. Without a folder its contents are unknown: only what the
 /// entry says, and [`Parts::known`] false.
 pub fn parts_of(root: Option<&Path>, entry: &Value) -> Parts {
     let Some(root) = root else {
-        let listed = |key: &str| entry.get(key).map(|value| value.as_array().map_or(1, Vec::len)).unwrap_or(0);
+        let mut odd = false;
+        let mut listed = |key: &str| entry.get(key).map_or(0, |value| field_count(value, &mut odd));
+        let (skills, commands, subagents) = (listed("skills"), listed("commands"), listed("agents"));
         let hooks = entry.get("hooks");
         return Parts {
             known: false,
+            unrecognised: odd,
             servers: entry.get("mcpServers").map_or(0, |value| if value.is_object() { server_count(value) } else { 1 }),
-            skills: listed("skills"),
-            commands: listed("commands"),
-            subagents: listed("agents"),
+            skills,
+            commands,
+            subagents,
             hooks: hooks.filter(|hooks| hooks.is_object()).map(hook_events).unwrap_or_default(),
             unread_hooks: hooks.is_some_and(|hooks| !hooks.is_object()),
         };
     };
-    let manifest = read_json(&root.join(".claude-plugin/plugin.json")).unwrap_or(Value::Null);
-    let fields = [&manifest, entry];
     let mut parts = Parts { known: true, ..Parts::default() };
+    // A manifest or hooks file that is there but can't be read fails closed.
+    let manifest = match read_present(&root.join(".claude-plugin/plugin.json")) {
+        Some(Ok(manifest)) => manifest,
+        Some(Err(())) => {
+            parts.unrecognised = true;
+            parts.unread_hooks = true;
+            Value::Null
+        },
+        None => Value::Null,
+    };
+    let fields = [&manifest, entry];
     parts.servers = read_json(&root.join(".mcp.json")).map_or(0, |json| server_count(&json));
     parts.skills = count_in(&root.join("skills"), |path| path.join("SKILL.md").is_file());
     parts.commands = count_in(&root.join("commands"), markdown);
     parts.subagents = count_in(&root.join("agents"), markdown);
-    let mut hooks: Vec<String> = read_json(&root.join("hooks/hooks.json")).map(|json| hook_events(&json)).unwrap_or_default();
+    let mut hooks: Vec<String> = Vec::new();
+    match read_present(&root.join("hooks/hooks.json")) {
+        Some(Ok(json)) => hooks.extend(hook_events(&json)),
+        Some(Err(())) => parts.unread_hooks = true,
+        None => {},
+    }
     for field in fields {
         // Inline servers, or `.mcp.json`-shaped files in its folder.
         match field.get("mcpServers") {
@@ -255,23 +340,34 @@ pub fn parts_of(root: Option<&Path>, entry: &Value) -> Parts {
             None => {},
         }
         // Commands, subagents and skills it names beyond its own folders count too.
-        parts.commands += field.get("commands").map_or(0, |value| paths(value).len());
-        parts.subagents += field.get("agents").map_or(0, |value| paths(value).len());
-        parts.skills += field.get("skills").map_or(0, |value| paths(value).len());
-        match field.get("hooks") {
-            Some(inline @ Value::Object(_)) => hooks.extend(hook_events(inline)),
-            // A hooks file (or several) of its folder; one that can't be read still runs.
-            Some(named) => {
-                for path in paths(named) {
-                    match inside(root, path).and_then(|path| read_json(&path)) {
-                        Some(json) => hooks.extend(hook_events(&json)),
-                        None => parts.unread_hooks = true,
-                    }
-                }
-                if !named.is_string() && !named.is_array() {
+        let mut odd = false;
+        parts.commands += field.get("commands").map_or(0, |value| field_count(value, &mut odd));
+        parts.subagents += field.get("agents").map_or(0, |value| field_count(value, &mut odd));
+        parts.skills += field.get("skills").map_or(0, |value| field_count(value, &mut odd));
+        parts.unrecognised |= odd;
+        // Hooks inline, as a file of its folder, or a list of either; anything else, or a file
+        // that can't be read, still counts as hooks.
+        let mut hook = |value: &Value, parts: &mut Parts| match value {
+            Value::Object(map) => {
+                let events = hook_events(value);
+                if events.is_empty() && !map.is_empty() {
                     parts.unread_hooks = true;
                 }
+                hooks.extend(events);
             },
+            Value::String(path) => match inside(root, path).and_then(|path| read_json(&path)) {
+                Some(json) => hooks.extend(hook_events(&json)),
+                None => parts.unread_hooks = true,
+            },
+            Value::Null => {},
+            _ => parts.unread_hooks = true,
+        };
+        match field.get("hooks") {
+            Some(Value::Array(list)) => list.iter().for_each(|item| match item {
+                Value::Object(_) | Value::String(_) => hook(item, &mut parts),
+                _ => parts.unread_hooks = true,
+            }),
+            Some(value) => hook(value, &mut parts),
             None => {},
         }
     }
@@ -309,7 +405,7 @@ pub fn read_catalog(plugins: &Path) -> Vec<Plugin> {
                 name: name.to_string(),
                 marketplace: market.name.clone(),
                 market_source: market.source.clone(),
-                source: entry.get("source").map(source_text).unwrap_or_default(),
+                source: entry.get("source").map(Source::parse).unwrap_or_default(),
                 description,
                 parts: parts_of(root.as_deref(), entry),
                 root,
@@ -451,17 +547,17 @@ mod tests {
         assert_eq!((eleven.installed, eleven.parts.servers, eleven.parts.skills, eleven.parts.every_agent()), (false, 1, 2, true));
         let vercel = find("vercel@official");
         assert!(vercel.installed);
-        assert_eq!(vercel.parts, Parts { known: true, servers: 1, skills: 1, commands: 3, subagents: 0, hooks: vec![], unread_hooks: false });
+        assert_eq!(vercel.parts, Parts { known: true, servers: 1, skills: 1, commands: 3, subagents: 0, hooks: vec![], unread_hooks: false, unrecognised: false });
         assert!(!vercel.parts.every_agent());
         let review = find("pr-review-toolkit@official");
         // Not on disk: what its entry says, never promised.
-        assert_eq!(review.parts, Parts { known: false, servers: 0, skills: 0, commands: 2, subagents: 4, hooks: vec!["PreToolUse".into()], unread_hooks: false });
-        assert_eq!((review.source.as_str(), review.root.is_none()), ("acme/pr-review", true));
+        assert_eq!(review.parts, Parts { known: false, servers: 0, skills: 0, commands: 2, subagents: 4, hooks: vec!["PreToolUse".into()], unread_hooks: false, unrecognised: false });
+        assert_eq!((review.origin().as_deref(), review.root.is_none()), (Some("acme/pr-review"), true));
         let figma = find("figma@official");
         assert_eq!((figma.parts.servers, figma.parts.known, figma.parts.every_agent(), figma.description.as_str()), (1, false, false, "Frames and tokens from Figma files"));
         // Named like Anthropic's, but from somewhere else: no brand.
         assert!(all.iter().all(|plugin| !plugin.official));
-        assert_eq!((eleven.marketplace.as_str(), eleven.market_source.as_str(), eleven.source.as_str()), ("kitsune", "/Users/ren/kitsune-plugins", "./elevenlabs"));
+        assert_eq!((eleven.marketplace.as_str(), eleven.market_source.as_str(), eleven.source.clone()), ("kitsune", "/Users/ren/kitsune-plugins", Source::Folder("./elevenlabs".into())));
         let stripe = find("stripe@gone");
         assert_eq!((stripe.installed, stripe.description.as_str()), (true, "Payments, customers and test cards"));
         assert_eq!(stripe.parts.hooks, ["PreToolUse", "Stop"]);
@@ -622,18 +718,83 @@ mod tests {
     }
 
     #[test]
+    fn a_plugins_servers_never_overwrite_one_codex_has() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("plugin");
+        write(&root.join(".mcp.json"), r#"{"mcpServers": {"voice": {"command": "node", "args": ["v.js"]}, "notes": {"url": "https://notes.example/mcp"}}}"#);
+        // Named after the plugin, so a "voice" of your own is left alone.
+        write(&home.path().join(".codex/config.toml"), "[mcp_servers.voice]\ncommand = \"mine\"\n");
+        let servers = crate::mcp::plugin_codex_servers(home.path(), "eleven", &root).unwrap();
+        let mut shown: Vec<(String, String)> = servers.iter().map(|server| (server.name.clone(), server.transport.target())).collect();
+        shown.sort();
+        assert_eq!(shown, [("eleven-notes".to_string(), "https://notes.example/mcp".to_string()), ("eleven-voice".to_string(), "node v.js".to_string())]);
+        // One already there by that name: refused, naming it.
+        write(&home.path().join(".codex/config.toml"), "[mcp_servers.voice]\ncommand = \"mine\"\n\n[mcp_servers.eleven-voice]\ncommand = \"other\"\n");
+        assert_eq!(crate::mcp::plugin_codex_servers(home.path(), "eleven", &root), Err(vec!["eleven-voice".to_string()]));
+    }
+
+    #[test]
     fn install_names_where_a_plugin_comes_from_and_what_it_may_do() {
-        let plugin = |source: &str, parts: Parts| Plugin { name: "x".into(), marketplace: "kitsune".into(), market_source: "kitsune-studio/plugins".into(), source: source.into(), parts, ..Plugin::default() };
+        let plugin = |source: Value, parts: Parts| Plugin { name: "x".into(), marketplace: "kitsune".into(), market_source: "kitsune-studio/plugins".into(), source: Source::parse(&source), parts, ..Plugin::default() };
         let known = Parts { known: true, servers: 1, ..Parts::default() };
-        assert_eq!(plugin("./tools", known.clone()).caution(), None);
-        assert_eq!(plugin("./tools", known.clone()).origin(), "kitsune-studio/plugins (./tools)");
-        assert_eq!(plugin("acme/remote", Parts::default()).caution(), Some(Caution::Unknown));
-        assert_eq!(plugin("acme/remote", Parts::default()).origin(), "acme/remote");
-        assert_eq!(plugin("", known.clone()).origin(), "kitsune-studio/plugins");
+        let folder = plugin(serde_json::json!("./tools"), known.clone());
+        assert_eq!((folder.caution(), folder.origin().as_deref()), (None, Some("./tools")));
+        assert_eq!(plugin(serde_json::json!({"source": "github", "repo": "acme/remote"}), Parts::default()).caution(), Some(Caution::Unknown));
         let hooked = Parts { hooks: vec!["Stop".into()], ..known.clone() };
-        assert_eq!(plugin("./tools", hooked).caution(), Some(Caution::Hooks));
-        let unread = Parts { unread_hooks: true, ..known };
-        assert_eq!(plugin("./tools", unread).caution(), Some(Caution::Hooks));
+        assert_eq!(plugin(serde_json::json!("./tools"), hooked).caution(), Some(Caution::Hooks));
+        let unread = Parts { unread_hooks: true, ..known.clone() };
+        assert_eq!(plugin(serde_json::json!("./tools"), unread).caution(), Some(Caution::Hooks));
+        // An unknown or incomplete source reads Unknown source: never the marketplace's.
+        for source in [serde_json::json!({"source": "pypi", "package": "x"}), serde_json::json!({"source": "github"}), serde_json::json!({"repo": "acme/x"}), serde_json::json!(""), serde_json::json!(7)] {
+            let unknown = plugin(source.clone(), known.clone());
+            assert_eq!((unknown.source.clone(), unknown.origin()), (Source::Unknown, None), "{source}");
+        }
+    }
+
+    #[test]
+    fn each_kind_of_source_is_read_by_its_kind() {
+        let parse = |value: Value| Source::parse(&value);
+        assert_eq!(parse(serde_json::json!("./plugins/x")), Source::Folder("./plugins/x".into()));
+        // A string is a folder whatever it looks like; only objects say otherwise.
+        assert_eq!(parse(serde_json::json!("acme/remote")), Source::Folder("acme/remote".into()));
+        assert_eq!(parse(serde_json::json!({"source": "github", "repo": "acme/x", "ref": "v2"})).shown().as_deref(), Some("acme/x @ v2"));
+        assert_eq!(parse(serde_json::json!({"source": "url", "url": "https://git.example/x.git"})).shown().as_deref(), Some("https://git.example/x.git"));
+        assert_eq!(parse(serde_json::json!({"source": "git-subdir", "url": "https://git.example/mono.git", "path": "plugins/x"})).shown().as_deref(), Some("https://git.example/mono.git · plugins/x"));
+        assert_eq!(parse(serde_json::json!({"source": "git-subdir", "url": "https://git.example/mono.git"})), Source::Unknown, "a subdir needs its path");
+        assert_eq!(parse(serde_json::json!({"source": "npm", "package": "@acme/x", "registry": "https://npm.example"})).shown().as_deref(), Some("npm @acme/x · https://npm.example"));
+        assert_eq!(parse(serde_json::json!({"source": "npm"})), Source::Unknown);
+        assert_eq!(parse(serde_json::json!({"source": "directory", "path": "/opt/plugins"})), Source::Path("/opt/plugins".into()));
+        assert_eq!(parse(serde_json::json!({"source": "file", "path": "/opt/m.json"})).shown().as_deref(), Some("/opt/m.json"));
+        assert_eq!(parse(serde_json::json!({"source": "ftp", "url": "ftp://x"})), Source::Unknown);
+        assert_eq!(parse(serde_json::json!({"source": "url", "url": " "})), Source::Unknown);
+    }
+
+    #[test]
+    fn hooks_and_fields_in_shapes_not_known_fail_closed() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        write(&root.join(".mcp.json"), r#"{"a": {"command": "a"}}"#);
+        let parts = |entry: Value| parts_of(Some(root), &entry);
+        assert!(parts(serde_json::json!({})).every_agent());
+        // A list of hooks: a path is read, an object is events, anything else is hooks unread.
+        write(&root.join("h.json"), r#"{"hooks": {"Stop": []}}"#);
+        let listed = parts(serde_json::json!({"hooks": ["./h.json", {"PreToolUse": []}]}));
+        assert_eq!(listed.hooks, ["Stop", "PreToolUse"]);
+        assert!(parts(serde_json::json!({"hooks": [7]})).unread_hooks);
+        assert!(parts(serde_json::json!({"hooks": true})).unread_hooks);
+        assert!(parts(serde_json::json!({"hooks": {"hooks": 3}})).unread_hooks);
+        // Commands and agents given as objects count; other shapes are not known.
+        assert_eq!(parts(serde_json::json!({"commands": {"deploy": "./d.md", "logs": "./l.md"}})).commands, 2);
+        assert_eq!(parts(serde_json::json!({"agents": {"reviewer": {}}})).subagents, 1);
+        let odd = parts(serde_json::json!({"commands": 3}));
+        assert!(odd.unrecognised && !odd.every_agent());
+        // Files that are there but can't be read.
+        write(&root.join("hooks/hooks.json"), "not json");
+        assert!(parts(serde_json::json!({})).unread_hooks);
+        std::fs::remove_file(root.join("hooks/hooks.json")).unwrap();
+        write(&root.join(".claude-plugin/plugin.json"), "{ broken");
+        let broken = parts(serde_json::json!({}));
+        assert!(broken.unrecognised && broken.unread_hooks && !broken.every_agent());
     }
 
     #[test]

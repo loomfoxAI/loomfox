@@ -113,6 +113,10 @@ pub(in crate::shell) enum Pane {
     Import,
 }
 
+/// Add its servers to Codex, asked: the plugin's id and the servers it would add, or the names
+/// Codex already has.
+pub type CodexConfirm = (String, Result<Vec<Server>, Vec<String>>);
+
 /// The panel's chips past All and Need you: where a server comes from.
 fn source_of(server: &Server) -> usize {
     match server.scope {
@@ -148,6 +152,9 @@ pub(in crate::shell) struct McpUi {
     pub adding_market: bool,
     pub market_input: Entity<TextInput>,
     pub plugin_confirm: Option<String>,
+    /// Add its servers to Codex, asked first: the plugin's id and the servers it would add (or
+    /// the names Codex already has, refused).
+    pub codex_confirm: Option<CodexConfirm>,
     pub company_markets: Vec<String>,
     pub loaded: HashMap<PathBuf, Loaded>,
     pub seen: Seen,
@@ -219,6 +226,7 @@ impl McpUi {
             adding_market: false,
             market_input: cx.new(|cx| TextInput::new(cx).placeholder(t!("plugins.market_placeholder").to_string())),
             plugin_confirm: None,
+            codex_confirm: None,
             company_markets: Vec::new(),
             loaded: HashMap::new(),
             seen: Seen::load(),
