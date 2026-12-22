@@ -664,11 +664,12 @@ impl DiffView {
         div()
             .id(("diff-line", key))
             .flex()
-            .h(px(21.0))
-            .items_center()
+            // A line wraps, never clips: what a reviewer can't see would still land.
+            .min_h(px(21.0))
+            .items_start()
             .font_family(self.mono.clone())
             .text_size(px(12.5))
-            .whitespace_nowrap()
+            .line_height(px(21.0))
             .when_some(bg, |this, bg| this.bg(bg))
             .when(current && !full, |this| this.border_l(px(3.0)).border_color(brand::fox_orange()))
             .child(
@@ -685,7 +686,7 @@ impl DiffView {
                     .when(!full, |this| this.child(number(line.new.or(line.old)))),
             )
             .child(div().flex_none().w(px(14.0)).text_color(mark_color).child(mark))
-            .child(div().flex_1().min_w_0().text_color(fg).child(line.text.clone()))
+            .child(div().flex_1().min_w_0().whitespace_normal().text_color(fg).child(line.text.clone()))
     }
 
     /// A comment under its line, or the box to write one.
@@ -837,9 +838,10 @@ impl DiffView {
                 .flex_1()
                 .min_w_0()
                 .flex()
-                .h(px(21.0))
-                .items_center()
-                .overflow_hidden()
+                // Wraps, never clips (as in the unified view).
+                .min_h(px(21.0))
+                .items_start()
+                .line_height(px(21.0))
                 .when_some(bg, |this, bg| this.bg(bg))
                 .child(
                     div()
@@ -851,7 +853,7 @@ impl DiffView {
                         .text_color(number_fg())
                         .child(line.and_then(|line| if line.kind == LineKind::Added { line.new } else { line.old.or(line.new) }).map(|n| n.to_string()).unwrap_or_default()),
                 )
-                .child(div().flex_1().min_w_0().text_color(fg).child(line.map(|line| line.text.clone()).unwrap_or_default()))
+                .child(div().flex_1().min_w_0().whitespace_normal().text_color(fg).child(line.map(|line| line.text.clone()).unwrap_or_default()))
         };
         let mut out = Vec::new();
         for hunk in &file.hunks {
