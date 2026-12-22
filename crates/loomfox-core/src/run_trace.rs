@@ -496,6 +496,8 @@ pub fn read_until(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool, end
     // Each call's tool and whole input as a key ([`crate::approval::command::call_key`]): what
     // a permission prompt and a refusal name it by.
     let mut keys: HashMap<String, String> = HashMap::new();
+    // When each call's result came in.
+    let mut ended_at: HashMap<String, u64> = HashMap::new();
     // Every call each files row ever had, by id, in order.
     let mut row_calls: HashMap<usize, Vec<String>> = HashMap::new();
     // The lines each edit call added and removed, to take a refused one's back off its row.
@@ -570,6 +572,7 @@ pub fn read_until(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool, end
                     let denied = failed && output.contains(DENIED) && !output.contains(crate::approval::command::TOO_LONG);
                     input_at = at.or(input_at);
                     waiting_on_agent = true;
+                    ended_at.entry(id.to_string()).or_insert(at.unwrap_or(0));
                     let Some((row, asked_at)) = calls.get(id).copied() else { continue };
                     let secs = at.map(|at| at.saturating_sub(asked_at));
                     match trace.items.get_mut(row) {
@@ -807,7 +810,7 @@ pub fn read_until(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool, end
         }
     }
     // Permission prompts: each to the call the hook named by its tool and whole input (the
-    // latest asked by then, not another prompt's). One it didn't name, or no call has, is a row
+    // latest asked by then whose result hadn't come in yet, not another prompt's). One it didn't name, or no call has, is a row
     // of its own with only its cut words, never matched to a call by them. Rows are added once
     // every prompt has found its call, so none moves a row another prompt goes by.
     let mut taken: HashSet<&str> = HashSet::new();
@@ -816,7 +819,13 @@ pub fn read_until(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool, end
         let named = prompt.key.as_deref().and_then(|key| {
             calls
                 .iter()
-                .filter(|(id, (row, asked))| *row != usize::MAX && *asked <= prompt.at && keys.get(*id).is_some_and(|of| of == key) && !taken.contains(id.as_str()))
+                .filter(|(id, (row, asked))| {
+                    *row != usize::MAX
+                        && *asked <= prompt.at
+                        && ended_at.get(id.as_str()).is_none_or(|ended| *ended > prompt.at)
+                        && keys.get(*id).is_some_and(|of| of == key)
+                        && !taken.contains(id.as_str())
+                })
                 .max_by_key(|(_, (row, asked))| (*asked, *row))
                 .map(|(id, (row, _))| (id.as_str(), *row))
         });
@@ -825,26 +834,24 @@ pub fn read_until(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool, end
         }
         if let Some((named_id, row)) = named
             && let Some(Item::Call { id, ask, state, tool, target, .. }) = trace.items.get_mut(row)
+            && id.as_str() == named_id
+            && ask.is_none()
         {
-            if id.as_str() == named_id && ask.is_none() {
-                *ask = Some(if *state == State::Running { Ask::Waiting } else { Ask::Approved });
-                // What you are asked to run is the whole command, never its row's first line.
-                if *ask == Some(Ask::Waiting)
-                    && tool == "Bash"
-                    && let Some(whole) = trace.commands.get(named_id)
-                {
-                    *target = whole.clone();
-                }
+            *ask = Some(if *state == State::Running { Ask::Waiting } else { Ask::Approved });
+            // What you are asked to run is the whole command, never its row's first line.
+            if *ask == Some(Ask::Waiting)
+                && tool == "Bash"
+                && let Some(whole) = trace.commands.get(named_id)
+            {
+                *target = whole.clone();
             }
             continue;
         }
         let (tool, cut) = prompt_words(&prompt.detail);
         // A quiet call (an edit) it named: a row of its own, with the whole of what it names.
-        let (target, after) = match named {
-            Some((id, row)) => match quiet.get(id) {
-                Some((_, _, whole)) if matches!(trace.items.get(row), Some(Item::Files { state: State::Running, .. })) => (whole.clone(), Some(row)),
-                _ => continue,
-            },
+        // Anything else: a row of its own with its cut words.
+        let (target, after) = match named.and_then(|(id, row)| quiet.get(id).filter(|_| matches!(trace.items.get(row), Some(Item::Files { state: State::Running, .. }))).map(|(_, _, whole)| (whole.clone(), row))) {
+            Some((whole, row)) => (whole, Some(row)),
             None => (cut, trace.items.iter().rposition(|item| item.state() == State::Running)),
         };
         let meta = after.or(trace.meta.len().checked_sub(1)).and_then(|row| trace.meta.get(row)).map(|meta| Meta { lines: None, ..meta.clone() });
@@ -2029,6 +2036,17 @@ More text."#;
         let text = lines(&[prompt(0, "go"), bash(1, "t1", &first), bash(1, "t2", &second)]);
         let detail = format!("Allow Bash: {}?", crate::approval::command::preview(&first));
         assert_eq!(waiting(&text, &[named(2, &bash_key(&first)), status(2, "needs_you", &detail)]), Some(("t1".to_string(), first.clone())));
+        // The same command, finished, then again and waiting: the waiting one; the finished one
+        // stays unasked.
+        let text = lines(&[prompt(0, "go"), bash(1, "t1", &first), result(2, "t1", "", false), bash(3, "t2", &first), bash(3, "t3", "ls")]);
+        let trace = read(&text, &prompts(&lines(&[named(4, &bash_key(&first)), status(4, "needs_you", &detail)])), true);
+        let asks: Vec<(&str, Option<Ask>)> = trace.items.iter().filter_map(|item| match item { Item::Call { id, ask, .. } => Some((id.as_str(), *ask)), _ => None }).collect();
+        assert_eq!(asks, [("t1", None), ("t2", Some(Ask::Waiting)), ("t3", None)]);
+        // Its only call finished before it was asked: a row of its own, never that call's.
+        let text = lines(&[prompt(0, "go"), bash(1, "t1", &first), result(2, "t1", "", false)]);
+        let trace = read(&text, &prompts(&lines(&[named(4, &bash_key(&first)), status(4, "needs_you", &detail)])), true);
+        assert!(matches!(&trace.items[0], Item::Call { id, ask: None, .. } if id == "t1"), "{:?}", trace.items);
+        assert!(matches!(&trace.items[1], Item::Call { id, ask: Some(Ask::Waiting), target, .. } if id.starts_with("prompt-") && target.ends_with('…')), "{:?}", trace.items);
         // The same command twice: the one asked last by then.
         let text = lines(&[prompt(0, "go"), bash(1, "t1", &first), result(2, "t1", "", false), bash(3, "t2", &first)]);
         assert_eq!(waiting(&text, &[named(4, &bash_key(&first)), status(4, "needs_you", &detail)]), Some(("t2".to_string(), first.clone())));
