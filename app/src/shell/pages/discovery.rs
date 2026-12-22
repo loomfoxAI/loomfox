@@ -320,7 +320,7 @@ impl Shell {
                 "discovery-needs",
                 div().ml_auto().child(crate::shell::molecules::task_state::glyph_badge(
                     crate::shell::atoms::glyphs::Glyph::NeedsYou,
-                    crate::shell::atoms::glyphs::Glyph::NeedsYou.word(),
+                    crate::shell::atoms::glyphs::Glyph::NeedsYou.label(),
                     "discovery-needs",
                     theme,
                     cx,

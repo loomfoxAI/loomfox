@@ -2745,9 +2745,9 @@ impl Shell {
             let open = company.home.sessions.iter().find(|open| open.session.file == session.file);
             let handed = handed_in(session, &events) && !running;
             let (glyph, word) = match open {
-                _ if handed => (Glyph::Done, Glyph::Done.word().to_string()),
+                _ if handed => (Glyph::Done, Glyph::Done.label().to_string()),
                 Some(open) => (Glyph::of(&open.state), open.state.face(now).label),
-                None if running => (Glyph::Working, Glyph::Working.word().to_string()),
+                None if running => (Glyph::Working, Glyph::Working.label().to_string()),
                 None => run_outcome(session),
             };
             let who = session.fox.as_deref().unwrap_or(GOD);
