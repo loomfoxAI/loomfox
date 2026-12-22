@@ -31,6 +31,12 @@ pub(in crate::shell) const STRIP: f32 = 42.0;
 /// Tab widths: a tab is as wide as its title, up to the most.
 const TAB_MIN: f32 = 72.0;
 const TAB_MAX: f32 = 200.0;
+/// A pane narrower than this shows Run as its icon alone.
+const NARROW_PANE: f32 = 480.0;
+
+fn narrow(width: f32) -> bool {
+    width < NARROW_PANE
+}
 /// Drop targets, as Orca's (blue-500).
 const DROP_FILL: u32 = 0x3b82f633;
 const DROP_LINE: u32 = 0x3b82f680;
@@ -106,6 +112,8 @@ pub(in crate::shell) struct PanesUi {
     pub rename: RenameTab,
     /// Each pane's strip scroll, and the tab last scrolled into view.
     scroll: RefCell<HashMap<(PathBuf, PaneId), StripScroll>>,
+    /// Each pane's width as last drawn: a narrow pane's strip shows Run as its icon alone.
+    widths: std::rc::Rc<RefCell<HashMap<PaneId, f32>>>,
     /// Rows whose layout was saved and is getting its tabs back.
     restoring: HashSet<PathBuf>,
     /// A layout changed and isn't saved yet (saved once a drag ends).
@@ -125,6 +133,7 @@ impl PanesUi {
                 name: cx.new(|cx| TextInput::new(cx).placeholder(t!("tabs.rename_placeholder"))),
             },
             scroll: RefCell::default(),
+            widths: std::rc::Rc::default(),
             restoring: HashSet::new(),
             dirty: HashSet::new(),
         }
@@ -492,14 +501,21 @@ impl Shell {
                     }),
                 ))
             });
+        let widths = self.panes.widths.clone();
         div()
             .size_full()
             .min_w_0()
             .min_h_0()
             .flex()
-            .on_children_prepainted(move |bounds, _, _| {
+            .on_children_prepainted(move |bounds, window, _| {
                 if let Some(bounds) = bounds.first() {
                     crate::probe::record(format!("pane-{id}"), *bounds);
+                    let width = f32::from(bounds.size.width);
+                    let before = widths.borrow_mut().insert(id, width);
+                    // Drawn again once at the new width, so the strip fits it.
+                    if before.is_none_or(|before| narrow(before) != narrow(width)) {
+                        window.refresh();
+                    }
                 }
             })
             .child(pane)
@@ -531,8 +547,12 @@ impl Shell {
     ) -> AnyElement {
         let path = self.selected.clone().unwrap_or_default();
         let count = pane.tabs.len();
-        let tabs: Vec<AnyElement> =
-            (0..count).map(|ix| self.tab_view(&path, id, pane, ix, focused, split, target, theme, cx)).collect();
+        // The active tab is never wider than the strip shows, so its mail count and close stay in
+        // view: its title gives way.
+        let room = f32::from(handle.bounds().size.width);
+        let tabs: Vec<AnyElement> = (0..count)
+            .map(|ix| self.tab_view(&path, id, pane, ix, focused, split, target, room, theme, cx))
+            .collect();
         let overflow = f32::from(handle.max_offset().x) > 1.0;
         let offset = f32::from(handle.offset().x);
         let max = f32::from(handle.max_offset().x);
@@ -608,7 +628,7 @@ impl Shell {
             .when(overflow, |this| this.child(arrow(false, cx)))
             .child(self.new_tab_button(focused, theme, cx))
             .child(div().flex_1())
-            .child(self.commands_button(id, theme, cx))
+            .child(self.commands_button(id, self.panes.widths.borrow().get(&id).is_some_and(|width| narrow(*width)), theme, cx))
             .child(self.pane_menu(id, split, theme, cx))
             .into_any_element()
     }
@@ -623,6 +643,7 @@ impl Shell {
         focused: bool,
         split: bool,
         target: Option<Target>,
+        room: f32,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -649,7 +670,7 @@ impl Shell {
             .relative()
             .flex_none()
             .min_w(px(TAB_MIN))
-            .max_w(px(TAB_MAX))
+            .max_w(px(if selected && room >= TAB_MIN { room.min(TAB_MAX) } else { TAB_MAX }))
             // Fixed, not full: inside a menu's trigger the tab has no full height to fill.
             .h(px(STRIP - 2.0))
             .flex()
@@ -699,7 +720,11 @@ impl Shell {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .when(waiting > 0, |this| this.pr(px(if waiting > 9 { 38.0 } else { 32.0 })))
+                    .when(waiting > 0, |this| this.pr(px(match waiting {
+                        0..=9 => 32.0,
+                        10..=99 => 38.0,
+                        _ => 44.0,
+                    })))
                     .child(title),
             )
             .child(
