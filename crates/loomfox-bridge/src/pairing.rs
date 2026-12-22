@@ -7,6 +7,9 @@ use std::time::{Duration, Instant};
 
 use subtle::ConstantTimeEq;
 
+/// The most characters of the computer's name a code carries.
+const NAME_CHARS: usize = 64;
+
 /// How long a code works.
 pub const LIFETIME: Duration = Duration::from_secs(10 * 60);
 
@@ -56,10 +59,13 @@ impl Offer {
         b64url(&self.token)
     }
 
-    /// The text of the QR code: `loomfox://pair?v=1&key=…&token=…&at=…`.
-    pub fn uri(&self, mac_public: &[u8; 32], addrs: &[SocketAddr]) -> String {
+    /// The text of the QR code: `loomfox://pair?v=1&key=…&token=…&name=…&at=…`. `name` is this
+    /// computer's name, which the phone shows ("Paired with MacBook Pro"), even before it can
+    /// reach it.
+    pub fn uri(&self, mac_public: &[u8; 32], name: &str, addrs: &[SocketAddr]) -> String {
         let at = addrs.iter().map(SocketAddr::to_string).collect::<Vec<_>>().join(",");
-        format!("loomfox://pair?v=1&key={}&token={}&at={}", crate::store::hex(mac_public), self.token_text(), percent(&at))
+        let name: String = name.trim().chars().filter(|c| !c.is_control()).take(NAME_CHARS).collect();
+        format!("loomfox://pair?v=1&key={}&token={}&name={}&at={}", crate::store::hex(mac_public), self.token_text(), percent(&name), percent(&at))
     }
 }
 
@@ -137,14 +143,26 @@ fn unb64url(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// `text` safe in a query value (addresses: digits, dots, colons, brackets, commas).
+/// `text` safe in a query value: anything but letters, digits, `.`, `-` and `_` as its UTF-8
+/// bytes, `%XX` each.
 fn percent(text: &str) -> String {
-    text.chars()
-        .map(|c| match c {
-            'A'..='Z' | 'a'..='z' | '0'..='9' | '.' | '-' | '_' => c.to_string(),
-            other => format!("%{:02X}", other as u32),
+    text.bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-' | b'_' => char::from(byte).to_string(),
+            other => format!("%{other:02X}"),
         })
         .collect()
+}
+
+/// This computer's name as its owner knows it ("MacBook Pro"), for the pairing code.
+pub fn computer_name() -> String {
+    #[cfg(target_os = "macos")]
+    let named = std::process::Command::new("/usr/sbin/scutil").args(["--get", "ComputerName"]).output().ok().filter(|out| out.status.success()).map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string());
+    #[cfg(windows)]
+    let named = std::env::var("COMPUTERNAME").ok();
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let named = std::fs::read_to_string("/etc/hostname").ok().map(|name| name.trim().to_string());
+    named.filter(|name| !name.is_empty()).unwrap_or_else(|| "your computer".into())
 }
 
 #[cfg(test)]
@@ -185,7 +203,8 @@ mod tests {
     #[test]
     fn the_qr_names_the_key_token_and_addresses() {
         let offer = Offer::new(Instant::now()).unwrap();
-        let uri = offer.uri(&[1u8; 32], &["192.168.1.20:7468".parse().unwrap(), "[fd7a:115c:a1e0::1]:7468".parse().unwrap()]);
+        let uri = offer.uri(&[1u8; 32], "Mira’s MacBook Pro", &["192.168.1.20:7468".parse().unwrap(), "[fd7a:115c:a1e0::1]:7468".parse().unwrap()]);
+        assert!(uri.contains("&name=Mira%E2%80%99s%20MacBook%20Pro&"), "{uri}");
         assert!(uri.starts_with("loomfox://pair?v=1&key=0101"), "{uri}");
         assert!(uri.contains(&format!("&token={}&", offer.token_text())));
         let (width, dark) = qr(&uri).unwrap();
