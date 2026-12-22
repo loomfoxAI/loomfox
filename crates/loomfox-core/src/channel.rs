@@ -42,6 +42,7 @@
 //! ([`delete`]), which erases its folder and posts for good. A task and its task chat are never
 //! touched by either.
 
+use crate::record_lock::RecordLock;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -458,17 +459,24 @@ pub fn set_project(company: &Company, channel: &Channel, project: Option<&str>) 
     {
         return Err(format!("There is no project {id}."));
     }
-    let mut changed = channel.clone();
-    changed.project = project.map(str::to_string);
-    let text = toml::to_string(&changed).map_err(|error| error.to_string())?;
-    crate::write_atomic(&channel.dir.join("channel.toml"), text.as_bytes()).map_err(|error| error.to_string())?;
-    Ok(changed)
+    edit(channel, |fresh| fresh.project = project.map(str::to_string))
 }
 
-/// Writes `channel` back to its `channel.toml`.
-fn save(channel: &Channel) -> Result<(), String> {
-    let text = toml::to_string(channel).map_err(|error| error.to_string())?;
-    crate::write_atomic(&channel.dir.join("channel.toml"), text.as_bytes()).map_err(|error| error.to_string())
+/// Changes a channel's settings: re-reads its `channel.toml`, applies `change` to what it says
+/// now and writes it back, all under the channel's lock ([`RecordLock`]), so a change made
+/// meanwhile by the app or a bot's `loomfox channel` is never written over. `channel` is only
+/// where it is: the copy a caller holds may be older than the file.
+fn edit(channel: &Channel, change: impl FnOnce(&mut Channel)) -> Result<Channel, String> {
+    let file = channel.dir.join("channel.toml");
+    let _lock = RecordLock::take(&file, "This channel")?;
+    let text = crate::read_regular(&file).ok_or_else(|| format!("#{} is gone.", channel.name))?;
+    let mut fresh: Channel = toml::from_str(&text).map_err(|error| format!("#{}: {error}", channel.name))?;
+    fresh.name = channel.name.clone();
+    fresh.dir = channel.dir.clone();
+    change(&mut fresh);
+    let text = toml::to_string(&fresh).map_err(|error| error.to_string())?;
+    crate::write_atomic(&file, text.as_bytes()).map_err(|error| error.to_string())?;
+    Ok(fresh)
 }
 
 /// A name for a channel about task `id` titled `title`: `opn-2-pr-readiness-checklist`, cut at a
@@ -536,28 +544,21 @@ pub fn task_bots(task: &crate::task::Task, children: &[crate::task::Task]) -> Ve
 
 /// Archives `channel`: off the sidebar, read-only, kept on disk. Archiving twice is fine.
 pub fn archive(channel: &Channel) -> Result<Channel, String> {
-    let mut changed = channel.clone();
-    if changed.archived.is_none() {
-        changed.archived = Some(crate::time::rfc3339(std::time::SystemTime::now()));
-    }
-    save(&changed)?;
-    Ok(changed)
+    edit(channel, |fresh| {
+        if fresh.archived.is_none() {
+            fresh.archived = Some(crate::time::rfc3339(std::time::SystemTime::now()));
+        }
+    })
 }
 
 /// Puts an archived channel back in the sidebar.
 pub fn unarchive(channel: &Channel) -> Result<Channel, String> {
-    let mut changed = channel.clone();
-    changed.archived = None;
-    save(&changed)?;
-    Ok(changed)
+    edit(channel, |fresh| fresh.archived = None)
 }
 
 /// Stops offering to archive a done task's channel ("Keep it").
 pub fn keep(channel: &Channel) -> Result<Channel, String> {
-    let mut changed = channel.clone();
-    changed.kept = true;
-    save(&changed)?;
-    Ok(changed)
+    edit(channel, |fresh| fresh.kept = true)
 }
 
 /// Whether to offer archiving `channel`: it belongs to a task that is Done, isn't archived yet,
@@ -616,13 +617,11 @@ pub fn invite(company: &Company, channel: &Channel, worker: &str) -> Result<Chan
     if !company.foxes().iter().any(|fox| fox.id == worker && !fox.pending) {
         return Err(format!("There is no bot {worker} to invite."));
     }
-    let mut changed = channel.clone();
-    if !changed.members.iter().any(|member| member == worker) {
-        changed.members.push(worker.to_string());
-    }
-    let text = toml::to_string(&changed).map_err(|error| error.to_string())?;
-    crate::write_atomic(&channel.dir.join("channel.toml"), text.as_bytes()).map_err(|error| error.to_string())?;
-    Ok(changed)
+    edit(channel, |fresh| {
+        if !fresh.members.iter().any(|member| member == worker) {
+            fresh.members.push(worker.to_string());
+        }
+    })
 }
 
 /// The task ids (`ALX-11`) `text` names, each once, in order: capital letters, a dash and a
@@ -1770,6 +1769,36 @@ mod tests {
         task_update(&company.path, "shop", Some("ALX-12"), "Gift card picker", crate::activity::verb::DONE);
         assert_eq!(texts(&naming).len(), 1);
         assert_eq!(texts(&linked).last().map(String::as_str), Some("ALX-12 is done: Gift card picker"));
+    }
+
+    #[test]
+    fn a_change_from_an_older_copy_keeps_what_was_changed_since() {
+        let (_dir, company) = company();
+        std::fs::create_dir_all(company.path.join("projects/shop")).unwrap();
+        std::fs::write(company.path.join("projects/shop/project.toml"), "name = \"Shop\"\nkind = \"folder\"\n").unwrap();
+        // The app's copy, read before a bot's `loomfox channel` changed the file.
+        let old = create(&company.path, &new("launch", &["fern"])).unwrap();
+        set_project(&company, &old, Some("shop")).unwrap();
+        invite(&company, &old, "wren").unwrap();
+        archive(&old).unwrap();
+        let kept = keep(&old).unwrap();
+        let now = get(&company.path, "launch").unwrap();
+        assert_eq!(now.project.as_deref(), Some("shop"), "the project link stays");
+        assert_eq!(now.members, ["fern", "wren"], "the invite stays");
+        assert!(now.is_archived() && now.kept, "archived, and kept");
+        assert_eq!(kept.members, now.members, "what it returns is what the file says");
+        unarchive(&old).unwrap();
+        let back = get(&company.path, "launch").unwrap();
+        assert!(!back.is_archived() && back.kept && back.project.as_deref() == Some("shop"));
+    }
+
+    #[test]
+    fn a_change_to_a_deleted_channel_makes_nothing() {
+        let (_dir, company) = company();
+        let channel = create(&company.path, &new("launch", &["fern"])).unwrap();
+        std::fs::remove_file(channel.dir.join("channel.toml")).unwrap();
+        assert_eq!(archive(&channel).unwrap_err(), "#launch is gone.");
+        assert!(get(&company.path, "launch").is_none());
     }
 
     #[test]

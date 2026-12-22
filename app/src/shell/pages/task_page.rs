@@ -1780,7 +1780,7 @@ impl Shell {
             let back = probed(
                 "tp-back-chat",
                 crate::shell::organisms::ai::trace::pill("tp-back-chat".into(), t!("task.back_chat"), false, true)
-                    .child(icon(CHEVRON_LEFT).size(px(12.0)))
+                    .child(icon(CHEVRON_LEFT).size(px(12.0)).text_color(theme.muted_foreground))
                     .flex_row_reverse()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.tp.tab = TaskTab::Chat;
@@ -2745,9 +2745,9 @@ impl Shell {
             let open = company.home.sessions.iter().find(|open| open.session.file == session.file);
             let handed = handed_in(session, &events) && !running;
             let (glyph, word) = match open {
-                _ if handed => (Glyph::Done, Glyph::Done.word().to_string()),
+                _ if handed => (Glyph::Done, Glyph::Done.label().to_string()),
                 Some(open) => (Glyph::of(&open.state), open.state.face(now).label),
-                None if running => (Glyph::Working, Glyph::Working.word().to_string()),
+                None if running => (Glyph::Working, Glyph::Working.label().to_string()),
                 None => run_outcome(session),
             };
             let who = session.fox.as_deref().unwrap_or(GOD);
@@ -3691,7 +3691,7 @@ impl Shell {
                                 .cursor_pointer()
                                 .text_color(theme.muted_foreground)
                                 .hover(|this| this.text_color(theme.foreground))
-                                .child(icon(COPY).size(px(13.0)))
+                                .child(icon(COPY).size(px(13.0)).text_color(theme.muted_foreground))
                                 .on_click(cx.listener(move |_, _, _, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
                                     crate::shell::atoms::changes::mark("branch-copied");
