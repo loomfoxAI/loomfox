@@ -51,6 +51,31 @@ pub fn escaped_line_and_whether(text: &str) -> (String, bool) {
     (shown, changed)
 }
 
+/// Display columns (a tab counts as eight) at which a run of blanks can push the rest of a
+/// line out of view, even where lines wrap.
+pub const LONG_BLANK_RUN: usize = 80;
+
+/// Whether `text` holds a run of spaces and tabs at least [`LONG_BLANK_RUN`] columns wide.
+pub fn padded(text: &[u8]) -> bool {
+    let mut run = 0usize;
+    for byte in text {
+        run = match byte {
+            b' ' => run + 1,
+            b'\t' => run + 8,
+            _ => 0,
+        };
+        if run >= LONG_BLANK_RUN {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `text` has a character [`escaped`] would show as an escape (a line break too).
+pub fn needs_escape(text: &str) -> bool {
+    text.chars().any(|c| c.is_control() || invisible(c))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -60,6 +85,8 @@ mod tests {
         assert_eq!(escaped("rm -rf ~ #\u{202e}efas ohce\u{200b}"), "rm -rf ~ #\\u{202e}efas ohce\\u{200b}");
         assert_eq!(escaped("a\u{2028}b\tc\nd"), "a\\u{2028}b\\u{9}c\nd");
         assert!(!invisible('a') && invisible('\u{2029}'));
+        assert!(padded(format!("a{}b", "\t".repeat(10)).as_bytes()) && !padded(format!("a{}b", " ".repeat(79)).as_bytes()));
+        assert!(needs_escape("a\u{200b}.md") && needs_escape("a\nb") && !needs_escape("docs/a.md"));
         assert_eq!(escaped_line("\tif x\u{202e} {\u{7}\r"), "\tif x\\u{202e} {\\u{7}\r");
     }
 }

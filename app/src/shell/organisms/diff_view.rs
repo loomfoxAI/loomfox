@@ -176,7 +176,7 @@ impl DiffView {
     /// "Form.tsx · diff": the current file's.
     pub fn title(&self) -> String {
         match self.files.get(self.file) {
-            Some(file) => format!("{} · diff", file_name(&file.path)),
+            Some(file) => format!("{} · diff", loomfox_core::visible::escaped(file_name(&file.path))),
             None => "Changes".into(),
         }
     }
@@ -480,7 +480,7 @@ impl DiffView {
                 .text_size(px(12.0))
                 .text_color(if on { theme.foreground } else { theme.muted_foreground })
                 .cursor_pointer()
-                .child(file_name(&file.path).to_string())
+                .child(loomfox_core::visible::escaped(file_name(&file.path)))
                 .child(plus_minus(file.added, file.removed, 12.0))
                 .on_click(cx.listener(move |this, _, _, cx| this.go_file(ix, cx)))
         }).collect::<Vec<_>>();
@@ -637,7 +637,7 @@ impl DiffView {
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| this.go_file(ix, cx)))
             .child(div().w(px(10.0)).text_color(letter_color(file.letter)).child(file.letter.to_string()))
-            .child(file.path.clone())
+            .child(loomfox_core::visible::escaped(&file.path))
             .child(plus_minus(file.added, file.removed, 12.5))
             .child(div().flex_1())
             .child(div().font_family(crate::tokens::fonts::SANS).text_size(px(12.0)).child(viewed_control))
