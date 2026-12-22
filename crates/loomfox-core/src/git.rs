@@ -872,9 +872,19 @@ fn generation(folder: &Path) -> Option<u64> {
         .open(folder)
         .ok()?;
     let mut generation: libc::c_long = 0;
-    // SAFETY: the folder is open for the call, and the ioctl writes one long into `generation`.
+    // SAFETY: `dir` stays open for the whole call, so its fd is valid; FS_IOC_GETVERSION writes
+    // at most one `long` through the pointer, and `&mut generation` is a valid, aligned,
+    // writable out-pointer to a `c_long` that outlives the call.
     let done = unsafe { libc::ioctl(dir.as_raw_fd(), libc::FS_IOC_GETVERSION as _, &mut generation) };
-    (done == 0).then_some(generation as u64)
+    (done == 0).then(|| told_generation(generation as u64)).flatten()
+}
+
+/// A generation the file system gave, or none for 0: a file system that answers the ioctl but
+/// keeps no generations says 0 for every folder, so a repository made again in the same place
+/// would match its "gen:0". That is refused, as when there is no generation at all.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn told_generation(generation: u64) -> Option<u64> {
+    (generation != 0).then_some(generation)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -2806,6 +2816,12 @@ prunable gitdir file points to non-existent location
     /// Linux file systems change an inode's generation when they give its number out again: the
     /// fallback for a file system that doesn't say when a folder was made.
     #[cfg(target_os = "linux")]
+    #[test]
+    fn a_generation_of_zero_counts_as_none() {
+        assert_eq!(told_generation(0), None, "a file system that keeps none says 0 for all");
+        assert_eq!(told_generation(7), Some(7));
+    }
+
     #[test]
     fn a_folder_number_given_out_again_has_another_generation() {
         let dir = tempfile::tempdir().unwrap();
