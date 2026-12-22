@@ -1008,11 +1008,18 @@ Integration tests run `/bin/sh` and check:
   land-on-main ID [--off]`, refused from a bot's session). Turning it on records the choice and
   the branch work lands on (the repository's default base, `origin/main` landing on `main`) in
   Loomfox's own state, `land-on-main.toml` next to `trusted-repos.toml`, with which repository
-  it is (`git::repo_identity`: its folder and `.git` inode, and its origin URL), and writes
+  it is (`git::repo_identity`: its folder, the `.git` folder's number on disk and, on Linux,
+  when that folder was made, and its origin URL), and writes
   `land_on_main = true` into `project.toml` for people to read. Only both together, for that
   same repository, turn it on (`land::turned_on`): a `project.toml` a bot edited, another
   repository put in the project's place or a new origin lands nothing, and screens show the
-  switch off. Removing the project (or undoing its add) forgets the record. Bots still work on their own task branches. With it on, the task page reads
+  switch off. The time is there because Linux (ext4) gives a deleted folder's number to the
+  next one made, so a repository deleted and made again in the same place would otherwise read
+  as the same one; macOS (APFS) and Windows (NTFS) never do, so their keys are only the folder
+  and the number. Hook trust (`trusted-repos.toml`, `git::trust`) uses the same key. A Linux
+  repository recorded before the time was kept isn't carried over (you are asked again), and
+  one whose file system doesn't say when its `.git` was made can't be trusted or land on main.
+  Removing the project (or undoing its add) forgets the record. Bots still work on their own task branches. With it on, the task page reads
   `land::seen_around` the diff it shows (where it lands, and the branch's head commit, read
   before and after the diff; kept only if both agree), its Approve says
   "Approve & land on {branch}" ("Landing on {branch}…" while it runs, off the UI thread), and

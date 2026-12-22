@@ -109,7 +109,9 @@ pub(crate) fn record(project: &Project, target: Option<&str>) -> Result<(), Stri
     let mut kept: Vec<Record> = read_records().into_iter().filter(|kept| kept.path != here).collect();
     if let Some(target) = target {
         let repo = project.repo().ok_or("Only a project with a git repository can land on main.")?;
-        kept.push(Record::of(project, &repo, target.to_string()).ok_or("Couldn't read the repository's .git folder.")?);
+        kept.push(Record::of(project, &repo, target.to_string()).ok_or_else(|| {
+            git::locate(&repo).map_or_else(|| "Couldn't read the repository's .git folder.".to_string(), |(_, common)| git::untrustable(&common))
+        })?);
     }
     let mut text = String::new();
     for kept in &kept {
