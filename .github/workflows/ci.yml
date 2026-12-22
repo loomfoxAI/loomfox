@@ -52,3 +52,15 @@ jobs:
         env:
           LOOMFOX_ROOT: ${{ runner.temp }}/loomfox
         run: cargo test --workspace --locked
+
+  kani:
+    name: formal verification (Kani, Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: model-checking/kani-github-action@v1
+        with:
+          command: cargo kani
+          args: -p loomfox-core

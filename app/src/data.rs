@@ -2229,7 +2229,8 @@ mod rederive_tests {
         let made = task::create(&project, &NewTask { title: "bright-heron".into(), ..NewTask::default() }).unwrap();
         let made = task::start(&project, &made).unwrap();
         // After the task started: an agent mid-turn, then hung up on as its tab went.
-        let at = |secs: u64| loomfox_core::time::rfc3339(std::time::UNIX_EPOCH + std::time::Duration::from_secs(loomfox_core::time::now_secs() + secs));
+        let now = loomfox_core::time::now_secs();
+        let at = |secs: u64| loomfox_core::time::rfc3339(std::time::UNIX_EPOCH + std::time::Duration::from_secs(now + secs));
         let sessions = project.path.join("sessions");
         std::fs::create_dir_all(&sessions).unwrap();
         let file = sessions.join("2026-12-12-090000-abc123.jsonl");
@@ -2355,7 +2356,8 @@ mod rederive_tests {
         let project = loomfox_core::Project::open(project_dir.clone());
         let made = task::create(&project, &NewTask { title: "Captions".into(), ..NewTask::default() }).unwrap();
         let made = task::set_status(&project, &made, TaskStatus::Review).unwrap();
-        let at = |secs: u64| loomfox_core::time::rfc3339(std::time::UNIX_EPOCH + std::time::Duration::from_secs(loomfox_core::time::now_secs() + secs));
+        let now = loomfox_core::time::now_secs();
+        let at = |secs: u64| loomfox_core::time::rfc3339(std::time::UNIX_EPOCH + std::time::Duration::from_secs(now + secs));
         let sessions = project_dir.join("sessions");
         std::fs::create_dir_all(&sessions).unwrap();
         let open = |name: &str, fox: &str| {
@@ -2404,7 +2406,8 @@ mod rederive_tests {
         let project = loomfox_core::Project::open(project_dir.clone());
         let made = task::create(&project, &NewTask { title: "Captions".into(), ..NewTask::default() }).unwrap();
         let made = task::start(&project, &made).unwrap();
-        let secs = |ago: u64| loomfox_core::time::now_secs() - ago;
+        let now = loomfox_core::time::now_secs();
+        let secs = |ago: u64| now - ago;
         let at = |ago: u64| loomfox_core::time::rfc3339(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs(ago)));
         let sessions = project_dir.join("sessions");
         std::fs::create_dir_all(&sessions).unwrap();
@@ -2435,7 +2438,7 @@ mod rederive_tests {
         let mut working = super::load(Some(root.clone()));
         let want = vec![TaskState::Working { detail: None }; 2];
         assert_eq!(states(&working), want, "the panel's session and Home's run both work");
-        assert!(working[0].home.runs[0].running(loomfox_core::time::now_secs()), "counted in N running");
+        assert!(working[0].home.runs[0].running(now), "counted in N running");
         assert_eq!(working[0].home.sessions[0].session.turn_started, Some(secs(10 * 60)), "Working 10m: from the mail, as its chat counts");
         // Read again every second: it stays Working.
         super::rederive(&mut working);

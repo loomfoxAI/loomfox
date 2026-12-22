@@ -200,12 +200,16 @@ pub fn cant_write_as(worker: &str, agent: &str, able: &[String]) -> String {
     format!("{worker} runs {agent}, which can't answer one-shot calls, so it can't write this. {switch}")
 }
 
+/// Pure syntactic check for [`check_model`]: no leading `-`, only ASCII alphanumerics and `._:/-`.
+pub(crate) fn is_valid_model(model: &str) -> bool {
+    !model.starts_with('-') && model.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | ':' | '/' | '-'))
+}
+
 /// Why a model id is refused: one starting with `-` would read as a flag, and anything beyond
 /// letters, digits and `._:/-` isn't a model id. Empty is the agent's own default. Every agent's
 /// model goes through this before it reaches a command line.
 pub fn check_model(model: &str) -> Result<(), String> {
-    let fits = model.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | ':' | '/' | '-'));
-    if model.starts_with('-') || !fits {
+    if !is_valid_model(model) {
         return Err(format!("\"{model}\" isn't a model name this app will pass on. Pick another in the model menu."));
     }
     Ok(())
@@ -433,6 +437,30 @@ pub fn run_call(program: &Path, call: &OneShotCall, path: &str, timeout: Duratio
     run_in(program, &call.args, &call.stdin, path, &call.cwd(), &call.env, timeout)
 }
 
+#[cfg(test)]
+struct Invocation<'a> {
+    args: &'a [String],
+    stdin: &'a str,
+    cwd: &'a Path,
+    env: &'a [(String, String)],
+}
+
+#[cfg(test)]
+fn run_call_with(
+    program: &Path,
+    call: &OneShotCall,
+    runner: impl FnOnce(Invocation<'_>) -> Result<(bool, String, String), String>,
+) -> Result<String, String> {
+    let agent = program.file_name().map(|name| name.to_string_lossy().to_string()).unwrap_or_default();
+    let (success, text, errors) = runner(Invocation {
+        args: &call.args,
+        stdin: &call.stdin,
+        cwd: &call.cwd(),
+        env: &call.env,
+    })?;
+    interpret_output(&agent, success, text, errors)
+}
+
 /// Makes `dir` the owner's alone (0700). Windows folders are the user's already (no mode bits).
 #[cfg_attr(not(unix), allow(unused_variables))]
 fn private_dir(dir: &Path) -> Result<(), String> {
@@ -517,6 +545,66 @@ pub fn run_with(program: &Path, args: &[String], prompt: &str, path: &str, env: 
     run_in(program, args, prompt, path, cwd.path(), env, timeout)
 }
 
+trait ChildProcess {
+    fn try_wait(&mut self) -> std::io::Result<Option<bool>>;
+    fn kill_and_wait(&mut self);
+}
+
+struct RealChild(std::process::Child);
+
+impl ChildProcess for RealChild {
+    fn try_wait(&mut self) -> std::io::Result<Option<bool>> {
+        self.0.try_wait().map(|status| status.map(|s| s.success()))
+    }
+
+    fn kill_and_wait(&mut self) {
+        crate::platform::kill_group(self.0.id());
+        let _ = self.0.wait();
+    }
+}
+
+trait Clock {
+    fn elapsed(&self) -> Duration;
+    fn pause(&mut self, duration: Duration);
+}
+
+struct RealClock(Instant);
+
+impl Clock for RealClock {
+    fn elapsed(&self) -> Duration {
+        self.0.elapsed()
+    }
+
+    fn pause(&mut self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
+}
+
+fn wait_for_child(child: &mut impl ChildProcess, clock: &mut impl Clock, agent: &str, timeout: Duration) -> Result<bool, String> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(success)) => return Ok(success),
+            Ok(None) if clock.elapsed() > timeout => {
+                child.kill_and_wait();
+                return Err(format!("{agent} took longer than {}s. Try again.", timeout.as_secs()));
+            },
+            Ok(None) => clock.pause(Duration::from_millis(50)),
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+}
+
+fn interpret_output(agent: &str, success: bool, text: String, errors: String) -> Result<String, String> {
+    if !success {
+        if signed_out(&errors) || signed_out(&text) {
+            return Err(signed_out_line(agent));
+        }
+        let why = errors.lines().chain(text.lines()).map(str::trim).find(|line| !line.is_empty()).unwrap_or("no reason given");
+        return Err(format!("{agent} stopped without an answer ({why}). Check it's signed in, then try again."));
+    }
+    Ok(text)
+}
+
 /// [`run`], in `cwd` itself.
 fn run_in(program: &Path, args: &[String], prompt: &str, path: &str, cwd: &Path, env: &[(String, String)], timeout: Duration) -> Result<String, String> {
     let agent = program.file_name().map(|name| name.to_string_lossy().to_string()).unwrap_or_default();
@@ -552,29 +640,10 @@ fn run_in(program: &Path, args: &[String], prompt: &str, path: &str, cwd: &Path,
         }
         text
     });
-    let start = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if start.elapsed() > timeout => {
-                crate::platform::kill_group(child.id());
-                let _ = child.wait();
-                return Err(format!("{agent} took longer than {}s. Try again.", timeout.as_secs()));
-            },
-            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(error) => return Err(error.to_string()),
-        }
-    };
+    let success = wait_for_child(&mut RealChild(child), &mut RealClock(Instant::now()), &agent, timeout)?;
     let text = reader.join().unwrap_or_default();
     let errors = errors.join().unwrap_or_default();
-    if !status.success() {
-        if signed_out(&errors) || signed_out(&text) {
-            return Err(signed_out_line(&agent));
-        }
-        let why = errors.lines().chain(text.lines()).map(str::trim).find(|line| !line.is_empty()).unwrap_or("no reason given");
-        return Err(format!("{agent} stopped without an answer ({why}). Check it's signed in, then try again."));
-    }
-    Ok(text)
+    interpret_output(&agent, success, text, errors)
 }
 
 /// What an agent prints when it has no login to use: Claude Code's "Not logged in · Please run
@@ -623,31 +692,16 @@ pub fn scratch_dir(state: &Path) -> PathBuf {
 mod tests {
     use super::*;
 
-    /// An agent with no login (stubs print what Claude Code and Codex do) is named with the way
-    /// to sign in; another failure keeps its own reason.
-    #[cfg(unix)]
+    /// An agent with no login (outputs match what Claude Code and Codex print) is named with the
+    /// way to sign in; another failure keeps its own reason.
     #[test]
     fn a_signed_out_agent_says_how_to_sign_in() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let stub = |name: &str, script: &str| {
-            let path = dir.path().join(name);
-            std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-            path
-        };
-        let path = format!("{}:/usr/bin:/bin", dir.path().display());
-        let scratch = dir.path().join("scratch");
-        let timeout = Duration::from_secs(10);
-        let codex = stub("codex", "echo 'ERROR: unexpected status 401 Unauthorized: Please run `codex login`' >&2; exit 1");
-        let error = run(&codex, &[], "hi", &path, &scratch, timeout).unwrap_err();
+        let error = interpret_output("codex", false, String::new(), "ERROR: unexpected status 401 Unauthorized: Please run `codex login`\n".into()).unwrap_err();
         assert_eq!(error, "Codex isn't signed in. Run `codex login` in Terminal, then Try again.");
         assert!(is_signed_out(&error));
-        let claude = stub("claude", "echo 'Not logged in · Please run /login'; exit 1");
-        let error = run(&claude, &[], "hi", &path, &scratch, timeout).unwrap_err();
+        let error = interpret_output("claude", false, "Not logged in · Please run /login\n".into(), String::new()).unwrap_err();
         assert_eq!(error, "Claude Code isn't signed in. Run `claude` in Terminal and sign in with /login, then Try again.");
-        let broken = stub("codex", "echo 'model not found' >&2; exit 1");
-        let error = run(&broken, &[], "hi", &path, &scratch, timeout).unwrap_err();
+        let error = interpret_output("codex", false, String::new(), "model not found\n".into()).unwrap_err();
         assert!(error.contains("model not found") && !is_signed_out(&error), "{error}");
     }
 
@@ -796,23 +850,24 @@ mod tests {
         assert_eq!(cant_read(&GROK, text), Some("can't answer here"));
     }
 
-    /// Stub agents (no real ones): each gets the prompt on stdin, its settings in its
-    /// environment, and runs in its empty folder.
-    #[cfg(unix)]
+    /// One-shot calls hand each agent the prompt on stdin, its settings in its environment, and
+    /// run it in an empty folder.
     #[test]
     fn stub_agents_get_the_prompt_on_stdin() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let scratch = dir.path().join("scratch");
         for (caps, name) in [(&crate::agents::CLAUDE, "claude"), (&crate::agents::CODEX, "codex"), (&crate::agents::GEMINI, "gemini")] {
-            let stub = dir.path().join(name);
-            std::fs::write(&stub, "#!/bin/sh\nfor a in \"$@\"; do echo \"[$a]\"; done\necho \"settings=$GEMINI_CLI_SYSTEM_SETTINGS_PATH\"\necho \"in=$(ls -A)\"\ncat\n").unwrap();
-            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
             let call = one_shot_call(caps, "", "", "Be Mira.", "How is it going?", None, &scratch).unwrap();
-            let out = run_call(&stub, &call, "/usr/bin:/bin", Duration::from_secs(10)).unwrap();
-            assert!(out.trim_end().ends_with("How is it going?") && out.contains("in=\n"), "{name}: {out}");
-            assert!(!out.contains("How is it going?]"), "{name}: the prompt isn't an argument");
-            assert_eq!(out.contains("settings=/"), name == "gemini", "{name}: {out}");
+            let out = run_call_with(Path::new(name), &call, |inv| {
+                assert!(inv.stdin.trim_end().ends_with("How is it going?"), "{name}: {}", inv.stdin);
+                assert!(std::fs::read_dir(inv.cwd).unwrap().next().is_none(), "{name}: empty run folder");
+                assert!(!inv.args.iter().any(|arg| arg.contains("How is it going?")), "{name}: the prompt isn't an argument");
+                let settings = inv.env.iter().find(|(k, _)| k == "GEMINI_CLI_SYSTEM_SETTINGS_PATH").map(|(_, v)| v.as_str());
+                assert_eq!(settings.is_some_and(|path| Path::new(path).is_file()), name == "gemini", "{name}: {settings:?}");
+                Ok((true, inv.stdin.to_string(), String::new()))
+            })
+            .unwrap();
+            assert!(out.trim_end().ends_with("How is it going?"), "{name}: {out}");
         }
     }
 
@@ -893,12 +948,16 @@ mod tests {
         }
         assert!(!claude.iter().any(|arg| arg.contains("Bash") || arg.contains("Write") || arg.contains("Edit")));
         // With no files it is the no-tools call, as before.
-        assert_eq!(one_shot_args_reading(&crate::agents::CLAUDE, "", None).unwrap(), one_shot_args(&crate::agents::CLAUDE, "").unwrap());
+        let none = one_shot_args_reading(&crate::agents::CLAUDE, "", None).unwrap();
+        assert_eq!(none, one_shot_args(&crate::agents::CLAUDE, "").unwrap());
+        assert!(none.iter().any(|arg| arg == "--tools="));
+        assert!(!none.iter().any(|arg| arg.contains("Read") || arg.starts_with("--add-dir")));
         // Codex's sandbox is read-only either way.
         let codex = one_shot_args_reading(&crate::agents::CODEX, "", Some(dir)).unwrap();
         assert!(codex.iter().any(|arg| arg == "--sandbox=read-only"));
-        // A relative folder, or one Gemini CLI would split at a comma, is refused.
+        // A relative folder, glob characters, or one Gemini CLI would split at a comma, is refused.
         assert!(one_shot_args_reading(&crate::agents::CLAUDE, "", Some(Path::new("files"))).is_err());
+        assert!(one_shot_args_reading(&crate::agents::CLAUDE, "", Some(Path::new("/co/direct/mira/files/*"))).is_err());
         assert!(one_shot_args_reading(&crate::agents::GEMINI, "", Some(Path::new(if cfg!(windows) { r"C:\co\a,b" } else { "/co/a,b" }))).is_err());
         // On Windows a verbatim, UNC or drive-less path is refused too.
         if cfg!(windows) {
@@ -908,36 +967,25 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_folder_with_glob_characters_is_refused_and_no_folder_means_no_read_tool() {
-        let odd = std::path::Path::new("/co/direct/mira/files/*");
-        assert!(one_shot_args_reading(&crate::agents::CLAUDE, "", Some(odd)).is_err());
-        let none = one_shot_args_reading(&crate::agents::CLAUDE, "", None).unwrap();
-        assert!(none.iter().any(|arg| arg == "--tools="));
-        assert!(!none.iter().any(|arg| arg.contains("Read") || arg.starts_with("--add-dir")));
-    }
-
-    /// A stand-in `claude` that records what it was started with: the DM call's real argv.
-    #[cfg(unix)]
+    /// A DM call with files passes `claude` the exact argv allowing Read on that folder only.
     #[test]
     fn the_run_a_dm_with_files_makes_is_started_with_read_for_their_folder_only() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        let (record, files) = (dir.path().join("argv"), dir.path().join("files"));
+        let files = dir.path().join("files");
         std::fs::create_dir(&files).unwrap();
-        let stub = dir.path().join("claude");
-        std::fs::write(&stub, format!("#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > '{}'\ncat > /dev/null\necho ok\n", record.display())).unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
         let real = crate::platform::real_path(&files).unwrap();
         let call = one_shot_call(&crate::agents::CLAUDE, "", "", "", "hi", Some(&real), &dir.path().join("scratch")).unwrap();
-        let out = run_call(&stub, &call, "/usr/bin:/bin", Duration::from_secs(10)).unwrap();
+        let mut seen: Vec<String> = Vec::new();
+        let out = run_call_with(Path::new("claude"), &call, |inv| {
+            seen = inv.args.to_vec();
+            Ok((true, "ok\n".into(), String::new()))
+        })
+        .unwrap();
         assert_eq!(out.trim(), "ok");
-        let seen = std::fs::read_to_string(&record).unwrap();
-        let lines: Vec<&str> = seen.lines().collect();
-        assert!(lines.contains(&"--tools=Read"));
-        assert!(lines.contains(&format!("--allowedTools=Read({}/**)", crate::platform::claude_rule_root(&real).unwrap()).as_str()));
-        assert!(lines.contains(&format!("--add-dir={}", real.display()).as_str()));
-        assert!(!lines.iter().any(|line| ["Bash", "Write", "Edit", "Grep", "Glob"].iter().any(|tool| line.contains(tool))));
+        assert!(seen.iter().any(|arg| arg == "--tools=Read"));
+        assert!(seen.iter().any(|arg| arg == &format!("--allowedTools=Read({}/**)", crate::platform::claude_rule_root(&real).unwrap())));
+        assert!(seen.iter().any(|arg| arg == &format!("--add-dir={}", real.display())));
+        assert!(!seen.iter().any(|line| ["Bash", "Write", "Edit", "Grep", "Glob"].iter().any(|tool| line.contains(tool))));
     }
 
     #[test]
@@ -949,32 +997,150 @@ mod tests {
         assert!(effort_args(&crate::agents::GEMINI, "high").is_empty());
     }
 
-    /// The bug: the stand-ins had 5 s to answer, so a start slowed by a loaded machine (or a
-    /// fork elsewhere in the suite holding the just-written script open, "Text file busy" on
-    /// Linux) read as an error other than the one asked about. Only the slow one is timed now,
-    /// and each runs through `/bin/sh`, so no just-written file is ever started itself.
-    #[cfg(unix)]
+    struct FakeProcess {
+        polls_before_exit: Option<usize>,
+        success: bool,
+        polls: usize,
+        killed: bool,
+    }
+
+    impl ChildProcess for FakeProcess {
+        fn try_wait(&mut self) -> std::io::Result<Option<bool>> {
+            self.polls += 1;
+            match self.polls_before_exit {
+                Some(n) if self.polls > n => Ok(Some(self.success)),
+                _ => Ok(None),
+            }
+        }
+
+        fn kill_and_wait(&mut self) {
+            self.killed = true;
+        }
+    }
+
+    struct FakeClock {
+        elapsed: Duration,
+    }
+
+    impl Clock for FakeClock {
+        fn elapsed(&self) -> Duration {
+            self.elapsed
+        }
+
+        fn pause(&mut self, duration: Duration) {
+            self.elapsed += duration;
+        }
+    }
+
     #[test]
     fn a_run_returns_its_output_or_a_plain_error() {
-        let dir = tempfile::tempdir().unwrap();
-        let script = |name: &str, body: &str| {
-            let file = dir.path().join(name);
-            std::fs::write(&file, body).unwrap();
-            vec![file.to_string_lossy().into_owned()]
-        };
-        let sh = Path::new("/bin/sh");
-        let ok = script("ok", "cat\n");
-        let bad = script("bad", "echo 'not signed in' >&2\nexit 1\n");
-        let slow = script("slow", "sleep 30\n");
-        let scratch = dir.path().join("scratch");
-        let path = "/usr/bin:/bin";
-        // As long as they take: what is checked is what each says, not how soon.
-        let unhurried = Duration::from_secs(120);
-        assert_eq!(run(sh, &ok, "hello", path, &scratch, unhurried).unwrap(), "hello");
-        let error = run(sh, &bad, "", path, &scratch, unhurried).unwrap_err();
-        assert!(error.contains("signed in"), "{error}");
-        let error = run(sh, &slow, "", path, &scratch, Duration::from_millis(300)).unwrap_err();
-        assert!(error.contains("longer"), "{error}");
-        assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0, "scratch folders are removed");
+        // Deterministic timeout, poll and kill handling via injected process + clock.
+        let mut fast = FakeProcess { polls_before_exit: Some(2), success: true, polls: 0, killed: false };
+        let mut clock = FakeClock { elapsed: Duration::ZERO };
+        assert!(wait_for_child(&mut fast, &mut clock, "ok", Duration::from_secs(5)).unwrap());
+        assert!(!fast.killed && clock.elapsed == Duration::from_millis(100));
+
+        let mut slow = FakeProcess { polls_before_exit: None, success: false, polls: 0, killed: false };
+        let mut clock = FakeClock { elapsed: Duration::ZERO };
+        let error = wait_for_child(&mut slow, &mut clock, "slow", Duration::from_millis(300)).unwrap_err();
+        assert!(error.contains("longer") && slow.killed, "{error}");
+
+        // Real process smoke test run through `/bin/sh` (avoids ETXTBSY on Linux) with Duration::MAX.
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let script = |name: &str, body: &str| {
+                let file = dir.path().join(name);
+                std::fs::write(&file, body).unwrap();
+                vec![file.to_string_lossy().into_owned()]
+            };
+            let sh = Path::new("/bin/sh");
+            let ok = script("ok", "cat\n");
+            let bad = script("bad", "echo 'not signed in' >&2\nexit 1\n");
+            let scratch = dir.path().join("scratch");
+            let path = "/usr/bin:/bin";
+            assert_eq!(run(sh, &ok, "hello", path, &scratch, Duration::MAX).unwrap(), "hello");
+            let error = run(sh, &bad, "", path, &scratch, Duration::MAX).unwrap_err();
+            assert!(error.contains("signed in"), "{error}");
+            let call = one_shot_call(&crate::agents::CLAUDE, "", "", "", "ping", None, &scratch).unwrap();
+            drop(call);
+            assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0, "scratch folders are removed");
+        }
+    }
+
+    mod proptests {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn parse_draft_only_keeps_offered_items_and_bounds_budget(
+                name in "[a-zA-Z0-9 ]{1,50}",
+                agent in "(claude|codex|gemini|unknown|)",
+                skills in prop::collection::vec("(tone|deploy|made-up)", 0..6),
+                connectors in prop::collection::vec("(github|jira)", 0..4),
+                budget in prop::option::of(prop::num::f64::ANY),
+                soul in "[a-zA-Z0-9 .#]{0,40}",
+            ) {
+                let raw = serde_json::json!({
+                    "name": name,
+                    "role": "builder",
+                    "instructions": "Work cleanly.",
+                    "soul": soul,
+                    "agent": agent,
+                    "skills": skills,
+                    "connectors": connectors,
+                    "monthly_usd": budget.filter(|v| v.is_finite()),
+                    "memory": "",
+                });
+                let reply = raw.to_string();
+                let offer = offer();
+                match parse_draft(&reply, &offer) {
+                    Ok(draft) => {
+                        prop_assert!(!draft.name.is_empty() && draft.name.chars().count() <= 40);
+                        prop_assert!(draft.agent.is_empty() || offer.agents.iter().any(|(id, _)| id == &draft.agent));
+                        for s in &draft.skills {
+                            prop_assert!(offer.skills.contains(s));
+                        }
+                        let mut uniq_skills = draft.skills.clone();
+                        uniq_skills.sort();
+                        uniq_skills.dedup();
+                        prop_assert_eq!(uniq_skills.len(), draft.skills.len());
+                        for c in &draft.connectors {
+                            prop_assert!(offer.connectors.iter().any(|(id, _)| id == c));
+                        }
+                        if let Some(usd) = draft.monthly_usd {
+                            prop_assert!(usd <= 100_000);
+                        }
+                        if !draft.soul.is_empty() {
+                            prop_assert!(draft.soul.starts_with("# "));
+                        }
+                    },
+                    Err(_) => prop_assert!(name.trim().is_empty()),
+                }
+            }
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn check_model_rejects_leading_dash_and_disallowed_chars() {
+        let len: usize = kani::any();
+        kani::assume(len <= 6);
+        let raw: [u8; 6] = kani::any();
+        for &b in &raw[..len] {
+            kani::assume(b < 128);
+        }
+        // SAFETY: every byte in raw[..len] is assumed < 128 (valid ASCII UTF-8).
+        let model = unsafe { std::str::from_utf8_unchecked(&raw[..len]) };
+        let ok = is_valid_model(model);
+        let expected = !model.starts_with('-')
+            && model.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'-'));
+        assert_eq!(ok, expected);
     }
 }

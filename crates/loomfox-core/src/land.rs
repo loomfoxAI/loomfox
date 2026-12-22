@@ -320,6 +320,36 @@ impl From<String> for Refused {
     }
 }
 
+/// Pure decision gate for landing an approved task on main: every precondition must hold before
+/// git moves the target branch or pushes to origin.
+#[derive(Clone, Copy, Debug)]
+struct LandGate {
+    project_land_on_main: bool,
+    is_code_project: bool,
+    user_record_matches_repo: bool,
+    merges_on_github: bool,
+    status: TaskStatus,
+    target_matches: bool,
+    reviewed_head_matches_branch: bool,
+    reviewed_head_matches_worktree: bool,
+    worktree_dirty: bool,
+    has_origin: bool,
+    local_main_equals_origin: bool,
+}
+
+fn land_gate_allows(gate: &LandGate) -> bool {
+    gate.project_land_on_main
+        && gate.is_code_project
+        && gate.user_record_matches_repo
+        && !gate.merges_on_github
+        && gate.status == TaskStatus::Review
+        && gate.target_matches
+        && gate.reviewed_head_matches_branch
+        && gate.reviewed_head_matches_worktree
+        && !gate.worktree_dirty
+        && (!gate.has_origin || gate.local_main_equals_origin)
+}
+
 /// Lands `task` on `target` (the project's recorded branch), merging exactly `head` (the
 /// commit you reviewed, `seen`'s head) only as the merge `seen` recorded: checks first, then the merge, the push and the tidy-up (folder and
 /// branch removed, Done with the merge commit). See the module notes for each refusal.
@@ -403,6 +433,22 @@ pub fn land(project: &Project, task: &Task, target: &str, seen: &Seen) -> Result
             )
         }));
     }
+    let gate = LandGate {
+        project_land_on_main: project.land_on_main,
+        is_code_project: project.kind == ProjectKind::Code,
+        user_record_matches_repo: turned_on(project).as_deref() == Some(target),
+        merges_on_github: task.merges_on_github,
+        status: task.status,
+        target_matches: task::merge_target(&base) == target,
+        reviewed_head_matches_branch: now.as_deref() == Some(head),
+        reviewed_head_matches_worktree: git::commit_of(&task.dir, "HEAD").as_deref() == Some(head),
+        worktree_dirty: !dirty.is_empty(),
+        has_origin: theirs.is_some(),
+        local_main_equals_origin: theirs.as_deref().is_none_or(|remote| before == remote),
+    };
+    if !land_gate_allows(&gate) {
+        return Err(Refused::plain("The landing preconditions no longer hold. Look again, then approve."));
+    }
     let commit = match retry {
         Some(merge) => merge,
         // Main only moves from the commit checked above to the merge, else nothing moves.
@@ -474,3 +520,52 @@ fn hold(project: &Project, task: &Task, why: &Refused) -> String {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn land_gate_requires_user_record_reviewed_head_and_matching_origin_main() {
+        let status_ix: usize = kani::any();
+        kani::assume(status_ix < TaskStatus::ALL.len());
+        let gate = LandGate {
+            project_land_on_main: kani::any(),
+            is_code_project: kani::any(),
+            user_record_matches_repo: kani::any(),
+            merges_on_github: kani::any(),
+            status: TaskStatus::ALL[status_ix],
+            target_matches: kani::any(),
+            reviewed_head_matches_branch: kani::any(),
+            reviewed_head_matches_worktree: kani::any(),
+            worktree_dirty: kani::any(),
+            has_origin: kani::any(),
+            local_main_equals_origin: kani::any(),
+        };
+        let allowed = land_gate_allows(&gate);
+        if allowed {
+            assert!(gate.project_land_on_main);
+            assert!(gate.is_code_project);
+            assert!(gate.user_record_matches_repo);
+            assert!(!gate.merges_on_github);
+            assert_eq!(gate.status, TaskStatus::Review);
+            assert!(gate.target_matches);
+            assert!(gate.reviewed_head_matches_branch);
+            assert!(gate.reviewed_head_matches_worktree);
+            assert!(!gate.worktree_dirty);
+            assert!(!gate.has_origin || gate.local_main_equals_origin);
+        } else {
+            let all_ok = gate.project_land_on_main
+                && gate.is_code_project
+                && gate.user_record_matches_repo
+                && !gate.merges_on_github
+                && gate.status == TaskStatus::Review
+                && gate.target_matches
+                && gate.reviewed_head_matches_branch
+                && gate.reviewed_head_matches_worktree
+                && !gate.worktree_dirty
+                && (!gate.has_origin || gate.local_main_equals_origin);
+            assert!(!all_ok);
+        }
+    }
+}

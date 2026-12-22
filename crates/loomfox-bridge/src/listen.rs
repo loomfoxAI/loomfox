@@ -257,6 +257,7 @@ impl Drop for Listener {
         // Set first, so a pairing in progress refuses at its write instead of finishing; then
         // again under the pairing lock, which waits that pairing out.
         self.shared.stop.store(true, Ordering::SeqCst);
+        self.shared.pause("stopping");
         {
             let _pairing = self.shared.pairing.lock().unwrap_or_else(|poison| poison.into_inner());
             let mut offer = self.shared.offer.lock().unwrap_or_else(|poison| poison.into_inner());

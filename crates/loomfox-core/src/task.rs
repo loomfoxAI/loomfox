@@ -2267,3 +2267,43 @@ pub(crate) mod tests {
         assert!(start(&notes, &orphan).is_err());
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn merge_target_strips_only_leading_origin_prefix() {
+        let len: usize = kani::any();
+        kani::assume(len <= 10);
+        let raw: [u8; 10] = kani::any();
+        for &b in &raw[..len] {
+            kani::assume(b < 128);
+        }
+        // SAFETY: every byte in raw[..len] is assumed < 128 (valid ASCII UTF-8).
+        let base = unsafe { std::str::from_utf8_unchecked(&raw[..len]) };
+        let target = merge_target(base);
+        if base.starts_with("origin/") {
+            assert_eq!(target, &base[7..]);
+        } else {
+            assert_eq!(target, base);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(11)]
+    fn task_status_parse_round_trips_and_is_injective() {
+        let i: usize = kani::any();
+        let j: usize = kani::any();
+        kani::assume(i < TaskStatus::ALL.len() && j < TaskStatus::ALL.len());
+        let a = TaskStatus::ALL[i];
+        let b = TaskStatus::ALL[j];
+        assert!(!a.as_str().is_empty());
+        assert!(!a.label().is_empty());
+        assert_eq!(TaskStatus::parse(a.as_str()), Ok(a));
+        if i != j {
+            assert_ne!(a.as_str(), b.as_str());
+        }
+    }
+}

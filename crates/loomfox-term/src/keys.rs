@@ -136,58 +136,41 @@ mod tests {
     }
 
     #[test]
-    fn editing_keys() {
-        assert_eq!(bytes(KeyInput { key: "enter", ..Default::default() }), Some(b"\r".to_vec()));
-        assert_eq!(bytes(KeyInput { key: "backspace", ..Default::default() }), Some(vec![0x7f]));
-        assert_eq!(bytes(KeyInput { key: "tab", ..Default::default() }), Some(b"\t".to_vec()));
-        assert_eq!(bytes(KeyInput { key: "tab", shift: true, ..Default::default() }), Some(b"\x1b[Z".to_vec()));
-        assert_eq!(bytes(KeyInput { key: "escape", ..Default::default() }), Some(vec![0x1b]));
-        assert_eq!(bytes(KeyInput { key: "delete", ..Default::default() }), Some(b"\x1b[3~".to_vec()));
-        assert_eq!(bytes(KeyInput { key: "space", key_char: Some(" "), ..Default::default() }), Some(b" ".to_vec()));
-    }
-
-    #[test]
-    fn arrows_follow_app_cursor_mode() {
-        let up = KeyInput { key: "up", ..Default::default() };
-        assert_eq!(key_to_bytes(&up, false), Some(b"\x1b[A".to_vec()));
-        assert_eq!(key_to_bytes(&up, true), Some(b"\x1bOA".to_vec()));
-        let left = KeyInput { key: "left", ..Default::default() };
-        assert_eq!(key_to_bytes(&left, false), Some(b"\x1b[D".to_vec()));
-        let ctrl_right = KeyInput { key: "right", ctrl: true, ..Default::default() };
-        assert_eq!(key_to_bytes(&ctrl_right, true), Some(b"\x1b[1;5C".to_vec()));
-    }
-
-    #[test]
-    fn navigation_keys() {
-        let home = KeyInput { key: "home", ..Default::default() };
-        assert_eq!(key_to_bytes(&home, false), Some(b"\x1b[H".to_vec()));
-        assert_eq!(key_to_bytes(&home, true), Some(b"\x1bOH".to_vec()));
-        assert_eq!(bytes(KeyInput { key: "end", ..Default::default() }), Some(b"\x1b[F".to_vec()));
-        assert_eq!(bytes(KeyInput { key: "pageup", ..Default::default() }), Some(b"\x1b[5~".to_vec()));
-        assert_eq!(bytes(KeyInput { key: "pagedown", ..Default::default() }), Some(b"\x1b[6~".to_vec()));
-    }
-
-    #[test]
-    fn ctrl_letters_are_control_bytes() {
-        assert_eq!(bytes(KeyInput { key: "c", ctrl: true, ..Default::default() }), Some(vec![0x03]));
-        assert_eq!(bytes(KeyInput { key: "a", ctrl: true, ..Default::default() }), Some(vec![0x01]));
-        assert_eq!(bytes(KeyInput { key: "[", ctrl: true, ..Default::default() }), Some(vec![0x1b]));
-        assert_eq!(bytes(KeyInput { key: "space", ctrl: true, ..Default::default() }), Some(vec![0]));
-    }
-
-    #[test]
-    fn alt_prefixes_escape() {
-        let alt_b = KeyInput { key: "b", key_char: Some("∫"), alt: true, ..Default::default() };
-        assert_eq!(bytes(alt_b), Some(b"\x1bb".to_vec()));
-        let alt_backspace = KeyInput { key: "backspace", alt: true, ..Default::default() };
-        assert_eq!(bytes(alt_backspace), Some(b"\x1b\x7f".to_vec()));
-        let ctrl_alt_x = KeyInput { key: "x", ctrl: true, alt: true, ..Default::default() };
-        assert_eq!(bytes(ctrl_alt_x), Some(vec![0x1b, 0x18]));
-    }
-
-    #[test]
-    fn platform_shortcuts_stay_with_the_app() {
-        let cmd_t = KeyInput { key: "t", key_char: Some("t"), platform: true, ..Default::default() };
-        assert_eq!(bytes(cmd_t), None);
+    fn key_to_bytes_maps_editing_navigation_modifiers_and_shortcuts() {
+        let cases: &[(KeyInput<'_>, bool, Option<&[u8]>)] = &[
+            // Editing keys
+            (KeyInput { key: "enter", ..Default::default() }, false, Some(b"\r")),
+            (KeyInput { key: "backspace", ..Default::default() }, false, Some(&[0x7f])),
+            (KeyInput { key: "tab", ..Default::default() }, false, Some(b"\t")),
+            (KeyInput { key: "tab", shift: true, ..Default::default() }, false, Some(b"\x1b[Z")),
+            (KeyInput { key: "escape", ..Default::default() }, false, Some(&[0x1b])),
+            (KeyInput { key: "delete", ..Default::default() }, false, Some(b"\x1b[3~")),
+            (KeyInput { key: "space", key_char: Some(" "), ..Default::default() }, false, Some(b" ")),
+            // Arrows and app cursor mode
+            (KeyInput { key: "up", ..Default::default() }, false, Some(b"\x1b[A")),
+            (KeyInput { key: "up", ..Default::default() }, true, Some(b"\x1bOA")),
+            (KeyInput { key: "left", ..Default::default() }, false, Some(b"\x1b[D")),
+            (KeyInput { key: "right", ctrl: true, ..Default::default() }, true, Some(b"\x1b[1;5C")),
+            // Navigation keys
+            (KeyInput { key: "home", ..Default::default() }, false, Some(b"\x1b[H")),
+            (KeyInput { key: "home", ..Default::default() }, true, Some(b"\x1bOH")),
+            (KeyInput { key: "end", ..Default::default() }, false, Some(b"\x1b[F")),
+            (KeyInput { key: "pageup", ..Default::default() }, false, Some(b"\x1b[5~")),
+            (KeyInput { key: "pagedown", ..Default::default() }, false, Some(b"\x1b[6~")),
+            // Control letters
+            (KeyInput { key: "c", ctrl: true, ..Default::default() }, false, Some(&[0x03])),
+            (KeyInput { key: "a", ctrl: true, ..Default::default() }, false, Some(&[0x01])),
+            (KeyInput { key: "[", ctrl: true, ..Default::default() }, false, Some(&[0x1b])),
+            (KeyInput { key: "space", ctrl: true, ..Default::default() }, false, Some(&[0])),
+            // Alt prefixes escape
+            (KeyInput { key: "b", key_char: Some("∫"), alt: true, ..Default::default() }, false, Some(b"\x1bb")),
+            (KeyInput { key: "backspace", alt: true, ..Default::default() }, false, Some(b"\x1b\x7f")),
+            (KeyInput { key: "x", ctrl: true, alt: true, ..Default::default() }, false, Some(&[0x1b, 0x18])),
+            // Platform shortcuts stay with the app
+            (KeyInput { key: "t", key_char: Some("t"), platform: true, ..Default::default() }, false, None),
+        ];
+        for (input, app_cursor, want) in cases {
+            assert_eq!(key_to_bytes(input, *app_cursor), want.map(|s| s.to_vec()), "{input:?} app_cursor={app_cursor}");
+        }
     }
 }

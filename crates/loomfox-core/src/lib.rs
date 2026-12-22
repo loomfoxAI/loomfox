@@ -679,14 +679,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn open_rejects_missing_root() {
+    fn open_rejects_missing_root_and_empty_root_has_no_globes() {
         let dir = tempfile::tempdir().unwrap();
         assert!(Loomfox::open(dir.path().join("nope")).is_err());
-    }
-
-    #[test]
-    fn empty_root_has_no_globes() {
-        let dir = tempfile::tempdir().unwrap();
         assert!(Loomfox::open(dir.path()).unwrap().globes().is_empty());
     }
 

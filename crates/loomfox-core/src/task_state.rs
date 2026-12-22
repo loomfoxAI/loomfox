@@ -1205,3 +1205,32 @@ mod tests {
         assert_ne!(of_session(&facts(&closed, Liveness::Gone), 0, session.last), TaskState::Idle, "closed: it doesn't come back");
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn liveness_at_upgrades_only_young_gone_without_overflow() {
+        let kind: u8 = kani::any();
+        kani::assume(kind < 4);
+        let liveness = match kind {
+            0 => Liveness::Alive,
+            1 => Liveness::Gone,
+            2 => Liveness::Unknown,
+            _ => Liveness::Unreachable,
+        };
+        let started: u64 = kani::any();
+        let now: u64 = kani::any();
+        let mut session = Session::default();
+        session.started = started;
+        let facts = SessionFacts { session: &session, liveness, open_jobs: Vec::new(), turn_runs: None };
+        let got = facts.liveness_at(now);
+        let young = now < started.saturating_add(crate::run_end::SPAWN_GRACE);
+        if liveness == Liveness::Gone && young {
+            assert_eq!(got, Liveness::Unknown);
+        } else {
+            assert_eq!(got, liveness);
+        }
+    }
+}

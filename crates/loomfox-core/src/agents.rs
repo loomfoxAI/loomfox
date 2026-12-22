@@ -527,16 +527,12 @@ mod tests {
     }
 
     #[test]
-    fn missing_file_is_the_default() {
-        let dir = tempfile::tempdir().unwrap();
-        assert_eq!(AgentsFile::load(&AgentsFile::path(dir.path())).unwrap(), AgentsFile::default());
-        assert!(AgentsFile::default().enabled("claude"));
-    }
-
-    #[test]
-    fn round_trips_and_tolerates_partial_entries() {
+    fn agents_file_loads_defaults_round_trips_and_rejects_broken() {
         let dir = tempfile::tempdir().unwrap();
         let path = AgentsFile::path(dir.path());
+        assert_eq!(AgentsFile::load(&path).unwrap(), AgentsFile::default());
+        assert!(AgentsFile::default().enabled("claude"));
+
         let mut file = AgentsFile::default();
         file.set_enabled("gemini", false);
         file.upsert(AgentEntry {
@@ -563,12 +559,8 @@ mod tests {
         loaded.set_enabled("gemini", true);
         loaded.remove("my-agent");
         assert_eq!(loaded.agents.len(), 1);
-    }
 
-    #[test]
-    fn broken_file_is_an_error() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = AgentsFile::path(dir.path());
+        // Broken TOML is an error.
         std::fs::write(&path, "[[agent]\n").unwrap();
         assert!(AgentsFile::load(&path).is_err());
     }

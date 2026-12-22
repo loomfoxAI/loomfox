@@ -1048,13 +1048,22 @@ pub fn origin_url(repo: &Path) -> Option<String> {
     git(repo, &["remote", "get-url", "origin"]).ok().map(|url| url.trim().to_string()).filter(|url| !url.is_empty())
 }
 
+/// Pure syntactic pre-check for [`check_plain_branch`]: non-empty, no leading `-`, no `:` or `+`,
+/// no `..`, and no whitespace.
+pub(crate) fn is_plain_branch_syntax(name: &str) -> bool {
+    !name.trim().is_empty()
+        && !name.starts_with('-')
+        && !name.bytes().any(|b| b == b':' || b == b'+')
+        && !name.as_bytes().windows(2).any(|w| w == b"..")
+        && !name.chars().any(char::is_whitespace)
+}
+
 /// Checks that `name` is a plain branch name, safe to put in a refspec on a command line: what
 /// `git check-ref-format --branch` takes, and none of a leading `-` (an option), `:` or `+`
 /// (another ref, or a forced update), whitespace or `..`. A task file (which an agent can write)
 /// names its branch and base, so neither is trusted as given.
 pub fn check_plain_branch(repo: &Path, name: &str) -> Result<(), String> {
-    let odd = name.starts_with('-') || name.contains([':', '+']) || name.contains("..") || name.chars().any(char::is_whitespace);
-    if odd {
+    if !is_plain_branch_syntax(name) {
         return Err(format!("\"{name}\" isn't a plain branch name, so Loomfox won't pass it to git."));
     }
     check_branch_name(repo, name)
@@ -3942,5 +3951,51 @@ prunable gitdir file points to non-existent location
             ["GIT_TERMINAL_PROMPT", "GIT_OPTIONAL_LOCKS"].iter().all(|key| envs.contains(&key.to_string()))
         );
         assert_eq!(envs.contains(&"GIT_CONFIG_NOSYSTEM".to_string()), cfg!(unix));
+    }
+
+    mod proptests {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn scoped_keys_and_parse_driver_overrides_never_panic_on_arbitrary_input(
+                listing in "[^\u{0000}]{0,40}(\u{0000}[^\u{0000}]{0,40}){0,8}",
+            ) {
+                let _ = scoped_keys(&listing);
+                if let Ok(overrides) = parse_driver_overrides(&listing) {
+                    prop_assert!(overrides.len() % 2 == 0);
+                    for pair in overrides.as_chunks::<2>().0 {
+                        prop_assert_eq!(&pair[0], "-c");
+                        prop_assert!(pair[1].contains('='), "override must assign a value: {}", pair[1]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn plain_branch_syntax_rejects_flags_refspecs_traversal_and_whitespace() {
+        let len: usize = kani::any();
+        kani::assume(len <= 6);
+        let raw: [u8; 6] = kani::any();
+        for &b in &raw[..len] {
+            kani::assume(b < 128);
+        }
+        // SAFETY: every byte in raw[..len] is assumed < 128 (valid ASCII UTF-8).
+        let name = unsafe { std::str::from_utf8_unchecked(&raw[..len]) };
+        if is_plain_branch_syntax(name) {
+            assert!(!name.is_empty());
+            assert!(!name.starts_with('-'));
+            assert!(!name.bytes().any(|b| b == b':' || b == b'+'));
+            assert!(!name.as_bytes().windows(2).any(|w| w == b".."));
+            assert!(!name.bytes().any(|b| b.is_ascii_whitespace()));
+        }
     }
 }

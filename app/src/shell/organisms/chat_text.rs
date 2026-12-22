@@ -425,37 +425,37 @@ mod tests {
     }
 
     #[test]
-    fn only_the_companys_task_ids_are_links() {
+    fn inline_links_recognize_task_ids_urls_and_mentions() {
         let (known, bot, is_task) = fixture();
         let names = names_for(&known, &bot, &is_task);
-        let got = inline(&paragraph("OPN-1 is done; OPN-1 again; ZZZ-9 is not ours"), &names);
-        let links: Vec<(&str, Target)> = got.links().into_iter().map(|(range, target)| (&got.text[range], target)).collect();
-        assert_eq!(links, [("OPN-1", Target::Task("OPN-1".into())), ("OPN-1", Target::Task("OPN-1".into()))]);
-    }
-
-    #[test]
-    fn markdown_and_bare_links_open_in_the_browser() {
-        let (known, bot, is_task) = fixture();
-        let names = names_for(&known, &bot, &is_task);
-        let got = inline(&paragraph("See [the PR](https://github.com/loomfoxAI/loomfox/pull/120) or https://example.com/a_(b). Not `https://x.dev` or [this](file:///etc/passwd)."), &names);
-        let links: Vec<(&str, Target)> = got.links().into_iter().map(|(range, target)| (&got.text[range], target)).collect();
-        assert_eq!(
-            links,
-            [
-                ("the PR", Target::Url("https://github.com/loomfoxAI/loomfox/pull/120".into())),
-                ("https://example.com/a_(b)", Target::Url("https://example.com/a_(b)".into())),
-            ]
-        );
-        assert!(got.marks.iter().any(|(range, mark)| *mark == Mark::Refused && &got.text[range.clone()] == "this"));
-    }
-
-    #[test]
-    fn a_task_id_or_mention_inside_an_address_is_part_of_the_address() {
-        let (known, bot, is_task) = fixture();
-        let names = names_for(&known, &bot, &is_task);
-        let got = inline(&paragraph("https://x.dev/@fern/OPN-1 then @kit"), &names);
-        let links: Vec<Target> = got.links().into_iter().map(|(_, target)| target).collect();
-        assert_eq!(links, [Target::Url("https://x.dev/@fern/OPN-1".into()), Target::Bot("kit".into())]);
+        let cases: [(&str, Vec<(&str, Target)>); 3] = [
+            (
+                "OPN-1 is done; OPN-1 again; ZZZ-9 is not ours",
+                vec![("OPN-1", Target::Task("OPN-1".into())), ("OPN-1", Target::Task("OPN-1".into()))],
+            ),
+            (
+                "See [the PR](https://github.com/loomfoxAI/loomfox/pull/120) or https://example.com/a_(b). Not `https://x.dev` or [this](file:///etc/passwd).",
+                vec![
+                    ("the PR", Target::Url("https://github.com/loomfoxAI/loomfox/pull/120".into())),
+                    ("https://example.com/a_(b)", Target::Url("https://example.com/a_(b)".into())),
+                ],
+            ),
+            (
+                "https://x.dev/@fern/OPN-1 then @kit",
+                vec![
+                    ("https://x.dev/@fern/OPN-1", Target::Url("https://x.dev/@fern/OPN-1".into())),
+                    ("@kit", Target::Bot("kit".into())),
+                ],
+            ),
+        ];
+        for (input, want) in cases {
+            let got = inline(&paragraph(input), &names);
+            let links: Vec<(&str, Target)> = got.links().into_iter().map(|(range, target)| (&got.text[range], target)).collect();
+            assert_eq!(links, want, "{input}");
+            if input.contains("file:///etc/passwd") {
+                assert!(got.marks.iter().any(|(range, mark)| *mark == Mark::Refused && &got.text[range.clone()] == "this"));
+            }
+        }
     }
 
     #[test]

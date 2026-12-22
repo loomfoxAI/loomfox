@@ -1242,14 +1242,20 @@ pub enum OnLimit {
 }
 
 impl OnLimit {
+    /// Pure flag/word parser behind [`Self::read`]: `false` keeps going, `"ask"` asks,
+    /// everything else pauses (the safe side).
+    pub(crate) fn read_flag(flag: Option<bool>, word: Option<&str>) -> Self {
+        match (flag, word) {
+            (Some(false), _) => Self::KeepGoing,
+            (_, Some("ask")) => Self::Ask,
+            _ => Self::Pause,
+        }
+    }
+
     /// `[budget] hard_stop`'s value: a bool for the old two, else a word. Anything else reads
     /// as a pause, the safe side.
     pub fn read(value: Option<&toml::Value>) -> Self {
-        match value {
-            Some(toml::Value::Boolean(false)) => Self::KeepGoing,
-            Some(toml::Value::String(word)) if word == "ask" => Self::Ask,
-            _ => Self::Pause,
-        }
+        Self::read_flag(value.and_then(|v| v.as_bool()), value.and_then(|v| v.as_str()))
     }
 
     /// What `read` reads back as this.
@@ -2097,5 +2103,72 @@ mod tests {
         assert_eq!(to_csv(&rows), "kind,name,usd\ntask,\"Banner, \"\"wide\"\"\",2.50\n");
         let rows = vec![vec!["=HYPERLINK(\"x\")".to_string(), "@SUM(A1)".into(), "-1".into(), "ok".into()]];
         assert_eq!(to_csv(&rows), "\"'=HYPERLINK(\"\"x\"\")\",'@SUM(A1),'-1,ok\n");
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    fn any_on_limit() -> OnLimit {
+        let k: u8 = kani::any();
+        kani::assume(k < 3);
+        match k {
+            0 => OnLimit::Pause,
+            1 => OnLimit::Ask,
+            _ => OnLimit::KeepGoing,
+        }
+    }
+
+    #[kani::proof]
+    fn stops_is_overflow_free_monotone_and_respects_keep_going() {
+        let on_limit = any_on_limit();
+        let limit: u64 = kani::any();
+        let extra: u64 = kani::any();
+        let used: u64 = kani::any();
+
+        let stopped = stops(on_limit, limit, extra, used);
+        if on_limit == OnLimit::KeepGoing {
+            assert!(!stopped);
+        } else {
+            if used < limit {
+                assert!(!stopped);
+            }
+            if used == u64::MAX {
+                assert!(stopped);
+            }
+            let used2: u64 = kani::any();
+            kani::assume(used2 >= used);
+            if stopped {
+                assert!(stops(on_limit, limit, extra, used2));
+            }
+            let extra2: u64 = kani::any();
+            kani::assume(extra2 >= extra);
+            if !stopped {
+                assert!(!stops(on_limit, limit, extra2, used));
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn on_limit_defaults_to_pause_and_round_trips() {
+        let flag: Option<bool> = kani::any();
+        let word_kind: u8 = kani::any();
+        kani::assume(word_kind < 4);
+        let word = match word_kind {
+            0 => None,
+            1 => Some("ask"),
+            2 => Some("pause"),
+            _ => Some("other"),
+        };
+        let mode = OnLimit::read_flag(flag, word);
+        if flag == Some(false) {
+            assert_eq!(mode, OnLimit::KeepGoing);
+        } else if word == Some("ask") {
+            assert_eq!(mode, OnLimit::Ask);
+        } else {
+            assert_eq!(mode, OnLimit::Pause);
+        }
     }
 }

@@ -216,7 +216,7 @@ pub const GLOB_CHARS: [char; 8] = ['*', '?', '[', ']', '{', '}', '(', ')'];
 
 /// Whether `path` has a character that would widen a permission rule built from it.
 pub fn has_glob_chars(path: &Path) -> bool {
-    path.to_string_lossy().contains(GLOB_CHARS)
+    path.as_os_str().as_encoded_bytes().iter().any(|&b| matches!(b, b'*' | b'?' | b'[' | b']' | b'{' | b'}' | b'(' | b')'))
 }
 
 /// `path` as text when it is a plain absolute path: on Unix one that starts with `/`; on
@@ -236,6 +236,22 @@ pub fn claude_rule_root(path: &Path) -> Option<String> {
     if cfg!(windows) { windows_rule_root(text) } else { Some(format!("/{text}")) }
 }
 
+fn has_dot_segment(bytes: &[u8]) -> bool {
+    let mut start = 0;
+    let mut i = 0;
+    while i <= bytes.len() {
+        if i == bytes.len() || bytes[i] == b'\\' {
+            let part = &bytes[start..i];
+            if part == b"." || part == b".." {
+                return true;
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Whether `text` is `X:\` followed by plain parts separated by `\`.
 fn windows_drive_path(text: &str) -> bool {
     let bytes = text.as_bytes();
@@ -243,8 +259,8 @@ fn windows_drive_path(text: &str) -> bool {
         && bytes[0].is_ascii_alphabetic()
         && bytes[1] == b':'
         && bytes[2] == b'\\'
-        && !text.contains('/')
-        && text[3..].split('\\').all(|part| part != "." && part != "..")
+        && !bytes.contains(&b'/')
+        && !has_dot_segment(&bytes[3..])
 }
 
 /// [`claude_rule_root`] for a Windows drive path: `C:\co\x` as `//c/co/x`.
@@ -587,5 +603,47 @@ mod tests {
         };
         let status = spawn_detached(&mut command).unwrap().wait().unwrap();
         assert!(status.success());
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn windows_drive_path_rejects_traversal_and_forward_slashes() {
+        let len: usize = kani::any();
+        kani::assume(len <= 7);
+        let raw: [u8; 7] = kani::any();
+        for &b in &raw[..len] {
+            kani::assume(b < 128);
+        }
+        // SAFETY: every byte in raw[..len] is assumed < 128 (valid ASCII UTF-8).
+        let text = unsafe { std::str::from_utf8_unchecked(&raw[..len]) };
+        let valid = windows_drive_path(text);
+        if valid {
+            assert!(text.len() >= 3);
+            assert!(text.as_bytes()[0].is_ascii_alphabetic());
+            assert_eq!(text.as_bytes()[1], b':');
+            assert_eq!(text.as_bytes()[2], b'\\');
+            assert!(!text.as_bytes().contains(&b'/'));
+            assert!(!has_dot_segment(&text.as_bytes()[3..]));
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn has_glob_chars_matches_glob_table() {
+        let len: usize = kani::any();
+        kani::assume(len <= 6);
+        let raw: [u8; 6] = kani::any();
+        for &b in &raw[..len] {
+            kani::assume(b < 128);
+        }
+        // SAFETY: every byte in raw[..len] is assumed < 128 (valid ASCII UTF-8).
+        let text = unsafe { std::str::from_utf8_unchecked(&raw[..len]) };
+        let expected = text.bytes().any(|b| matches!(b, b'*' | b'?' | b'[' | b']' | b'{' | b'}' | b'(' | b')'));
+        assert_eq!(has_glob_chars(Path::new(text)), expected);
     }
 }
