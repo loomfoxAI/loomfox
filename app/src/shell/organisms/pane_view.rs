@@ -693,11 +693,13 @@ impl Shell {
                 None => this.child(status_icon(status, format!("tab-{id}-{ix}"), cx)),
             })
             .child(tab_mark(&mark, theme))
+            // Room for the mail count drawn over the title's end, so the name isn't hidden.
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
+                    .when(waiting > 0, |this| this.pr(px(if waiting > 9 { 38.0 } else { 32.0 })))
                     .child(title),
             )
             .child(

@@ -1120,6 +1120,176 @@ pub fn head_branch(repo: &Path) -> Result<Option<String>, String> {
     }
 }
 
+/// HEAD's full commit id at `dir`.
+pub fn head(dir: &Path) -> Option<String> {
+    commit_of(dir, "HEAD")
+}
+
+/// The tree `rev` (a commit) holds.
+pub fn tree_of(dir: &Path, rev: &str) -> Result<String, String> {
+    Ok(git(dir, &["rev-parse", "--verify", &format!("{rev}^{{tree}}")])?.trim().to_string())
+}
+
+/// How long one git call of [`work_tree_id`] may run before it is killed.
+const WORK_TREE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// `path` opened to read, refusing a symlink in its place (it may have been swapped in since
+/// it was looked at).
+fn open_no_follow(path: &Path) -> Result<std::fs::File, String> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let meta = file.metadata().map_err(|error| format!("{}: {error}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} isn't a file.", path.display()));
+    }
+    Ok(file)
+}
+
+/// The id of the tree `dir`'s working tree would commit as now: its tracked files as they are
+/// on disk and its untracked ones that aren't ignored (contents, modes and symlink targets
+/// alike), each submodule and nested repository at its HEAD. Built in a throwaway copy of its
+/// index, so the real index is untouched. No `git add`: git only lists paths (hardened
+/// `status`, `ls-files`); their bytes are hashed with filters off, and the copy is updated
+/// with `update-index --index-info`, so no filter, driver, hook or submodule of the repository
+/// runs. Any path that can't be read is an error, never skipped.
+pub fn work_tree_id(dir: &Path) -> Result<String, String> {
+    let index = git(dir, &["rev-parse", "--path-format=absolute", "--git-path", "index"])?.trim().to_string();
+    let scratch = tempfile::Builder::new().prefix("loomfox-index").tempdir().map_err(|error| format!("no scratch folder: {error}"))?;
+    let copy = scratch.path().join("index");
+    // A copy keeps git's record of each file's size and time, so status reads only changed
+    // files again (and any whose record it can't trust).
+    if Path::new(&index).is_file() {
+        std::fs::copy(&index, &copy).map_err(|error| format!("{index}: {error}"))?;
+    }
+    // Every call reads its input from a file and writes to files, so no pipe can fill up and
+    // stall it, and one that runs too long is killed.
+    let call = |args: &[&str], input: Option<std::fs::File>| -> Result<String, String> {
+        let out = tempfile::tempfile().map_err(|error| format!("no scratch file: {error}"))?;
+        let err = tempfile::tempfile().map_err(|error| format!("no scratch file: {error}"))?;
+        let mut command = command(Some(dir), args, Hooks::Off)?;
+        command.env("GIT_INDEX_FILE", &copy);
+        command.stdin(match input {
+            Some(file) => std::process::Stdio::from(file),
+            None => std::process::Stdio::null(),
+        });
+        command.stdout(out.try_clone().map_err(|error| error.to_string())?);
+        command.stderr(err.try_clone().map_err(|error| error.to_string())?);
+        let mut child = command.spawn().map_err(|error| format!("could not run git: {error}"))?;
+        let deadline = std::time::Instant::now() + WORK_TREE_TIMEOUT;
+        let status = loop {
+            match child.try_wait().map_err(|error| format!("could not run git: {error}"))? {
+                Some(status) => break status,
+                None if std::time::Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("git {} took too long", args.first().copied().unwrap_or_default()));
+                },
+                None => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+        };
+        let read_back = |mut file: std::fs::File| {
+            use std::io::{Read, Seek};
+            let mut text = String::new();
+            let _ = file.seek(std::io::SeekFrom::Start(0));
+            let mut bytes = Vec::new();
+            let _ = file.read_to_end(&mut bytes);
+            text.push_str(&String::from_utf8_lossy(&bytes));
+            text
+        };
+        if status.success() {
+            Ok(read_back(out))
+        } else {
+            let stderr = read_back(err).trim().to_string();
+            Err(if stderr.is_empty() { format!("git {} failed", args.join(" ")) } else { stderr })
+        }
+    };
+    // A file's bytes, as git would store them with no filter: the file itself is git's input
+    // (opened here, never following a link), so no name is passed to git to misread.
+    let hash = |file: std::fs::File| -> Result<String, String> {
+        let sha = call(&["hash-object", "-w", "--no-filters", "--stdin"], Some(file))?.trim().to_string();
+        if sha.is_empty() { Err("git hash-object gave no id".into()) } else { Ok(sha) }
+    };
+    let zeros = |sha_len: usize| "0".repeat(sha_len);
+    let mut lines: Vec<String> = Vec::new();
+    // Submodules: whatever their own HEAD is now (git doesn't look inside them).
+    let staged = call(&["ls-files", "-z", "--stage"], None)?;
+    let mut gitlinks = std::collections::HashSet::new();
+    let mut sha_len = 40;
+    for entry in staged.split('\0').filter(|entry| !entry.is_empty()) {
+        let Some((info, path)) = entry.split_once('\t') else { continue };
+        let mut parts = info.split_whitespace();
+        let (mode, sha) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
+        sha_len = sha.len();
+        if mode == "160000" {
+            gitlinks.insert(path.to_string());
+            let head = head(&dir.join(path)).ok_or_else(|| format!("Couldn't read the HEAD of submodule {path}."))?;
+            lines.push(format!("160000 {head}\t{path}"));
+        }
+    }
+    let listed = call(&["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames", "--ignore-submodules=all"], None)?;
+    // A name that isn't UTF-8 wouldn't be found again by the name read here: refuse, never skip.
+    if listed.contains('\u{FFFD}') || staged.contains('\u{FFFD}') {
+        return Err("A file name here isn't UTF-8, so Loomfox can't tell exactly what changed.".into());
+    }
+    for entry in listed.split('\0').filter(|entry| entry.len() > 3) {
+        let path = &entry[3..];
+        if gitlinks.contains(path.trim_end_matches('/')) {
+            continue;
+        }
+        let at = dir.join(path);
+        let meta = match std::fs::symlink_metadata(&at) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                lines.push(format!("0 {}\t{path}", zeros(sha_len)));
+                continue;
+            },
+            Err(error) => return Err(format!("{}: {error}", at.display())),
+        };
+        if meta.is_dir() {
+            // A repository of its own, not yet added: at its HEAD, as `git add` would take it.
+            let path = path.trim_end_matches('/');
+            let head = head(&dir.join(path)).ok_or_else(|| format!("Couldn't read the HEAD of the repository in {path}."))?;
+            lines.push(format!("160000 {head}\t{path}"));
+        } else if meta.file_type().is_symlink() {
+            let target = std::fs::read_link(&at).map_err(|error| format!("{}: {error}", at.display()))?;
+            let mut held = tempfile::tempfile().map_err(|error| format!("no scratch file: {error}"))?;
+            {
+                use std::io::{Seek, Write};
+                held.write_all(target.as_os_str().as_encoded_bytes()).map_err(|error| error.to_string())?;
+                held.seek(std::io::SeekFrom::Start(0)).map_err(|error| error.to_string())?;
+            }
+            lines.push(format!("120000 {}\t{path}", hash(held)?));
+        } else if meta.is_file() {
+            let mode = if crate::platform::is_executable(&at) { "100755" } else { "100644" };
+            lines.push(format!("{mode} {}\t{path}", hash(open_no_follow(&at)?)?));
+        } else {
+            return Err(format!("{} isn't a file, folder or link.", at.display()));
+        }
+    }
+    if !lines.is_empty() {
+        let mut input = lines.join("\0");
+        input.push('\0');
+        let mut file = tempfile::tempfile().map_err(|error| format!("no scratch file: {error}"))?;
+        {
+            use std::io::{Seek, Write};
+            file.write_all(input.as_bytes()).map_err(|error| error.to_string())?;
+            file.seek(std::io::SeekFrom::Start(0)).map_err(|error| error.to_string())?;
+        }
+        call(&["update-index", "-z", "--index-info"], Some(file))?;
+    }
+    let tree = call(&["write-tree"], None)?.trim().to_string();
+    if tree.is_empty() {
+        return Err("git write-tree gave no tree".into());
+    }
+    Ok(tree)
+}
+
 /// HEAD's short commit id, for a checkout on a detached HEAD (no branch).
 pub fn head_short(repo: &Path) -> Option<String> {
     let sha = git(repo, &["rev-parse", "--short", "HEAD"]).ok()?.trim().to_string();
@@ -1595,12 +1765,21 @@ pub enum MergeError {
 /// checked out (which fails cleanly if local changes there would be overwritten) or by
 /// `update-ref`. Returns the new commit.
 pub fn merge_branch(repo: &Path, base: &str, branch: &str, message: &str) -> Result<String, MergeError> {
+    merge_branch_at(repo, base, branch, None, message)
+}
+
+/// [`merge_branch`], of `branch` only while it is at commit `expected`: what was reviewed is
+/// what merges (that very commit), and a branch that moved since is refused.
+pub fn merge_branch_at(repo: &Path, base: &str, branch: &str, expected: Option<&str>, message: &str) -> Result<String, MergeError> {
     let rev = |name: &str| {
         git(repo, &["rev-parse", "--verify", &format!("refs/heads/{name}")])
             .map(|sha| sha.trim().to_string())
             .map_err(MergeError::Git)
     };
     let (base_sha, branch_sha) = (rev(base)?, rev(branch)?);
+    if let Some(expected) = expected.filter(|expected| *expected != branch_sha) {
+        return Err(MergeError::Moved(format!("{branch} moved to {branch_sha} after {expected} was reviewed; nothing was merged.")));
+    }
     merge_commit_into(repo, base, &base_sha, &branch_sha, message)
 }
 
@@ -2280,6 +2459,9 @@ prunable gitdir file points to non-existent location
         std::fs::write(repo.join("calendar.js"), "export const zone = 'Asia/Tokyo';\n").unwrap();
         std::fs::write(repo.join("notes.md"), "# Notes\n\nTokyo first.\n").unwrap();
         std::fs::write(sdk.join("index.js"), "export const sdk = 2;\n").unwrap();
+        // Filters named only in info/attributes (never committed), in the submodule and here.
+        std::fs::write(sdk.join(".git/info/attributes"), "*.js filter=sub\n").unwrap();
+        std::fs::write(repo.join(".git/info/attributes"), "*.js filter=lock\n").unwrap();
         for name in fired(&markers) {
             std::fs::remove_file(markers.join(name)).unwrap();
         }
@@ -2302,6 +2484,8 @@ prunable gitdir file points to non-existent location
             statuses_with_ignored(repo).map(|_| ()),
             status(repo).map(|_| ()),
             dirty_files(repo).map(|_| ()),
+            work_tree_id(repo).map(|_| ()),
+            work_tree_id(&repo.join("vendor/sdk")).map(|_| ()),
             diff_from(repo, "main").map(|_| ()),
             commits_between(repo, "main~1", "main").map(|_| ()),
             list_worktrees(repo).map(|_| ()),
@@ -2434,6 +2618,25 @@ prunable gitdir file points to non-existent location
         assert_eq!(parse_git_version("git version 2.50.1 (Apple Git-155)\n"), Some((2, 50)));
         assert_eq!(parse_git_version("git version 2.39.5\n"), Some((2, 39)));
         assert_eq!(parse_git_version("nonsense"), None);
+    }
+
+    /// The bug: names went to `hash-object --stdin-paths` one per line, so a name holding a
+    /// newline had git hash some other file (outside the repository, even) in its place.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_name_with_a_newline_is_hashed_as_itself() {
+        let (dir, repo, markers) = hostile_repo();
+        let _ = &dir;
+        // Read one name per line, this is "notes.md" and then "secret.txt".
+        std::fs::write(repo.join("secret.txt"), "not yours\n").unwrap();
+        let name = "notes.md\nsecret.txt".to_string();
+        std::fs::write(repo.join(&name), "mine\n").unwrap();
+        let tree = work_tree_id(&repo).unwrap();
+        let listing = run(&repo, &["ls-tree", "-z", &tree]);
+        let entry = listing.split('\0').find(|entry| entry.ends_with(&format!("\t{name}"))).expect("the file is in the tree");
+        let sha = entry.split_whitespace().nth(2).unwrap();
+        assert_eq!(run(&repo, &["cat-file", "blob", sha]), "mine\n");
+        assert!(fired(&markers).is_empty(), "{:?}", fired(&markers));
     }
 
     #[test]

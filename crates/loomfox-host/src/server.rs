@@ -103,20 +103,24 @@ struct Session {
     checked: (u64, Option<std::time::SystemTime>),
 }
 
-/// When someone last typed what may be a draft at the prompt. A key that answers a choice on
-/// screen isn't one; whatever can't be told from a draft is.
+/// What someone typed that may still be at the prompt, not sent. A key that answers a choice on
+/// screen isn't; whatever can't be told from a draft is.
 #[derive(Default)]
 struct Typed {
-    /// None until someone types.
-    at: Option<std::time::SystemTime>,
-    /// The last of it ended with Enter, so nothing of it is left at the prompt.
-    sent: bool,
+    /// When the last of it was typed. None with nothing there.
+    draft: Option<std::time::SystemTime>,
+    /// When Enter last sent what was there.
+    sent: Option<std::time::SystemTime>,
+    /// A backslash is in the draft, and the cursor may be right after one: Enter then only starts
+    /// a new line, and the backslash goes.
+    backslash: bool,
+    after_backslash: bool,
     /// The choice on screen, as the watcher last saw it ([`watch_choices`]).
     choice: Option<Choice>,
 }
 
 struct Choice {
-    /// [`Typed::at`] from before it, for a draft that was there already.
+    /// [`Typed::draft`] from before it, for one that was there already.
     before: Option<std::time::SystemTime>,
     /// Answered since the watcher last looked.
     answered: bool,
@@ -130,14 +134,41 @@ impl Typed {
         if let Some(choice) = &mut self.choice {
             if !choice.answered && !choice.text && answers_choice(bytes) {
                 choice.answered = true;
-                self.at = choice.before;
+                self.draft = choice.before;
+                self.sent = None;
                 return;
             }
             choice.text |= !is_control_sequence(bytes);
         }
-        self.at = Some(now);
+        if is_control_sequence(bytes) {
+            if !is_report(bytes) {
+                self.after_backslash = self.backslash;
+            }
+            if brings_text(bytes) {
+                self.draft = Some(now);
+            }
+            return;
+        }
         // Not a new line in a longer message: Esc or a backslash before Enter.
-        self.sent = bytes.ends_with(b"\r") && !bytes.contains(&0x1b) && !bytes.ends_with(b"\\\r");
+        let after_backslash = if bytes == b"\r" { self.after_backslash } else { bytes.ends_with(b"\\\r") };
+        if bytes.ends_with(b"\r") && !bytes.contains(&0x1b) && !after_backslash {
+            *self = Self { sent: Some(now), choice: self.choice.take(), ..Self::default() };
+            return;
+        }
+        self.draft = Some(now);
+        self.backslash |= bytes.contains(&b'\\');
+        let text = bytes.strip_suffix(b"\x1b[201~").unwrap_or(bytes);
+        self.after_backslash = match text.last() {
+            Some(b'\\') => true,
+            // A key that edits, so what the cursor is after isn't known.
+            Some(key) if key.is_ascii_control() && !matches!(key, b'\r' | b'\n') => self.backslash,
+            _ => false,
+        };
+    }
+
+    /// When someone last typed into it, sent or not.
+    fn at(&self) -> Option<std::time::SystemTime> {
+        self.draft.max(self.sent)
     }
 
     /// The watcher looked at the screen: whether it `shows` a choice.
@@ -145,7 +176,7 @@ impl Typed {
         self.choice = shows.then(|| match self.choice.take() {
             // Still one, perhaps the next question.
             Some(choice) => Choice { answered: false, ..choice },
-            None => Choice { before: self.at.filter(|_| !self.sent), answered: false, text: false },
+            None => Choice { before: self.draft, answered: false, text: false },
         });
     }
 }
@@ -164,6 +195,18 @@ fn is_control_sequence(bytes: &[u8]) -> bool {
         [0x1b, b'[', args @ .., last] => (last.is_ascii_alphabetic() || *last == b'~') && args.iter().all(|byte| (0x30..=0x3f).contains(byte)) && args != b"200",
         _ => false,
     }
+}
+
+/// Whether control sequence `bytes` is the terminal's report of a click, a scroll or a focus
+/// change, not a key.
+fn is_report(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x1b[<") || matches!(bytes, b"\x1b[I" | b"\x1b[O")
+}
+
+/// Whether control sequence `bytes` can put text at the prompt: up and down bring back an earlier
+/// message, right takes the one an agent suggests.
+fn brings_text(bytes: &[u8]) -> bool {
+    !is_report(bytes) && matches!(bytes.last(), Some(b'A' | b'B' | b'C'))
 }
 
 #[derive(Default)]
@@ -395,12 +438,19 @@ fn handle(state: &Shared, client: u64, sender: &Sender<Frame>, frame: Frame) {
                 .filter(|session| !session.killed)
                 .map(|session| {
                     let idle = session.last_typed.elapsed().as_millis().min(u64::MAX as u128) as u64;
-                    let typed_at = session
-                        .typed
-                        .at
-                        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map_or(0, |at| at.as_millis().min(u64::MAX as u128) as u64);
-                    Info { input_idle_ms: Some(idle), last_input_ms: Some(typed_at), at_trust: session.trust_pending, ..session.info.clone() }.to_json()
+                    let ms = |at: Option<std::time::SystemTime>| {
+                        at.and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |at| at.as_millis().min(u64::MAX as u128) as u64)
+                    };
+                    let typed = &session.typed;
+                    Info {
+                        input_idle_ms: Some(idle),
+                        last_input_ms: Some(ms(typed.at())),
+                        draft: Some(typed.draft.is_some()),
+                        sent_ms: Some(ms(typed.sent)),
+                        at_trust: session.trust_pending,
+                        ..session.info.clone()
+                    }
+                    .to_json()
                 })
                 .collect();
             let _ = sender.send(Frame::json(kind::SESSIONS, 0, &Value::Array(list)));
@@ -542,7 +592,7 @@ fn spawn(state: &Shared, client: u64, sender: &Sender<Frame>, token: u64, reques
     guard.next_id += 1;
     let id = guard.next_id;
     let info =
-        Info { id, pid, program: spec.program.clone(), size, exited: None, meta: request["meta"].clone(), input_idle_ms: None, last_input_ms: None, at_trust: false };
+        Info { id, pid, program: spec.program.clone(), size, exited: None, meta: request["meta"].clone(), input_idle_ms: None, last_input_ms: None, draft: None, sent_ms: None, at_trust: false };
     reply(json!({ "info": info.to_json() }));
     guard.ending += 1;
     guard.sessions.insert(
@@ -1081,7 +1131,7 @@ mod typed_tests {
             }
         }
         typed.looked(false);
-        typed.at.map(|at: SystemTime| at.duration_since(UNIX_EPOCH).unwrap().as_secs())
+        typed.at().map(|at: SystemTime| at.duration_since(UNIX_EPOCH).unwrap().as_secs())
     }
 
     #[test]
@@ -1095,6 +1145,48 @@ mod typed_tests {
         }
         // Moving to an option first.
         assert_eq!(after(&[None, Some("\x1b[B"), Some("\x1bOB"), Some("\r")]), None);
+    }
+
+    /// Whether `keys` leave something at the prompt that may not be sent.
+    fn draft(keys: &[&str]) -> bool {
+        let mut typed = Typed::default();
+        for key in keys {
+            typed.key(key.as_bytes(), UNIX_EPOCH + Duration::from_secs(1));
+        }
+        typed.draft.is_some()
+    }
+
+    #[test]
+    fn a_draft_is_what_enter_has_not_sent() {
+        for sent in [&["hey\r"][..], &["h", "\r"], &["\x1b[200~a\\b\x1b[201~", "\r"], &["C:\\x", "y", "\r"], &["a\\\r", "b", "\r"]] {
+            assert!(!draft(sent), "{sent:?}");
+        }
+        for unsent in [
+            &["h"][..],
+            &["hey\r", "h"],
+            // A new line in the message: a backslash, Esc or Ctrl-J before what is to come.
+            &["hey\\\r"],
+            &["hey", "\\", "\r"],
+            &["hey\\", "\r"],
+            &["\x1b[200~hey\\\x1b[201~", "\r"],
+            &["hey", "\x1b\r"],
+            &["hey", "\n"],
+            // The cursor may be back at the backslash.
+            &["a\\b", "\x7f", "\r"],
+            &["a\\b", "\x1b[D", "\r"],
+            // An earlier message, or a suggested one.
+            &["\x1b[A"],
+            &["\x1bOB"],
+            &["\x1b[C"],
+            &["\x1b"],
+        ] {
+            assert!(draft(unsent), "{unsent:?}");
+        }
+        // Clicks, scrolls, focus, and keys that bring nothing.
+        for nothing in ["\x1b[<35;5;5M", "\x1b[<0;5;5m", "\x1b[I", "\x1b[O", "\x1b[D", "\x1b[H", "\x1b[3~", "\x1b[Z"] {
+            assert!(!draft(&[nothing]), "{nothing:?}");
+        }
+        assert!(!draft(&["a\\b", "\x1b[I", "\r"]), "a focus change moves no cursor");
     }
 
     #[test]
