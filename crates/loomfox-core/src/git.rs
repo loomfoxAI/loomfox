@@ -1242,10 +1242,18 @@ pub fn work_tree_id(dir: &Path) -> Result<String, String> {
             Err(if stderr.is_empty() { format!("git {} failed", args.join(" ")) } else { stderr })
         }
     };
-    // A file's bytes, as git would store them with no filter: the file itself is git's input
-    // (opened here, never following a link), so no name is passed to git to misread.
-    let hash = |file: std::fs::File| -> Result<String, String> {
-        let sha = call(&["hash-object", "-w", "--no-filters", "--stdin"], Some(file))?.trim().to_string();
+    // A file's bytes, as `git add` would store them: the file itself is git's input (opened
+    // here, never following a link). A file's `path` gives git its attributes, so line endings
+    // are converted as core.autocrlf and `text`/`eol` say (a CRLF file reviewed on Windows is
+    // committed with LF); the repository's filter programs never run here ([`Hooks::Off`]). A
+    // link's target is stored as it is.
+    let hash = |file: std::fs::File, path: Option<&str>| -> Result<String, String> {
+        let as_path = path.map(|path| format!("--path={path}"));
+        let args = match &as_path {
+            Some(as_path) => vec!["hash-object", "-w", as_path.as_str(), "--stdin"],
+            None => vec!["hash-object", "-w", "--no-filters", "--stdin"],
+        };
+        let sha = call(&args, Some(file))?.trim().to_string();
         if sha.is_empty() { Err("git hash-object gave no id".into()) } else { Ok(sha) }
     };
     let zeros = |sha_len: usize| "0".repeat(sha_len);
@@ -1302,14 +1310,14 @@ pub fn work_tree_id(dir: &Path) -> Result<String, String> {
                 held.write_all(target.as_os_str().as_encoded_bytes()).map_err(|error| error.to_string())?;
                 held.seek(std::io::SeekFrom::Start(0)).map_err(|error| error.to_string())?;
             }
-            lines.push(format!("120000 {}\t{path}", hash(held)?));
+            lines.push(format!("120000 {}\t{path}", hash(held, None)?));
         } else if meta.is_file() {
             let mode = match modes.get(path).map(String::as_str) {
                 _ if file_mode => if crate::platform::is_executable(&at) { "100755" } else { "100644" },
                 Some("100755") => "100755",
                 _ => "100644",
             };
-            lines.push(format!("{mode} {}\t{path}", hash(open_no_follow(&at)?)?));
+            lines.push(format!("{mode} {}\t{path}", hash(open_no_follow(&at)?, Some(path))?));
         } else {
             return Err(format!("{} isn't a file, folder or link.", at.display()));
         }
@@ -2704,6 +2712,31 @@ prunable gitdir file points to non-existent location
         let sha = entry.split_whitespace().nth(2).unwrap();
         assert_eq!(run(&repo, &["cat-file", "blob", sha]), "mine\n");
         assert!(fired(&markers).is_empty(), "{:?}", fired(&markers));
+    }
+
+    /// The bug: a file was hashed as its raw bytes, so with core.autocrlf on (as on Windows) a
+    /// CRLF file went in the reviewed tree with its CRs while `git add` stores it with LF, and a
+    /// merge of exactly what was reviewed was refused as changed.
+    #[test]
+    fn a_crlf_file_has_the_bytes_git_add_stores() {
+        let dir = project_with_repo();
+        let repo = dir.path().join("repo");
+        run(&repo, &["config", "core.autocrlf", "true"]);
+        std::fs::write(repo.join("notes.md"), "one\r\ntwo\r\n").unwrap();
+        std::fs::write(repo.join("data.bin"), b"a\r\n\0b\r\n").unwrap();
+        let reviewed = work_tree_id(&repo).unwrap();
+        run(&repo, &["add", "-A"]);
+        run(&repo, &["commit", "-qm", "all"]);
+        assert_eq!(run(&repo, &["rev-parse", "HEAD^{tree}"]).trim(), reviewed);
+        assert_eq!(run(&repo, &["cat-file", "blob", "HEAD:notes.md"]), "one\ntwo\n", "stored with LF");
+        // And `.gitattributes` saying so, with core.autocrlf off.
+        run(&repo, &["config", "core.autocrlf", "false"]);
+        std::fs::write(repo.join(".gitattributes"), "*.txt text eol=lf\n").unwrap();
+        std::fs::write(repo.join("readme.txt"), "a\r\nb\r\n").unwrap();
+        let reviewed = work_tree_id(&repo).unwrap();
+        run(&repo, &["add", "-A"]);
+        run(&repo, &["commit", "-qm", "attributes"]);
+        assert_eq!(run(&repo, &["rev-parse", "HEAD^{tree}"]).trim(), reviewed);
     }
 
     #[test]

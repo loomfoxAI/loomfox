@@ -443,6 +443,11 @@ Reads the `~/loomfox` folder described in `~/loomfox/README.md`:
   - `status` parses `git status --porcelain=v1 -b` into ahead, behind and a changed-file count.
   - `check_branch_name` runs `git check-ref-format --branch`.
   - `add_fox_worktree`, as above. (`add_worktree`, for a named branch, is kept for scripts.)
+  - `work_tree_id` is the tree a task's folder would commit as now, for a reviewed Merge: each
+    file's bytes as `git add` stores them (line endings converted by core.autocrlf and `text`/`eol`
+    attributes, no filter programs) and its mode as `git add` gives it. Review and commit read the
+    same config: on Windows that includes Git for Windows' system config, where core.autocrlf
+    usually lives; elsewhere the system config is left out of both.
 - `task_state` says where a task stands, from facts Loomfox has (its status, its latest
   session's record, whether the session host still runs it, its own last change, what holds it
   up). Each state has one name (`TaskState::name`): Queued, Working, Monitoring, No update,
