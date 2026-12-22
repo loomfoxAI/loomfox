@@ -186,6 +186,11 @@ pub fn is_executable(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && sys::runnable(&meta))
 }
 
+/// Whether a file with this metadata runs as a program (as [`is_executable`] tells).
+pub(crate) fn runnable(meta: &std::fs::Metadata) -> bool {
+    sys::runnable(meta)
+}
+
 /// The file names `command` may have on disk: itself; on Windows also with each `PATHEXT`
 /// extension (`claude.exe`, `codex.cmd`) when it has none of its own.
 pub fn executable_names(command: &str) -> Vec<String> {

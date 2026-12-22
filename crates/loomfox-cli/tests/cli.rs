@@ -965,7 +965,7 @@ esac"#,
         std::fs::read_to_string(&log).unwrap().lines().filter(|line| line.contains(" push ")).map(str::to_string).collect();
     assert_eq!(pushes.len(), 1, "{pushes:?}");
     assert!(
-        pushes[0].ends_with(" push -u --end-of-options origin refs/heads/task/1-add-terms-page:refs/heads/task/1-add-terms-page"),
+        pushes[0].ends_with(" push -u --receive-pack=git-receive-pack --end-of-options origin refs/heads/task/1-add-terms-page:refs/heads/task/1-add-terms-page"),
         "{pushes:?}"
     );
     assert_eq!((opened["pr"].as_u64(), opened["pull_request"]["state"].as_str()), (Some(7), Some("open")));
