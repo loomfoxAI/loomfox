@@ -249,11 +249,13 @@ impl Shell {
             match server.status {
                 Status::NeedsAuth => {
                     let name = server.name.clone();
+                    // A server set up for one folder signs in from that folder.
+                    let cwd = server.scope.folder().map(std::path::Path::to_path_buf).unwrap_or_else(home);
                     let fresh = self.mcp.seen.just_added(server, loomfox_core::time::now_secs(), 30 * 60);
                     probed(
                         format!("conn-agents-signin-{ix}"),
                         pill_button(("conn-agents-signin", ix), t!("mcp.sign_in").into(), fresh, None, theme)
-                            .on_click(cx.listener(move |this, _, _, cx| this.mcp_sign_in(name.clone(), home(), cx))),
+                            .on_click(cx.listener(move |this, _, _, cx| this.mcp_sign_in(name.clone(), cwd.clone(), cx))),
                     )
                 },
                 Status::Failed => {
