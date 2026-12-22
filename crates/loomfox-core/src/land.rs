@@ -10,9 +10,9 @@
 //! ([`turned_on`]).
 //!
 //! An approval is bound to what you saw ([`Seen`]): whether the button said it lands, where, and
-//! the branch's head commit when the page was read, and where that commit met main (what the
-//! page's diff, read from git's objects, started from). Landing refuses, before anything
-//! moves, when any of that changed, when the task left review, when its base isn't the recorded
+//! the branch's head commit when the page was read, main's commit then and the tree merging
+//! the two makes (the page's diff is main against that tree, read from git's objects). Landing
+//! refuses, before anything moves, when any of that changed, when the task left review, when its base isn't the recorded
 //! branch, when its folder has uncommitted changes, or (with an origin, fetched just now) when
 //! your main isn't exactly origin's (it would push commits nobody approved here). A conflict, or
 //! local changes in the main checkout, stop the merge without moving main. A push that fails
@@ -164,14 +164,17 @@ pub fn bot_note(project: &Project) -> Option<&'static str> {
 }
 
 /// What the screen showed when you approved: where the task lands (None: Approve only marks it
-/// done) and its branch's head commit as you reviewed it.
+/// done), its branch's head commit as you reviewed it, and the merge you were shown: main's
+/// commit and the tree merging the head into it makes (`git merge-tree`). The page's diff is
+/// main against that tree, so what you saw is the merge itself.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Seen {
     pub target: Option<String>,
     pub head: Option<String>,
-    /// The commit `head` and the target branch (`refs/heads/{target}`) shared when read: what
-    /// the shown diff starts from. Landing refuses when it isn't that any more.
-    pub base: Option<String>,
+    /// `refs/heads/{target}`'s commit when read.
+    pub main: Option<String>,
+    /// The tree merging `head` into `main` makes; None when they conflict.
+    pub tree: Option<String>,
 }
 
 /// What the task page records when it reads `task`, to approve against later.
@@ -182,59 +185,60 @@ pub fn seen(project: &Project, task: &Task) -> Seen {
         .as_ref()
         .zip(task.branch.as_deref())
         .and_then(|(repo, branch)| git::commit_of(repo, &format!("refs/heads/{branch}")));
-    let base = repo.as_ref().zip(target.as_ref()).zip(head.as_ref()).and_then(|((repo, target), head)| {
-        git::commit_of(repo, &format!("refs/heads/{target}")).and_then(|main| git::merge_base(repo, &main, head))
-    });
-    Seen { target, head, base }
+    let main = repo.as_ref().zip(target.as_ref()).and_then(|(repo, target)| git::commit_of(repo, &format!("refs/heads/{target}")));
+    let tree = repo
+        .as_ref()
+        .zip(main.as_ref())
+        .zip(head.as_ref())
+        .and_then(|((repo, main), head)| git::merge_tree(repo, main, head).ok()?.ok());
+    Seen { target, head, main, tree }
 }
 
-/// [`seen`] around `read` (the page reading the diff it shows): the head is read before and
-/// after, and if the branch moved meanwhile, or the diff couldn't be read, no head is kept, so
-/// Approve can't land work the page may not have shown.
+/// [`seen`] around `read` (the page reading the diff it shows): read before and after, and if
+/// the branch, main or their merge moved meanwhile, or the diff couldn't be read, no head is
+/// kept, so Approve can't land work the page may not have shown.
 pub fn seen_around<T, E>(project: &Project, task: &Task, read: impl FnOnce() -> Result<T, E>) -> (Seen, Result<T, E>) {
     let mut first = seen(project, task);
     let read = read();
     let again = seen(project, task);
-    if read.is_err() || again.head != first.head || again.base != first.base {
+    if read.is_err() || (again.head.as_ref(), again.main.as_ref(), again.tree.as_ref()) != (first.head.as_ref(), first.main.as_ref(), first.tree.as_ref()) {
         first.head = None;
     }
     (first, read)
 }
 
 /// What the task page shows of `task`, and the [`Seen`] Approve is bound to. Where Approve
-/// lands, the diff shown is the branch's commit (`head`) against `base`, from git's objects
-/// alone (never the index or the working files, which a bot can make say anything), so what
-/// you see is exactly what lands; that same commit is the head bound. No head is kept when:
-/// - the branch or its base with main moved while it was read;
-/// - that diff couldn't be read, or it misses a path the commit changes, or it changes a
-///   submodule's pointer (which the page doesn't show);
+/// lands, the diff shown is the merge itself: main's commit against the tree merging the
+/// branch's head into it, from git's objects alone ([`git::diff_trees`]: never the index or the
+/// working files, no attributes, every path diffed on its own), so what you see is exactly what
+/// lands. No head is kept when:
+/// - the branch, main or their merge moved while it was read;
+/// - that diff couldn't be read in full (a submodule pointer, a binary or empty entry);
 /// - the folder is gone, not at the branch's tip, or has uncommitted changes. Then the page
 ///   shows the folder as it is (its uncommitted work included), and none of it can land.
 ///
-/// Elsewhere (Approve only marks it done) the page shows the folder's changes. None for the
-/// diff when there was none to read.
+/// When the two conflict there is no merge to show: the page shows the folder, and landing
+/// refuses with the conflicting files (it needs the merge's tree). Elsewhere (Approve only
+/// marks it done) the page shows the folder's changes. None for the diff when there was none.
 pub fn seen_with_diff(project: &Project, task: &Task) -> (Seen, Option<Vec<git::FileDiff>>) {
     // The folder's changes, committed or not, against its base.
     let folder = || {
         if task.started() && project.repo().is_some() { task::diff(project, task).ok() } else { None }
     };
     let mut first = seen(project, task);
-    let (Some(repo), Some(head), Some(base)) = (project.repo(), first.head.clone(), first.base.clone()) else {
+    let (Some(repo), Some(head), Some(main)) = (project.repo(), first.head.clone(), first.main.clone()) else {
         first.head = None;
         return (first, folder());
     };
-    let shown = git::diff_commits(&repo, &base, &head).ok().filter(|files| {
-        git::changed_paths(&repo, &base, &head).is_ok_and(|paths| {
-            paths.iter().all(|(path, gitlink)| !gitlink && files.iter().any(|file| file.path == *path))
-        })
-    });
+    let Some(tree) = first.tree.clone() else { return (first, folder()) };
+    let shown = git::diff_trees(&repo, &main, &tree).ok().filter(|shown| shown.complete);
     // Clean and at the commit shown, before and after: what it holds is what lands.
     let clean = || task.started() && git::head(&task.dir).as_deref() == Some(head.as_str()) && git::dirty_files(&task.dir).is_ok_and(|dirty| dirty.is_empty());
     let was_clean = clean();
     let again = seen(project, task);
-    let steady = again.head == first.head && again.base == first.base;
+    let steady = again == first;
     match shown {
-        Some(files) if was_clean && clean() && steady => (first, Some(files)),
+        Some(shown) if was_clean && clean() && steady => (first, Some(shown.files)),
         _ => {
             first.head = None;
             (first, folder())
@@ -253,7 +257,7 @@ pub fn approve(project: &Project, task: &Task, seen: &Seen) -> Result<Task, Stri
     }
     match now {
         None => task::set_status(project, task, TaskStatus::Done),
-        Some(target) => land(project, task, &target, seen.head.as_deref(), seen.base.as_deref()).map_err(|why| hold(project, task, &why)),
+        Some(target) => land(project, task, &target, seen).map_err(|why| hold(project, task, &why)),
     }
 }
 
@@ -288,9 +292,10 @@ impl From<String> for Refused {
 }
 
 /// Lands `task` on `target` (the project's recorded branch), merging exactly `head` (the
-/// commit you reviewed, shown against `shared`, where it met `target`): checks first, then the merge, the push and the tidy-up (folder and
+/// commit you reviewed, `seen`'s head) only as the merge `seen` recorded: checks first, then the merge, the push and the tidy-up (folder and
 /// branch removed, Done with the merge commit). See the module notes for each refusal.
-pub fn land(project: &Project, task: &Task, target: &str, head: Option<&str>, shared: Option<&str>) -> Result<Task, Refused> {
+pub fn land(project: &Project, task: &Task, target: &str, seen: &Seen) -> Result<Task, Refused> {
+    let head = seen.head.as_deref();
     let task = &task::get(project, &[], &task.key)?;
     if task.merges_on_github {
         return Err(Refused::plain("Its work is on GitHub, in its pull request. Merge it there."));
@@ -339,10 +344,15 @@ pub fn land(project: &Project, task: &Task, target: &str, head: Option<&str>, sh
         },
     };
     let ours = git::commit_of(&repo, &main_ref).ok_or_else(|| Refused::plain(format!("This repository has no {target} branch.")))?;
-    // The diff you saw started where the branch and main met then; it must still be there.
-    if shared.is_none() || git::merge_base(&repo, &ours, head).as_deref() != shared {
+    // What you saw was this merge: main at the commit read then, and the tree merging the head
+    // into it. Both must still be exactly that (one conflicting now is refused as such).
+    let merged = match git::merge_tree(&repo, &ours, head)? {
+        Ok(tree) => tree,
+        Err(files) => return Err(TaskError::Conflicts(files).into()),
+    };
+    if seen.main.as_deref() != Some(ours.as_str()) || seen.tree.as_deref() != Some(merged.as_str()) {
         return Err(Refused::plain(format!(
-            "What {target} shares with its branch changed after you looked, so the changes you saw aren't what would land. Look again, then approve."
+            "{target} or what merging the branch into it makes changed after you looked, so the changes you saw aren't what would land. Look again, then approve."
         )));
     }
     // A push that failed after the merge: main still at that merge, a plain merge of main as it

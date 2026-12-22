@@ -2054,31 +2054,92 @@ fn split_diff(text: &str) -> Vec<FileDiff> {
     files
 }
 
-/// The commit `a` and `b` share most recently (`git merge-base`), by full id.
-pub fn merge_base(repo: &Path, a: &str, b: &str) -> Option<String> {
-    let base = git(repo, &["merge-base", a, b]).ok()?.trim().to_string();
-    (!base.is_empty()).then_some(base)
+/// What merging commit `theirs` into commit `ours` makes (`git merge-tree --write-tree`, the
+/// merge [`merge_commit_into`] commits): `Ok(tree)`, or `Err` with the files that conflict.
+pub fn merge_tree(repo: &Path, ours: &str, theirs: &str) -> Result<Result<String, Vec<String>>, String> {
+    let (ok, out, err) = git_output(repo, &["merge-tree", "--write-tree", "--name-only", ours, theirs])?;
+    let mut lines = out.lines();
+    let tree = lines.next().unwrap_or_default().trim().to_string();
+    if tree.is_empty() {
+        return Err(if err.trim().is_empty() { "git merge-tree gave no tree".into() } else { err });
+    }
+    if ok {
+        return Ok(Ok(tree));
+    }
+    let mut files: Vec<String> = lines.take_while(|line| !line.is_empty()).map(str::to_string).collect();
+    files.dedup();
+    Ok(Err(files))
 }
 
-/// What commit `to` changed since commit `from`, from git's objects alone (tree to tree: no
-/// index, no working files), one entry per file, renames as a delete and an add.
-pub fn diff_commits(repo: &Path, from: &str, to: &str) -> Result<Vec<FileDiff>, String> {
-    Ok(split_diff(&git(repo, &["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", from, to, "--"])?))
+/// Two trees' differences, for a review that must show everything that would change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TreeDiff {
+    /// One entry per changed path, each diffed on its own.
+    pub files: Vec<FileDiff>,
+    /// Whether `files` is all of it, each shown in full: false when a path is a submodule's
+    /// pointer (the diff names only its commits), comes twice, or came back empty, binary or as
+    /// more than one file.
+    pub complete: bool,
 }
 
-/// Each path commit `to` changed since `from` (`git diff-tree -r --raw`, no renames), and
-/// whether it is a submodule's pointer (a gitlink, mode 160000) on either side.
-pub fn changed_paths(repo: &Path, from: &str, to: &str) -> Result<Vec<(String, bool)>, String> {
-    let raw = git(repo, &["diff-tree", "-r", "--raw", "-z", "--no-renames", from, to])?;
+/// What tree (or commit) `to` changes from `from`, from git's objects alone (no index, no
+/// working files). The changed paths come from `git diff-tree -r --raw -z` (no renames), and
+/// each path's diff from its own `git diff` call with that path as a literal pathspec, so no
+/// file's contents can pass for another file's header. Every byte is shown as text: `--text`,
+/// no text conversion or external diff, and no attributes (`core.attributesFile` at nothing,
+/// `GIT_ATTR_SOURCE` at the empty tree on git 2.41 and later).
+pub fn diff_trees(repo: &Path, from: &str, to: &str) -> Result<TreeDiff, String> {
+    let raw = git(repo, &["diff-tree", "-r", "--raw", "-z", "--no-renames", "--no-abbrev", from, to])?;
     let mut fields = raw.split('\0').filter(|field| !field.is_empty());
-    let mut paths = Vec::new();
+    let mut changed: Vec<(String, bool)> = Vec::new();
     while let Some(info) = fields.next() {
         let path = fields.next().ok_or("git diff-tree gave a change with no path")?;
         let mut modes = info.trim_start_matches(':').split_whitespace();
-        let gitlink = modes.next() == Some("160000") || modes.next() == Some("160000");
-        paths.push((path.to_string(), gitlink));
+        let (old, new) = (modes.next(), modes.next());
+        changed.push((path.to_string(), old == Some("160000") || new == Some("160000")));
     }
-    Ok(paths)
+    let empty_tree = git_version().filter(|version| *version >= (2, 41)).and_then(|_| {
+        git(repo, &["hash-object", "-t", "tree", "--stdin"]).ok().map(|id| id.trim().to_string()).filter(|id| !id.is_empty())
+    });
+    let mut complete = true;
+    let mut seen = std::collections::HashSet::new();
+    let mut files = Vec::new();
+    for (path, gitlink) in changed {
+        if gitlink || !seen.insert(path.clone()) {
+            complete = false;
+        }
+        let literal = format!(":(literal){path}");
+        let args = [
+            "-c",
+            "core.attributesFile=/dev/null",
+            "diff",
+            "--no-color",
+            "--text",
+            "--no-textconv",
+            "--no-ext-diff",
+            "--no-renames",
+            "--full-index",
+            from,
+            to,
+            "--",
+            literal.as_str(),
+        ];
+        let mut command = command(Some(repo), &args, Hooks::Off)?;
+        if let Some(tree) = &empty_tree {
+            command.env("GIT_ATTR_SOURCE", tree);
+        }
+        let out = command.output().map_err(|error| format!("could not run git: {error}"))?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let headers = text.lines().filter(|line| line.starts_with("diff --git ")).count();
+        if headers != 1 || text.lines().any(|line| line.starts_with("Binary files ") || line.starts_with("GIT binary patch")) {
+            complete = false;
+        }
+        files.push(FileDiff { path, text });
+    }
+    Ok(TreeDiff { files, complete })
 }
 
 #[cfg(test)]

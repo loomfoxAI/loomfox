@@ -242,7 +242,7 @@ fn approving_what_the_page_no_longer_shows_is_refused() {
     assert_eq!((now.status, head(&repo, "main")), (TaskStatus::Review, before), "nothing moved");
 
     let off = crate::project::set_land_on_main(&company_of(&project), &project.id, false).unwrap();
-    let seen_on = Seen { target: Some("main".into()), head: Some(head(&repo, task.branch.as_deref().unwrap())), base: None };
+    let seen_on = Seen { target: Some("main".into()), head: Some(head(&repo, task.branch.as_deref().unwrap())), main: None, tree: None };
     assert!(approve(&off, &now, &seen_on).unwrap_err().contains("changed since the page was read"));
     assert_eq!(task::get(&off, &[], &task.key).unwrap().status, TaskStatus::Review, "not marked done either");
 }
@@ -298,7 +298,7 @@ fn work_that_changed_after_you_looked_is_refused() {
 
     // Out of review (a bot took it back to Doing).
     let doing = task::set_status(&project, &task::get(&project, &[], &task.key).unwrap(), TaskStatus::Doing).unwrap();
-    let why = land(&project, &doing, "main", looked.head.as_deref(), looked.base.as_deref()).unwrap_err().words;
+    let why = land(&project, &doing, "main", &looked).unwrap_err().words;
     assert!(why.contains("isn't in review"), "{why}");
 
     // With all of it as you saw it, the same approval lands exactly that commit.
@@ -506,7 +506,7 @@ fn a_task_with_no_base_of_its_own_shows_exactly_what_lands() {
     assert_eq!(files.iter().map(|file| file.path.as_str()).collect::<Vec<_>>(), ["terms.md"]);
     assert!(files[0].text.contains("+# Terms"));
     assert_eq!(looked.head.as_deref(), Some(head(&repo, task.branch.as_deref().unwrap()).as_str()));
-    assert_eq!(looked.base.as_deref(), Some(head(&repo, "main").as_str()));
+    assert_eq!(looked.main.as_deref(), Some(head(&repo, "main").as_str()));
 }
 
 /// The bug: with the task's folder gone the page read no diff, yet kept the head, so once the
@@ -624,12 +624,74 @@ fn main_meeting_the_branch_elsewhere_after_the_page_read_refuses() {
     std::fs::write(task.dir.join("privacy.md"), "# Privacy\n").unwrap();
     commit_all(&task.dir, "Privacy");
     let (looked, _) = seen_with_diff(&project, &task);
-    assert!(looked.head.is_some() && looked.base.is_some());
+    assert!(looked.head.is_some() && looked.main.is_some() && looked.tree.is_some());
     // Main takes the branch's first commit after the page read it.
     let first = head(&task.dir, "HEAD~1");
     run(&repo, &["merge", "-q", "--ff-only", &first]);
     let before = head(&repo, "main");
     let why = approve(&project, &task, &looked).unwrap_err();
-    assert!(why.contains("shares with its branch changed"), "{why}");
+    assert!(why.contains("changed after you looked"), "{why}");
     assert_eq!(head(&repo, "main"), before, "nothing landed");
+}
+
+/// The bug: the diff was cut into files at each "diff --git " in it, so a file whose own
+/// lines read like a header passed some of them off as another file's.
+#[test]
+fn a_file_whose_lines_look_like_a_diff_header_is_shown_as_one_file() {
+    let (_dir, project) = project(true);
+    let text = "# Terms\ndiff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -0,0 +1 @@\n+tail line\n";
+    let task = reviewed(&project, "Add terms page", "terms.md", text);
+    let (looked, files) = seen_with_diff(&project, &task);
+    let files = files.expect("shown");
+    assert_eq!(files.iter().map(|file| file.path.as_str()).collect::<Vec<_>>(), ["terms.md"], "one file, as committed");
+    for line in text.lines() {
+        assert!(files[0].text.contains(&format!("\n+{line}\n")), "{line:?} shown in terms.md: {}", files[0].text);
+    }
+    assert!(looked.head.is_some());
+}
+
+/// The bug: with two merge bases the page diffed from one of them, showing changes main
+/// already had as if they would land; the merge itself adds only what is new.
+#[test]
+fn a_criss_cross_history_shows_what_the_merge_adds() {
+    let (_dir, project) = project(true);
+    let repo = project.path.join("repo");
+    let task = reviewed(&project, "Add terms page", "terms.md", "# Terms\n");
+    let branch = task.branch.clone().unwrap();
+    let a = head(&task.dir, "HEAD");
+    // Main gets a change of its own, then takes the branch's commit; the branch takes main's.
+    std::fs::write(repo.join("b.md"), "# B\n").unwrap();
+    commit_all(&repo, "B");
+    let b = head(&repo, "main");
+    run(&repo, &["merge", "-q", "--no-ff", "-m", "Main takes A", &a]);
+    run(&task.dir, &["merge", "-q", "--no-ff", "-m", "Branch takes B", &b]);
+    std::fs::write(task.dir.join("c.md"), "# C\n").unwrap();
+    commit_all(&task.dir, "C");
+    let bases = run(&repo, &["merge-base", "--all", "main", &branch]);
+    assert_eq!(bases.lines().count(), 2, "two merge bases: {bases}");
+    let (looked, files) = seen_with_diff(&project, &task);
+    let paths: Vec<String> = files.expect("shown").into_iter().map(|file| file.path).collect();
+    assert_eq!(paths, ["c.md"], "only what the merge adds");
+    assert!(looked.head.is_some());
+    let before = head(&repo, "main");
+    let done = approve(&project, &task, &looked).unwrap();
+    let merge = done.merged_commit.unwrap();
+    let landed = run(&repo, &["diff", "--name-only", &before, &merge]);
+    assert_eq!(landed.lines().collect::<Vec<_>>(), ["c.md"], "what landed is what was shown");
+}
+
+/// The bug: an attribute (here `-diff`, from info/attributes, which a bot can write) had git
+/// print "Binary files differ" in place of a file's lines, so they landed unseen.
+#[test]
+fn attributes_never_hide_what_lands() {
+    let (_dir, project) = project(true);
+    let repo = project.path.join("repo");
+    let info = repo.join(".git/info");
+    std::fs::create_dir_all(&info).unwrap();
+    std::fs::write(info.join("attributes"), "*.md -diff\n").unwrap();
+    let task = reviewed(&project, "Add terms page", "terms.md", "hidden payload\n");
+    let (looked, files) = seen_with_diff(&project, &task);
+    let text: String = files.expect("shown").iter().map(|file| file.text.clone()).collect();
+    assert!(looked.head.is_none() || text.contains("+hidden payload"), "landable only with its lines shown: {text}");
+    assert!(text.contains("+hidden payload"), "{text}");
 }

@@ -897,6 +897,47 @@ mod tests {
         assert_eq!(shell.read_with(cx, |shell, _| shell.co.error.clone()), None);
     }
 
+    /// The bug: where Approve lands, the page's files came from the task's folder against
+    /// one merge base, not from the merge Approve lands. With two merge bases they differ: main
+    /// already has b.md, and the merge adds only c.md.
+    #[gpui::test]
+    fn the_files_a_landing_approve_shows_are_the_merge_it_lands(cx: &mut TestAppContext) {
+        let (_dir, root, project, made) = code_root(true, "terms.md");
+        let repo = project.path.join("repo");
+        let git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["-c", "user.name=Ren", "-c", "user.email=ren@kitsune.studio", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let a = git(&made.dir, &["rev-parse", "HEAD"]);
+        std::fs::write(repo.join("b.md"), "# B\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-qm", "B"]);
+        let b = git(&repo, &["rev-parse", "HEAD"]);
+        git(&repo, &["merge", "-q", "--no-ff", "-m", "Main takes A", &a]);
+        git(&made.dir, &["merge", "-q", "--no-ff", "-m", "Branch takes B", &b]);
+        std::fs::write(made.dir.join("c.md"), "# C\n").unwrap();
+        git(&made.dir, &["add", "-A"]);
+        git(&made.dir, &["commit", "-qm", "C"]);
+        let (shell, cx) = open_page(cx, &root, &made.key);
+        let (seen, files) = shell.read_with(cx, |shell, _| {
+            let data = shell.tp.data.as_ref().unwrap();
+            (data.seen.clone(), data.files.clone())
+        });
+        let paths: Vec<String> = files.unwrap_or_default().into_iter().map(|(path, ..)| path).collect();
+        assert_eq!(paths, ["c.md"], "the merge's own changes");
+        let task = task::get(&project, &[], &made.key).unwrap();
+        let (bound, shown) = loomfox_core::land::seen_with_diff(&project, &task);
+        assert_eq!(seen, bound);
+        assert_eq!(shown.unwrap().into_iter().map(|file| file.path).collect::<Vec<_>>(), paths, "exactly the list Approve is bound to");
+    }
+
     #[gpui::test]
     fn when_it_cannot_land_the_task_stays_in_review_and_the_page_says_why(cx: &mut TestAppContext) {
         let (_dir, root, project, made) = code_root(true, "README.md");
