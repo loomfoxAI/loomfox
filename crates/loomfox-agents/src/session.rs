@@ -102,6 +102,11 @@ pub enum SessionEvent {
     Relinked {
         task: Option<String>,
     },
+    /// The call the permission prompt in the next line is about: its id in the agent's
+    /// transcript (Claude Code's `tool_use_id`), as the hook matched it exactly.
+    Asked {
+        call: String,
+    },
 }
 
 /// One line of a session file.
@@ -296,7 +301,8 @@ impl TurnClock {
             | SessionEvent::Conversation { .. }
             | SessionEvent::Resumed { .. }
             | SessionEvent::Restarted { .. }
-            | SessionEvent::Relinked { .. } => {},
+            | SessionEvent::Relinked { .. }
+            | SessionEvent::Asked { .. } => {},
         }
     }
 

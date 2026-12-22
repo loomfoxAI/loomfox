@@ -140,6 +140,12 @@ pub fn bridge_permission(session: &Path, payload: &Value, wait: Duration, poll: 
     // What you are shown is the whole call, never cut: one too long to read is refused.
     let target = command::target_of(tool, &input);
     if target.len() > command::MAX_TARGET {
+        // Kept where its agent can't write, so the chat says Loomfox refused this call.
+        if let Some(id) = command::call_id(session, tool, &input)
+            && let Err(why) = command::note_refusal(session, &id)
+        {
+            eprintln!("loomfox: {why}");
+        }
         return Some(permission_output(false, TOO_LONG));
     }
     let cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or_default().to_string();
@@ -303,6 +309,21 @@ pub fn run(args: &[String], stdin: impl Read) -> Result<HookOutput, String> {
                     .map_err(|error| format!("{session}: {error}"))?;
             }
         }
+        // A call's id, kept with its exact tool and input while it may still ask permission: its
+        // PermissionRequest doesn't say which call it is.
+        if let (Some(id), Some(tool)) = (
+            payload.get("tool_use_id").and_then(Value::as_str).filter(|id| !id.is_empty()),
+            payload.get("tool_name").and_then(Value::as_str).filter(|tool| !tool.is_empty()),
+        ) {
+            let input = payload.get("tool_input").unwrap_or(&Value::Null);
+            if event == "PreToolUse" {
+                if let Err(why) = loomfox_core::approval::command::note_call(Path::new(&session), tool, input, id) {
+                    eprintln!("loomfox: {why}");
+                }
+            } else if event == "PostToolUse" {
+                loomfox_core::approval::command::ran_call(Path::new(&session), tool, input, id);
+            }
+        }
         if event == "Stop"
             && let Some((_, mails)) = loomfox_core::orchestrate::take_at_turn_end(Path::new(&session))
         {
@@ -374,6 +395,10 @@ pub fn run(args: &[String], stdin: impl Read) -> Result<HookOutput, String> {
                 None => format!("Allow {tool}?"),
             };
             let asked = SessionEvent::Status { status, detail: Some(detail) };
+            // Which call it is about, when exactly one call has its tool and input: the chat
+            // shows that call's own words, never a guess from the cut ones.
+            // Written just before the prompt it names ([`SessionEvent::Asked`]).
+            let call = loomfox_core::approval::command::call_id(Path::new(&session), tool, input).map(|call| SessionEvent::Asked { call });
             // A bot's run: the tab shows it needs you while the request waits in Needs you, as
             // waiting on that request ("Waiting for your OK to run …"), never as a question of
             // its own: the request is the one thing to answer.
@@ -388,10 +413,16 @@ pub fn run(args: &[String], stdin: impl Read) -> Result<HookOutput, String> {
                     },
                     // Nothing filed or answered: the agent asks in its terminal, as itself.
                     None => {
+                        if let Some(call) = call {
+                            let _ = session::append(Path::new(&session), call);
+                        }
                         let _ = session::append(Path::new(&session), asked);
                     },
                 }
                 return Ok(output);
+            }
+            if let Some(call) = call {
+                session::append(Path::new(&session), call).map_err(|error| format!("{session}: {error}"))?;
             }
             asked
         } else if event == "Stop"
@@ -833,6 +864,59 @@ mod tests {
         let filed = loomfox_core::approval::list(&company).len();
         assert!(bridge_permission(&file, &long, wait, poll).unwrap().contains("deny"));
         assert_eq!(loomfox_core::approval::list(&company).len(), filed);
+    }
+
+    /// A permission request names its call (the id its PreToolUse gave) on the line before its
+    /// status, only when exactly one call of the session has its tool and input.
+    #[test]
+    fn a_permission_request_names_its_call_when_one_call_is_it() {
+        loomfox_core::git::use_trust_file_on_this_thread(state_file());
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("s.jsonl");
+        let session = file.to_str().unwrap();
+        let hook = |event: &str, id: Option<&str>| {
+            let mut payload = json!({"hook_event_name": event, "tool_name": "Bash", "tool_input": {"command": "rm -rf build\necho done"}});
+            if let Some(id) = id {
+                payload["tool_use_id"] = json!(id);
+            }
+            run(&args(&["--session", session, "--claude", event]), payload.to_string().as_bytes()).unwrap();
+        };
+        let named = || {
+            let records = read(&file).unwrap();
+            assert!(matches!(&records.last().unwrap().event, SessionEvent::Status { detail: Some(detail), .. } if detail.starts_with("Allow Bash")));
+            match &records[records.len() - 2].event {
+                SessionEvent::Asked { call } => Some(call.clone()),
+                _ => None,
+            }
+        };
+        hook("PreToolUse", Some("toolu_1"));
+        hook("PermissionRequest", None);
+        assert_eq!(named().as_deref(), Some("toolu_1"));
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(loomfox_core::run_trace::prompts(&text).last().unwrap().0.call.as_deref(), Some("toolu_1"));
+        // Two alike waiting: neither is named. Once one ran, the other is.
+        hook("PreToolUse", Some("toolu_2"));
+        hook("PermissionRequest", None);
+        assert_eq!(named(), None);
+        hook("PostToolUse", Some("toolu_1"));
+        hook("PermissionRequest", None);
+        assert_eq!(named().as_deref(), Some("toolu_2"));
+    }
+
+    /// A call the hook refuses as too long to read is kept as refused, in Loomfox's own state,
+    /// for that call: what the chat goes by, never the words in its result.
+    #[test]
+    fn a_refusal_is_kept_for_its_call() {
+        loomfox_core::git::use_trust_file_on_this_thread(state_file());
+        let (_dir, _company, file) = bot_run();
+        let long = json!({"tool_name":"Bash","tool_input":{"command": "x".repeat(loomfox_core::approval::command::MAX_TARGET + 1)}});
+        let mut before = long.clone();
+        before["tool_use_id"] = json!("toolu_7");
+        run(&args(&["--session", file.to_str().unwrap(), "--claude", "PreToolUse"]), before.to_string().as_bytes()).unwrap();
+        assert!(!loomfox_core::approval::command::refused(&file, "toolu_7"));
+        assert!(bridge_permission(&file, &long, Duration::from_secs(5), Duration::from_millis(10)).unwrap().contains("deny"));
+        assert!(loomfox_core::approval::command::refused(&file, "toolu_7"));
+        assert!(!loomfox_core::approval::command::refused(&file, "toolu_8"));
     }
 
     #[test]

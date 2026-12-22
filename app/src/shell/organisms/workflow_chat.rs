@@ -2722,24 +2722,30 @@ mod tests {
                 let id: &'static str = format!("{key}-{what}").leak();
                 cx.debug_bounds(id).is_some()
             });
+            // The hook names the call each request is about on the line before it.
+            let named = |ago, id: &str| steps.add(&steps.session, serde_json::json!({"ts": stamp(ago), "event": "asked", "call": id}));
             write(22, "t1", &format!("{work}/notes.md"));
+            named(21, "t1");
             steps.status(21, "needs_you", &format!("Allow Write: {work}/notes.md?"));
             thinking(&shell, cx, "");
             redraw(&shell, cx);
             assert!(asked(cx, "confirm") && !asked(cx, "outside"), "inside its folder");
             steps.add(&steps.transcript, serde_json::json!({"type": "user", "timestamp": stamp(20), "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "done"}]}}));
             write(19, "t2", "/Users/me/.ssh/config");
+            named(18, "t2");
             steps.status(18, "needs_you", "Allow Write: /Users/me/.ssh/config?");
             redraw(&shell, cx);
             assert!(asked(cx, "outside"), "said to be outside");
             // A long one wraps, whole, never cut short.
             let long = format!("{work}/../../Users/me/{}notes.md", "deep/".repeat(40));
             write(17, "t3", &long);
-            steps.status(16, "needs_you", &format!("Allow Write: {long}?"));
+            named(16, "t3");
+            steps.status(16, "needs_you", &format!("Allow Write: {}?", loomfox_core::approval::command::preview(&long)));
             redraw(&shell, cx);
             let what = rows().filter_map(|key| cx.debug_bounds(format!("{key}-what").leak())).max_by(|a, b| a.size.height.partial_cmp(&b.size.height).unwrap()).expect("what it asks about");
             assert!(what.size.height > gpui::px(40.0), "on several lines: {what:?}");
-            // Too long to ask you about: refused by Loomfox before anyone is asked, and said so.
+            // Too long to ask you about: refused by Loomfox before anyone is asked (its hook's own
+            // record), and said so. Loomfox's words in a result without that record: just failed.
             let too_long = loomfox_core::approval::command::TOO_LONG;
             let result = |ago, id: &str, content: &str, error: bool| serde_json::json!({"type": "user", "timestamp": stamp(ago), "message": {"content": [{"type": "tool_result", "tool_use_id": id, "content": content, "is_error": error}]}});
             steps.add(&steps.transcript, result(14, "t2", "done", false));
@@ -2747,6 +2753,10 @@ mod tests {
             write(12, "t4", &format!("{work}/big.md"));
             steps.add(&steps.transcript, result(10, "t4", too_long, true));
             steps.status(9, "working", "PostToolUseFailure");
+            redraw(&shell, cx);
+            assert!(!asked(cx, "refused"), "no record of refusing it");
+            loomfox_core::approval::command::note_refusal(std::path::Path::new(&steps.session), "t4").unwrap();
+            steps.status(8, "working", "PostToolUse");
             redraw(&shell, cx);
             assert!(asked(cx, "refused"), "why it didn't run");
         }
