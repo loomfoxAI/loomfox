@@ -173,8 +173,24 @@ pub struct Seen {
     pub head: Option<String>,
     /// `refs/heads/{target}`'s commit when read.
     pub main: Option<String>,
-    /// The tree merging `head` into `main` makes; None when they conflict.
+    /// What the merge is of, with `head`: `main`, or when main already is this task's merge
+    /// from an earlier approval whose push failed, that merge's first parent (main before it).
+    pub from: Option<String>,
+    /// The tree merging `head` into `from` makes; None when they conflict.
     pub tree: Option<String>,
+}
+
+/// What `task`'s merge into main is of, with `head`: `main` itself, or when main is already
+/// that merge (a push failed after it: [`Task::merged_commit`], a plain merge whose second
+/// parent is `head`), its first parent, so the merge shown and checked is that one, not nothing.
+fn merge_from(repo: &Path, task: &Task, main: &str, head: &str) -> String {
+    let retry = task.merged_commit.as_deref() == Some(main)
+        && git::is_plain_merge(repo, main)
+        && git::parents_of(repo, main).is_some_and(|parents| parents.len() == 2 && parents[1] == head);
+    match retry {
+        true => git::parents_of(repo, main).and_then(|parents| parents.first().cloned()).unwrap_or_else(|| main.to_string()),
+        false => main.to_string(),
+    }
 }
 
 /// What the task page records when it reads `task`, to approve against later.
@@ -186,12 +202,13 @@ pub fn seen(project: &Project, task: &Task) -> Seen {
         .zip(task.branch.as_deref())
         .and_then(|(repo, branch)| git::commit_of(repo, &format!("refs/heads/{branch}")));
     let main = repo.as_ref().zip(target.as_ref()).and_then(|(repo, target)| git::commit_of(repo, &format!("refs/heads/{target}")));
+    let from = repo.as_ref().zip(main.as_ref()).zip(head.as_ref()).map(|((repo, main), head)| merge_from(repo, task, main, head));
     let tree = repo
         .as_ref()
-        .zip(main.as_ref())
+        .zip(from.as_ref())
         .zip(head.as_ref())
-        .and_then(|((repo, main), head)| git::merge_tree(repo, main, head).ok()?.ok());
-    Seen { target, head, main, tree }
+        .and_then(|((repo, from), head)| git::merge_tree(repo, from, head).ok()?.ok());
+    Seen { target, head, main, from, tree }
 }
 
 /// [`seen`] around `read` (the page reading the diff it shows): read before and after, and if
@@ -201,7 +218,7 @@ pub fn seen_around<T, E>(project: &Project, task: &Task, read: impl FnOnce() -> 
     let mut first = seen(project, task);
     let read = read();
     let again = seen(project, task);
-    if read.is_err() || (again.head.as_ref(), again.main.as_ref(), again.tree.as_ref()) != (first.head.as_ref(), first.main.as_ref(), first.tree.as_ref()) {
+    if read.is_err() || again != first {
         first.head = None;
     }
     (first, read)
@@ -211,9 +228,11 @@ pub fn seen_around<T, E>(project: &Project, task: &Task, read: impl FnOnce() -> 
 /// lands, the diff shown is the merge itself: main's commit against the tree merging the
 /// branch's head into it, from git's objects alone ([`git::diff_trees`]: never the index or the
 /// working files, no attributes, every path diffed on its own), so what you see is exactly what
-/// lands. No head is kept when:
+/// lands. After a push that failed, main is already that merge: the diff is then of main before
+/// it ([`merge_from`]), the very merge the push sends. No head is kept when:
 /// - the branch, main or their merge moved while it was read;
-/// - that diff couldn't be read in full (a submodule pointer, a binary or empty entry);
+/// - that diff couldn't be read in full (a submodule pointer, a binary or empty entry), or
+///   it is empty (the merge would add nothing, yet approving would push a commit);
 /// - the folder is gone, not at the branch's tip, or has uncommitted changes. Then the page
 ///   shows the folder as it is (its uncommitted work included), and none of it can land.
 ///
@@ -226,12 +245,13 @@ pub fn seen_with_diff(project: &Project, task: &Task) -> (Seen, Option<Vec<git::
         if task.started() && project.repo().is_some() { task::diff(project, task).ok() } else { None }
     };
     let mut first = seen(project, task);
-    let (Some(repo), Some(head), Some(main)) = (project.repo(), first.head.clone(), first.main.clone()) else {
+    let (Some(repo), Some(head), Some(from)) = (project.repo(), first.head.clone(), first.from.clone()) else {
         first.head = None;
         return (first, folder());
     };
     let Some(tree) = first.tree.clone() else { return (first, folder()) };
-    let shown = git::diff_trees(&repo, &main, &tree).ok().filter(|shown| shown.complete);
+    // A merge that changes nothing would still push its commit: nothing to approve there.
+    let shown = git::diff_trees(&repo, &from, &tree).ok().filter(|shown| shown.complete && !shown.files.is_empty());
     // Clean and at the commit shown, before and after: what it holds is what lands.
     let clean = || task.started() && git::head(&task.dir).as_deref() == Some(head.as_str()) && git::dirty_files(&task.dir).is_ok_and(|dirty| dirty.is_empty());
     let was_clean = clean();
@@ -346,27 +366,20 @@ pub fn land(project: &Project, task: &Task, target: &str, seen: &Seen) -> Result
     let ours = git::commit_of(&repo, &main_ref).ok_or_else(|| Refused::plain(format!("This repository has no {target} branch.")))?;
     // What you saw was this merge: main at the commit read then, and the tree merging the head
     // into it. Both must still be exactly that (one conflicting now is refused as such).
-    let merged = match git::merge_tree(&repo, &ours, head)? {
+    // What main was before this task's merge: main itself, or after a push that failed (main
+    // still at that merge, a plain merge of main as it was and this very commit, nothing else
+    // in it) the merge's first parent; landing again then only pushes it.
+    let before = merge_from(&repo, task, &ours, head);
+    let retry = (before != ours).then(|| ours.clone());
+    let merged = match git::merge_tree(&repo, &before, head)? {
         Ok(tree) => tree,
         Err(files) => return Err(TaskError::Conflicts(files).into()),
     };
-    if seen.main.as_deref() != Some(ours.as_str()) || seen.tree.as_deref() != Some(merged.as_str()) {
+    if seen.main.as_deref() != Some(ours.as_str()) || seen.from.as_deref() != Some(before.as_str()) || seen.tree.as_deref() != Some(merged.as_str()) {
         return Err(Refused::plain(format!(
             "{target} or what merging the branch into it makes changed after you looked, so the changes you saw aren't what would land. Look again, then approve."
         )));
     }
-    // A push that failed after the merge: main still at that merge, a plain merge of main as it
-    // was and this very commit (nothing else in it). Landing again only pushes it.
-    let retry = task.merged_commit.clone().filter(|merge| {
-        ours == *merge
-            && git::parents_of(&repo, merge).is_some_and(|parents| parents.len() == 2 && parents[1] == head)
-            && git::is_plain_merge(&repo, merge)
-    });
-    // What main was before this task's merge: main itself, or on a retry the merge's first parent.
-    let before = match &retry {
-        Some(merge) => git::parents_of(&repo, merge).and_then(|parents| parents.first().cloned()).unwrap_or_default(),
-        None => ours.clone(),
-    };
     // Your main must be exactly origin's: anything only here would ride along with the push.
     if let Some(theirs) = &theirs
         && before != *theirs
@@ -384,11 +397,15 @@ pub fn land(project: &Project, task: &Task, target: &str, seen: &Seen) -> Result
     let commit = match retry {
         Some(merge) => merge,
         // Main only moves from the commit checked above to the merge, else nothing moves.
-        None => git::merge_commit_into(&repo, target, &before, head, &task::merge_message(task)).map_err(|error| match error {
+        // The merge commit holds exactly the tree checked above: the merge isn't redone.
+        None => git::commit_tree_into(&repo, target, &before, head, &merged, &task::merge_message(task)).map_err(|error| match error {
             git::MergeError::Conflicts(files) => Refused::from(TaskError::Conflicts(files)),
             git::MergeError::Moved(message) | git::MergeError::Git(message) => Refused::plain(message),
         })?,
     };
+    if git::tree_of(&repo, &commit).ok().as_deref() != Some(merged.as_str()) {
+        return Err(Refused::plain(format!("The merge on {target} doesn't hold the changes you saw, so nothing was pushed.")));
+    }
     if let Some(theirs) = theirs {
         // Exactly origin's main and the commit you saw go out, as that one merge commit.
         if git::parents_of(&repo, &commit) != Some(vec![theirs, head.to_string()]) {

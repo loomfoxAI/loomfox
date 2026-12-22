@@ -242,7 +242,7 @@ fn approving_what_the_page_no_longer_shows_is_refused() {
     assert_eq!((now.status, head(&repo, "main")), (TaskStatus::Review, before), "nothing moved");
 
     let off = crate::project::set_land_on_main(&company_of(&project), &project.id, false).unwrap();
-    let seen_on = Seen { target: Some("main".into()), head: Some(head(&repo, task.branch.as_deref().unwrap())), main: None, tree: None };
+    let seen_on = Seen { target: Some("main".into()), head: Some(head(&repo, task.branch.as_deref().unwrap())), main: None, from: None, tree: None };
     assert!(approve(&off, &now, &seen_on).unwrap_err().contains("changed since the page was read"));
     assert_eq!(task::get(&off, &[], &task.key).unwrap().status, TaskStatus::Review, "not marked done either");
 }
@@ -694,4 +694,68 @@ fn attributes_never_hide_what_lands() {
     let text: String = files.expect("shown").iter().map(|file| file.text.clone()).collect();
     assert!(looked.head.is_none() || text.contains("+hidden payload"), "landable only with its lines shown: {text}");
     assert!(text.contains("+hidden payload"), "{text}");
+}
+
+/// The bug: after a push that failed, main already was the merge, so the page diffed main
+/// against itself and showed nothing, while approving pushed that merge.
+#[cfg(unix)]
+#[test]
+fn after_a_failed_push_the_page_shows_the_merge_the_push_sends() {
+    let (dir, project) = project(true);
+    let repo = project.path.join("repo");
+    let origin = with_origin(dir.path(), &project);
+    let task = reviewed(&project, "Add terms page", "terms.md", "# Terms\n");
+    let before = head(&repo, "main");
+    let lock = |mode: &str| std::process::Command::new("chmod").args(["-R", mode, origin.to_str().unwrap()]).status().unwrap().success();
+    assert!(lock("a-w"));
+    let (looked, _) = seen_with_diff(&project, &task);
+    approve(&project, &task, &looked).unwrap_err();
+    assert!(lock("u+w"));
+    let held = task::get(&project, &[], &task.key).unwrap();
+    let (looked, files) = seen_with_diff(&project, &held);
+    let paths: Vec<String> = files.expect("shown").into_iter().map(|file| file.path).collect();
+    assert_eq!(paths, ["terms.md"], "the merge the push sends, not nothing");
+    assert_eq!(looked.from.as_deref(), Some(before.as_str()), "diffed from main before the merge");
+    assert!(looked.head.is_some());
+    let done = approve(&project, &held, &looked).unwrap();
+    assert_eq!(done.status, TaskStatus::Done);
+    assert_eq!(head(&origin, "main"), head(&repo, "main"), "pushed");
+}
+
+/// The bug: a branch main already has made an empty diff, yet approving still made a merge
+/// commit and pushed it.
+#[test]
+fn a_merge_that_adds_nothing_binds_no_head() {
+    let (_dir, project) = project(true);
+    let repo = project.path.join("repo");
+    let task = reviewed(&project, "Add terms page", "terms.md", "# Terms\n");
+    run(&repo, &["merge", "-q", "--ff-only", task.branch.as_deref().unwrap()]);
+    let (looked, files) = seen_with_diff(&project, &task);
+    assert!(looked.tree.is_some());
+    assert!(files.unwrap_or_default().iter().all(|file| file.path == "terms.md"));
+    assert_eq!(looked.head, None, "nothing to approve, so nothing binds");
+    let before = head(&repo, "main");
+    assert!(approve(&project, &task, &looked).is_err());
+    assert_eq!(head(&repo, "main"), before);
+}
+
+/// The bug: the merge commit's tree was made again by a second `git merge-tree` after the
+/// check, not the tree checked. The commit now holds exactly the tree it is given.
+#[test]
+fn the_merge_commit_holds_exactly_the_tree_checked() {
+    let (_dir, project) = project(true);
+    let repo = project.path.join("repo");
+    let task = reviewed(&project, "Add terms page", "terms.md", "# Terms\n");
+    let reviewed_head = head(&repo, task.branch.as_deref().unwrap());
+    let checked = head(&repo, "main");
+    run(&repo, &["branch", "release", &checked]);
+    // A tree other than what merge-tree would make: committed as given, never recomputed.
+    let given = git::tree_of(&repo, &checked).unwrap();
+    let made = git::commit_tree_into(&repo, "release", &checked, &reviewed_head, &given, "Merge").unwrap();
+    assert_eq!(git::tree_of(&repo, &made).unwrap(), given);
+    assert_eq!(git::parents_of(&repo, &made).unwrap(), vec![checked.clone(), reviewed_head.clone()]);
+    // From land(): the tree on the commit is the one Seen recorded.
+    let (looked, _) = seen_with_diff(&project, &task);
+    let done = approve(&project, &task, &looked).unwrap();
+    assert_eq!(git::tree_of(&repo, done.merged_commit.as_deref().unwrap()).ok(), looked.tree);
 }

@@ -1897,23 +1897,31 @@ pub fn merge_commit_into(repo: &Path, base: &str, base_sha: &str, branch_sha: &s
     if commit_of(repo, &base_ref).as_deref() != Some(base_sha) {
         return Err(moved());
     }
-    let (base_sha, branch_sha) = (base_sha.to_string(), branch_sha.to_string());
-    let (ok, out, err) = git_output(repo, &["merge-tree", "--write-tree", "--name-only", &base_sha, &branch_sha])
-        .map_err(MergeError::Git)?;
-    let mut lines = out.lines();
-    let tree = lines.next().unwrap_or_default().trim().to_string();
-    if !ok {
-        if tree.is_empty() {
-            return Err(MergeError::Git(err));
-        }
-        let mut files: Vec<String> = lines.take_while(|line| !line.is_empty()).map(str::to_string).collect();
-        files.dedup();
-        return Err(MergeError::Conflicts(files));
+    let tree = match merge_tree(repo, base_sha, branch_sha).map_err(MergeError::Git)? {
+        Ok(tree) => tree,
+        Err(files) => return Err(MergeError::Conflicts(files)),
+    };
+    commit_tree_into(repo, base, base_sha, branch_sha, &tree, message)
+}
+
+/// The merge commit of `base_sha` and `branch_sha` with exactly `tree` (already checked: the
+/// merge is never redone here), moved onto `base` as [`merge_commit_into`] does: only from
+/// `base_sha`, else nothing moves. Refuses, before moving anything, when the commit made
+/// doesn't hold `tree`.
+pub fn commit_tree_into(repo: &Path, base: &str, base_sha: &str, branch_sha: &str, tree: &str, message: &str) -> Result<String, MergeError> {
+    let base_ref = format!("refs/heads/{base}");
+    let moved = || MergeError::Moved(format!("{base} moved while merging, so nothing was merged."));
+    if commit_of(repo, &base_ref).as_deref() != Some(base_sha) {
+        return Err(moved());
     }
-    let commit_sha = commit(repo, &["commit-tree", &tree, "-p", &base_sha, "-p", &branch_sha, "-m", message])
+    let (base_sha, branch_sha) = (base_sha.to_string(), branch_sha.to_string());
+    let commit_sha = commit(repo, &["commit-tree", tree, "-p", &base_sha, "-p", &branch_sha, "-m", message])
         .map_err(MergeError::Git)?
         .trim()
         .to_string();
+    if tree_of(repo, &commit_sha).ok().as_deref() != Some(tree) {
+        return Err(MergeError::Git(format!("The merge commit doesn't hold the merge that was checked, so {base} didn't move.")));
+    }
     let checkout = list_worktrees(repo)
         .map_err(MergeError::Git)?
         .into_iter()
