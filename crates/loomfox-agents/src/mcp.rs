@@ -454,6 +454,13 @@ pub fn read_plugins(home: &Path) -> Vec<Server> {
     servers
 }
 
+/// The servers of a plugin's folder (its `.mcp.json`), by their own names: to copy into an
+/// agent without plugins ([`copy_change`]).
+pub fn plugin_servers(root: &Path) -> Vec<Server> {
+    let Some(json) = read_json(&root.join(".mcp.json")) else { return Vec::new() };
+    servers_in(Some(json.get("mcpServers").unwrap_or(&json)), &Scope::User, Agent::Claude)
+}
+
 /// Codex's servers: `[mcp_servers.<name>]` tables of its `config.toml`.
 pub fn read_codex(path: &Path) -> Vec<Server> {
     let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };

@@ -1476,17 +1476,34 @@ Code's `~/.claude/plugins/known_marketplaces.json`, each marketplace's
 `.claude-plugin/marketplace.json` and `installed_plugins.json` (under `$CLAUDE_CONFIG_DIR` when
 set). A card counts what the plugin holds from its folder when it is on disk (the install, or a
 `./…` source inside the marketplace): `.mcp.json` servers, `skills/*/SKILL.md`,
-`commands/*.md`, `agents/*.md` (subagents) and `hooks/hooks.json` events; otherwise what the
-catalog entry declares. All agents: only MCP servers and skills; else Claude Code only. Chips:
-All, Claude Code, Codex and Gemini (the last two: All agents plugins). Install runs
+`commands/*.md`, `agents/*.md` (subagents) and `hooks/hooks.json` events, with its
+`.claude-plugin/plugin.json` and catalog entry merged in (`hooks` given as a file or a list of
+files is read from the plugin's folder; one that can't be read still counts as Can run hooks).
+A plugin not on disk shows Contents unknown until installed (`Parts::known` false): its entry's
+claims aren't shown, and it is never All agents. A `./…` source is used only when it is plain
+names and, links followed, still inside the marketplace's folder (`plugins::inside`); anything
+else (absolute, `..`, `\\`, a drive) leaves the contents unknown. Plugin and marketplace names
+must match `^[A-Za-z0-9][A-Za-z0-9._-]*$`, others are skipped, so none reads as a flag
+(`claude plugin`'s `--help` documents no `--`), and Add marketplace refuses a source starting
+with `-`. Each card shows its marketplace and where that comes from; brand logos and proper
+names only for `claude-plugins-official` from `anthropics/claude-plugins-official`
+(`plugins::OFFICIAL`), any other plugin a letter tile and its name as written. All agents: its
+files hold only MCP servers and skills; else Claude Code only. Such a plugin, once installed,
+offers Add its servers to Codex (the servers copied as Add copies them, secret values left out
+and named). Chips: All, Claude Code, Codex and Gemini (the last two: All agents plugins; they
+only filter), and the selected company's name: the marketplaces added from Plugins while that
+company was selected, kept in its folder's `plugins.toml`. Install asks first, naming the full
+`name@marketplace`, where it comes from, and Can run hooks or Contents unknown; then runs
 `claude plugin install <name>@<marketplace>`; Add marketplace runs
 `claude plugin marketplace add <source>`. A plugin turned off shows Off and Turn on
 (`claude plugin enable <name>@<marketplace>`). Install runs with no terminal: a plugin that
 installs by running a command its marketplace declares makes Claude Code ask first, which it
 can't without a terminal, so it fails and its error shows (Loomfox never passes `-y`).
 Probes: `plugins-turn-on-<n>`, `mcp-title`, `mcp-switch-servers|plugins`,
-`mcp-menu-plugin`, `plugins-install-<n>`, `plugins-filter-…`, `plugins-add-market`,
-`plugins-market-input`, `plugins-market-go`, `plugins-search`.
+`mcp-menu-plugin`, `plugins-install-<n>`, `plugins-confirm-<n>`, `plugins-confirm-go`,
+`plugins-confirm-cancel`, `plugins-origin-<n>`, `plugins-to-codex-<n>`, `plugins-filter-…`
+(`plugins-filter-company`), `plugins-add-market`, `plugins-market-input`, `plugins-market-go`,
+`plugins-search`.
 
 Settings › Connectors has Bots (the company's connectors, unchanged) and Your agents: the same
 servers for the whole Mac in a table (Server, Set up in, Use in, Status), filters and search, Add

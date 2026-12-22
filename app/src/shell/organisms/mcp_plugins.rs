@@ -1,9 +1,11 @@
 //! The MCP servers tab's other view, Plugins: the title switches between them ("MCP servers ⌄"
 //! opens a menu with both). Every plugin of the marketplaces Claude Code knows
 //! ([`loomfox_agents::plugins`]), what each holds, which agents take it, and Install
-//! (`claude plugin install`); Add marketplace (`claude plugin marketplace add`). Only Claude
-//! Code has plugins: a plugin of MCP servers and skills alone suits every agent, the rest is
-//! Claude Code's.
+//! (`claude plugin install`, asked first); Add marketplace (`claude plugin marketplace add`).
+//! Only Claude Code has plugins: a plugin whose files hold MCP servers and skills alone suits
+//! every agent, and its servers can be added to Codex; the rest is Claude Code's. Brand logos and
+//! names only for Anthropic's own marketplace ([`plugins::OFFICIAL`]): any other shows its raw
+//! name, its marketplace and where it comes from.
 
 use gpui::{AnyElement, Context, FontWeight, Hsla, MouseDownEvent, div, prelude::*, px, rgb};
 use loomfox_agents::mcp::{self, Agent};
@@ -123,13 +125,16 @@ impl Shell {
         Some(div().absolute().top(px(44.0)).left(px(10.0)).child(menu).into_any_element())
     }
 
-    /// Reads the marketplaces' plugins off the UI thread.
+    /// Reads the marketplaces' plugins off the UI thread, and the selected company's own
+    /// marketplaces.
     pub(in crate::shell) fn plugins_load(&mut self, cx: &mut Context<Self>) {
         let dir = plugins::plugins_dir(&home());
+        let company = self.current_company().map(|company| company.path.clone());
         cx.spawn(async move |this, cx| {
-            let all = cx.background_spawn(async move { plugins::read_catalog(&dir) }).await;
+            let (all, markets) = cx.background_spawn(async move { (plugins::read_catalog(&dir), company.map(|company| plugins::company_markets(&company)).unwrap_or_default()) }).await;
             let _ = this.update(cx, |this, cx| {
                 this.mcp.plugins = Some(all);
+                this.mcp.company_markets = markets;
                 cx.notify();
             });
         })
@@ -149,7 +154,8 @@ impl Shell {
         if self.mcp.changing.is_some() {
             return;
         }
-        let shown = mcp::pretty(&plugin.name);
+        self.mcp.plugin_confirm = None;
+        let shown = shown_name(&plugin);
         self.mcp.changing = Some(plugin.id());
         self.mcp.error = None;
         self.mcp.notice = None;
@@ -166,7 +172,7 @@ impl Shell {
         if self.mcp.changing.is_some() {
             return;
         }
-        let shown = mcp::pretty(id.split('@').next().unwrap_or(&id));
+        let shown = id.split('@').next().unwrap_or(&id).to_string();
         self.mcp.changing = Some(id.clone());
         self.mcp.error = None;
         self.mcp.notice = None;
@@ -178,23 +184,74 @@ impl Shell {
         self.plugins_after(job, t!("plugins.done_on", name = shown).into(), cx);
     }
 
+    /// Adds a marketplace; with a company selected, it becomes that company's (kept in its
+    /// folder, [`plugins::note_company_market`]).
     pub(in crate::shell) fn plugins_add_market(&mut self, cx: &mut Context<Self>) {
         let source = self.mcp.market_input.read(cx).text().trim().to_string();
         if source.is_empty() || self.mcp.changing.is_some() {
             return;
         }
+        let Some(args) = plugins::add_marketplace_args(&source) else {
+            self.mcp.error = Some(t!("plugins.market_flag").into());
+            cx.notify();
+            return;
+        };
         self.mcp.changing = Some(source.clone());
         self.mcp.error = None;
         self.mcp.notice = None;
         cx.notify();
+        let company = self.current_company().map(|company| company.path.clone());
         let job = cx.background_spawn({
             let source = source.clone();
             async move {
-                let out = mcp::run(Agent::Claude, &plugins::add_marketplace_args(&source), &home(), INSTALL_TIMEOUT)?;
-                if out.ok() { Ok(()) } else { Err(out.said()) }
+                let dir = plugins::plugins_dir(&home());
+                let before = plugins::read_marketplaces(&dir);
+                let out = mcp::run(Agent::Claude, &args, &home(), INSTALL_TIMEOUT)?;
+                if !out.ok() {
+                    return Err(out.said());
+                }
+                if let Some(company) = company
+                    && let Some(name) = plugins::added_market(&before, &plugins::read_marketplaces(&dir), &source)
+                    && let Err(error) = plugins::note_company_market(&company, &name)
+                {
+                    eprintln!("loomfox: could not keep the company's marketplace: {error}");
+                }
+                Ok(())
             }
         });
         self.plugins_after(job, t!("plugins.done_market", source = source).into(), cx);
+    }
+
+    /// Add its servers to Codex: a plugin of servers and skills read from disk, its servers
+    /// copied without their secret values ([`mcp::copy_change`]).
+    fn plugins_to_codex(&mut self, plugin: Plugin, cx: &mut Context<Self>) {
+        if self.mcp.changing.is_some() || !plugin.parts.every_agent() {
+            return;
+        }
+        let Some(root) = plugin.root.clone() else { return };
+        self.mcp.changing = Some(plugin.id());
+        self.mcp.error = None;
+        self.mcp.notice = None;
+        self.mcp.results.clear();
+        cx.notify();
+        let job = cx.background_spawn(async move {
+            let home = home();
+            let mut results = Vec::new();
+            for server in mcp::plugin_servers(&root) {
+                results.extend(mcp::run_plan(&vec![(mcp::Target::Codex, Ok(mcp::copy_change(&server, mcp::Target::Codex, &home)))], &mcp::find));
+            }
+            results
+        });
+        cx.spawn(async move |this, cx| {
+            let results = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.mcp.changing = None;
+                this.mcp.results = results;
+                this.mcp_reload_all(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// After a change: what it said, the plugins and servers read again.
@@ -228,6 +285,7 @@ impl Shell {
             .filter(|plugin| match self.mcp.plugin_filter {
                 // Codex and Gemini take a plugin's MCP servers and skills, nothing else.
                 2 | 3 => plugin.parts.every_agent(),
+                4 => self.mcp.company_markets.contains(&plugin.marketplace),
                 _ => true,
             })
             .filter(|plugin| query.is_empty() || plugin.name.to_lowercase().contains(&query) || plugin.description.to_lowercase().contains(&query) || plugin.marketplace.to_lowercase().contains(&query))
@@ -348,7 +406,9 @@ impl Shell {
             .child(chip("plugins-filter-all", t!("plugins.all").into(), 0, cx))
             .child(chip("plugins-filter-claude", "Claude Code".into(), 1, cx))
             .child(chip("plugins-filter-codex", "Codex".into(), 2, cx))
-            .child(chip("plugins-filter-gemini", "Gemini".into(), 3, cx));
+            .child(chip("plugins-filter-gemini", "Gemini".into(), 3, cx))
+            // The selected company's own marketplaces, by the company's name.
+            .when_some(self.current_company().filter(|_| !self.mcp.company_markets.is_empty() || self.mcp.plugin_filter == 4).map(|company| company.name.clone()), |this, name| this.child(chip("plugins-filter-company", name, 4, cx)));
         let mut rows: Vec<AnyElement> = shown.iter().enumerate().map(|(ix, plugin)| self.plugin_card(ix, plugin, theme, cx)).collect();
         let quiet = |text: String| div().px_4().py_3().text_size(px(12.5)).line_height(px(18.0)).text_color(theme.muted_foreground).child(text).into_any_element();
         if self.mcp.plugins.is_none() {
@@ -358,12 +418,16 @@ impl Shell {
         } else if shown.is_empty() {
             rows.push(quiet(t!("plugins.none_found").into()));
         }
+        // What the last change did goes first.
+        let mut first: Vec<AnyElement> = Vec::new();
         if let Some(error) = &self.mcp.error {
-            rows.push(div().px_4().py_2().text_size(px(12.0)).text_color(brand::apricot()).child(error.clone()).into_any_element());
+            first.push(div().px_4().py_2().text_size(px(12.0)).text_color(brand::apricot()).child(error.clone()).into_any_element());
         }
         if let Some(notice) = &self.mcp.notice {
-            rows.push(quiet(notice.clone()));
+            first.push(quiet(notice.clone()));
         }
+        first.extend(self.mcp_results(theme));
+        rows.splice(0..0, first);
         div()
             .size_full()
             .flex()
@@ -409,14 +473,23 @@ impl Shell {
                 .into_any_element()
         };
         let parts = &plugin.parts;
-        let mut tags = vec![if parts.every_agent() { tag(t!("plugins.all_agents").into(), Some(green)) } else { tag(t!("plugins.claude_only").into(), Some(orange)) }];
-        for (count, key) in [(parts.servers, "plugins.servers"), (parts.skills, "plugins.skills"), (parts.commands, "plugins.commands"), (parts.subagents, "plugins.subagents")] {
-            if count > 0 {
-                tags.push(tag(crate::i18n::count(count, key), None));
+        let mut tags = Vec::new();
+        if !parts.known {
+            // Fetched from elsewhere on install: what its entry claims isn't shown as fact.
+            tags.push(tag(t!("plugins.unknown").into(), Some(orange)));
+        } else {
+            tags.push(if parts.every_agent() { tag(t!("plugins.all_agents").into(), Some(green)) } else { tag(t!("plugins.claude_only").into(), Some(orange)) });
+            for (count, key) in [(parts.servers, "plugins.servers"), (parts.skills, "plugins.skills"), (parts.commands, "plugins.commands"), (parts.subagents, "plugins.subagents")] {
+                if count > 0 {
+                    tags.push(tag(crate::i18n::count(count, key), None));
+                }
             }
-        }
-        for event in &parts.hooks {
-            tags.push(tag(t!("plugins.hook", when = hook_words(event)).into(), Some(orange)));
+            for event in &parts.hooks {
+                tags.push(tag(t!("plugins.hook", when = hook_words(event)).into(), Some(orange)));
+            }
+            if parts.unread_hooks {
+                tags.push(tag(t!("plugins.runs_hooks").into(), Some(orange)));
+            }
         }
         let installing = self.mcp.changing.as_deref() == Some(plugin.id().as_str());
         let action: AnyElement = if plugin.installed && !plugin.enabled && !installing {
@@ -436,14 +509,32 @@ impl Shell {
         } else if installing {
             crate::shell::glyph_mark(crate::shell::atoms::glyphs::Glyph::Working, 14.0, format!("plugins-installing-{ix}"), theme, cx).into_any_element()
         } else {
-            let install = plugin.clone();
+            // Install asks first ([`Self::plugin_confirm`]).
+            let id = plugin.id();
             probed(
                 format!("plugins-install-{ix}"),
-                pill_button(("plugins-install", ix), t!("plugins.install").into(), false, None, theme).on_click(cx.listener(move |this, _, _, cx| this.plugins_install(install.clone(), cx))),
+                pill_button(("plugins-install", ix), t!("plugins.install").into(), false, None, theme).on_click(cx.listener(move |this, _, _, cx| {
+                    this.mcp.plugin_confirm = Some(id.clone());
+                    cx.notify();
+                })),
             )
         };
-        let connector = loomfox_core::worker::Connector { id: plugin.name.clone(), name: mcp::pretty(&plugin.name), ..Default::default() };
-        let description = if plugin.description.is_empty() { plugin.marketplace.clone() } else { plugin.description.clone() };
+        // A brand's mark and name only for Anthropic's own marketplace.
+        let mark = if plugin.official {
+            crate::shell::atoms::logos::connector_logo(&loomfox_core::worker::Connector { id: plugin.name.clone(), name: mcp::pretty(&plugin.name), ..Default::default() }, 26.0)
+        } else {
+            crate::shell::atoms::logos::letter_mark(&plugin.id(), &plugin.name, 26.0)
+        };
+        let description = if plugin.description.is_empty() { None } else { Some(plugin.description.clone()) };
+        let origin = if plugin.market_source.is_empty() { plugin.marketplace.clone() } else { format!("{} · {}", plugin.marketplace, plugin.market_source) };
+        let to_codex = (plugin.installed && parts.every_agent() && parts.servers > 0 && plugin.root.is_some() && !installing).then(|| {
+            let copy = plugin.clone();
+            probed(
+                format!("plugins-to-codex-{ix}"),
+                pill_button(("plugins-to-codex", ix), t!("plugins.to_codex").into(), false, Some(PLUS), theme).on_click(cx.listener(move |this, _, _, cx| this.plugins_to_codex(copy.clone(), cx))),
+            )
+        });
+        let confirm = (self.mcp.plugin_confirm.as_deref() == Some(plugin.id().as_str())).then(|| self.plugin_confirm(ix, plugin, theme, cx));
         div()
             .px_4()
             .py(px(12.0))
@@ -460,20 +551,79 @@ impl Shell {
                         .flex()
                         .items_center()
                         .gap(px(10.0))
-                        .child(crate::shell::atoms::logos::connector_logo(&connector, 26.0))
+                        .child(mark)
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
                                 .flex()
                                 .flex_col()
-                                .child(div().truncate().text_size(px(13.5)).font_weight(FontWeight::BOLD).text_color(theme.foreground).child(plugin.name.clone()))
-                                .child(div().truncate().text_size(px(12.0)).text_color(theme.muted_foreground).child(description)),
+                                .child(div().truncate().text_size(px(13.5)).font_weight(FontWeight::BOLD).text_color(theme.foreground).child(shown_name(plugin)))
+                                .children(description.map(|description| div().truncate().text_size(px(12.0)).text_color(theme.muted_foreground).child(description)))
+                                .child(probed(format!("plugins-origin-{ix}"), div().flex_1().min_w_0().text_size(px(12.0)).line_height(px(17.0)).text_color(theme.muted_foreground).child(origin))),
                         )
                         .child(action),
                 ),
             )
             .child(div().pl(px(36.0)).flex().flex_wrap().gap(px(6.0)).children(tags))
+            .children(to_codex.map(|button| div().pl(px(36.0)).flex().child(button)))
+            .children(confirm)
             .into_any_element()
     }
+
+    /// Before Install: the plugin's full id, where it comes from, and whether it can run hooks
+    /// or its contents are unknown; Install only from here.
+    fn plugin_confirm(&self, ix: usize, plugin: &Plugin, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let source = if plugin.source.is_empty() { plugin.market_source.clone() } else { plugin.source.clone() };
+        let warning = if !plugin.parts.known {
+            Some(t!("plugins.confirm_unknown"))
+        } else if plugin.parts.runs_hooks() {
+            Some(t!("plugins.confirm_hooks"))
+        } else {
+            None
+        };
+        let install = plugin.clone();
+        probed(
+            format!("plugins-confirm-{ix}"),
+            div()
+                .ml(px(36.0))
+                .flex_1()
+                .min_w_0()
+                .p(px(12.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(theme.border)
+                .bg(rgb(0x121214))
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(div().text_size(px(13.0)).font_weight(FontWeight::BOLD).text_color(theme.foreground).child(t!("plugins.confirm_title", id = plugin.id()).to_string()))
+                .child(div().text_size(px(12.5)).line_height(px(18.0)).text_color(theme.muted_foreground).child(t!("plugins.confirm_source", source = source).to_string()))
+                .children(warning.map(|warning| div().text_size(px(12.5)).line_height(px(18.0)).text_color(brand::fox_orange()).child(warning.to_string())))
+                .child(
+                    div()
+                        .pt(px(4.0))
+                        .flex()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .child(probed(
+                            "plugins-confirm-cancel",
+                            pill_button("plugins-confirm-cancel", t!("mcp.cancel").into(), false, None, theme).on_click(cx.listener(|this, _, _, cx| {
+                                this.mcp.plugin_confirm = None;
+                                cx.notify();
+                            })),
+                        ))
+                        .child(probed(
+                            "plugins-confirm-go",
+                            pill_button("plugins-confirm-go", t!("plugins.install").into(), true, None, theme).on_click(cx.listener(move |this, _, _, cx| this.plugins_install(install.clone(), cx))),
+                        )),
+                ),
+        )
+    }
+}
+
+/// A plugin's name as shown: a brand's proper name only for Anthropic's marketplace, else as
+/// written.
+fn shown_name(plugin: &Plugin) -> String {
+    if plugin.official { mcp::pretty(&plugin.name) } else { plugin.name.clone() }
 }

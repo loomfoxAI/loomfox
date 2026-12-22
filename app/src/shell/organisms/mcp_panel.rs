@@ -138,14 +138,17 @@ pub(in crate::shell) struct McpUi {
     /// The title's switch: Plugins rather than MCP servers, and its menu while open.
     pub plugins_view: bool,
     pub title_menu: bool,
-    /// The marketplaces' plugins (None: being read), Find a plugin, the agent chip (0 all,
-    /// 1 Claude Code, 2 Codex, 3 Gemini), Add marketplace's field while open, and the plugin
-    /// being installed.
+    /// The marketplaces' plugins (None: being read), Find a plugin, the chip (0 all,
+    /// 1 Claude Code, 2 Codex, 3 Gemini, 4 the company's marketplaces), Add marketplace's field
+    /// while open, the plugin asked about before Install, and the selected company's
+    /// marketplaces.
     pub plugins: Option<Vec<loomfox_agents::plugins::Plugin>>,
     pub plugin_search: Entity<TextInput>,
     pub plugin_filter: usize,
     pub adding_market: bool,
     pub market_input: Entity<TextInput>,
+    pub plugin_confirm: Option<String>,
+    pub company_markets: Vec<String>,
     pub loaded: HashMap<PathBuf, Loaded>,
     pub seen: Seen,
     /// Add server, while open; Edit opens it too, with the server it changes.
@@ -215,6 +218,8 @@ impl McpUi {
             plugin_filter: 0,
             adding_market: false,
             market_input: cx.new(|cx| TextInput::new(cx).placeholder(t!("plugins.market_placeholder").to_string())),
+            plugin_confirm: None,
+            company_markets: Vec::new(),
             loaded: HashMap::new(),
             seen: Seen::load(),
             adding: false,
@@ -755,7 +760,7 @@ impl Shell {
 
     /// How the last Add went, a line per agent: added, added without the secrets it can't take
     /// safely (named, to set there), or why not.
-    fn mcp_results(&self, theme: &Theme) -> Vec<AnyElement> {
+    pub(in crate::shell) fn mcp_results(&self, theme: &Theme) -> Vec<AnyElement> {
         self.mcp
             .results
             .iter()

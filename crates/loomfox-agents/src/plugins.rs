@@ -1,12 +1,14 @@
 //! Claude Code plugins: the marketplaces Claude Code knows (`~/.claude/plugins/known_marketplaces.json`),
 //! each marketplace's catalog (`<its folder>/.claude-plugin/marketplace.json`) and what is installed
 //! (`installed_plugins.json`). A plugin holds MCP servers, skills, commands, subagents and hooks;
-//! [`Parts`] counts them from the plugin's own folder when it is on disk, else from what the
-//! catalog entry declares. Only reads; installing and adding a marketplace go through
-//! `claude plugin install` and `claude plugin marketplace add` ([`install_args`], [`add_marketplace_args`]).
+//! [`Parts`] counts them from the plugin's own folder when it is on disk (its
+//! `.claude-plugin/plugin.json` and its catalog entry merged in); a plugin not on disk has
+//! contents unknown ([`Parts::known`]) until it is installed. Only reads; installing and adding a
+//! marketplace go through `claude plugin install` and `claude plugin marketplace add`
+//! ([`install_args`], [`add_marketplace_args`]).
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
 
@@ -23,32 +25,52 @@ pub struct Marketplace {
 /// What a plugin holds.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Parts {
+    /// Read from its folder on this machine. False: what its catalog entry says, which a plugin
+    /// fetched from elsewhere needn't keep to, so nothing here is promised.
+    pub known: bool,
     pub servers: usize,
     pub skills: usize,
     pub commands: usize,
     pub subagents: usize,
     /// The hook events it runs on (`PreToolUse`, `Stop`…).
     pub hooks: Vec<String>,
+    /// It names hook files that couldn't be read (outside its folder, missing or not JSON):
+    /// it may still run hooks.
+    pub unread_hooks: bool,
 }
 
 impl Parts {
+    /// It can run commands of its own as you work (hooks).
+    pub fn runs_hooks(&self) -> bool {
+        !self.hooks.is_empty() || self.unread_hooks
+    }
+
     /// Every agent takes MCP servers and skills; commands, subagents and hooks are Claude
-    /// Code's own.
+    /// Code's own. Only for contents read from disk.
     pub fn every_agent(&self) -> bool {
-        self.commands == 0 && self.subagents == 0 && self.hooks.is_empty()
+        self.known && self.commands == 0 && self.subagents == 0 && !self.runs_hooks()
     }
 }
 
 /// A plugin of a marketplace.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Plugin {
     pub name: String,
     pub marketplace: String,
+    /// Where the marketplace comes from, as shown ([`Marketplace::source`]); empty when it
+    /// isn't known any more.
+    pub market_source: String,
+    /// Where the plugin itself comes from: a folder of its marketplace, a repo or a URL.
+    pub source: String,
     pub description: String,
     pub parts: Parts,
+    /// Its folder on this machine, when its contents were read.
+    pub root: Option<PathBuf>,
     pub installed: bool,
     /// Installed and not turned off (`enabledPlugins` in Claude Code's settings).
     pub enabled: bool,
+    /// Of Anthropic's own marketplace ([`OFFICIAL`]): only these get brand logos and names.
+    pub official: bool,
 }
 
 impl Plugin {
@@ -56,6 +78,37 @@ impl Plugin {
     pub fn id(&self) -> String {
         format!("{}@{}", self.name, self.marketplace)
     }
+}
+
+/// Anthropic's marketplace: its name and where it must come from. A marketplace someone else
+/// calls `claude-plugins-official` is not it.
+pub const OFFICIAL: (&str, &str) = ("claude-plugins-official", "anthropics/claude-plugins-official");
+
+/// A plugin or marketplace name Loomfox shows and passes on: a letter or digit, then letters,
+/// digits, `.`, `_` or `-`. Anything else is skipped, so no name reads as a flag.
+pub fn valid_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(|first| first.is_ascii_alphanumeric()) && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// `relative` inside `base`: only plain names (a leading `./` aside), and still inside `base`
+/// once links are followed. None for an absolute path, `..`, a drive or a `\\` path, or
+/// anything that resolves outside.
+pub fn inside(base: &Path, relative: &str) -> Option<PathBuf> {
+    if relative.is_empty() || relative.starts_with('\\') || relative.contains(':') {
+        return None;
+    }
+    let mut joined = base.to_path_buf();
+    for (ix, part) in Path::new(relative).components().enumerate() {
+        match part {
+            Component::Normal(name) => joined.push(name),
+            Component::CurDir if ix == 0 => {},
+            _ => return None,
+        }
+    }
+    let base = base.canonicalize().ok()?;
+    let joined = joined.canonicalize().ok()?;
+    joined.starts_with(&base).then_some(joined)
 }
 
 fn read_json(path: &Path) -> Option<Value> {
@@ -82,6 +135,7 @@ pub fn read_marketplaces(plugins: &Path) -> Vec<Marketplace> {
     let Some(known) = json.as_object() else { return Vec::new() };
     let mut markets: Vec<Marketplace> = known
         .iter()
+        .filter(|(name, _)| valid_name(name))
         .map(|(name, entry)| Marketplace {
             name: name.clone(),
             source: entry.get("source").map(source_text).unwrap_or_default(),
@@ -98,6 +152,10 @@ pub fn read_installed(plugins: &Path) -> Vec<(String, PathBuf)> {
     let Some(all) = json.get("plugins").and_then(Value::as_object) else { return Vec::new() };
     all.iter()
         .filter_map(|(id, installs)| {
+            let (name, market) = id.split_once('@')?;
+            if !valid_name(name) || !valid_name(market) {
+                return None;
+            }
             let path = installs.as_array()?.first()?.get("installPath")?.as_str()?;
             Some((id.clone(), PathBuf::from(path)))
         })
@@ -124,33 +182,71 @@ fn server_count(value: &Value) -> usize {
     value.get("mcpServers").unwrap_or(value).as_object().map_or(0, |servers| servers.len())
 }
 
-/// A plugin's parts, read from its folder (`root`, when on disk) and its catalog entry.
+/// The paths a field names: one string or a list of them.
+fn paths(value: &Value) -> Vec<&str> {
+    match value {
+        Value::String(path) => vec![path.as_str()],
+        Value::Array(list) => list.iter().filter_map(Value::as_str).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// A plugin's parts, read from its folder (`root`, when on disk; its `.claude-plugin/plugin.json`
+/// merged in) and its catalog entry. Without a folder its contents are unknown: only what the
+/// entry says, and [`Parts::known`] false.
 pub fn parts_of(root: Option<&Path>, entry: &Value) -> Parts {
-    let mut parts = Parts::default();
-    if let Some(root) = root {
-        parts.servers = read_json(&root.join(".mcp.json")).map_or(0, |json| server_count(&json));
-        parts.skills = count_in(&root.join("skills"), |path| path.join("SKILL.md").is_file());
-        parts.commands = count_in(&root.join("commands"), markdown);
-        parts.subagents = count_in(&root.join("agents"), markdown);
-        parts.hooks = read_json(&root.join("hooks/hooks.json")).map(|json| hook_events(&json)).unwrap_or_default();
+    let Some(root) = root else {
+        let listed = |key: &str| entry.get(key).map(|value| value.as_array().map_or(1, Vec::len)).unwrap_or(0);
+        let hooks = entry.get("hooks");
+        return Parts {
+            known: false,
+            servers: entry.get("mcpServers").map_or(0, |value| if value.is_object() { server_count(value) } else { 1 }),
+            skills: listed("skills"),
+            commands: listed("commands"),
+            subagents: listed("agents"),
+            hooks: hooks.filter(|hooks| hooks.is_object()).map(hook_events).unwrap_or_default(),
+            unread_hooks: hooks.is_some_and(|hooks| !hooks.is_object()),
+        };
+    };
+    let manifest = read_json(&root.join(".claude-plugin/plugin.json")).unwrap_or(Value::Null);
+    let fields = [&manifest, entry];
+    let mut parts = Parts { known: true, ..Parts::default() };
+    parts.servers = read_json(&root.join(".mcp.json")).map_or(0, |json| server_count(&json));
+    parts.skills = count_in(&root.join("skills"), |path| path.join("SKILL.md").is_file());
+    parts.commands = count_in(&root.join("commands"), markdown);
+    parts.subagents = count_in(&root.join("agents"), markdown);
+    let mut hooks: Vec<String> = read_json(&root.join("hooks/hooks.json")).map(|json| hook_events(&json)).unwrap_or_default();
+    for field in fields {
+        // Inline servers, or `.mcp.json`-shaped files in its folder.
+        match field.get("mcpServers") {
+            Some(inline @ Value::Object(_)) => parts.servers += server_count(inline),
+            Some(named) => parts.servers += paths(named).iter().filter_map(|path| read_json(&inside(root, path)?)).map(|json| server_count(&json)).sum::<usize>(),
+            None => {},
+        }
+        // Commands, subagents and skills it names beyond its own folders count too.
+        parts.commands += field.get("commands").map_or(0, |value| paths(value).len());
+        parts.subagents += field.get("agents").map_or(0, |value| paths(value).len());
+        parts.skills += field.get("skills").map_or(0, |value| paths(value).len());
+        match field.get("hooks") {
+            Some(inline @ Value::Object(_)) => hooks.extend(hook_events(inline)),
+            // A hooks file (or several) of its folder; one that can't be read still runs.
+            Some(named) => {
+                for path in paths(named) {
+                    match inside(root, path).and_then(|path| read_json(&path)) {
+                        Some(json) => hooks.extend(hook_events(&json)),
+                        None => parts.unread_hooks = true,
+                    }
+                }
+                if !named.is_string() && !named.is_array() {
+                    parts.unread_hooks = true;
+                }
+            },
+            None => {},
+        }
     }
-    // What the entry declares inline (or as paths, counted).
-    let listed = |key: &str| entry.get(key).map(|value| value.as_array().map_or(1, Vec::len)).unwrap_or(0);
-    if parts.servers == 0 {
-        parts.servers = entry.get("mcpServers").map_or(0, |value| if value.is_object() { server_count(value) } else { 1 });
-    }
-    if parts.skills == 0 {
-        parts.skills = listed("skills");
-    }
-    if parts.commands == 0 {
-        parts.commands = listed("commands");
-    }
-    if parts.subagents == 0 {
-        parts.subagents = listed("agents");
-    }
-    if parts.hooks.is_empty() {
-        parts.hooks = entry.get("hooks").filter(|hooks| hooks.is_object()).map(hook_events).unwrap_or_default();
-    }
+    let mut seen = HashSet::new();
+    hooks.retain(|event| seen.insert(event.clone()));
+    parts.hooks = hooks;
     parts
 }
 
@@ -164,16 +260,32 @@ pub fn read_catalog(plugins: &Path) -> Vec<Plugin> {
     for market in read_marketplaces(plugins) {
         let Some(json) = read_json(&market.dir.join(".claude-plugin/marketplace.json")) else { continue };
         let Some(entries) = json.get("plugins").and_then(Value::as_array) else { continue };
+        let official = (market.name.as_str(), market.source.as_str()) == OFFICIAL;
         for entry in entries {
-            let Some(name) = entry.get("name").and_then(Value::as_str) else { continue };
+            let Some(name) = entry.get("name").and_then(Value::as_str).filter(|name| valid_name(name)) else { continue };
             let id = format!("{name}@{}", market.name);
+            if seen.contains(&id) {
+                continue;
+            }
             let install = installed.iter().find(|(installed, _)| *installed == id).map(|(_, path)| path.clone());
-            // A plugin in the marketplace's own repo (`"source": "./plugins/x"`) is on disk already.
-            let local = entry.get("source").and_then(Value::as_str).map(|source| market.dir.join(source.trim_start_matches("./")));
-            let root = install.clone().or(local);
+            // A plugin in the marketplace's own repo (`"source": "./plugins/x"`) is on disk
+            // already, when that folder is really inside the marketplace's.
+            let local = entry.get("source").and_then(Value::as_str).and_then(|source| inside(&market.dir, source));
+            let root = install.clone().or(local).filter(|root| root.is_dir());
             let description = entry.get("description").and_then(Value::as_str).unwrap_or_default().to_string();
             let on = install.is_some() && crate::mcp::is_enabled(&enabled, &id);
-            all.push(Plugin { name: name.to_string(), marketplace: market.name.clone(), description, parts: parts_of(root.as_deref(), entry), installed: install.is_some(), enabled: on });
+            all.push(Plugin {
+                name: name.to_string(),
+                marketplace: market.name.clone(),
+                market_source: market.source.clone(),
+                source: entry.get("source").map(source_text).unwrap_or_default(),
+                description,
+                parts: parts_of(root.as_deref(), entry),
+                root,
+                installed: install.is_some(),
+                enabled: on,
+                official,
+            });
             seen.insert(id);
         }
     }
@@ -185,7 +297,9 @@ pub fn read_catalog(plugins: &Path) -> Vec<Plugin> {
         let manifest = read_json(&path.join(".claude-plugin/plugin.json")).unwrap_or(Value::Null);
         let description = manifest.get("description").and_then(Value::as_str).unwrap_or_default().to_string();
         let on = crate::mcp::is_enabled(&enabled, &id);
-        all.push(Plugin { name: name.to_string(), marketplace: market.to_string(), description, parts: parts_of(Some(&path), &manifest), installed: true, enabled: on });
+        let root = path.is_dir().then_some(path);
+        let parts = parts_of(root.as_deref(), &Value::Null);
+        all.push(Plugin { name: name.to_string(), marketplace: market.to_string(), description, parts, root, installed: true, enabled: on, ..Plugin::default() });
     }
     all
 }
@@ -196,9 +310,42 @@ pub fn install_args(plugin: &Plugin) -> Vec<String> {
 }
 
 /// `claude plugin marketplace add`'s arguments: a GitHub `owner/repo`, a git URL, a URL to a
-/// marketplace.json, or a folder.
-pub fn add_marketplace_args(source: &str) -> Vec<String> {
-    vec!["plugin".into(), "marketplace".into(), "add".into(), source.trim().to_string()]
+/// marketplace.json, or a folder. None for one that would read as a flag (its `--help` takes
+/// no `--`).
+pub fn add_marketplace_args(source: &str) -> Option<Vec<String>> {
+    let source = source.trim();
+    (!source.is_empty() && !source.starts_with('-')).then(|| vec!["plugin".into(), "marketplace".into(), "add".into(), source.to_string()])
+}
+
+/// The company's own marketplaces: those added from Plugins while it was selected, kept in
+/// its folder (`plugins.toml`).
+pub fn company_markets(company: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(company.join("plugins.toml")) else { return Vec::new() };
+    let Ok(table) = text.parse::<toml::Table>() else { return Vec::new() };
+    table.get("marketplaces").and_then(toml::Value::as_array).map(|list| list.iter().filter_map(toml::Value::as_str).filter(|name| valid_name(name)).map(str::to_string).collect()).unwrap_or_default()
+}
+
+/// Notes `name` as one of the company's marketplaces ([`company_markets`]).
+pub fn note_company_market(company: &Path, name: &str) -> std::io::Result<()> {
+    let mut names = company_markets(company);
+    if !valid_name(name) || names.iter().any(|known| known == name) {
+        return Ok(());
+    }
+    names.push(name.to_string());
+    let mut table = toml::Table::new();
+    table.insert("marketplaces".into(), toml::Value::Array(names.into_iter().map(toml::Value::String).collect()));
+    std::fs::write(company.join("plugins.toml"), toml::to_string(&table).map_err(std::io::Error::other)?)
+}
+
+/// The marketplace an add of `source` brought: a name not in `before`, else the one already
+/// known from that source.
+pub fn added_market(before: &[Marketplace], after: &[Marketplace], source: &str) -> Option<String> {
+    let source = source.trim().trim_end_matches('/').trim_end_matches(".git");
+    after
+        .iter()
+        .find(|market| !before.iter().any(|old| old.name == market.name))
+        .or_else(|| after.iter().find(|market| market.source.trim_end_matches('/').trim_end_matches(".git") == source))
+        .map(|market| market.name.clone())
 }
 
 #[cfg(test)]
@@ -273,19 +420,169 @@ mod tests {
         assert_eq!((eleven.installed, eleven.parts.servers, eleven.parts.skills, eleven.parts.every_agent()), (false, 1, 2, true));
         let vercel = find("vercel@official");
         assert!(vercel.installed);
-        assert_eq!(vercel.parts, Parts { servers: 1, skills: 1, commands: 3, subagents: 0, hooks: vec![] });
+        assert_eq!(vercel.parts, Parts { known: true, servers: 1, skills: 1, commands: 3, subagents: 0, hooks: vec![], unread_hooks: false });
         assert!(!vercel.parts.every_agent());
         let review = find("pr-review-toolkit@official");
-        assert_eq!(review.parts, Parts { servers: 0, skills: 0, commands: 2, subagents: 4, hooks: vec!["PreToolUse".into()] });
+        // Not on disk: what its entry says, never promised.
+        assert_eq!(review.parts, Parts { known: false, servers: 0, skills: 0, commands: 2, subagents: 4, hooks: vec!["PreToolUse".into()], unread_hooks: false });
+        assert_eq!((review.source.as_str(), review.root.is_none()), ("acme/pr-review", true));
         let figma = find("figma@official");
-        assert_eq!((figma.parts.servers, figma.parts.every_agent(), figma.description.as_str()), (1, true, "Frames and tokens from Figma files"));
+        assert_eq!((figma.parts.servers, figma.parts.known, figma.parts.every_agent(), figma.description.as_str()), (1, false, false, "Frames and tokens from Figma files"));
+        // Named like Anthropic's, but from somewhere else: no brand.
+        assert!(all.iter().all(|plugin| !plugin.official));
+        assert_eq!((eleven.marketplace.as_str(), eleven.market_source.as_str(), eleven.source.as_str()), ("kitsune", "/Users/ren/kitsune-plugins", "./elevenlabs"));
         let stripe = find("stripe@gone");
         assert_eq!((stripe.installed, stripe.description.as_str()), (true, "Payments, customers and test cards"));
         assert_eq!(stripe.parts.hooks, ["PreToolUse", "Stop"]);
         assert_eq!((vercel.enabled, stripe.enabled, eleven.enabled), (true, false, false));
 
         assert_eq!(install_args(eleven), ["plugin", "install", "elevenlabs@kitsune"]);
-        assert_eq!(add_marketplace_args(" acme/plugins "), ["plugin", "marketplace", "add", "acme/plugins"]);
+        assert_eq!(add_marketplace_args(" acme/plugins ").unwrap(), ["plugin", "marketplace", "add", "acme/plugins"]);
+    }
+
+    /// A marketplace at `dir` called `name`, from `source`, with these catalog entries.
+    fn market(plugins: &Path, name: &str, source: &str, entries: Value) -> PathBuf {
+        let dir = plugins.join("marketplaces").join(name);
+        let known = plugins.join("known_marketplaces.json");
+        let mut all = read_json(&known).unwrap_or_else(|| serde_json::json!({}));
+        all[name] = serde_json::json!({"source": {"source": "github", "repo": source}, "installLocation": dir});
+        write(&known, &all.to_string());
+        write(&dir.join(".claude-plugin/marketplace.json"), &serde_json::json!({"name": name, "plugins": entries}).to_string());
+        dir
+    }
+
+    #[test]
+    fn contents_not_read_from_disk_are_never_safe_for_every_agent() {
+        let home = tempfile::tempdir().unwrap();
+        let plugins = home.path().join(".claude/plugins");
+        let dir = market(
+            &plugins,
+            "kitsune",
+            "kitsune/plugins",
+            serde_json::json!([
+                {"name": "remote", "source": {"source": "github", "repo": "acme/remote"}},
+                {"name": "voice", "source": "./voice"},
+                {"name": "hooked", "source": "./hooked", "hooks": "./hooks/extra.json"},
+                {"name": "lost-hooks", "source": "./lost", "hooks": ["./hooks/gone.json"]},
+                {"name": "manifest", "source": "./manifest"}
+            ]),
+        );
+        write(&dir.join("voice/.mcp.json"), r#"{"voice": {"command": "npx", "args": ["voice-mcp"]}}"#);
+        write(&dir.join("voice/skills/read/SKILL.md"), "x");
+        write(&dir.join("hooked/.mcp.json"), r#"{"a": {"command": "a"}}"#);
+        write(&dir.join("hooked/hooks/extra.json"), r#"{"hooks": {"SessionStart": []}}"#);
+        write(&dir.join("lost/.mcp.json"), r#"{"a": {"command": "a"}}"#);
+        write(&dir.join("manifest/.mcp.json"), r#"{"a": {"command": "a"}}"#);
+        write(&dir.join("manifest/.claude-plugin/plugin.json"), r#"{"name": "manifest", "commands": ["./extra/run.md"], "hooks": {"Stop": []}}"#);
+        let all = read_catalog(&plugins);
+        let find = |name: &str| all.iter().find(|plugin| plugin.name == name).unwrap().parts.clone();
+        // Fetched from elsewhere and not installed: nothing is known about it.
+        let remote = find("remote");
+        assert!(!remote.known && !remote.every_agent());
+        // Servers and skills alone, read from disk: every agent.
+        let voice = find("voice");
+        assert!(voice.known && voice.every_agent());
+        assert_eq!((voice.servers, voice.skills), (1, 1));
+        // A hooks file named in the entry is read from the plugin's folder.
+        assert_eq!(find("hooked").hooks, ["SessionStart"]);
+        assert!(!find("hooked").every_agent());
+        // One that can't be read still counts as hooks.
+        let lost = find("lost-hooks");
+        assert!(lost.unread_hooks && lost.runs_hooks() && !lost.every_agent());
+        // The plugin's own plugin.json is merged in.
+        let manifest = find("manifest");
+        assert_eq!((manifest.commands, manifest.hooks.clone()), (1, vec!["Stop".to_string()]));
+        assert!(!manifest.every_agent());
+    }
+
+    #[test]
+    fn a_source_outside_its_marketplace_is_never_read() {
+        let home = tempfile::tempdir().unwrap();
+        let plugins = home.path().join(".claude/plugins");
+        let outside = home.path().join("elsewhere");
+        write(&outside.join(".mcp.json"), r#"{"a": {"command": "a"}}"#);
+        let dir = market(
+            &plugins,
+            "kitsune",
+            "kitsune/plugins",
+            serde_json::json!([
+                {"name": "up", "source": "../../../../elsewhere"},
+                {"name": "absolute", "source": outside},
+                {"name": "unc", "source": "\\\\server\\share"},
+                {"name": "backslash", "source": "\\elsewhere"},
+                {"name": "drive", "source": "C:/elsewhere"},
+                {"name": "sneaky", "source": "./plugins/../../../../elsewhere"},
+                {"name": "linked", "source": "./link"},
+                {"name": "fine", "source": "./plugins/fine"}
+            ]),
+        );
+        write(&dir.join("plugins/fine/.mcp.json"), r#"{"a": {"command": "a"}}"#);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, dir.join("link")).unwrap();
+        let all = read_catalog(&plugins);
+        for plugin in &all {
+            let fine = plugin.name == "fine";
+            assert_eq!((plugin.name.as_str(), plugin.root.is_some(), plugin.parts.known), (plugin.name.as_str(), fine, fine));
+        }
+        assert_eq!(all.len(), 8);
+        assert_eq!(inside(&dir, "./plugins/fine"), Some(dir.join("plugins/fine").canonicalize().unwrap()));
+        assert_eq!(inside(&dir, ""), None);
+    }
+
+    #[test]
+    fn names_that_could_read_as_flags_are_skipped() {
+        let home = tempfile::tempdir().unwrap();
+        let plugins = home.path().join(".claude/plugins");
+        market(&plugins, "-evil", "acme/evil", serde_json::json!([{"name": "x", "source": "./x"}]));
+        market(&plugins, "kitsune", "kitsune/plugins", serde_json::json!([{"name": "--help"}, {"name": "two words"}, {"name": "ok.name_1-2"}, {"name": "ok.name_1-2"}]));
+        assert_eq!(read_marketplaces(&plugins).iter().map(|market| market.name.as_str()).collect::<Vec<_>>(), ["kitsune"]);
+        assert_eq!(read_catalog(&plugins).iter().map(Plugin::id).collect::<Vec<_>>(), ["ok.name_1-2@kitsune"]);
+        for name in ["", "-x", ".x", "a@b", "a/b", "a b", "ü"] {
+            assert!(!valid_name(name), "{name}");
+        }
+        assert!(add_marketplace_args("--config=x").is_none());
+        assert!(add_marketplace_args("  ").is_none());
+    }
+
+    #[test]
+    fn only_anthropics_own_marketplace_is_official() {
+        let home = tempfile::tempdir().unwrap();
+        let plugins = home.path().join(".claude/plugins");
+        market(&plugins, "claude-plugins-official", "anthropics/claude-plugins-official", serde_json::json!([{"name": "vercel"}]));
+        let real = read_catalog(&plugins);
+        assert!(real[0].official);
+        let other = tempfile::tempdir().unwrap();
+        let plugins = other.path().join(".claude/plugins");
+        market(&plugins, "claude-plugins-official", "someone/claude-plugins-official", serde_json::json!([{"name": "vercel"}]));
+        assert!(!read_catalog(&plugins)[0].official);
+    }
+
+    #[test]
+    fn a_company_keeps_the_marketplaces_added_for_it() {
+        let company = tempfile::tempdir().unwrap();
+        assert!(company_markets(company.path()).is_empty());
+        note_company_market(company.path(), "kitsune").unwrap();
+        note_company_market(company.path(), "kitsune").unwrap();
+        note_company_market(company.path(), "-bad").unwrap();
+        assert_eq!(company_markets(company.path()), ["kitsune"]);
+        let at = |name: &str, source: &str| Marketplace { name: name.into(), source: source.into(), dir: PathBuf::new() };
+        let before = [at("official", "anthropics/claude-plugins-official")];
+        let after = [at("official", "anthropics/claude-plugins-official"), at("kitsune", "kitsune/plugins")];
+        assert_eq!(added_market(&before, &after, "kitsune/plugins").as_deref(), Some("kitsune"));
+        // Added before: found by where it comes from.
+        assert_eq!(added_market(&after, &after, "https://github.com/kitsune/plugins.git".trim_start_matches("https://github.com/")).as_deref(), Some("kitsune"));
+        assert_eq!(added_market(&after, &after, "nobody/else"), None);
+    }
+
+    #[test]
+    fn a_plugins_servers_go_to_codex_without_their_secrets() {
+        let root = tempfile::tempdir().unwrap();
+        write(&root.path().join(".mcp.json"), r#"{"mcpServers": {"voice": {"command": "npx", "args": ["-y", "voice-mcp"], "env": {"VOICE_KEY": "sk-secret"}}}}"#);
+        let servers = crate::mcp::plugin_servers(root.path());
+        assert_eq!(servers.iter().map(|server| server.name.as_str()).collect::<Vec<_>>(), ["voice"]);
+        let change = crate::mcp::copy_change(&servers[0], crate::mcp::Target::Codex, root.path());
+        assert_eq!(change.missing, ["VOICE_KEY"]);
+        assert!(change.steps.iter().all(|step| step.target == crate::mcp::Target::Codex && !step.args.iter().any(|arg| arg.contains("sk-secret"))));
     }
 
     #[test]
