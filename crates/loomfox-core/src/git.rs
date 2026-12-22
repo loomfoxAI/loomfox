@@ -138,7 +138,16 @@ pub enum Hooks {
 pub const NOT_A_REPO: &str = "This folder isn't a git repository Loomfox can use.";
 
 /// Settings that would let a repository's own config run a program, overridden on every call.
-const HARDENED: [&str; 12] = [
+/// Replace refs off too (a repository's `refs/replace` would have reads show other content
+/// than its commits hold, and what is pushed), and git's check of each file's stat data at its
+/// strictest.
+const HARDENED: [&str; 18] = [
+    "-c",
+    "core.useReplaceRefs=false",
+    "-c",
+    "core.trustctime=true",
+    "-c",
+    "core.checkStat=default",
     "-c",
     "core.fsmonitor=false",
     "-c",
@@ -588,6 +597,7 @@ fn command_in(dir: Option<&Path>, args: &[&str], hooks: Hooks, drivers: &[String
     command
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
         .stdin(std::process::Stdio::null());
     command
 }
@@ -2030,13 +2040,45 @@ pub fn diff_from(dir: &Path, base: &str) -> Result<Vec<FileDiff>, String> {
         let (_, out, _) = git_output(dir, &["diff", "--no-color", "--no-index", "--", "/dev/null", file])?;
         text.push_str(&out);
     }
+    Ok(split_diff(&text))
+}
+
+/// `git diff` text, one entry per file.
+fn split_diff(text: &str) -> Vec<FileDiff> {
     let mut files: Vec<FileDiff> = Vec::new();
     for chunk in text.split("diff --git ").filter(|chunk| !chunk.trim().is_empty()) {
         let header = chunk.lines().next().unwrap_or_default();
         let path = header.rsplit_once(" b/").map(|(_, path)| path).unwrap_or(header).to_string();
         files.push(FileDiff { path, text: format!("diff --git {chunk}") });
     }
-    Ok(files)
+    files
+}
+
+/// The commit `a` and `b` share most recently (`git merge-base`), by full id.
+pub fn merge_base(repo: &Path, a: &str, b: &str) -> Option<String> {
+    let base = git(repo, &["merge-base", a, b]).ok()?.trim().to_string();
+    (!base.is_empty()).then_some(base)
+}
+
+/// What commit `to` changed since commit `from`, from git's objects alone (tree to tree: no
+/// index, no working files), one entry per file, renames as a delete and an add.
+pub fn diff_commits(repo: &Path, from: &str, to: &str) -> Result<Vec<FileDiff>, String> {
+    Ok(split_diff(&git(repo, &["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", from, to, "--"])?))
+}
+
+/// Each path commit `to` changed since `from` (`git diff-tree -r --raw`, no renames), and
+/// whether it is a submodule's pointer (a gitlink, mode 160000) on either side.
+pub fn changed_paths(repo: &Path, from: &str, to: &str) -> Result<Vec<(String, bool)>, String> {
+    let raw = git(repo, &["diff-tree", "-r", "--raw", "-z", "--no-renames", from, to])?;
+    let mut fields = raw.split('\0').filter(|field| !field.is_empty());
+    let mut paths = Vec::new();
+    while let Some(info) = fields.next() {
+        let path = fields.next().ok_or("git diff-tree gave a change with no path")?;
+        let mut modes = info.trim_start_matches(':').split_whitespace();
+        let gitlink = modes.next() == Some("160000") || modes.next() == Some("160000");
+        paths.push((path.to_string(), gitlink));
+    }
+    Ok(paths)
 }
 
 #[cfg(test)]

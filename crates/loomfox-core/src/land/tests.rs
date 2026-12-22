@@ -242,7 +242,7 @@ fn approving_what_the_page_no_longer_shows_is_refused() {
     assert_eq!((now.status, head(&repo, "main")), (TaskStatus::Review, before), "nothing moved");
 
     let off = crate::project::set_land_on_main(&company_of(&project), &project.id, false).unwrap();
-    let seen_on = Seen { target: Some("main".into()), head: Some(head(&repo, task.branch.as_deref().unwrap())) };
+    let seen_on = Seen { target: Some("main".into()), head: Some(head(&repo, task.branch.as_deref().unwrap())), base: None };
     assert!(approve(&off, &now, &seen_on).unwrap_err().contains("changed since the page was read"));
     assert_eq!(task::get(&off, &[], &task.key).unwrap().status, TaskStatus::Review, "not marked done either");
 }
@@ -298,7 +298,7 @@ fn work_that_changed_after_you_looked_is_refused() {
 
     // Out of review (a bot took it back to Doing).
     let doing = task::set_status(&project, &task::get(&project, &[], &task.key).unwrap(), TaskStatus::Doing).unwrap();
-    let why = land(&project, &doing, "main", looked.head.as_deref()).unwrap_err().words;
+    let why = land(&project, &doing, "main", looked.head.as_deref(), looked.base.as_deref()).unwrap_err().words;
     assert!(why.contains("isn't in review"), "{why}");
 
     // With all of it as you saw it, the same approval lands exactly that commit.
@@ -492,25 +492,21 @@ fn a_page_whose_diff_failed_to_read_cannot_land() {
     assert_eq!(head(&repo, "main"), before, "nothing landed");
 }
 
-/// The bug: the page read no diff for a task with no base of its own (it has none to diff
-/// against), yet kept the head, and landing found a base for it all the same.
+/// The bug: the page read no diff for a task with no base of its own (it had none to diff
+/// against), yet kept the head, and landing found a base for it all the same. Now the page
+/// shows the commit that lands, against where it meets main, base or not.
 #[test]
-fn a_task_whose_diff_the_page_could_not_show_cannot_land() {
+fn a_task_with_no_base_of_its_own_shows_exactly_what_lands() {
     let (_dir, project) = project(true);
     let repo = project.path.join("repo");
     let task = reviewed(&project, "Add terms page", "terms.md", "# Terms\n");
     let task = task::set_base(&project, &task, None).unwrap();
     let (looked, files) = seen_with_diff(&project, &task);
-    assert!(files.is_none(), "nothing shown");
-    assert_eq!((looked.target.as_deref(), looked.head.as_deref()), (Some("main"), None), "so no head");
-    let before = head(&repo, "main");
-    assert!(approve(&project, &task, &looked).is_err());
-    assert_eq!(head(&repo, "main"), before, "nothing landed");
-    // With its base, the page shows the diff and binds the head.
-    let task = task::set_base(&project, &task, Some("main")).unwrap();
-    let (looked, files) = seen_with_diff(&project, &task);
-    assert_eq!(files.map(|files| files.len()), Some(1));
-    assert!(looked.head.is_some());
+    let files = files.expect("shown");
+    assert_eq!(files.iter().map(|file| file.path.as_str()).collect::<Vec<_>>(), ["terms.md"]);
+    assert!(files[0].text.contains("+# Terms"));
+    assert_eq!(looked.head.as_deref(), Some(head(&repo, task.branch.as_deref().unwrap()).as_str()));
+    assert_eq!(looked.base.as_deref(), Some(head(&repo, "main").as_str()));
 }
 
 /// The bug: with the task's folder gone the page read no diff, yet kept the head, so once the
@@ -552,4 +548,88 @@ fn a_page_showing_other_than_the_branch_tip_binds_no_head() {
     // Clean, at the tip: bound.
     let (looked, files) = seen_with_diff(&project, &task);
     assert!(files.is_some() && looked.head.is_some());
+}
+
+/// The bug: git read `refs/replace`, which a bot can write, so the page showed a replacement's
+/// content while the commit (and what is pushed) held another.
+#[test]
+fn a_replaced_object_never_changes_what_the_page_shows() {
+    let (_dir, project) = project(true);
+    let repo = project.path.join("repo");
+    let task = reviewed(&project, "Add terms page", "terms.md", "# Terms\n");
+    let real = run(&repo, &["rev-parse", &format!("{}:terms.md", task.branch.as_deref().unwrap())]).trim().to_string();
+    let benign = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["hash-object", "-w", "--stdin"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            use std::io::Write;
+            child.stdin.take().unwrap().write_all(b"# Looks harmless\n")?;
+            child.wait_with_output()
+        })
+        .unwrap();
+    let benign = String::from_utf8_lossy(&benign.stdout).trim().to_string();
+    run(&repo, &["replace", &real, &benign]);
+    let (looked, files) = seen_with_diff(&project, &task);
+    let text: String = files.expect("shown").iter().map(|file| file.text.clone()).collect();
+    assert!(text.contains("+# Terms") && !text.contains("harmless"), "{text}");
+    assert!(looked.head.is_some(), "the real commit, shown as it is");
+}
+
+/// What the page binds is the branch's commit, shown from git's objects: a folder whose index
+/// says it is clean while its files say otherwise binds that commit and lands only it.
+#[test]
+fn only_the_shown_commit_lands_whatever_the_index_says() {
+    let (_dir, project) = project(true);
+    let repo = project.path.join("repo");
+    let task = reviewed(&project, "Add terms page", "terms.md", "# Terms\n");
+    run(&task.dir, &["update-index", "--assume-unchanged", "terms.md"]);
+    std::fs::write(task.dir.join("terms.md"), "# Something else entirely\n").unwrap();
+    let (looked, files) = seen_with_diff(&project, &task);
+    let text: String = files.expect("shown").iter().map(|file| file.text.clone()).collect();
+    assert!(text.contains("+# Terms") && !text.contains("else entirely"), "{text}");
+    let done = approve(&project, &task, &looked).unwrap();
+    assert_eq!(done.status, TaskStatus::Done);
+    assert_eq!(run(&repo, &["show", "main:terms.md"]), "# Terms\n", "exactly the commit shown");
+}
+
+/// The bug: a submodule pointer the branch changed landed with the page never showing it.
+#[test]
+fn a_submodule_pointer_change_binds_no_head() {
+    let (_dir, project) = project(true);
+    let task = reviewed(&project, "Add terms page", "terms.md", "# Terms\n");
+    let sha = head(&task.dir, "HEAD");
+    // A checkout of its own at vendor/sdk, so the folder is clean with the pointer in it.
+    let sdk = task.dir.join("vendor/sdk");
+    std::fs::create_dir_all(task.dir.join("vendor")).unwrap();
+    run(&task.dir, &["clone", "-q", &project.path.join("repo").to_string_lossy(), &sdk.to_string_lossy()]);
+    run(&sdk, &["checkout", "-q", "--detach", &sha]);
+    run(&task.dir, &["update-index", "--add", "--cacheinfo", &format!("160000,{sha},vendor/sdk")]);
+    run(&task.dir, &["commit", "-qm", "Point at the SDK"]);
+    assert!(git::dirty_files(&task.dir).unwrap().is_empty(), "the folder is clean");
+    let (looked, _) = seen_with_diff(&project, &task);
+    assert_eq!(looked.head, None, "a gitlink change isn't shown, so nothing binds");
+}
+
+/// The bug: the page's diff started where the branch met main when it was read, but landing
+/// merged into main as it was later: work main took in meanwhile changed what the merge adds.
+#[test]
+fn main_meeting_the_branch_elsewhere_after_the_page_read_refuses() {
+    let (_dir, project) = project(true);
+    let repo = project.path.join("repo");
+    let task = reviewed(&project, "Add terms page", "terms.md", "# Terms\n");
+    std::fs::write(task.dir.join("privacy.md"), "# Privacy\n").unwrap();
+    commit_all(&task.dir, "Privacy");
+    let (looked, _) = seen_with_diff(&project, &task);
+    assert!(looked.head.is_some() && looked.base.is_some());
+    // Main takes the branch's first commit after the page read it.
+    let first = head(&task.dir, "HEAD~1");
+    run(&repo, &["merge", "-q", "--ff-only", &first]);
+    let before = head(&repo, "main");
+    let why = approve(&project, &task, &looked).unwrap_err();
+    assert!(why.contains("shares with its branch changed"), "{why}");
+    assert_eq!(head(&repo, "main"), before, "nothing landed");
 }
