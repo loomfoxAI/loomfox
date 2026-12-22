@@ -2506,6 +2506,11 @@ mod tests {
                 self.add(&self.transcript, serde_json::json!({"type": "assistant", "timestamp": stamp(ago), "message": {"content": [{"type": "tool_use", "id": id, "name": "Bash", "input": {"command": command}}]}}));
             }
 
+            fn edit(&self, ago: u64, id: &str, file: &str, new: &str) {
+                self.status(ago, "working", "PreToolUse");
+                self.add(&self.transcript, serde_json::json!({"type": "assistant", "timestamp": stamp(ago), "message": {"content": [{"type": "tool_use", "id": id, "name": "Edit", "input": {"file_path": file, "old_string": "old", "new_string": new}}]}}));
+            }
+
             fn result(&self, ago: u64, id: &str) {
                 self.add(&self.transcript, serde_json::json!({"type": "user", "timestamp": stamp(ago), "message": {"content": [{"type": "tool_result", "tool_use_id": id, "content": "done"}]}}));
             }
@@ -2558,6 +2563,87 @@ mod tests {
             cx.simulate_click(folded.center(), gpui::Modifiers::default());
             cx.run_until_parked();
             assert!(cx.debug_bounds("dm-trace-1-0").is_some() && cx.debug_bounds("dm-trace-1-1").is_some(), "both steps");
+        }
+
+        /// The report: chat never showed what a bot changed. A live edit's lines are open as they
+        /// come, the newest one's only; they fold once it answers, and the files it changed stay
+        /// named over the answer.
+        #[gpui::test]
+        fn a_bots_edits_show_their_lines_in_a_dm(cx: &mut TestAppContext) {
+            let (dir, company, shell, cx) = open_dm(cx, "reed");
+            let steps = Steps::start(dir.path(), &company, "reed", 30);
+            steps.say(31, "GOD", "Fix the totals");
+            steps.prompt(30, "Fix the totals");
+            steps.edit(28, "e1", "src/a.rs", "one");
+            thinking(&shell, cx, "");
+            redraw(&shell, cx);
+            let small = cx.debug_bounds("dm-run-1-0-0-diff").expect("open while the edit runs");
+            steps.result(27, "e1");
+            steps.edit(26, "e2", "src/a.rs", "one\ntwo\nthree");
+            redraw(&shell, cx);
+            assert!(cx.debug_bounds("dm-run-1-0-0-diff").unwrap().size.height > small.size.height, "more edits to the file join it");
+            steps.result(25, "e2");
+            steps.call(24, "t1", "cargo test");
+            steps.result(23, "t1");
+            steps.edit(22, "e3", "src/b.rs", "new");
+            redraw(&shell, cx);
+            assert!(cx.debug_bounds("dm-run-1-0-2-diff").is_some() && cx.debug_bounds("dm-run-1-0-0-diff").is_none(), "only the newest is open");
+            assert!(cx.debug_bounds("dm-run-1-0-0").is_some());
+            steps.result(20, "e3");
+            steps.say(5, "reed", "Fixed.");
+            steps.status(4, "ready", "Stop");
+            shell.update(cx, |shell, _| (shell.direct.busy, shell.direct.busy_since) = (None, None));
+            redraw(&shell, cx);
+            assert!(cx.debug_bounds("dm-trace-1-0").is_none(), "its steps are folded");
+            let changed = cx.debug_bounds("dm-trace-1-changed").expect("what it changed stays");
+            assert!(cx.debug_bounds("dm-trace-1-changed-f0").is_none(), "folded");
+            cx.simulate_click(changed.center(), gpui::Modifiers::default());
+            cx.run_until_parked();
+            let second = cx.debug_bounds("dm-trace-1-changed-f1").expect("a row for each file");
+            assert!(cx.debug_bounds("dm-trace-1-changed-f1-diff").is_none());
+            cx.simulate_click(second.center(), gpui::Modifiers::default());
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("dm-trace-1-changed-f1-diff").is_some(), "its lines");
+        }
+
+        /// A long change shows its first lines, and the rest when asked.
+        #[gpui::test]
+        fn a_long_change_shows_the_rest_when_asked(cx: &mut TestAppContext) {
+            let (dir, company, shell, cx) = open_dm(cx, "reed");
+            let steps = Steps::start(dir.path(), &company, "reed", 30);
+            steps.say(31, "GOD", "Write it");
+            steps.prompt(30, "Write it");
+            steps.edit(28, "e1", "src/a.rs", &(0..60).map(|n| format!("line {n}\n")).collect::<String>());
+            thinking(&shell, cx, "");
+            redraw(&shell, cx);
+            let short = cx.debug_bounds("dm-run-1-0-0-diff").unwrap().size.height;
+            shell.update(cx, |shell, cx| {
+                shell.ch.trace_open.insert("dm-run-1-0-0-more".into(), true);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("dm-run-1-0-0-diff").unwrap().size.height > short + gpui::px(300.0));
+            assert!(cx.debug_bounds("dm-run-1-0-0-more").is_none(), "nothing more to show");
+        }
+
+        /// An edit you said no to names no changed file, live or answered.
+        #[gpui::test]
+        fn a_denied_edit_shows_no_change(cx: &mut TestAppContext) {
+            let (dir, company, shell, cx) = open_dm(cx, "reed");
+            let steps = Steps::start(dir.path(), &company, "reed", 30);
+            steps.say(31, "GOD", "Fix it");
+            steps.prompt(30, "Fix it");
+            steps.edit(28, "e1", "src/a.rs", "one");
+            let no = "The user doesn't want to proceed with this tool use. The tool use was rejected.";
+            steps.add(&steps.transcript, serde_json::json!({"type": "user", "timestamp": stamp(20), "message": {"content": [{"type": "tool_result", "tool_use_id": "e1", "is_error": true, "content": no}]}}));
+            thinking(&shell, cx, "");
+            redraw(&shell, cx);
+            assert!(cx.debug_bounds("dm-run-1-0-0").is_some() && cx.debug_bounds("dm-run-1-0-0-diff").is_none());
+            steps.say(5, "reed", "Left as it was.");
+            steps.status(4, "ready", "Stop");
+            shell.update(cx, |shell, _| (shell.direct.busy, shell.direct.busy_since) = (None, None));
+            redraw(&shell, cx);
+            assert!(cx.debug_bounds("dm-trace-1").is_some() && cx.debug_bounds("dm-trace-1-changed").is_none());
         }
 
         /// The same conversation at a channel's side shows the same steps and questions; and Code's

@@ -12,6 +12,7 @@ use gpui::{AnyElement, ClipboardItem, Context, FontWeight, SharedString, StyledT
 use loomfox_core::run_trace::{Ask, FilesVerb, Item, PlanState, State, Trace};
 
 use crate::data::{CompanyView, DispatchView, Turn};
+use crate::shell::organisms::ai::changes::{file_name, newest_edit};
 use crate::shell::organisms::ai::model::{Copied, elapsed, files_words, turn_copy};
 use crate::shell::organisms::ai::trace::{Words, kids, words};
 use crate::shell::Shell;
@@ -22,7 +23,7 @@ use crate::shell::pages::onboarding::probed;
 use crate::tokens::brand;
 use crate::tokens::icons::{
     BRAIN, CHECK, CHEVRON_DOWN, CHEVRON_RIGHT, CIRCLE, CIRCLE_CHECK, CIRCLE_X, COPY, EXTERNAL_LINK, FILE_CODE, FILE_TEXT, FLASK_CONICAL, GLOBE,
-    LAYERS, PENCIL, ROUTE, SQUARE_TERMINAL, X, icon,
+    LAYERS, ROUTE, SQUARE_TERMINAL, X, icon,
 };
 use crate::tokens::theme::Theme;
 use crate::ui::button::{Button, ButtonSize, ButtonVariant};
@@ -124,6 +125,24 @@ pub(crate) fn final_said(session: &loomfox_core::usage::Session, replied: u64) -
     loomfox_core::run_trace::final_said(&text, replied)
 }
 
+/// The files run `run` changed in the turn it posted in at `at`, for a post of it that isn't its
+/// newest: none unless the post is that turn's last (`later`: when the run posted after it). Reads
+/// the trace already kept while its files are as they were.
+pub(in crate::shell) fn changed_by(run: &DispatchView, at: u64, later: &[u64]) -> Vec<loomfox_core::run_diff::ChangedFile> {
+    let Some(session) = run.session.as_ref() else { return Vec::new() };
+    let codex = session.agent == "codex";
+    let files = if codex { session.conversation.as_deref().and_then(codex_rollout).into_iter().collect() } else { session.transcripts.clone() };
+    let window = |trace: &Trace, at: u64| crate::shell::organisms::ai::model::window_of(&trace.turns, at);
+    TRACES
+        .lock()
+        .map(|mut cache| {
+            let trace = cache.kept(&files, &session.file, run.live, codex);
+            let turn = window(trace, at);
+            if turn.is_none() || later.iter().any(|later| window(trace, *later) == turn) { Vec::new() } else { trace.changed(turn) }
+        })
+        .unwrap_or_default()
+}
+
 /// Codex's rollout for conversation `thread`, looked up at most every [`LOOK_AGAIN`] seconds
 /// while there is none.
 fn codex_rollout(thread: &str) -> Option<std::path::PathBuf> {
@@ -160,15 +179,6 @@ pub(in crate::shell) fn worked_words(secs: u64) -> String {
 /// How long, for a folded row: "18s", "1m 12s".
 fn took(secs: Option<u64>) -> Option<String> {
     secs.filter(|secs| *secs > 0).map(elapsed)
-}
-
-/// `path` inside `worktree`, else as it is.
-fn short_path(path: &str, worktree: Option<&std::path::Path>) -> String {
-    worktree
-        .and_then(|worktree| std::path::Path::new(path).strip_prefix(worktree).ok())
-        .map(|rest| rest.display().to_string())
-        .filter(|rest| !rest.is_empty())
-        .unwrap_or_else(|| path.to_string())
 }
 
 /// What a call waiting for your OK names, and whether that is outside the project (`worktree`): a
@@ -536,10 +546,12 @@ impl Shell {
             let mark = icon(LAYERS).size(px(14.0)).text_color(theme.muted_foreground).into_any_element();
             rows.push(self.trace_row(&all_key, true, false, mark, State::Done, words, theme, cx));
         }
+        // While it works, what it changed last shows its lines.
+        let working = run.live && turn.is_none_or(|turn| turn + 1 == trace.turns.len()) && matches!(turn_of(run), Turn::Working { .. } | Turn::Asking);
+        let newest = working.then(|| newest_edit(trace, turn)).flatten();
         for (ix, item) in items.into_iter().skip(hidden) {
             let row_key = format!("{key}-{ix}");
-            let lines = trace.meta.get(ix).and_then(|meta| meta.lines);
-            rows.extend(self.trace_item(company, run, item, lines, &row_key, worktree.as_deref(), theme, cx));
+            rows.extend(self.trace_item(company, run, item, newest == Some(ix), &row_key, worktree.as_deref(), theme, cx));
         }
         // Of one turn, only what it handed out: a session that lives for hours has many.
         let from = turn.and_then(|turn| trace.turns.get(turn)).copied().unwrap_or(run.started);
@@ -554,14 +566,14 @@ impl Shell {
         (!rows.is_empty()).then(|| div().mt_1().max_w(px(640.0)).flex().flex_col().children(rows).into_any_element())
     }
 
-    /// One item's rows. `lines`: what its edits added and removed, when its calls said.
+    /// One item's rows. `newest`: it is what the bot changed last, and it still works.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::shell) fn trace_item(
         &self,
         company: &CompanyView,
         run: &DispatchView,
         item: &Item,
-        lines: Option<(usize, usize)>,
+        newest: bool,
         key: &str,
         worktree: Option<&std::path::Path>,
         theme: &Theme,
@@ -602,7 +614,7 @@ impl Shell {
                     out.extend(self.test_rows(key, target, *secs, tests, open, theme, cx));
                     return out;
                 }
-                let shown = if command { target.trim().to_string() } else { format!("{tool} {}", short_path(target, worktree)).trim_end().to_string() };
+                let shown = if command { target.trim().to_string() } else { format!("{tool} {}", file_name(target, worktree)).trim_end().to_string() };
                 if *ask == Some(Ask::Waiting) && *state == State::Running {
                     let (asked, outside) = if command { (shown.clone(), false) } else { asked_target(target, worktree) };
                     let asked = if command { asked } else { format!("{tool} {asked}").trim_end().to_string() };
@@ -655,13 +667,13 @@ impl Shell {
                     out.push(Self::trace_nest(nest));
                 }
             },
-            Item::Files { verb, targets, state } => {
-                let shown: Vec<String> = targets.iter().map(|target| short_path(target, worktree)).collect();
-                let (bold, mono, dim) = files_words(*verb, &shown, lines, *state == State::Running);
+            Item::Files { verb: FilesVerb::Edit, .. } => out.extend(self.edit_rows(item, key, worktree, newest, theme, cx)),
+            Item::Files { verb, targets, state, .. } => {
+                let shown: Vec<String> = targets.iter().map(|target| file_name(target, worktree)).collect();
+                let (bold, mono, dim) = files_words(*verb, &shown, None, *state == State::Running);
                 // One file is the row itself; more list under it.
                 let more = more && shown.len() > 1;
-                let still = if *verb == FilesVerb::Read { FILE_TEXT } else { PENCIL };
-                let mark = self.trace_mark(key, *state, still, theme, cx);
+                let mark = self.trace_mark(key, *state, FILE_TEXT, theme, cx);
                 out.push(self.trace_row(key, more, open, mark, *state, words(bold, mono, dim), theme, cx));
                 if open && more {
                     let rows = targets
@@ -680,7 +692,7 @@ impl Shell {
                                 .child(div().min_w_0().truncate().child(selectable_text::text(
                                     &self.ch.select,
                                     format!("{key}-f{k}"),
-                                    StyledText::new(SharedString::from(short_path(target, worktree))),
+                                    StyledText::new(SharedString::from(file_name(target, worktree))),
                                 )))
                                 .into_any_element()
                         })
@@ -983,8 +995,7 @@ impl Shell {
                         .take(3)
                         .rev()
                         .flat_map(|(ix, item)| {
-                            let lines = trace.meta.get(ix).and_then(|meta| meta.lines);
-                            self.trace_item(company, other, item, lines, &format!("{sub_key}-{ix}"), worktree.as_deref(), theme, cx)
+                            self.trace_item(company, other, item, false, &format!("{sub_key}-{ix}"), worktree.as_deref(), theme, cx)
                         })
                         .collect();
                     card = card.child(Self::trace_nest(steps));

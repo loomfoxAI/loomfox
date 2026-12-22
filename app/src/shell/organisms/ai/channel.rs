@@ -105,7 +105,14 @@ impl Shell {
         if open && let Some(rows) = self.trace_view_of(company, run, trace, line.turn, copied, key, theme, cx) {
             out.push(ai::kids(vec![rows]));
         }
-        out
+        // The files its turn changed stay named with its steps folded; while it works, opened
+        // steps say it already.
+        if !(working && open) {
+            let worktree = run.session.as_ref().and_then(|session| session.worktree.clone());
+            out.extend(self.changed_rows(&trace.changed(line.turn), worktree.as_deref(), working, key, theme, cx));
+        }
+        // One block: its rows sit together whatever gap the answer's parts have.
+        vec![div().w_full().min_w_0().flex().flex_col().children(out).into_any_element()]
     }
 
     /// A checkpoint row for each commit run `run` made in its folder, once it isn't working.

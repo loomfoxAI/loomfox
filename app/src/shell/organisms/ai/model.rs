@@ -76,7 +76,8 @@ fn step_count(item: &Item) -> usize {
         Item::Thinking { .. } | Item::Plan { .. } => 0,
         Item::Call { ask: Some(Ask::Denied | Ask::Unanswered | Ask::Refused), .. } => 0,
         Item::Call { .. } => 1,
-        Item::Files { targets, .. } => targets.len(),
+        // An edit you said no to is no step, as a command you said no to.
+        Item::Files { targets, changes, .. } => targets.iter().filter(|target| loomfox_core::run_trace::unmade(changes, target) != Some("denied by you")).count(),
         Item::Sources { sources } => sources.len(),
     }
 }
@@ -145,9 +146,14 @@ pub(in crate::shell) fn turn_state<'a>(items: impl IntoIterator<Item = &'a Item>
     }
 }
 
-/// The steps in `items` that failed (each counted as in [`steps`]).
+/// The steps in `items` that failed (each counted as in [`steps`]); of an edits row, only the
+/// files whose edits failed.
 pub(in crate::shell) fn failed_steps<'a>(items: impl IntoIterator<Item = &'a Item>) -> usize {
-    items.into_iter().filter(|item| shows(item) && item.state() == State::Failed).map(step_count).sum()
+    let failed = |item: &Item| match item {
+        Item::Files { targets, changes, .. } if !changes.is_empty() => targets.iter().filter(|target| loomfox_core::run_trace::unmade(changes, target) == Some("failed")).count(),
+        item => step_count(item),
+    };
+    items.into_iter().filter(|item| shows(item) && item.state() == State::Failed).map(failed).sum()
 }
 
 /// A folded turn line's dim words after its label: how many of its steps failed, "interrupted"
@@ -245,12 +251,15 @@ pub(in crate::shell) fn turn_copy(trace: &Trace, turn: Option<usize>, answer: &s
                 block.push("```".to_string());
                 body.push(block.join("\n"));
             },
-            Item::Files { verb, targets, state } => {
+            Item::Files { verb, targets, state, changes } => {
                 head.push(if *verb == FilesVerb::Read { "Read" } else { "Edited" }.to_string());
                 head.extend(meta.and_then(|meta| meta.at).map(at));
                 head.push(ended(*state).to_string());
                 head.extend(meta.and_then(|meta| meta.lines).filter(|(added, removed)| added + removed > 0).map(|(added, removed)| format!("+{added} −{removed}")));
-                body.extend(targets.iter().map(|target| format!("- {target}")));
+                body.extend(targets.iter().map(|target| match loomfox_core::run_trace::unmade(changes, target) {
+                    Some(how) => format!("- {target} ({how})"),
+                    None => format!("- {target}"),
+                }));
             },
             Item::Plan { .. } | Item::Sources { .. } => {
                 let log = item.log();
@@ -607,6 +616,18 @@ mod tests {
     use super::*;
     use loomfox_core::run_trace::{Meta, PlanStep};
 
+    /// One failed edit among made ones, and one you said no to: only the failed one failed, and
+    /// the one you denied is no step.
+    #[test]
+    fn an_edits_row_counts_its_own_failures() {
+        let edit = |id: &str, file: &str| serde_json::json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": id, "name": "Edit", "input": {"file_path": file, "old_string": "a", "new_string": "b"}}]}});
+        let ended = |id: &str, said: &str, error: bool| serde_json::json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": id, "content": said, "is_error": error}]}});
+        let denied = "The user doesn't want to proceed with this tool use.";
+        let text: Vec<String> = [edit("1", "a.rs"), ended("1", "ok", false), edit("2", "b.rs"), ended("2", denied, true), edit("3", "c.rs"), ended("3", "File has not been read yet.", true)].iter().map(|line| line.to_string()).collect();
+        let trace = loomfox_core::run_trace::read(&text.join("\n"), &[], false);
+        assert_eq!((trace.items.len(), steps(&trace.items), failed_steps(&trace.items)), (1, 2, 1));
+    }
+
     #[test]
     fn a_call_row_says_what_it_does_or_did_first() {
         let words = |state, ask, shown: &str| call_words("Bash", shown, state, ask, Some("3s".into()));
@@ -679,7 +700,7 @@ mod tests {
                 (call("gh search repos", State::Done), 0, None),
                 (Item::Thinking { secs: Some(6), text: String::new(), state: State::Done }, 1, None),
                 (call("git clone --depth 1 github.com/biomejs/biome", State::Done), 1, Some(0)),
-                (Item::Files { verb: FilesVerb::Read, targets: vec!["CONTRIBUTING.md".into()], state: State::Done }, 1, Some(0)),
+                (Item::Files { verb: FilesVerb::Read, targets: vec!["CONTRIBUTING.md".into()], state: State::Done, changes: vec![] }, 1, Some(0)),
                 (call("cargo test -p biome_js_formatter", State::Running), 1, Some(1)),
             ],
             Some(plan),
@@ -701,7 +722,7 @@ mod tests {
             vec![
                 (Item::Thinking { secs: Some(6), text: String::new(), state: State::Done }, 0, None),
                 (call("cargo build", State::Done), 0, None),
-                (Item::Files { verb: FilesVerb::Read, targets: vec!["a.rs".into(), "b.rs".into()], state: State::Done }, 0, None),
+                (Item::Files { verb: FilesVerb::Read, targets: vec!["a.rs".into(), "b.rs".into()], state: State::Done, changes: vec![] }, 0, None),
             ],
             None,
         );
@@ -780,7 +801,7 @@ mod tests {
             exit: None,
         };
         items.push((heredoc, 1, None));
-        items.push((Item::Files { verb: FilesVerb::Edit, targets: vec!["src/a.rs".into(), "src/b.rs".into()], state: State::Done }, 1, None));
+        items.push((Item::Files { verb: FilesVerb::Edit, targets: vec!["src/a.rs".into(), "src/b.rs".into()], state: State::Done, changes: vec![] }, 1, None));
         let mut t = trace(items, None);
         t.commands.insert("h1".into(), "cat > /tmp/notes.md <<'EOF'\nline one\nline two\nEOF".into());
         let copied = turn_copy(&t, Some(1), "Got it, Reed.", "Wren · claude · Run 10 total · 10h 39m · done");

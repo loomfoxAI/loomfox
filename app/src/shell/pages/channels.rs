@@ -3956,8 +3956,22 @@ impl Shell {
             let line = crate::shell::organisms::ai::channel::answer_line(run, &trace, Some(when), loomfox_core::time::now_secs());
             crate::shell::organisms::ai::model::turn_copy(&trace, line.turn, &post.text, &answer_status(&post.by_name, run, &trace, session, ended, line.state))
         });
-        let run_line: Vec<AnyElement> =
-            trace_run.map(|run| self.answer_trace(company, run, &trace, Some(when), !task_card_shows(company, run, owners), copied.as_ref(), &trace_key, theme, cx)).unwrap_or_default();
+        let run_line: Vec<AnyElement> = match trace_run {
+            Some(run) => self.answer_trace(company, run, &trace, Some(when), !task_card_shows(company, run, owners), copied.as_ref(), &trace_key, theme, cx),
+            // An earlier answer of a run that has posted since, or works again: what it changed.
+            None => post
+                .run
+                .filter(|_| !you)
+                .and_then(|n| company.home.dispatches.iter().find(|run| run.n == n))
+                .map(|run| {
+                    let posts = data.map(|data| data.posts.as_slice()).unwrap_or_default();
+                    let later: Vec<u64> = posts.iter().skip_while(|other| other.id != post.id).skip(1).filter(|other| other.run == post.run).filter_map(|other| loomfox_core::time::parse_rfc3339(&other.ts)).collect();
+                    let files = crate::shell::organisms::run_trace::changed_by(run, when, &later);
+                    let worktree = run.session.as_ref().and_then(|session| session.worktree.clone());
+                    self.changed_rows(&files, worktree.as_deref(), false, &trace_key, theme, cx)
+                })
+                .unwrap_or_default(),
+        };
         let place = self.ch.data.as_ref().and_then(|data| company.channels.iter().find(|channel| channel.name == data.name)).map(|channel| {
             let project = channel.project.as_deref().and_then(|id| company.projects.iter().find(|project| project.id == id)).map(|project| project.name.clone());
             (channel.name.clone(), project.unwrap_or_else(|| format!("#{}", channel.name)))
@@ -5541,6 +5555,76 @@ mod tests {
             cx.update(|window, _| window.refresh());
             cx.run_until_parked();
             assert!(cx.debug_bounds("ch-waking-main-reed-ask-confirm").is_some());
+        }
+
+        /// A woken bot's edit shows its lines as it makes it; once it posted, the files it changed
+        /// stay named over the answer, and over the earlier answer of the same session.
+        #[gpui::test]
+        fn a_bots_edits_show_their_lines_in_a_channel(cx: &mut TestAppContext) {
+            use std::io::Write;
+            let (dir, root, company) = root();
+            let (shell, cx) = open(cx, &root);
+            let now = loomfox_core::time::now_secs();
+            let stamp = |ago: u64| loomfox_core::time::rfc3339(std::time::UNIX_EPOCH + std::time::Duration::from_secs(now - ago));
+            let (file, transcript) = (dir.path().join("session.jsonl"), dir.path().join("transcript.jsonl"));
+            let write = |file: &Path, line: serde_json::Value| writeln!(std::fs::OpenOptions::new().create(true).append(true).open(file).unwrap(), "{line}").unwrap();
+            let prompt = |ago: u64| write(&transcript, serde_json::json!({"type": "user", "timestamp": stamp(ago), "message": {"content": "Go"}}));
+            let edit = |ago: u64, id: &str, name: &str, new: &str| {
+                let input = serde_json::json!({"file_path": name, "old_string": "old", "new_string": new});
+                write(&transcript, serde_json::json!({"type": "assistant", "timestamp": stamp(ago), "message": {"content": [{"type": "tool_use", "id": id, "name": "Edit", "input": input}]}}));
+            };
+            let made = |ago: u64, id: &str| write(&transcript, serde_json::json!({"type": "user", "timestamp": stamp(ago), "message": {"content": [{"type": "tool_result", "tool_use_id": id, "content": "ok"}]}}));
+            write(&file, serde_json::json!({"ts": stamp(90), "event": "start", "agent": "claude", "fox": "reed"}));
+            prompt(90);
+            edit(85, "e1", "src/a.rs", "one");
+            let run = |live: bool, state: loomfox_core::task_state::TaskState| crate::data::DispatchView {
+                n: 7,
+                worker: Some("reed".into()),
+                channel: Some("general".into()),
+                started: now - 90,
+                live,
+                session: Some(loomfox_core::usage::Session { agent: "claude".into(), file: file.clone(), transcripts: vec![transcript.clone()], turn_started: Some(now - 90), ..Default::default() }),
+                state: Some(state),
+                ..Default::default()
+            };
+            let show = |cx: &mut VisualTestContext, run: crate::data::DispatchView, reading: bool, posts: &[(&str, u64)]| {
+                shell.update_in(cx, |shell, _, cx| {
+                    let item = Reading { channel: "general".into(), thread: "t".into(), post: "t".into(), worker: "reed".into(), n: 7, since: now - 90, talking: true, session: None, given: None };
+                    shell.ch.reading = if reading { vec![item] } else { Vec::new() };
+                    shell.companies.iter_mut().find(|each| each.path == company).unwrap().home.dispatches = vec![run];
+                    let data = shell.ch.data.as_mut().unwrap();
+                    data.posts = posts.iter().map(|(id, ago)| Post { id: (*id).into(), ts: stamp(*ago), by: "reed".into(), text: "Done.".into(), run: Some(7), ..Default::default() }).collect();
+                    cx.notify();
+                });
+                cx.update(|window, _| window.refresh());
+                cx.run_until_parked();
+            };
+            let working = || loomfox_core::task_state::TaskState::Working { detail: None };
+            show(cx, run(true, working()), true, &[]);
+            let small = cx.debug_bounds("ch-waking-main-reed-0-diff").expect("open while the edit runs").size.height;
+            made(84, "e1");
+            edit(83, "e2", "src/a.rs", "one\ntwo\nthree");
+            show(cx, run(true, working()), true, &[]);
+            assert!(cx.debug_bounds("ch-waking-main-reed-0-diff").unwrap().size.height > small, "it grows as more is changed");
+            made(80, "e2");
+            show(cx, run(false, loomfox_core::task_state::TaskState::Done), false, &[("p1", 70)]);
+            // Once the new post has come in: a click as its entrance ends is lost.
+            std::thread::sleep(changes::paced(motion::ENTER * 2));
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            let changed = cx.debug_bounds("ch-trace-post-p1-changed").expect("what it changed stays");
+            assert!(cx.debug_bounds("ch-trace-post-p1-changed-diff").is_none(), "folded");
+            // On its words: the rest of the line is the post's, which opens its thread.
+            cx.simulate_click(changed.origin + gpui::point(gpui::px(50.0), gpui::px(14.0)), gpui::Modifiers::default());
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("ch-trace-post-p1-changed-diff").is_some());
+            // The same session answers again, with an edit of its own.
+            prompt(50);
+            edit(45, "e3", "src/b.rs", "new");
+            made(44, "e3");
+            show(cx, run(false, loomfox_core::task_state::TaskState::Done), false, &[("p1", 70), ("p2", 30)]);
+            assert!(cx.debug_bounds("ch-trace-post-p1-changed").is_some(), "the earlier answer keeps its own");
+            assert!(cx.debug_bounds("ch-trace-post-p2-changed").is_some());
         }
 
         /// Reed asks in #general to run `target`: the card his agent's hook files there.
