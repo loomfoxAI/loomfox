@@ -310,11 +310,42 @@ pub fn read_project_json(folder: &Path) -> Vec<Server> {
 
 /// The servers installed plugins bring: each plugin's `.mcp.json` (with or without its
 /// `mcpServers` wrapper), named as `claude mcp list` names them (`plugin:<plugin>:<server>`).
+/// Which plugins are turned on or off: `enabledPlugins` (`name@marketplace` → bool) in Claude
+/// Code's user settings, the `settings.json` beside its `plugins` folder. An installed plugin it
+/// doesn't name is on.
+pub fn read_enabled(plugins: &Path) -> HashMap<String, bool> {
+    let Some(settings) = plugins.parent().and_then(|dir| read_json(&dir.join("settings.json"))) else { return HashMap::new() };
+    settings.get("enabledPlugins").and_then(Value::as_object).map(|all| all.iter().filter_map(|(id, on)| Some((id.clone(), on.as_bool()?))).collect()).unwrap_or_default()
+}
+
+/// Whether the installed plugin `id` (`name@marketplace`) is turned on.
+pub fn is_enabled(enabled: &HashMap<String, bool>, id: &str) -> bool {
+    enabled.get(id).copied().unwrap_or(true)
+}
+
+/// The installed plugin called `name` (as `plugin:<name>:<server>` names it): its
+/// `name@marketplace`, what `claude plugin enable` / `disable` take (a bare name can be in two
+/// marketplaces).
+pub fn installed_plugin(home: &Path, name: &str) -> Option<String> {
+    let installed = read_json(&home.join(".claude/plugins/installed_plugins.json"))?;
+    installed.get("plugins")?.as_object()?.keys().find(|id| id.split('@').next() == Some(name)).cloned()
+}
+
+/// `claude plugin enable` / `disable`'s arguments.
+pub fn plugin_switch_args(id: &str, on: bool) -> Vec<String> {
+    vec!["plugin".into(), if on { "enable" } else { "disable" }.into(), id.to_string()]
+}
+
 pub fn read_plugins(home: &Path) -> Vec<Server> {
     let Some(installed) = read_json(&home.join(".claude/plugins/installed_plugins.json")) else { return Vec::new() };
     let Some(plugins) = installed.get("plugins").and_then(Value::as_object) else { return Vec::new() };
+    // A plugin turned off brings no servers.
+    let enabled = read_enabled(&home.join(".claude/plugins"));
     let mut servers = Vec::new();
     for (key, installs) in plugins {
+        if !is_enabled(&enabled, key) {
+            continue;
+        }
         let plugin = key.split('@').next().unwrap_or(key).to_string();
         let Some(path) = installs.as_array().and_then(|list| list.first()).and_then(|install| install.get("installPath")).and_then(Value::as_str) else {
             continue;
@@ -1235,8 +1266,16 @@ mod tests {
         std::fs::create_dir_all(&plugin).unwrap();
         std::fs::write(plugin.join(".mcp.json"), r#"{"mcpServers":{"vercel":{"type":"http","url":"https://mcp.vercel.com"}}}"#).unwrap();
         std::fs::create_dir_all(home.join(".claude/plugins")).unwrap();
-        let installed = serde_json::json!({"version": 2, "plugins": {"vercel@official": [{"installPath": plugin.to_string_lossy()}]}});
+        // A plugin turned off in Claude Code's settings brings no servers.
+        let off = home.join("plugins/off");
+        std::fs::create_dir_all(&off).unwrap();
+        std::fs::write(off.join(".mcp.json"), r#"{"mcpServers":{"off":{"command":"x"}}}"#).unwrap();
+        let installed = serde_json::json!({"version": 2, "plugins": {"vercel@official": [{"installPath": plugin.to_string_lossy()}], "off@official": [{"installPath": off.to_string_lossy()}]}});
         std::fs::write(home.join(".claude/plugins/installed_plugins.json"), installed.to_string()).unwrap();
+        std::fs::write(home.join(".claude/settings.json"), r#"{"enabledPlugins": {"off@official": false}}"#).unwrap();
+        assert_eq!(installed_plugin(home, "off").as_deref(), Some("off@official"));
+        assert_eq!(plugin_switch_args("off@official", false), ["plugin", "disable", "off@official"]);
+        assert_eq!(plugin_switch_args("off@official", true), ["plugin", "enable", "off@official"]);
         std::fs::create_dir_all(home.join(".codex")).unwrap();
         std::fs::write(home.join(".codex/config.toml"), "model = \"o3\"\n[mcp_servers.context7]\ncommand = \"npx\"\nargs = [\"-y\", \"@upstash/context7-mcp\"]\n\n[mcp_servers.figma]\nurl = \"https://mcp.figma.com/mcp\"\n").unwrap();
 

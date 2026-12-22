@@ -1318,8 +1318,9 @@ connects, then by name. Find a server filters as you type; All / Need you / Your
 (claude.ai) / Plugins filter (a source chip shows only when it has servers). Clicking a row opens
 its details (address, where it is used, Edit, Add to Codex / Claude Code, Sign out, Remove, or
 who keeps it); a stopped one opens why it stopped. Hovering a row without a button of its own
-shows ⋯ (the details), and Turn off on a plugin's server (`claude plugin disable <plugin>`,
-which turns off the whole plugin).
+shows ⋯ (the details), and Turn off on a plugin's server (`claude plugin disable
+<name>@<marketplace>`, which turns off the whole plugin). A plugin turned off (`enabledPlugins`
+false in Claude Code's `settings.json`, read only) brings no servers, so its rows go.
 
 Changes go only through the agents' own commands, run with the agent PATH, never a shell.
 Add server opens a menu (`organisms/mcp_add_menu.rs`): Paste a URL or command (the form below),

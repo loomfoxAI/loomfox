@@ -27,12 +27,20 @@ impl Shell {
         cx.notify();
     }
 
-    /// Reads the other apps' settings for what this agent doesn't have yet (small files).
+    /// Reads the other apps' settings for what this agent doesn't have yet, off the UI thread
+    /// (`~/.claude.json` can be large).
     fn mcp_find_imports(&mut self, cx: &mut Context<Self>) {
         let Some(session) = self.mcp_session(cx) else { return };
         let have = self.mcp_servers_for(&session);
-        self.mcp.imports = mcp::find_imports(&mcp::Places::of(&home()), session.agent, &have);
-        self.mcp.import_off.clear();
+        cx.spawn(async move |this, cx| {
+            let found = cx.background_spawn(async move { mcp::find_imports(&mcp::Places::of(&home()), session.agent, &have) }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.mcp.imports = found;
+                this.mcp.import_off.clear();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn mcp_open_pane(&mut self, pane: Pane, cx: &mut Context<Self>) {

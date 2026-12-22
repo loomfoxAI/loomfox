@@ -899,7 +899,8 @@ impl Shell {
         self.mcp.changing = Some(plugin.clone());
         cx.notify();
         let job = cx.background_spawn(async move {
-            let out = mcp::run(Agent::Claude, &["plugin".into(), "disable".into(), plugin], &home(), mcp::CHANGE_TIMEOUT)?;
+            let id = mcp::installed_plugin(&home(), &plugin).unwrap_or(plugin);
+            let out = mcp::run(Agent::Claude, &mcp::plugin_switch_args(&id, false), &home(), mcp::CHANGE_TIMEOUT)?;
             if out.ok() { Ok(()) } else { Err(out.said()) }
         });
         self.mcp_after(job, done, cx);
