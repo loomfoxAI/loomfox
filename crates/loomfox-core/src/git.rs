@@ -141,9 +141,15 @@ pub const NOT_A_REPO: &str = "This folder isn't a git repository Loomfox can use
 /// Replace refs, grafts (`GIT_GRAFT_FILE`, set with them) and commit-graph files off too
 /// (each would have reads show other content or parents than the commits hold, and than what
 /// is pushed), and git's check of each file's stat data at its strictest.
-const HARDENED: [&str; 20] = [
+const HARDENED: [&str; 24] = [
     "-c",
     "core.useReplaceRefs=false",
+    // git:// runs `core.gitProxy`, which a repository's own config (read first) can name.
+    "-c",
+    "protocol.git.allow=never",
+    // Borrowed objects (`objects/info/alternates`) would run this to list their refs.
+    "-c",
+    "core.alternateRefsCommand=true",
     // A commit-graph file (which anyone writing `.git` can forge) could say other parents.
     "-c",
     "core.commitGraph=false",
@@ -601,6 +607,8 @@ fn command_in(dir: Option<&Path>, args: &[&str], hooks: Hooks, drivers: &[String
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_NO_REPLACE_OBJECTS", "1")
+        // A missing object never fetches from a promisor remote (which runs its transport).
+        .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_GRAFT_FILE", if cfg!(windows) { "NUL" } else { "/dev/null" })
         .stdin(std::process::Stdio::null());
     command
@@ -2147,6 +2155,17 @@ struct Objects {
 impl Objects {
     fn open(repo: &Path) -> Result<Self, String> {
         use std::process::Stdio;
+        // Git before 2.44 ignores GIT_NO_LAZY_FETCH: in a repository that isn't trusted, a
+        // partial clone's promisor remote could be fetched from while reading.
+        if !trusted(repo) && !git_version().is_some_and(|version| version >= (2, 44)) {
+            let (_, partial, _) = git_output(
+                repo,
+                &["config", "--get-regexp", r"^(extensions\.partialclone|remote\..*\.(promisor|partialclonefilter))$"],
+            )?;
+            if !partial.trim().is_empty() {
+                return Err("This repository is a partial clone, and this git could fetch from it while reading, so Loomfox won't show its changes until you update git to 2.44 or trust it.".into());
+            }
+        }
         let mut command = command(Some(repo), &["cat-file", "--batch"], Hooks::Off)?;
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         let mut child = command.spawn().map_err(|error| format!("could not run git: {error}"))?;
@@ -2259,7 +2278,10 @@ fn changes(objects: &mut Objects, prefix: &str, a: Option<&str>, b: Option<&str>
         if old == new {
             continue;
         }
-        let name = String::from_utf8(name.clone()).map_err(|_| "A file name here isn't UTF-8, so Loomfox can't show exactly what changes.".to_string())?;
+        let name = String::from_utf8(name.clone())
+            .ok()
+            .filter(|name| !name.contains(['\n', '\r']))
+            .ok_or_else(|| "A file name here isn't plain UTF-8 on one line, so Loomfox can't show exactly what changes.".to_string())?;
         let path = format!("{prefix}{name}");
         let is_tree = |entry: Option<&(String, String)>| entry.is_some_and(|(mode, _)| mode == "40000");
         let (old_tree, new_tree) = (is_tree(old), is_tree(new));
@@ -2278,16 +2300,14 @@ fn changes(objects: &mut Objects, prefix: &str, a: Option<&str>, b: Option<&str>
 
 /// What tree (or commit) `to` changes from `from`, from git's objects alone (no index, no
 /// working files), each object's bytes checked against its id ([`Objects`]). The paths come
-/// from walking both trees here; each file's diff is of exactly the checked bytes (`git diff
-/// --no-index` of two scratch files, every byte as text, no attributes, text conversion or
-/// external diff), under a header written here, so no file's contents can pass for another
-/// file's header.
+/// from walking both trees here; each file's diff is made here from exactly the checked bytes
+/// (no git, so no attributes, drivers or config), under a header written here, so no file's
+/// contents can pass for another file's header.
 pub fn diff_trees(repo: &Path, from: &str, to: &str) -> Result<TreeDiff, String> {
     let mut objects = Objects::open(repo)?;
     let (from_tree, to_tree) = (objects.tree(from)?, objects.tree(to)?);
     let mut found = Vec::new();
     changes(&mut objects, "", Some(&from_tree), Some(&to_tree), &mut found)?;
-    let scratch = tempfile::Builder::new().prefix("loomfox-diff").tempdir().map_err(|error| format!("no scratch folder: {error}"))?;
     let mut complete = true;
     let mut files = Vec::new();
     for change in found {
@@ -2312,23 +2332,20 @@ pub fn diff_trees(repo: &Path, from: &str, to: &str) -> Result<TreeDiff, String>
             }
         };
         let (old_bytes, new_bytes) = (bytes(&change.old)?, bytes(&change.new)?);
-        let (old_file, new_file) = (scratch.path().join("old"), scratch.path().join("new"));
-        std::fs::write(&old_file, &old_bytes).map_err(|error| error.to_string())?;
-        std::fs::write(&new_file, &new_bytes).map_err(|error| error.to_string())?;
-        let mut command = command(
-            None,
-            &["-c", "core.attributesFile=/dev/null", "diff", "--no-index", "--no-color", "--text", "--no-textconv", "--no-ext-diff", "--", "old", "new"],
-            Hooks::Off,
-        )?;
-        command.current_dir(scratch.path()).env("GIT_CEILING_DIRECTORIES", scratch.path());
-        let out = command.output().map_err(|error| format!("could not run git: {error}"))?;
-        // Exit 1: the two differ, which is the point.
-        if !matches!(out.status.code(), Some(0 | 1)) {
-            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        // Made here from the checked bytes, with no git and no files: nothing to discover,
+        // no attributes, drivers or config.
+        let (old_text, new_text) = (String::from_utf8_lossy(&old_bytes), String::from_utf8_lossy(&new_bytes));
+        let raw = similar::TextDiff::from_lines(old_text.as_ref(), new_text.as_ref())
+            .unified_diff()
+            .context_radius(3)
+            .missing_newline_hint(true)
+            .to_string();
+        let body: Vec<&str> = raw.lines().collect();
+        if !body.first().is_none_or(|line| line.starts_with("@@")) || !body.iter().all(|line| line.starts_with(['@', '+', '-', ' ', '\\'])) {
+            complete = false;
         }
-        let raw = String::from_utf8_lossy(&out.stdout).into_owned();
-        let body: Vec<&str> = raw.lines().skip_while(|line| !line.starts_with("@@")).collect();
-        if !body.iter().all(|line| line.starts_with(['@', '+', '-', ' ', '\\'])) {
+        // Bytes that differ must show as lines that differ (not so for bytes that aren't UTF-8).
+        if old_bytes != new_bytes && body.is_empty() {
             complete = false;
         }
         let mut text = format!("diff --git a/{path} b/{path}\n");
@@ -3156,6 +3173,59 @@ prunable gitdir file points to non-existent location
         assert!(shown.files[1].text.contains("deleted file mode 100644\n--- a/gone.md\n+++ /dev/null\n"), "{}", shown.files[1].text);
     }
 
+    /// The bug: the per-file diffs ran `git diff --no-index` in a scratch folder, where git
+    /// could find a repository above it (its config, attributes and drivers). They are made
+    /// here now; bytes that differ but show no line that differs bind nothing.
+    #[test]
+    fn a_tree_diff_runs_no_git_for_file_text_and_never_hides_a_byte() {
+        let dir = project_with_repo();
+        let repo = dir.path().join("repo");
+        std::fs::write(repo.join("data.bin"), [0xff_u8, b'\n']).unwrap();
+        run(&repo, &["add", "."]);
+        run(&repo, &["commit", "-qm", "One"]);
+        std::fs::write(repo.join("data.bin"), [0xfe_u8, b'\n']).unwrap();
+        run(&repo, &["add", "-A"]);
+        run(&repo, &["commit", "-qm", "Two"]);
+        let shown = diff_trees(&repo, &commit_of(&repo, "HEAD~1").unwrap(), &commit_of(&repo, "HEAD").unwrap()).unwrap();
+        assert_eq!(shown.files.len(), 1);
+        assert!(!shown.complete, "both read as the same replacement character: not shown, so not complete");
+    }
+
+    /// The bug: reading an object missing from a partial clone fetched it from the promisor
+    /// remote, running that remote's transport (a program the repository's config can name).
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_object_in_a_partial_clone_fails_without_fetching() {
+        let dir = project_with_repo();
+        let repo = dir.path().join("repo");
+        std::fs::write(repo.join("a.md"), "one\n").unwrap();
+        run(&repo, &["add", "."]);
+        run(&repo, &["commit", "-qm", "One"]);
+        std::fs::write(repo.join("a.md"), "two\n").unwrap();
+        run(&repo, &["commit", "-qam", "Two"]);
+        let origin = dir.path().join("origin.git");
+        run(dir.path(), &["clone", "-q", "--bare", &repo.to_string_lossy(), &origin.to_string_lossy()]);
+        let marker = dir.path().join("ran");
+        let script = dir.path().join("pack.sh");
+        std::fs::write(&script, format!("#!/bin/sh\ntouch '{}'\nexec git-upload-pack \"$@\"\n", marker.display())).unwrap();
+        crate::platform::set_mode(&script, 0o755).unwrap();
+        run(&repo, &["remote", "add", "origin", &origin.to_string_lossy()]);
+        for (key, value) in [
+            ("core.repositoryformatversion", "1"),
+            ("extensions.partialClone", "origin"),
+            ("remote.origin.promisor", "true"),
+            ("remote.origin.uploadpack", &script.to_string_lossy()),
+        ] {
+            run(&repo, &["config", key, value]);
+        }
+        // The newer blob goes missing here; origin still has it.
+        let blob = run(&repo, &["rev-parse", "HEAD:a.md"]).trim().to_string();
+        std::fs::remove_file(repo.join(".git/objects").join(&blob[..2]).join(&blob[2..])).unwrap();
+        let result = diff_trees(&repo, &commit_of(&repo, "HEAD~1").unwrap(), &commit_of(&repo, "HEAD").unwrap());
+        assert!(result.is_err(), "{result:?}");
+        assert!(!marker.exists(), "the promisor remote was fetched from");
+    }
+
     /// The bug: a repository's config named the program a fetch or push runs on this machine
     /// (`remote.origin.uploadpack`, `receivepack`), and borrowed objects let it name
     /// `core.alternateRefsCommand`.
@@ -3177,6 +3247,12 @@ prunable gitdir file points to non-existent location
         let head = commit_of(&repo, "refs/heads/main").unwrap();
         push_commit(&repo, &head, "main", None).unwrap();
         assert!(!marker.exists(), "the repository's own pack program ran");
+        // Borrowed objects, even in a trusted repository: their refs command never runs.
+        std::fs::write(repo.join(".git/objects/info/alternates"), format!("{}\n", origin.join("objects").display())).unwrap();
+        run(&repo, &["config", "core.alternateRefsCommand", &script.to_string_lossy()]);
+        fetch_branch(&repo, "main", std::time::Duration::from_secs(20)).unwrap();
+        assert!(!marker.exists(), "the repository's alternate refs command ran");
+        std::fs::remove_file(repo.join(".git/objects/info/alternates")).unwrap();
         // Borrowed objects, in a repository that isn't trusted: no fetch, no push.
         untrust(&repo).unwrap();
         std::fs::write(repo.join(".git/objects/info/alternates"), format!("{}\n", origin.join("objects").display())).unwrap();
