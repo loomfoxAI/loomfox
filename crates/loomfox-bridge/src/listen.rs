@@ -96,6 +96,8 @@ struct Live {
 
 struct Shared {
     key: MacKey,
+    /// This computer's name, as the pairing code tells the phone.
+    name: String,
     phones: Arc<Store>,
     port: u16,
     follow_network: bool,
@@ -133,6 +135,7 @@ impl Listener {
         let service = Service::new(config.root.clone(), env);
         let shared = Arc::new(Shared {
             key,
+            name: pairing::computer_name(),
             phones,
             port: config.port,
             follow_network: config.follow_network,
@@ -189,7 +192,7 @@ impl Listener {
             return Err("This Mac has no Wi-Fi or Tailscale address for a phone to reach. Join a network, then show a code.".into());
         }
         let offer = Offer::new_for(Instant::now(), lifetime)?;
-        let uri = offer.uri(&self.shared.key.public, &bound);
+        let uri = offer.uri(&self.shared.key.public, &self.shared.name, &bound);
         let expires = offer.expires();
         *self.shared.offer.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(offer);
         Ok((uri, expires))

@@ -45,6 +45,8 @@ crates/loomfox-host     the session host (`session-host`), its client, and how a
                         `actions`: deciding, replying and posting, shared by the app and the bridge
 crates/loomfox-bridge   what a paired phone may see and do (`loomfox bridge`): an allowlist,
                         and the encrypted phone link (pairing, Noise, listener; see BRIDGE.md)
+crates/loomfox-link     the phone's side of that link: wire format, pairing code, client; no
+                        Loomfox or GPUI crates, so the phone apps build it for their targets
 crates/loomfox-testenv  a temporary home folder for test binaries (tests only)
 crates/loomfox-cli      package and binary `loomfox`: the command line (see "The `loomfox` command")
 skills/                 the agent skills `loomfox skills install` writes; crates/loomfox-core/skills/ is a
@@ -2228,7 +2230,7 @@ notice (`dx self-update` would break the match).
 ## Publishing the crates
 
 Publish to crates.io in dependency order, each after the one before it is live:
-`loomfox-core`, `loomfox-term`, `loomfox-agents`, `loomfox-host`, `loomfox-bridge`, then
+`loomfox-core`, `loomfox-term`, `loomfox-agents`, `loomfox-host`, `loomfox-link`, `loomfox-bridge`, then
 `loomfox` (the command, which depends on all of them). The app (`loomfox-app`) isn't published.
 
 ## Later
