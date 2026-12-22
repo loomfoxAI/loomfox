@@ -4090,20 +4090,10 @@ impl Shell {
                     cx.notify();
                 }))
         };
-        if !arrived {
-            return row.into_any_element();
-        }
-        // A post that just came (one you sent, or one in from a worker) rises 6px into the
-        // thread as it fades in; under Reduce Motion it only fades.
-        let reduced = motion::reduced(cx);
-        let length = changes::paced(if reduced { motion::REDUCED } else { motion::ENTER });
-        row.relative()
-            .with_animation(SharedString::from(format!("post-in-{}", post.id)), Animation::new(length), move |this, t| {
-                let t = motion::ease_out(t);
-                let this = this.opacity(t);
-                if reduced { this } else { this.top(px(6.0 * (1.0 - t))) }
-            })
-            .into_any_element()
+        // Its entrance is played around it by its list (`arrive`, `list_motion`), with no element
+        // id of its own: one here would make the row another element once it ended, and a press
+        // held across that moment would be lost.
+        row.into_any_element()
     }
 
     /// A task a post names: its id, title, bot and branch, its status, and Open task. Under it,
@@ -5419,6 +5409,29 @@ mod tests {
             let shown: Vec<String> =
                 shell.read_with(cx, |shell, _| shell.ch.data.as_ref().unwrap().posts.iter().filter(|post| post.by == GOD).map(|post| post.text.clone()).collect());
             assert_eq!(shown, ["Morning all", "And a second thing"]);
+        }
+
+        /// A press on a post that just came, held while its entrance ends, still opens its
+        /// thread: the row is the same element before and after.
+        #[gpui::test]
+        fn a_click_held_while_a_new_post_settles_still_lands(cx: &mut TestAppContext) {
+            let (_dir, root, company) = root();
+            let (shell, cx) = open(cx, &root);
+            send(&shell, cx, "Morning all");
+            cx.run_until_parked();
+            let id = channel::posts(&channel::get(&company, "general").unwrap()).into_iter().find(|post| post.by == GOD).unwrap().id;
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            let row = cx.debug_bounds("ch-sent-0").expect("the new post, still coming in");
+            cx.simulate_mouse_down(row.center(), gpui::MouseButton::Left, gpui::Modifiers::default());
+            // Past every entrance a new post plays.
+            std::thread::sleep(crate::shell::atoms::changes::paced(crate::ui::motion::ENTER * 3));
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            let row = cx.debug_bounds("ch-sent-0").expect("the post, settled");
+            cx.simulate_mouse_up(row.center(), gpui::MouseButton::Left, gpui::Modifiers::default());
+            cx.run_until_parked();
+            assert_eq!(shell.read_with(cx, |shell, _| shell.ch.thread.clone()), Some(id), "the press opened its thread");
         }
 
         /// While a bot answers in the channel, or in the thread you write in, Return and Send both
