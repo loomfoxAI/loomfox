@@ -998,7 +998,7 @@ mod screenshot {
                 Some(name) if name.starts_with("project:") => {
                     let _ = window.update(cx, |shell, window, cx| shell.show_settings_named(name, window, cx));
                 },
-                Some(name @ ("access" | "notifications")) => {
+                Some(name @ ("access" | "notifications" | "connectors" | "connectors:agents")) => {
                     let _ = window.update(cx, |shell, window, cx| shell.show_settings_named(name, window, cx));
                     // The checkup reads off the UI thread first.
                     cx.background_executor().timer(Duration::from_millis(800)).await;
