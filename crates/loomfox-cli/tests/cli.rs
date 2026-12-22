@@ -1293,6 +1293,46 @@ fn answers_from_two_commands_at_once_leave_the_first() {
     assert_eq!(approval::get(&company, &item.n.to_string()).unwrap().status, Status::Pending);
 }
 
+/// Many `loomfox` commands change one task at once, and this process too: every change stays.
+/// One that can't get in says so and changes nothing.
+#[test]
+fn changes_to_one_task_from_many_commands_at_once_all_stay() {
+    use loomfox_core::task;
+    let env = Env::new();
+    env.booking();
+    let state = env.home.join("state");
+    loomfox_core::git::use_trust_file_on_this_thread(state.join("trusted-repos.toml"));
+    let id = env.json(&["task", "create", "--project", "booking", "--title", "Lower-thirds"])["id"].as_str().unwrap().to_string();
+    let start = |line: String| {
+        let mut command = env.cmd(&["task", "edit", &id, "--project", "booking", "--append", &line]);
+        command.env("LOOMFOX_STATE_DIR", &state);
+        std::thread::spawn(move || command.output().unwrap())
+    };
+    let runs: Vec<_> = (0..8).map(|n| start(format!("line {n}"))).collect();
+    let project = loomfox_core::Project::open(env.company().join("projects/booking"));
+    for label in ["a", "b", "c"] {
+        let now = task::get(&project, &[], &id).unwrap();
+        let labels: Vec<String> = now.labels.iter().cloned().chain([label.to_string()]).collect();
+        task::set_labels(&project, &now, &labels).unwrap();
+    }
+    for run in runs {
+        let out = run.join().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+    let now = task::get(&project, &[], &id).unwrap();
+    for n in 0..8 {
+        assert!(now.body.contains(&format!("line {n}")), "{}", now.body);
+    }
+    assert_eq!(now.labels, ["a", "b", "c"]);
+    assert_eq!(task::edits(&project, &now).len(), 8);
+    let held = loomfox_core::record_lock::RecordLock::take(now.file.as_ref().unwrap(), "This task").unwrap();
+    let out = start("late".into()).join().unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && said.contains("This task is being changed elsewhere in Loomfox, so nothing was saved. Try again."), "{said}");
+    drop(held);
+    assert!(!task::get(&project, &[], &id).unwrap().body.contains("late"));
+}
+
 /// A bot's session, started through the host, uses the same locks as this process: while this
 /// holds one, the bot's own `loomfox` can't edit, with the default state folder and with
 /// `LOOMFOX_STATE_DIR`.

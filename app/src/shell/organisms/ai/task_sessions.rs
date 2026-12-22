@@ -169,9 +169,9 @@ impl Shell {
                     glyph = Glyph::Done;
                 }
                 let word = match glyph {
-                    Glyph::Working => format!("{} {}", glyph.word(), short_elapsed(now.saturating_sub(open.session.turn_started.unwrap_or(open.session.started)))),
-                    Glyph::Idle if open.session.last > 0 => format!("{} {}", glyph.word(), short_elapsed(now.saturating_sub(open.session.last))),
-                    _ => glyph.word().to_string(),
+                    Glyph::Working => format!("{} {}", glyph.label(), short_elapsed(now.saturating_sub(open.session.turn_started.unwrap_or(open.session.started)))),
+                    Glyph::Idle if open.session.last > 0 => format!("{} {}", glyph.label(), short_elapsed(now.saturating_sub(open.session.last))),
+                    _ => glyph.label().to_string(),
                 };
                 (glyph, word, Some(open.state.clone()))
             },
@@ -245,7 +245,7 @@ impl Shell {
                 .flex()
                 .flex_col()
                 .gap(px(8.0))
-                .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child("Sessions"))
+                .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child(t!("task.sessions").to_string()))
                 .children(rows)
                 .into_any_element(),
         )

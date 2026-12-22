@@ -710,7 +710,7 @@ impl Shell {
                     .gap(px(6.0))
                     .text_color(theme.foreground)
                     .font_weight(FontWeight::MEDIUM)
-                    .child(icon(CHEVRON_LEFT).size(px(14.0)))
+                    .child(icon(CHEVRON_LEFT).size(px(14.0)).text_color(theme.foreground))
                     .on_click(cx.listener(|this, _, _, cx| this.go(Page::Inbox, cx))),
             ))
             .child(div().text_color(theme.muted_foreground).child("/"))
@@ -1395,7 +1395,7 @@ fn sent_row(sent: &SentReply, who: &str, now: u64, theme: &Theme) -> AnyElement 
                             .text_size(px(12.5))
                             .line_height(px(18.0))
                             .text_color(theme.muted_foreground)
-                            .child(div().flex_none().h(px(18.0)).flex().items_center().child(icon(CHECK).size(px(12.0))))
+                            .child(div().flex_none().h(px(18.0)).flex().items_center().child(icon(CHECK).size(px(12.0)).text_color(theme.muted_foreground)))
                             .child(div().flex_1().min_w_0().child(state)),
                     )),
             ),

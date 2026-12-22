@@ -316,7 +316,7 @@ impl Shell {
                 .text_color(theme.muted_foreground)
                 .hover(|style| style.bg(brand::panel_raised()).text_color(theme.foreground))
                 .on_click(cx.listener(move |this, _, window, cx| this.open_empty_project(Some(group), window, cx)))
-                .child(icon(PLUS).size(px(12.0)))
+                .child(icon(PLUS).size(px(12.0)).text_color(theme.muted_foreground))
                 .child(t!("forms.add_a_project")),
         )
     }

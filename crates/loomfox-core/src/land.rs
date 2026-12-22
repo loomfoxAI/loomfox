@@ -109,7 +109,12 @@ pub(crate) fn record(project: &Project, target: Option<&str>) -> Result<(), Stri
     let mut kept: Vec<Record> = read_records().into_iter().filter(|kept| kept.path != here).collect();
     if let Some(target) = target {
         let repo = project.repo().ok_or("Only a project with a git repository can land on main.")?;
-        kept.push(Record::of(project, &repo, target.to_string()).ok_or("Couldn't read the repository's .git folder.")?);
+        kept.push(Record::of(project, &repo, target.to_string()).ok_or_else(|| {
+            git::locate(&repo).map_or_else(
+                || "Couldn't read the repository's .git folder.".to_string(),
+                |(_, common)| git::untrustable(&common).replace("so its hooks stay off", "so it can't land on main"),
+            )
+        })?);
     }
     let mut text = String::new();
     for kept in &kept {
@@ -350,12 +355,13 @@ pub fn land(project: &Project, task: &Task, target: &str, head: Option<&str>) ->
 /// the screen shows.
 fn hold(project: &Project, task: &Task, why: &Refused) -> String {
     let id = task.id.clone().unwrap_or_else(|| task.key.clone());
-    let words = format!("{id} didn't land on main. {} Merge it or open a pull request from Code mode.", why.words.trim_end());
+    let mut words = format!("{id} didn't land on main. {} Merge it or open a pull request from Code mode.", why.words.trim_end());
     let reason = format!("{HELD} {}", why.words.trim_end());
     if let Ok(current) = task::get(project, &[], &task.key)
         && current.status == TaskStatus::Review
+        && let Err(error) = task::set_blocked(project, &current, Some(Blocked { by: "you".into(), reason }))
     {
-        let _ = task::set_blocked(project, &current, Some(Blocked { by: "you".into(), reason }));
+        words = format!("{words} It couldn't be marked as waiting on you: {error}");
     }
     if !why.filed
         && let Some(company) =
