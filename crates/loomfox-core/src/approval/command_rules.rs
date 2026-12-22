@@ -27,6 +27,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::command::{canonical, write_private};
+use crate::record_lock::RecordLock;
 
 /// Read-only programs whose arguments pin what they do and that start no other program. Anything
 /// else gets only Allow once or Deny.
@@ -94,6 +95,35 @@ fn write_all(rules: &[CommandRule]) -> Result<(), String> {
     write_private(&file, &rules)
 }
 
+/// Changes the rules under their lock ([`RecordLock`]): reads the file, lets `change` change
+/// what it says now and writes it back when `change` says it changed something. So two
+/// companies' answers, Settings and a firing at once each keep their change.
+fn edit<T>(change: impl FnOnce(&mut Vec<CommandRule>) -> (bool, T)) -> Result<T, String> {
+    let file = rules_file().ok_or("No folder for Loomfox's own settings: set HOME.")?;
+    let _lock = RecordLock::take(&file, "Always allow")?;
+    let mut all = read_all();
+    after_read();
+    let (changed, out) = change(&mut all);
+    if changed {
+        write_all(&all)?;
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What a test does on this thread between reading the rules and writing them back.
+    static AFTER_READ: std::cell::RefCell<Option<Box<dyn FnMut()>>> = std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+fn after_read() {
+    AFTER_READ.with_borrow_mut(|then| then.as_mut().map(|then| then()));
+}
+
+#[cfg(not(test))]
+fn after_read() {}
+
 /// `text` as a rule would hold it, when it is one plain call of a program on [`PROGRAMS`]:
 /// spaces at the ends trimmed, nothing else changed. None for anything else.
 pub fn simple_command(text: &str) -> Option<&str> {
@@ -160,36 +190,34 @@ pub fn add_rule(company: &Path, fox: &str, cwd: &str, command: &str) -> Result<(
     }
     let Some(cwd) = canonical_cwd(cwd) else { return Err("Always allow needs the folder the command runs in.".into()) };
     let company = canonical(company);
-    let mut all = read_all();
-    if !all.iter().any(|rule| rule.company == company && rule.fox == fox && rule.cwd == cwd && rule.command == command) {
+    edit(|all| {
+        if all.iter().any(|rule| rule.company == company && rule.fox == fox && rule.cwd == cwd && rule.command == command) {
+            return (false, ());
+        }
         all.push(CommandRule { company, fox: fox.to_string(), cwd, command: command.to_string(), added: crate::time::now() });
-    }
-    write_all(&all)
+        (true, ())
+    })
 }
 
 /// Takes back `fox`'s rule for `command` in `cwd`: it asks again next time. Whether there was one.
 pub fn remove_rule(company: &Path, fox: &str, cwd: &str, command: &str) -> Result<bool, String> {
     let company = canonical(company);
-    let mut all = read_all();
-    let before = all.len();
-    all.retain(|rule| !(rule.company == company && rule.fox == fox && rule.cwd == cwd && rule.command == command));
-    if all.len() == before {
-        return Ok(false);
-    }
-    write_all(&all)?;
-    Ok(true)
+    edit(|all| {
+        let before = all.len();
+        all.retain(|rule| !(rule.company == company && rule.fox == fox && rule.cwd == cwd && rule.command == command));
+        let gone = all.len() != before;
+        (gone, gone)
+    })
 }
 
 /// Takes back every rule of `fox` in `company` (it was fired).
 pub fn drop_rules(company: &Path, fox: &str) -> Result<(), String> {
     let company = canonical(company);
-    let mut all = read_all();
-    let before = all.len();
-    all.retain(|rule| !(rule.company == company && rule.fox == fox));
-    if all.len() == before {
-        return Ok(());
-    }
-    write_all(&all)
+    edit(|all| {
+        let before = all.len();
+        all.retain(|rule| !(rule.company == company && rule.fox == fox));
+        (all.len() != before, ())
+    })
 }
 
 /// Whether a rule lets `fox` in `company` make this call in folder `cwd` unasked: a plain Bash
@@ -228,6 +256,70 @@ mod tests {
 
     fn forge(company: &Path) -> String {
         company.join("projects/forge").to_string_lossy().into_owned()
+    }
+
+    /// A state folder of its own, used on this thread: its trust file.
+    fn own_state() -> PathBuf {
+        let trust = tempfile::tempdir().unwrap().keep().join("trusted-repos.toml");
+        crate::git::use_trust_file_on_this_thread(trust.clone());
+        trust
+    }
+
+    /// `first` reads the rules, then waits while `second` runs from start to end (or until it has
+    /// waited a moment, when it can't get in), then writes. Both use the state folder of `trust`,
+    /// as every process of one Loomfox does.
+    fn meet(trust: &Path, first: impl FnOnce() + Send + 'static, second: impl FnOnce() + Send + 'static) {
+        let (read, was_read) = std::sync::mpsc::channel::<()>();
+        let (go, may_go) = std::sync::mpsc::channel::<()>();
+        let (one, two) = (trust.to_path_buf(), trust.to_path_buf());
+        let first = std::thread::spawn(move || {
+            crate::git::use_trust_file_on_this_thread(one);
+            let mut once = Some((read, may_go));
+            AFTER_READ.with_borrow_mut(|then| {
+                *then = Some(Box::new(move || {
+                    if let Some((read, may_go)) = once.take() {
+                        read.send(()).unwrap();
+                        may_go.recv().unwrap();
+                    }
+                }));
+            });
+            first();
+        });
+        was_read.recv().unwrap();
+        let second = std::thread::spawn(move || {
+            crate::git::use_trust_file_on_this_thread(two);
+            second();
+        });
+        // Long enough for the second to have written, or to be waiting for the first.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        go.send(()).unwrap();
+        first.join().unwrap();
+        second.join().unwrap();
+    }
+
+    fn commands(company: &Path) -> Vec<String> {
+        rules(company).into_iter().map(|rule| rule.command).collect()
+    }
+
+    #[test]
+    fn two_companies_allowing_at_once_both_keep_their_rule() {
+        let trust = own_state();
+        let ((_one, north), (_two, south)) = (new_company(), new_company());
+        let (a, b) = (north.clone(), south.clone());
+        meet(&trust, move || add_rule(&a, "nadia", &forge(&a), "date -u").unwrap(), move || add_rule(&b, "reed", &forge(&b), "uname -a").unwrap());
+        assert_eq!(commands(&north), ["date -u"]);
+        assert_eq!(commands(&south), ["uname -a"]);
+    }
+
+    #[test]
+    fn a_rule_taken_back_while_another_is_added_stays_gone() {
+        let trust = own_state();
+        let (_dir, company) = new_company();
+        add_rule(&company, "nadia", &forge(&company), "date -u").unwrap();
+        let cwd = rules(&company)[0].cwd.clone();
+        let (a, b) = (company.clone(), company.clone());
+        meet(&trust, move || add_rule(&a, "nadia", &forge(&a), "pwd").unwrap(), move || assert!(remove_rule(&b, "nadia", &cwd, "date -u").unwrap()));
+        assert_eq!(commands(&company), ["pwd"]);
     }
 
     #[test]
