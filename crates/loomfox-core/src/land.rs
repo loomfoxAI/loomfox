@@ -408,10 +408,12 @@ pub fn land(project: &Project, task: &Task, target: &str, seen: &Seen) -> Result
     }
     if let Some(theirs) = theirs {
         // Exactly origin's main and the commit you saw go out, as that one merge commit.
-        if git::parents_of(&repo, &commit) != Some(vec![theirs, head.to_string()]) {
+        if git::parents_of(&repo, &commit) != Some(vec![theirs.clone(), head.to_string()]) {
             return Err(Refused::plain(format!("The merge on {target} isn't of origin's {target} and the commit you saw, so nothing was pushed.")));
         }
-        let pushed = git::push_commit(&repo, &commit, target);
+        // Only while origin's main is still the commit checked, whatever this repository's
+        // copy of origin says (anyone writing `.git` can change that).
+        let pushed = git::push_commit(&repo, &commit, target, Some(&theirs));
         crate::approval::blocks::note_git(project, &repo, "push", &pushed, Some(&id));
         if let Err(said) = pushed {
             // Main has the work here; the folder and branch stay so the next approval only pushes.
