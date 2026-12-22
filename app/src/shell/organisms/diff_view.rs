@@ -400,6 +400,7 @@ pub(in crate::shell) fn mode_label(mode: &review::ModeChange) -> String {
         review::ModeChange::NoLongerExecutable => t!("diff.mode_no_longer_executable").into_owned(),
         review::ModeChange::SymlinkTo(target) => t!("diff.mode_symlink", target = loomfox_core::visible::escaped(target)).into_owned(),
         review::ModeChange::NoLongerSymlink => t!("diff.mode_no_longer_symlink").into_owned(),
+        review::ModeChange::SymlinkToExecutable => t!("diff.mode_symlink_to_executable").into_owned(),
     }
 }
 

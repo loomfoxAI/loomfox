@@ -533,13 +533,14 @@ impl Shell {
             ));
         }
         let files = data.files.clone().unwrap_or_default();
-        for (ix, (path, added, removed)) in files.iter().take(FILES_SHOWN).enumerate() {
+        for (ix, (path, added, removed, mode)) in files.iter().take(FILES_SHOWN).enumerate() {
             let counts = div()
                 .flex_none()
                 .flex()
                 .gap(px(8.0))
                 .font_weight(FontWeight::NORMAL)
                 .text_size(px(12.5))
+                .children(mode.as_ref().map(|mode| div().text_color(crate::tokens::brand::apricot()).child(crate::shell::organisms::diff_view::mode_label(mode))))
                 .when(*added > 0, |this| this.child(div().text_color(gpui::rgb(0x9FD8A8)).child(format!("+{added}"))))
                 .when(*removed > 0, |this| this.child(div().text_color(gpui::rgb(0xF26D6D)).child(format!("−{removed}"))));
             rows.push(probed(
