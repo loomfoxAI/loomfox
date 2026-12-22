@@ -204,7 +204,8 @@ impl Shell {
 
     /// One row of the table, and when opened, what can be done with it.
     fn mcp_table_row(&self, ix: usize, server: &Server, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let open = self.mcp.open.as_deref() == Some(server.name.as_str());
+        let key = loomfox_agents::mcp::server_key(server);
+        let open = self.mcp.open.as_deref() == Some(key.as_str());
         let orange = brand::fox_orange();
         let host = server.transport.host();
         let line = match (&host, self.mcp.seen.just_added(server, loomfox_core::time::now_secs(), 30 * 60)) {
@@ -225,9 +226,9 @@ impl Shell {
             Status::NotChecked | Status::Unknown => (CIRCLE_HELP, t!("mcp.not_checked").to_string(), theme.muted_foreground),
         };
         let status = div().w(px(STATUS_W)).min_w_0().flex().items_center().gap(px(7.0)).text_size(px(13.0)).text_color(color).child(icon(glyph).size(px(13.0)).text_color(color)).child(div().truncate().child(word));
-        let name = server.name.clone();
+        let opens = key.clone();
         let toggle = move |this: &mut Shell, cx: &mut Context<Shell>| {
-            this.mcp.open = if this.mcp.open.as_deref() == Some(name.as_str()) { None } else { Some(name.clone()) };
+            this.mcp.open = if this.mcp.open.as_deref() == Some(opens.as_str()) { None } else { Some(opens.clone()) };
             cx.notify();
         };
         let action: AnyElement = if open {
@@ -317,6 +318,7 @@ impl Shell {
     /// An opened row: Use in, the other agent, Give to bots, the sessions that started before
     /// it, and sign-out and removal (or who keeps it, for a plugin's or claude.ai's).
     fn mcp_table_open(&self, server: &Server, theme: &Theme, cx: &mut Context<Self>) -> Div {
+        let key = loomfox_agents::mcp::server_key(server);
         let line = |title: String, help: String, controls: Vec<AnyElement>| {
             div()
                 .flex()
@@ -342,7 +344,7 @@ impl Shell {
         let mut lines: Vec<AnyElement> = Vec::new();
         // Why it stopped.
         if server.status == Status::Failed {
-            let text = match self.mcp.why.get(&server.name) {
+            let text = match self.mcp.why.get(&key) {
                 Some(Some(stopped)) => {
                     let time = loomfox_core::time::local(stopped.at).hm;
                     let foot = match stopped.code {
@@ -352,19 +354,22 @@ impl Shell {
                     format!("{} · {foot}", stopped.error)
                 },
                 Some(None) => t!("mcp.started_fine").to_string(),
-                _ if self.mcp.probing.contains(&server.name) => t!("mcp.checking_why").to_string(),
-                // Not run: the command it would start, asked about first; or why it won't be.
-                None => match self.mcp.why_gate.get(&server.name) {
-                    Some(Ok(command)) => format!("{} {command}", t!("mcp.why_ask")),
+                _ if self.mcp.probing.contains(&key) => t!("mcp.checking_why").to_string(),
+                // Not run: the command it would start and where, asked about first; or why it
+                // won't be.
+                None => match self.mcp.why_gate.get(&key) {
+                    Some(Ok(run)) => format!("{} {} · {}", t!("mcp.why_ask"), run.command, t!("mcp.why_folder", folder = run.folder.display().to_string())),
                     Some(Err(refused)) => refused.clone(),
                     None => String::new(),
                 },
             };
             let mut controls: Vec<AnyElement> = Vec::new();
-            if matches!(self.mcp.why_gate.get(&server.name), Some(Ok(_))) && !self.mcp.probing.contains(&server.name) {
-                let (run, cwd) = (server.clone(), server.scope.folder().map(std::path::Path::to_path_buf).unwrap_or_else(home));
-                let label = if self.mcp.why.contains_key(&server.name) { t!("mcp.try_again") } else { t!("mcp.why_run") };
-                controls.push(probed("conn-agents-why-run", pill_button("conn-agents-why-run", label.into(), false, None, theme).on_click(cx.listener(move |this, _, _, cx| this.mcp_why(&run, &cwd, cx)))));
+            if let Some(Ok(asked)) = self.mcp.why_gate.get(&key)
+                && !self.mcp.probing.contains(&key)
+            {
+                let (run, asked) = (server.clone(), asked.clone());
+                let label = if self.mcp.why.contains_key(&key) { t!("mcp.try_again") } else { t!("mcp.why_run") };
+                controls.push(probed("conn-agents-why-run", pill_button("conn-agents-why-run", label.into(), false, None, theme).on_click(cx.listener(move |this, _, _, cx| this.mcp_why(&run, &asked, cx)))));
             }
             lines.push(line(t!("mcp.stopped").to_string(), text, controls));
         }
@@ -461,6 +466,7 @@ impl Shell {
         match &server.scope {
             Scope::Plugin(_) => lines.push(line(t!("mcp.kept_by_plugin").into(), t!("mcp.kept_by_plugin_help").into(), Vec::new())),
             Scope::ClaudeAi => lines.push(line(t!("mcp.kept_by_claude_ai").into(), t!("mcp.kept_by_claude_ai_help").into(), Vec::new())),
+            Scope::Listed => lines.push(line(t!("mcp.kept_listed").into(), t!("mcp.kept_listed_help").into(), Vec::new())),
             _ => {
                 let remove = server.clone();
                 let mut controls = Vec::new();

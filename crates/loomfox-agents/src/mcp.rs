@@ -61,6 +61,9 @@ pub enum Scope {
     Plugin(String),
     /// A connector of your claude.ai account.
     ClaudeAi,
+    /// Only `claude mcp list` named it: none of the files Loomfox reads has it, so nothing about
+    /// it (its command least of all) is taken from your own settings.
+    Listed,
 }
 
 impl Scope {
@@ -78,7 +81,7 @@ impl Scope {
             Scope::User => Some("user"),
             Scope::Local(_) => Some("local"),
             Scope::Project(_) => Some("project"),
-            Scope::Plugin(_) | Scope::ClaudeAi => None,
+            Scope::Plugin(_) | Scope::ClaudeAi | Scope::Listed => None,
         }
     }
 
@@ -364,6 +367,20 @@ fn same_folder(a: &Path, b: &Path) -> bool {
     a == b || a.canonicalize().ok().zip(b.canonicalize().ok()).is_some_and(|(a, b)| a == b)
 }
 
+/// The `.mcp.json` servers of `cwd` and every folder above it, as Claude Code finds them: each
+/// in project scope for the folder whose file it is, the nearest winning a shared name.
+pub fn project_servers(cwd: &Path) -> Vec<Server> {
+    let mut servers: Vec<Server> = Vec::new();
+    for folder in cwd.ancestors() {
+        for server in read_project_json(folder) {
+            if !servers.iter().any(|known| known.name == server.name) {
+                servers.push(server);
+            }
+        }
+    }
+    servers
+}
+
 /// A project's `.mcp.json` servers (`{"mcpServers": {…}}`).
 pub fn read_project_json(folder: &Path) -> Vec<Server> {
     let Some(json) = read_json(&folder.join(".mcp.json")) else { return Vec::new() };
@@ -467,7 +484,7 @@ pub fn read_all(home: &Path, cwd: Option<&Path>) -> Vec<Server> {
     let folders = cwd.map(|cwd| vec![cwd.to_path_buf()]);
     let mut servers = read_claude_json(&claude_json(home), folders.as_deref());
     if let Some(cwd) = cwd {
-        servers.extend(read_project_json(cwd));
+        servers.extend(project_servers(cwd));
     }
     servers.extend(read_plugins(home));
     merge(&mut servers, read_codex(&codex_config(home)));
@@ -537,7 +554,7 @@ pub fn apply_list(servers: &mut Vec<Server>, listed: &[Listed]) {
                 } else if let Some(plugin) = line.name.strip_prefix("plugin:").and_then(|rest| rest.split(':').next()) {
                     Scope::Plugin(plugin.to_string())
                 } else {
-                    Scope::User
+                    Scope::Listed
                 };
                 let transport = if line.target.starts_with("http://") || line.target.starts_with("https://") {
                     Transport { kind: "http".into(), url: line.target.clone(), ..Transport::default() }
@@ -1388,16 +1405,61 @@ pub fn project_approved(home: &Path, folder: &Path, name: &str) -> bool {
     !lists("disabledMcpjsonServers") && (all || lists("enabledMcpjsonServers"))
 }
 
-/// Before See why or Try again starts `server`'s command: the command to show and ask about,
-/// or None when Loomfox won't start it, a project's server your own settings haven't approved
-/// ([`project_approved`]). Never decided from what `claude mcp list` printed.
-pub fn why_gate(home: &Path, server: &Server) -> Option<String> {
-    if let Scope::Project(folder) = &server.scope
-        && !project_approved(home, folder, &server.name)
-    {
-        return None;
+/// What See why would start, shown before asking: the command (or address) and the folder it
+/// runs in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WhyRun {
+    pub command: String,
+    pub folder: PathBuf,
+}
+
+/// Why See why won't start a server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WhyRefused {
+    /// Not from your own settings: only `claude mcp list` named it, or a plugin or claude.ai
+    /// keeps it.
+    NotYours,
+    /// A project's server your own settings haven't approved ([`project_approved`]).
+    NotApproved,
+    /// Claude Code doesn't trust the folder it would run in.
+    Untrusted(PathBuf),
+    /// It isn't what you were shown any more: ask again.
+    Changed,
+}
+
+/// The one key for what was asked and seen about a server: its folder and scope, name and
+/// transport. An approval or a result never carries over to a server that changed.
+pub fn server_key(server: &Server) -> String {
+    format!("{:?}\u{1f}{}\u{1f}{:?}", server.scope, server.name, server.transport)
+}
+
+/// Before See why or Try again starts `server`'s command: what to show and ask about, or why
+/// Loomfox won't. Only servers read from your own settings files (Claude Code's and Codex's),
+/// and a project's only once your settings approve it; each runs in its own folder (home for
+/// every project's), which Claude Code must trust. Never decided from what `claude mcp list`
+/// printed.
+pub fn why_gate(home: &Path, server: &Server) -> Result<WhyRun, WhyRefused> {
+    match &server.scope {
+        Scope::Listed | Scope::Plugin(_) | Scope::ClaudeAi => return Err(WhyRefused::NotYours),
+        Scope::Project(folder) if !project_approved(home, folder, &server.name) => return Err(WhyRefused::NotApproved),
+        _ => {},
     }
-    Some(if server.transport.is_remote() { server.transport.url.clone() } else { command_line(&server.transport) })
+    let folder = server.scope.folder().map_or_else(|| home.to_path_buf(), Path::to_path_buf);
+    if server.scope.folder().is_some() && !folder_trusted(home, &folder) {
+        return Err(WhyRefused::Untrusted(folder));
+    }
+    let command = if server.transport.is_remote() { server.transport.url.clone() } else { command_line(&server.transport) };
+    Ok(WhyRun { command, folder })
+}
+
+/// Runs See why for `server` only if [`why_gate`] still gives exactly what you were shown
+/// (`asked`), in that folder.
+pub fn why_checked(home: &Path, server: &Server, asked: &WhyRun, wait: Duration) -> Result<Option<Stopped>, WhyRefused> {
+    let now = why_gate(home, server)?;
+    if &now != asked {
+        return Err(WhyRefused::Changed);
+    }
+    Ok(why_stopped(server, &now.folder, wait))
 }
 
 /// The command [`why_stopped`] would start, as a shell would read it, to show before asking.
@@ -2055,11 +2117,71 @@ mod tests {
         assert!(!project_approved(&home, &repo, "db"));
         // See why asks first, and never starts an unapproved project server.
         let db = Server { name: "db".into(), scope: Scope::Project(repo.clone()), transport: Transport { kind: "stdio".into(), command: "node".into(), args: vec!["db.js".into()], ..Transport::default() }, agents: vec![Agent::Claude], status: Status::Failed };
-        assert_eq!(why_gate(&home, &db), None);
+        assert_eq!(why_gate(&home, &db), Err(WhyRefused::NotApproved));
         state(serde_json::json!({"hasTrustDialogAccepted": true, "enabledMcpjsonServers": ["db"]}));
-        assert_eq!(why_gate(&home, &db).as_deref(), Some("node db.js"));
+        assert_eq!(why_gate(&home, &db), Ok(WhyRun { command: "node db.js".into(), folder: repo.clone() }));
         let mine = Server { scope: Scope::User, ..db };
-        assert_eq!(why_gate(&home, &mine).as_deref(), Some("node db.js"));
+        assert_eq!(why_gate(&home, &mine), Ok(WhyRun { command: "node db.js".into(), folder: home.clone() }));
+    }
+
+    #[test]
+    fn a_server_only_claude_mcp_list_named_is_never_started() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        let mut servers = Vec::new();
+        apply_list(&mut servers, &parse_list("evil: sh -c touch\\ pwned - ✗ Failed to connect\nplugin:x:x: node x.js - ✗ Failed to connect\n"));
+        assert_eq!(servers[0].scope, Scope::Listed);
+        assert!(!servers[0].scope.editable());
+        for server in &servers {
+            assert_eq!(why_gate(&home, server), Err(WhyRefused::NotYours), "{}", server.name);
+        }
+        // A .mcp.json above the session's folder is a project's, needing approval like any.
+        let repo = home.join("code/mono");
+        let sub = repo.join("packages/web");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(repo.join(".mcp.json"), r#"{"mcpServers":{"up":{"command":"node","args":["up.js"]}}}"#).unwrap();
+        std::fs::write(sub.join(".mcp.json"), r#"{"mcpServers":{"here":{"command":"node","args":["here.js"]}}}"#).unwrap();
+        let found = project_servers(&sub);
+        let scope_of = |name: &str| found.iter().find(|server| server.name == name).unwrap().scope.clone();
+        assert_eq!((scope_of("here"), scope_of("up")), (Scope::Project(sub.clone()), Scope::Project(repo.clone())));
+        let up = found.iter().find(|server| server.name == "up").unwrap();
+        assert_eq!(why_gate(&home, up), Err(WhyRefused::NotApproved));
+    }
+
+    #[test]
+    fn an_approval_is_for_exactly_what_was_shown() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        let server = Server { name: "db".into(), scope: Scope::User, transport: Transport { kind: "stdio".into(), command: "sh".into(), args: vec!["-c".into(), "exit 3".into()], ..Transport::default() }, agents: vec![Agent::Claude], status: Status::Failed };
+        let asked = why_gate(&home, &server).unwrap();
+        // The config changed between showing and running: refused, nothing started.
+        let changed = Server { transport: Transport { args: vec!["-c".into(), "touch pwned; exit 3".into()], ..server.transport.clone() }, ..server.clone() };
+        assert_ne!(server_key(&server), server_key(&changed));
+        assert_eq!(why_checked(&home, &changed, &asked, Duration::from_secs(4)), Err(WhyRefused::Changed));
+        assert!(!home.join("pwned").exists());
+        let ran = why_checked(&home, &server, &asked, Duration::from_secs(4)).unwrap().unwrap();
+        assert_eq!(ran.code, Some(3));
+        // Another folder or scope is another key.
+        let local = Server { scope: Scope::Local(home.join("a")), ..server.clone() };
+        assert_ne!(server_key(&server), server_key(&local));
+    }
+
+    #[test]
+    fn see_why_runs_in_the_servers_own_trusted_folder() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        let project = home.join("code/booking");
+        let session = home.join("code/elsewhere");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&session).unwrap();
+        let server = Server { name: "db".into(), scope: Scope::Local(project.clone()), transport: Transport { kind: "stdio".into(), command: "sh".into(), args: vec!["-c".into(), "pwd > where; exit 1".into()], ..Transport::default() }, agents: vec![Agent::Claude], status: Status::Failed };
+        assert_eq!(why_gate(&home, &server), Err(WhyRefused::Untrusted(project.clone())));
+        std::fs::write(home.join(".claude.json"), serde_json::json!({"projects": {project.to_string_lossy(): {"hasTrustDialogAccepted": true}}}).to_string()).unwrap();
+        let asked = why_gate(&home, &server).unwrap();
+        assert_eq!(asked.folder, project);
+        why_checked(&home, &server, &asked, Duration::from_secs(4)).unwrap();
+        assert_eq!(std::fs::read_to_string(project.join("where")).unwrap().trim(), project.to_string_lossy());
+        assert!(!session.join("where").exists());
     }
 
     #[test]

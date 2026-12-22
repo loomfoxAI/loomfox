@@ -161,9 +161,10 @@ pub(in crate::shell) struct McpUi {
     pub installed: Vec<mcp::Target>,
     /// Turn off found several turned-on plugins of one name: (that name, their ids), to pick.
     pub which: Option<(String, Vec<String>)>,
-    /// See why: for each server opened, the command it would start (to ask first), or why
-    /// Loomfox won't start it.
-    pub why_gate: HashMap<String, Result<String, String>>,
+    /// See why: for each server opened, what it would start and where (to ask first), or why
+    /// Loomfox won't start it. This, `open`, `why` and `probing` are by [`mcp::server_key`]:
+    /// an answer never carries over to a server whose folder, scope or command changed.
+    pub why_gate: HashMap<String, Result<mcp::WhyRun, String>>,
     pub signin: Option<SignIn>,
     /// The row opened (the panel's stopped server; Settings' Manage).
     pub open: Option<String>,
@@ -264,6 +265,16 @@ pub(in crate::shell) fn home() -> PathBuf {
     loomfox_core::platform::home().map(PathBuf::from).unwrap_or_default()
 }
 
+/// Why See why won't start a server, as the row says it.
+fn refused_words(refused: &mcp::WhyRefused) -> String {
+    match refused {
+        mcp::WhyRefused::NotYours => t!("mcp.why_not_yours").into(),
+        mcp::WhyRefused::NotApproved => t!("mcp.why_refused").into(),
+        mcp::WhyRefused::Untrusted(folder) => t!("mcp.why_untrusted", folder = folder.display().to_string()).into(),
+        mcp::WhyRefused::Changed => t!("mcp.why_changed").into(),
+    }
+}
+
 /// A row's line under its name: where it comes from.
 pub(in crate::shell) fn source_line(server: &Server) -> String {
     match &server.scope {
@@ -271,6 +282,7 @@ pub(in crate::shell) fn source_line(server: &Server) -> String {
         Scope::Plugin(_) => t!("mcp.from_plugin").into(),
         Scope::Project(_) => t!("mcp.from_project").into(),
         Scope::User | Scope::Local(_) => t!("mcp.from_you").into(),
+        Scope::Listed => t!("mcp.from_listed").into(),
     }
 }
 
@@ -404,6 +416,19 @@ impl Shell {
                     && let Err(error) = this.mcp.seen.save()
                 {
                     eprintln!("loomfox: could not keep what MCP servers were seen: {error}");
+                }
+                // What was asked or seen holds only for servers still exactly the same; their
+                // question is put again from the files as they are now.
+                let keys: HashSet<String> = servers.iter().map(mcp::server_key).collect();
+                this.mcp.why.retain(|key, _| keys.contains(key));
+                this.mcp.why_gate.retain(|key, _| keys.contains(key));
+                let asked: Vec<&Server> = servers.iter().filter(|server| this.mcp.why_gate.contains_key(&mcp::server_key(server))).collect();
+                for server in asked {
+                    let gate = mcp::why_gate(&home(), server).map_err(|refused| refused_words(&refused));
+                    this.mcp.why_gate.insert(mcp::server_key(server), gate);
+                }
+                if this.mcp.open.as_ref().is_some_and(|open| !keys.contains(open)) && servers.iter().any(|server| server.status == Status::Failed) {
+                    this.mcp.open = None;
                 }
                 this.mcp.loaded.insert(key, Loaded { servers, error, loading: false, unchecked });
                 cx.notify();
@@ -766,7 +791,7 @@ impl Shell {
     pub(in crate::shell) fn mcp_server_row(&self, ix: usize, server: &Server, session: &McpSession, fresh: bool, after: bool, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let name = server.display();
         let signing = self.mcp.signin.as_ref().filter(|signin| signin.name == server.name);
-        let open = self.mcp.open.as_deref() == Some(server.name.as_str()) && server.status == Status::Failed;
+        let open = self.mcp.open.as_deref() == Some(mcp::server_key(server).as_str()) && server.status == Status::Failed;
         let orange = brand::fox_orange();
         let red = theme.destructive;
         let (line, color) = if signing.is_some() {
@@ -808,7 +833,7 @@ impl Shell {
                         pill_button(("mcp-why", ix), t!("mcp.see_why").into(), false, None, theme).on_click(cx.listener(move |this, _, _, cx| {
                             // The row's own click would close it again.
                             cx.stop_propagation();
-                            this.mcp.open = Some(server.name.clone());
+                            this.mcp.open = Some(mcp::server_key(&server));
                             this.mcp_why_open(&server, cx);
                         })),
                     )
@@ -865,10 +890,10 @@ impl Shell {
             .on_click(cx.listener(move |this, _, _, cx| {
                 // A stopped server opens why it stopped; the rest their details.
                 if opens.status == Status::Failed {
-                    if this.mcp.open.as_deref() == Some(opens.name.as_str()) {
+                    if this.mcp.open.as_deref() == Some(mcp::server_key(&opens).as_str()) {
                         this.mcp.open = None;
                     } else {
-                        this.mcp.open = Some(opens.name.clone());
+                        this.mcp.open = Some(mcp::server_key(&opens));
                         this.mcp_why_open(&opens, cx);
                     }
                     cx.notify();
@@ -949,12 +974,14 @@ impl Shell {
             },
             Scope::Plugin(_) => t!("mcp.in_plugin", plugin = server.scope.plugin_name().unwrap_or_default()).to_string(),
             Scope::ClaudeAi => t!("mcp.from_claude_ai").to_string(),
+            Scope::Listed => t!("mcp.from_listed").to_string(),
         };
         let mut controls: Vec<AnyElement> = Vec::new();
         let mut note: Option<(String, String)> = None;
         match &server.scope {
             Scope::Plugin(_) => note = Some((t!("mcp.kept_by_plugin").into(), t!("mcp.turn_off_help").into())),
             Scope::ClaudeAi => note = Some((t!("mcp.kept_by_claude_ai").into(), t!("mcp.kept_by_claude_ai_help").into())),
+            Scope::Listed => note = Some((t!("mcp.kept_listed").into(), t!("mcp.kept_listed_help").into())),
             _ => {
                 let edit = server.clone();
                 controls.push(probed(
@@ -1047,8 +1074,9 @@ impl Shell {
     /// Why a server stopped at start: the explanation, the error it gave and its exit code,
     /// then Try again, Edit and Remove.
     fn mcp_why_box(&self, server: &Server, session: &McpSession, theme: &Theme, cx: &mut Context<Self>) -> Div {
-        let probing = self.mcp.probing.contains(&server.name);
-        let why = self.mcp.why.get(&server.name);
+        let key = mcp::server_key(server);
+        let probing = self.mcp.probing.contains(&key);
+        let why = self.mcp.why.get(&key);
         let mut text = t!("mcp.stopped_why", agent = session.agent.name()).to_string();
         if let Some(var) = why.and_then(|why| why.as_ref()).and_then(|why| mcp::missing_variable(&why.error)) {
             text = format!("{text} {}", t!("mcp.stopped_var", var = var));
@@ -1084,8 +1112,8 @@ impl Shell {
             },
             Some(None) => Some(div().text_size(px(12.5)).text_color(theme.muted_foreground).child(t!("mcp.started_fine").to_string())),
             // Not run yet: what it would start, to ask first; or why it won't be started.
-            None => match self.mcp.why_gate.get(&server.name) {
-                Some(Ok(command)) => Some(
+            None => match self.mcp.why_gate.get(&key) {
+                Some(Ok(run)) => Some(
                     div()
                         .min_w_0()
                         .flex()
@@ -1106,9 +1134,10 @@ impl Shell {
                                     .text_size(px(12.5))
                                     .line_height(px(18.0))
                                     .text_color(theme.foreground)
-                                    .child(command.clone()),
+                                    .child(run.command.clone()),
                             ),
                         )
+                        .child(probed("mcp-why-folder", div().text_size(px(12.0)).text_color(theme.muted_foreground).child(t!("mcp.why_folder", folder = run.folder.display().to_string()).to_string())))
                         .when(!server.transport.env.is_empty(), |this| {
                             this.child(div().text_size(px(12.0)).text_color(theme.muted_foreground).child(t!("mcp.why_env", keys = server.transport.env.keys().cloned().collect::<Vec<_>>().join(", ")).to_string()))
                         }),
@@ -1118,7 +1147,12 @@ impl Shell {
             },
         };
         let ran = why.is_some();
-        let may_run = !matches!(self.mcp.why_gate.get(&server.name), Some(Err(_)));
+        // Only what you were shown, and only while it still is ([`mcp::why_checked`]).
+        let asked = match self.mcp.why_gate.get(&key) {
+            Some(Ok(run)) => Some(run.clone()),
+            _ => None,
+        };
+        let may_run = asked.is_some();
         let (again, edit, remove) = (server.clone(), server.clone(), server.clone());
         let cwd = session.cwd.clone();
         div()
@@ -1138,7 +1172,9 @@ impl Shell {
                         this.child(probed(
                             id,
                             pill_button(id, label.into(), !ran, Some(ROTATE_CCW), theme).on_click(cx.listener(move |this, _, _, cx| {
-                                this.mcp_why(&again, &cwd, cx);
+                                if let Some(asked) = &asked {
+                                    this.mcp_why(&again, asked, cx);
+                                }
                                 let cwd = cwd.clone();
                                 this.mcp_load(Some(cwd), true, cx);
                             })),
@@ -1689,32 +1725,43 @@ impl Shell {
 
     // Why it stopped.
 
-    /// Opens why `server` stopped, without starting anything: the command it would run, to ask
-    /// first, or why Loomfox won't start it ([`mcp::why_gate`]).
+    /// Opens why `server` stopped, without starting anything: the command it would run and
+    /// where, to ask first, or why Loomfox won't start it ([`mcp::why_gate`]).
     pub(in crate::shell) fn mcp_why_open(&mut self, server: &Server, cx: &mut Context<Self>) {
-        let gate = mcp::why_gate(&home(), server).ok_or_else(|| t!("mcp.why_refused").to_string());
-        self.mcp.why_gate.insert(server.name.clone(), gate);
+        let gate = mcp::why_gate(&home(), server).map_err(|refused| refused_words(&refused));
+        self.mcp.why_gate.insert(mcp::server_key(server), gate);
         cx.notify();
     }
 
-    /// Starts `server`'s command to see why it stops: only after you asked for it with the
-    /// command shown, and never for a project's server your own settings haven't approved.
-    pub(in crate::shell) fn mcp_why(&mut self, server: &Server, cwd: &Path, cx: &mut Context<Self>) {
-        if mcp::why_gate(&home(), server).is_none() {
+    /// Starts `server`'s command to see why it stops: only what you were shown (`asked`), in
+    /// its own folder, and only while [`mcp::why_gate`] still gives exactly that. Anything else
+    /// shows the question again.
+    pub(in crate::shell) fn mcp_why(&mut self, server: &Server, asked: &mcp::WhyRun, cx: &mut Context<Self>) {
+        let key = mcp::server_key(server);
+        if mcp::why_gate(&home(), server).as_ref() != Ok(asked) {
+            self.mcp.why.remove(&key);
             self.mcp_why_open(server, cx);
             return;
         }
-        if !self.mcp.probing.insert(server.name.clone()) {
+        if !self.mcp.probing.insert(key.clone()) {
             return;
         }
         cx.notify();
-        let (server, cwd) = (server.clone(), cwd.to_path_buf());
-        let job = cx.background_spawn(async move { (server.name.clone(), mcp::why_stopped(&server, &cwd, WHY_WAIT)) });
+        let (server, asked) = (server.clone(), asked.clone());
+        let job = cx.background_spawn(async move { mcp::why_checked(&home(), &server, &asked, WHY_WAIT) });
         cx.spawn(async move |this, cx| {
-            let (name, why) = job.await;
+            let why = job.await;
             let _ = this.update(cx, |this, cx| {
-                this.mcp.probing.remove(&name);
-                this.mcp.why.insert(name, why);
+                this.mcp.probing.remove(&key);
+                match why {
+                    Ok(why) => {
+                        this.mcp.why.insert(key, why);
+                    },
+                    Err(refused) => {
+                        this.mcp.why.remove(&key);
+                        this.mcp.why_gate.insert(key, Err(refused_words(&refused)));
+                    },
+                }
                 cx.notify();
             });
         })

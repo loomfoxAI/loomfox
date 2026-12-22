@@ -1379,11 +1379,18 @@ Use a connected account and Import from another app.
 - **See why** (Stopped at start): opening it starts nothing. It shows the exact command (and the
   names of its env) and Run it; then Loomfox starts the command itself for 4 s with its env and
   shows what it printed and its exit code (a remote server: that it couldn't connect). A missing
-  `$VAR` is named. Try again, Edit, Remove. A project's (`.mcp.json`) server is never started
-  unless the folder is trusted and your own settings approve it (`mcp::project_approved`:
-  `enabledMcpjsonServers` / `enableAllProjectMcpServers`, not `disabledMcpjsonServers`, in
-  `~/.claude.json` for that folder or `~/.claude/settings.json`; never the repository's own
-  `.claude/` files, and never `claude mcp list`'s words).
+  `$VAR` is named. Try again, Edit, Remove. `mcp::why_gate` decides what may be started:
+  only servers read from your own settings files (`~/.claude.json`, Codex's `config.toml`), and
+  a project's (`.mcp.json`, in the session's folder or any folder above it) only when that folder
+  is trusted and your own settings approve it (`mcp::project_approved`: `enabledMcpjsonServers` /
+  `enableAllProjectMcpServers`, not `disabledMcpjsonServers`, in `~/.claude.json` for that folder
+  or `~/.claude/settings.json`; never the repository's own `.claude/` files). A server only
+  `claude mcp list` named (`Scope::Listed`), a plugin's or claude.ai's is never started. It runs
+  in its own folder (a local or project server's, which Claude Code must trust; home for every
+  project's), never the session's, and the question names that folder. What was asked and seen
+  is kept by `mcp::server_key` (folder, scope, name and transport) and dropped on reload for any
+  server that changed; Run it passes what you were shown, and `mcp::why_checked` refuses and asks
+  again unless the gate still gives exactly that.
 - **Restart to use X**: `mcp::Seen` (state dir `mcp.json`) keeps when each server was first seen,
   added or signed in from Loomfox, and when a session was restarted. A server whose time is
   after the session's start (its first record, or its restart) shows the notice; Later hides it
