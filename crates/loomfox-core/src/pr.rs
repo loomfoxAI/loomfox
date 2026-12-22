@@ -468,6 +468,9 @@ esac
             r#"{"number":7,"url":"https://github.com/kitsune/booking/pull/7","state":"OPEN","isDraft":false,"statusCheckRollup":[{"status":"IN_PROGRESS"}]}"#,
         )
         .unwrap();
+        // Not trusted: git may reach a remote only over https or ssh, so not this folder.
+        assert!(open(&project, &task).unwrap_err().contains("transport 'file' not allowed"));
+        git::TEST_FILE_REMOTES.with(|allow| allow.set(true));
         let (task, pr) = open(&project, &task).unwrap();
         assert_eq!((task.pr, pr.number, pr.state), (Some(7), 7, State::Open));
         assert_eq!(pr.summary(), "PR #7 · open · checks running, 0/1 passed");
