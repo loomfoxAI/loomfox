@@ -848,21 +848,44 @@ fn trust_key(common: &Path) -> Option<Key> {
 /// Whether this system's file systems give a deleted folder's number to a new one.
 const REUSES_FOLDER_NUMBERS: bool = !cfg!(any(target_os = "macos", windows));
 
-/// When `folder` was made, to the nanosecond, from the file system. None when it doesn't say
-/// (an older kernel or file system, NFS): such a repository is never trusted, as the number
-/// alone can't tell it from one put in its place.
+/// What tells `folder` from one made later with its number: when it was made, to the
+/// nanosecond, else (a file system that doesn't say) its inode's generation, which ext2/3/4,
+/// XFS and btrfs change whenever they give a number out again ("gen:N"). None when neither is
+/// known (NFS, some file systems): such a repository is never trusted, as the number alone
+/// can't tell it from one put in its place.
 fn born(folder: &Path) -> Option<String> {
-    let made = std::fs::symlink_metadata(folder).ok()?.created().ok()?;
-    let since = made.duration_since(std::time::UNIX_EPOCH).ok()?;
-    Some(format!("{}.{:09}", since.as_secs(), since.subsec_nanos()))
+    let made = std::fs::symlink_metadata(folder).ok().and_then(|meta| meta.created().ok());
+    match made.and_then(|made| made.duration_since(std::time::UNIX_EPOCH).ok()) {
+        Some(since) => Some(format!("{}.{:09}", since.as_secs(), since.subsec_nanos())),
+        None => generation(folder).map(|generation| format!("gen:{generation}")),
+    }
+}
+
+/// `folder`'s inode generation (`FS_IOC_GETVERSION`), on Linux.
+#[cfg(target_os = "linux")]
+fn generation(folder: &Path) -> Option<u64> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    let dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(folder)
+        .ok()?;
+    let mut generation: libc::c_long = 0;
+    // SAFETY: the folder is open for the call, and the ioctl writes one long into `generation`.
+    let done = unsafe { libc::ioctl(dir.as_raw_fd(), libc::FS_IOC_GETVERSION as _, &mut generation) };
+    (done == 0).then_some(generation as u64)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn generation(_folder: &Path) -> Option<u64> {
+    None
 }
 
 /// Why a repository's [`Key`] couldn't be read, in words.
 pub(crate) fn untrustable(common: &Path) -> String {
     if crate::platform::file_id(common).is_some() && REUSES_FOLDER_NUMBERS {
-        "This file system doesn't say when the repository's .git folder was made, so Loomfox can't tell it from \
-         another repository put in its place."
-            .into()
+        "Loomfox can't tell this repository from one put in its place, so its hooks stay off.".into()
     } else {
         "Couldn't read the repository's .git folder.".into()
     }
@@ -2778,6 +2801,30 @@ prunable gitdir file points to non-existent location
         std::fs::create_dir(&linked).unwrap();
         crate::platform::symlink(&repo.join(".git"), &linked.join(".git")).unwrap();
         assert!(locate(&linked).is_none() && !trusted(&linked));
+    }
+
+    /// Linux file systems change an inode's generation when they give its number out again: the
+    /// fallback for a file system that doesn't say when a folder was made.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folder_number_given_out_again_has_another_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("f");
+        let mut reused = 0;
+        for _ in 0..50 {
+            std::fs::create_dir(&folder).unwrap();
+            let first = (crate::platform::file_id(&folder), generation(&folder));
+            std::fs::remove_dir(&folder).unwrap();
+            std::fs::create_dir(&folder).unwrap();
+            let second = (crate::platform::file_id(&folder), generation(&folder));
+            std::fs::remove_dir(&folder).unwrap();
+            let Some(generation) = first.1 else { return }; // tmpfs and others don't keep one
+            if first.0 == second.0 {
+                reused += 1;
+                assert_ne!(Some(generation), second.1, "the same number and generation");
+            }
+        }
+        eprintln!("numbers given out again: {reused} of 50");
     }
 
     /// A repository trusted before Loomfox kept when its `.git` folder was made: still trusted

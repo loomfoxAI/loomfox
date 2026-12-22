@@ -1017,8 +1017,11 @@ Integration tests run `/bin/sh` and check:
   next one made, so a repository deleted and made again in the same place would otherwise read
   as the same one; macOS (APFS) and Windows (NTFS) never do, so their keys are only the folder
   and the number. Hook trust (`trusted-repos.toml`, `git::trust`) uses the same key. A Linux
-  repository recorded before the time was kept isn't carried over (you are asked again), and
-  one whose file system doesn't say when its `.git` was made can't be trusted or land on main.
+  repository recorded before the time was kept isn't carried over (you are asked again). Where
+  the file system doesn't say when the `.git` folder was made, the key uses the folder's inode
+  generation (`FS_IOC_GETVERSION`, which ext4, XFS and btrfs change when they give a number out
+  again); with neither, the repository can't be trusted ("Loomfox can't tell this repository
+  from one put in its place, so its hooks stay off") or land on main, never by its number alone.
   Removing the project (or undoing its add) forgets the record. Bots still work on their own task branches. With it on, the task page reads
   `land::seen_around` the diff it shows (where it lands, and the branch's head commit, read
   before and after the diff; kept only if both agree), its Approve says
