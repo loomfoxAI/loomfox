@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui::{
-    AnyElement, Context, Entity, ExternalPaths, FocusHandle, FontWeight, Hsla, Image, ImageFormat, ObjectFit, Subscription,
+    AnimationExt, AnyElement, Context, Entity, ExternalPaths, FocusHandle, FontWeight, Hsla, Image, ImageFormat, ObjectFit, Subscription,
     Window, div, img, prelude::*, px, rgb,
 };
 use loomfox_core::fox::GOD;
@@ -18,13 +18,14 @@ use loomfox_core::bots::{self, Template};
 use crate::shell::Shell;
 use crate::shell::molecules::portraits::{Choice, SAMPLES, sample_image};
 use crate::shell::organisms::worker_settings::{field, field_row, pill_chip, select_trigger};
-use crate::shell::pages::onboarding::{pill_button, probed};
+use crate::shell::pages::onboarding::{pill_button, probed, probed_shrink};
 use crate::tokens::brand;
 use crate::tokens::fonts;
 use crate::tokens::icons::{self, ARROW_UP_FROM_LINE, PLUS, ROTATE_CW, SEARCH, SHUFFLE, SPARKLES, icon};
 use crate::tokens::theme::Theme;
 use crate::ui::dropdown_menu::{DropdownMenu, MenuItem};
 use crate::ui::input::{InputEvent, TextInput};
+use crate::ui::motion;
 use crate::ui::popover::Side;
 use crate::ui::tooltip::Tooltip;
 
@@ -83,6 +84,15 @@ pub(in crate::shell) struct OnboardUi {
     focus: FocusHandle,
     /// Where focus was when a chat opened Hire (the chat's composer); Escape closes back there.
     return_focus: Option<FocusHandle>,
+    /// Counts the dialog's closings: each opening animates in under a fresh key.
+    opened: usize,
+    /// The step that is fading out after a close, drawn until [`motion::EXIT`] has passed.
+    leaving: Option<Step>,
+    /// Counts step changes (Continue, Back, the brief, Customize everything): each one fades
+    /// the new step in, sliding from the side the user went (`direction`: 1 forward, -1 back,
+    /// 0 in place).
+    step_gen: usize,
+    direction: f32,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -123,6 +133,10 @@ impl OnboardUi {
             armed: false,
             focus: cx.focus_handle(),
             return_focus: None,
+            opened: 0,
+            leaving: None,
+            step_gen: 0,
+            direction: 0.0,
             _subscriptions: subscriptions,
         }
     }
@@ -397,6 +411,7 @@ fn link(id: &'static str, label: impl Into<gpui::SharedString>, theme: &Theme) -
         .text_color(theme.muted_foreground)
         .cursor_pointer()
         .hover(|style| style.text_color(gpui::rgb(0xF6F5F4)))
+        .active(|style| style.opacity(0.7))
         .child(label.into())
 }
 
@@ -412,7 +427,8 @@ fn ghost(id: &'static str, label: impl Into<gpui::SharedString>) -> gpui::Statef
         .text_sm()
         .font_weight(FontWeight::SEMIBOLD)
         .cursor_pointer()
-        .hover(|style| style.border_color(gpui::rgb(0x6f6e72)))
+        .hover(|style| style.border_color(gpui::rgb(0x6f6e72)).bg(gpui::rgb(0x1c1c1f)))
+        .active(|style| style.opacity(0.85))
         .child(label.into())
 }
 
@@ -431,6 +447,14 @@ fn chip(name: &str, preset: bool) -> gpui::Div {
         .text_xs()
         .when(preset, |this| this.child(div().size(px(6.0)).rounded_full().bg(brand::fox_orange())))
         .child(name.to_string())
+}
+
+impl OnboardUi {
+    /// A new step is shown: it comes in from `direction` (1 forward, -1 back, 0 in place).
+    fn stepped(&mut self, direction: f32) {
+        self.step_gen += 1;
+        self.direction = direction;
+    }
 }
 
 impl Shell {
@@ -465,7 +489,23 @@ impl Shell {
     /// Closes Hire, back where it was opened from: a chat gets its composer back, with what you
     /// were typing.
     pub(in crate::shell) fn close_hire(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.hire.onboard.step = None;
+        // It fades out from the step it was on, then is gone; the next opening animates anew.
+        if let Some(step) = self.hire.onboard.step.take() {
+            let ui = &mut self.hire.onboard;
+            ui.leaving = Some(step);
+            ui.opened += 1;
+            let opened = ui.opened;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(motion::EXIT).await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.hire.onboard.opened == opened {
+                        this.hire.onboard.leaving = None;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
         let back = self.hire.onboard.return_focus.take();
         self.new_fox.open = false;
         // A draft still being written is dropped.
@@ -494,6 +534,9 @@ impl Shell {
             self.hire.busy = None;
         }
         self.hire.error = None;
+        if self.hire.onboard.describe != on {
+            self.hire.onboard.stepped(if on { 1.0 } else { -1.0 });
+        }
         self.hire.onboard.describe = on;
         self.focus_onboard(window, cx);
         cx.notify();
@@ -568,6 +611,9 @@ impl Shell {
     pub(in crate::shell) fn onboard_to_face(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.new_fox.name.read(cx).text().to_string();
         let ui = &mut self.hire.onboard;
+        if ui.step != Some(Step::Face) || ui.more {
+            ui.stepped(1.0);
+        }
         ui.step = Some(Step::Face);
         ui.describe = false;
         ui.more = false;
@@ -627,6 +673,7 @@ impl Shell {
         self.onboard_keep(window, cx);
         self.hire.onboard.step = Some(Step::Goal);
         self.hire.onboard.more = false;
+        self.hire.onboard.stepped(-1.0);
         self.focus_onboard(window, cx);
         cx.notify();
     }
@@ -755,16 +802,61 @@ impl Shell {
 
     /// The dialog: What's your goal? or Make it yours, over the page you're on while Hire is open.
     pub(in crate::shell) fn hire_onboard(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let step = self.hire.onboard.step?;
-        let (left, right) = match (step, self.hire.onboard.describe) {
+        let ui = &self.hire.onboard;
+        // Closed: drawn a moment longer while it fades out, from the step it was on.
+        let (step, leaving) = match (ui.step, ui.leaving) {
+            (Some(step), _) => (step, false),
+            (None, Some(step)) => (step, true),
+            (None, None) => return None,
+        };
+        let (left, right) = match (step, ui.describe) {
             (Step::Goal, true) => (self.onboard_describe_preview(theme), self.onboard_brief(theme, cx)),
             (Step::Goal, false) => (self.onboard_goal_preview(theme), self.onboard_goal(theme, cx)),
             (Step::Face, _) => (self.onboard_face_preview(theme, cx), self.onboard_face(theme, cx)),
         };
+        let reduced = motion::reduced(cx);
+        // Each step comes in from the side the user went (Continue: from the right; Back: from
+        // the left; Customize everything: a fade in place).
+        let (step_gen, direction) = (ui.step_gen, ui.direction);
+        let step_in = move |id: &'static str, element: gpui::Div, cx: &mut Context<Self>| {
+            element.with_animation((id, step_gen), motion::enter(cx), move |this, t| {
+                this.opacity(t).left(px(motion::slide(motion::STEP_SLIDE * direction, t, reduced)))
+            })
+        };
+        // The preview panel: a fixed share of the card. Its content centres while there is room
+        // and scrolls once there isn't (a short window).
+        let preview = div()
+            .relative()
+            .w(gpui::relative(0.42))
+            .max_w(px(440.0))
+            .flex_none()
+            .overflow_hidden()
+            .rounded(px(16.0))
+            .border_1()
+            .border_color(gpui::rgb(0x232326))
+            .bg(gpui::rgb(0x18181a))
+            .children(screws())
+            .child(
+                div().id("onboard-preview").size_full().overflow_y_scroll().flex().flex_col().px(px(40.0)).py(px(40.0)).child(step_in(
+                    "onboard-preview-step",
+                    div().relative().my_auto().w_full().flex().flex_col().items_center().child(left),
+                    cx,
+                )),
+            );
+        let column = step_in(
+            "onboard-step",
+            div().relative().flex_1().min_w_0().min_h_0().flex().flex_col().pt(px(28.0)).pb(px(20.0)).pl(px(20.0)).pr(px(24.0)).child(right),
+            cx,
+        );
+        // At most 1040 × 760, and never past the window: the overlay's padding keeps it off the
+        // edges, and the steps wrap and scroll inside whatever size is left.
         let card = div()
             .id("onboard-card")
-            .w(px(1040.0))
-            .h(px(660.0))
+            .relative()
+            .w_full()
+            .max_w(px(1040.0))
+            .h_full()
+            .max_h(px(760.0))
             .flex()
             .gap_3()
             .p_3()
@@ -775,50 +867,51 @@ impl Shell {
             .shadow_lg()
             .on_click(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, _, _| this.hire.onboard.armed = true))
-            .child(
-                div()
-                    .relative()
-                    .w(px(440.0))
-                    .flex_none()
-                    .rounded(px(16.0))
-                    .border_1()
-                    .border_color(gpui::rgb(0x232326))
-                    .bg(gpui::rgb(0x18181a))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(18.0))
-                    .px(px(44.0))
-                    .py(px(40.0))
-                    .children(screws())
-                    .child(left),
-            )
-            .child(div().flex_1().min_w_0().flex().flex_col().gap_4().pt(px(28.0)).pb(px(20.0)).pl(px(20.0)).pr(px(24.0)).child(right));
-        Some(
-            div()
-                .id("onboard")
-                .absolute()
-                .inset_0()
-                .occlude()
-                .bg(gpui::rgba(0x050506b8))
-                .flex()
-                .items_center()
-                .justify_center()
-                .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| this.onboard_key(event, window, cx)))
-                // A click beside the card on the first step closes Hire; on Make it yours it
-                // would drop what was picked, so it does nothing there.
-                .on_click(cx.listener(|this, _, window, cx| {
-                    if this.hire.onboard.step == Some(Step::Goal) {
-                        this.close_hire(window, cx);
-                    }
-                }))
-                // The dialog's own focus, on an element no click lands on: a click focuses
-                // what tracks focus under it, and this must never take focus from a field.
-                .child(div().absolute().size_0().track_focus(&self.hire.onboard.focus))
-                .child(card)
-                .into_any_element(),
-        )
+            .child(preview)
+            .child(column)
+            // Fading out: nothing in it takes a click any more.
+            .when(leaving, |this| this.child(div().absolute().inset_0().occlude()));
+        // Opening: the scrim fades in and the card rises 8px into place; closing: both fade out.
+        let scrim = gpui::rgba(0x050506b8);
+        let rise = 8.0;
+        let (key, animation) = if leaving {
+            (("onboard-leave", ui.opened), gpui::Animation::new(if reduced { motion::REDUCED } else { motion::EXIT }).with_easing(motion::ease_out))
+        } else {
+            (("onboard-open", ui.opened), motion::enter(cx))
+        };
+        let card = card.with_animation(key, animation.clone(), move |this, t| {
+            let shown = if leaving { 1.0 - t } else { t };
+            let lift = if leaving { motion::slide(rise / 2.0, 1.0 - t, reduced) } else { motion::slide(rise, t, reduced) };
+            this.opacity(shown).top(px(lift))
+        });
+        let overlay = div()
+            .id("onboard")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .p_6()
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(!leaving, |this| {
+                this.capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| this.onboard_key(event, window, cx)))
+                    // A click beside the card on the first step closes Hire; on Make it yours it
+                    // would drop what was picked, so it does nothing there.
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.hire.onboard.step == Some(Step::Goal) {
+                            this.close_hire(window, cx);
+                        }
+                    }))
+                    // The dialog's own focus, on an element no click lands on: a click focuses
+                    // what tracks focus under it, and this must never take focus from a field.
+                    .child(div().absolute().size_0().track_focus(&self.hire.onboard.focus))
+            })
+            .child(card)
+            .with_animation((if leaving { "onboard-scrim-leave" } else { "onboard-scrim" }, ui.opened), animation, move |this, t| {
+                let shown = if leaving { 1.0 - t } else { t };
+                this.bg(gpui::Rgba { a: scrim.a * shown, ..scrim })
+            });
+        Some(overlay.into_any_element())
     }
 
     fn onboard_goal_preview(&self, theme: &Theme) -> AnyElement {
@@ -883,13 +976,16 @@ impl Shell {
         let describe = self.hire.onboard.describe;
         let busy = self.hire.busy.is_some();
         let next = if describe && busy { t!("hire.drafting_short") } else if describe { t!("hire.draft_it") } else { t!("hire.continue") };
+        // The dots at the left, the actions at the right; a narrow card moves the actions to a
+        // line of their own.
         div()
             .flex()
+            .flex_wrap()
             .items_center()
+            .justify_end()
             .gap_3()
-            .child(steps(1, theme))
-            .child(div().flex_1())
-            .child(probed(
+            .child(div().mr_auto().child(steps(1, theme)))
+            .child(div().flex().flex_none().items_center().gap_3().child(probed(
                 "onboard-describe",
                 link("onboard-describe", if describe { t!("hire.pick_template") } else { t!("hire.describe_instead") }, theme)
                     .on_click(cx.listener(move |this, _, window, cx| this.onboard_describe(!describe, window, cx))),
@@ -903,7 +999,7 @@ impl Shell {
                     }
                 })
                 .when(describe && busy, |this| this.opacity(0.6).cursor_default()),
-            ))
+            )))
             .into_any_element()
     }
 
@@ -948,6 +1044,7 @@ impl Shell {
                     .border_color(if on { brand::fox_orange() } else { gpui::transparent_black() })
                     .when(on, |this| this.bg(gpui::rgb(0x1d1711)))
                     .when(!on, |this| this.hover(|style| style.bg(gpui::rgb(0x1c1c1f))))
+                    .active(|style| style.bg(gpui::rgb(0x222225)))
                     .cursor_pointer()
                     .child(lead)
                     .child(div().flex_none().text_size(px(15.0)).font_weight(FontWeight::SEMIBOLD).child(name))
@@ -1128,7 +1225,21 @@ impl Shell {
             .flex_col()
             .items_center()
             .gap(px(14.0))
-            .child(self.onboard_face_image(176.0, cx))
+            .child({
+                // A new face fades in where the old one was.
+                let ui = &self.hire.onboard;
+                let tab = match ui.tab {
+                    FaceTab::Foxes => 0,
+                    FaceTab::Monogram => 1,
+                    FaceTab::Upload => 2,
+                };
+                let key = ((tab * 64 + ui.fox) * 64 + ui.tint) * 8 + ui.mono;
+                let from = if motion::reduced(cx) { 0.0 } else { 0.35 };
+                div()
+                    .flex_none()
+                    .child(self.onboard_face_image(176.0, cx))
+                    .with_animation(("onboard-face-shown", key), motion::enter(cx), move |this, t| this.opacity(from + (1.0 - from) * t))
+            })
             .child(
                 div()
                     .flex()
@@ -1162,7 +1273,8 @@ impl Shell {
                             .on_click(cx.listener(|this, _, window, cx| this.onboard_suggest(window, cx))),
                     )),
             )
-            .child(probed("onboard-summary", div().text_size(px(15.0)).text_color(theme.muted_foreground).text_center().child(summary)))
+            // Full width, so long text wraps inside the panel (the probe's wrapper would size to it).
+            .child(div().w_full().child(probed_shrink("onboard-summary", div().w_full().text_size(px(15.0)).text_color(theme.muted_foreground).text_center().child(summary))))
             .child(
                 div()
                     .w_full()
@@ -1197,13 +1309,17 @@ impl Shell {
                             // Its agent and model are with the rest of the form.
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.hire.onboard.more = true;
+                                this.hire.onboard.stepped(0.0);
                                 cx.notify();
                             })),
                     )),
             )
             // What it may reach, always shown: a draft picks these, and you see them before Hire.
             .children(self.hire_connector_line().map(|line| {
-                probed("onboard-connectors", div().text_xs().text_color(theme.muted_foreground).text_center().child(line))
+                div().w_full().child(probed_shrink(
+                    "onboard-connectors",
+                    div().w_full().text_xs().text_color(theme.muted_foreground).text_center().child(line),
+                ))
             }))
             .into_any_element()
     }
@@ -1222,7 +1338,7 @@ impl Shell {
                     .border_1()
                     .border_color(if on { brand::fox_orange() } else { gpui::transparent_black() })
                     .when(on, |this| this.bg(gpui::rgb(0x1d1711)).text_color(brand::cream()))
-                    .when(!on, |this| this.text_color(theme.muted_foreground))
+                    .when(!on, |this| this.text_color(theme.muted_foreground).hover(|style| style.text_color(brand::cream()).bg(gpui::rgb(0x1c1c1f))))
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
                     .cursor_pointer()
@@ -1243,23 +1359,23 @@ impl Shell {
                 .gap(px(8.0))
                 .children((0..SAMPLES.len()).map(|ix| {
                     let on = ui.fox == ix;
-                    probed(
-                        format!("onboard-fox-{ix}"),
-                        div()
-                            .id(("onboard-fox", ix))
-                            .size(px(cell))
-                            .p(px(3.0))
-                            .rounded(px(12.0))
-                            .border_2()
-                            .border_color(if on { brand::fox_orange() } else { gpui::transparent_black() })
-                            .bg(if on { gpui::rgb(0x1d1711) } else { gpui::rgb(0x161618) })
-                            .cursor_pointer()
-                            .child(img(tinted(ix, ui.tint).0).size_full().rounded(px(9.0)).object_fit(ObjectFit::Cover))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.hire.onboard.fox = ix;
-                                cx.notify();
-                            })),
-                    )
+                    let tile = div()
+                        .id(("onboard-fox", ix))
+                        .size(px(cell))
+                        .p(px(3.0))
+                        .rounded(px(12.0))
+                        .border_2()
+                        .bg(if on { gpui::rgb(0x1d1711) } else { gpui::rgb(0x161618) })
+                        .cursor_pointer()
+                        .when(!on, |this| this.border_color(gpui::transparent_black()).hover(|style| style.border_color(gpui::rgb(0x3a3a3d))))
+                        .active(|style| style.opacity(0.85))
+                        .child(img(tinted(ix, ui.tint).0).size_full().rounded(px(9.0)).object_fit(ObjectFit::Cover))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.hire.onboard.fox = ix;
+                            cx.notify();
+                        }));
+                    let tile: AnyElement = if on { selected(tile, ("onboard-fox-on", ix), cx) } else { tile.into_any_element() };
+                    probed(format!("onboard-fox-{ix}"), tile)
                 }))
                 .child(probed(
                     "onboard-own",
@@ -1278,6 +1394,8 @@ impl Shell {
                         .text_xs()
                         .text_color(theme.muted_foreground)
                         .cursor_pointer()
+                        .hover(|style| style.border_color(gpui::rgb(0x5a5a5e)).text_color(brand::cream()))
+                        .active(|style| style.opacity(0.85))
                         .child(icon(PLUS).size(px(16.0)).text_color(theme.muted_foreground))
                         .child(t!("hire.your_own"))
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1293,7 +1411,7 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .gap(px(14.0))
-                    .child(div().flex().gap(px(10.0)).children((0..MONO_STYLES.len()).map(|ix| {
+                    .child(div().flex().flex_wrap().gap(px(10.0)).children((0..MONO_STYLES.len()).map(|ix| {
                         let on = ui.mono == ix;
                         let face: AnyElement = match monogram(&name, ix, ui.tint) {
                             Some((image, _)) => img(image).size_full().rounded(px(11.0)).into_any_element(),
@@ -1310,6 +1428,8 @@ impl Shell {
                                 .border_color(if on { brand::fox_orange() } else { gpui::transparent_black() })
                                 .bg(if on { gpui::rgb(0x1d1711) } else { gpui::rgb(0x161618) })
                                 .cursor_pointer()
+                                .when(!on, |this| this.hover(|style| style.border_color(gpui::rgb(0x3a3a3d))))
+                                .active(|style| style.opacity(0.85))
                                 .child(face)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.hire.onboard.mono = ix;
@@ -1382,6 +1502,8 @@ impl Shell {
                                 .items_center()
                                 .justify_center()
                                 .cursor_pointer()
+                                .hover(|style| style.bg(gpui::rgb(0x1c1c1f)))
+                                .active(|style| style.opacity(0.8))
                                 .child(icon(SHUFFLE).text_color(theme.muted_foreground))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     let ui = &mut this.hire.onboard;
@@ -1413,6 +1535,8 @@ impl Shell {
                         .border_color(if on { brand::fox_orange() } else { gpui::transparent_black() })
                         .p(px(3.0))
                         .cursor_pointer()
+                        .when(!on, |this| this.hover(|style| style.border_color(gpui::rgb(0x5a5a5e))))
+                        .active(|style| style.opacity(0.8))
                         .child(div().size_full().rounded_full().bg(gpui::rgb(*hex)))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.hire.onboard.tint = ix;
@@ -1430,32 +1554,36 @@ impl Shell {
             t!("hire.hire_name", name = name).into_owned()
         };
         let body = if more { self.hire_more(theme, cx) } else { self.onboard_faces(theme, cx) };
-        div()
+        // The picker card sizes to its rows; the colors, the switches and any error follow it, and
+        // all of it scrolls when the window is short. The rest of the form scrolls on its own.
+        let picker = div()
+            .flex()
+            .flex_col()
+            .p(px(14.0))
+            .rounded(px(14.0))
+            .border_1()
+            .border_color(gpui::rgb(0x2a2a2d))
+            .bg(gpui::rgb(0x0f0f11))
+            .when(more, |this| this.flex_1().min_h_0())
+            .when(!more, |this| this.flex_none())
+            .child(body);
+        let middle = div()
+            .id("onboard-face-body")
             .flex_1()
             .min_h_0()
             .flex()
             .flex_col()
             .gap_4()
-            .child(Self::onboard_heading(t!("hire.face_title").into_owned(), t!(if more { "hire.more_line" } else { "hire.face_line" }).into_owned(), theme))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .p(px(14.0))
-                    .rounded(px(14.0))
-                    .border_1()
-                    .border_color(gpui::rgb(0x2a2a2d))
-                    .bg(gpui::rgb(0x0f0f11))
-                    .child(body),
-            )
-            .when(!more && ui.tab != FaceTab::Upload, |this| this.child(div().flex().justify_between().px_1().children(swatches)))
+            .when(!more, |this| this.overflow_y_scroll())
+            .child(picker)
+            .when(!more && ui.tab != FaceTab::Upload, |this| {
+                this.child(div().flex_none().flex().flex_wrap().justify_between().gap_2().px_1().children(swatches))
+            })
             // Your OK for its agent's folder trust, given once here (see `trust_toggle`).
             .when_some(
                 self.agents.spec(&self.hire_agent_id()).filter(|spec| spec.caps.folder_trust != loomfox_core::agents::FolderTrust::None),
                 |this, spec| {
-                    this.child(div().px_1().child(super::hire_page::trust_toggle(
+                    this.child(div().flex_none().px_1().child(super::hire_page::trust_toggle(
                         "onboard-trust-folders",
                         self.hire.grants.trust_folders,
                         &name,
@@ -1470,7 +1598,7 @@ impl Shell {
             )
             // On while the full form is hidden: said here, with its switch, so it's never on unseen.
             .when(!more && self.hire.grants.use_user_setup, |this| {
-                this.child(div().px_1().child(super::hire_page::user_setup_toggle(
+                this.child(div().flex_none().px_1().child(super::hire_page::user_setup_toggle(
                     "onboard-user-setup",
                     true,
                     theme,
@@ -1482,19 +1610,29 @@ impl Shell {
             })
             .when_some(self.new_fox.error.clone(), |this, error| {
                 this.child(probed("onboard-error", div().text_xs().text_color(theme.destructive).child(error)))
-            })
+            });
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(Self::onboard_heading(t!("hire.face_title").into_owned(), t!(if more { "hire.more_line" } else { "hire.face_line" }).into_owned(), theme))
+            .child(middle)
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
+                    .justify_end()
                     .gap_3()
-                    .child(steps(2, theme))
-                    .child(div().flex_1())
-                    .child(probed(
+                    .child(div().mr_auto().child(steps(2, theme)))
+                    .child(div().flex().flex_none().items_center().gap_3().child(probed(
                         "onboard-customize",
                         link("onboard-customize", if more { t!("hire.pick_face") } else { t!("hire.customize") }, theme).on_click(cx.listener(
                             move |this, _, _, cx| {
                                 this.hire.onboard.more = !more;
+                                this.hire.onboard.stepped(0.0);
                                 cx.notify();
                             },
                         )),
@@ -1515,10 +1653,20 @@ impl Shell {
                             })
                             .when(self.new_fox.busy, |this| this.opacity(0.6).cursor_default()),
                         ),
-                    )),
+                    ))),
             )
             .into_any_element()
     }
+}
+
+/// The picked tile, its orange ring fading in as it is picked.
+fn selected(tile: gpui::Stateful<gpui::Div>, id: (&'static str, usize), cx: &gpui::App) -> AnyElement {
+    tile.with_animation(id, motion::enter(cx), |this, t| {
+        let mut ring = brand::fox_orange();
+        ring.a *= t;
+        this.border_color(ring)
+    })
+    .into_any_element()
 }
 
 /// Whether Return (or ⌘↵) on Make it yours hires: only once you've touched the dialog.

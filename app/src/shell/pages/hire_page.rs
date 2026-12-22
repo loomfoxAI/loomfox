@@ -894,8 +894,9 @@ pub(in crate::shell) fn user_setup_toggle(
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(probed(probe, Switch::new(probe, on).on_toggle(toggle)))
-                .child(div().text_sm().child(t!("hire.user_setup"))),
+                .child(div().flex_none().child(probed(probe, Switch::new(probe, on).on_toggle(toggle))))
+                // A long label wraps beside the switch instead of running past the card.
+                .child(div().flex_1().min_w_0().text_sm().child(t!("hire.user_setup"))),
         )
         // Under the label, not the switch: the switch's 32px and the 8px gap.
         .child(
@@ -928,8 +929,9 @@ pub(in crate::shell) fn trust_toggle(
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(probed(probe, Switch::new(probe, on).on_toggle(toggle)))
-                .child(div().text_sm().child(t!("hire.trust", bot = named, agent = agent))),
+                .child(div().flex_none().child(probed(probe, Switch::new(probe, on).on_toggle(toggle))))
+                // A long label wraps beside the switch instead of running past the card.
+                .child(div().flex_1().min_w_0().text_sm().child(t!("hire.trust", bot = named, agent = agent))),
         )
         .child(
             div()
