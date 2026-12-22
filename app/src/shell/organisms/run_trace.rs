@@ -183,30 +183,43 @@ fn took(secs: Option<u64>) -> Option<String> {
 
 /// What a call waiting for your OK names, and whether that is outside the project (`worktree`): a
 /// path in it as it is there; anything else whole, never cut to a name that could pass for one
-/// of its own files. Shown with what doesn't print as itself escaped
-/// ([`crate::commands::shown`]).
+/// of its own files. Inside means the real path on disk is the typed one, under the project's real
+/// folder: a symlink anywhere on the way, a `..`, or a path that can't be resolved is outside.
+/// Shown with what doesn't print as itself escaped ([`crate::commands::shown`]).
 fn asked_target(target: &str, worktree: Option<&std::path::Path>) -> (String, bool) {
     use std::path::{Component, Path, PathBuf};
     let Some(worktree) = worktree.filter(|_| !target.trim().is_empty()) else { return (target.to_string(), false) };
-    // macOS names one folder both /tmp and /private/tmp.
-    let plain = |path: &Path| path.strip_prefix("/private").map(|rest| Path::new("/").join(rest)).unwrap_or_else(|_| path.to_path_buf());
-    // `..` and `.` taken away by name, as the file system would follow them (`~` is no folder here).
-    let mut full = PathBuf::new();
-    for part in plain(&worktree.join(target)).components() {
-        match part {
-            Component::ParentDir => {
-                full.pop();
-            },
-            Component::CurDir => {},
-            part => full.push(part),
+    let outside = || (target.to_string(), true);
+    // macOS names one folder both /tmp and /private/tmp; elsewhere /private is a folder like any.
+    let plain = |path: &Path| -> PathBuf {
+        match path.strip_prefix("/private") {
+            Ok(rest) if cfg!(target_os = "macos") => Path::new("/").join(rest),
+            _ => path.to_path_buf(),
         }
+    };
+    if target.starts_with('~') {
+        return outside();
     }
-    match full.strip_prefix(plain(worktree)) {
-        Ok(rest) if !target.starts_with('~') && !rest.as_os_str().is_empty() => (rest.display().to_string(), false),
+    let typed = worktree.join(target);
+    let Ok(rel) = plain(&typed).strip_prefix(plain(worktree)).map(Path::to_path_buf) else { return outside() };
+    if rel.components().any(|part| !matches!(part, Component::Normal(_) | Component::CurDir)) {
+        return outside();
+    }
+    let rel: PathBuf = rel.components().filter(|part| matches!(part, Component::Normal(_))).collect();
+    let Ok(home) = std::fs::canonicalize(worktree) else { return outside() };
+    // Its deepest part that exists, resolved; what isn't there yet can't be a symlink.
+    let parts: Vec<Component> = typed.components().collect();
+    let Some(have) = (1..=parts.len()).rev().find(|n| std::fs::symlink_metadata(parts[..*n].iter().collect::<PathBuf>()).is_ok()) else { return outside() };
+    let Ok(real) = std::fs::canonicalize(parts[..have].iter().collect::<PathBuf>()) else { return outside() };
+    let real = parts[have..].iter().fold(real, |path, part| path.join(part));
+    if real != home.join(&rel) {
+        return outside();
+    }
+    if rel.as_os_str().is_empty() {
         // The project's folder itself.
-        Ok(_) if !target.starts_with('~') => (target.to_string(), false),
-        _ => (target.to_string(), true),
+        return (target.to_string(), false);
     }
+    (rel.display().to_string(), false)
 }
 
 /// The byte ranges of a failed command's lines that say what went wrong (an error, a failed
@@ -607,7 +620,7 @@ impl Shell {
                     out.push(self.confirmation(company, run, if command { "Run" } else { "Allow" }, &crate::commands::shown(&format!("{asked}?")), outside, key, theme, cx));
                     return out;
                 }
-                let refused = crate::shell::organisms::ai::model::refused(*state, output.as_deref());
+                let refused = crate::shell::organisms::ai::model::refused(*state, *ask, output.as_deref());
                 let (label, shown, dim) = match refused {
                     Some(_) => ("Asked to run".to_string(), Some(shown.clone()), Some(t!("turn.refused_by_loomfox").into_owned())),
                     None => crate::shell::organisms::ai::model::call_words(tool, &shown, *state, *ask, took(*secs)),
@@ -1228,18 +1241,47 @@ mod tests {
     /// What a call waiting for you names: inside the project, the path in it; anywhere else, the
     /// whole path, marked as outside.
     #[test]
+    #[cfg(unix)]
     fn a_target_outside_the_project_is_asked_about_in_full() {
-        let project = Some(std::path::Path::new("/tmp/wt/shop"));
-        assert_eq!(asked_target("/tmp/wt/shop/src/app.rs", project), ("src/app.rs".to_string(), false));
-        assert_eq!(asked_target("/private/tmp/wt/shop/src/app.rs", project), ("src/app.rs".to_string(), false));
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let shop = root.join("wt/shop");
+        let away = root.join("away");
+        std::fs::create_dir_all(shop.join("src")).unwrap();
+        std::fs::create_dir_all(&away).unwrap();
+        std::fs::create_dir_all(root.join("wt/shop-other")).unwrap();
+        let at = |path: &std::path::Path| path.display().to_string();
+        let project = Some(shop.as_path());
+        assert_eq!(asked_target(&at(&shop.join("src/app.rs")), project), ("src/app.rs".to_string(), false));
         assert_eq!(asked_target("src/app.rs", project), ("src/app.rs".to_string(), false));
-        for outside in ["/Users/me/.ssh/config", "/tmp/wt/shop-other/a.rs", "/tmp/wt/shop/../../../etc/hosts", "../secrets.env", "~/.zshrc"] {
+        assert_eq!(asked_target("src/new/deep.rs", project), ("src/new/deep.rs".to_string(), false), "not there yet");
+        assert_eq!(asked_target(&at(&shop), project), (at(&shop), false));
+        // A symlink in the project to a folder outside it, and one to a file in it: the real path
+        // isn't the typed one.
+        std::os::unix::fs::symlink(&away, shop.join("docs")).unwrap();
+        std::os::unix::fs::symlink(shop.join("src"), shop.join("code")).unwrap();
+        let other = at(&root.join("wt/shop-other/a.rs"));
+        let up = format!("{}/../../away/x", at(&shop));
+        for outside in ["docs/notes.md", "docs", "code/app.rs", "/Users/me/.ssh/config", other.as_str(), up.as_str(), "../secrets.env", "~/.zshrc", "./../x"] {
             assert_eq!(asked_target(outside, project), (outside.to_string(), true), "{outside}");
         }
-        assert_eq!(asked_target("/tmp/wt/shop", project), ("/tmp/wt/shop".to_string(), false));
+        // A project folder that can't be resolved: nothing is said to be in it.
+        assert_eq!(asked_target("src/app.rs", Some(std::path::Path::new("/no/such/folder"))), ("src/app.rs".to_string(), true));
         // With no project folder known, nothing is shortened or said to be outside.
         assert_eq!(asked_target("/Users/me/.ssh/config", None), ("/Users/me/.ssh/config".to_string(), false));
         assert_eq!(asked_target("", project), (String::new(), false));
+    }
+
+    /// /tmp and /private/tmp are one folder on macOS only.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn private_tmp_is_tmp_on_a_mac() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let shop = dir.path().join("shop");
+        std::fs::create_dir_all(&shop).unwrap();
+        let shop = std::path::Path::new("/tmp").join(shop.strip_prefix("/private/tmp").or_else(|_| shop.strip_prefix("/tmp")).unwrap());
+        let private = format!("/private{}/a.rs", shop.display());
+        assert_eq!(asked_target(&private, Some(&shop)), ("a.rs".to_string(), false));
     }
 
     #[test]

@@ -500,6 +500,8 @@ pub fn read_until(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool, end
     let mut calls: HashMap<String, (usize, u64)> = HashMap::new();
     // What each quiet call (a read, an edit) named, for one refused without asking you.
     let mut quiet: HashMap<String, (String, String)> = HashMap::new();
+    // Every call each files row ever had, by id, in order.
+    let mut row_calls: HashMap<usize, Vec<String>> = HashMap::new();
     // How many calls of each files row wait for their result.
     let mut open_files: HashMap<usize, usize> = HashMap::new();
     let mut plan_at: Option<usize> = None;
@@ -560,6 +562,8 @@ pub fn read_until(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool, end
                     let output = result_text(result.get("content").unwrap_or(&Value::Null));
                     let failed = result.get("is_error").and_then(Value::as_bool) == Some(true);
                     // Loomfox's own no (too long to show you) is never yours, whatever else it says.
+                    let refusal = failed && crate::approval::command::is_refusal(&output);
+                    // Words that hold Loomfox's own no are never taken for yours either.
                     let denied = failed && output.contains(DENIED) && !output.contains(crate::approval::command::TOO_LONG);
                     input_at = at.or(input_at);
                     waiting_on_agent = true;
@@ -601,9 +605,13 @@ pub fn read_until(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool, end
                             let left = open_files.entry(row).or_default();
                             *left = left.saturating_sub(1);
                             // Refused by Loomfox without asking you: a row of its own that says
-                            // so, as a command's would; the edits row keeps the rest.
-                            if let Some((tool, target)) = quiet.get(id).filter(|_| failed && output.contains(crate::approval::command::TOO_LONG)).cloned() {
-                                let alone = targets.len() == 1 && targets[0] == target && *left == 0;
+                            // so, as a command's would; the edits row keeps every other call, and
+                            // every file another call of it named.
+                            if let Some((tool, target)) = quiet.get(id).filter(|_| refusal).cloned() {
+                                let ids = row_calls.entry(row).or_default();
+                                let alone = ids.as_slice() == [id.to_string()];
+                                ids.retain(|other| other != id);
+                                let named_by_another = ids.iter().any(|other| quiet.get(other).is_some_and(|(_, named)| *named == target));
                                 let refused = Item::Call {
                                     id: id.to_string(),
                                     tool,
@@ -620,7 +628,10 @@ pub fn read_until(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool, end
                                 if alone {
                                     trace.items[row] = refused;
                                 } else {
-                                    targets.retain(|other| *other != target);
+                                    if !named_by_another {
+                                        targets.retain(|other| *other != target);
+                                    }
+                                    // Its change too, and so its lines: counted from what is left.
                                     changes.retain(|change| change.id != id);
                                     if *state == State::Running && *left == 0 {
                                         *state = State::Done;
@@ -769,6 +780,7 @@ pub fn read_until(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool, end
                                 }
                                 let row = trace.items.len() - 1;
                                 *open_files.entry(row).or_default() += 1;
+                                row_calls.entry(row).or_default().push(id.clone());
                                 calls.insert(id, (row, asked));
                                 continue;
                             }
@@ -1887,7 +1899,20 @@ More text."#;
         assert_eq!((targets.as_slice(), *state), (&["a.txt".to_string()][..], State::Done));
         assert!(matches!(&trace.items[1], Item::Call { target, state: State::Failed, .. } if target == "big.txt"));
         assert_eq!(trace.meta.len(), trace.items.len());
-        // Said as Claude Code says a no, it is still Loomfox's.
+        // An edit of a file, then a refused edit of the same file: the edit stays, file and lines.
+        let edit = |secs, id: &str, old: &str, new: &str| call(secs, id, "Edit", json!({"file_path": "a.txt", "old_string": old, "new_string": new}));
+        let same = lines(&[prompt(0, "go"), edit(1, "e1", "x", "y"), edit(1, "e2", "x\nx", "y\ny"), result(2, "e1", "done", false), result(2, "e2", too_long, true)]);
+        let trace = read(&same, &[], false);
+        let Item::Files { targets, state, .. } = &trace.items[0] else { panic!("{:?}", trace.items) };
+        assert_eq!((targets.as_slice(), *state), (&["a.txt".to_string()][..], State::Done), "{:?}", trace.items);
+        assert!(matches!(&trace.items[1], Item::Call { id, state: State::Failed, .. } if id == "e2"), "{:?}", trace.items);
+        let Item::Files { changes, .. } = &trace.items[0] else { unreachable!() };
+        assert_eq!(changes.iter().map(|change| change.id.as_str()).collect::<Vec<_>>(), ["e1"], "only the edit made, and its lines");
+        // The refused one first, then the edit that was made: the row is still the edit's.
+        let first = lines(&[prompt(0, "go"), edit(1, "e2", "x", "y"), result(2, "e2", too_long, true), edit(3, "e1", "x", "y"), result(4, "e1", "done", false)]);
+        let trace = read(&first, &[], false);
+        assert!(trace.items.iter().any(|item| matches!(item, Item::Files { targets, .. } if targets == &["a.txt".to_string()])), "{:?}", trace.items);
+        // Said as Claude Code says a no and holding Loomfox's words: never your no, never refused.
         let both = format!("{DENIED}. {too_long}");
         let worded = lines(&[prompt(0, "go"), bash(1, "b1", "cat big"), result(2, "b1", &both, true)]);
         let trace = read(&worded, &[], false);

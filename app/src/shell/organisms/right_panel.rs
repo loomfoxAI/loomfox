@@ -539,7 +539,7 @@ impl Shell {
                             this.child(
                                 div().when(!secondary, |this| this.flex_1()).child(
                                     action("sc-merge", t!("panel.merge").into())
-                                        .on_click(cx.listener(move |this, _, window, cx| this.open_merge(merge_path.clone(), window, cx))),
+                                        .on_click(cx.listener(move |this, _, _, cx| this.merge_as_read(merge_path.clone(), cx))),
                                 ),
                             )
                         }),

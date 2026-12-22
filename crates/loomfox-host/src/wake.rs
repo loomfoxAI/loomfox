@@ -4,8 +4,8 @@
 //! `loomfox_agents::hook`); this is for a session already sitting idle, and for Codex, whose
 //! notify hook can't hand anything back. Mail is typed in only when it can't land on top of a
 //! person: the agent's last turn must have ended (its Stop hook or notify said Ready or Idle),
-//! nobody may have typed since that turn end (that would be a draft not yet sent), and nobody may
-//! have typed for [`QUIET_FOR`]. A host or session that can't say never gets mail typed in; the
+//! nothing they typed may still be at the prompt, not sent (the screen says when a draft was
+//! deleted), and nobody may have typed for [`QUIET_FOR`]. A host or session that can't say never gets mail typed in; the
 //! mail stays waiting and the tab shows it. It goes in as one bracketed paste, then Enter, so
 //! the lines of a message can't each become a prompt of their own.
 
@@ -17,6 +17,7 @@ use loomfox_agents::SessionStatus;
 use loomfox_agents::session;
 use loomfox_core::agents::AgentsFile;
 use loomfox_core::{dispatch, mail, orchestrate, turn};
+use loomfox_term::{CellSnapshot, Snapshot, TermColor};
 
 use crate::Info;
 use crate::client::Host;
@@ -26,6 +27,9 @@ pub const QUIET_FOR: Duration = Duration::from_secs(3);
 /// The same, for a tab retrying mail that waited: longer, so a draft someone paused over isn't
 /// sent along with it.
 pub const RETRY_QUIET: Duration = Duration::from_secs(30);
+
+/// Why mail waits for what you typed: it is still at the prompt, not sent.
+pub const DRAFT: &str = "someone has started a message";
 
 /// The end of the Needs you line while an agent shows a choice, after its name ("Claude Code is
 /// asking something"): its mail waits until the screen is back at the prompt.
@@ -185,7 +189,7 @@ impl Turn {
 }
 
 /// Whether mail may be typed into `info` now: the agent between turns (or, `interrupting`, in a
-/// turn it can be stopped from with Esc), nobody typing, and nothing typed since the turn ended.
+/// turn it can be stopped from with Esc), nobody typing, and nothing at the prompt still to send.
 pub fn may_type(info: &Info, turn: Turn, interrupting: bool) -> Result<(), &'static str> {
     may_type_after(info, turn, interrupting, QUIET_FOR)
 }
@@ -212,16 +216,45 @@ pub fn may_type_after(info: &Info, turn: Turn, interrupting: bool, quiet: Durati
         Some(idle) if u128::from(idle) < quiet.as_millis() => return Err(TYPING),
         Some(_) => {},
     }
-    // Typing since the turn ended is a draft at the prompt (or the turn hasn't really ended: a
-    // status from a notify-only agent can be old). Within the same second counts as after.
-    match (info.last_input_ms, turn.ended_at) {
+    // A draft waits for you however long ago you typed it. From a host too old to say, only typing
+    // since the turn ended is one.
+    let typed = match info.draft {
+        Some(true) => return Err(DRAFT),
+        Some(false) => info.sent_ms.or(info.last_input_ms),
+        None => info.last_input_ms,
+    };
+    // Sent since the turn ended: it hasn't really ended (a status from a notify-only agent can be
+    // old). Within the same second counts as after.
+    match (typed, turn.ended_at) {
         (None, _) => return Err("can't tell whether someone is typing"),
         (Some(0), _) => {},
         (Some(typed), Some(ended)) if typed < ended.saturating_mul(1000) => {},
-        (Some(_), _) => return Err("someone has started a message"),
+        (Some(_), _) => return Err(DRAFT),
     }
     Ok(())
 }
+
+/// Whether `screen` shows its agent's prompt with nothing typed there: Claude Code's box between
+/// two rules, or the hint Codex shows only in an empty one. False when it can't be told.
+fn prompt_is_empty(screen: &Snapshot) -> bool {
+    let shown = |cells: &[CellSnapshot]| cells.iter().filter(|cell| !cell.spacer && !cell.c.is_whitespace() && cell.c != '\0').cloned().collect::<Vec<_>>();
+    // The hint: all faint, but for a first letter the cursor is drawn over (its colours swapped).
+    let hint = |cells: &[CellSnapshot]| {
+        cells.split_first().is_some_and(|(first, rest)| (first.dim || first.fg == TermColor::Background) && !rest.is_empty() && rest.iter().all(|cell| cell.dim))
+    };
+    let starts = |row: &[CellSnapshot], mark: char| row.first().is_some_and(|cell| cell.c == mark);
+    let rule = |row: &Vec<CellSnapshot>| row.len() >= 4 && row[..4].iter().all(|cell| cell.c == '─');
+    if let Some(bottom) = screen.rows.iter().rposition(rule)
+        && let Some(top) = screen.rows[..bottom].iter().rposition(rule)
+    {
+        let mut lines = screen.rows[top + 1..bottom].iter();
+        let Some(first) = lines.next().filter(|row| starts(row, '❯')) else { return false };
+        let text = shown(&first[1..]);
+        return (text.is_empty() || hint(&text)) && lines.all(|row| shown(row).is_empty());
+    }
+    screen.rows.iter().rfind(|row| starts(row, '›')).is_some_and(|row| hint(&shown(&row[1..])))
+}
+
 
 fn same_file(a: &Path, b: &Path) -> bool {
     let canonical = |path: &Path| loomfox_core::platform::real_path(path).unwrap_or_else(|_| path.to_path_buf());
@@ -396,7 +429,7 @@ fn deliver_how(host_dir: &Path, session_file: &Path, how: How, quiet: Duration) 
         host.close();
         return Delivery::Waiting(waiting, TAKEN.into());
     };
-    let Some(info) = live_session(&host, session_file) else {
+    let Some(mut info) = live_session(&host, session_file) else {
         host.close();
         return Delivery::Waiting(waiting, NOT_OPEN.into());
     };
@@ -431,10 +464,11 @@ fn deliver_how(host_dir: &Path, session_file: &Path, how: How, quiet: Duration) 
     };
     // Held for a choice on screen (see below): back at the prompt, it's Ready again.
     let held = turn.status == Some(SessionStatus::NeedsYou) && latest_detail(&records).as_deref().is_some_and(is_asking);
-    let mut seen: Option<(loomfox_term::Terminal, String)> = None;
+    let mut seen: Option<(loomfox_term::Terminal, Snapshot)> = None;
     if held {
         let Ok(mut terminal) = host.attach(&info) else { return Delivery::Waiting(waiting, "no session host".into()) };
-        let screen = settled_text(&mut terminal);
+        let shot = settled(&mut terminal);
+        let screen = shot.text();
         if shows_choice(&screen) {
             host.close();
             return Delivery::Waiting(waiting, choice_detail(agent_of(&records), session_file, &screen).into());
@@ -442,22 +476,26 @@ fn deliver_how(host_dir: &Path, session_file: &Path, how: How, quiet: Duration) 
         let detail = stopped(&records).then(|| STOPPED.to_string());
         let _ = session::append(session_file, session::SessionEvent::Status { status: before_choice(&records), detail });
         turn = Turn::of(&session::read(session_file).unwrap_or_default());
-        seen = Some((terminal, screen));
+        seen = Some((terminal, shot));
     }
-    if let Err(reason) = may_type_after(&info, turn, stops, quiet) {
+    // A draft may have been deleted since: the screen says.
+    if let Err(reason) = may_type_after(&info, turn, stops, quiet)
+        && (reason != DRAFT || info.draft != Some(true))
+    {
         host.close();
         return Delivery::Waiting(waiting, reason.into());
     }
     // A choice on screen (a dialog, a menu): never typed into, as Enter would pick an option.
     // The session is Needs you until the screen is back at the prompt; then the mail goes in.
-    let (mut terminal, screen) = match seen {
+    let (mut terminal, shot) = match seen {
         Some(seen) => seen,
         None => {
             let Ok(mut terminal) = host.attach(&info) else { return Delivery::Waiting(waiting, "no session host".into()) };
-            let screen = settled_text(&mut terminal);
-            (terminal, screen)
+            let shot = settled(&mut terminal);
+            (terminal, shot)
         },
     };
+    let screen = shot.text();
     if shows_choice(&screen) {
         let asking = choice_detail(agent_of(&records), session_file, &screen);
         let _ = session::append(session_file, session::SessionEvent::Status {
@@ -466,6 +504,13 @@ fn deliver_how(host_dir: &Path, session_file: &Path, how: How, quiet: Duration) 
         });
         host.close();
         return Delivery::Waiting(waiting, asking.into());
+    }
+    // Nobody may have typed while the screen was read either.
+    let still = live_session(&host, session_file).filter(|now| now.input_idle_ms >= info.input_idle_ms);
+    info.draft = info.draft.map(|draft| draft && !prompt_is_empty(&shot));
+    if let Err(reason) = still.ok_or(TYPING).and_then(|_| may_type_after(&info, turn, stops, quiet)) {
+        host.close();
+        return Delivery::Waiting(waiting, reason.into());
     }
     // Taken before Esc: a turn that ends by itself meanwhile finds nothing to hand its agent, so
     // Esc never stops the turn that reads this mail. Your messages go in without other bots' mail,
@@ -516,7 +561,8 @@ fn deliver_how(host_dir: &Path, session_file: &Path, how: How, quiet: Duration) 
             return back("no session host".into());
         }
         std::thread::sleep(Duration::from_millis(500));
-        let mut screen = settled_text(&mut terminal);
+        let mut shot = settled(&mut terminal);
+        let mut screen = shot.text();
         // A question that came up as it stopped is yours too. One the Esc closed as it came up
         // leaves its agent at the prompt, with no word from it to come.
         if asks() {
@@ -529,7 +575,8 @@ fn deliver_how(host_dir: &Path, session_file: &Path, how: How, quiet: Duration) 
         // again. Nothing is asked there, and only that list is ever closed.
         if shows_rewind(&screen) && host.inject(info.id, b"\x1b").is_ok() {
             std::thread::sleep(Duration::from_millis(300));
-            screen = settled_text(&mut terminal);
+            shot = settled(&mut terminal);
+            screen = shot.text();
         }
         if shows_choice(&screen) {
             // The agent didn't say it asks, so neither does Loomfox. Back at the prompt, the
@@ -550,6 +597,19 @@ fn deliver_how(host_dir: &Path, session_file: &Path, how: How, quiet: Duration) 
             return back(why.into());
         }
         stopped_at = Some(esc);
+        // Stopped before it wrote anything, Claude Code puts the prompt it was on back in its box
+        // (Loomfox's: nobody has typed since, checked above), and it goes in again with this one.
+        // Your messages already in it aren't listed again, so each reaches the bot once. A long
+        // prompt there can push the box's top off the screen: then its end is all there is to see.
+        if !shows_choice(&screen) && !says(&outside_the_box(&screen), "esc to interrupt") && !prompt_is_empty(&shot) {
+            let fox = run.worker.clone().unwrap_or_default();
+            for mail in mails.iter_mut().filter(|mail| mail.from == loomfox_core::fox::GOD) {
+                let message = mail.about.as_deref().and_then(|about| about.strip_prefix(turn::DM)?.strip_prefix('@'));
+                if let Some(alone) = message.and_then(|message| loomfox_core::workflow_chat::follow_up_alone(&company, &fox, message, &mail.body)) {
+                    mail.body = alone;
+                }
+            }
+        }
     }
     let delivery = type_mail(&company, &mailbox, mails, lead, |bytes| host.inject(info.id, bytes).is_ok(), |mails| {
         // Before Enter: what the agent sends once it has read this is about this.
@@ -582,8 +642,8 @@ fn say_stopped(session_file: &Path, esc: std::time::SystemTime) {
     let _ = session::append_record(session_file, &session::Record { ts: loomfox_core::time::rfc3339(esc), event });
 }
 
-/// The terminal's text once it has stopped drawing (at most about a second).
-fn settled_text(terminal: &mut loomfox_term::Terminal) -> String {
+/// The terminal's screen once it has stopped drawing (at most about a second).
+fn settled(terminal: &mut loomfox_term::Terminal) -> Snapshot {
     let start = std::time::Instant::now();
     let mut last = std::time::Instant::now();
     while start.elapsed() < Duration::from_millis(1_200) {
@@ -594,7 +654,7 @@ fn settled_text(terminal: &mut loomfox_term::Terminal) -> String {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    terminal.snapshot().text()
+    terminal.snapshot()
 }
 
 /// The agent a session runs, from its start record.
@@ -758,6 +818,8 @@ mod tests {
             meta: json!({}),
             input_idle_ms: idle,
             last_input_ms: Some(0),
+            draft: None,
+            sent_ms: None,
             at_trust: false,
         }
     }
@@ -1221,5 +1283,199 @@ mod tests {
         assert!(waiting(&company, &Mailbox::Dispatch(1)).is_empty());
         assert_eq!(deliver(&host_dir, &file, false), Delivery::Nothing);
         terminal.kill();
+    }
+
+    /// A host in this process, and a run of `agent` in a company: the folder to keep, the host's,
+    /// the company's, and the run's session file.
+    #[cfg(unix)]
+    fn dispatched(agent: &str) -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+        use loomfox_core::dispatch::{Run, save};
+        let tmp = tempfile::Builder::new().prefix("lfw").tempdir_in(short_tmp()).unwrap();
+        let host_dir = tmp.path().join("h");
+        let run_dir = host_dir.clone();
+        std::thread::spawn(move || crate::server::run(&run_dir).unwrap());
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !host_dir.join("host.sock").exists() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let company = tmp.path().join("companies/co");
+        let sessions = company.join("projects/p/sessions");
+        std::fs::create_dir_all(sessions.join("runs")).unwrap();
+        std::fs::write(company.join("company.toml"), "name = \"Co\"\n").unwrap();
+        let file = sessions.join("s.jsonl");
+        std::fs::write(&file, "").unwrap();
+        save(&Run {
+            n: 1,
+            project: "p".into(),
+            task: None,
+            worker: None,
+            by: None,
+            goal: None,
+            channel: None,
+            agent: agent.into(),
+            session_id: "s".into(),
+            session_file: file.clone(),
+            started: String::new(),
+            ended: None,
+            ended_how: None,
+            owner: None,
+            memory_base: None,
+            memory: None,
+            memory_conflict: None,
+            conversation: None,
+            not_resumable: None,
+            reported_conversation: None,
+            ids_kept: false,
+            folder: None,
+            hook_token: None,
+            file: sessions.join("runs/1.toml"),
+        })
+        .unwrap();
+        (tmp, host_dir, company, file)
+    }
+
+    /// What becomes of mail once the agent's turn has ended: you typed `keys`, a moment apart, at a
+    /// prompt drawn as Claude Code draws it, while it worked or (`after`) since. `echo`: what you
+    /// type shows there.
+    #[cfg(unix)]
+    fn mail_after_a_turn_with(keys: &[&str], echo: bool, after: bool) -> Delivery {
+        use loomfox_agents::session::{SessionEvent, append};
+        use loomfox_core::mail::{Kind, Mailbox, NewMail, post};
+        let (_tmp, host_dir, company, file) = dispatched("claude");
+        let status = |status| append(&file, SessionEvent::Status { status, detail: None }).unwrap();
+        status(SessionStatus::Working);
+        let app = Host::connect(&host_dir).unwrap();
+        let draw = "printf '\\033[2J\\033[HWorking\\n────────────\\n❯ \\n────────────\\n  ? for shortcuts\\033[3;3H'";
+        let quiet = if echo { "" } else { "stty -echo; " };
+        let script = format!("{quiet}{draw}; while read line; do {draw}; done");
+        let spec = loomfox_term::SpawnSpec { program: "/bin/sh".into(), args: vec!["-c".into(), script], cwd: std::env::temp_dir(), ..Default::default() };
+        let (terminal, _) = app.spawn(&spec, GridSize::default(), json!({ "session": file })).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !terminal.snapshot().text().contains("shortcuts") {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if after {
+            status(SessionStatus::Ready);
+            std::thread::sleep(Duration::from_millis(1_100));
+        }
+        for key in keys {
+            terminal.write(key.as_bytes().to_vec());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if !after {
+            // The turn ends in a later second than the typing.
+            std::thread::sleep(Duration::from_millis(1_100));
+            status(SessionStatus::Ready);
+        }
+        // Yours, about what its run is on, as a message you send it is.
+        let run = dispatch::get(&loomfox_core::Company::open(&company).unwrap(), 1).unwrap();
+        let mail = NewMail {
+            from: loomfox_core::fox::GOD.into(),
+            from_name: "You".into(),
+            to: "dispatch:1".into(),
+            kind: Kind::Message,
+            subject: String::new(),
+            body: "a-message-from-you".into(),
+            reply_to: None,
+            task: None,
+            interrupt: false,
+            about: Some(turn::of(&company, &run).home),
+        };
+        post(&company, &Mailbox::Dispatch(1), mail).unwrap();
+        std::thread::sleep(QUIET_FOR);
+        let delivery = deliver(&host_dir, &file, false);
+        if delivery == Delivery::Waiting(1, DRAFT.into()) {
+            // What you are told of a message you just sent it.
+            let company = loomfox_core::Company::open(&company).unwrap();
+            let to = loomfox_core::decided::Reach { runs: vec![1], ..Default::default() };
+            let reached = crate::decided::reach(|| Err("none".into()), Some(&host_dir), Path::new(""), &company, to, |_| Err("none".into()));
+            assert_eq!(reached, crate::decided::Reached::AfterDraft);
+        }
+        terminal.kill();
+        delivery
+    }
+
+    /// Text typed while the agent works is still a draft when its turn ends.
+    #[cfg(unix)]
+    #[test]
+    fn a_draft_from_before_the_turn_ended_is_never_typed_over() {
+        let held = || Delivery::Waiting(1, DRAFT.into());
+        assert_eq!(mail_after_a_turn_with(&["h", "e", "y"], true, false), held());
+        // A backslash and Enter, at once or as two keys: a new line in the same message.
+        assert_eq!(mail_after_a_turn_with(&["hey\\\r"], true, false), held());
+        assert_eq!(mail_after_a_turn_with(&["hey", "\\", "\r"], true, false), held());
+    }
+
+    /// Nothing is left at the prompt: the mail goes in.
+    #[cfg(unix)]
+    #[test]
+    fn keys_that_leave_nothing_at_the_prompt_hold_no_mail() {
+        // A message queued mid-turn is sent, not a draft.
+        assert_eq!(mail_after_a_turn_with(&["hey", "\r"], true, false), Delivery::Typed(1));
+        // A deleted draft, arrow keys, Esc.
+        for (keys, echo) in [(&["h", "e", "\x7f", "\x7f"][..], true), (&["\x1b[A", "\x1b[D"], false), (&["\x1b"], false)] {
+            for after in [false, true] {
+                assert_eq!(mail_after_a_turn_with(keys, echo, after), Delivery::Typed(1), "{keys:?} {after}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_draft_holds_mail_whenever_it_was_typed() {
+        // The turn ended at t = 1000 s, and the host says what is at the prompt.
+        let ended = turn(SessionStatus::Ready, 1_000);
+        let says = |draft, last, sent| Info { draft: Some(draft), last_input_ms: Some(last), sent_ms: Some(sent), ..info(Some(60_000)) };
+        assert_eq!(may_type(&says(true, 990_000, 0), ended, false), Err(DRAFT), "typed while it worked");
+        assert_eq!(may_type(&says(true, 1_005_000, 0), ended, false), Err(DRAFT));
+        assert_eq!(may_type(&says(false, 990_000, 990_000), ended, false), Ok(()));
+        assert_eq!(may_type(&says(false, 0, 0), ended, false), Ok(()));
+        // Sent since: it works on that, whatever its status says yet.
+        assert_eq!(may_type(&says(false, 1_005_000, 1_005_000), ended, false), Err(DRAFT));
+        // Sent, then a draft typed and deleted.
+        assert_eq!(may_type(&says(false, 1_005_000, 1_002_000), ended, false), Err(DRAFT));
+        assert_eq!(may_type(&says(false, 1_005_000, 990_000), ended, false), Ok(()));
+        // An older host doesn't say: only typing since the turn ended counts, as before.
+        let old = |last| Info { last_input_ms: Some(last), ..info(Some(60_000)) };
+        assert_eq!((may_type(&old(990_000), ended, false), may_type(&old(1_005_000), ended, false)), (Ok(()), Err(DRAFT)));
+    }
+
+    #[test]
+    fn an_empty_prompt_is_told_from_a_draft() {
+        struct Mute;
+        impl loomfox_term::Backend for Mute {
+            fn input(&self, _: Vec<u8>) {}
+            fn resize(&self, _: GridSize) {}
+            fn kill(&self) {}
+        }
+        let empty = |drawn: &str| {
+            let (terminal, mut feed) = loomfox_term::Terminal::remote(Arc::new(Mute), 1, "claude", GridSize { cols: 60, rows: 14, cell_width: 8, cell_height: 16 });
+            feed.replay(drawn.replace('\n', "\r\n").as_bytes());
+            prompt_is_empty(&terminal.snapshot())
+        };
+        let rule = "─".repeat(60);
+        // What is under an earlier message of yours, as Claude Code 2.1 draws it.
+        let claude = |prompt: &str| empty(&format!("❯ Say hello\n\n⏺ Hello.\n\n{rule}{prompt}\n{rule}  ⏵⏵ auto mode on (shift+tab to cycle)"));
+        assert!(claude("❯ "));
+        assert!(claude("❯\u{a0}"));
+        assert!(claude("❯ \x1b[7mT\x1b[27m\x1b[2mry \"fix the lint errors\"\x1b[22m"), "its hint");
+        assert!(claude("❯ \x1b[2mTry \"fix the lint errors\"\x1b[22m"));
+        assert!(!claude("❯ hey"));
+        assert!(!claude("❯ h"));
+        assert!(!claude("❯ \x1b[7mh\x1b[27mey"), "the cursor moved to its start");
+        assert!(!claude("❯ he\x1b[7ml\x1b[27m\x1b[2mlo there\x1b[22m"), "with the rest of it suggested");
+        assert!(!claude("❯ \n  hey"), "on its second line");
+        assert!(!claude("! ls"), "a shell command");
+        assert!(!claude("  Select a model"));
+        // Codex draws no box: only its hint says nothing is typed.
+        let codex = |prompt: &str| empty(&format!("› Say hello\n\n• Hello.\n\n{prompt}\n\n  gpt-6-luna high · ~/repo"));
+        assert!(codex("› \x1b[2mAsk Codex to do anything\x1b[22m"));
+        assert!(!codex("› hey"));
+        assert!(!codex("› "));
+        assert!(!codex(""));
+        // Another agent's, or none.
+        assert!(!empty("> "));
+        assert!(!empty(""));
     }
 }

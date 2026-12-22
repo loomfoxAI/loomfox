@@ -2528,6 +2528,23 @@ mod tests {
             assert_eq!((text.matches("<esc>").count(), prompts.len(), left(&company, &run)), (1, 2, 0), "{text}");
             let new = prompts[1].strip_prefix(prompts[0].as_str()).expect("the first is still there, whole");
             assert!(new.starts_with("\n\nThe user wrote again") && new.contains("message-two"), "{new}");
+            // The first is in the box already: not listed again, so it reaches the bot once.
+            assert!(!new.contains("Before it they wrote") && prompts[1].matches("message-one").count() == 1, "{}", prompts[1]);
+        }
+
+        /// Stopped once it had written something, the prompt it was on stays in the conversation
+        /// and the box is empty: your message before this one is still listed with it.
+        #[test]
+        fn a_turn_stopped_after_it_wrote_still_lists_the_message_before() {
+            let (tmp, host, company) = fixture();
+            let keys = tmp.path().join("keys");
+            let spec = claude(&keys, true, &[]);
+            let run = dm(tmp.path(), &host, &company, &spec, "message-one");
+            says(&run, Working);
+            dm(tmp.path(), &host, &company, &spec, "message-two");
+            let prompts = prompts(&keys);
+            assert_eq!(prompts.len(), 2, "{prompts:?}");
+            assert!(prompts[1].contains("Before it they wrote") && prompts[1].contains("message-one") && prompts[1].contains("message-two"), "{}", prompts[1]);
         }
 
         /// You type in its terminal just as its turn is stopped: nothing is typed over that, nothing

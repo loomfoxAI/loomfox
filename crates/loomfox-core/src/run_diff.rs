@@ -482,7 +482,7 @@ mod tests {
             // the word.
             format!("apply_patch <<'EOF'\r\n{PATCH}\nEOF"),
             format!("apply_patch <<'EOF'\n{PATCH}\r\nEOF"),
-            format!("apply_patch <<'EOF'\n*** Begin Patch\r\n*** Add File: a.md\n+x\n*** End Patch\nEOF"),
+            "apply_patch <<'EOF'\n*** Begin Patch\r\n*** Add File: a.md\n+x\n*** End Patch\nEOF".to_string(),
             format!("apply_patch <<'EOF' \n{PATCH}\nEOF"),
             format!("apply_patch <<'EOF'\u{b}\n{PATCH}\nEOF"),
             format!("apply_patch <<'EOF'\u{c}\n{PATCH}\nEOF"),

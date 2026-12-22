@@ -155,6 +155,11 @@ pub struct Info {
     /// Compared with the agent's last turn end: typing after it is a draft not yet sent. None
     /// from a host too old to say.
     pub last_input_ms: Option<u64>,
+    /// Whether something typed may still be at its prompt, not sent, whenever it was typed. None
+    /// from a host too old to say.
+    pub draft: Option<bool>,
+    /// When someone last sent what they typed (Enter), as [`Self::last_input_ms`] says when.
+    pub sent_ms: Option<u64>,
     /// At its agent's folder-trust prompt, which only you answer: nothing Loomfox sends is typed
     /// in until then (`INJECT` is held, and callers check this first).
     pub at_trust: bool,
@@ -171,6 +176,8 @@ impl Info {
             "meta": self.meta,
             "input_idle_ms": self.input_idle_ms,
             "last_input_ms": self.last_input_ms,
+            "draft": self.draft,
+            "sent_ms": self.sent_ms,
             "at_trust": self.at_trust,
         })
     }
@@ -189,6 +196,8 @@ impl Info {
             meta: value["meta"].clone(),
             input_idle_ms: value["input_idle_ms"].as_u64(),
             last_input_ms: value["last_input_ms"].as_u64(),
+            draft: value["draft"].as_bool(),
+            sent_ms: value["sent_ms"].as_u64(),
             at_trust: value["at_trust"].as_bool().unwrap_or(false),
         })
     }
@@ -259,12 +268,16 @@ mod tests {
             meta: json!({ "launch": "shell", "fox": "ren" }),
             input_idle_ms: Some(1500),
             last_input_ms: Some(1_765_000_000_000),
+            draft: Some(true),
+            sent_ms: Some(1_764_000_000_000),
             at_trust: false,
         };
         // An older host says nothing: unknown, never "idle".
         let mut old = info.to_json();
         old.as_object_mut().unwrap().remove("input_idle_ms");
         old.as_object_mut().unwrap().remove("last_input_ms");
+        old.as_object_mut().unwrap().remove("draft");
+        assert_eq!(Info::from_json(&old).unwrap().draft, None);
         assert_eq!(Info::from_json(&old).unwrap().input_idle_ms, None);
         assert_eq!(Info::from_json(&old).unwrap().last_input_ms, None);
         assert_eq!(Info::from_json(&info.to_json()), Some(info.clone()));

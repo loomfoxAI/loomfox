@@ -500,6 +500,8 @@ pub(in crate::shell) enum Delivery {
     Sending,
     /// Its session is mid-turn: it reads the message when that turn ends.
     Queued,
+    /// Its session is at its prompt with something you typed there and haven't sent.
+    AfterDraft,
     /// Its session asks you something: it reads the message after your answer.
     AfterAnswer,
     /// Its session took the message in; no step yet.
@@ -536,6 +538,7 @@ pub(in crate::shell) fn delivery(sent: &TaskSent, chat: &[Message], runs: &[Run]
         },
         (Some(_), _) => Delivery::Received,
         (None, Some(_)) if matches!(sent.kind, Some(Reached::AtTurnEnd)) => Delivery::Queued,
+        (None, Some(_)) if matches!(sent.kind, Some(Reached::AfterDraft)) => Delivery::AfterDraft,
         (None, Some(_)) if matches!(sent.kind, Some(Reached::Asks)) => Delivery::AfterAnswer,
         _ => Delivery::Sending,
     }
@@ -574,6 +577,7 @@ fn task_reached_words(name: &str, reached: &crate::host::decided::Reached) -> St
         Reached::Typed => t!("task.typed_into", name = name).into_owned(),
         Reached::Asks => t!("task.after_answer", name = name).into_owned(),
         Reached::AtTurnEnd => t!("task.gets_turn_end", name = name).into_owned(),
+        Reached::AfterDraft => t!("task.gets_after_draft", name = name).into_owned(),
         Reached::Woken(_) => t!("task.was_woken", name = name).into_owned(),
         // The start's own words name the bot and the way out ("Mira waits for you to allow its
         // folder in Needs you.").
@@ -2014,7 +2018,7 @@ impl Shell {
     }
 
     /// For screenshots: the shown task's chat as after Send to its bot at `<epoch>`:
-    /// `sending`, `queued`, `woken`, `typed` (received or working, as its session's signals say), or `held`.
+    /// `sending`, `queued`, `draft`, `woken`, `typed` (received or working, as its session's signals say), or `held`.
     /// Nothing is sent or written.
     #[cfg(feature = "screenshot")]
     pub(crate) fn screenshot_task_sent(&mut self, spec: &str, cx: &mut Context<Self>) {
@@ -2024,6 +2028,7 @@ impl Shell {
         let Some(fox) = data.task.fox.clone() else { return };
         let kind = match kind {
             "queued" => Some(Reached::AtTurnEnd),
+            "draft" => Some(Reached::AfterDraft),
             "asks" => Some(Reached::Asks),
             "typed" => Some(Reached::Typed),
             "woken" => Some(Reached::Woken(0)),
@@ -5623,6 +5628,7 @@ mod tests {
         assert_eq!(task_reached_words("Mira", &Reached::Woken(15)), "Mira was woken to answer");
         assert_eq!(task_reached_words("Mira", &Reached::Typed), "Typed into Mira's session on this task");
         assert_eq!(task_reached_words("Mira", &Reached::AtTurnEnd), "Mira gets it when this turn ends");
+        assert_eq!(task_reached_words("Mira", &Reached::AfterDraft), "Mira gets it once you send or clear what you typed in its session");
         assert_eq!(task_reached_words("Mira", &Reached::Asks), "Mira is asking you something, and reads this after your answer");
         let held = format!("Mira {}.", crate::host::summon::HELD);
         assert_eq!(task_reached_words("Mira", &Reached::Waits(held)), "Mira waits for you to allow its folder in Needs you");
@@ -5659,6 +5665,7 @@ mod tests {
         // Mid-turn: queued until a prompt lands after the send. The working turn is not its turn.
         let busy = run(session(at - 90, Some(at - 20), "working"));
         assert_eq!(delivery(&sent(Some(Reached::AtTurnEnd)), &[], &busy), Delivery::Queued);
+        assert_eq!(delivery(&sent(Some(Reached::AfterDraft)), &[], &busy), Delivery::AfterDraft);
         assert_eq!(delivery(&sent(Some(Reached::Asks)), &[], &busy), Delivery::AfterAnswer);
         // What the turn it was stopped in still said isn't the answer to it.
         let said = |after: u64| Message { ts: loomfox_core::time::rfc3339(std::time::UNIX_EPOCH + std::time::Duration::from_secs(at + after)), by: "mira".into(), text: "The earlier answer.".into() };
