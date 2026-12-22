@@ -1128,12 +1128,40 @@ fn start_unchecked(project: &Project, task: &Task) -> Result<(Task, Option<Strin
     Ok((task, note))
 }
 
-/// What merging would bring in: commit summaries and changed files.
-pub fn merge_preview(project: &Project, task: &Task) -> Result<(Vec<String>, Vec<git::FileDiff>), String> {
+/// The summaries of the commits merging would bring in. What it changes is [`merge_shown`].
+pub fn merge_commits(project: &Project, task: &Task) -> Result<Vec<String>, String> {
     let (repo, base, branch) = git_parts(project, task)?;
-    let commits = git::commits_between(&repo, &base, &branch)?;
-    let files = if task.started() { git::diff_from(&task.dir, &base)? } else { Vec::new() };
-    Ok((commits, files))
+    git::commits_between(&repo, &base, &branch)
+}
+
+/// What merging the reviewed spot would put on the task's base, worked out from objects as
+/// landing does ([`crate::land::seen_with_diff`]): the base's commit now, the merge of it with
+/// the reviewed commit (uncommitted work as a commit of the reviewed tree on its HEAD), and the
+/// diff from one to the other ([`git::diff_trees`]: checked bytes, untracked files included).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MergeShown {
+    pub base: String,
+    pub tree: String,
+    pub files: Vec<git::FileDiff>,
+    /// Every change shown exactly: false when a file can't be (see [`git::TreeDiff`]) or holds
+    /// what doesn't print as itself ([`crate::review::ReviewFile::hidden`]). Merge refuses then.
+    pub complete: bool,
+}
+
+pub fn merge_shown(project: &Project, task: &Task, reviewed: &Reviewed) -> Result<MergeShown, String> {
+    let (repo, base, _) = git_parts(project, task)?;
+    let target = merge_target(&base);
+    let base_sha = git::commit_of(&repo, &format!("refs/heads/{target}")).ok_or_else(|| format!("{target} isn't a branch here."))?;
+    let commit = if git::tree_of(&repo, &reviewed.head)? == reviewed.tree {
+        reviewed.head.clone()
+    } else {
+        git::commit_of_tree(&repo, &reviewed.tree, &reviewed.head)?
+    };
+    let tree = git::merge_tree(&repo, &base_sha, &commit)?
+        .map_err(|files| format!("Merging would conflict in {}.", files.iter().map(|file| crate::visible::escaped(file)).collect::<Vec<_>>().join(", ")))?;
+    let shown = git::diff_trees(&repo, &base_sha, &tree)?;
+    let hidden = shown.files.iter().any(|file| crate::review::read_file(file).hidden);
+    Ok(MergeShown { base: base_sha, tree, complete: shown.complete && !hidden, files: shown.files })
 }
 
 /// The task's changes against its base, one entry per file.
@@ -1182,13 +1210,23 @@ pub fn merge_only_marks_done(project: &Project, task: &Task) -> bool {
 /// {n}: {title}", removes the folder and branch, and marks it Done with the merge commit. In a
 /// folder project, or for a task merged before and reopened, it only marks the task Done.
 pub fn merge(project: &Project, task: &Task, commit_all: bool) -> Result<Task, TaskError> {
-    merge_reviewed(project, task, commit_all, None)
+    merge_reviewed(project, task, commit_all, None, None)
 }
 
 /// [`merge`], bound to what was `reviewed` when given: its folder must still be at the
 /// reviewed commit with the reviewed files (checked here, just before merging), what Commit
 /// all commits must be exactly those files, and the branch merges only at that commit.
-pub fn merge_reviewed(project: &Project, task: &Task, commit_all: bool, reviewed: Option<&Reviewed>) -> Result<Task, TaskError> {
+///
+/// With `shown` ([`merge_shown`] of `reviewed`): only while the base is still `shown.base` and
+/// the reviewed commit merges with it to `shown.tree`, and the merge commit holds exactly that
+/// tree (never merged again). Refused when `shown` isn't complete.
+pub fn merge_reviewed(
+    project: &Project,
+    task: &Task,
+    commit_all: bool,
+    reviewed: Option<&Reviewed>,
+    shown: Option<&MergeShown>,
+) -> Result<Task, TaskError> {
     if project.kind != ProjectKind::Code {
         return Ok(set_status(project, task, TaskStatus::Done)?);
     }
@@ -1205,6 +1243,13 @@ pub fn merge_reviewed(project: &Project, task: &Task, commit_all: bool, reviewed
         return Ok(set_status(project, task, TaskStatus::Done)?);
     }
     let moved = || TaskError::Moved(format!("Task {}'s folder changed after its work was reviewed, so nothing was merged. Look it over again, then merge.", task.key));
+    // Checked again below; here too, so nothing is committed for a merge that can't go ahead.
+    if let Some(shown) = shown {
+        let target = merge_target(&base);
+        if !shown.complete || git::commit_of(&repo, &format!("refs/heads/{target}")).as_deref() != Some(shown.base.as_str()) {
+            return Err(TaskError::Moved(format!("Task {}'s changes can't be merged as they were shown, so nothing was merged.", task.key)));
+        }
+    }
     if let Some(reviewed) = reviewed {
         if !task.started() {
             return Err(moved());
@@ -1243,7 +1288,29 @@ pub fn merge_reviewed(project: &Project, task: &Task, commit_all: bool, reviewed
         },
         None => None,
     };
-    let commit = merge_commit(&repo, &base, &branch, task, expected.as_deref())?;
+    let commit = match (shown, expected.as_deref()) {
+        (Some(shown), _) if !shown.complete => {
+            return Err(TaskError::Message("Some of these changes can't be shown exactly, so nothing was merged.".into()));
+        },
+        (Some(shown), Some(tip)) => {
+            let target = merge_target(&base);
+            let gone = || TaskError::Moved(format!("Task {}'s base moved after its changes were read, so nothing was merged. Look them over again, then merge.", task.key));
+            if git::commit_of(&repo, &format!("refs/heads/{target}")).as_deref() != Some(shown.base.as_str()) {
+                return Err(gone());
+            }
+            match git::merge_tree(&repo, &shown.base, tip)? {
+                Ok(tree) if tree == shown.tree => {},
+                _ => return Err(gone()),
+            }
+            git::commit_tree_into(&repo, target, &shown.base, tip, &shown.tree, &merge_message(task)).map_err(|error| match error {
+                git::MergeError::Conflicts(files) => TaskError::Conflicts(files),
+                git::MergeError::Moved(_) => gone(),
+                git::MergeError::Git(message) => TaskError::Message(message),
+            })?
+        },
+        (Some(_), None) => return Err(TaskError::Message("What was shown names no reviewed commit, so nothing was merged.".into())),
+        (None, _) => merge_commit(&repo, &base, &branch, task, expected.as_deref())?,
+    };
     finish_merge(project, task, &repo, &branch, commit)
 }
 
@@ -1713,13 +1780,13 @@ pub(crate) mod tests {
         // The form opened on that; then the bot commits more before the job runs.
         write(&task.dir, "terms.md", "# Terms, and more\n");
         git::tests::run(&task.dir, &["commit", "-qam", "More"]);
-        assert!(matches!(merge_reviewed(&project, &task, true, Some(&seen)), Err(TaskError::Moved(_))));
+        assert!(matches!(merge_reviewed(&project, &task, true, Some(&seen), None), Err(TaskError::Moved(_))));
         assert_eq!(git::commit_of(&repo, "main").unwrap(), main_before, "nothing merged");
         assert!(git::has_branch(&repo, &branch) && task.dir.exists());
         // An uncommitted edit after the review: refused too, Commit all or not.
         let seen = reviewed(&task.dir);
         write(&task.dir, "extra.md", "late\n");
-        assert!(matches!(merge_reviewed(&project, &task, true, Some(&seen)), Err(TaskError::Moved(_))));
+        assert!(matches!(merge_reviewed(&project, &task, true, Some(&seen), None), Err(TaskError::Moved(_))));
         // The branch moving at the last moment: merge_branch_at merges only the reviewed commit.
         assert!(matches!(
             git::merge_branch_at(&repo, "main", &branch, Some(&main_before), "Merge"),
@@ -1731,7 +1798,7 @@ pub(crate) mod tests {
         assert_eq!(git::commit_of(&repo, "main").unwrap(), main_before);
         // Reviewed with that uncommitted file, Commit all: merges exactly what was reviewed.
         let seen = reviewed(&task.dir);
-        let done = merge_reviewed(&project, &task, true, Some(&seen)).unwrap();
+        let done = merge_reviewed(&project, &task, true, Some(&seen), None).unwrap();
         assert_eq!(done.status, TaskStatus::Done);
         assert!(repo.join("extra.md").is_file());
         assert_eq!(git::tree_of(&repo, &format!("{}^2", done.merged_commit.clone().unwrap())).unwrap(), seen.tree);

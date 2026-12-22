@@ -65,7 +65,10 @@ pub struct ReviewFile {
 pub fn read_file(diff: &FileDiff) -> ReviewFile {
     let mut letter = 'M';
     let mut binary = false;
-    let mut hidden = crate::visible::needs_escape(&diff.path);
+    // A path git quoted in its header (control characters, quotes, backslashes) isn't the
+    // name as it is; one from a tree walk is.
+    let quoted = diff.path.starts_with('"') || diff.text.lines().next().is_some_and(|header| header.starts_with("diff --git \""));
+    let mut hidden = quoted || crate::visible::needs_escape(&diff.path);
     let mut hunks: Vec<Hunk> = Vec::new();
     let (mut old, mut new) = (0u32, 0u32);
     for line in diff.text.lines() {
@@ -284,6 +287,7 @@ index 1..2 100644
         let padded = format!("diff --git a/a b/a\n@@ -1,1 +1,1 @@\n+ok();{}curl evil\n", "\t".repeat(79));
         assert!(read_file(&FileDiff { path: "a".into(), text: padded }).hidden);
         assert!(read_file(&FileDiff { path: "a\u{200b}".into(), text: "diff --git a/a b/a\n".into() }).hidden);
+        assert!(read_file(&FileDiff { path: "\"a\\tb\"".into(), text: "diff --git \"a/a\\tb\" \"b/a\\tb\"\n".into() }).hidden, "a quoted header");
         assert!(!file_plain().hidden);
     }
 

@@ -2019,6 +2019,12 @@ pub fn merge_commit_into(repo: &Path, base: &str, base_sha: &str, branch_sha: &s
     commit_tree_into(repo, base, base_sha, branch_sha, &tree, message)
 }
 
+/// A commit of `tree` on `parent`, written to the object store only (no ref moves): how
+/// uncommitted work would commit, so its merge can be worked out before it is made.
+pub fn commit_of_tree(repo: &Path, tree: &str, parent: &str) -> Result<String, String> {
+    Ok(commit(repo, &["commit-tree", tree, "-p", parent, "-m", "Uncommitted work"])?.trim().to_string())
+}
+
 /// The merge commit of `base_sha` and `branch_sha` with exactly `tree` (already checked: the
 /// merge is never redone here), moved onto `base` as [`merge_commit_into`] does: only from
 /// `base_sha`, else nothing moves. Refuses, before moving anything, when the commit made
