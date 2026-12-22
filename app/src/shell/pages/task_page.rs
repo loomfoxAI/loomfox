@@ -1780,7 +1780,7 @@ impl Shell {
             let back = probed(
                 "tp-back-chat",
                 crate::shell::organisms::ai::trace::pill("tp-back-chat".into(), t!("task.back_chat"), false, true)
-                    .child(icon(CHEVRON_LEFT).size(px(12.0)))
+                    .child(icon(CHEVRON_LEFT).size(px(12.0)).text_color(theme.muted_foreground))
                     .flex_row_reverse()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.tp.tab = TaskTab::Chat;
@@ -3691,7 +3691,7 @@ impl Shell {
                                 .cursor_pointer()
                                 .text_color(theme.muted_foreground)
                                 .hover(|this| this.text_color(theme.foreground))
-                                .child(icon(COPY).size(px(13.0)))
+                                .child(icon(COPY).size(px(13.0)).text_color(theme.muted_foreground))
                                 .on_click(cx.listener(move |_, _, _, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
                                     crate::shell::atoms::changes::mark("branch-copied");

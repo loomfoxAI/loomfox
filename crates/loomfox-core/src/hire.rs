@@ -461,7 +461,8 @@ fn run_call_with(
     interpret_output(&agent, success, text, errors)
 }
 
-/// Makes `dir` the owner's alone (0700).
+/// Makes `dir` the owner's alone (0700). Windows folders are the user's already (no mode bits).
+#[cfg_attr(not(unix), allow(unused_variables))]
 fn private_dir(dir: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
