@@ -504,7 +504,7 @@ fn tool_preview(input: &Value) -> Option<String> {
     let text = ["command", "file_path", "path", "url", "pattern", "description"]
         .iter()
         .find_map(|key| input.get(*key).and_then(Value::as_str).filter(|text| !text.trim().is_empty()))?;
-    Some(truncate(text.lines().next().unwrap_or(text).trim(), 80))
+    Some(loomfox_core::approval::command::preview(text))
 }
 
 /// How much of a transcript's end is read for the question a turn ended on.
@@ -614,11 +614,12 @@ mod tests {
         assert_eq!(last().0, SessionStatus::Working);
         let bash = r#"{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"rm -rf build\necho done"}}"#;
         let output = run(&args(&["--session", session, "--claude", "PermissionRequest"]), bash.as_bytes()).unwrap();
-        assert_eq!(last(), (SessionStatus::NeedsYou, "Allow Bash: rm -rf build?".into()));
+        // Its second line is left out, and said to be ("…").
+        assert_eq!(last(), (SessionStatus::NeedsYou, "Allow Bash: rm -rf build…?".into()));
         assert_eq!(output.print, None, "Loomfox never answers a permission prompt");
         let notice = r#"{"hook_event_name":"Notification","message":"Claude needs your permission to use Bash","notification_type":"permission_prompt"}"#;
         run(&args(&["--session", session, "--claude", "Notification"]), notice.as_bytes()).unwrap();
-        assert_eq!(last().1, "Allow Bash: rm -rf build?", "the generic notice doesn't replace it");
+        assert_eq!(last().1, "Allow Bash: rm -rf build…?", "the generic notice doesn't replace it");
         let edit = r#"{"tool_name":"Edit","tool_input":{"file_path":"src/main.rs"}}"#;
         run(&args(&["--session", session, "--claude", "PermissionRequest"]), edit.as_bytes()).unwrap();
         assert_eq!(last().1, "Allow Edit: src/main.rs?");

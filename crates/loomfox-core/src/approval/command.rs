@@ -41,6 +41,18 @@ pub const MAX_TARGET: usize = 64 * 1024;
 /// and the chat finds it in the call's result and shows it as refused, with this reason.
 pub const TOO_LONG: &str = "This call is too long for the person to read in Needs you, so Loomfox said no. Split it into smaller steps.";
 
+/// How a permission request names what it is about in its status line ("Allow Write: …?"): the
+/// first line of `text`, trimmed, at most 80 characters. Anything left out (more characters, more
+/// lines) ends it with "…", so a name that was cut can always be told from a whole one.
+pub fn preview(text: &str) -> String {
+    let first = text.lines().next().unwrap_or(text).trim();
+    let shown = match first.char_indices().nth(80) {
+        Some((end, _)) => format!("{}…", &first[..end]),
+        None => first.to_string(),
+    };
+    if first != text && !shown.ends_with('…') { format!("{shown}…") } else { shown }
+}
+
 /// Whether a call's whole result is Loomfox's own no ([`TOO_LONG`]): exactly those words and
 /// nothing else, so a command that prints them (and ran) is never taken for one.
 pub fn is_refusal(output: &str) -> bool {

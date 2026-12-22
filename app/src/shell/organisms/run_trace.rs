@@ -187,7 +187,8 @@ fn asked_target(target: &str, worktree: Option<&std::path::Path>) -> (String, bo
             _ => path.to_path_buf(),
         }
     };
-    if target.starts_with('~') {
+    // Cut short ("…", as the trace marks a name it cut) or more than one line: not the whole path.
+    if target.starts_with('~') || target.ends_with('…') || target.contains(['\n', '\r']) {
         return outside();
     }
     let typed = worktree.join(target);
@@ -608,7 +609,7 @@ impl Shell {
                     out.push(self.confirmation(company, run, if command { "Run" } else { "Allow" }, &crate::commands::shown(&format!("{asked}?")), outside, key, theme, cx));
                     return out;
                 }
-                let refused = crate::shell::organisms::ai::model::refused(*state, *ask, output.as_deref());
+                let refused = crate::shell::organisms::ai::model::refused(*state, *ask);
                 let (label, shown, dim) = match refused {
                     Some(_) => ("Asked to run".to_string(), Some(shown.clone()), Some(t!("turn.refused_by_loomfox").into_owned())),
                     None => crate::shell::organisms::ai::model::call_words(tool, &shown, *state, *ask, took(*secs)),
@@ -622,10 +623,10 @@ impl Shell {
                 }
                 let mark_icon = if *state == State::Failed { CIRCLE_X } else { SQUARE_TERMINAL };
                 let mark = match (state, ask) {
-                    (_, Some(Ask::Denied | Ask::Unanswered)) => icon(CIRCLE_X).size(px(14.0)).text_color(theme.muted_foreground).into_any_element(),
+                    (_, Some(Ask::Denied | Ask::Unanswered | Ask::Refused)) => icon(CIRCLE_X).size(px(14.0)).text_color(theme.muted_foreground).into_any_element(),
                     _ => self.trace_mark(key, *state, mark_icon, theme, cx),
                 };
-                let unrun = matches!(ask, Some(Ask::Denied | Ask::Unanswered));
+                let unrun = matches!(ask, Some(Ask::Denied | Ask::Unanswered | Ask::Refused));
                 let more = more && !unrun;
                 out.push(self.trace_row(key, more, open, mark, if unrun { State::Done } else { *state }, words(label, shown, dim), theme, cx));
                 if open && more {
@@ -1254,6 +1255,14 @@ mod tests {
         for outside in ["docs/notes.md", "docs", "code/app.rs", "/Users/me/.ssh/config", other.as_str(), up.as_str(), "../secrets.env", "~/.zshrc", "./../x"] {
             assert_eq!(asked_target(outside, project), (outside.to_string(), true), "{outside}");
         }
+        // Cut short, or of more than one line: never the whole path, so never inside. Cut, this
+        // one would read as a file in the project.
+        let long = format!("{}/{}/../../../etc/x", at(&shop), "a".repeat(450));
+        let cut = format!("{}…", long.chars().take(400).collect::<String>());
+        assert_eq!(asked_target(&cut, project), (cut.clone(), true));
+        assert_eq!(asked_target(&long, project), (long.clone(), true));
+        assert!(asked_target("src/app.rs\n../../x", project).1);
+        assert!(asked_target("src/app.rs…", project).1);
         // A project folder that can't be resolved: nothing is said to be in it.
         assert_eq!(asked_target("src/app.rs", Some(std::path::Path::new("/no/such/folder"))), ("src/app.rs".to_string(), true));
         // With no project folder known, nothing is shortened or said to be outside.

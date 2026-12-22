@@ -39,6 +39,10 @@ pub enum Ask {
     Denied,
     /// The run ended while it waited: nobody answered, and it didn't run.
     Unanswered,
+    /// Loomfox said no itself, without asking you (too long to show you whole): told by the
+    /// whole result of a Claude Code call that failed with no exit code, nobody having been asked.
+    /// Never set for Codex.
+    Refused,
 }
 
 /// What a group of quiet tool calls did.
@@ -475,7 +479,8 @@ pub fn read_until(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool, end
     // Each call's row, by its id; and when it was asked for.
     let mut calls: HashMap<String, (usize, u64)> = HashMap::new();
     // What each quiet call (a read, an edit) named, for one refused without asking you.
-    let mut quiet: HashMap<String, (String, String)> = HashMap::new();
+    // With the whole of what it named, uncut, for a request about it.
+    let mut quiet: HashMap<String, (String, String, String)> = HashMap::new();
     // Every call each files row ever had, by id, in order.
     let mut row_calls: HashMap<usize, Vec<String>> = HashMap::new();
     // The lines each edit call added and removed, to take a refused one's back off its row.
@@ -540,7 +545,8 @@ pub fn read_until(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool, end
                     let output = result_text(result.get("content").unwrap_or(&Value::Null));
                     let failed = result.get("is_error").and_then(Value::as_bool) == Some(true);
                     // Loomfox's own no (too long to show you) is never yours, whatever else it says.
-                    let refusal = failed && crate::approval::command::is_refusal(&output);
+                    // Loomfox's own no: the whole result, as the hook gave it, and no exit code.
+                    let refusal = failed && crate::approval::command::is_refusal(&output) && exit_code(&output).is_none();
                     // Words that hold Loomfox's own no are never taken for yours either.
                     let denied = failed && output.contains(DENIED) && !output.contains(crate::approval::command::TOO_LONG);
                     input_at = at.or(input_at);
@@ -555,6 +561,8 @@ pub fn read_until(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool, end
                                 *ask = Some(Ask::Denied);
                             } else if ask.is_some() {
                                 *ask = Some(Ask::Approved);
+                            } else if refusal {
+                                *ask = Some(Ask::Refused);
                             }
                             *shown = (!denied).then(|| last_lines(&output, OUTPUT_LINES)).filter(|text| !text.trim().is_empty());
                             *log = (!denied).then(|| ends(&output, LOG_LINES)).filter(|text| !text.trim().is_empty()).map(String::into_boxed_str);
@@ -578,11 +586,11 @@ pub fn read_until(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool, end
                             // Refused by Loomfox without asking you: a row of its own that says
                             // so, as a command's would; the edits row keeps every other call, and
                             // every file another call of it named.
-                            if let Some((tool, target)) = quiet.get(id).filter(|_| refusal).cloned() {
+                            if let Some((tool, target, _)) = quiet.get(id).filter(|_| refusal).cloned() {
                                 let ids = row_calls.entry(row).or_default();
                                 let alone = ids.as_slice() == [id.to_string()];
                                 ids.retain(|other| other != id);
-                                let named_by_another = ids.iter().any(|other| quiet.get(other).is_some_and(|(_, named)| *named == target));
+                                let named_by_another = ids.iter().any(|other| quiet.get(other).is_some_and(|(_, named, _)| *named == target));
                                 if let Some((added, removed)) = call_lines.remove(id)
                                     && let Some(lines) = edits.get_mut(&row)
                                 {
@@ -596,7 +604,7 @@ pub fn read_until(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool, end
                                     secs,
                                     output: Some(output.clone()),
                                     state: State::Failed,
-                                    ask: None,
+                                    ask: Some(Ask::Refused),
                                     tests: None,
                                     log: None,
                                     exit: None,
@@ -737,7 +745,7 @@ pub fn read_until(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool, end
                                 None
                             };
                             if let Some(verb) = verb {
-                                quiet.insert(id.clone(), (tool.clone(), target.clone()));
+                                quiet.insert(id.clone(), (tool.clone(), target.clone(), named_whole(&tool, input)));
                                 if let Some(Item::Files { verb: last, targets, state }) = trace.items.last_mut()
                                     && *last == verb
                                     && *state != State::Failed
@@ -797,6 +805,15 @@ pub fn read_until(text: &str, prompts: &[(Prompt, Option<u64>)], live: bool, end
             None => {
                 if let Some(row) = trace.items.iter().rposition(|item| matches!(item, Item::Files { state: State::Running, .. })) {
                     let (tool, target) = prompt_words(&prompt.detail);
+                    // Its call's whole path, when one call of that row is the one it names: the
+                    // request's own words are cut short (and end in "…" when they are).
+                    let mut whole: Vec<&String> = row_calls.get(&row).into_iter().flatten().filter_map(|id| quiet.get(id)).filter(|(of, _, full)| *of == tool && crate::approval::command::preview(full) == target).map(|(_, _, full)| full).collect();
+                    whole.sort();
+                    whole.dedup();
+                    let target = match whole.as_slice() {
+                        [full] => (*full).clone(),
+                        _ => target,
+                    };
                     let meta = Meta { lines: None, ..trace.meta[row].clone() };
                     trace.meta.insert(row + 1, meta);
                     trace.items.insert(row + 1, Item::Call {
@@ -1257,17 +1274,27 @@ fn text_of<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
 
 /// What a call is about, in a line.
 fn target(tool: &str, input: &Value) -> String {
+    let text = named_whole(tool, input);
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default();
+    let shown = match line.char_indices().nth(400) {
+        Some((end, _)) => format!("{}…", &line[..end]),
+        None => line.to_string(),
+    };
+    // A path with more to it than its first line: cut, and said to be ("…"), never passed off
+    // as the whole path.
+    if tool != "Bash" && line != text && !shown.ends_with('…') { format!("{shown}…") } else { shown }
+}
+
+/// All of what a call names (its command, file, URL or pattern), uncut and untrimmed: what its
+/// tool is given.
+fn named_whole(tool: &str, input: &Value) -> String {
     let keys: &[&str] = match tool {
         "Bash" => &["command"],
         "WebSearch" => &["query"],
         _ => &["file_path", "notebook_path", "path", "pattern", "url", "query", "command", "description", "prompt"],
     };
-    let text = keys.iter().find_map(|key| text_of(input, key)).unwrap_or_default();
-    let line = text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default();
-    match line.char_indices().nth(400) {
-        Some((end, _)) => format!("{}…", &line[..end]),
-        None => line.to_string(),
-    }
+    let given = |key: &&str| input.get(*key).and_then(Value::as_str).filter(|text| !text.trim().is_empty());
+    keys.iter().find_map(given).unwrap_or_default().to_string()
 }
 
 /// `TodoWrite`'s list.
@@ -1866,9 +1893,55 @@ More text."#;
         let worded = lines(&[prompt(0, "go"), bash(1, "b1", "cat big"), result(2, "b1", &both, true)]);
         let trace = read(&worded, &[], false);
         assert!(matches!(&trace.items[0], Item::Call { ask: None, state: State::Failed, output: Some(_), .. }), "{:?}", trace.items);
+        // Only the hook's bare no is Loomfox's: a command that printed the same words, and ran
+        // (its exit code said, or no error at all), never is.
+        let ask_of = |text: &str, error: bool| {
+            let trace = read(&lines(&[prompt(0, "go"), bash(1, "b1", "cat refusal.txt"), result(2, "b1", text, error)]), &[], false);
+            match &trace.items[0] { Item::Call { ask, .. } => *ask, other => panic!("{other:?}") }
+        };
+        assert_eq!(ask_of(too_long, true), Some(Ask::Refused));
+        assert_eq!(ask_of(too_long, false), None, "printed it, and ran");
+        assert_eq!(ask_of(&format!("Exit code 1\n{too_long}"), true), None, "printed it, then failed");
+        assert_eq!(ask_of(&format!("{too_long}\nmore"), true), None);
+        // Codex: never, whatever its output says.
+        let mut text = codex_start();
+        text.push(codex_shell(3, "c1", "cat refusal.txt"));
+        text.push(codex_output(4, "c1", too_long, 1));
+        let trace = read_codex(&lines(&text), false).unwrap();
+        assert!(trace.items.iter().all(|item| !matches!(item, Item::Call { ask: Some(Ask::Refused), .. })), "{:?}", trace.items);
         // Any other failure stays the edit's own.
         let failed = lines(&[prompt(0, "go"), write(1, "w1", "a.txt"), result(2, "w1", "EACCES", true)]);
         assert!(matches!(read(&failed, &[], false).items[0], Item::Files { state: State::Failed, .. }));
+    }
+
+    /// A request about an edit names its file cut short (the hook's status line keeps 80
+    /// characters, and the first line only): its row gets the call's whole path, untrimmed, when
+    /// one call of that row is the one it names; otherwise the cut words, said to be cut ("…").
+    #[test]
+    fn a_request_about_an_edit_names_its_whole_path() {
+        let write = |secs, id: &str, path: &str| call(secs, id, "Write", json!({"file_path": path, "content": "x"}));
+        let long = format!("/work/shop/{}/../../../etc/x", "a".repeat(450));
+        let asked = |path: &str| {
+            let detail = format!("Allow Write: {}?", crate::approval::command::preview(path));
+            let trace = read(&lines(&[prompt(0, "go"), write(1, "w1", "src/ok.rs"), write(1, "w2", path)]), &prompts(&status(2, "needs_you", &detail)), true);
+            trace.items.iter().find_map(|item| match item {
+                Item::Call { target, ask: Some(Ask::Waiting), .. } => Some(target.clone()),
+                _ => None,
+            })
+        };
+        assert_eq!(asked(&long).as_deref(), Some(long.as_str()));
+        let lines_of = "src/a.rs\n../../../etc/x";
+        assert_eq!(asked(lines_of).as_deref(), Some(lines_of), "both lines, as its tool gets them");
+        // No call it names: the request's own words, marked as cut.
+        let detail = format!("Allow Write: {}?", crate::approval::command::preview(&long));
+        let trace = read(&lines(&[prompt(0, "go"), write(1, "w1", "src/ok.rs")]), &prompts(&status(2, "needs_you", &detail)), true);
+        let cut = trace.items.iter().find_map(|item| match item { Item::Call { target, ask: Some(Ask::Waiting), .. } => Some(target.clone()), _ => None }).unwrap();
+        assert!(cut.ends_with('…') && cut.chars().count() == 81, "{cut}");
+        assert!(crate::approval::command::preview(lines_of).ends_with('…'), "a path of more than one line is marked cut");
+        // A file call's own name, cut at 400 or of more lines: said to be cut.
+        assert!(target("Write", &json!({"file_path": long})).ends_with('…'));
+        assert_eq!(target("Write", &json!({"file_path": lines_of})), "src/a.rs…");
+        assert_eq!(target("Write", &json!({"file_path": "src/a.rs"})), "src/a.rs");
     }
 
     #[test]
