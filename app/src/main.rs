@@ -708,6 +708,7 @@ mod screenshot {
     ///   of the row whose fox or branch contains `text`, as an agent's hook would.
     /// - `LOOMFOX_SCREENSHOT_WORKING=text` does the same with `--status working`.
     /// - `LOOMFOX_SCREENSHOT_SELECT=text` selects the first row whose fox or branch contains `text`.
+    /// - `LOOMFOX_SCREENSHOT_MERGE=text` opens that row's Merge… form.
     /// - `LOOMFOX_SCREENSHOT_PROFILE=text` opens Edit profile for the first fox whose id or name
     ///   contains `text`.
     /// - `LOOMFOX_SCREENSHOT_TYPE=text` types `text` into the active tab (`\n` is Enter).
@@ -833,6 +834,14 @@ mod screenshot {
                 let _ = window.update(cx, |shell, window, cx| {
                     if let Some(path) = shell.find_row(&needle) {
                         shell.select_path(path, window, cx);
+                    }
+                });
+            }
+            // The task row's Merge… form, as its menu opens it.
+            if let Some(needle) = env("LOOMFOX_SCREENSHOT_MERGE") {
+                let _ = window.update(cx, |shell, window, cx| {
+                    if let Some(path) = shell.find_row(&needle) {
+                        shell.show_merge(path, window, cx);
                     }
                 });
             }
