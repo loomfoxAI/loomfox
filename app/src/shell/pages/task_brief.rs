@@ -35,6 +35,14 @@ const BRIEF_TOP: f32 = 26.0;
 /// How many changed files the delivered card lists before "+N more files".
 const FILES_SHOWN: usize = 4;
 
+/// The files the delivered card lists, and how many more it only counts: every file whose mode
+/// changes first, none of them counted toward [`FILES_SHOWN`], then plain files up to it.
+fn brief_files(files: &[crate::shell::pages::task_page::ChangedFile]) -> (Vec<&crate::shell::pages::task_page::ChangedFile>, usize) {
+    let (changed_mode, plain): (Vec<_>, Vec<_>) = files.iter().partition(|(.., mode)| mode.is_some());
+    let more = plain.len().saturating_sub(FILES_SHOWN);
+    (changed_mode.into_iter().chain(plain.into_iter().take(FILES_SHOWN)).collect(), more)
+}
+
 /// "Dec 13, 19:44" (or "19:44" today), for the line that starts the chat.
 fn day_time(secs: u64, now: u64) -> String {
     let words = clock(secs, now);
@@ -533,24 +541,61 @@ impl Shell {
             ));
         }
         let files = data.files.clone().unwrap_or_default();
-        for (ix, (path, added, removed, mode)) in files.iter().take(FILES_SHOWN).enumerate() {
+        // Every file whose mode changes (made executable, turned into a link) is listed, first
+        // and outside the cap: Approve lands it, so it is never behind "N more files".
+        let (shown, hidden) = brief_files(&files);
+        for (ix, (path, added, removed, mode)) in shown.into_iter().enumerate() {
             let counts = div()
                 .flex_none()
                 .flex()
                 .gap(px(8.0))
                 .font_weight(FontWeight::NORMAL)
                 .text_size(px(12.5))
-                .children(mode.as_ref().map(|mode| div().text_color(crate::tokens::brand::apricot()).child(crate::shell::organisms::diff_view::mode_label(mode))))
                 .when(*added > 0, |this| this.child(div().text_color(gpui::rgb(0x9FD8A8)).child(format!("+{added}"))))
                 .when(*removed > 0, |this| this.child(div().text_color(gpui::rgb(0xF26D6D)).child(format!("−{removed}"))));
-            rows.push(probed(
-                format!("tp-dv-file-{ix}"),
-                row(&format!("tp-dv-file-{ix}"), FILE).child(div().min_w_0().truncate().font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).text_size(px(12.5)).child(path.clone())).child(div().flex_1()).child(counts),
-            ));
+            let key = format!("tp-dv-file-{ix}");
+            let line = match mode {
+                // The path and the mode on their own wrapping lines: a long link target never
+                // pushes the path out of view, and neither is cut.
+                Some(mode) => row(&key, FILE)
+                    .flex_1()
+                    .min_w_0()
+                    .h_auto()
+                    .min_h(px(38.0))
+                    .py(px(8.0))
+                    .items_start()
+                    .whitespace_normal()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .font_family(crate::tokens::fonts::SANS)
+                            .font_features(crate::tokens::fonts::numeric())
+                            .text_size(px(12.5))
+                            .child(div().min_w_0().whitespace_normal().child(path.clone()))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("tp-dv-mode-{ix}")))
+                                    .min_w_0()
+                                    .whitespace_normal()
+                                    .font_weight(FontWeight::NORMAL)
+                                    .text_color(crate::tokens::brand::apricot())
+                                    .child(crate::shell::organisms::diff_view::mode_label(mode)),
+                            ),
+                    )
+                    .child(counts),
+                None => row(&key, FILE)
+                    .child(div().min_w_0().truncate().font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).text_size(px(12.5)).child(path.clone()))
+                    .child(div().flex_1())
+                    .child(counts),
+            };
+            rows.push(probed(key, line));
         }
-        if files.len() > FILES_SHOWN {
-            let more = files.len() - FILES_SHOWN;
-            rows.push(row("tp-dv-more", FILE).text_color(gpui::rgb(0x8E8D91)).font_weight(FontWeight::NORMAL).child(crate::i18n::count(more, "brief.more_files")).into_any_element());
+        if hidden > 0 {
+            rows.push(row("tp-dv-more", FILE).text_color(gpui::rgb(0x8E8D91)).font_weight(FontWeight::NORMAL).child(crate::i18n::count(hidden, "brief.more_files")).into_any_element());
         }
         let rows = (!rows.is_empty()).then(|| {
             let count = rows.len();
@@ -785,6 +830,22 @@ mod tests {
     }
 
     /// The app on `root`'s company, with task `key` open, drawn.
+    /// A file made executable or turned into a link is listed even past the cap, first, and
+    /// never counted among "N more files": Approve lands it.
+    #[test]
+    fn a_mode_change_is_listed_past_the_file_cap() {
+        use loomfox_core::review::ModeChange;
+        let mut files: Vec<crate::shell::pages::task_page::ChangedFile> =
+            (0..super::FILES_SHOWN + 3).map(|n| (format!("docs/n{n}.md"), 1, 0, None)).collect();
+        files.push(("run.sh".into(), 0, 0, Some(ModeChange::NowExecutable)));
+        files.push(("z/link".into(), 1, 0, Some(ModeChange::SymlinkTo("/a/very/long/target".repeat(8)))));
+        let (shown, more) = super::brief_files(&files);
+        let paths: Vec<&str> = shown.iter().map(|(path, ..)| path.as_str()).collect();
+        assert_eq!(&paths[..2], ["run.sh", "z/link"]);
+        assert_eq!(shown.len(), 2 + super::FILES_SHOWN);
+        assert_eq!(more, 3, "only plain files are counted");
+    }
+
     fn open_page<'a>(cx: &'a mut TestAppContext, root: &Path, key: &str) -> (gpui::Entity<Shell>, &'a mut VisualTestContext) {
         cx.update(crate::tokens::theme::init);
         let root = root.to_path_buf();

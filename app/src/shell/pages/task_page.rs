@@ -3790,12 +3790,23 @@ impl Shell {
                     div()
                         .flex()
                         .items_center()
+                        .when(mode.is_some(), |this| this.items_start())
                         .gap_2()
                         .py(px(4.0))
                         .text_xs()
                         .font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric())
-                        .child(div().flex_1().min_w_0().truncate().child(path.clone()))
-                        .children(mode.as_ref().map(|mode| div().flex_none().text_color(brand::apricot()).child(crate::shell::organisms::diff_view::mode_label(mode))))
+                        .child(match mode {
+                            // The path, then its mode on a line of its own, both wrapping: a long
+                            // link target never pushes the path out of view.
+                            Some(mode) => div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(div().min_w_0().whitespace_normal().child(path.clone()))
+                                .child(div().min_w_0().whitespace_normal().text_color(brand::apricot()).child(crate::shell::organisms::diff_view::mode_label(mode))),
+                            None => div().flex_1().min_w_0().truncate().child(path.clone()),
+                        })
                         .child(div().flex_none().text_color(brand::working()).child(format!("+{added}")))
                         .child(div().flex_none().text_color(gpui::rgb(0xF07A6A)).child(format!("−{removed}")))
                 }))
