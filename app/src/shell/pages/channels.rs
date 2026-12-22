@@ -2073,7 +2073,7 @@ impl Shell {
                     .text_color(if project.is_some() { theme.muted_foreground } else { brand::fox_orange() })
                     .hover(|this| this.text_color(theme.foreground))
                     .child(link_label)
-                    .child(icon(CHEVRON_DOWN).size(px(11.0))),
+                    .child(icon(CHEVRON_DOWN).size(px(11.0)).text_color(if project.is_some() { theme.muted_foreground } else { brand::fox_orange() })),
             ))
             .on_open_change(cx.listener(|this, open: &bool, _, cx| {
                 this.ch.link_menu = *open;
@@ -2815,7 +2815,7 @@ impl Shell {
                                     format!("ch-step-{}-{n}", flow.id),
                                     div().flex_none().text_xs().child(crate::shell::molecules::task_state::glyph_word(
                                         glyph,
-                                        glyph.word(),
+                                        glyph.label(),
                                         format!("ch-step-{}-{n}", flow.id),
                                         theme,
                                         cx,
@@ -3095,7 +3095,7 @@ impl Shell {
                     format!("nt-send-{ix}"),
                     action_chip(SharedString::from(format!("nt-send-{ix}")), theme)
                         .child(t!("ch.send_to_channel").to_string())
-                        .child(icon(CHEVRON_DOWN).size(px(11.0))),
+                        .child(icon(CHEVRON_DOWN).size(px(11.0)).text_color(theme.muted_foreground)),
                 ))
                 .on_open_change(cx.listener(move |this, open: &bool, _, cx| {
                     this.ch.send_menu = open.then_some(ix);
@@ -4313,7 +4313,7 @@ impl Shell {
                         .child(div().flex_1().min_w_0().flex().flex_wrap().gap_2().children(buttons))
                         .child(crate::shell::molecules::task_state::glyph_badge(
                             crate::shell::atoms::glyphs::Glyph::NeedsYou,
-                            crate::shell::atoms::glyphs::Glyph::NeedsYou.word(),
+                            crate::shell::atoms::glyphs::Glyph::NeedsYou.label(),
                             format!("ch-ask-{ix}"),
                             theme,
                             cx,

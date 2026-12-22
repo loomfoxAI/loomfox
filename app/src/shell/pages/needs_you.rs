@@ -1277,7 +1277,7 @@ impl Shell {
                 .text_size(px(12.5))
                 .text_color(theme.muted_foreground)
                 .when_some(row.task_id.clone(), |this, id| this.child(crate::shell::atoms::task_key::task_key(id, px(11.5))))
-                .child(icon(CLOCK).size(px(12.0)))
+                .child(icon(CLOCK).size(px(12.0)).text_color(theme.muted_foreground))
                 .child(t!("time.ago", age = row.wait))
         } else {
             // What gives way when the row is narrow or the held text long: the text (cut with an
@@ -1296,7 +1296,7 @@ impl Shell {
                 })
                 .when(!row.wait.is_empty(), |this| {
                     this.child(
-                        div().flex_none().flex().items_center().gap(px(4.0)).text_color(theme.muted_foreground).child(icon(CLOCK).size(px(12.0))).child(row.wait.clone()),
+                        div().flex_none().flex().items_center().gap(px(4.0)).text_color(theme.muted_foreground).child(icon(CLOCK).size(px(12.0)).text_color(theme.muted_foreground)).child(row.wait.clone()),
                     )
                 })
         };

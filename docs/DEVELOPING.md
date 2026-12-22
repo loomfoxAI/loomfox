@@ -278,6 +278,17 @@ Reads the `~/loomfox` folder described in `~/loomfox/README.md`:
     (a hire, a connector) is done with the lock held, just before the answer is saved: if it fails
     you are told why, and the request still waits. An approval's file changed by hand in an editor isn't locked:
     a change of Loomfox's at that moment can replace yours.
+  - A task's file is changed the same way: every setter goes through `task::update`, which
+    takes the task's lock, reads the file, applies the change to what it says now and writes it
+    back; what that sets off (the activity log, channels) comes after the lock is let go. So the
+    app, a bot's `loomfox` and the host can change one task at once and each change stays: an
+    append (`task edit --append`) adds to what is there, and a label or a dependency you add or
+    take off is added to or taken from the list as it is now, so one added meanwhile elsewhere
+    stays. Deleting a task moves its file under the same lock, so an edit that read it just before
+    can't write it back. A folder from before tasks gets one file however many change it at once.
+    A change that can't get the lock writes nothing and says "This task is being changed
+    elsewhere in Loomfox, so nothing was saved. Try again." A task file changed by hand in an
+    editor isn't locked: a change of Loomfox's at that moment can replace yours, or yours its.
   - What follows a decision is one path for the app (approval page, chat cards, Approve plan)
     and `loomfox approval approve|request-changes|decline`: `decided::follow_up` (core) writes
     it, `loomfox_host::decided::start` starts its runs. An approved plan step (a kickoff's
@@ -1015,11 +1026,21 @@ Integration tests run `/bin/sh` and check:
   land-on-main ID [--off]`, refused from a bot's session). Turning it on records the choice and
   the branch work lands on (the repository's default base, `origin/main` landing on `main`) in
   Loomfox's own state, `land-on-main.toml` next to `trusted-repos.toml`, with which repository
-  it is (`git::repo_identity`: its folder and `.git` inode, and its origin URL), and writes
+  it is (`git::repo_identity`: its folder, the `.git` folder's number on disk and, on Linux,
+  when that folder was made, and its origin URL), and writes
   `land_on_main = true` into `project.toml` for people to read. Only both together, for that
   same repository, turn it on (`land::turned_on`): a `project.toml` a bot edited, another
   repository put in the project's place or a new origin lands nothing, and screens show the
-  switch off. Removing the project (or undoing its add) forgets the record. Bots still work on their own task branches. With it on, the task page reads
+  switch off. The time is there because Linux (ext4) gives a deleted folder's number to the
+  next one made, so a repository deleted and made again in the same place would otherwise read
+  as the same one; macOS (APFS) and Windows (NTFS) never do, so their keys are only the folder
+  and the number. Hook trust (`trusted-repos.toml`, `git::trust`) uses the same key. A Linux
+  repository recorded before the time was kept isn't carried over (you are asked again). Where
+  the file system doesn't say when the `.git` folder was made, the key uses the folder's inode
+  generation (`FS_IOC_GETVERSION`, which ext4, XFS and btrfs change when they give a number out
+  again); with neither, the repository can't be trusted ("Loomfox can't tell this repository
+  from one put in its place, so its hooks stay off") or land on main, never by its number alone.
+  Removing the project (or undoing its add) forgets the record. Bots still work on their own task branches. With it on, the task page reads
   `land::seen_around` the diff it shows (where it lands, and the branch's head commit, read
   before and after the diff; kept only if both agree), its Approve says
   "Approve & land on {branch}" ("Landing on {branch}…" while it runs, off the UI thread), and
