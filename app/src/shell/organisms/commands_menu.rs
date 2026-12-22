@@ -251,8 +251,9 @@ impl Shell {
         cx.notify();
     }
 
-    /// The strip's ▷ split button: run the last command again, or pick one.
-    pub(in crate::shell) fn commands_button(&self, pane: PaneId, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    /// The strip's ▷ split button: run the last command again, or pick one. `compact` (a narrow
+    /// pane) shows ▷ alone; the tooltip still names it.
+    pub(in crate::shell) fn commands_button(&self, pane: PaneId, compact: bool, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let Some(project) = self.command_project() else { return div().into_any_element() };
         let list = self.commands.commands(&project);
         let last =
@@ -274,7 +275,7 @@ impl Shell {
             .text_color(theme.muted_foreground)
             .hover(|style| style.bg(brand::panel_raised()))
             .child(icon(PLAY).size(px(12.0)).flex_none().text_color(theme.muted_foreground))
-            .child(div().truncate().child(run_label))
+            .when(!compact, |this| this.child(div().truncate().child(run_label)))
             .on_click(cx.listener(move |this, _, window, cx| this.run_last(pane, window, cx)));
         let chevron = div()
             .id(("qc-more", pane as usize))
