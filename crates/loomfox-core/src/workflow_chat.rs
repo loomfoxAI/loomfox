@@ -504,8 +504,24 @@ pub fn work_prompt(company: &str, name: &str, turns: &[Turn], actions: &str) -> 
 /// newest message in `turns`: that message, those of yours before it that nobody answered, and
 /// how to reply. None when the conversation doesn't end with one of yours.
 pub fn follow_up(turns: &[Turn]) -> Option<String> {
+    follow_up_with(turns, true)
+}
+
+/// What [`follow_up`] gave for your message `message` ([`crate::turn::message_key`]) in bot
+/// `fox`'s conversation, without the list of yours before it, when `body` is exactly that text.
+/// For when the prompt its agent was stopped on is back in its box (Claude Code, stopped before
+/// it wrote anything) and goes in again above this one: then each message reaches it once. None
+/// for any other text.
+pub fn follow_up_alone(company: &Path, fox: &str, message: &str, body: &str) -> Option<String> {
+    let turns = turns(company, fox);
+    let end = (1..=turns.len()).find(|n| turns[n - 1].yours() && crate::turn::message_key(&turns[..*n]).as_deref() == Some(message))?;
+    let turns = &turns[..end];
+    (follow_up(turns)? == body).then(|| follow_up_with(turns, false))?
+}
+
+fn follow_up_with(turns: &[Turn], earlier: bool) -> Option<String> {
     let last = turns.last().filter(|turn| turn.yours())?;
-    let mut open: Vec<String> = turns[..turns.len() - 1].iter().rev().take_while(|turn| turn.yours()).take(PROMPT_TURNS).map(said).collect();
+    let mut open: Vec<String> = turns[..turns.len() - 1].iter().rev().take_while(|turn| turn.yours() && earlier).take(PROMPT_TURNS).map(said).collect();
     open.reverse();
     let earlier = if open.is_empty() { String::new() } else { format!("\n\nBefore it they wrote, with no answer yet:\n\n{}", open.join("\n\n")) };
     Some(format!(
@@ -1001,6 +1017,29 @@ mod tests {
         reply_from_run(company, "mira", 7, "Fixed on a branch.", None).unwrap();
         assert_eq!(reply_after(turns(company, "mira"), before, "mira", Some(7), None).map(|turn| turn.text), Some("Fixed on a branch.".to_string()));
         assert_eq!(follow_up(&turns(company, "mira")), None, "nothing of yours to answer");
+    }
+
+    /// The prompt its agent was stopped on is back in its box: the follow-up for your new message
+    /// leaves out the ones before it, only when it is exactly what Loomfox wrote for that message.
+    #[test]
+    fn a_follow_up_without_the_messages_before_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let company = tmp.path();
+        say(company, "mira", "Why does login fail?", &[]).unwrap();
+        say(company, "mira", "Can you fix it?", &[]).unwrap();
+        let key = crate::turn::message_key(&turns(company, "mira")).unwrap();
+        let body = follow_up(&turns(company, "mira")).unwrap();
+        assert!(body.contains("Before it they wrote") && body.contains("Why does login fail?"), "{body}");
+        let alone = follow_up_alone(company, "mira", &key, &body).unwrap();
+        assert!(alone.contains("Can you fix it?") && !alone.contains("Before it they wrote") && !alone.contains("Why does login fail?"), "{alone}");
+        assert_eq!(alone, body.replace("\n\nBefore it they wrote, with no answer yet:\n\nWhy does login fail?", ""));
+        // Written later, the same message still gets the same text.
+        say(company, "mira", "And the logout?", &[]).unwrap();
+        assert_eq!(follow_up_alone(company, "mira", &key, &body), Some(alone));
+        // Any other text, or a message that isn't there: left as it is.
+        assert_eq!(follow_up_alone(company, "mira", &key, &format!("{body} ")), None);
+        assert_eq!(follow_up_alone(company, "mira", &key, "Before it they wrote, with no answer yet:"), None);
+        assert_eq!(follow_up_alone(company, "mira", "2026-01-01T00:00:00Z#9", &body), None);
     }
 
     /// Only a reply to exactly your last message acts, by what is saved: not one with an older or

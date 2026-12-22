@@ -561,7 +561,8 @@ fn deliver_how(host_dir: &Path, session_file: &Path, how: How, quiet: Duration) 
             return back("no session host".into());
         }
         std::thread::sleep(Duration::from_millis(500));
-        let mut screen = settled_text(&mut terminal);
+        let mut shot = settled(&mut terminal);
+        let mut screen = shot.text();
         // A question that came up as it stopped is yours too. One the Esc closed as it came up
         // leaves its agent at the prompt, with no word from it to come.
         if asks() {
@@ -574,7 +575,8 @@ fn deliver_how(host_dir: &Path, session_file: &Path, how: How, quiet: Duration) 
         // again. Nothing is asked there, and only that list is ever closed.
         if shows_rewind(&screen) && host.inject(info.id, b"\x1b").is_ok() {
             std::thread::sleep(Duration::from_millis(300));
-            screen = settled_text(&mut terminal);
+            shot = settled(&mut terminal);
+            screen = shot.text();
         }
         if shows_choice(&screen) {
             // The agent didn't say it asks, so neither does Loomfox. Back at the prompt, the
@@ -595,6 +597,19 @@ fn deliver_how(host_dir: &Path, session_file: &Path, how: How, quiet: Duration) 
             return back(why.into());
         }
         stopped_at = Some(esc);
+        // Stopped before it wrote anything, Claude Code puts the prompt it was on back in its box
+        // (Loomfox's: nobody has typed since, checked above), and it goes in again with this one.
+        // Your messages already in it aren't listed again, so each reaches the bot once. A long
+        // prompt there can push the box's top off the screen: then its end is all there is to see.
+        if !shows_choice(&screen) && !says(&outside_the_box(&screen), "esc to interrupt") && !prompt_is_empty(&shot) {
+            let fox = run.worker.clone().unwrap_or_default();
+            for mail in mails.iter_mut().filter(|mail| mail.from == loomfox_core::fox::GOD) {
+                let message = mail.about.as_deref().and_then(|about| about.strip_prefix(turn::DM)?.strip_prefix('@'));
+                if let Some(alone) = message.and_then(|message| loomfox_core::workflow_chat::follow_up_alone(&company, &fox, message, &mail.body)) {
+                    mail.body = alone;
+                }
+            }
+        }
     }
     let delivery = type_mail(&company, &mailbox, mails, lead, |bytes| host.inject(info.id, bytes).is_ok(), |mails| {
         // Before Enter: what the agent sends once it has read this is about this.
@@ -625,11 +640,6 @@ fn say_stopped(session_file: &Path, esc: std::time::SystemTime) {
     }
     let event = session::SessionEvent::Status { status: SessionStatus::Ready, detail: Some(STOPPED.into()) };
     let _ = session::append_record(session_file, &session::Record { ts: loomfox_core::time::rfc3339(esc), event });
-}
-
-/// The terminal's text once it has stopped drawing (at most about a second).
-fn settled_text(terminal: &mut loomfox_term::Terminal) -> String {
-    settled(terminal).text()
 }
 
 /// The terminal's screen once it has stopped drawing (at most about a second).

@@ -41,6 +41,12 @@ pub const MAX_TARGET: usize = 64 * 1024;
 /// and the chat finds it in the call's result and shows it as refused, with this reason.
 pub const TOO_LONG: &str = "This call is too long for the person to read in Needs you, so Loomfox said no. Split it into smaller steps.";
 
+/// Whether a call's whole result is Loomfox's own no ([`TOO_LONG`]): exactly those words and
+/// nothing else, so a command that prints them (and ran) is never taken for one.
+pub fn is_refusal(output: &str) -> bool {
+    output.trim() == TOO_LONG
+}
+
 /// How long a command request waits for you before its hook denies it: 9 minutes, under
 /// the 10 the hook is given ([`WAIT_SECS`] < the hook's timeout).
 pub const WAIT_SECS: u64 = 9 * 60;

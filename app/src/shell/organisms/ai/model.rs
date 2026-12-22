@@ -371,11 +371,13 @@ pub(in crate::shell) fn read_words(targets: &[String], running: bool) -> (String
 /// A call's row words: what it does or did first, then the command or what it is about (`shown`;
 /// empty while the agent hasn't said, so "Running a command"), then how it ended, dim. Never
 /// a negative first: "Ran cargo test · stopped", "Asked to run rm -rf dist · denied by you".
-/// Why Loomfox refused a call itself, in its own words, from the call's result: one too long to
-/// show you whole is never asked about. None for anything else.
-pub(in crate::shell) fn refused(state: State, output: Option<&str>) -> Option<&'static str> {
-    let reason = loomfox_core::approval::command::TOO_LONG;
-    (state == State::Failed && output.is_some_and(|output| output.contains(reason))).then_some(reason)
+/// Why Loomfox refused a call itself, in its own words: one too long to show you whole is never
+/// asked about. Only a call that failed, was never asked about or allowed, and whose whole result
+/// is Loomfox's own words ([`loomfox_core::approval::command::is_refusal`]); never from text in
+/// a result that also holds anything else. None for anything else.
+pub(in crate::shell) fn refused(state: State, ask: Option<Ask>, output: Option<&str>) -> Option<&'static str> {
+    let ours = output.is_some_and(loomfox_core::approval::command::is_refusal);
+    (state == State::Failed && ask.is_none() && ours).then_some(loomfox_core::approval::command::TOO_LONG)
 }
 
 pub(in crate::shell) fn call_words(tool: &str, shown: &str, state: State, ask: Option<Ask>, took: Option<String>) -> (String, Option<String>, Option<String>) {
@@ -619,9 +621,14 @@ mod tests {
         assert_eq!(words(State::Stopped, Some(Ask::Unanswered), cmd), ("Asked to run".into(), some(cmd), some("not answered")));
         // Refused by Loomfox itself: said so, with why, never "Ran … failed".
         let too_long = loomfox_core::approval::command::TOO_LONG;
-        assert_eq!(refused(State::Failed, Some(&format!("Error: {too_long}"))), Some(too_long));
-        assert_eq!(refused(State::Failed, Some("Exit code 1")), None);
-        assert_eq!(refused(State::Done, Some(too_long)), None, "only a call that didn't run");
+        assert_eq!(refused(State::Failed, None, Some(too_long)), Some(too_long));
+        assert_eq!(refused(State::Failed, None, Some(&format!("{too_long}\n"))), Some(too_long));
+        assert_eq!(refused(State::Failed, None, Some("Exit code 1")), None);
+        assert_eq!(refused(State::Done, None, Some(too_long)), None, "only a call that didn't run");
+        // A command that printed the words itself, and ran: never "refused".
+        assert_eq!(refused(State::Failed, None, Some(&format!("Exit code 1\n{too_long}"))), None);
+        assert_eq!(refused(State::Failed, None, Some(&format!("Error: {too_long}"))), None);
+        assert_eq!(refused(State::Failed, Some(Ask::Approved), Some(too_long)), None, "you allowed it");
         // No command known yet: never a bare "…".
         assert_eq!(words(State::Running, None, ""), ("Running a command".into(), None, None));
         assert_eq!(words(State::Running, None, "  "), ("Running a command".into(), None, None));
