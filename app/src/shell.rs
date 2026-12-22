@@ -207,6 +207,8 @@ pub struct Shell {
     tasks: organisms::tasks::TaskUi,
     /// The right panel's Source control and Checks, and Review changes (code-right).
     right: organisms::review_changes::RightUi,
+    /// The right panel's MCP servers and Settings › Connectors › Your agents.
+    mcp: organisms::mcp_panel::McpUi,
     projects: organisms::projects::ProjectsUi,
     workers: organisms::workers::WorkersUi,
     activity: organisms::activity::ActivityUi,
@@ -413,6 +415,7 @@ impl Shell {
             tk: pages::tasks_page::TasksUi::new(cx),
             tasks: organisms::tasks::TaskUi::new(cx),
             right: organisms::review_changes::RightUi::new(cx),
+            mcp: organisms::mcp_panel::McpUi::new(cx),
             projects: organisms::projects::ProjectsUi::new(cx),
             workers: organisms::workers::WorkersUi::default(),
             activity: organisms::activity::ActivityUi::new(cx),
@@ -521,6 +524,8 @@ impl Shell {
             }
         });
         shell._subscriptions.push(mcp);
+        let mcp_inputs = shell.mcp_subscriptions(cx);
+        shell._subscriptions.extend(mcp_inputs);
         let site = cx.subscribe(&shell.ws.site, |this, _, event: &InputEvent, cx| {
             if let InputEvent::Submit(_) = event {
                 this.ws_add_site(cx);
@@ -877,6 +882,9 @@ impl Shell {
 
     fn select_worktree(&mut self, path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         self.selected = path;
+        if self.right_tab == organisms::right_panel::MCP_TAB {
+            self.mcp_opened(cx);
+        }
         self.ensure_tabs(cx);
         self.note_recent();
         self.focus_active(window, cx);
@@ -1988,6 +1996,13 @@ impl Shell {
         use crate::shell::pages::settings_page::SettingsSection;
         let section = match name {
             "notifications" => SettingsSection::Notifications,
+            "connectors" => SettingsSection::Connectors,
+            // Connectors' Your agents tab: every MCP server Claude Code and Codex have.
+            "connectors:agents" => {
+                self.mcp.agents_tab = true;
+                self.mcp_load(None, false, cx);
+                SettingsSection::Connectors
+            },
             // `project:<n>`: Settings › the company's nth project.
             _ if name.starts_with("project:") => SettingsSection::Project(name["project:".len()..].parse().unwrap_or(0)),
             _ => SettingsSection::Access,

@@ -1,11 +1,12 @@
-//! Code mode's right panel: a row of icon tabs (Files, Agents, Source control, Checks), the
-//! chosen one underlined, and what each shows for the selected worktree.
+//! Code mode's right panel: a row of icon tabs (Files, Agents, Source control, Checks, MCP
+//! servers), the chosen one underlined, and what each shows for the selected worktree.
 //!
 //! - Files: the company folder's tree ([`FilesPanel`](super::files_panel::FilesPanel)).
 //! - Agents: every live agent session in the company, those that need you first.
 //! - Source control: the branch and how far ahead it is, a commit message, Commit (or ask the
 //!   bot to), the uncommitted files (each opens a diff tab), and the way into the base branch.
 //! - Checks: the project's `[checks]`, how each last went.
+//! - MCP servers: what the selected session's agent can use ([`super::mcp_panel`]).
 
 use std::path::{Path, PathBuf};
 
@@ -16,7 +17,7 @@ use crate::shell::Shell;
 use crate::shell::atoms::glyphs::Glyph;
 use crate::shell::organisms::review_changes::{CheckState, check_glyph, check_line};
 use crate::tokens::brand;
-use crate::tokens::icons::{FILE, GIT_BRANCH, LAYOUT_GRID, LIST_CHECKS, SEARCH, icon};
+use crate::tokens::icons::{FILE, GIT_BRANCH, LAYOUT_GRID, LIST_CHECKS, PLUG, SEARCH, icon};
 use crate::tokens::theme::Theme;
 use crate::ui::button::{Button, ButtonSize, ButtonVariant};
 use crate::ui::scroll_area::ScrollArea;
@@ -24,7 +25,11 @@ use crate::ui::switch::Switch;
 use crate::ui::tooltip::Tooltip;
 
 /// The tabs: icon and name.
-const TABS: [(&[u8], &str); 4] = [(FILE, "panel.files"), (LAYOUT_GRID, "panel.agents"), (GIT_BRANCH, "panel.source_control"), (LIST_CHECKS, "panel.checks")];
+const TABS: [(&[u8], &str); 5] =
+    [(FILE, "panel.files"), (LAYOUT_GRID, "panel.agents"), (GIT_BRANCH, "panel.source_control"), (LIST_CHECKS, "panel.checks"), (PLUG, "mcp.tab")];
+
+/// The MCP servers tab's place in [`TABS`].
+pub(in crate::shell) const MCP_TAB: usize = 4;
 
 /// The section headings' warm white, and the cards' border.
 fn heading() -> Hsla {
@@ -92,7 +97,8 @@ impl Shell {
         }
         let tabs = TABS.iter().enumerate().map(|(ix, (glyph, label))| {
             let selected = ix == self.right_tab;
-            Tooltip::new(("right-tab-tip", ix), t!(*label)).trigger(
+            Tooltip::new(("right-tab-tip", ix), t!(*label)).trigger(crate::shell::pages::onboarding::probed(
+                format!("right-tab-{ix}"),
                 div()
                     .id(("right-tab", ix))
                     .h_full()
@@ -105,14 +111,18 @@ impl Shell {
                     .child(icon(glyph).size(px(16.0)).text_color(if selected { theme.foreground } else { theme.muted_foreground }))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.right_tab = ix;
+                        if ix == MCP_TAB {
+                            this.mcp_opened(cx);
+                        }
                         cx.notify();
                     })),
-            )
+            ))
         }).collect::<Vec<_>>();
         let content = match self.right_tab {
             1 => self.agents_tab(theme, cx),
             2 => self.source_control_tab(theme, cx),
             3 => self.checks_tab(theme, cx),
+            MCP_TAB => self.mcp_tab(theme, cx),
             _ => self.files_tab(theme, cx),
         };
         div()

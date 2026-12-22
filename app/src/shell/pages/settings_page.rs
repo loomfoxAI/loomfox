@@ -276,12 +276,8 @@ impl Shell {
                 self.company_settings_page(theme, cx),
                 theme,
             ),
-            SettingsSection::Connectors => self.page_frame(
-                "Connectors",
-                Some("MCP servers your bots can be given, for this company. Give them to a bot on its Connectors tab.".into()),
-                self.connectors_page(theme, cx),
-                theme,
-            ),
+            // Bots | Your agents, with its own heading (pages::mcp_agents).
+            SettingsSection::Connectors => self.connectors_section(theme, cx),
             SettingsSection::Storage => self.page_frame(
                 "Storage",
                 Some("What Loomfox keeps on disk for your companies and projects, and what it clears on its own.".into()),
@@ -345,7 +341,12 @@ impl Shell {
                             .child(
                                 div()
                                     .w_full()
-                                    .max_w(px(if section == SettingsSection::Globes { 960.0 } else { 720.0 }))
+                                    .max_w(px(match section {
+                                        SettingsSection::Globes => 960.0,
+                                        // Your agents is a table of five columns.
+                                        SettingsSection::Connectors if self.mcp.agents_tab => 1040.0,
+                                        _ => 720.0,
+                                    }))
                                     .px_8()
                                     .py_6()
                                     .child(page),
