@@ -759,11 +759,11 @@ pub fn trusted(dir: &Path) -> bool {
 }
 
 /// Marks `dir`'s repository trusted, in the app's own state (never the company folder), by its
-/// canonical folder and the inode of its `.git` folder: a repository put in its place later
-/// isn't trusted. Returns the repository's top folder.
+/// [`Key`]: a repository put in its place later isn't trusted. Returns the repository's top
+/// folder.
 pub fn trust(dir: &Path) -> Result<PathBuf, String> {
     let (_, common) = locate(dir).ok_or_else(|| format!("{} isn't a git repository.", dir.display()))?;
-    let key = trust_key(&common).ok_or("Couldn't read the repository's .git folder.")?;
+    let key = trust_key(&common).ok_or_else(|| untrustable(&common))?;
     let top = common.parent().map(Path::to_path_buf).unwrap_or_default();
     let mut keys = read_trusted();
     if !keys.contains(&key) {
@@ -773,11 +773,14 @@ pub fn trust(dir: &Path) -> Result<PathBuf, String> {
     Ok(top)
 }
 
-/// Which repository `dir` is, as trust records it: its canonical top folder and the inode of
-/// its `.git` folder, so a different repository put in the same place reads as another one.
+/// Which repository `dir` is, as trust records it ([`Key`]), so a different repository put in
+/// the same place reads as another one.
 pub fn repo_identity(dir: &Path) -> Option<String> {
     let (_, common) = locate(dir)?;
-    trust_key(&common).map(|(top, inode)| format!("{top}#{inode}"))
+    trust_key(&common).map(|key| match &key.born {
+        Some(born) => format!("{}#{}#{born}", key.path, key.inode),
+        None => format!("{}#{}", key.path, key.inode),
+    })
 }
 
 /// Takes back [`trust`]: `dir`'s repository runs with its hooks and filters off again.
@@ -786,19 +789,18 @@ pub fn untrust(dir: &Path) -> Result<(), String> {
     let Some(key) = trust_key(&common) else { return Ok(()) };
     let keys = read_trusted();
     if keys.contains(&key) {
-        let kept: Vec<(String, i64)> = keys.into_iter().filter(|kept| *kept != key).collect();
+        let kept: Vec<Key> = keys.into_iter().filter(|kept| *kept != key).collect();
         write_trusted(&kept)?;
     }
     Ok(())
 }
 
 /// Drops trusted repositories whose folder is gone (a project removed or moved to the Trash).
-/// Returns how many. The inode check already keeps a new repository in the same place from
-/// being trusted; this keeps the file from growing stale.
+/// Returns how many. It only keeps the file from growing stale: what keeps a new repository in
+/// the same place from being trusted is the [`Key`], whatever this finds.
 pub fn prune_trusted() -> usize {
     let keys = read_trusted();
-    let kept: Vec<(String, i64)> =
-        keys.iter().filter(|(path, _)| Path::new(path).join(".git").exists()).cloned().collect();
+    let kept: Vec<Key> = keys.iter().filter(|key| Path::new(&key.path).join(".git").exists()).cloned().collect();
     let dropped = keys.len() - kept.len();
     if dropped > 0 && write_trusted(&kept).is_err() {
         return 0;
@@ -806,11 +808,15 @@ pub fn prune_trusted() -> usize {
     dropped
 }
 
-fn write_trusted(keys: &[(String, i64)]) -> Result<(), String> {
+fn write_trusted(keys: &[Key]) -> Result<(), String> {
     let file = trust_file().ok_or("No folder for Loomfox's settings: set HOME.")?;
     let mut text = String::new();
-    for (path, inode) in keys {
-        text.push_str(&format!("[[repo]]\npath = {}\ninode = {inode}\n\n", toml::Value::String(path.clone())));
+    for key in keys {
+        text.push_str(&format!("[[repo]]\npath = {}\ninode = {}\n", toml::Value::String(key.path.clone()), key.inode));
+        if let Some(born) = &key.born {
+            text.push_str(&format!("born = {}\n", toml::Value::String(born.clone())));
+        }
+        text.push('\n');
     }
     if let Some(parent) = file.parent() {
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
@@ -818,19 +824,96 @@ fn write_trusted(keys: &[(String, i64)]) -> Result<(), String> {
     crate::write_atomic(&file, text.as_bytes()).map_err(|error| error.to_string())
 }
 
-fn trust_key(common: &Path) -> Option<(String, i64)> {
-    let id = crate::platform::file_id(common)?;
-    let top = common.parent()?;
-    Some((top.to_string_lossy().into_owned(), id))
+/// Which repository a `.git` folder is, for trust and Land on main: its canonical top folder and
+/// the folder's number on disk. Where the file system gives a freed number to the next folder
+/// made (Linux: ext4 did so 32 times in 50 when a repository was deleted and made again in the
+/// same place), also when the `.git` folder was made, so the new repository is another one.
+/// macOS (APFS) and Windows (NTFS) never reuse it, so their keys stay as they were and nobody
+/// there is asked again. A trusted Linux repository recorded without a time isn't carried over:
+/// it is asked about once more.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Key {
+    path: String,
+    inode: i64,
+    born: Option<String>,
 }
 
-fn read_trusted() -> Vec<(String, i64)> {
+fn trust_key(common: &Path) -> Option<Key> {
+    let inode = crate::platform::file_id(common)?;
+    let top = common.parent()?;
+    let born = if REUSES_FOLDER_NUMBERS { Some(born(common)?) } else { None };
+    Some(Key { path: top.to_string_lossy().into_owned(), inode, born })
+}
+
+/// Whether this system's file systems give a deleted folder's number to a new one.
+const REUSES_FOLDER_NUMBERS: bool = !cfg!(any(target_os = "macos", windows));
+
+/// What tells `folder` from one made later with its number: when it was made, to the
+/// nanosecond, else (a file system that doesn't say) its inode's generation, which ext2/3/4,
+/// XFS and btrfs change whenever they give a number out again ("gen:N"). None when neither is
+/// known (NFS, some file systems): such a repository is never trusted, as the number alone
+/// can't tell it from one put in its place.
+fn born(folder: &Path) -> Option<String> {
+    let made = std::fs::symlink_metadata(folder).ok().and_then(|meta| meta.created().ok());
+    match made.and_then(|made| made.duration_since(std::time::UNIX_EPOCH).ok()) {
+        Some(since) => Some(format!("{}.{:09}", since.as_secs(), since.subsec_nanos())),
+        None => generation(folder).map(|generation| format!("gen:{generation}")),
+    }
+}
+
+/// `folder`'s inode generation (`FS_IOC_GETVERSION`), on Linux.
+#[cfg(target_os = "linux")]
+fn generation(folder: &Path) -> Option<u64> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    let dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(folder)
+        .ok()?;
+    let mut generation: libc::c_long = 0;
+    // SAFETY: `dir` stays open for the whole call, so its fd is valid; FS_IOC_GETVERSION writes
+    // at most one `long` through the pointer, and `&mut generation` is a valid, aligned,
+    // writable out-pointer to a `c_long` that outlives the call.
+    let done = unsafe { libc::ioctl(dir.as_raw_fd(), libc::FS_IOC_GETVERSION as _, &mut generation) };
+    (done == 0).then(|| told_generation(generation as u64)).flatten()
+}
+
+/// A generation the file system gave, or none for 0: a file system that answers the ioctl but
+/// keeps no generations says 0 for every folder, so a repository made again in the same place
+/// would match its "gen:0". That is refused, as when there is no generation at all.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn told_generation(generation: u64) -> Option<u64> {
+    (generation != 0).then_some(generation)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn generation(_folder: &Path) -> Option<u64> {
+    None
+}
+
+/// Why a repository's [`Key`] couldn't be read, in words.
+pub(crate) fn untrustable(common: &Path) -> String {
+    if crate::platform::file_id(common).is_some() && REUSES_FOLDER_NUMBERS {
+        "Loomfox can't tell this repository from one put in its place, so its hooks stay off.".into()
+    } else {
+        "Couldn't read the repository's .git folder.".into()
+    }
+}
+
+fn read_trusted() -> Vec<Key> {
     let Some(text) = trust_file().and_then(|file| std::fs::read_to_string(file).ok()) else { return Vec::new() };
     let table: toml::Table = text.parse().unwrap_or_default();
     let repos = table.get("repo").and_then(|repos| repos.as_array()).cloned().unwrap_or_default();
     repos
         .iter()
-        .filter_map(|repo| Some((repo.get("path")?.as_str()?.to_string(), repo.get("inode")?.as_integer()?)))
+        .filter_map(|repo| {
+            Some(Key {
+                path: repo.get("path")?.as_str()?.to_string(),
+                inode: repo.get("inode")?.as_integer()?,
+                born: repo.get("born").and_then(|born| born.as_str()).map(str::to_string),
+            })
+        })
         .collect()
 }
 
@@ -2762,6 +2845,71 @@ prunable gitdir file points to non-existent location
         std::fs::create_dir(&linked).unwrap();
         crate::platform::symlink(&repo.join(".git"), &linked.join(".git")).unwrap();
         assert!(locate(&linked).is_none() && !trusted(&linked));
+    }
+
+    /// Linux file systems change an inode's generation when they give its number out again: the
+    /// fallback for a file system that doesn't say when a folder was made.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_generation_of_zero_counts_as_none() {
+        assert_eq!(told_generation(0), None, "a file system that keeps none says 0 for all");
+        assert_eq!(told_generation(7), Some(7));
+    }
+
+    #[test]
+    fn a_folder_number_given_out_again_has_another_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("f");
+        let mut reused = 0;
+        for _ in 0..50 {
+            std::fs::create_dir(&folder).unwrap();
+            let first = (crate::platform::file_id(&folder), generation(&folder));
+            std::fs::remove_dir(&folder).unwrap();
+            std::fs::create_dir(&folder).unwrap();
+            let second = (crate::platform::file_id(&folder), generation(&folder));
+            std::fs::remove_dir(&folder).unwrap();
+            let Some(generation) = first.1 else { return }; // tmpfs and others don't keep one
+            if first.0 == second.0 {
+                reused += 1;
+                assert_ne!(Some(generation), second.1, "the same number and generation");
+            }
+        }
+        eprintln!("numbers given out again: {reused} of 50");
+    }
+
+    /// A repository trusted before Loomfox kept when its `.git` folder was made: still trusted
+    /// where folder numbers aren't reused (macOS, Windows), asked about again where they are.
+    #[test]
+    fn a_repository_trusted_by_its_number_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("site");
+        std::fs::create_dir(&repo).unwrap();
+        tests::run(&repo, &["init", "-q", "-b", "main"]);
+        trust(&repo).unwrap();
+        let text = std::fs::read_to_string(trust_file().unwrap()).unwrap();
+        assert_eq!(text.contains("born = "), REUSES_FOLDER_NUMBERS, "{text}");
+        let old: String = text.lines().filter(|line| !line.starts_with("born = ")).map(|line| format!("{line}\n")).collect();
+        std::fs::write(trust_file().unwrap(), old).unwrap();
+        assert_eq!(trusted(&repo), !REUSES_FOLDER_NUMBERS);
+        assert_eq!(REUSES_FOLDER_NUMBERS, cfg!(target_os = "linux"), "measured: ext4 reuses them, APFS and NTFS don't");
+    }
+
+    /// A repository deleted and made again in the same place is another repository: trusting
+    /// the first never trusts the second, however the file system hands out folder numbers.
+    #[test]
+    fn a_repository_made_again_where_a_trusted_one_was_deleted_isnt_trusted() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("site");
+        for round in 0..20 {
+            std::fs::create_dir(&repo).unwrap();
+            tests::run(&repo, &["init", "-q", "-b", "main"]);
+            trust(&repo).unwrap();
+            std::fs::remove_dir_all(&repo).unwrap();
+            std::fs::create_dir(&repo).unwrap();
+            tests::run(&repo, &["init", "-q", "-b", "main"]);
+            assert!(!trusted(&repo), "round {round}: the new repository reads as trusted");
+            std::fs::remove_dir_all(&repo).unwrap();
+        }
     }
 
     #[test]
