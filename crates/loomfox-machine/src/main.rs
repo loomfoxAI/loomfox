@@ -7,9 +7,9 @@
 //! 2. Makes the folders on the persistent disk: its own (root's alone, for the sign-in), and the
 //!    home folder, Loomfox folder, state folder and session host folder, given to the agent
 //!    user (`LOOMFOX_MACHINE_UID`/`LOOMFOX_MACHINE_GID`) when it runs as root.
-//! 3. Starts `loomfox session-host` as that user, with only the variables it needs (never the
+//! 3. Signs in ([`loomfox_machine::Machine::sign_in`]); the used code file is gone after.
+//! 4. Starts `loomfox session-host` as that user, with only the variables it needs (never the
 //!    code), and starts it again whenever it ends.
-//! 4. Signs in ([`loomfox_machine::Machine::sign_in`]).
 //! 5. Every heartbeat period: while a session is at work (`loomfox --json agent list` shows one
 //!    working), sends a heartbeat; after a 401 drops the sign-in and signs in again.
 //! 6. On SIGTERM, SIGINT or SIGHUP, stops the session host (its sessions end tidily) and exits.
@@ -29,13 +29,13 @@ fn main() -> std::process::ExitCode {
 mod unix {
     use std::os::unix::process::CommandExt;
     use std::path::PathBuf;
-    use std::process::{Child, Command, ExitCode, Stdio};
+    use std::process::{Child, Command, ExitCode};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::{Duration, Instant};
 
     use loomfox_core::platform::{catch_stop, stop_requested};
-    use loomfox_machine::{Beat, Config, Machine, any_working, disk_used_gb, private_dir, sleep_unless};
+    use loomfox_machine::{Beat, Config, Machine, any_working, disk_used_gb, own_dir, run_bounded, sleep_unless};
 
     /// How long the session host stays up with nothing running: as good as forever. Cloud puts
     /// the computer to sleep, not the host.
@@ -69,14 +69,18 @@ mod unix {
             log(&format!("could not prepare {}: {error}", config.data.display()));
             return ExitCode::FAILURE;
         }
+        // Signed in, and the used code deleted, before anything runs as the agent user.
+        let machine = Machine::new(config.clone(), log);
+        let mut token = machine.sign_in(&stop);
+        if token.is_none() {
+            return ExitCode::SUCCESS;
+        }
         let host_pid = Arc::new(AtomicU32::new(0));
         let supervisor = {
             let config = config.clone();
             let host_pid = host_pid.clone();
             std::thread::spawn(move || supervise(&config, user, &host_pid))
         };
-        let machine = Machine::new(config, log);
-        let mut token = machine.sign_in(&stop);
         let mut not_usable = false;
         while !stop() {
             if !sleep_unless(machine.config.heartbeat_every, &stop) {
@@ -109,31 +113,11 @@ mod unix {
     /// Whether a session is at work ([`any_working`]), from `loomfox --json agent list` run as
     /// the agent user: the host only answers its own user, and the command never starts one.
     fn busy(config: &Config, user: Option<(u32, u32)>) -> bool {
-        let Ok(mut child) = loomfox(config, user).args(["--json", "agent", "list"]).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()
-        else {
-            return false;
-        };
-        // Read while it runs, so a long answer can't fill the pipe and stall it.
-        let mut stdout = child.stdout.take().expect("piped");
-        let reader = std::thread::spawn(move || {
-            let mut out = String::new();
-            let _ = std::io::Read::read_to_string(&mut stdout, &mut out);
-            out
-        });
-        let until = Instant::now() + LIST_LIMIT;
-        let finished = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status.success(),
-                Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(50)),
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break false;
-                },
-            }
-        };
-        let out = reader.join().unwrap_or_default();
-        finished && serde_json::from_str(&out).is_ok_and(|sessions| any_working(&sessions))
+        let mut list = loomfox(config, user);
+        list.args(["--json", "agent", "list"]);
+        run_bounded(list, LIST_LIMIT, &stop)
+            .and_then(|out| serde_json::from_str(&out).ok())
+            .is_some_and(|sessions| any_working(&sessions))
     }
 
     /// The user the session host and the agents run as, when this runs as root.
@@ -146,16 +130,17 @@ mod unix {
         Some((id("LOOMFOX_MACHINE_UID")?, id("LOOMFOX_MACHINE_GID")?))
     }
 
+    /// The folders on the disk. As root, only folders whose parent is root's alone are made or
+    /// changed here ([`own_dir`], never through a link): the agent user owns what is inside its
+    /// home, so the Loomfox folder in it is made by the agent user itself ([`loomfox`]).
     fn prepare(config: &Config, user: Option<(u32, u32)>) -> std::io::Result<()> {
-        private_dir(&config.machine_dir())?;
-        for dir in [config.home(), config.root(), config.state_dir(), config.host_dir()] {
-            std::fs::create_dir_all(&dir)?;
-            if let Some((uid, gid)) = user {
-                std::os::unix::fs::chown(&dir, Some(uid), Some(gid))?;
-            }
-        }
-        private_dir(&config.home())?;
-        private_dir(&config.host_dir())
+        std::fs::create_dir_all(&config.data)?;
+        let loomfox = own_dir(&config.data, "loomfox", None, 0o755)?;
+        own_dir(&loomfox, "machine", None, 0o700)?;
+        own_dir(&config.data, "home", user, 0o700)?;
+        own_dir(&loomfox, "state", user, 0o700)?;
+        own_dir(&loomfox, "host", user, 0o700)?;
+        Ok(())
     }
 
     /// The `loomfox` program: `LOOMFOX_BIN`, else next to this one, else on PATH.
@@ -193,6 +178,18 @@ mod unix {
         }
         if let Some((uid, gid)) = user {
             command.uid(uid).gid(gid);
+        }
+        // The Loomfox folder inside the agent's home, made as the agent user: std runs this
+        // after it has changed to that user (and to the home folder), just before exec.
+        let root = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(config.root().as_os_str())).ok();
+        // SAFETY: only mkdir, which is async-signal-safe, on a string made before the fork.
+        unsafe {
+            command.pre_exec(move || {
+                if let Some(root) = &root {
+                    libc::mkdir(root.as_ptr(), 0o755);
+                }
+                Ok(())
+            });
         }
         command
     }

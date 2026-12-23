@@ -16,15 +16,15 @@ docker build -f machine/Dockerfile -t loomfox-machine .
 
 1. `tini` starts `loomfox-machine` as root.
 2. The agent makes its folders on the persistent disk, `/data`. Everything outside `/data` is
-   gone after a stop.
+   gone after a stop. As root it makes and changes only folders whose parent is root's alone,
+   through a descriptor and never through a link; anything inside the agent user's home is made
+   by the agent user.
    - `/data/loomfox/machine`: root's alone (0700). The machine's sign-in is kept here, in `token` (0600).
    - `/data/home`: the agent user's home folder (`loomfox`, uid 1000). The agents' own settings and
      sign-ins (`~/.claude`, `~/.codex`) live here.
    - `/data/home/loomfox`: the Loomfox folder (`LOOMFOX_ROOT`).
    - `/data/loomfox/state` and `/data/loomfox/host`: `LOOMFOX_STATE_DIR` and `LOOMFOX_HOST_DIR`.
-3. It starts `loomfox session-host` as the agent user. The host gets only the variables it needs,
-   never the enrollment code or the sign-in. If the host ends, the agent starts it again.
-4. It signs in to Cloud (`LOOMFOX_API_URL`). How it gets the sign-in, in order:
+3. It signs in to Cloud (`LOOMFOX_API_URL`). How it gets the sign-in, in order:
    1. If the provider wrote a one-time enrollment code to `/etc/loomfox/enroll_code`
       (`LOOMFOX_ENROLL_CODE_FILE`), the agent trades it at `POST /v1/cloud/computer/enroll`. The code
       may land a little after boot, so the agent watches for it: every 2 s for the first 5 minutes,
@@ -38,9 +38,12 @@ docker build -f machine/Dockerfile -t loomfox-machine .
 
    A code works once: Cloud spends it on any try, so a refused code is never sent again and the
    agent waits for a new one. A used code file is deleted.
+4. Only once signed in, with the code file gone, it starts `loomfox session-host` as the agent
+   user. The host gets only the variables it needs, never the enrollment code or the sign-in. If
+   the host ends, the agent starts it again.
 5. While a session is at work, the agent sends `POST /v1/cloud/computer/heartbeat` every 30 s
    (`LOOMFOX_HEARTBEAT_SECS`) with the disk in use. "At work" comes from `loomfox --json agent list`,
-   run as the agent user: a session whose agent reports Working, or an agent with no status hooks
+   run as the agent user in a process group of its own (at most 64 KiB read, killed after 10 s): a session whose agent reports Working, or an agent with no status hooks
    that is still running. A session waiting on a person, ready, idle or ended doesn't count, and
    neither does a plain shell tab. Otherwise the agent sends nothing, so the computer can go to
    sleep. If a heartbeat gets a 401, the sign-in was revoked: the agent drops it and waits for a

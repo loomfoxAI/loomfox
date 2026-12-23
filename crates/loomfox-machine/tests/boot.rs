@@ -92,8 +92,10 @@ printf '[{"session":1,"agent":"claude","status":"%s"}]' "$(cat "$HOME/status" 2>
 
     let home = data.join("home");
     wait_for("the session host to start", Duration::from_secs(10), || home.join("host-env.txt").exists());
-    wait_for("the sign-in", Duration::from_secs(10), || data.join("loomfox/machine/token").exists());
-    assert!(!dir.path().join("etc/enroll_code").exists(), "the used code is deleted");
+    // Nothing runs as the agent user before the machine is signed in and the code is gone.
+    assert!(data.join("loomfox/machine/token").exists(), "signed in before the host started");
+    assert!(!dir.path().join("etc/enroll_code").exists(), "the used code is deleted before the host started");
+    assert!(home.join("loomfox").is_dir(), "the Loomfox folder is made for the host");
     let beats = || paths.lock().unwrap().iter().filter(|p| *p == "/v1/cloud/computer/heartbeat").count();
     // Idle: the agent asks, and sends nothing.
     wait_for("a look at the sessions", Duration::from_secs(10), || home.join("list-env.txt").exists());
