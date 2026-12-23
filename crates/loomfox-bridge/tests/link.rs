@@ -316,6 +316,27 @@ fn a_replayed_first_message_changes_nothing() {
 }
 
 #[test]
+fn an_idle_phone_after_alerts_never_holds_up_sign_out_or_remove_all() {
+    for reset in [false, true] {
+        let fixture = fixture();
+        let phone = Phone::new();
+        let (mut link, _) = pair(&fixture, &phone);
+        let reply = link.ask(json!({ "op": "alerts", "token": "ab12" })).unwrap();
+        assert!(reply.get("error").is_none(), "{reply}");
+        assert_eq!(fixture.store.alerts(), vec!["ab12".to_string()]);
+        // The link stays open and asks nothing more.
+        let started = std::time::Instant::now();
+        if reset {
+            fixture.listener.reset().unwrap();
+        } else {
+            assert!(fixture.listener.sign_out(&store::hex(&phone.public)).unwrap());
+        }
+        assert!(started.elapsed() < Duration::from_secs(3), "took {:?}", started.elapsed());
+        assert!(fixture.store.alerts().is_empty());
+    }
+}
+
+#[test]
 fn signing_out_ends_the_link_now_and_for_good() {
     let fixture = fixture();
     let phone = Phone::new();

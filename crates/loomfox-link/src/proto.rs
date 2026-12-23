@@ -115,6 +115,9 @@ pub enum Request {
     /// Starts To do task `task` on bot `bot`, while it still says `title` and `body` (what the
     /// phone showed), as Start on the Mac's task page does. Since 3.
     StartWork { company: String, task: String, bot: String, title: String, body: String },
+    /// This phone's Apple push token (hex), or null when alerts are off. The computer keeps it
+    /// for Loomfox Cloud, which sends only "Mira needs you". Since 3.
+    Alerts { token: Option<String> },
 }
 
 /// The answer to a [`Call`]: `ok` with the result, or `error` with why, in words.

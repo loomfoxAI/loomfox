@@ -196,6 +196,20 @@ impl NeedsPage {
         (DONE, format!("{place} · {count}"))
     }
 
+    /// Opens bot `who`'s newest open need, from an alert ("Mira needs you"): false while
+    /// there is none yet.
+    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+    pub fn open_from(&mut self, who: &str, cx: &mut Context<Self>) -> bool {
+        let hub = self.hub.read(cx);
+        let found = hub.needs().into_iter().find(|(computer, need)| hub.decided(computer, need).is_none() && asker(need).0 == who);
+        let Some((computer, need)) = found else { return false };
+        if let Some(stack) = self.stack.upgrade() {
+            stack.update(cx, |stack, cx| stack.pop_to_root(cx));
+        }
+        self.open(computer, need, cx);
+        true
+    }
+
     fn open(&mut self, computer: String, need: NeedView, cx: &mut Context<Self>) {
         let Some(stack) = self.stack.upgrade() else { return };
         let hub = self.hub.clone();

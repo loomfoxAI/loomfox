@@ -77,6 +77,9 @@ pub struct Home {
     settings: bool,
     confirm_sign_out: bool,
     alerts_on: bool,
+    needs_page: Entity<NeedsPage>,
+    /// The push token each computer was last given (None: alerts off).
+    told: std::collections::HashMap<String, Option<String>>,
     error: Option<String>,
     _observe: Vec<Subscription>,
 }
@@ -87,9 +90,11 @@ impl Home {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let hub = cx.new(Hub::new);
         let home = cx.entity().downgrade();
+        let mut needs_page = None;
         let needs = cx.new(|cx| {
             let stack = cx.entity().downgrade();
             let page = cx.new(|cx| NeedsPage::new(hub.clone(), stack, cx));
+            needs_page = Some(page.clone());
             let status_hub = hub.clone();
             NavStack::new(
                 NavPage::new("Needs you", page)
@@ -117,7 +122,70 @@ impl Home {
         let tasks = Self::company_stack("Tasks", hub.clone(), cx, |hub, stack, cx| cx.new(|cx| crate::tasks::TasksPage::new(hub, stack, cx)).into());
         // The tab bar hides while a page is pushed on the tab shown.
         let observe = vec![cx.observe(&hub, |_, _, cx| cx.notify()), cx.observe(&needs, |_, _, cx| cx.notify()), cx.observe(&chats, |_, _, cx| cx.notify()), cx.observe(&tasks, |_, _, cx| cx.notify())];
-        Self { hub, needs, chats, tasks, tab: Tabbed::Needs, switching: false, settings: false, confirm_sign_out: false, alerts_on: keep::alerts_on(), error: None, _observe: observe }
+        #[cfg(target_os = "ios")]
+        Self::listen_for_alerts(cx);
+        let needs_page = needs_page.expect("made above");
+        Self { hub, needs, needs_page, chats, tasks, tab: Tabbed::Needs, switching: false, settings: false, confirm_sign_out: false, alerts_on: keep::alerts_on(), error: None, told: Default::default(), _observe: observe }
+    }
+
+    /// Each second: opens what an alert you tapped is about, and gives each computer this
+    /// phone's push token (or none, with alerts off) once it changes.
+    #[cfg(target_os = "ios")]
+    fn listen_for_alerts(cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            // "Mira needs you" tapped before her need is fetched waits for it, up to 30 seconds.
+            let mut waiting: Option<(String, u32)> = None;
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
+                if let Some(line) = crate::push::take_tapped() {
+                    waiting = crate::push::who(&line).map(|who| (who.to_string(), 0));
+                }
+                let alive = this.update(cx, |home, cx| {
+                    if let Some((who, tries)) = waiting.take()
+                        && !home.open_alert(&who, tries == 0, cx)
+                        && tries < 30
+                    {
+                        waiting = Some((who, tries + 1));
+                    }
+                    home.tell_computers(cx);
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Shows Needs you with `who`'s newest open need, true once it is shown.
+    #[cfg(target_os = "ios")]
+    fn open_alert(&mut self, who: &str, first: bool, cx: &mut Context<Self>) -> bool {
+        if first {
+            self.tab = Tabbed::Needs;
+            self.switching = false;
+            self.settings = false;
+            cx.notify();
+        }
+        self.needs_page.update(cx, |page, cx| page.open_from(who, cx))
+    }
+
+    #[cfg(target_os = "ios")]
+    fn tell_computers(&mut self, cx: &mut Context<Self>) {
+        let token = match crate::push::state() {
+            crate::push::Registered::Token(token) if self.alerts_on => Some(token),
+            crate::push::Registered::Token(_) => None,
+            _ => return,
+        };
+        let keys: Vec<String> = self.hub.read(cx).computers.iter().filter(|each| each.revision.is_some_and(|revision| revision >= 3)).map(|each| each.paired.key.clone()).collect();
+        for key in keys {
+            if self.told.get(&key) == Some(&token) {
+                continue;
+            }
+            self.told.insert(key.clone(), token.clone());
+            // Once per launch and token: a computer that can't take it now gets it next launch.
+            let call = self.hub.update(cx, |hub, cx| hub.call(&key, loomfox_link::proto::Request::Alerts { token: token.clone() }, cx));
+            cx.background_spawn(async move { call.await.ok() }).detach();
+        }
     }
 
     /// Chats or Tasks: the company switch on the left, Settings on the right.

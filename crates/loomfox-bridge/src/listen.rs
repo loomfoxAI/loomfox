@@ -591,7 +591,13 @@ fn serve(shared: &Shared, stream: TcpStream, peer: SocketAddr, id: u64, proven: 
                         shared.cut(&phone);
                         return Ok(());
                     }
-                    match (shared.answer)(asked) {
+                    // Its own push token, kept beside its record. Answered like any other
+                    // request: the lock goes at the end of this arm, before the reply is sent.
+                    let answered = match asked {
+                        proto::Request::Alerts { token } => shared.phones.set_alert(&phone, token).map(|()| serde_json::Value::Null),
+                        asked => (shared.answer)(asked),
+                    };
+                    match answered {
                         Ok(value) => Reply::ok(call, value),
                         Err(error) => Reply::error(call, error),
                     }
