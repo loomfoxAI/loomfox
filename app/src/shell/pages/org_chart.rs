@@ -18,7 +18,7 @@ use crate::shell::organisms::org_side;
 use crate::shell::{Shell, glyph_mark};
 use crate::tokens::brand;
 use crate::data::{CompanyView, FoxView};
-use crate::tokens::icons::{ELLIPSIS, PLUS, icon};
+use crate::tokens::icons::{ELLIPSIS, MONITOR, PLUS, icon};
 use crate::tokens::theme::Theme;
 use crate::ui::button::{Button, ButtonSize, ButtonVariant};
 use crate::ui::dropdown_menu::{DropdownMenu, MenuItem, Submenu};
@@ -38,9 +38,10 @@ const PAD: f32 = 32.0;
 /// What hangs under a node starts this far below it.
 const BELOW_GAP: f32 = 8.0;
 const NOTE_H: f32 = 18.0;
-/// An org chart card: a 30px face beside three lines: the name, its role, and what it is on.
+/// An org chart card: a 30px face beside four lines: the name, its role, the computer it works
+/// on, and what it is on.
 pub(in crate::shell) const ORG_W: f32 = 172.0;
-pub(in crate::shell) const ORG_H: f32 = 84.0;
+pub(in crate::shell) const ORG_H: f32 = 100.0;
 /// The chart is never drawn smaller than this to fit its card.
 const MIN_SCALE: f32 = 0.5;
 /// The dots behind the chart.
@@ -393,6 +394,8 @@ impl Shell {
         let lead_id = company.lead(None).map(|fox| fox.id.clone());
         let mut nodes: Vec<AnyElement> = Vec::new();
         let mut hanging: Vec<AnyElement> = Vec::new();
+        // The computer each bot works on, under its role. The You card has none.
+        let computer = org_side::computer_line(org_side::bot_computer(), false);
         for (ix, fox) in company.profiles.iter().enumerate() {
             let (x, y) = tree.at[ix];
             let state = worker_state(fox, &company.home);
@@ -465,8 +468,9 @@ impl Shell {
                                 .flex()
                                 .flex_col()
                                 .gap(k(2.0))
-                                // Name, then role, then what the bot is on: three lines, so a
-                                // long role is not cut to a few letters beside the name.
+                                // Name, then role, then its computer, then what the bot is on:
+                                // a line each, so a long role is not cut to a few letters beside
+                                // the name.
                                 .child(
                                     div()
                                         .truncate()
@@ -476,6 +480,18 @@ impl Shell {
                                         .child(fox.name.clone()),
                                 )
                                 .children(role.clone().map(|role| div().truncate().text_size(k(12.5)).line_height(k(16.0)).text_color(theme.muted_foreground).child(role)))
+                                .children(computer.clone().map(|name| {
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(k(5.0))
+                                        .min_w_0()
+                                        .text_size(k(12.0))
+                                        .line_height(k(16.0))
+                                        .text_color(theme.muted_foreground)
+                                        .child(icon(MONITOR).size(k(11.0)).text_color(theme.muted_foreground))
+                                        .child(div().min_w_0().truncate().child(name))
+                                }))
                                 .child(
                                     div()
                                         .flex()
