@@ -583,6 +583,60 @@ fn make_is_refused_when_two_answers_share_the_time() {
     assert!(service.tasks(CO).unwrap().is_empty());
 }
 
+#[test]
+fn what_a_task_waits_for_is_drawn_and_bound() {
+    use loomfox_link::view::ShownTask;
+    let f = fixture();
+    let service = Service::new(&f.root, NoHost);
+    let ts = "2026-12-23T09:50:00Z";
+    dm_with(&f, "mira", &[serde_json::json!({
+        "ts": ts, "by": "mira", "text": "Two jobs.",
+        "acted": { "proposed": [
+            { "title": "Write the copy", "assignee": "mira", "project": "shop" },
+            { "title": "Lay out the page", "assignee": "mira", "project": "shop", "waits_for": [0] },
+        ] },
+    })]);
+    let card = service.dm(CO, "mira", 50).unwrap().into_iter().find_map(|turn| turn.proposal).unwrap();
+    assert_eq!(card.tasks[1].waits_for, vec!["Write the copy".to_string()], "drawn by title");
+    let rows = shown_of(&card);
+    assert_eq!(rows[1].waits_for, vec!["Write the copy".to_string()]);
+    // A card that didn't show the wait, or showed another, makes nothing.
+    let unshown: Vec<ShownTask> = rows.iter().cloned().map(|row| ShownTask { waits_for: Vec::new(), ..row }).collect();
+    assert!(service.make_tasks(CO, "mira", ts, &unshown).unwrap_err().contains("changed"));
+    let mut other = rows.clone();
+    other[1].waits_for = vec!["Something else".into()];
+    assert!(service.make_tasks(CO, "mira", ts, &other).unwrap_err().contains("changed"));
+    assert!(service.tasks(CO).unwrap().is_empty());
+    service.make_tasks(CO, "mira", ts, &rows).unwrap();
+    // Made: the row still draws what it waits for, and Start binds it.
+    let made = service.dm(CO, "mira", 50).unwrap().into_iter().find_map(|turn| turn.proposal).unwrap();
+    assert!(made.made);
+    assert_eq!(made.tasks[1].waits_for, vec!["Write the copy".to_string()]);
+    let row = ShownTask::from(&made.tasks[1]);
+    let id = made.tasks[1].id.clone().unwrap();
+    let why = service.start_task(CO, "mira", &id, &ShownTask { waits_for: Vec::new(), ..row }).unwrap_err();
+    assert!(why.contains("changed"), "{why}");
+}
+
+#[test]
+fn make_is_refused_when_a_waited_for_title_is_shared() {
+    let f = fixture();
+    let service = Service::new(&f.root, NoHost);
+    let ts = "2026-12-23T09:50:00Z";
+    dm_with(&f, "mira", &[serde_json::json!({
+        "ts": ts, "by": "mira", "text": "Three jobs.",
+        "acted": { "proposed": [
+            { "title": "Draft", "assignee": "mira", "project": "shop" },
+            { "title": "Draft", "assignee": "mira", "project": "shop" },
+            { "title": "Send it", "assignee": "mira", "project": "shop", "waits_for": [1] },
+        ] },
+    })]);
+    let card = service.dm(CO, "mira", 50).unwrap().into_iter().find_map(|turn| turn.proposal).unwrap();
+    let why = service.make_tasks(CO, "mira", ts, &shown_of(&card)).unwrap_err();
+    assert!(why.contains("same title"), "{why}");
+    assert!(service.tasks(CO).unwrap().is_empty());
+}
+
 /// Every agent switched off in the fixture's globe: none counts as installed, whatever the PATH
 /// holds, so no test here depends on what this computer has.
 fn no_agents(root: &std::path::Path) {

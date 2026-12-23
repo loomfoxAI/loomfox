@@ -240,7 +240,7 @@ mod tests {
         );
         let make = read_call(br#"{"id":6,"request":{"op":"make_tasks","company":"me/co","bot":"mira","turn":"t","shown":[{"title":"A","brief":"B","assignee":"mira","project_id":"shop"}]}}"#).1.unwrap();
         let Request::MakeTasks { shown, .. } = make else { panic!("{make:?}") };
-        assert_eq!(shown, vec![crate::view::ShownTask { title: "A".into(), brief: "B".into(), assignee: "mira".into(), project_id: "shop".into() }]);
+        assert_eq!(shown, vec![crate::view::ShownTask { title: "A".into(), brief: "B".into(), assignee: "mira".into(), project_id: "shop".into(), waits_for: Vec::new() }]);
     }
 
     #[test]

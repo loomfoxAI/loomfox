@@ -328,6 +328,10 @@ pub struct ProposedTask {
     pub assignee: String,
     pub assignee_name: String,
     pub project: String,
+    /// The tasks it waits for, by title (or by id for one made elsewhere), drawn as
+    /// "Waits for: …". Since 4.
+    #[serde(default)]
+    pub waits_for: Vec<String>,
     /// Where it stands once made: `To do`, `Doing`, `In review`, `Done`, `Waits for OPN-7`,
     /// or why it wasn't made or didn't start.
     pub line: String,
@@ -350,13 +354,16 @@ pub struct ShownTask {
     pub assignee: String,
     /// The project's id, never its name: a name can change, and is for showing only.
     pub project_id: String,
+    /// The tasks it waits for, as the card drew them ([`ProposedTask::waits_for`]).
+    #[serde(default)]
+    pub waits_for: Vec<String>,
 }
 
 impl From<&TaskView> for ShownTask {
     /// A task's page as the phone drew it: its body is the brief, its bot the assignee (empty
     /// when it has none), its project by id.
     fn from(task: &TaskView) -> Self {
-        Self { title: task.title.clone(), brief: task.body.clone(), assignee: task.bot_id.clone().unwrap_or_default(), project_id: task.project_id.clone() }
+        Self { title: task.title.clone(), brief: task.body.clone(), assignee: task.bot_id.clone().unwrap_or_default(), project_id: task.project_id.clone(), waits_for: Vec::new() }
     }
 }
 
@@ -382,7 +389,7 @@ impl TaskDetail {
 
 impl From<&ProposedTask> for ShownTask {
     fn from(task: &ProposedTask) -> Self {
-        Self { title: task.title.clone(), brief: task.brief.clone(), assignee: task.assignee.clone(), project_id: task.project.clone() }
+        Self { title: task.title.clone(), brief: task.brief.clone(), assignee: task.assignee.clone(), project_id: task.project.clone(), waits_for: task.waits_for.clone() }
     }
 }
 
@@ -488,7 +495,7 @@ mod drawn_tests {
 
     #[test]
     fn a_proposal_cards_fingerprint_changes_with_anything_it_draws() {
-        let task = ProposedTask { id: Some("OPN-7".into()), title: "T".into(), brief: "B".into(), assignee: "mira".into(), assignee_name: "Mira".into(), project: "forge".into(), line: "In To do".into(), can_start: true, hidden: false };
+        let task = ProposedTask { id: Some("OPN-7".into()), title: "T".into(), brief: "B".into(), assignee: "mira".into(), assignee_name: "Mira".into(), project: "forge".into(), waits_for: Vec::new(), line: "In To do".into(), can_start: true, hidden: false };
         let base = ProposalView { tasks: vec![task], made: true, error: None };
         every_change_shows(&base, ProposalView::drawn, &[
             &|p| p.made = false,
@@ -499,6 +506,7 @@ mod drawn_tests {
             &|p| p.tasks[0].assignee = "nadia".into(),
             &|p| p.tasks[0].assignee_name = "Nadia".into(),
             &|p| p.tasks[0].project = "shop".into(),
+            &|p| p.tasks[0].waits_for = vec!["Write the copy".into()],
             &|p| p.tasks[0].line = "Doing".into(),
             &|p| p.tasks[0].can_start = false,
             &|p| p.tasks[0].hidden = true,

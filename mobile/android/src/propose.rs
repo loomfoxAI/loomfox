@@ -193,6 +193,7 @@ impl Root {
                             .child(div().text_size(px(16.)).line_height(px(21.)).font_weight(FontWeight::MEDIUM).text_color(color(TEXT)).child(loomfox_link::visible::shown(&task.title)))
                             // What the bot is told, whole: Make and Start send exactly this back.
                             .when(!task.brief.trim().is_empty(), |s| s.child(div().text_size(px(14.)).line_height(px(19.)).text_color(color(SOFT)).child(loomfox_link::visible::shown(&task.brief))))
+                            .when(!task.waits_for.is_empty(), |s| s.child(div().text_size(px(14.)).line_height(px(19.)).text_color(color(SOFT)).child(format!("Waits for: {}", loomfox_link::visible::shown(&task.waits_for.join(", "))))))
                             .child(div().flex().items_center().gap(px(6.)).text_size(px(14.)).text_color(color(MUTED)).child(face(&task.assignee_name, 18.)).child(who)),
                     )
                     .children(start),
@@ -275,7 +276,7 @@ impl Root {
 
 /// Whether a task's words hold anything that doesn't print as itself; missing reads as hidden.
 fn hidden(task: &ProposedTask) -> bool {
-    task.hidden || loomfox_link::visible::hides_anything(&task.title) || loomfox_link::visible::hides_anything(&task.brief)
+    task.hidden || loomfox_link::visible::hides_anything(&task.title) || loomfox_link::visible::hides_anything(&task.brief) || task.waits_for.iter().any(|each| loomfox_link::visible::hides_anything(each))
 }
 
 /// "In To do" → "in To do".

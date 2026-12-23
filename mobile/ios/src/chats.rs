@@ -708,6 +708,7 @@ impl Thread {
                             .child(div().text_size(px(14.0)).line_height(px(19.0)).font_weight(FontWeight::MEDIUM).text_color(rgb(TEXT)).child(style::visible(&task.title)))
                             // What the bot is told, whole: Make and Start send exactly this back.
                             .when(!task.brief.trim().is_empty(), |this| this.child(div().mt(px(3.0)).text_size(px(13.0)).line_height(px(18.0)).text_color(rgb(MUTED)).child(style::visible(&task.brief))))
+                            .when(!task.waits_for.is_empty(), |this| this.child(div().mt(px(3.0)).text_size(px(13.0)).line_height(px(18.0)).text_color(rgb(MUTED)).child(format!("Waits for: {}", style::visible(&task.waits_for.join(", "))))))
                             .child(div().mt(px(4.0)).flex().items_center().gap(px(6.0)).text_size(px(12.5)).text_color(rgb(MUTED)).child(style::face(&task.assignee_name, portrait, 16.0)).child(who)),
                     )
                     .when(checks && task.can_start && !hidden(task), |this| {
@@ -1143,7 +1144,7 @@ impl Render for Thread {
 /// Whether a proposed task's words could hide what its bot is told: the computer says so, and
 /// the phone checks its title too.
 fn hidden(task: &ProposedTask) -> bool {
-    task.hidden || style::hides_anything(&task.title) || style::hides_anything(&task.brief)
+    task.hidden || style::hides_anything(&task.title) || style::hides_anything(&task.brief) || task.waits_for.iter().any(|each| style::hides_anything(each))
 }
 
 /// A proposal card's key: its answer's place in the conversation and its time.

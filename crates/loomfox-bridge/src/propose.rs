@@ -31,7 +31,9 @@ pub fn proposal(company: &Company, turn: &Turn, ledger: &Ledger) -> Option<Propo
         let live: Vec<loomfox_core::dispatch::Run> = loomfox_core::dispatch::list(company).into_iter().filter(|run| run.ended.is_none()).collect();
         let tasks = made
             .iter()
-            .map(|made| {
+            .map(|one| {
+                let waits_for = made_waits_for(made, one, ledger);
+                let made = one;
                 let (title, brief) = ledger.shown(made);
                 let hidden = hides(&title, &brief);
                 let (line, can_start) = standing(company, made, ledger, &live);
@@ -42,6 +44,7 @@ pub fn proposal(company: &Company, turn: &Turn, ledger: &Ledger) -> Option<Propo
                     assignee: made.assignee.clone(),
                     assignee_name: name(&made.assignee),
                     project: made.project.clone(),
+                    waits_for,
                     line,
                     can_start: can_start && !hidden,
                     hidden,
@@ -63,12 +66,27 @@ pub fn proposal(company: &Company, turn: &Turn, ledger: &Ledger) -> Option<Propo
             assignee: ask.assignee.clone(),
             assignee_name: name(&ask.assignee),
             project: ask.project.clone(),
+            waits_for: ask_waits_for(&acted.proposed, ask),
             line: String::new(),
             can_start: false,
             hidden: hides(&ask.title, &ask.brief),
         })
         .collect();
     Some(ProposalView { tasks, made: false, error: acted.error })
+}
+
+/// The titles of the proposed tasks `ask` waits for, as its card draws them.
+fn ask_waits_for(asks: &[TaskAsk], ask: &TaskAsk) -> Vec<String> {
+    ask.waits_for.iter().filter_map(|n| asks.get(*n)).map(|before| before.title.clone()).collect()
+}
+
+/// What made task `one` waits for, as its card draws it: the title of a task made with it, or
+/// the id of one made elsewhere.
+fn made_waits_for(made: &[Made], one: &Made, ledger: &Ledger) -> Vec<String> {
+    one.waits_for
+        .iter()
+        .map(|id| made.iter().find(|each| each.id.as_deref() == Some(id.as_str())).map(|each| ledger.shown(each).0).unwrap_or_else(|| id.clone()))
+        .collect()
 }
 
 /// Said when a task's text holds characters that don't print as themselves.
@@ -140,8 +158,19 @@ pub fn make(company: &Company, fox: &str, turn: &str, shown: &[ShownTask]) -> Re
     let proposed: Vec<ShownTask> = acted
         .proposed
         .iter()
-        .map(|ask| ShownTask { title: ask.title.clone(), brief: ask.brief.clone(), assignee: ask.assignee.clone(), project_id: ask.project.clone() })
+        .map(|ask| ShownTask {
+            title: ask.title.clone(),
+            brief: ask.brief.clone(),
+            assignee: ask.assignee.clone(),
+            project_id: ask.project.clone(),
+            waits_for: ask_waits_for(&acted.proposed, ask),
+        })
         .collect();
+    // A task waits for another by title on the card: a title two tasks share names neither.
+    let waited: Vec<&TaskAsk> = acted.proposed.iter().flat_map(|ask| ask.waits_for.iter().filter_map(|n| acted.proposed.get(*n))).collect();
+    if waited.iter().any(|before| acted.proposed.iter().filter(|each| each.title == before.title).count() > 1) {
+        return Err("Two suggested tasks here have the same title. Make these tasks on your computer.".into());
+    }
     if proposed != shown {
         return Err("The suggested tasks changed since. Look at them again, then press Make.".into());
     }
@@ -169,11 +198,13 @@ pub fn check(
 ) -> Result<(Made, loomfox_core::Project, loomfox_core::task::Task), String> {
     let gone = || "That task is gone.".to_string();
     let turns = loomfox_core::workflow_chat::turns(&company.path, fox);
-    let made = turns
+    let (made, waits_for) = turns
         .iter()
         .filter_map(|turn| acted(turn, ledger).map(|acted| ledger.made_for(&turn.ts, &acted).to_vec()))
-        .flatten()
-        .find(|made| made.id.as_deref() == Some(id))
+        .find_map(|all| {
+            let one = all.iter().find(|made| made.id.as_deref() == Some(id))?;
+            Some((one.clone(), made_waits_for(&all, one, ledger)))
+        })
         .ok_or_else(gone)?;
     let roster = Roster::of(company, &made.assignee);
     if !roster.projects.iter().any(|project| project == &made.project) {
@@ -193,7 +224,7 @@ pub fn check(
     if hides(&title, &brief) || hides(&task.title, &task.body) {
         return Err(HIDDEN.into());
     }
-    let card = ShownTask { title: title.clone(), brief: brief.clone(), assignee: made.assignee.clone(), project_id: made.project.clone() };
+    let card = ShownTask { title: title.clone(), brief: brief.clone(), assignee: made.assignee.clone(), project_id: made.project.clone(), waits_for };
     if card != *seen {
         return Err("The task changed since. Look at it again, then press Start.".into());
     }

@@ -161,8 +161,9 @@ inside it by revision, `loomfox_link::view::REVISION`:
   every field a card draws is bound in its request. A request without them
   (a revision 3 phone) is refused. A phone offers Make and Start, and the task page's status
   picker and Start, only to a revision 4 computer: a revision 3 one would act without checking
-  what was shown. Out of scope for now: `waits_for` on a proposed task is neither drawn nor
-  bound, so Make can create a task that waits on another without the card saying so.
+  what was shown. `ProposedTask::waits_for` names the tasks one waits for
+  (by title; by id for one made elsewhere), drawn as "Waits for: …", and is part of each
+  `ShownTask`; `make_tasks` is refused when a task waited for shares its title with another.
 - **Settle on proposal cards** (revision 4, both phones). As on Needs you cards, a press on
   Make, Start or Start all is ignored until 500 ms after the card appeared, moved in the
   conversation, or drew anything different: whether it is made, and each task's id, title,
@@ -203,10 +204,10 @@ Fields added in revision 4:
 
 | Type | Fields |
 |---|---|
-| `ProposedTask` | `brief` |
+| `ProposedTask` | `brief`, `waits_for` |
 | `TaskView` | `project_id` |
-| `make_tasks` (request) | `shown`: a list of `{title, brief, assignee, project_id}` |
-| `start_task` (request) | `shown`: one `{title, brief, assignee, project_id}` |
+| `make_tasks` (request) | `shown`: a list of `{title, brief, assignee, project_id, waits_for}` |
+| `start_task` (request) | `shown`: one `{title, brief, assignee, project_id, waits_for}` |
 | `set_task_status` (request) | `shown`: the page as drawn, `{title, brief (the body), assignee (the bot id), project_id}` |
 | `start_work` (request) | `project_id` |
 
