@@ -24,7 +24,7 @@ use crate::view::{self, BotView, ChannelView, PostView, Posted, TurnView};
 use crate::{jvm, probe, when};
 
 /// How many posts or turns a conversation shows.
-const SHOWN: usize = 50;
+pub const SHOWN: usize = 50;
 
 /// The company Chats shows: on which computer, by key and name.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -563,12 +563,19 @@ impl Root {
             thread.inset = bottom;
         }
         // The proposal cards under a bot's DM answers, built before the thread is borrowed.
-        let mut cards: HashMap<String, AnyElement> = HashMap::new();
+        let mut cards: HashMap<usize, AnyElement> = HashMap::new();
         if let Some(Conv::Dm { id, .. }) = self.thread.as_ref().map(|thread| thread.conv.clone()) {
-            let proposed: Vec<(String, loomfox_link::view::ProposalView)> = self.thread.as_ref().map(|thread| thread.lines.iter().filter(|line| line.by != "you").filter_map(|line| line.proposal.clone().map(|proposal| (line.at.clone(), proposal))).collect()).unwrap_or_default();
-            for (at, proposal) in proposed {
-                if let Some(card) = self.proposal_card(&id, &at, &proposal, cx) {
-                    cards.insert(at, card);
+            // Keyed by place in the conversation: two answers can share a time.
+            let proposed: Vec<(usize, String, loomfox_link::view::ProposalView)> = self
+                .thread
+                .as_ref()
+                .map(|thread| thread.lines.iter().enumerate().filter(|(_, line)| line.by != "you").filter_map(|(ix, line)| line.proposal.clone().map(|proposal| (ix, line.at.clone(), proposal))).collect())
+                .unwrap_or_default();
+            let keys: Vec<String> = proposed.iter().map(|(ix, at, _)| crate::propose::card_key(&id, *ix, at)).collect();
+            self.propose.placed.retain(|key, _| keys.contains(key));
+            for (ix, at, proposal) in proposed {
+                if let Some(card) = self.proposal_card(&id, ix, &at, &proposal, cx) {
+                    cards.insert(ix, card);
                 }
             }
         }
@@ -718,7 +725,7 @@ impl Root {
                                 .child(div().ml_auto().child(clock_of(&line.at))),
                         )
                         .child(div().text_size(px(16.)).line_height(px(23.)).text_color(color(BODY)).child(line.text.clone()))
-                        .children(cards.remove(&line.at))
+                        .children(cards.remove(&ix))
                         .into_any_element(),
                 );
             }

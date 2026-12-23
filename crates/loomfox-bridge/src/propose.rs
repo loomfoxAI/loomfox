@@ -7,7 +7,7 @@ use loomfox_core::Company;
 use loomfox_core::chat_actions::{self, Acted, Action, Ledger, Made, Roster, TaskAsk};
 use loomfox_core::task::TaskStatus;
 use loomfox_core::workflow_chat::Turn;
-use loomfox_link::view::{ProposalView, ProposedTask};
+use loomfox_link::view::{ProposalView, ProposedTask, ShownTask};
 
 /// The ledger of your DM with bot `fox`.
 pub fn ledger(company: &Company, fox: &str) -> (Option<std::path::PathBuf>, Ledger) {
@@ -35,7 +35,17 @@ pub fn proposal(company: &Company, turn: &Turn, ledger: &Ledger) -> Option<Propo
                 let (title, brief) = ledger.shown(made);
                 let hidden = hides(&title, &brief);
                 let (line, can_start) = standing(company, made, ledger, &live);
-                ProposedTask { id: made.id.clone(), title, assignee: made.assignee.clone(), assignee_name: name(&made.assignee), project: made.project.clone(), line, can_start: can_start && !hidden, hidden }
+                ProposedTask {
+                    id: made.id.clone(),
+                    title,
+                    brief,
+                    assignee: made.assignee.clone(),
+                    assignee_name: name(&made.assignee),
+                    project: made.project.clone(),
+                    line,
+                    can_start: can_start && !hidden,
+                    hidden,
+                }
             })
             .collect();
         return Some(ProposalView { tasks, made: true, error: None });
@@ -46,7 +56,17 @@ pub fn proposal(company: &Company, turn: &Turn, ledger: &Ledger) -> Option<Propo
     let tasks = acted
         .proposed
         .iter()
-        .map(|ask| ProposedTask { id: None, title: ask.title.clone(), assignee: ask.assignee.clone(), assignee_name: name(&ask.assignee), project: ask.project.clone(), line: String::new(), can_start: false, hidden: hides(&ask.title, &ask.brief) })
+        .map(|ask| ProposedTask {
+            id: None,
+            title: ask.title.clone(),
+            brief: ask.brief.clone(),
+            assignee: ask.assignee.clone(),
+            assignee_name: name(&ask.assignee),
+            project: ask.project.clone(),
+            line: String::new(),
+            can_start: false,
+            hidden: hides(&ask.title, &ask.brief),
+        })
         .collect();
     Some(ProposalView { tasks, made: false, error: acted.error })
 }
@@ -97,11 +117,16 @@ fn view_task(company: &Company, made: &Made) -> Option<loomfox_core::task::Task>
 }
 
 /// Makes the tasks answer `turn` of bot `fox` proposed, checked again against the company as it
-/// is now. Nothing starts.
-pub fn make(company: &Company, fox: &str, turn: &str) -> Result<(), String> {
+/// is now, and only if they are what the phone showed (`shown`). A time two answers share names
+/// neither for sure: refused. Nothing starts.
+pub fn make(company: &Company, fox: &str, turn: &str, shown: &[ShownTask]) -> Result<(), String> {
     let (dir, ledger) = ledger(company, fox);
     let dir = dir.ok_or("Loomfox has no state folder here.")?;
-    let answer = loomfox_core::workflow_chat::turns(&company.path, fox).into_iter().find(|each| each.ts == turn && !each.yours()).ok_or("That answer is gone.")?;
+    let mut answers = loomfox_core::workflow_chat::turns(&company.path, fox).into_iter().filter(|each| each.ts == turn && !each.yours());
+    let answer = answers.next().ok_or("That answer is gone.")?;
+    if answers.next().is_some() {
+        return Err("Two answers here have the same time. Make these tasks on your computer.".into());
+    }
     let acted = acted(&answer, &ledger).ok_or("That answer proposed nothing.")?;
     if !ledger.made_for(turn, &acted).is_empty() {
         return Err("Those tasks are made already.".into());
@@ -111,6 +136,14 @@ pub fn make(company: &Company, fox: &str, turn: &str) -> Result<(), String> {
     }
     if acted.proposed.iter().any(|ask| hides(&ask.title, &ask.brief)) {
         return Err(HIDDEN.into());
+    }
+    let proposed: Vec<ShownTask> = acted
+        .proposed
+        .iter()
+        .map(|ask| ShownTask { title: ask.title.clone(), brief: ask.brief.clone(), assignee: ask.assignee.clone(), project: ask.project.clone() })
+        .collect();
+    if proposed != shown {
+        return Err("The suggested tasks changed since. Look at them again, then press Make.".into());
     }
     let json = serde_json::json!({ "tasks": acted.proposed.iter().map(|ask: &TaskAsk| serde_json::json!({
         "title": ask.title, "brief": ask.brief, "assignee": ask.assignee, "project": ask.project, "waits_for": ask.waits_for,
@@ -124,9 +157,16 @@ pub fn make(company: &Company, fox: &str, turn: &str) -> Result<(), String> {
 
 /// Made task `id` from bot `fox`'s DM, if it may still start as its card shows it: there, still
 /// for the same bot, in this company's project, that bot hired and unpaused, and its title and
-/// brief unchanged.
+/// brief unchanged, and `seen` (the title and brief the phone's row showed) what the card says.
 /// A changed task's live text is kept in the ledger at `dir`: the card shows it next.
-pub fn check(company: &Company, dir: &std::path::Path, ledger: &Ledger, fox: &str, id: &str) -> Result<(Made, loomfox_core::Project, loomfox_core::task::Task), String> {
+pub fn check(
+    company: &Company,
+    dir: &std::path::Path,
+    ledger: &Ledger,
+    fox: &str,
+    id: &str,
+    seen: (&str, &str),
+) -> Result<(Made, loomfox_core::Project, loomfox_core::task::Task), String> {
     let gone = || "That task is gone.".to_string();
     let turns = loomfox_core::workflow_chat::turns(&company.path, fox);
     let made = turns
@@ -152,6 +192,9 @@ pub fn check(company: &Company, dir: &std::path::Path, ledger: &Ledger, fox: &st
     let (title, brief) = ledger.shown(&made);
     if hides(&title, &brief) || hides(&task.title, &task.body) {
         return Err(HIDDEN.into());
+    }
+    if (title.as_str(), brief.as_str()) != seen {
+        return Err("The task changed since. Look at it again, then press Start.".into());
     }
     match ledger.starts.get(id) {
         Some(Err(why)) if why.contains(loomfox_host::summon::HELD) => return Err("It starts once you allow its folder on your Mac.".into()),

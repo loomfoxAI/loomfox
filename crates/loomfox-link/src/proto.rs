@@ -105,10 +105,27 @@ pub enum Request {
     /// Deletes archived channel `channel` and its posts for good.
     DeleteChannel { company: String, channel: String },
     /// Makes the tasks bot `bot`'s DM answer `turn` (its `at`) proposed; nothing starts. Since 3.
-    MakeTasks { company: String, bot: String, turn: String },
+    /// `shown` is the card as the phone drew it (since 4): refused unless it is what the answer
+    /// proposes now, and when more than one answer has that time.
+    MakeTasks {
+        company: String,
+        bot: String,
+        turn: String,
+        #[serde(default)]
+        shown: Vec<crate::view::ShownTask>,
+    },
     /// Starts task `task`, made from a proposal in bot `bot`'s DM, through the same checks as
-    /// Start on the Mac. Since 3.
-    StartTask { company: String, bot: String, task: String },
+    /// Start on the Mac. Since 3. `title` and `brief` are what its row showed (since 4): refused
+    /// unless the card would show the same.
+    StartTask {
+        company: String,
+        bot: String,
+        task: String,
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        brief: String,
+    },
     /// Moves task `task` from `from` (the status the phone showed: todo, doing, review, done)
     /// to `to`, as the Mac's status picker does. Since 3.
     SetTaskStatus { company: String, task: String, from: String, to: String },
@@ -202,8 +219,12 @@ mod tests {
         assert!(read_call(br#"{"id":4,"request":{"op":"sign_out","key":"someone else"}}"#).1.is_err(), "sign_out names no other phone");
         assert_eq!(
             read_call(br#"{"id":5,"request":{"op":"start_task","company":"me/co","bot":"mira","task":"OPN-7"}}"#),
-            (5, Ok(Request::StartTask { company: "me/co".into(), bot: "mira".into(), task: "OPN-7".into() }))
+            (5, Ok(Request::StartTask { company: "me/co".into(), bot: "mira".into(), task: "OPN-7".into(), title: String::new(), brief: String::new() })),
+            "an older phone's Start reads, with nothing shown: the computer refuses it"
         );
+        let make = read_call(br#"{"id":6,"request":{"op":"make_tasks","company":"me/co","bot":"mira","turn":"t","shown":[{"title":"A","brief":"B","assignee":"mira","project":"shop"}]}}"#).1.unwrap();
+        let Request::MakeTasks { shown, .. } = make else { panic!("{make:?}") };
+        assert_eq!(shown, vec![crate::view::ShownTask { title: "A".into(), brief: "B".into(), assignee: "mira".into(), project: "shop".into() }]);
     }
 
     #[test]

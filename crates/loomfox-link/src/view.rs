@@ -16,7 +16,9 @@ use serde::{Deserialize, Serialize};
 /// - 2: `about`, `portrait`, `sign_out`, `task`, `make_channel`, `archive_channel`,
 ///   `keep_channel`, `archived`, `delete_channel`, and the fields marked "since 2".
 /// - 3: the fields and requests marked "since 3".
-pub const REVISION: u32 = 3;
+/// - 4: [`ProposedTask::brief`], and `make_tasks` / `start_task` carry what the phone showed
+///   ([`ShownTask`], a title and brief), which the computer checks before it acts.
+pub const REVISION: u32 = 4;
 
 /// The computer: its name ("MacBook Pro") and the revision it speaks. Since 2.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -314,6 +316,9 @@ pub struct ProposedTask {
     /// Its id (OPN-7), once made.
     pub id: Option<String>,
     pub title: String,
+    /// What the bot is told to do, under the title. Since 4.
+    #[serde(default)]
+    pub brief: String,
     /// The bot it is for: id and name.
     pub assignee: String,
     pub assignee_name: String,
@@ -328,6 +333,22 @@ pub struct ProposedTask {
     /// neither Make nor Start, which then happen on the computer. Missing reads as true.
     #[serde(default = "yes")]
     pub hidden: bool,
+}
+
+/// A proposed task as the phone showed it, sent back with `make_tasks` so the computer makes
+/// only what was on the screen: the raw text it was given, not the drawn one. Since 4.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShownTask {
+    pub title: String,
+    pub brief: String,
+    pub assignee: String,
+    pub project: String,
+}
+
+impl From<&ProposedTask> for ShownTask {
+    fn from(task: &ProposedTask) -> Self {
+        Self { title: task.title.clone(), brief: task.brief.clone(), assignee: task.assignee.clone(), project: task.project.clone() }
+    }
 }
 
 /// A task, read only.

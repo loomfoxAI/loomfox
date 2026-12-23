@@ -5,11 +5,12 @@
 //! which the computer works out: every hired bot when the channel lists none. The composer
 //! names them before you send, and narrows to whoever you @-mention.
 
-use std::time::Duration;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use gpui::{AnyElement, App, Context, Entity, Focusable, FontWeight, Render, SharedString, Subscription, Task, WeakEntity, Window, div, prelude::*, px, rgb};
 use loomfox_link::proto::Request;
-use loomfox_link::view::{BotView, ChannelView, PostView, ProposalView, ProposedTask, Sent, TurnView};
+use loomfox_link::view::{BotView, ChannelView, PostView, ProposalView, ProposedTask, Sent, ShownTask, TurnView};
 
 use crate::icons::{self, icon};
 use crate::ios::nav_stack::{NavPage, NavStack};
@@ -19,6 +20,13 @@ use crate::ui::input::{InputEvent, TextInput};
 
 /// How often an open list or conversation asks again.
 const POLL: Duration = Duration::from_secs(3);
+
+/// How long a proposal card stays put before it takes a press, as on Needs you cards: a tap that
+/// lands just as a card appears, moves or turns made was meant for something else.
+const SETTLE: Duration = Duration::from_millis(500);
+
+/// The revision whose computer checks what Make and Start were shown.
+const CHECKS_SHOWN: u32 = 4;
 
 /// The most messages a conversation reads.
 const READ: usize = 100;
@@ -415,8 +423,11 @@ pub struct Thread {
     clear: bool,
     /// Edit on a proposal: the field takes this, focused, on the next frame.
     prefill: Option<String>,
-    /// A proposal's press under way (its answer's time, or a task id), and why the last failed.
+    /// A proposal's press under way (its card, or a task id), and why the last failed. Kept
+    /// until the conversation has been read again after the press.
     pressing: Option<String>,
+    /// Each proposal card on screen (by place and time), whether it was made, and since when.
+    placed: HashMap<String, (bool, Instant)>,
     card_error: Option<(String, String)>,
     sent_line: Option<String>,
     error: Option<String>,
@@ -463,6 +474,7 @@ impl Thread {
             clear: false,
             prefill: None,
             pressing: None,
+            placed: HashMap::new(),
             card_error: None,
             sent_line: None,
             error: None,
@@ -594,10 +606,11 @@ impl Thread {
         .detach();
     }
 
-    /// Make or Start on a proposal: `key` names the press (the answer's time, or the task),
-    /// `requests` go in order, and the conversation reads again after.
-    fn press(&mut self, key: String, requests: Vec<Request>, cx: &mut Context<Self>) {
-        if self.pressing.is_some() {
+    /// Make or Start on proposal card `card`: `key` names the press (the card, or the task),
+    /// `requests` go in order, and the conversation reads again after; only then can a card be
+    /// pressed again. A card that hasn't stayed put for [`SETTLE`] takes no press.
+    fn press(&mut self, card: &str, key: String, requests: Vec<Request>, cx: &mut Context<Self>) {
+        if self.pressing.is_some() || !self.placed.get(card).is_some_and(|(_, since)| since.elapsed() >= SETTLE) {
             return;
         }
         self.pressing = Some(key.clone());
@@ -612,12 +625,17 @@ impl Thread {
                     failed.push(why.words(&name));
                 }
             }
-            this.update(cx, |this, cx| {
-                this.pressing = None;
+            let Ok(read) = this.update(cx, |this, cx| {
                 if !failed.is_empty() {
                     this.card_error = Some((key, failed.join(" ")));
                 }
-                this.refresh(cx).detach();
+                this.refresh(cx)
+            }) else {
+                return;
+            };
+            read.await;
+            this.update(cx, |this, cx| {
+                this.pressing = None;
                 cx.notify();
             })
             .ok();
@@ -625,17 +643,29 @@ impl Thread {
         .detach();
     }
 
-    /// The card under a bot's answer (`v1-chats-5-propose`, `v1-chats-6-made`).
-    fn proposal_card(&mut self, at: &str, proposal: ProposalView, cx: &mut Context<Self>) -> AnyElement {
+    /// The card under a bot's answer `at`, line `ix` (`v1-chats-5-propose`, `v1-chats-6-made`).
+    fn proposal_card(&mut self, ix: usize, at: &str, proposal: ProposalView, cx: &mut Context<Self>) -> AnyElement {
         let Talk::Dm(bot) = &self.talk else { return div().into_any_element() };
         let fox = bot.id.clone();
-        let aside_key = read_key(&self.computer, &self.company, &format!("aside|{}|{at}", bot.id));
+        // Not now is kept by the answer's time and what it proposed: another answer with the
+        // same time isn't put away with it.
+        let titles: Vec<&str> = proposal.tasks.iter().map(|task| task.title.as_str()).collect();
+        let aside_key = read_key(&self.computer, &self.company, &format!("aside|{}|{at}|{}", bot.id, titles.join("\u{1f}")));
         if !proposal.made && self.hub.read(cx).is_aside(&aside_key) {
             return div().into_any_element();
         }
+        let card_id = card_key(ix, at);
+        // Appeared, moved, or turned from proposed to made: presses wait from now.
+        if self.placed.get(&card_id).map(|(made, _)| *made) != Some(proposal.made) {
+            self.placed.insert(card_id.clone(), (proposal.made, Instant::now()));
+        }
+        // Only a computer that checks what was shown is offered Make and Start.
+        let computer = self.hub.read(cx).computer(&self.computer);
+        let checks = computer.and_then(|each| each.revision).is_some_and(|revision| revision >= CHECKS_SHOWN);
+        let on = computer.map(|each| each.paired.name.clone()).unwrap_or_default();
         let edge = || div().border_b_1().border_color(rgb(0x1D1D20));
         let pressing = self.pressing.clone();
-        let error = self.card_error.as_ref().filter(|(key, _)| key == at || proposal.tasks.iter().any(|task| task.id.as_deref() == Some(key.as_str()))).map(|(_, why)| why.clone());
+        let error = self.card_error.as_ref().filter(|(key, _)| *key == card_id || proposal.tasks.iter().any(|task| task.id.as_deref() == Some(key.as_str()))).map(|(_, why)| why.clone());
         let n = proposal.tasks.len();
         let all_todo = proposal.tasks.iter().all(|task| task.line == "In To do");
         let head = div()
@@ -674,14 +704,17 @@ impl Thread {
                             .flex_1()
                             .min_w_0()
                             .child(div().text_size(px(14.0)).line_height(px(19.0)).font_weight(FontWeight::MEDIUM).text_color(rgb(TEXT)).child(style::visible(&task.title)))
+                            // What the bot is told, whole: Make and Start send exactly this back.
+                            .when(!task.brief.trim().is_empty(), |this| this.child(div().mt(px(3.0)).text_size(px(13.0)).line_height(px(18.0)).text_color(rgb(MUTED)).child(style::visible(&task.brief))))
                             .child(div().mt(px(4.0)).flex().items_center().gap(px(6.0)).text_size(px(12.5)).text_color(rgb(MUTED)).child(style::face(&task.assignee_name, portrait, 16.0)).child(who)),
                     )
-                    .when(task.can_start && !hidden(task), |this| {
+                    .when(checks && task.can_start && !hidden(task), |this| {
                         let id = task.id.clone().unwrap_or_default();
-                        let (company, fox) = (self.company.clone(), fox.clone());
+                        let card = card_id.clone();
+                        let request = Request::StartTask { company: self.company.clone(), bot: fox.clone(), task: id.clone(), title: task.title.clone(), brief: task.brief.clone() };
                         this.child(
                             small_button(format!("start-{id}"), if starting { "Starting" } else { "Start" })
-                                .on_click(cx.listener(move |this, _, _, cx| this.press(id.clone(), vec![Request::StartTask { company: company.clone(), bot: fox.clone(), task: id.clone() }], cx))),
+                                .on_click(cx.listener(move |this, _, _, cx| this.press(&card, id.clone(), vec![request.clone()], cx))),
                         )
                     }),
             );
@@ -692,34 +725,35 @@ impl Thread {
         if any_hidden {
             card = card.child(div().px(px(12.0)).pt(px(8.0)).text_size(px(12.5)).line_height(px(17.0)).text_color(rgb(style::ATTENTION)).child("A task here has characters that don’t show as themselves, drawn as their codes. Make and start it on your computer."));
         }
-        if !any_hidden && !proposal.made && error.is_none() && proposal.error.is_none() {
-            let (company, turn) = (self.company.clone(), at.to_string());
-            let making = pressing.as_deref() == Some(at);
+        if !any_hidden && !checks && !proposal.made && proposal.error.is_none() {
+            card = card.child(div().px(px(12.0)).py(px(10.0)).text_size(px(12.5)).line_height(px(17.0)).text_color(rgb(FAINT)).child(format!("Update Loomfox on {on} to make these from your phone.")));
+        } else if !any_hidden && !proposal.made && error.is_none() && proposal.error.is_none() {
+            let making = pressing.as_deref() == Some(card_id.as_str());
             let label = if making { "Making".to_string() } else if n == 1 { "Make the task".to_string() } else { format!("Make {n} tasks") };
-            let key = at.to_string();
+            let shown: Vec<ShownTask> = proposal.tasks.iter().map(ShownTask::from).collect();
+            let make = Request::MakeTasks { company: self.company.clone(), bot: fox.clone(), turn: at.to_string(), shown };
+            let key = card_id.clone();
             actions = actions
-                .child(primary_button(format!("make-{at}"), label).on_click(cx.listener(move |this, _, _, cx| {
-                    this.press(key.clone(), vec![Request::MakeTasks { company: company.clone(), bot: fox.clone(), turn: turn.clone() }], cx)
-                })))
+                .child(primary_button(format!("make-{card_id}"), label).on_click(cx.listener(move |this, _, _, cx| this.press(&key, key.clone(), vec![make.clone()], cx))))
                 // Edit: tell the bot what to change, in the conversation.
-                .child(ghost_button(format!("edit-{at}"), "Edit").on_click(cx.listener(|this, _, _, cx| {
+                .child(ghost_button(format!("edit-{card_id}"), "Edit").on_click(cx.listener(|this, _, _, cx| {
                     this.prefill = Some("About those tasks: ".into());
                     cx.notify();
                 })))
-                .child(ghost_button(format!("aside-{at}"), "Not now").on_click(cx.listener(move |this, _, _, cx| {
+                .child(ghost_button(format!("aside-{card_id}"), "Not now").on_click(cx.listener(move |this, _, _, cx| {
                     this.hub.update(cx, |hub, cx| hub.set_aside(&aside_key, cx));
                 })));
             card = card.child(actions).child(div().px(px(12.0)).pb(px(10.0)).text_size(px(12.0)).line_height(px(17.0)).text_color(rgb(FAINT)).child("Making them only adds them to To do. Nothing starts until you press Start."));
-        } else if proposal.made {
-            let startable: Vec<ProposedTask> = proposal.tasks.iter().filter(|task| task.can_start && !hidden(task)).cloned().collect();
+        } else if proposal.made && checks {
+            let startable: Vec<ProposedTask> = proposal.tasks.iter().filter(|task| task.can_start && !hidden(task) && task.id.is_some()).cloned().collect();
             if startable.len() > 1 {
-                let company = self.company.clone();
-                let key = at.to_string();
+                let requests: Vec<Request> = startable
+                    .iter()
+                    .map(|task| Request::StartTask { company: self.company.clone(), bot: fox.clone(), task: task.id.clone().unwrap_or_default(), title: task.title.clone(), brief: task.brief.clone() })
+                    .collect();
+                let key = card_id.clone();
                 let label = if startable.len() == 2 { "Start both".to_string() } else { format!("Start all {}", startable.len()) };
-                card = card.child(actions.child(primary_button(format!("start-all-{at}"), label).on_click(cx.listener(move |this, _, _, cx| {
-                    let requests = startable.iter().filter_map(|task| task.id.clone()).map(|id| Request::StartTask { company: company.clone(), bot: fox.clone(), task: id }).collect();
-                    this.press(key.clone(), requests, cx)
-                }))));
+                card = card.child(actions.child(primary_button(format!("start-all-{card_id}"), label).on_click(cx.listener(move |this, _, _, cx| this.press(&key, key.clone(), requests.clone(), cx)))));
             }
         }
         if let Some(why) = error.or(proposal.error) {
@@ -983,6 +1017,9 @@ impl Thread {
 impl Render for Thread {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let lines = self.lines();
+        // Proposal cards are keyed by place and time: two answers can share a time.
+        let keys: Vec<String> = lines.iter().enumerate().filter(|(_, line)| line.proposal.is_some()).map(|(ix, line)| card_key(ix, &line.at)).collect();
+        self.placed.retain(|key, _| keys.contains(key));
         let mut thread = div().flex().flex_col().justify_end().gap(px(18.0)).px(px(16.0)).pt(px(12.0)).pb(px(10.0)).min_h_full();
         if lines.is_empty() {
             let empty = match &self.talk {
@@ -991,7 +1028,7 @@ impl Render for Thread {
             };
             thread = thread.child(div().text_size(px(14.5)).text_color(rgb(FAINT)).text_center().child(empty));
         }
-        for line in lines {
+        for (ix, line) in lines.into_iter().enumerate() {
             if line.mine {
                 thread = thread.child(
                     div()
@@ -1005,7 +1042,7 @@ impl Render for Thread {
                         })),
                 );
             } else {
-                let card = line.proposal.clone().map(|proposal| self.proposal_card(&line.at, proposal, cx));
+                let card = line.proposal.clone().map(|proposal| self.proposal_card(ix, &line.at, proposal, cx));
                 let portrait = self.hub.update(cx, |hub, cx| hub.portrait(&self.computer, &self.company, &line.who_id, cx));
                 thread = thread.child(
                     div()
@@ -1104,5 +1141,10 @@ impl Render for Thread {
 /// Whether a proposed task's words could hide what its bot is told: the computer says so, and
 /// the phone checks its title too.
 fn hidden(task: &ProposedTask) -> bool {
-    task.hidden || style::hides_anything(&task.title)
+    task.hidden || style::hides_anything(&task.title) || style::hides_anything(&task.brief)
+}
+
+/// A proposal card's key: its answer's place in the conversation and its time.
+fn card_key(ix: usize, at: &str) -> String {
+    format!("{ix}@{at}")
 }

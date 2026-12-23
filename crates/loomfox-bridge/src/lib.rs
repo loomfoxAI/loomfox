@@ -204,10 +204,11 @@ impl<E: Env> Service<E> {
             .collect())
     }
 
-    /// Makes the tasks bot `fox`'s DM answer `turn` proposed. Nothing starts.
-    pub fn make_tasks(&self, company: &str, fox: &str, turn: &str) -> Result<(), String> {
+    /// Makes the tasks bot `fox`'s DM answer `turn` proposed, if they are still what the phone
+    /// showed (`shown`). Nothing starts.
+    pub fn make_tasks(&self, company: &str, fox: &str, turn: &str, shown: &[loomfox_link::view::ShownTask]) -> Result<(), String> {
         let company = self.company(company)?;
-        propose::make(&company, fox, turn)
+        propose::make(&company, fox, turn, shown)
     }
 
     /// Moves task `id` from `from` to `to` (todo, doing, review, done), as the Mac's status
@@ -234,12 +235,13 @@ impl<E: Env> Service<E> {
     }
 
     /// Starts task `id`, made from a proposal in bot `fox`'s DM, the way Start on the Mac's card
-    /// does: checked, then through the guarded start, and kept in the same ledger.
-    pub fn start_task(&self, company: &str, fox: &str, id: &str) -> Result<(), String> {
+    /// does: checked, then through the guarded start, and kept in the same ledger. `title` and
+    /// `brief` are what the phone's row showed: refused unless the card says the same.
+    pub fn start_task(&self, company: &str, fox: &str, id: &str, title: &str, brief: &str) -> Result<(), String> {
         let company = self.company(company)?;
         let (dir, ledger) = propose::ledger(&company, fox);
         let dir = dir.ok_or("Loomfox has no state folder here.")?;
-        let (made, project, task) = propose::check(&company, &dir, &ledger, fox, id)?;
+        let (made, project, task) = propose::check(&company, &dir, &ledger, fox, id, (title, brief))?;
         let shown = ledger.shown(&made);
         let approved = loomfox_core::chat_actions::snapshot(&shown.0, &shown.1);
         // You asked for it: you are who started it; the task's origin stays the bot.

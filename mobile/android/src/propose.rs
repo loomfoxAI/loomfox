@@ -1,40 +1,66 @@
 //! The card under a bot's DM answer that proposes tasks (boards v1-chats-5-propose and
 //! v1-chats-6-made): Make N tasks, Edit, Not now; once made, Start on each and Start both.
 //! Making only adds them to To do; nothing starts until Start. The same rules as the iPhone:
-//! titles draw hidden characters as their codes, and a card with any hidden one offers no Make
-//! or Start, only a line saying to do it on the computer.
+//! titles and briefs draw hidden characters as their codes, and a card with any hidden one
+//! offers no Make or Start, only a line saying to do it on the computer.
+//!
+//! Make and Start send back what the card showed, which the computer checks (revision 4); a
+//! computer that can't check is offered neither. As on Needs you cards, a press is ignored until
+//! the card has stayed put for a moment, and a card stays pressed until the conversation has
+//! been read again.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 
 use gpui::{AnyElement, Context, FontWeight, Window, div, prelude::*, px};
 use loomfox_link::proto::Request;
-use loomfox_link::view::{ProposalView, ProposedTask};
+use loomfox_link::view::{ProposalView, ProposedTask, ShownTask, TurnView};
 
-use crate::app::{Root, problem_words};
-use crate::chats::Conv;
+use crate::app::{Root, SETTLE, problem_words};
+use crate::chats::{Conv, Line, SHOWN};
 use crate::icons::{CHECK, icon};
 use crate::jvm;
 use crate::link::Problem;
 use crate::needs::face;
-use crate::style::{self, BAD, CARD, DIM, FIELD_EDGE, MUTED, OK, ORANGE, TEXT, color};
+use crate::style::{self, BAD, CARD, DIM, FIELD_EDGE, MUTED, OK, ORANGE, SOFT, TEXT, color};
+use crate::view;
+
+/// The revision whose computer checks what Make and Start were shown.
+const CHECKS_SHOWN: u32 = 4;
 
 /// Presses on proposal cards: the one under way, the last that failed, and cards set aside.
 #[derive(Default)]
 pub struct Propose {
-    /// The press under way: the answer's time (Make, Start both) or a task id (Start).
+    /// The press under way: the card's key (Make, Start both) or a task id (Start). Kept until
+    /// the conversation has been read again after it.
     pub pressing: Option<String>,
     /// The press that failed, and why.
     pub error: Option<(String, String)>,
     /// Cards put away with Not now, kept between launches.
     pub aside: Option<HashSet<String>>,
+    /// Each card on screen, whether it was made, and since when it has been so.
+    pub placed: HashMap<String, (bool, Instant)>,
+}
+
+/// A card's key: the bot, its answer's place in the conversation, and its time.
+pub fn card_key(bot: &str, ix: usize, at: &str) -> String {
+    format!("{bot}#{ix}@{at}")
 }
 
 const ASIDE: &str = "aside";
 
 impl Root {
-    fn aside_key(&self, bot: &str, at: &str) -> Option<String> {
+    /// Where Not now on a card is kept: its answer's time and what it proposed, so another
+    /// answer with the same time isn't put away with it.
+    fn aside_key(&self, bot: &str, at: &str, proposal: &ProposalView) -> Option<String> {
         let picked = self.company.as_ref()?;
-        Some(format!("{}/{}/@{bot}/{at}", picked.computer, picked.company))
+        let titles: Vec<&str> = proposal.tasks.iter().map(|task| task.title.as_str()).collect();
+        Some(format!("{}/{}/@{bot}/{at}/{}", picked.computer, picked.company, titles.join("\u{1f}")))
+    }
+
+    /// Whether card `key` has stayed as it is long enough to take a press.
+    fn card_settled(&self, key: &str) -> bool {
+        self.propose.placed.get(key).is_some_and(|(_, since)| since.elapsed() >= SETTLE)
     }
 
     fn aside(&mut self) -> &mut HashSet<String> {
@@ -51,11 +77,13 @@ impl Root {
         cx.notify();
     }
 
-    /// Make or Start: `requests` go one after another, then the conversation reads again.
-    fn press(&mut self, key: String, requests: Vec<Request>, cx: &mut Context<Self>) {
-        if self.propose.pressing.is_some() {
+    /// Make or Start on card `card`: `requests` go one after another, then the conversation
+    /// reads again; only then can the card be pressed again.
+    fn press(&mut self, card: &str, key: String, requests: Vec<Request>, cx: &mut Context<Self>) {
+        if self.propose.pressing.is_some() || !self.card_settled(card) {
             return;
         }
+        let Some(Conv::Dm { id: bot, .. }) = self.thread.as_ref().map(|thread| thread.conv.clone()) else { return };
         let Some(picked) = self.company.clone() else { return };
         let Some(computer) = self.computers.iter().find(|computer| computer.mac.computer.key == picked.computer) else { return };
         let (mac, name) = (computer.mac.clone(), computer.name().to_string());
@@ -72,27 +100,43 @@ impl Root {
                     }
                 }
             }
+            let turns = mac.call(Request::Dm { company: picked.company.clone(), bot: bot.clone(), limit: SHOWN }).await;
             let _ = this.update(cx, |this, cx| {
+                if let Ok(Ok(value)) = turns
+                    && let Some(thread) = this.thread.as_mut().filter(|thread| matches!(&thread.conv, Conv::Dm { id, .. } if *id == bot))
+                    && this.company.as_ref() == Some(&picked)
+                {
+                    thread.lines = view::list::<TurnView>(value).into_iter().map(Line::from).collect();
+                }
                 this.propose.pressing = None;
                 if !failed.is_empty() {
                     this.propose.error = Some((key, failed.join(" ")));
                 }
-                this.refresh_dm(cx);
                 cx.notify();
             });
         })
         .detach();
     }
 
-    /// The card for answer `at` in the DM with bot `bot`, or None once set aside.
-    pub fn proposal_card(&mut self, bot: &str, at: &str, proposal: &ProposalView, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let company = self.company.as_ref()?.company.clone();
-        let aside_key = self.aside_key(bot, at)?;
+    /// The card for answer `at`, line `ix` of the DM with bot `bot`, or None once set aside.
+    pub fn proposal_card(&mut self, bot: &str, ix: usize, at: &str, proposal: &ProposalView, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let picked = self.company.clone()?;
+        let company = picked.company.clone();
+        let aside_key = self.aside_key(bot, at, proposal)?;
         if !proposal.made && self.aside().contains(&aside_key) {
             return None;
         }
+        let card_id = card_key(bot, ix, at);
+        // Appeared, moved, or turned from proposed to made: presses wait from now.
+        if self.propose.placed.get(&card_id).map(|(made, _)| *made) != Some(proposal.made) {
+            self.propose.placed.insert(card_id.clone(), (proposal.made, Instant::now()));
+        }
+        // Only a computer that checks what was shown is offered Make and Start.
+        let revision = self.computers.iter().find(|computer| computer.mac.computer.key == picked.computer).and_then(|computer| computer.revision);
+        let checks = revision.is_some_and(|revision| revision >= CHECKS_SHOWN);
+        let on = self.computers.iter().find(|computer| computer.mac.computer.key == picked.computer).map(|computer| computer.name().to_string()).unwrap_or_default();
         let pressing = self.propose.pressing.clone();
-        let error = self.propose.error.as_ref().filter(|(key, _)| key == at || proposal.tasks.iter().any(|task| task.id.as_deref() == Some(key.as_str()))).map(|(_, why)| why.clone());
+        let error = self.propose.error.as_ref().filter(|(key, _)| *key == card_id || proposal.tasks.iter().any(|task| task.id.as_deref() == Some(key.as_str()))).map(|(_, why)| why.clone());
         let n = proposal.tasks.len();
         let all_todo = proposal.tasks.iter().all(|task| task.line == "In To do");
 
@@ -120,12 +164,13 @@ impl Root {
         for task in &proposal.tasks {
             let who = if proposal.made && !task.line.is_empty() { format!("{} · {}", task.assignee_name, lower_first(&task.line)) } else { task.assignee_name.clone() };
             let starting = task.id.is_some() && pressing.as_deref() == task.id.as_deref();
-            let start = (task.can_start && !hidden(task)).then(|| {
+            let start = (checks && task.can_start && !hidden(task)).then(|| {
                 let id = task.id.clone().unwrap_or_default();
-                let (company, bot) = (company.clone(), bot.to_string());
+                let (company, bot, card) = (company.clone(), bot.to_string(), card_id.clone());
+                let request = Request::StartTask { company, bot, task: id.clone(), title: task.title.clone(), brief: task.brief.clone() };
                 style::small(gpui::SharedString::from(format!("start-{id}")), if starting { "Starting" } else { "Start" }, false)
                     .disabled(pressing.is_some())
-                    .on_click(cx.listener(move |this, _, _, cx| this.press(id.clone(), vec![Request::StartTask { company: company.clone(), bot: bot.clone(), task: id.clone() }], cx)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.press(&card, id.clone(), vec![request.clone()], cx)))
             });
             card = card.child(
                 div()
@@ -145,6 +190,8 @@ impl Root {
                             .flex_col()
                             .gap(px(6.))
                             .child(div().text_size(px(16.)).line_height(px(21.)).font_weight(FontWeight::MEDIUM).text_color(color(TEXT)).child(loomfox_link::visible::shown(&task.title)))
+                            // What the bot is told, whole: Make and Start send exactly this back.
+                            .when(!task.brief.trim().is_empty(), |s| s.child(div().text_size(px(14.)).line_height(px(19.)).text_color(color(SOFT)).child(loomfox_link::visible::shown(&task.brief))))
                             .child(div().flex().items_center().gap(px(6.)).text_size(px(14.)).text_color(color(MUTED)).child(face(&task.assignee_name, 18.)).child(who)),
                     )
                     .children(start),
@@ -163,10 +210,14 @@ impl Root {
                     .text_color(color(ORANGE))
                     .child("A task here has characters that don’t show as themselves, drawn as their codes. Make and start it on your computer."),
             );
+        } else if !checks && !proposal.made && proposal.error.is_none() {
+            card = card.child(div().px(px(14.)).py(px(12.)).text_size(px(14.)).line_height(px(19.)).text_color(color(DIM)).child(format!("Update Loomfox on {on} to make these from your phone.")));
         } else if !proposal.made && error.is_none() && proposal.error.is_none() {
-            let making = pressing.as_deref() == Some(at);
+            let making = pressing.as_deref() == Some(card_id.as_str());
             let label = if making { "Making".to_string() } else if n == 1 { "Make the task".to_string() } else { format!("Make {n} tasks") };
-            let (make_company, make_bot, turn) = (company.clone(), bot.to_string(), at.to_string());
+            let shown: Vec<ShownTask> = proposal.tasks.iter().map(ShownTask::from).collect();
+            let make = Request::MakeTasks { company: company.clone(), bot: bot.to_string(), turn: at.to_string(), shown };
+            let card_key = card_id.clone();
             card = card
                 .child(
                     div()
@@ -176,30 +227,31 @@ impl Root {
                         .gap(px(8.))
                         .px(px(14.))
                         .pt(px(12.))
-                        .child(style::small(gpui::SharedString::from(format!("make-{at}")), label, true).disabled(pressing.is_some()).on_click(cx.listener(move |this, _, _, cx| {
-                            this.press(turn.clone(), vec![Request::MakeTasks { company: make_company.clone(), bot: make_bot.clone(), turn: turn.clone() }], cx)
+                        .child(style::small(gpui::SharedString::from(format!("make-{card_id}")), label, true).disabled(pressing.is_some()).on_click(cx.listener(move |this, _, _, cx| {
+                            this.press(&card_key, card_key.clone(), vec![make.clone()], cx)
                         })))
                         // Edit: tell the bot what to change, in the conversation.
-                        .child(style::small(gpui::SharedString::from(format!("edit-{at}")), "Edit", false).on_click(cx.listener(|this, _, window, cx| this.edit_proposal(window, cx))))
-                        .child(style::small(gpui::SharedString::from(format!("aside-{at}")), "Not now", false).on_click(cx.listener(move |this, _, _, cx| this.set_aside(aside_key.clone(), cx)))),
+                        .child(style::small(gpui::SharedString::from(format!("edit-{card_id}")), "Edit", false).on_click(cx.listener(|this, _, window, cx| this.edit_proposal(window, cx))))
+                        .child(style::small(gpui::SharedString::from(format!("aside-{card_id}")), "Not now", false).on_click(cx.listener(move |this, _, _, cx| this.set_aside(aside_key.clone(), cx)))),
                 )
                 .child(div().px(px(14.)).pt(px(10.)).pb(px(12.)).text_size(px(13.5)).line_height(px(18.)).text_color(color(DIM)).child("Making them only adds them to To do. Nothing starts until you press Start."));
-        } else if proposal.made {
-            let startable: Vec<String> = proposal.tasks.iter().filter(|task| task.can_start && !hidden(task)).filter_map(|task| task.id.clone()).collect();
+        } else if proposal.made && checks {
+            let startable: Vec<&ProposedTask> = proposal.tasks.iter().filter(|task| task.can_start && !hidden(task) && task.id.is_some()).collect();
             if startable.len() > 1 {
-                let label = if pressing.as_deref() == Some(at) {
+                let label = if pressing.as_deref() == Some(card_id.as_str()) {
                     "Starting".to_string()
                 } else if startable.len() == 2 {
                     "Start both".to_string()
                 } else {
                     format!("Start all {}", startable.len())
                 };
-                let (key, bot) = (at.to_string(), bot.to_string());
-                card = card.child(div().flex().px(px(14.)).py(px(12.)).child(style::small(gpui::SharedString::from(format!("start-all-{at}")), label, true).disabled(pressing.is_some()).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        let requests = startable.iter().map(|id| Request::StartTask { company: company.clone(), bot: bot.clone(), task: id.clone() }).collect();
-                        this.press(key.clone(), requests, cx)
-                    },
+                let requests: Vec<Request> = startable
+                    .iter()
+                    .map(|task| Request::StartTask { company: company.clone(), bot: bot.to_string(), task: task.id.clone().unwrap_or_default(), title: task.title.clone(), brief: task.brief.clone() })
+                    .collect();
+                let key = card_id.clone();
+                card = card.child(div().flex().px(px(14.)).py(px(12.)).child(style::small(gpui::SharedString::from(format!("start-all-{card_id}")), label, true).disabled(pressing.is_some()).on_click(cx.listener(
+                    move |this, _, _, cx| this.press(&key, key.clone(), requests.clone(), cx),
                 ))));
             }
         }
@@ -218,17 +270,11 @@ impl Root {
         cx.notify();
     }
 
-    /// Reads the open DM again after a press.
-    fn refresh_dm(&mut self, cx: &mut Context<Self>) {
-        if self.thread.as_ref().is_some_and(|thread| matches!(thread.conv, Conv::Dm { .. })) {
-            self.refresh_thread(cx);
-        }
-    }
 }
 
 /// Whether a task's words hold anything that doesn't print as itself; missing reads as hidden.
 fn hidden(task: &ProposedTask) -> bool {
-    task.hidden || loomfox_link::visible::hides_anything(&task.title)
+    task.hidden || loomfox_link::visible::hides_anything(&task.title) || loomfox_link::visible::hides_anything(&task.brief)
 }
 
 /// "In To do" → "in To do".

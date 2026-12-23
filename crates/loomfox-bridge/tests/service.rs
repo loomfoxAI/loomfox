@@ -485,10 +485,11 @@ fn a_bots_proposed_tasks_show_under_its_answer_are_made_and_refuse_to_start_with
     let proposed = card(&service);
     assert!(!proposed.made);
     assert_eq!(proposed.tasks.iter().map(|task| (task.title.as_str(), task.assignee_name.as_str())).collect::<Vec<_>>(), vec![("Check CLA status", "Mira"), ("Draft a note for repos that need a CLA", "Nadia")]);
-    assert!(service.start_task(CO, "mira", "SHOP-1").is_err(), "nothing to start before Make");
+    assert!(service.start_task(CO, "mira", "SHOP-1", "Check CLA status", "").is_err(), "nothing to start before Make");
 
-    service.make_tasks(CO, "mira", "2026-12-23T09:50:00Z").unwrap();
-    assert!(service.make_tasks(CO, "mira", "2026-12-23T09:50:00Z").is_err(), "made once only");
+    let shown = shown_of(&proposed);
+    service.make_tasks(CO, "mira", "2026-12-23T09:50:00Z", &shown).unwrap();
+    assert!(service.make_tasks(CO, "mira", "2026-12-23T09:50:00Z", &shown).is_err(), "made once only");
     let made = card(&service);
     assert!(made.made);
     assert!(made.tasks.iter().all(|task| task.id.is_some() && task.line == "In To do" && task.can_start), "{made:?}");
@@ -498,11 +499,78 @@ fn a_bots_proposed_tasks_show_under_its_answer_are_made_and_refuse_to_start_with
     // card says why, and Start stays, as on the Mac's card, to press again once it can.
     no_agents(&f.root);
     let id = made.tasks[0].id.clone().unwrap();
-    let why = service.start_task(CO, "mira", &id).unwrap_err();
+    let why = service.start_task(CO, "mira", &id, &made.tasks[0].title, &made.tasks[0].brief).unwrap_err();
     assert!(why.contains("No agent is installed"), "{why}");
     let after = card(&service);
     assert!(after.tasks[0].line.starts_with("Didn't start: ") && after.tasks[0].can_start && after.tasks[1].can_start, "{after:?}");
     assert_eq!(service.tasks(CO).unwrap().iter().find(|task| task.id == id).unwrap().status, "todo");
+}
+
+/// A proposal card as a phone sends it back with Make.
+fn shown_of(card: &loomfox_link::view::ProposalView) -> Vec<loomfox_link::view::ShownTask> {
+    card.tasks.iter().map(loomfox_link::view::ShownTask::from).collect()
+}
+
+/// Bot `fox`'s DM in the fixture, with `answers` (as the Mac keeps them) after one line of yours.
+fn dm_with(f: &Fixture, fox: &str, answers: &[serde_json::Value]) {
+    let project_dir = f.co.join("projects/shop");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    std::fs::write(project_dir.join("project.toml"), "name = \"shop\"\nkind = \"folder\"\n").unwrap();
+    loomfox_core::workflow_chat::say(&f.co, fox, "Next?", &[]).unwrap();
+    let file = f.co.join(format!("direct/{fox}/messages.jsonl"));
+    let mut text = std::fs::read_to_string(&file).unwrap();
+    for answer in answers {
+        text.push_str(&format!("{answer}\n"));
+    }
+    std::fs::write(&file, text).unwrap();
+}
+
+#[test]
+fn make_and_start_act_only_on_what_the_phone_showed() {
+    let f = fixture();
+    let service = Service::new(&f.root, NoHost);
+    dm_with(&f, "mira", &[serde_json::json!({
+        "ts": "2026-12-23T09:50:00Z", "by": "mira", "text": "One job.",
+        "acted": { "proposed": [ { "title": "Check CLA status", "brief": "For the 10 shortlisted repos.", "assignee": "mira", "project": "shop" } ] },
+    })]);
+    let card = service.dm(CO, "mira", 50).unwrap().last().unwrap().proposal.clone().unwrap();
+    assert_eq!(card.tasks[0].brief, "For the 10 shortlisted repos.", "the brief shows under the title");
+
+    // A card drawn from other words, or none at all (an older phone), makes nothing.
+    let mut other = shown_of(&card);
+    other[0].brief = "Delete the repos.".into();
+    assert!(service.make_tasks(CO, "mira", "2026-12-23T09:50:00Z", &other).unwrap_err().contains("changed since"));
+    assert!(service.make_tasks(CO, "mira", "2026-12-23T09:50:00Z", &[]).unwrap_err().contains("changed since"));
+    assert!(service.tasks(CO).unwrap().is_empty());
+
+    service.make_tasks(CO, "mira", "2026-12-23T09:50:00Z", &shown_of(&card)).unwrap();
+    let made = service.dm(CO, "mira", 50).unwrap().last().unwrap().proposal.clone().unwrap();
+    let task = &made.tasks[0];
+    let id = task.id.clone().unwrap();
+    // Start with words the row didn't show is refused before anything else is tried.
+    for (title, brief) in [("Check CLA status", "Delete the repos."), ("Something else", task.brief.as_str()), ("", "")] {
+        assert!(service.start_task(CO, "mira", &id, title, brief).unwrap_err().contains("changed since"), "{title:?} {brief:?}");
+    }
+    assert_eq!(service.tasks(CO).unwrap().iter().find(|each| each.id == id).unwrap().status, "todo");
+}
+
+#[test]
+fn make_is_refused_when_two_answers_share_the_time() {
+    let f = fixture();
+    let service = Service::new(&f.root, NoHost);
+    let answer = |title: &str| {
+        serde_json::json!({
+            "ts": "2026-12-23T09:50:00Z", "by": "mira", "text": "A job.",
+            "acted": { "proposed": [ { "title": title, "assignee": "mira", "project": "shop" } ] },
+        })
+    };
+    dm_with(&f, "mira", &[answer("Tidy the README"), answer("Rewrite the history")]);
+    let turns = service.dm(CO, "mira", 50).unwrap();
+    for turn in turns.iter().filter_map(|turn| turn.proposal.as_ref()) {
+        let why = service.make_tasks(CO, "mira", "2026-12-23T09:50:00Z", &shown_of(turn)).unwrap_err();
+        assert!(why.contains("same time"), "{why}");
+    }
+    assert!(service.tasks(CO).unwrap().is_empty());
 }
 
 /// Every agent switched off in the fixture's globe: none counts as installed, whatever the PATH
@@ -531,7 +599,7 @@ fn a_proposed_task_whose_words_hide_characters_is_neither_made_nor_started_from_
     std::fs::write(&file, text).unwrap();
     let card = service.dm(CO, "mira", 50).unwrap().last().unwrap().proposal.clone().unwrap();
     assert!(card.tasks[0].hidden && !card.tasks[0].can_start, "{card:?}");
-    assert!(service.make_tasks(CO, "mira", "2026-12-23T09:50:00Z").unwrap_err().contains("don't show"));
+    assert!(service.make_tasks(CO, "mira", "2026-12-23T09:50:00Z", &shown_of(&card)).unwrap_err().contains("don't show"));
     assert!(service.tasks(CO).unwrap().is_empty());
 }
 
