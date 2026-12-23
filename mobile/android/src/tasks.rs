@@ -1,23 +1,46 @@
-//! Tasks: the picked company's board, read only (boards v1-tasks-1 and v1-tasks-2). Status
-//! changes happen on a computer. A computer on revision 2 also tells who made a task, its bots
-//! and its latest steps; an older one leaves the page to what the list knows.
+//! Tasks: the picked company's board (boards v1-tasks-1 and v1-tasks-2). A computer on revision
+//! 2 also tells who made a task, its bots and its latest steps; an older one leaves the page to
+//! what the list knows. On a revision 4 computer the task page moves a task (To do, Doing, In
+//! review, Done) and starts a To do task on its bot, each bound to the page as drawn. Discarding,
+//! and approving work that merges, stay on a computer.
 
-use gpui::{AnyElement, Context, Div, FontWeight, HighlightStyle, SharedString, StyledText, Window, div, prelude::*, px};
+use std::time::Instant;
+
+use gpui::{AnyElement, Context, Div, FontWeight, HighlightStyle, SharedString, StyledText, Task, Window, div, prelude::*, px};
 use loomfox_link::proto::Request;
 
+use crate::android::bottom_sheet::BottomSheet;
 use crate::android::top_app_bar::TopAppBar;
 use crate::app::{Net, Root, problem_words, update_root};
-use crate::icons::{CHECK, CHEVRON_LEFT, CHEVRON_RIGHT, FOLDER, HASH, LOADER_CIRCLE, SETTINGS, icon};
+use crate::icons::{CHECK, CHEVRON_DOWN, CHEVRON_LEFT, CHEVRON_RIGHT, FOLDER, HASH, LOADER_CIRCLE, SETTINGS, icon};
 use crate::link::Problem;
 use crate::needs::{face, offline_state, pill, tag};
 use crate::style::{self, BODY, CARD, CARD_EDGE, DIM, LINE, LINK, MUTED, OK, ORANGE, RAISED, REVIEW, RUN, SOFT, TEXT, color};
 use crate::touch::safe_area;
 use crate::view::{self, TaskView};
-use loomfox_link::view::TaskDetail;
+use loomfox_link::view::{ShownTask, TaskDetail};
 use crate::{probe, when};
 
 /// The board's columns, in the order the phone lists them: what moves first.
 const ORDER: [(&str, &str); 4] = [("doing", "Doing"), ("review", "Review"), ("todo", "To do"), ("done", "Done")];
+
+/// The first revision that checks a move or a Start against the page the phone drew.
+const CHECKS_SHOWN: u32 = 4;
+
+/// Moving and starting the open task.
+#[derive(Default)]
+pub struct TaskControl {
+    /// The status picker is up, with the status and page it opened on: a move sends these,
+    /// never what the page says by the time a status is tapped.
+    pub picked: Option<(String, ShownTask)>,
+    /// A move or Start under way: held until the page has been read again after it.
+    pub acting: bool,
+    /// What came of the last one.
+    pub note: Option<(String, bool)>,
+    /// What the page drew ([`TaskDetail::drawn`]) and since when: a tap counts only once it
+    /// has stayed the same for [`crate::app::SETTLE`].
+    drawn: Option<(String, Instant)>,
+}
 
 /// The picked company's tasks, as last heard.
 #[derive(Default)]
@@ -63,11 +86,19 @@ impl Root {
     /// Opens a task in full and asks its computer for the rest of it (revision 2). An older
     /// computer refuses the request; the page then shows what the list has.
     pub fn open_task(&mut self, key: (String, String), cx: &mut Context<Self>) {
-        self.task_open = Some(key.clone());
+        self.task_open = Some(key);
         self.task_detail = None;
+        self.task_ctl = TaskControl::default();
         cx.notify();
-        let Some(picked) = self.company.clone() else { return };
-        let Some(computer) = self.computers.iter().find(|computer| computer.mac.computer.key == picked.computer) else { return };
+        self.refresh_task(cx).detach();
+    }
+
+    /// Reads the open task again. A page that changed closes the status picker, which was
+    /// opened on what it said before, and its taps wait [`crate::app::SETTLE`] from now.
+    pub fn refresh_task(&mut self, cx: &mut Context<Self>) -> Task<()> {
+        let Some(key) = self.task_open.clone() else { return Task::ready(()) };
+        let Some(picked) = self.company.clone() else { return Task::ready(()) };
+        let Some(computer) = self.computers.iter().find(|computer| computer.mac.computer.key == picked.computer) else { return Task::ready(()) };
         let mac = computer.mac.clone();
         cx.spawn(async move |this, cx| {
             let answer = mac.call(Request::Task { company: picked.company.clone(), id: key.1.clone() }).await;
@@ -83,13 +114,121 @@ impl Root {
                     if let Some(detail) = detail.as_ref().filter(|_| key.0.is_empty()) {
                         this.task_open = Some((detail.task.project.clone(), key.1.clone()));
                     }
-                    this.task_detail = detail;
-                    cx.notify();
+                    if detail.is_some() && detail != this.task_detail {
+                        this.task_ctl.drawn = detail.as_ref().map(|detail| (detail.drawn(), Instant::now()));
+                        this.task_ctl.picked = None;
+                        this.task_detail = detail;
+                        cx.notify();
+                    }
                 }
             });
         })
+    }
+
+    /// Whether the open task's computer takes moves and Start checked against the page.
+    fn can_change(&self) -> bool {
+        let Some(picked) = self.company.as_ref() else { return false };
+        self.computers.iter().find(|computer| computer.mac.computer.key == picked.computer).and_then(|computer| computer.revision).is_some_and(|revision| revision >= CHECKS_SHOWN)
+    }
+
+    /// Whether the page has stayed the same long enough to take a tap: one that lands just as
+    /// it changed was meant for what was there before.
+    fn task_settled(&self) -> bool {
+        match (&self.task_detail, &self.task_ctl.drawn) {
+            (Some(detail), Some((drawn, since))) => *drawn == detail.drawn() && since.elapsed() >= crate::app::SETTLE,
+            _ => false,
+        }
+    }
+
+    /// Opens the status picker on the page as it is now.
+    fn open_status_picker(&mut self, cx: &mut Context<Self>) {
+        if self.task_ctl.acting || !self.task_settled() {
+            return;
+        }
+        let Some(detail) = &self.task_detail else { return };
+        self.task_ctl.picked = Some((detail.task.status.clone(), ShownTask::from(&detail.task)));
+        cx.notify();
+    }
+
+    /// Moves the open task to `to`, from the status and page the picker opened on.
+    fn move_task(&mut self, to: &'static str, cx: &mut Context<Self>) {
+        let Some((from, shown)) = self.task_ctl.picked.take() else { return };
+        if self.task_ctl.acting {
+            return;
+        }
+        let (Some(picked), Some((_, id))) = (self.company.clone(), self.task_open.clone()) else { return };
+        let Some(computer) = self.computers.iter().find(|computer| computer.mac.computer.key == picked.computer) else { return };
+        let (mac, on) = (computer.mac.clone(), computer.name().to_string());
+        self.task_ctl.acting = true;
+        self.task_ctl.note = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let answer = mac.call(Request::SetTaskStatus { company: picked.company.clone(), task: id, from, to: to.into(), shown }).await.unwrap_or(Err(Problem::Unreachable));
+            let note = match answer {
+                Ok(_) => (format!("Moved to {}.", status_name(to)), false),
+                Err(problem) => (problem_words(&problem, &on), true),
+            };
+            this.after_task_press(note, cx).await;
+        })
         .detach();
     }
+
+    /// Starts the open To do task on its bot, as the page draws it.
+    fn start_task_work(&mut self, cx: &mut Context<Self>) {
+        if self.task_ctl.acting || !self.task_settled() {
+            return;
+        }
+        let Some(detail) = self.task_detail.clone() else { return };
+        let Some(bot) = detail.task.bot_id.clone() else { return };
+        let Some(picked) = self.company.clone() else { return };
+        let Some(computer) = self.computers.iter().find(|computer| computer.mac.computer.key == picked.computer) else { return };
+        let (mac, on) = (computer.mac.clone(), computer.name().to_string());
+        let name = detail.task.bot.clone().unwrap_or_default();
+        self.task_ctl.acting = true;
+        self.task_ctl.note = None;
+        cx.notify();
+        let request = Request::StartWork {
+            company: picked.company.clone(),
+            task: detail.task.id.clone(),
+            bot,
+            title: detail.task.title.clone(),
+            body: detail.task.body.clone(),
+            project_id: detail.task.project_id.clone(),
+        };
+        cx.spawn(async move |this, cx| {
+            let answer = mac.call(request).await.unwrap_or(Err(Problem::Unreachable));
+            let note = match answer {
+                Ok(_) => (format!("{name} started on it."), false),
+                Err(problem) => (format!("{name} didn’t start: {}", problem_words(&problem, &on)), true),
+            };
+            this.after_task_press(note, cx).await;
+        })
+        .detach();
+    }
+}
+
+/// After a move or Start: the note, then the page and the board read again before another
+/// press counts.
+trait AfterPress {
+    async fn after_task_press(&self, note: (String, bool), cx: &mut gpui::AsyncApp);
+}
+
+impl AfterPress for gpui::WeakEntity<Root> {
+    async fn after_task_press(&self, note: (String, bool), cx: &mut gpui::AsyncApp) {
+        let Ok(read) = self.update(cx, |this, cx| {
+            this.task_ctl.note = Some(note);
+            this.refresh_tasks(cx);
+            this.refresh_task(cx)
+        }) else { return };
+        read.await;
+        let _ = self.update(cx, |this, cx| {
+            this.task_ctl.acting = false;
+            cx.notify();
+        });
+    }
+}
+
+impl Root {
 
     /// The Tasks tab: the board by column, Doing first.
     pub fn tasks_page(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -159,8 +298,12 @@ impl Root {
         let top = safe_area(window, cx).top;
         let bottom = safe_area(window, cx).bottom;
         let Some((project, id)) = self.task_open.clone() else { return div() };
-        let listed = self.tasks.items.iter().find(|task| task.project == project && task.id == id).cloned();
-        let Some(task) = listed.or_else(|| self.task_detail.as_ref().filter(|detail| detail.task.id == id).map(|detail| detail.task.clone())) else { return div() };
+        // The page in full when there is one: it is what a move or Start binds, so it is what
+        // the page draws.
+        let full = self.task_detail.as_ref().filter(|detail| detail.task.id == id && (project.is_empty() || detail.task.project == project)).map(|detail| detail.task.clone());
+        let listed = || self.tasks.items.iter().find(|task| task.project == project && task.id == id).cloned();
+        let Some(task) = full.or_else(listed) else { return div() };
+        let controls = self.can_change() && self.task_detail.as_ref().is_some_and(|detail| detail.task.id == task.id);
         let root = Root::weak(cx);
         let back = div()
             .id("task-back")
@@ -183,14 +326,32 @@ impl Root {
                 })
             });
 
-        probe::say_with(|| format!("{} {}", task.id, task.title));
-        probe::say(task.body.trim());
+        probe::say_with(|| format!("{} {}", task.id, loomfox_link::visible::shown(&task.title)));
+        probe::say_with(|| loomfox_link::visible::shown(task.body.trim()));
         let (word, tint) = status_word(&task.status);
         let facts = div()
             .flex()
             .flex_col()
             .gap(px(10.))
-            .child(fact("Status", pill(word, tint, None)))
+            .child(fact(
+                "Status",
+                // On a computer that takes moves from a phone, the status opens the picker.
+                if controls {
+                    div()
+                        .id("task-status")
+                        .relative()
+                        .children(probe::target(|| "task-status"))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(pill(word, tint, None))
+                        .child(icon(CHEVRON_DOWN).size(px(16.)).text_color(color(DIM)))
+                        .on_click(cx.listener(|this, _, _, cx| this.open_status_picker(cx)))
+                        .into_any_element()
+                } else {
+                    pill(word, tint, None).into_any_element()
+                },
+            ))
             .child(fact("Project", tag(FOLDER, task.project.clone()).text_size(px(15.)).text_color(color(BODY))))
             // Only a bot is named as maker: the task file is one bots can write, so it never says "You".
             .children(self.task_detail.as_ref().filter(|detail| !detail.made_by.is_empty()).map(|detail| {
@@ -211,15 +372,16 @@ impl Root {
                     .font_weight(FontWeight::BOLD)
                     .text_color(color(TEXT))
                     .child({
-                        // The id leads the title in the same run of text, dimmer and lighter.
-                        let text = format!("{} {}", task.id, task.title);
+                        // The id leads the title in the same run of text, dimmer and lighter. Its
+                        // words draw any character that doesn't show as itself as its code.
+                        let text = format!("{} {}", task.id, loomfox_link::visible::shown(&task.title));
                         let id = HighlightStyle { color: Some(color(DIM)), font_weight: Some(FontWeight::SEMIBOLD), ..Default::default() };
                         StyledText::new(text).with_highlights([(0..task.id.len(), id)])
                     }),
             )
             .child(facts);
         if !task.body.trim().is_empty() {
-            page = page.child(div().text_size(px(15.5)).line_height(px(22.)).text_color(color(SOFT)).child(task.body.trim().to_string()));
+            page = page.child(div().text_size(px(15.5)).line_height(px(22.)).text_color(color(SOFT)).child(loomfox_link::visible::shown(task.body.trim())));
         }
         match self.task_detail.clone() {
             Some(detail) => {
@@ -317,6 +479,25 @@ impl Root {
 
         let can_make = self.task_detail.as_ref().is_some_and(|detail| detail.channel.is_none());
         let make_sheet = self.make_sheet(cx).into_any_element();
+        let status_sheet = self.status_sheet(&task, cx).into_any_element();
+        // Start, for a To do task with a bot. Words that could hide what the bot is told start
+        // only from the computer.
+        let hidden = loomfox_link::visible::hides_anything(&task.title) || loomfox_link::visible::hides_anything(&task.body);
+        let todo = task.status == "todo";
+        let start = (controls && todo && !hidden && task.bot_id.is_some()).then(|| {
+            style::primary("task-start", format!("Start {}", task.bot.clone().unwrap_or_default()))
+                .disabled(self.task_ctl.acting)
+                .on_click(cx.listener(|this, _, _, cx| this.start_task_work(cx)))
+        });
+        let foot = if controls { "Discarding, and approving work that merges, happen on a computer." } else { "Other changes happen on a computer." };
+        probe::say(foot);
+        let note = self.task_ctl.note.clone();
+        if let Some((note, _)) = &note {
+            probe::say(note);
+        }
+        if hidden && todo {
+            probe::say("Its words have characters that don’t show as themselves, drawn as their codes above. Start it on your computer.");
+        }
         div()
             .size_full()
             .flex()
@@ -343,9 +524,58 @@ impl Root {
                                 .on_click(cx.listener(|this, _, window, cx| this.ask_make_channel(window, cx))),
                         )
                     })
-                    .child(div().text_center().text_size(px(13.5)).line_height(px(19.)).text_color(color(DIM)).child("Other changes happen on a computer.")),
+                    .when(hidden && todo, |s| {
+                        s.child(div().text_center().text_size(px(14.)).line_height(px(20.)).text_color(color(ORANGE)).child("Its words have characters that don’t show as themselves, drawn as their codes above. Start it on your computer."))
+                    })
+                    .children(start)
+                    .children(note.map(|(note, bad)| div().text_center().text_size(px(14.)).line_height(px(20.)).text_color(color(if bad { style::BAD } else { SOFT })).child(note)))
+                    .child(div().text_center().text_size(px(13.5)).line_height(px(19.)).text_color(color(DIM)).child(foot)),
             )
             .child(make_sheet)
+            .child(status_sheet)
+    }
+}
+
+impl Root {
+    /// The status picker: every status but the one it opened on. Discarding stays on a computer.
+    fn status_sheet(&mut self, task: &TaskView, cx: &mut Context<Self>) -> impl IntoElement {
+        let root = Root::weak(cx);
+        let mut sheet = BottomSheet::new("task-status", self.task_ctl.picked.is_some()).title(format!("Move {}", task.id)).on_dismiss(move |_, cx| {
+            update_root(&root, cx, |root, cx| {
+                root.task_ctl.picked = None;
+                cx.notify();
+            })
+        });
+        let Some((from, _)) = self.task_ctl.picked.clone() else { return sheet };
+        let mut rows = div().px(px(8.)).pb(px(12.)).flex().flex_col();
+        for to in ["todo", "doing", "review", "done"] {
+            if to == from {
+                continue;
+            }
+            let tint = status_word(to).1;
+            let word = status_name(to);
+            rows = rows.child(
+                div()
+                    .id(SharedString::from(format!("move-{to}")))
+                    .relative()
+                    .min_h(px(52.))
+                    .px(px(12.))
+                    .rounded(px(14.))
+                    .flex()
+                    .items_center()
+                    .gap(px(14.))
+                    .active(|s| s.bg(color(RAISED)))
+                    .child(div().size(px(10.)).rounded_full().bg(color(tint)))
+                    .children(probe::target(|| format!("move-{to}")))
+                    .child({
+                        probe::say(word);
+                        div().flex_1().text_size(px(16.)).text_color(color(TEXT)).child(word)
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| this.move_task(to, cx))),
+            );
+        }
+        sheet = sheet.child(rows);
+        sheet
     }
 }
 
@@ -412,6 +642,16 @@ fn status_word(status: &str) -> (&'static str, u32) {
         "review" => ("Review", REVIEW),
         "done" => ("Done", OK),
         _ => ("To do", MUTED),
+    }
+}
+
+/// A status as the picker names it.
+fn status_name(status: &str) -> &'static str {
+    match status {
+        "doing" => "Doing",
+        "review" => "In review",
+        "done" => "Done",
+        _ => "To do",
     }
 }
 

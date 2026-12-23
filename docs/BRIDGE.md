@@ -155,8 +155,8 @@ inside it by revision, `loomfox_link::view::REVISION`:
   check. `set_task_status` sends `shown`, the task page as drawn, and `start_work` sends the
   `project_id` it showed; the computer refuses either when the task no longer matches, checked
   inside the move or start on the record it changes. Projects are bound by id
-  (`TaskView::project_id`, `ShownTask::project_id`), never by name, which can change. The iOS
-  status picker sends the status and page as they were when it opened, and closes when the page
+  (`TaskView::project_id`, `ShownTask::project_id`), never by name, which can change. Each
+  phone's status picker sends the status and page as they were when it opened, and closes when the page
   changes. The rule:
   every field a card draws is bound in its request. A request without them
   (a revision 3 phone) is refused. A phone offers Make and Start, and the task page's status
@@ -169,7 +169,7 @@ inside it by revision, `loomfox_link::view::REVISION`:
   conversation, or drew anything different: whether it is made, and each task's id, title,
   brief, bot, project, line and whether it may start. A card is keyed by its place in the
   conversation, never by its time alone, and stays pressed until the conversation has been read
-  again after the press. The task page (iOS) does the same for its status picker and Start, and
+  again after the press. The task page (both phones) does the same for its status picker and Start, and
   Needs you cards on both phones settle under their key plus the whole need. Each phone takes
   the fingerprint from `drawn()` on the view type (`ProposalView`, `TaskDetail`, `NeedView`),
   which serializes all of it, so a field added later is covered too.

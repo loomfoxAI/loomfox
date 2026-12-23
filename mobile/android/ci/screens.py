@@ -147,12 +147,18 @@ class Phone:
             target = self.find(prefix, contains)
             # Clear of the status bar at the top, and of the tab bar (or the gesture bar) at the
             # bottom: the list scrolls under them.
+            # A sheet covers the tab bar, and is never swiped: a swipe that starts on the dimmed
+            # page closes it. Its rows come into view as it finishes sliding up.
+            sheet = self.frame.get("overlays", 0) > 0
             tabs = [tab["y"] - tab["h"] // 2 for tab in self.targets(self.frame, "tab-")]
-            bottom = min(tabs) if tabs and not prefix.startswith("tab-") else self.height - 60
+            bottom = min(tabs) if tabs and not sheet and not prefix.startswith("tab-") else self.height - 60
             if 120 < target["y"] < bottom:
                 shell(f"input tap {target['x']} {target['y']}")
                 return target
             frame = self.frame
+            if sheet:
+                self.wait_change(frame)
+                continue
             up = target["y"] >= bottom
             a, b = (int(self.height * 0.70), int(self.height * 0.35)) if up else (int(self.height * 0.35), int(self.height * 0.70))
             shell(f"input swipe {self.width // 2} {a} {self.width // 2} {b} 300")
@@ -168,6 +174,26 @@ class Phone:
                 break
             time.sleep(POLL)
         self.wait(timeout=timeout, what="the screen to settle")
+
+    def stays(self, screen, seconds, what):
+        """Fails if the screen is ever other than `screen` (sheets included) within `seconds`:
+        for checking a tap did nothing. A bounded watch, not a sleep for timing."""
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            frame = self.read()
+            if frame and not self.matches(frame, screen, (), (), ()):
+                raise Failed(f"{what}: the screen became {frame['screen']} ({frame.get('overlays', 0)} sheets)")
+            time.sleep(POLL)
+
+    def tap_when(self, target, x, y):
+        """Starts a watch on the phone itself that taps (x, y) the moment the probe file shows
+        `target`: a tap within a frame or two of it appearing, which a read from here and a tap
+        from here could not promise. Returns the process; wait on it after acting."""
+        script = (
+            f"until run-as {APP} cat files/test-screen 2>/dev/null | grep -q '\"id\":\"{target}\"'; do :; done; "
+            f"cmd input tap {x} {y}"
+        )
+        return subprocess.Popen(["adb", "shell", script], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def tap_at(self, x, y):
         shell(f"input tap {x} {y}")
@@ -268,7 +294,8 @@ def walk(phone, code, fixture):
     port = fixture.port
     # Pairing: can't reach, expired, then paired (the code works once, so it goes last).
     log("Pairing")
-    phone.wait("pair-scan", texts=["Scan the code on your computer"])
+    # The first launch of a debug build on a cold CI emulator can take well past WAIT.
+    phone.wait("pair-scan", texts=["Scan the code on your computer"], timeout=90.0)
     phone.shot("pair-scan")
 
     # Nothing listens on the emulator's port 1.
@@ -357,7 +384,9 @@ def walk(phone, code, fixture):
     phone.shot("chats-list")
 
     phone.tap("dm-mira")
-    phone.wait("thread-dm", texts=["Is the checklist ready for a PR?", "Mira answers"], targets=["thread-input"])
+    # Mira's proposal: the second task says what it waits for, as Make will bind it.
+    phone.wait("thread-dm", texts=["Is the checklist ready for a PR?", "Mira answers", "Draft a note for repos that need a CLA signed", "Waits for: Check CLA status for the 10 shortlisted repos"], targets=["thread-input"])
+    phone.shot("chat-dm-proposal")
     phone.tap("thread-input")
     phone.type("Thanks Mira")
     phone.wait("thread-dm", targets=["thread-send"], what="Send to light up")
@@ -434,6 +463,46 @@ def walk(phone, code, fixture):
     # The sheet's name field has the keyboard: a tap on the dimmed page above closes the sheet.
     phone.tap_at(phone.width // 2, phone.height // 8)
     phone.wait("task")
+    phone.tap("task-back")
+    phone.wait("tasks")
+
+    # Task controls: a tap as the page appears does nothing; after that the status moves it.
+    log("Task controls")
+    phone.wait("tasks", texts=["List repos that need a CLA", "Tidy the README"])
+    cla = task_id("List repos that need a CLA")
+    tidy = task_id("Tidy the README")
+    phone.tap(f"task-forge-{cla}")
+    phone.wait("task", texts=[f"{cla} List repos that need a CLA", "Start Mira", "Discarding, and approving work that merges, happen on a computer."], targets=["task-status", "task-start"])
+    status = phone.find("task-status")
+    phone.shot("task-controls")
+    phone.tap("task-back")
+    phone.wait("tasks")
+    # Open it again with a watch on the phone that taps the status as soon as it is drawn.
+    watch = phone.tap_when("task-status", status["x"], status["y"])
+    try:
+        phone.tap(f"task-forge-{cla}")
+        watch.wait(timeout=WAIT)
+    except subprocess.TimeoutExpired:
+        watch.kill()
+        raise Failed("the status never showed on the task page")
+    phone.stays("task", 1.5, "a tap on the status as the page appeared")
+    phone.tap("task-status")
+    phone.wait("task+task-status", texts=[f"Move {cla}", "To do", "Doing", "In review", "Done"], targets=["move-review", "move-doing", "move-done"])
+    if phone.targets(phone.frame, "move-todo"):
+        raise Failed("the picker offers the status the task already has")
+    phone.shot("task-status-picker")
+    phone.tap("move-review")
+    phone.wait("task", texts=["Moved to In review."], what="the move to In review")
+    phone.shot("task-moved")
+    phone.tap("task-back")
+    phone.wait("tasks")
+
+    # A brief that hides a character shows its code, and offers no Start.
+    phone.tap(f"task-forge-{tidy}")
+    frame = phone.wait("task", texts=[f"{tidy} Tidy the README", "Tidy it up⟨U+202E⟩", "Start it on your computer."], targets=["task-status"])
+    if phone.targets(frame, "task-start"):
+        raise Failed("a task whose words hide characters offers Start")
+    phone.shot("task-hidden")
     phone.tap("task-back")
     phone.wait("tasks")
 

@@ -183,7 +183,11 @@ impl Root {
                     .border_b_1()
                     .border_color(color(FIELD_EDGE))
                     .child(div().mt(px(2.)).min_w(px(50.)).text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(color(DIM)).child(task.id.clone().unwrap_or_else(|| "New".into())))
-                    .child(
+                    .child({
+                        let waits = (!task.waits_for.is_empty()).then(|| format!("Waits for: {}", loomfox_link::visible::shown(&task.waits_for.join(", "))));
+                        crate::probe::say_with(|| loomfox_link::visible::shown(&task.title));
+                        crate::probe::say_with(|| loomfox_link::visible::shown(&task.brief));
+                        waits.iter().for_each(crate::probe::say);
                         div()
                             .flex_1()
                             .min_w_0()
@@ -193,9 +197,9 @@ impl Root {
                             .child(div().text_size(px(16.)).line_height(px(21.)).font_weight(FontWeight::MEDIUM).text_color(color(TEXT)).child(loomfox_link::visible::shown(&task.title)))
                             // What the bot is told, whole: Make and Start send exactly this back.
                             .when(!task.brief.trim().is_empty(), |s| s.child(div().text_size(px(14.)).line_height(px(19.)).text_color(color(SOFT)).child(loomfox_link::visible::shown(&task.brief))))
-                            .when(!task.waits_for.is_empty(), |s| s.child(div().text_size(px(14.)).line_height(px(19.)).text_color(color(SOFT)).child(format!("Waits for: {}", loomfox_link::visible::shown(&task.waits_for.join(", "))))))
-                            .child(div().flex().items_center().gap(px(6.)).text_size(px(14.)).text_color(color(MUTED)).child(face(&task.assignee_name, 18.)).child(who)),
-                    )
+                            .children(waits.map(|waits| div().text_size(px(14.)).line_height(px(19.)).text_color(color(SOFT)).child(waits)))
+                            .child(div().flex().items_center().gap(px(6.)).text_size(px(14.)).text_color(color(MUTED)).child(face(&task.assignee_name, 18.)).child(who))
+                    })
                     .children(start),
             );
         }
