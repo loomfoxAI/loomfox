@@ -122,7 +122,12 @@ impl Root {
         if order.len() > 1 {
             let rest: Vec<&str> = order[1..].iter().map(|computer| computer.name()).collect();
             let away: Vec<&str> = order[1..].iter().filter(|computer| computer.net == Net::Unreachable).map(|computer| computer.name()).collect();
-            let sub = if away.is_empty() { "Paired too".to_string() } else { format!("Paired too · {} can’t be reached", names(&away)) };
+            let sub = match (rest.len(), away.len()) {
+                (_, 0) => "Paired too".to_string(),
+                // One other computer: its name is the row's title already.
+                (1, _) => "Paired too · can’t be reached just now".to_string(),
+                _ => format!("Paired too · {} can’t be reached", names(&away)),
+            };
             group = group.child(cell(LAPTOP, names(&rest), Some(sub), false, true));
         }
 
