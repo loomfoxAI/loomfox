@@ -19,7 +19,7 @@ use crate::link::{Mac, Problem};
 use crate::pair::{Done, Pairing};
 use crate::style::{PAGE, TEXT, color};
 use crate::ui::input::{InputEvent, TextInput};
-use crate::view::{self, CompanyView, NeedView};
+use crate::view::{self, CompanyView, NeedExt, NeedView};
 use crate::{jvm, when};
 
 /// How often the screen on show is asked again.
