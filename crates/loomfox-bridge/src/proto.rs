@@ -31,6 +31,8 @@ pub fn answer<E: Env>(service: &Service<E>, request: Request) -> Result<Value, S
         Request::Tasks { company } => json(service.tasks(&company)?),
         Request::MakeTasks { company, bot, turn } => json(service.make_tasks(&company, &bot, &turn)?),
         Request::StartTask { company, bot, task } => json(service.start_task(&company, &bot, &task)?),
+        Request::SetTaskStatus { company, task, from, to } => json(service.set_task_status(&company, &task, &from, &to)?),
+        Request::StartWork { company, task, bot, title, body } => json(service.start_work(&company, &task, &bot, &title, &body)?),
         Request::About {} => json(About { computer: crate::pairing::computer_name(), revision: loomfox_link::view::REVISION }),
         Request::Portrait { company, bot } => json(service.portrait(&company, &bot)?),
         // The listener answers it, knowing which phone asks.

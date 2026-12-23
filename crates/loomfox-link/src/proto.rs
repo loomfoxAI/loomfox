@@ -109,6 +109,12 @@ pub enum Request {
     /// Starts task `task`, made from a proposal in bot `bot`'s DM, through the same checks as
     /// Start on the Mac. Since 3.
     StartTask { company: String, bot: String, task: String },
+    /// Moves task `task` from `from` (the status the phone showed: todo, doing, review, done)
+    /// to `to`, as the Mac's status picker does. Since 3.
+    SetTaskStatus { company: String, task: String, from: String, to: String },
+    /// Starts To do task `task` on bot `bot`, while it still says `title` and `body` (what the
+    /// phone showed), as Start on the Mac's task page does. Since 3.
+    StartWork { company: String, task: String, bot: String, title: String, body: String },
 }
 
 /// The answer to a [`Call`]: `ok` with the result, or `error` with why, in words.
