@@ -34,6 +34,7 @@ pub mod checks;
 pub mod checkpoint;
 pub mod notes_skill;
 pub mod cleanup;
+pub mod cloud_computer;
 pub mod devin_cloud;
 pub mod dispatch;
 pub mod finance;

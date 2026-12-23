@@ -1,0 +1,546 @@
+//! The Loomfox Cloud computer (Pro) as the app sees it: the wire shapes of
+//! `GET /v1/cloud/computer` and `GET /v1/cloud/computer/usage`, the one screen each server
+//! state shows, and the buttons each screen allows. No UI and no network here, so all of it is
+//! tested without a window.
+//!
+//! The server is the only source of numbers: hours are its seconds, money its cents, disk its
+//! gigabytes. The app formats them and never works money out itself.
+
+use serde::{Deserialize, Serialize};
+
+/// How long a cancelled computer's disk is kept, read-only, before it is deleted. Only used to
+/// show the date on the cancel sheet before the cancel; once cancelled the server's
+/// `delete_after` is shown instead.
+pub const RETAIN_DAYS: u64 = 30;
+
+/// The computer's state on the server. A state this app doesn't know fails to read, so the row
+/// keeps the last state it knew and says it can't reach Cloud.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComputerState {
+    Provisioning,
+    Suspended,
+    Running,
+    PausedPayment,
+    Retained,
+    Deleted,
+}
+
+impl ComputerState {
+    pub const ALL: [ComputerState; 6] = [
+        ComputerState::Provisioning,
+        ComputerState::Suspended,
+        ComputerState::Running,
+        ComputerState::PausedPayment,
+        ComputerState::Retained,
+        ComputerState::Deleted,
+    ];
+}
+
+/// `GET /v1/cloud/computer`. Fields under "not sent yet" are read when the server sends them
+/// and left empty until then.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Computer {
+    pub id: String,
+    pub state: ComputerState,
+    pub cpus: u32,
+    pub memory_mb: u32,
+    /// The disk as it is now, in GB.
+    pub disk_gb: i32,
+    pub max_disk_gb: i32,
+    pub region: String,
+    #[serde(default)]
+    pub pause_reason: Option<String>,
+    #[serde(default)]
+    pub awake_since: Option<String>,
+    /// None until the computer has run once.
+    #[serde(default)]
+    pub last_activity_at: Option<String>,
+    /// Set while retained: when the disk is deleted.
+    #[serde(default)]
+    pub delete_after: Option<String>,
+    pub created_at: String,
+    // Not sent yet.
+    /// When a cancel at the period's end takes effect.
+    #[serde(default)]
+    pub cancel_at: Option<String>,
+    /// The end of the Pro period paid for: when it renews.
+    #[serde(default)]
+    pub period_end: Option<String>,
+    #[serde(default)]
+    pub plan_price_cents: Option<i64>,
+    #[serde(default)]
+    pub card_last4: Option<String>,
+    /// The companies whose records are kept on this computer.
+    #[serde(default)]
+    pub stored_companies: Vec<String>,
+    /// How much of the disk is used, in GB.
+    #[serde(default)]
+    pub disk_used_gb: Option<i32>,
+}
+
+/// `GET /v1/cloud/computer/usage`: this month's (UTC) active time and what it costs past Pro.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Usage {
+    pub period_start: String,
+    pub period_end: String,
+    pub active_seconds: i64,
+    pub included_seconds: i64,
+    pub overage_seconds: i64,
+    pub overage_cents: i64,
+    pub overage_cents_per_hour: i64,
+    pub monthly_spend_cap_cents: i64,
+    pub spend_cap_reached: bool,
+}
+
+/// The one thing the Cloud computer's row and page show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Screen {
+    SettingUp,
+    /// Set up and never woken yet.
+    Ready,
+    Asleep,
+    Working,
+    /// Asleep, and won't wake until the cap is raised or the month ends.
+    PausedCap,
+    /// A payment failed; the data is kept.
+    PausedPayment,
+    /// Pro is cancelled and the computer stops at the period's end.
+    Cancelling,
+    /// Cancelled: the disk is kept read-only until it is deleted.
+    KeptReadOnly,
+    /// Deleted: nothing is shown.
+    Gone,
+}
+
+impl Screen {
+    pub const ALL: [Screen; 9] = [
+        Screen::SettingUp,
+        Screen::Ready,
+        Screen::Asleep,
+        Screen::Working,
+        Screen::PausedCap,
+        Screen::PausedPayment,
+        Screen::Cancelling,
+        Screen::KeptReadOnly,
+        Screen::Gone,
+    ];
+}
+
+/// Which screen a computer shows. Every state is matched by name, so a state added on the
+/// server doesn't compile here until it has a screen. Payment wins over the cap, and the cap
+/// over a cancel.
+#[deny(clippy::wildcard_enum_match_arm)]
+pub fn screen(computer: &Computer, usage: Option<&Usage>) -> Screen {
+    let capped = usage.is_some_and(|usage| usage.spend_cap_reached);
+    let cancelling = computer.cancel_at.is_some();
+    match computer.state {
+        ComputerState::Deleted => Screen::Gone,
+        ComputerState::Retained => Screen::KeptReadOnly,
+        ComputerState::PausedPayment => Screen::PausedPayment,
+        ComputerState::Provisioning => Screen::SettingUp,
+        ComputerState::Suspended if capped => Screen::PausedCap,
+        ComputerState::Suspended | ComputerState::Running if cancelling => Screen::Cancelling,
+        ComputerState::Running => Screen::Working,
+        ComputerState::Suspended if computer.last_activity_at.is_none() => Screen::Ready,
+        ComputerState::Suspended => Screen::Asleep,
+    }
+}
+
+/// A button on the Cloud computer's row, page or cancel sheet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Action {
+    /// Opens the computer's page.
+    Details,
+    RaiseCap,
+    UpdateCard,
+    Download,
+    /// Opens the cancel sheet.
+    CancelPro,
+    /// Change on the page's spend cap line.
+    ChangeCap,
+}
+
+/// The row's buttons, main one first.
+#[deny(clippy::wildcard_enum_match_arm)]
+pub fn row_actions(screen: Screen) -> &'static [Action] {
+    match screen {
+        Screen::SettingUp | Screen::Gone => &[],
+        Screen::Ready | Screen::Asleep | Screen::Working | Screen::Cancelling => &[Action::Details],
+        Screen::PausedCap => &[Action::RaiseCap, Action::Details],
+        Screen::PausedPayment => &[Action::UpdateCard, Action::Details],
+        Screen::KeptReadOnly => &[Action::Download, Action::Details],
+    }
+}
+
+/// The page's buttons. Cancel Pro goes once Pro is cancelled, whatever else holds.
+pub fn page_actions(computer: &Computer, usage: Option<&Usage>) -> Vec<Action> {
+    let mut actions = screen_page_actions(screen(computer, usage)).to_vec();
+    if computer.cancel_at.is_some() {
+        actions.retain(|action| *action != Action::CancelPro);
+    }
+    actions
+}
+
+#[deny(clippy::wildcard_enum_match_arm)]
+fn screen_page_actions(screen: Screen) -> &'static [Action] {
+    match screen {
+        Screen::SettingUp | Screen::Gone => &[],
+        Screen::Ready | Screen::Asleep | Screen::Working => &[Action::CancelPro, Action::ChangeCap],
+        Screen::PausedCap => &[Action::RaiseCap, Action::CancelPro, Action::ChangeCap],
+        Screen::PausedPayment => &[Action::UpdateCard, Action::CancelPro, Action::ChangeCap],
+        Screen::Cancelling => &[Action::ChangeCap],
+        Screen::KeptReadOnly => &[Action::Download],
+    }
+}
+
+/// What raises a Needs you item and a notification. It clears when the screen moves on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Alert {
+    Cap,
+    Payment,
+}
+
+impl Alert {
+    /// Its key in Needs you and the bell: one per account, whatever company is shown.
+    pub fn key(self) -> &'static str {
+        match self {
+            Alert::Cap => "cloud-computer-cap",
+            Alert::Payment => "cloud-computer-payment",
+        }
+    }
+}
+
+#[deny(clippy::wildcard_enum_match_arm)]
+pub fn alert(screen: Screen) -> Option<Alert> {
+    match screen {
+        Screen::PausedCap => Some(Alert::Cap),
+        Screen::PausedPayment => Some(Alert::Payment),
+        Screen::SettingUp
+        | Screen::Ready
+        | Screen::Asleep
+        | Screen::Working
+        | Screen::Cancelling
+        | Screen::KeptReadOnly
+        | Screen::Gone => None,
+    }
+}
+
+/// The computer and its month, as last read together.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Known {
+    pub computer: Computer,
+    pub usage: Option<Usage>,
+}
+
+/// What the app last heard from Loomfox Cloud.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reading {
+    /// Not signed in to Loomfox Cloud (today: always).
+    SignedOut,
+    /// Signed in; the account has no Cloud computer.
+    NoComputer,
+    Fresh(Known),
+    /// Cloud didn't answer (or answered something unreadable): what was known before, if anything.
+    Unreachable(Option<Known>),
+}
+
+impl Reading {
+    /// A failed read keeps what was known.
+    pub fn failed(self) -> Reading {
+        match self {
+            Reading::Fresh(known) | Reading::Unreachable(Some(known)) => Reading::Unreachable(Some(known)),
+            Reading::SignedOut | Reading::NoComputer | Reading::Unreachable(None) => Reading::Unreachable(None),
+        }
+    }
+}
+
+/// What Settings › Computers & phones draws for the Cloud computer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Shown<'a> {
+    /// No row: signed out, no computer, or deleted.
+    Nothing,
+    /// The row for `screen`. `stale` says the state is the last one known, not a fresh one.
+    Row { screen: Screen, known: &'a Known, stale: bool },
+    /// Cloud can't be reached and no state is known: a row with no state.
+    CantReach,
+}
+
+pub fn shown(reading: &Reading) -> Shown<'_> {
+    fn row(known: &Known, stale: bool) -> Shown<'_> {
+        match screen(&known.computer, known.usage.as_ref()) {
+            Screen::Gone => Shown::Nothing,
+            screen => Shown::Row { screen, known, stale },
+        }
+    }
+    match reading {
+        Reading::SignedOut | Reading::NoComputer => Shown::Nothing,
+        Reading::Fresh(known) => row(known, false),
+        Reading::Unreachable(Some(known)) => row(known, true),
+        Reading::Unreachable(None) => Shown::CantReach,
+    }
+}
+
+/// `cents` as dollars: "$20", "$2.60".
+pub fn dollars(cents: i64) -> String {
+    let sign = if cents < 0 { "-" } else { "" };
+    let cents = cents.unsigned_abs();
+    if cents.is_multiple_of(100) { format!("{sign}${}", cents / 100) } else { format!("{sign}${}.{:02}", cents / 100, cents % 100) }
+}
+
+/// Seconds as hours to a tenth, rounded down so it never shows more than was used: "12",
+/// "12.3".
+pub fn hours(seconds: i64) -> String {
+    let tenths = seconds.max(0).unsigned_abs() / 360;
+    if tenths.is_multiple_of(10) { format!("{}", tenths / 10) } else { format!("{}.{}", tenths / 10, tenths % 10) }
+}
+
+/// How full a bar is, 0 to 1.
+pub fn fraction(part: i64, whole: i64) -> f32 {
+    if whole <= 0 { return 0.0 }
+    (part.max(0) as f32 / whole as f32).min(1.0)
+}
+
+/// The UTC month (1 to 12) and day of an RFC 3339 time, `days` later. UTC, so the month's
+/// first day isn't shown as the last day of the month before.
+pub fn utc_month_day(at: &str, days: u64) -> Option<(usize, u32)> {
+    let secs = crate::time::parse_rfc3339(at)? + days * 86_400;
+    let (date, _) = crate::time::civil(secs);
+    Some((date.get(5..7)?.parse().ok()?, date.get(8..10)?.parse().ok()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn computer(state: ComputerState) -> Computer {
+        Computer {
+            id: "c1".into(),
+            state,
+            cpus: 4,
+            memory_mb: 8192,
+            disk_gb: 20,
+            max_disk_gb: 50,
+            region: "nrt".into(),
+            pause_reason: None,
+            awake_since: None,
+            last_activity_at: Some("2026-12-23T05:20:00Z".into()),
+            delete_after: None,
+            created_at: "2026-12-01T00:00:00Z".into(),
+            cancel_at: None,
+            period_end: None,
+            plan_price_cents: None,
+            card_last4: None,
+            stored_companies: Vec::new(),
+            disk_used_gb: None,
+        }
+    }
+
+    fn usage(capped: bool) -> Usage {
+        Usage {
+            period_start: "2026-12-01T00:00:00Z".into(),
+            period_end: "2027-01-01T00:00:00Z".into(),
+            active_seconds: 43_200,
+            included_seconds: 108_000,
+            overage_seconds: 0,
+            overage_cents: 0,
+            overage_cents_per_hour: 40,
+            monthly_spend_cap_cents: 2_000,
+            spend_cap_reached: capped,
+        }
+    }
+
+    #[test]
+    fn reads_what_the_server_sends_today() {
+        let body = r#"{"id":"c1","state":"paused_payment","size":"standard","cpus":4,"memory_mb":8192,"disk_gb":20,"max_disk_gb":50,
+            "region":"nrt","device_id":"d1","pause_reason":"payment","awake_since":null,"last_activity_at":null,"delete_after":null,
+            "created_at":"2026-12-01T00:00:00Z"}"#;
+        let read: Computer = serde_json::from_str(body).unwrap();
+        assert_eq!(read.state, ComputerState::PausedPayment);
+        assert_eq!((read.cancel_at, read.stored_companies.len()), (None, 0));
+        let usage: Usage = serde_json::from_str(
+            r#"{"period_start":"2026-12-01T00:00:00Z","period_end":"2027-01-01T00:00:00Z","active_seconds":131400,
+            "included_seconds":108000,"overage_seconds":23400,"overage_cents":260,"overage_cents_per_hour":40,
+            "monthly_spend_cap_cents":2000,"spend_cap_reached":false}"#,
+        )
+        .unwrap();
+        assert_eq!((usage.overage_cents, usage.monthly_spend_cap_cents), (260, 2000));
+    }
+
+    #[test]
+    fn a_state_the_app_doesnt_know_fails_to_read() {
+        assert!(serde_json::from_str::<ComputerState>(r#""hibernating""#).is_err());
+        for state in ComputerState::ALL {
+            let text = serde_json::to_string(&state).unwrap();
+            assert_eq!(serde_json::from_str::<ComputerState>(&text).unwrap(), state);
+        }
+    }
+
+    // A2: one test per screen.
+    #[test]
+    fn each_state_has_its_screen() {
+        let fresh = Computer { last_activity_at: None, ..computer(ComputerState::Suspended) };
+        assert_eq!(screen(&computer(ComputerState::Provisioning), None), Screen::SettingUp);
+        assert_eq!(screen(&fresh, Some(&usage(false))), Screen::Ready);
+        assert_eq!(screen(&computer(ComputerState::Suspended), Some(&usage(false))), Screen::Asleep);
+        assert_eq!(screen(&computer(ComputerState::Running), Some(&usage(false))), Screen::Working);
+        assert_eq!(screen(&computer(ComputerState::Suspended), Some(&usage(true))), Screen::PausedCap);
+        assert_eq!(screen(&computer(ComputerState::PausedPayment), Some(&usage(true))), Screen::PausedPayment);
+        let cancelled = Computer { cancel_at: Some("2027-01-23T00:00:00Z".into()), ..computer(ComputerState::Running) };
+        assert_eq!(screen(&cancelled, Some(&usage(false))), Screen::Cancelling);
+        assert_eq!(screen(&computer(ComputerState::Retained), None), Screen::KeptReadOnly);
+        assert_eq!(screen(&computer(ComputerState::Deleted), None), Screen::Gone);
+    }
+
+    #[test]
+    fn a_new_month_with_no_hours_is_still_asleep_not_ready() {
+        let month = Usage { active_seconds: 0, ..usage(false) };
+        assert_eq!(screen(&computer(ComputerState::Suspended), Some(&month)), Screen::Asleep);
+    }
+
+    // A1: no row without a computer, and no row when signed out.
+    #[test]
+    fn the_row_shows_only_with_a_computer() {
+        assert_eq!(shown(&Reading::SignedOut), Shown::Nothing);
+        assert_eq!(shown(&Reading::NoComputer), Shown::Nothing);
+        let gone = Reading::Fresh(Known { computer: computer(ComputerState::Deleted), usage: None });
+        assert_eq!(shown(&gone), Shown::Nothing);
+        let asleep = Reading::Fresh(Known { computer: computer(ComputerState::Suspended), usage: Some(usage(false)) });
+        assert!(matches!(shown(&asleep), Shown::Row { screen: Screen::Asleep, stale: false, .. }));
+    }
+
+    // A6: unreachable keeps the last state, and never makes one up.
+    #[test]
+    fn unreachable_keeps_the_last_state_and_never_invents_asleep() {
+        let working = Reading::Fresh(Known { computer: computer(ComputerState::Running), usage: Some(usage(false)) });
+        assert!(matches!(shown(&working.failed()), Shown::Row { screen: Screen::Working, stale: true, .. }));
+        assert_eq!(shown(&Reading::SignedOut.failed()), Shown::CantReach);
+        assert_eq!(shown(&Reading::Unreachable(None).failed()), Shown::CantReach);
+    }
+
+    // A4 and A5, by name.
+    #[test]
+    fn buttons_and_alerts_follow_the_screen() {
+        assert_eq!(row_actions(Screen::PausedCap), &[Action::RaiseCap, Action::Details]);
+        assert_eq!(row_actions(Screen::PausedPayment), &[Action::UpdateCard, Action::Details]);
+        assert_eq!(row_actions(Screen::KeptReadOnly), &[Action::Download, Action::Details]);
+        assert_eq!(row_actions(Screen::Asleep), &[Action::Details]);
+        assert_eq!(alert(Screen::PausedCap), Some(Alert::Cap));
+        assert_eq!(alert(Screen::PausedPayment), Some(Alert::Payment));
+        // Resolved: the alert goes with the screen.
+        assert_eq!(alert(Screen::Asleep), None);
+    }
+
+    // A3: the server's numbers, formatted.
+    #[test]
+    fn numbers_are_the_servers_formatted() {
+        assert_eq!(dollars(2_000), "$20");
+        assert_eq!(dollars(260), "$2.60");
+        assert_eq!(dollars(5), "$0.05");
+        assert_eq!(dollars(2_900), "$29");
+        assert_eq!(hours(43_200), "12");
+        assert_eq!(hours(44_280), "12.3");
+        assert_eq!(hours(131_400), "36.5");
+        assert_eq!(hours(359), "0");
+        assert_eq!(hours(108_000), "30");
+        assert_eq!(fraction(80, 30), 1.0);
+        assert_eq!(fraction(1, 0), 0.0);
+    }
+
+    #[test]
+    fn dates_are_utc_and_the_cancel_sheet_adds_thirty_days() {
+        assert_eq!(utc_month_day("2027-01-01T00:00:00Z", 0), Some((1, 1)));
+        assert_eq!(utc_month_day("2027-01-23T00:00:00Z", RETAIN_DAYS), Some((2, 22)));
+        assert_eq!(utc_month_day("nonsense", 0), None);
+    }
+
+    fn any_state() -> impl Strategy<Value = ComputerState> {
+        proptest::sample::select(ComputerState::ALL.to_vec())
+    }
+
+    fn any_known() -> impl Strategy<Value = Known> {
+        (any_state(), any::<bool>(), any::<bool>(), proptest::option::of(any::<bool>())).prop_map(|(state, woken, cancelled, capped)| Known {
+            computer: Computer {
+                last_activity_at: woken.then(|| "2026-12-23T05:20:00Z".into()),
+                cancel_at: cancelled.then(|| "2027-01-23T00:00:00Z".into()),
+                ..computer(state)
+            },
+            usage: capped.map(usage),
+        })
+    }
+
+    proptest! {
+        /// A2: the screen chosen is the one screen whose rule holds. The rules are written out
+        /// again here, apart from `screen`.
+        #[test]
+        fn exactly_one_screen_rule_holds(known in any_known()) {
+            let c = &known.computer;
+            let capped = known.usage.as_ref().is_some_and(|usage| usage.spend_cap_reached);
+            let suspended = c.state == ComputerState::Suspended;
+            let running = c.state == ComputerState::Running;
+            let cancelling = c.cancel_at.is_some();
+            let rules = [
+                (Screen::Gone, c.state == ComputerState::Deleted),
+                (Screen::KeptReadOnly, c.state == ComputerState::Retained),
+                (Screen::PausedPayment, c.state == ComputerState::PausedPayment),
+                (Screen::SettingUp, c.state == ComputerState::Provisioning),
+                (Screen::PausedCap, suspended && capped),
+                (Screen::Cancelling, (suspended && !capped || running) && cancelling),
+                (Screen::Working, running && !cancelling),
+                (Screen::Ready, suspended && !capped && !cancelling && c.last_activity_at.is_none()),
+                (Screen::Asleep, suspended && !capped && !cancelling && c.last_activity_at.is_some()),
+            ];
+            let holding: Vec<Screen> = rules.iter().filter(|(_, holds)| *holds).map(|(screen, _)| *screen).collect();
+            prop_assert_eq!(holding.len(), 1);
+            prop_assert_eq!(holding[0], screen(c, known.usage.as_ref()));
+        }
+
+        /// A4: a button shows only where its action is allowed, checked against the server's
+        /// own fields rather than the screen.
+        #[test]
+        fn buttons_show_only_where_allowed(known in any_known()) {
+            let c = &known.computer;
+            let capped = known.usage.as_ref().is_some_and(|usage| usage.spend_cap_reached);
+            let chosen = screen(c, known.usage.as_ref());
+            for action in row_actions(chosen).iter().chain(&page_actions(c, known.usage.as_ref())) {
+                match action {
+                    Action::RaiseCap => prop_assert!(capped && c.state == ComputerState::Suspended),
+                    Action::UpdateCard => prop_assert_eq!(c.state, ComputerState::PausedPayment),
+                    Action::Download => prop_assert_eq!(c.state, ComputerState::Retained),
+                    Action::CancelPro => prop_assert!(c.cancel_at.is_none() && !matches!(c.state, ComputerState::Retained | ComputerState::Deleted)),
+                    Action::Details | Action::ChangeCap => prop_assert!(c.state != ComputerState::Deleted),
+                }
+            }
+            // A5: an alert exactly when capped or paused for payment.
+            let expected = match c.state {
+                ComputerState::PausedPayment => Some(Alert::Payment),
+                ComputerState::Suspended if capped => Some(Alert::Cap),
+                ComputerState::Provisioning | ComputerState::Suspended | ComputerState::Running | ComputerState::Retained | ComputerState::Deleted => None,
+            };
+            prop_assert_eq!(alert(chosen), expected);
+        }
+
+        /// A6: whatever was known, a failed read never shows a state other than that one.
+        #[test]
+        fn a_failed_read_shows_only_the_last_known_state(known in proptest::option::of(any_known())) {
+            let before = known.clone().map(Reading::Fresh).unwrap_or(Reading::NoComputer);
+            let after = before.clone().failed();
+            match (shown(&before), shown(&after)) {
+                (Shown::Row { screen: was, .. }, Shown::Row { screen: now, stale, .. }) => {
+                    prop_assert_eq!(was, now);
+                    prop_assert!(stale);
+                },
+                (Shown::Nothing, Shown::Nothing | Shown::CantReach) => {},
+                (was, now) => prop_assert!(false, "{:?} became {:?}", was, now),
+            }
+        }
+
+        #[test]
+        fn hours_never_round_up(seconds in 0i64..10_000_000) {
+            let shown: f64 = hours(seconds).parse().unwrap();
+            prop_assert!(shown * 3600.0 <= seconds as f64 + 1e-6);
+            prop_assert!(seconds as f64 - shown * 3600.0 < 360.0);
+        }
+    }
+}
