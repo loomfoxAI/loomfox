@@ -212,6 +212,11 @@ fn build(root: &Path) {
     ] {
         channel::append_to(&taskch, &post).unwrap();
     }
+    // A done task's channel: Archive it, or keep it.
+    let donech = channel::create_for_task(&oc, &shortlist, "forge", None, &["mira".into()]).unwrap();
+    for post in [your_post("Which ten made the list?", 40, true, &[]), bot_post("mira", "Mira", "Posted the shortlist in the task. Approved and done.", None, 25)] {
+        channel::append_to(&donech, &post).unwrap();
+    }
     // An archived channel, for Archived and Delete.
     let launch = channel::create(&oc, &NewChannel { name: "launch-week".into(), ..NewChannel::default() }).unwrap();
     channel::append_to(&launch, &your_post("Launch is done, thanks all.", 60 * 24 * 20, true, &[])).unwrap();

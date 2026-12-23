@@ -28,6 +28,8 @@ const READ: usize = 100;
 pub struct Lists {
     pub channels: Vec<ChannelView>,
     pub bots: Vec<BotView>,
+    /// How many channels are archived.
+    pub archived: usize,
     /// Which computer and company they are of.
     pub of: Option<(String, String)>,
 }
@@ -71,13 +73,15 @@ impl ChatsPage {
         let name = self.hub.read(cx).computer(&computer).map(|each| each.paired.name.clone()).unwrap_or_default();
         let channels = self.hub.update(cx, |hub, cx| hub.ask::<Vec<ChannelView>>(&computer, Request::Channels { company: company.clone() }, cx));
         let bots = self.hub.update(cx, |hub, cx| hub.ask::<Vec<BotView>>(&computer, Request::Bots { company: company.clone() }, cx));
+        let archived = self.hub.update(cx, |hub, cx| hub.ask::<Vec<ChannelView>>(&computer, Request::Archived { company: company.clone() }, cx));
         cx.spawn(async move |this, cx| {
             let (channels, bots) = (channels.await, bots.await);
+            let archived = archived.await.map(|archived| archived.len()).unwrap_or(0);
             this.update(cx, |this, cx| {
                 match (channels, bots) {
                     (Ok(channels), Ok(bots)) => {
-                        let lists = Lists { channels, bots, of: Some((computer, company)) };
-                        if this.lists.of != lists.of || this.lists.channels != lists.channels || this.lists.bots != lists.bots {
+                        let lists = Lists { channels, bots, archived, of: Some((computer, company)) };
+                        if this.lists.of != lists.of || this.lists.channels != lists.channels || this.lists.bots != lists.bots || this.lists.archived != lists.archived {
                             this.lists = lists;
                             cx.notify();
                         }
@@ -100,6 +104,13 @@ impl ChatsPage {
         let Some((computer, company)) = self.lists.of.clone() else { return };
         let bots = self.lists.bots.clone();
         push_thread(&self.stack, &self.hub, computer, company, Talk::Channel(channel), bots, cx);
+    }
+
+    fn open_archived(&mut self, cx: &mut Context<Self>) {
+        let (Some((computer, company)), Some(stack)) = (self.lists.of.clone(), self.stack.upgrade()) else { return };
+        let bots = self.lists.bots.clone();
+        let page = cx.new(|cx| crate::tasks::ArchivedPage::new(self.hub.clone(), self.stack.clone(), computer, company, bots, cx));
+        stack.update(cx, |stack, cx| stack.push(NavPage::new("Archived", page).large_title(true), cx));
     }
 
     fn open_dm(&mut self, bot: BotView, cx: &mut Context<Self>) {
@@ -235,6 +246,25 @@ impl Render for ChatsPage {
                 .when(ix > 0, |this| this.child(sep()))
                 .child(self.row(format!("channel-{}", channel.name).into(), hash_tile(48.0).into_any_element(), channel.name.clone(), when, preview(line), unread).on_click(cx.listener(move |this, _, _, cx| this.open_channel(open.clone(), cx))));
         }
+        if self.lists.archived > 0 && query.is_empty() {
+            page = page.child(sep()).child(
+                div()
+                    .id("archived")
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .min_h(px(44.0))
+                    .px(px(16.0))
+                    .cursor_pointer()
+                    .text_size(px(15.0))
+                    .text_color(rgb(MUTED))
+                    .child(icon(icons::ARCHIVE).size(px(18.0)).text_color(rgb(MUTED)))
+                    .child(div().flex_1().child("Archived"))
+                    .child(self.lists.archived.to_string())
+                    .child(icon(icons::CHEVRON_RIGHT).size(px(16.0)).text_color(rgb(FAINT)))
+                    .on_click(cx.listener(|this, _, _, cx| this.open_archived(cx))),
+            );
+        }
         if !bots.is_empty() {
             page = page.child(heading("Direct messages"));
         }
@@ -255,6 +285,18 @@ impl Render for ChatsPage {
         }
         page
     }
+}
+
+/// Who is in a channel: its members by name ("You, Mira and Reed"), else every bot an untagged
+/// post goes to ("You and 4 bots").
+pub fn members_line(channel: &ChannelView) -> String {
+    if !channel.members.is_empty() && channel.answers.len() <= 3 {
+        let mut names = vec!["You".to_string()];
+        names.extend(channel.answers.iter().cloned());
+        return style::and_list(&names);
+    }
+    let bots = channel.answers.len().max(channel.members.len());
+    format!("You and {bots} {}", if bots == 1 { "bot" } else { "bots" })
 }
 
 /// "In To do" as it reads after a name: "in To do".
@@ -317,16 +359,27 @@ pub fn push_thread(stack: &WeakEntity<NavStack>, hub: &Entity<Hub>, computer: St
         Talk::Channel(channel) => format!("#{}", channel.name),
         Talk::Dm(bot) => bot.name.clone(),
     };
-    let page = cx.new(|cx| Thread::new(hub.clone(), computer, company, talk, bots, cx));
-    let (heading, footer) = (page.clone(), page.clone());
-    stack.update(cx, |stack, cx| {
-        stack.push(
-            NavPage::new(title, page)
-                .heading(move |_, cx| heading.update(cx, |page, cx| page.heading(cx)))
-                .footer(move |window, cx| footer.update(cx, |page, cx| page.composer(window, cx))),
-            cx,
-        )
-    });
+    let task_channel = matches!(&talk, Talk::Channel(channel) if channel.task.is_some() && channel.archived.is_none());
+    let weak = stack.downgrade();
+    let page = cx.new(|cx| Thread::new(hub.clone(), weak, computer, company, talk, bots, cx));
+    let (heading, footer, more) = (page.clone(), page.clone(), page.clone());
+    let mut nav = NavPage::new(title, page)
+        .heading(move |_, cx| heading.update(cx, |page, cx| page.heading(cx)))
+        .footer(move |window, cx| footer.update(cx, |page, cx| page.composer(window, cx)));
+    if task_channel {
+        nav = nav.trailing(move |_, _| {
+            let more = more.clone();
+            style::bar_button("channel-more", icons::ELLIPSIS)
+                .on_click(move |_, _, cx| {
+                    more.update(cx, |page, cx| {
+                        page.menu = true;
+                        cx.notify();
+                    })
+                })
+                .into_any_element()
+        });
+    }
+    stack.update(cx, |stack, cx| stack.push(nav, cx));
 }
 
 /// One message as a conversation shows it.
@@ -346,6 +399,9 @@ struct Line {
 /// A channel or a DM, with its composer.
 pub struct Thread {
     hub: Entity<Hub>,
+    stack: WeakEntity<NavStack>,
+    /// The channel's menu (`v1-taskch-5-menu`) is open.
+    pub menu: bool,
     computer: String,
     company: String,
     talk: Talk,
@@ -370,8 +426,9 @@ pub struct Thread {
 }
 
 impl Thread {
-    pub fn new(hub: Entity<Hub>, computer: String, company: String, talk: Talk, bots: Vec<BotView>, cx: &mut Context<Self>) -> Self {
+    pub fn new(hub: Entity<Hub>, stack: WeakEntity<NavStack>, computer: String, company: String, talk: Talk, bots: Vec<BotView>, cx: &mut Context<Self>) -> Self {
         let placeholder = match &talk {
+            Talk::Channel(channel) if channel.task.is_some() => "Message the channel".to_string(),
             Talk::Channel(channel) => format!("Message #{}", channel.name),
             Talk::Dm(bot) => format!("Message {}", bot.name),
         };
@@ -392,6 +449,8 @@ impl Thread {
         });
         Self {
             hub,
+            stack,
+            menu: false,
             computer,
             company,
             talk,
@@ -669,13 +728,95 @@ impl Thread {
         card.into_any_element()
     }
 
+    fn channel_name(&self) -> Option<String> {
+        match &self.talk {
+            Talk::Channel(channel) => Some(channel.name.clone()),
+            Talk::Dm(_) => None,
+        }
+    }
+
+    /// Opens task `id` on this stack.
+    fn open_task(&mut self, id: &str, cx: &mut Context<Self>) {
+        crate::tasks::push_task(&self.stack, &self.hub, self.computer.clone(), self.company.clone(), id.to_string(), self.bots.clone(), cx);
+    }
+
+    /// Archives the channel and goes back: it leaves Chats and stays readable under Archived.
+    fn archive(&mut self, cx: &mut Context<Self>) {
+        let Some(channel) = self.channel_name() else { return };
+        let request = Request::ArchiveChannel { company: self.company.clone(), channel };
+        self.channel_op(request, true, cx);
+    }
+
+    /// Keeps the channel of a done task: not offered for archiving again.
+    fn keep(&mut self, cx: &mut Context<Self>) {
+        let Some(channel) = self.channel_name() else { return };
+        let request = Request::KeepChannel { company: self.company.clone(), channel };
+        self.channel_op(request, false, cx);
+    }
+
+    fn channel_op(&mut self, request: Request, leave: bool, cx: &mut Context<Self>) {
+        let name = self.hub.read(cx).computer(&self.computer).map(|each| each.paired.name.clone()).unwrap_or_default();
+        let call = self.hub.update(cx, |hub, cx| hub.ask::<ChannelView>(&self.computer, request, cx));
+        cx.spawn(async move |this, cx| {
+            let result = call.await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(channel) if leave => {
+                        this.talk = Talk::Channel(channel);
+                        if let Some(stack) = this.stack.upgrade() {
+                            stack.update(cx, |stack, cx| stack.pop(cx));
+                        }
+                    },
+                    Ok(channel) => this.talk = Talk::Channel(channel),
+                    Err(why) => this.error = Some(why.words(&name)),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The channel's menu: open its task, who is in it, archive it (`v1-taskch-5-menu`).
+    fn menu_sheet(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let Talk::Channel(channel) = &self.talk else { return None };
+        let me = cx.entity().downgrade();
+        let close = me.clone();
+        let mut sheet = crate::ios::action_sheet::ActionSheet::new("channel-menu", self.menu).message(format!("Members: {}", members_line(channel).replacen(" and ", ", ", usize::from(channel.answers.len() > 1))));
+        if let Some(task) = channel.task.clone() {
+            let open = me.clone();
+            sheet = sheet.action(format!("Open {}", task.id), move |_, cx| {
+                open.update(cx, |this, cx| {
+                    this.menu = false;
+                    this.open_task(&task.id, cx);
+                })
+                .ok();
+            });
+        }
+        let archive = me.clone();
+        sheet = sheet.action("Archive channel", move |_, cx| {
+            archive
+                .update(cx, |this, cx| {
+                    this.menu = false;
+                    this.archive(cx);
+                })
+                .ok();
+        });
+        let sheet = sheet.cancel_label("Cancel").on_dismiss(move |_, cx| {
+            close
+                .update(cx, |this, cx| {
+                    this.menu = false;
+                    cx.notify();
+                })
+                .ok();
+        });
+        Some(style::overlay(window, sheet))
+    }
+
     /// The bar's heading: who the conversation is with.
     pub fn heading(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let (art, name, line) = match &self.talk {
-            Talk::Channel(channel) => {
-                let bots = if channel.members.is_empty() { channel.answers.len() } else { channel.members.len() };
-                (hash_tile(32.0).into_any_element(), channel.name.clone(), format!("You and {bots} {}", if bots == 1 { "bot" } else { "bots" }))
-            },
+            Talk::Channel(channel) => (hash_tile(32.0).into_any_element(), channel.name.clone(), members_line(channel)),
             Talk::Dm(bot) => {
                 let portrait = self.hub.update(cx, |hub, cx| hub.portrait(&self.computer, &self.company, &bot.id, cx));
                 let line = [bot.role.as_str(), bot.agent.as_str()].iter().filter(|part| !part.is_empty()).copied().collect::<Vec<_>>().join(" · ");
@@ -743,6 +884,10 @@ impl Thread {
 
     /// The composer (`.cmp`): who answers, the field, Dictate and Send.
     pub fn composer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        // An archived channel is read-only.
+        if matches!(&self.talk, Talk::Channel(channel) if channel.archived.is_some()) {
+            return div().into_any_element();
+        }
         if std::mem::take(&mut self.clear) {
             self.input.update(cx, |input, cx| input.set_text("", window, cx));
         }
@@ -836,7 +981,7 @@ impl Thread {
 }
 
 impl Render for Thread {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let lines = self.lines();
         let mut thread = div().flex().flex_col().justify_end().gap(px(18.0)).px(px(16.0)).pt(px(12.0)).pb(px(10.0)).min_h_full();
         if lines.is_empty() {
@@ -884,8 +1029,75 @@ impl Render for Thread {
                 );
             }
         }
+        let task = match &self.talk {
+            Talk::Channel(channel) => channel.task.clone().map(|task| (task, channel.task_status.clone(), channel.offer_archive && channel.archived.is_none())),
+            Talk::Dm(_) => None,
+        };
+        let mut top = None;
+        if let Some((task, status, offer)) = task {
+            // The task it is for, under the bar (`v1-taskch-2-channel`).
+            let id = task.id.clone();
+            top = Some(
+                div()
+                    .id("channel-task")
+                    .flex_none()
+                    .mx(px(16.0))
+                    .mt(px(6.0))
+                    .min_h(px(44.0))
+                    .pl(px(12.0))
+                    .pr(px(10.0))
+                    .rounded(px(12.0))
+                    .bg(rgb(CARD))
+                    .border_1()
+                    .border_color(rgb(style::CARD_EDGE))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .cursor_pointer()
+                    .child(div().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(rgb(FAINT)).child(task.id.clone()))
+                    .child(div().flex_1().min_w_0().truncate().text_size(px(14.5)).child(task.title.clone()))
+                    .child(crate::tasks::status_pill(&status))
+                    .child(icon(icons::CHEVRON_RIGHT).size(px(16.0)).text_color(rgb(FAINT)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.open_task(&id, cx))),
+            );
+            thread = div().flex().flex_col().gap(px(18.0)).child(div().flex().justify_center().pt(px(4.0)).child(
+                div().flex().items_center().gap(px(5.0)).text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(rgb(FAINT)).child(icon(icons::HASH).size(px(12.0)).text_color(rgb(FAINT))).child(format!("This channel is for {}", task.id)),
+            )).child(thread).min_h_full().justify_end();
+            if offer {
+                // Its task is done: archive the channel, or keep it (`v1-taskch-3-done`).
+                thread = thread.child(
+                    div()
+                        .mx(px(16.0))
+                        .mb(px(10.0))
+                        .rounded(px(16.0))
+                        .border_1()
+                        .border_color(rgb(0x2F2F33))
+                        .bg(rgb(0x161618))
+                        .p(px(14.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .child(div().flex().items_center().gap(px(8.0)).text_size(px(15.0)).font_weight(FontWeight::SEMIBOLD).child(icon(icons::CIRCLE_CHECK).size(px(16.0)).text_color(rgb(style::DONE))).child(format!("{} is done", task.id)))
+                        .child(div().text_size(px(14.0)).line_height(px(20.0)).text_color(rgb(style::SOFT)).child("Archive this channel? It leaves Chats and stays readable under Archived."))
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(8.0))
+                                .child(primary_button("archive-channel".into(), "Archive channel").h(px(44.0)).flex_1().justify_center().on_click(cx.listener(|this, _, _, cx| this.archive(cx))))
+                                .child(ghost_button("keep-channel".into(), "Keep it").h(px(44.0)).flex_1().justify_center().on_click(cx.listener(|this, _, _, cx| this.keep(cx)))),
+                        ),
+                );
+            }
+        }
+        let menu = self.menu_sheet(window, cx);
         // Its own scroller, so a new message scrolls into view; newest at the bottom.
-        div().id("thread").size_full().overflow_y_scroll().track_scroll(&self.scroll).child(thread)
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .children(top)
+            .child(div().id("thread").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.scroll).child(thread))
+            .children(menu)
     }
 }
 
