@@ -319,7 +319,17 @@ def walk(phone, code, fixture):
     # Pairing: can't reach, expired, then paired (the code works once, so it goes last).
     log("Pairing")
     # The first launch of a debug build on a cold CI emulator can take well past WAIT.
-    phone.wait("pair-scan", texts=["Scan the code on your computer"], timeout=90.0)
+    try:
+        phone.wait("pair-scan", texts=["Scan the code on your computer"], timeout=30.0)
+    except Failed:
+        if phone.frame:
+            raise
+        # No probe file at all: the app died or never drew (a first launch can be thrown out and
+        # started again in the same process, which the app doesn't survive). Start it once more.
+        log("The app never drew: starting it again")
+        shell(f"am force-stop {APP}")
+        adb("shell", "am", "start", "-W", "-n", ACTIVITY)
+        phone.wait("pair-scan", texts=["Scan the code on your computer"], timeout=90.0)
     phone.shot("pair-scan")
 
     # Nothing listens on the emulator's port 1.
