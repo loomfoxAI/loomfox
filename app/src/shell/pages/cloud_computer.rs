@@ -3,8 +3,9 @@
 //! Which screen shows, and which buttons, comes from [`loomfox_core::cloud_computer`]; the
 //! numbers are the server's, formatted here.
 //!
-//! There is no paywall: without a Cloud computer (or signed out of Loomfox Cloud) nothing is
-//! drawn. Pro is sold on the website.
+//! There is no paywall: signed out, the section offers Loomfox Cloud sign-in
+//! ([`super::cloud_sign_in`]); signed in without a Cloud computer, it says so in one line. Pro is
+//! sold on the website.
 
 use std::cell::Cell;
 use std::sync::Arc;
@@ -13,7 +14,9 @@ use std::time::{Duration, Instant};
 use gpui::{AnyElement, App, Context, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px};
 use loomfox_core::cloud_computer::{self as cc, Action, Alert, Known, Reading, Screen, Shown};
 
-use crate::cloud_computer::{Act, CloudComputerSource, Done};
+use crate::cloud_account::TokenStore;
+use crate::cloud_computer::{Act, CloudComputerSource, Done, SourceError};
+use crate::shell::pages::cloud_sign_in::SignInFlow;
 use crate::shell::Shell;
 use crate::shell::atoms::glyphs::Glyph;
 use crate::shell::pages::onboarding::probed;
@@ -25,10 +28,23 @@ use crate::tokens::theme::Theme;
 use crate::ui::button::{Button, ButtonSize, ButtonVariant};
 use crate::ui::dialog::{Modal, ModalTransition};
 
-/// How long a reading is shown before the page reads again.
+/// How long a reading is shown before the page reads again, and how often it is read while
+/// Computers & phones is open.
 const READ_FOR: Duration = Duration::from_secs(30);
 /// How often the computer is read in the background, for Needs you.
 const WATCH_EVERY: Duration = Duration::from_secs(60);
+/// The longest wait between reads after errors in a row.
+const BACKOFF_CAP: Duration = Duration::from_secs(300);
+
+/// Whether this Mac is signed in to Loomfox Cloud.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::shell) enum CloudAccount {
+    /// The saved sign-in is being read.
+    Checking,
+    SignedOut,
+    /// Signed in; the email once Cloud has said it.
+    SignedIn(Option<String>),
+}
 
 /// Which part of the Cloud computer is shown.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -42,21 +58,48 @@ pub(in crate::shell) enum CloudView {
 
 /// The Cloud computer's state in the app.
 pub(in crate::shell) struct CloudUi {
-    source: Option<Arc<dyn CloudComputerSource>>,
+    pub(in crate::shell) source: Option<Arc<dyn CloudComputerSource>>,
+    pub(in crate::shell) account: CloudAccount,
+    /// Where the device token is kept, and the Cloud it is for.
+    pub(in crate::shell) store: Arc<dyn TokenStore>,
+    pub(in crate::shell) base: String,
+    /// The email-code steps, while open.
+    pub(in crate::shell) sign_in: Option<SignInFlow>,
+    /// Bumped by each sign-in and sign-out. A read or an action that started under another
+    /// session is dropped when it lands.
+    pub(in crate::shell) session: u64,
+    /// The device token this run signed in with, so Sign out can end it even if the Keychain
+    /// can't be read. Never shown or logged.
+    pub(in crate::shell) token: Option<String>,
+    /// Bumped by each new watch, so only the newest keeps reading.
+    watch: u64,
+    /// Reads in a row that failed, for backing off.
+    errors: u32,
     pub reading: Reading,
     pub view: CloudView,
     pub cancel_open: bool,
     caps_open: bool,
-    busy: bool,
-    error: Option<String>,
+    pub(in crate::shell) busy: bool,
+    pub(in crate::shell) error: Option<String>,
     read_at: Cell<Option<Instant>>,
     reading_now: Cell<bool>,
 }
 
 impl Default for CloudUi {
     fn default() -> Self {
+        let source = crate::cloud_computer::fixture_source();
+        // A screenshot fixture stands for a signed-in account.
+        let account = if source.is_some() { CloudAccount::SignedIn(Some("alex@kitsune.studio".into())) } else { CloudAccount::Checking };
         CloudUi {
-            source: crate::cloud_computer::source(),
+            source,
+            account,
+            store: crate::cloud_account::token_store(),
+            base: crate::cloud_account::cloud_url(),
+            sign_in: None,
+            session: 0,
+            token: None,
+            watch: 0,
+            errors: 0,
             reading: Reading::SignedOut,
             view: CloudView::Row,
             cancel_open: false,
@@ -189,24 +232,101 @@ fn bar(fraction: f32, color: Hsla, height: f32, theme: &Theme) -> gpui::Div {
         .child(div().h_full().w(gpui::relative(fraction)).rounded(px(height / 2.0)).bg(color))
 }
 
+/// The wait before the next read: `every`, longer after errors in a row.
+fn cc_backoff(every: Duration, errors: u32) -> Duration {
+    loomfox_core::cloud_account::backoff(every, errors, BACKOFF_CAP)
+}
+
 /// The disk as shown: used if Cloud says, else its size.
 fn disk_used(known: &Known) -> f64 {
     known.computer.disk_used_gb.unwrap_or(f64::from(known.computer.disk_gb))
 }
 
 impl Shell {
-    /// Reads the computer now and every minute after, so a cap or a failed payment reaches
-    /// Needs you. Nothing runs without a source (signed out of Loomfox Cloud).
+    /// At launch: reads the saved sign-in (off the UI thread, as the Keychain may ask), checks
+    /// it with Cloud, then watches the computer.
     pub(crate) fn start_cloud_watch(&mut self, cx: &mut Context<Self>) {
-        if self.cloud.source.is_none() {
+        if self.cloud.source.is_some() {
+            self.watch_cloud(cx);
             return;
         }
+        let store = self.cloud.store.clone();
+        let base = self.cloud.base.clone();
+        let session = self.cloud.session;
+        cx.spawn(async move |this, cx| {
+            let checked = cx
+                .background_executor()
+                .spawn(async move {
+                    let token = store.get(&base).ok().flatten()?;
+                    let me = crate::cloud_account::client(&base).me(&token);
+                    Some((base, token, me))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                // Signed in or out from the dialog meanwhile: that is newer.
+                if this.cloud.session != session {
+                    return;
+                }
+                match checked {
+                    None => this.cloud.account = CloudAccount::SignedOut,
+                    // The sign-in was taken back (signed out from another device).
+                    Some((_, _, Err(loomfox_core::cloud_account::SignInError::SignedOut))) => this.forget_cloud_sign_in(cx),
+                    Some((_, token, me)) => this.begin_cloud_session(token, me.ok().map(|account| account.email), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// A new sign-in: reads and actions from before it no longer count, and the computer is
+    /// read with `token`.
+    pub(in crate::shell) fn begin_cloud_session(&mut self, token: String, email: Option<String>, cx: &mut Context<Self>) {
+        let source = crate::cloud_computer::source_for(&self.cloud.base, &token);
+        self.begin_cloud_session_with(source, token, email, cx);
+    }
+
+    fn begin_cloud_session_with(&mut self, source: Arc<dyn CloudComputerSource>, token: String, email: Option<String>, cx: &mut Context<Self>) {
+        self.new_cloud_session();
+        self.cloud.account = CloudAccount::SignedIn(email);
+        self.cloud.source = Some(source);
+        self.cloud.token = Some(token);
+        self.watch_cloud(cx);
+        cx.notify();
+    }
+
+    /// Starts a new session: what was read or asked under the last one is forgotten.
+    pub(in crate::shell) fn new_cloud_session(&mut self) {
+        let cloud = &mut self.cloud;
+        cloud.session += 1;
+        cloud.watch += 1;
+        cloud.reading = Reading::SignedOut;
+        cloud.read_at.set(None);
+        cloud.reading_now.set(false);
+        cloud.busy = false;
+        cloud.error = None;
+        cloud.errors = 0;
+    }
+
+    /// Reads the computer now and again and again: every 30 seconds while Computers & phones
+    /// is open, else every minute (so a cap or a failed payment reaches Needs you), waiting
+    /// longer after errors in a row. A newer sign-in or a sign-out ends it.
+    pub(in crate::shell) fn watch_cloud(&mut self, cx: &mut Context<Self>) {
+        self.cloud.watch += 1;
+        self.cloud.errors = 0;
+        let watch = self.cloud.watch;
         cx.spawn(async move |this, cx| {
             loop {
-                if this.update(cx, |this, cx| this.refresh_cloud(cx)).is_err() {
-                    break;
-                }
-                cx.background_executor().timer(WATCH_EVERY).await;
+                let wait = this.update(cx, |this, cx| {
+                    if this.cloud.watch != watch || this.cloud.source.is_none() {
+                        return None;
+                    }
+                    this.refresh_cloud(cx);
+                    let open = this.agent_settings.open && this.settings_section() == SettingsSection::Devices;
+                    Some(cc_backoff(if open { READ_FOR } else { WATCH_EVERY }, this.cloud.errors))
+                });
+                let Ok(Some(wait)) = wait else { break };
+                cx.background_executor().timer(wait).await;
             }
         })
         .detach();
@@ -219,9 +339,20 @@ impl Shell {
         if self.cloud.reading_now.replace(true) {
             return;
         }
+        let session = self.cloud.session;
         cx.spawn(async move |this, cx| {
             let read = cx.background_executor().spawn(async move { source.read() }).await;
             let _ = this.update(cx, |this, cx| {
+                // Read under a sign-in that has since ended or changed: not this account's.
+                if this.cloud.session != session {
+                    return;
+                }
+                if matches!(&read, Err(SourceError::Refused { code, .. }) if code == "unauthorized") {
+                    this.cloud.reading_now.set(false);
+                    this.forget_cloud_sign_in(cx);
+                    return;
+                }
+                this.cloud.errors = if read.is_ok() { 0 } else { this.cloud.errors.saturating_add(1) };
                 let before = std::mem::replace(&mut this.cloud.reading, Reading::SignedOut);
                 this.cloud.reading = match read {
                     Ok(Some(known)) => Reading::Fresh(known),
@@ -244,9 +375,13 @@ impl Shell {
         }
         self.cloud.busy = true;
         self.cloud.error = None;
+        let session = self.cloud.session;
         cx.spawn(async move |this, cx| {
             let done = cx.background_executor().spawn(async move { source.act(&act) }).await;
             let _ = this.update(cx, |this, cx| {
+                if this.cloud.session != session {
+                    return;
+                }
                 this.cloud.busy = false;
                 match done {
                     Ok(Done::Open(url)) => cx.open_url(&url),
@@ -314,11 +449,20 @@ impl Shell {
         if self.cloud.source.is_some() && self.cloud.read_at.get().is_none_or(|at| at.elapsed() >= READ_FOR) {
             self.refresh_cloud(cx);
         }
-        let row = match cc::shown(&self.cloud.reading) {
-            Shown::Nothing => return None,
-            Shown::Row { screen, known, stale } => self.cloud_row(screen, known, stale, theme, cx),
-            Shown::CantReach => cant_reach_row(theme),
+        let (row, account) = match &self.cloud.account {
+            CloudAccount::Checking => return None,
+            CloudAccount::SignedOut => (Some(self.cloud_sign_in_row(theme, cx)), None),
+            CloudAccount::SignedIn(email) => {
+                let row = match cc::shown(&self.cloud.reading) {
+                    Shown::Nothing => None,
+                    Shown::Row { screen, known, stale } => Some(self.cloud_row(screen, known, stale, theme, cx)),
+                    Shown::CantReach => Some(cant_reach_row(theme)),
+                };
+                let none = (self.cloud.reading == Reading::NoComputer).then(|| t!("cloud.no_computer").into_owned());
+                (row, Some(self.cloud_account_line(email.as_deref(), none, theme, cx)))
+            },
         };
+        let row = row.map(|row| div().flex().flex_col().rounded_lg().border_1().border_color(theme.border).bg(brand::panel_raised()).overflow_hidden().child(row));
         let error = self.cloud.error.clone().map(|error| div().text_sm().text_color(theme.destructive).child(error));
         Some(
             div()
@@ -333,8 +477,10 @@ impl Shell {
                         .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child(t!("cloud.computers").to_string()))
                         .child(div().text_sm().text_color(theme.muted_foreground).child(t!("cloud.computers_line").to_string())),
                 )
-                .child(div().flex().flex_col().rounded_lg().border_1().border_color(theme.border).bg(brand::panel_raised()).overflow_hidden().child(row))
+                .children(row)
+                .children(account)
                 .children(error)
+                .children(self.cloud.sign_in.as_ref().map(|flow| self.cloud_sign_in_dialog(flow, theme, cx)))
                 .into_any_element(),
         )
     }
@@ -891,5 +1037,119 @@ mod tests {
             assert!(!text.contains('/') && !text.contains('~'), "{text}");
             assert!(!text.to_lowercase().contains("worker") && !text.contains("GOD"), "{text}");
         }
+    }
+}
+
+/// Reads and actions that land after the sign-in changed, on the real Shell.
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+    use crate::cloud_computer::Fixture;
+    use gpui::{Entity, TestAppContext, VisualTestContext};
+
+    /// A Cloud that answers each read and action with the same thing.
+    struct Says {
+        read: fn() -> Result<Option<Known>, SourceError>,
+        act: fn() -> Result<Done, SourceError>,
+    }
+
+    impl CloudComputerSource for Says {
+        fn read(&self) -> Result<Option<Known>, SourceError> {
+            (self.read)()
+        }
+
+        fn act(&self, _: &Act) -> Result<Done, SourceError> {
+            (self.act)()
+        }
+    }
+
+    fn taken_back() -> Result<Option<Known>, SourceError> {
+        Err(SourceError::Refused { code: "unauthorized".into(), message: "Sign in again to continue.".into() })
+    }
+
+    fn asleep() -> Result<Option<Known>, SourceError> {
+        Fixture::named("asleep").unwrap().read()
+    }
+
+    fn none() -> Result<Option<Known>, SourceError> {
+        Ok(None)
+    }
+
+    fn refused() -> Result<Done, SourceError> {
+        Err(SourceError::Refused { code: "nope".into(), message: "No.".into() })
+    }
+
+    fn says(read: fn() -> Result<Option<Known>, SourceError>) -> Arc<dyn CloudComputerSource> {
+        Arc::new(Says { read, act: refused })
+    }
+
+    fn open(cx: &mut TestAppContext) -> (tempfile::TempDir, Entity<Shell>, &mut VisualTestContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("loomfox");
+        std::fs::create_dir_all(&root).unwrap();
+        cx.update(crate::tokens::theme::init);
+        let (shell, cx) = cx.add_window_view(move |window, cx| Shell::new(Some(root), "Menlo".into(), window, cx));
+        cx.run_until_parked();
+        (dir, shell, cx)
+    }
+
+    fn signed_in_as(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> Option<String> {
+        shell.read_with(cx, |shell, _| match &shell.cloud.account {
+            CloudAccount::SignedIn(email) => email.clone(),
+            _ => None,
+        })
+    }
+
+    #[gpui::test]
+    fn a_stale_taken_back_read_never_signs_out_the_next_account(cx: &mut TestAppContext) {
+        let (_dir, shell, cx) = open(cx);
+        shell.update(cx, |shell, cx| {
+            shell.begin_cloud_session_with(says(taken_back), "lfx_old".into(), Some("old@kitsune.studio".into()), cx);
+            // The old session's read is out; a new account signs in before it lands.
+            shell.refresh_cloud(cx);
+            shell.begin_cloud_session_with(says(none), "lfx_new".into(), Some("new@kitsune.studio".into()), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(signed_in_as(&shell, cx).as_deref(), Some("new@kitsune.studio"));
+        shell.read_with(cx, |shell, _| {
+            assert_eq!(shell.cloud.token.as_deref(), Some("lfx_new"));
+            assert_eq!(shell.cloud.reading, Reading::NoComputer, "the new account's read, not the old one's");
+        });
+    }
+
+    #[gpui::test]
+    fn a_read_or_action_landing_after_sign_out_changes_nothing(cx: &mut TestAppContext) {
+        let (_dir, shell, cx) = open(cx);
+        shell.update(cx, |shell, cx| {
+            shell.begin_cloud_session_with(says(asleep), "lfx_old".into(), Some("old@kitsune.studio".into()), cx);
+            shell.refresh_cloud(cx);
+            shell.cloud_act(Act::KeepPro, cx);
+            shell.forget_cloud_sign_in(cx);
+        });
+        cx.run_until_parked();
+        shell.read_with(cx, |shell, _| {
+            assert!(matches!(shell.cloud.account, CloudAccount::SignedOut));
+            assert_eq!(shell.cloud.reading, Reading::SignedOut, "the old computer isn't shown");
+            assert!(shell.cloud.source.is_none() && shell.cloud.token.is_none());
+            assert!(!shell.cloud.busy && shell.cloud.error.is_none(), "the old action's refusal is dropped");
+            assert!(shell.cloud.read_at.get().is_none() && !shell.cloud.reading_now.get());
+        });
+    }
+
+    #[gpui::test]
+    fn a_sign_out_that_did_not_finish_stays_signed_in_and_says_so(cx: &mut TestAppContext) {
+        let (_dir, shell, cx) = open(cx);
+        shell.update(cx, |shell, cx| {
+            shell.begin_cloud_session_with(says(none), "lfx_t".into(), Some("alex@kitsune.studio".into()), cx);
+            shell.cloud.busy = true;
+            shell.finish_cloud_sign_out(Err(crate::cloud_account::SignOutFailed), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(signed_in_as(&shell, cx).as_deref(), Some("alex@kitsune.studio"));
+        shell.read_with(cx, |shell, _| {
+            assert_eq!(shell.cloud.token.as_deref(), Some("lfx_t"), "kept, to try again");
+            assert!(!shell.cloud.busy);
+            assert_eq!(shell.cloud.error.as_deref(), Some(t!("cloud_auth.sign_out_failed").as_ref()));
+        });
     }
 }

@@ -2486,14 +2486,23 @@ notice (`dx self-update` would break the match).
   Cloud computer above the phones, with its page (this month's hours, use billed so far, disk,
   plan, spend cap) and the Cancel Pro sheet. A cap reached or a failed payment is one Needs you
   item and one notification for the account. The screen for each server state is an exhaustive
-  match in core; hours, money and disk are the server's numbers, only formatted. The app doesn't
-  sign in to Loomfox Cloud yet, so the HTTP adapter is never made and nothing is drawn; a
-  screenshot run shows a fixture with `LOOMFOX_SCREENSHOT_CLOUD=setup|ready|asleep|working|usage|capped|payment|cancelling|kept|gone|none|unreachable`
+  match in core; hours, money and disk are the server's numbers, only formatted. A screenshot
+  run shows a fixture with `LOOMFOX_SCREENSHOT_CLOUD=setup|ready|asleep|working|usage|capped|payment|cancelling|kept|gone|none|unreachable`
   and `LOOMFOX_SCREENSHOT_SETUP=computers|cloud|cloud:cancel` (the row, its page, the sheet).
   Not sent by the server yet, so not shown: when a cancel takes effect (the Cancelling screen),
   the plan's price and period end, the card's last digits, the companies stored on Cloud, and
   the disk used (the provisioned size shows instead). Move to this computer has no route yet and
   says so.
+- **Loomfox Cloud sign-in** (`loomfox_core::cloud_account`, `app/src/cloud_account.rs`,
+  `shell/pages/cloud_sign_in.rs`): Settings › Computers & phones offers Sign in when signed out:
+  an email, then the 6-character code from the email (`POST /v1/auth/email/start`, then
+  `/verify`, which also adds this Mac to the account's devices). The device token lives in the
+  macOS Keychain only (service "Loomfox Cloud", account = the Cloud address), never in a file or
+  a log; tests and screenshot runs keep it in memory. `LOOMFOX_CLOUD_URL` points the app at
+  another Cloud (the default is `https://cloud.loomfox.ai`). Signed in, the Cloud computer is
+  read at launch, every 30 seconds while Computers & phones is open and every minute otherwise,
+  backing off to 5 minutes after errors; a 401 signs this Mac out. Screenshot runs:
+  `LOOMFOX_SCREENSHOT_SETUP=cloud:signin|cloud:code|cloud:wrong` with no Cloud fixture.
 
 ## Publishing the crates
 

@@ -1,9 +1,8 @@
 //! Where the Cloud computer's state comes from: a [`CloudComputerSource`]. Two adapters:
 //!
 //! - [`Fixture`]: made-up computers for tests and screenshot runs (`LOOMFOX_SCREENSHOT_CLOUD`).
-//! - [`Http`]: Loomfox Cloud's API, with the API base and token from Cloud sign-in. The app
-//!   doesn't sign in to Loomfox Cloud yet, so [`source`] never makes one and the row stays
-//!   hidden.
+//! - [`Http`]: Loomfox Cloud's API, with the address and this device's token from Cloud
+//!   sign-in ([`crate::cloud_account`]). Signed out, there is no source and the row stays hidden.
 //!
 //! What a screen shows is decided in [`loomfox_core::cloud_computer`]; nothing here decides it.
 //! All of it blocks, so it runs off the UI thread.
@@ -58,24 +57,22 @@ pub trait CloudComputerSource: Send + Sync {
     fn act(&self, act: &Act) -> Result<Done, SourceError>;
 }
 
-/// The source this run uses, if any: a fixture in a screenshot run that names one, otherwise
-/// Loomfox Cloud once signed in.
-pub fn source() -> Option<Arc<dyn CloudComputerSource>> {
-    if cfg!(feature = "screenshot")
-        && let Some(name) = std::env::var("LOOMFOX_SCREENSHOT_CLOUD").ok().filter(|name| !name.is_empty())
-    {
-        return Fixture::named(&name).map(|fixture| Arc::new(fixture) as Arc<dyn CloudComputerSource>);
+/// The fixture a screenshot run names (`LOOMFOX_SCREENSHOT_CLOUD`), if any.
+pub fn fixture_source() -> Option<Arc<dyn CloudComputerSource>> {
+    if !cfg!(feature = "screenshot") {
+        return None;
     }
-    let (base, token) = signed_in()?;
-    Some(Arc::new(Http { base, token, transport: Curl }))
+    let name = std::env::var("LOOMFOX_SCREENSHOT_CLOUD").ok().filter(|name| !name.is_empty())?;
+    Fixture::named(&name).map(|fixture| Arc::new(fixture) as Arc<dyn CloudComputerSource>)
 }
 
-/// Loomfox Cloud's API base and this device's token. The app has no Cloud sign-in yet.
-fn signed_in() -> Option<(String, String)> {
-    None
+/// Loomfox Cloud at `base`, as the device holding `token`.
+pub fn source_for(base: &str, token: &str) -> Arc<dyn CloudComputerSource> {
+    Arc::new(Http { base: base.to_string(), token: token.to_string(), transport: Curl })
 }
 
-/// Sends one request: the status code and the body.
+/// Sends one request: the status code and the body. An empty `token` sends no sign-in (the
+/// sign-in steps themselves).
 pub trait Transport: Send + Sync {
     fn send(&self, method: &str, url: &str, token: &str, body: Option<&str>) -> Result<(u16, String), String>;
 }
@@ -116,7 +113,7 @@ impl<T: Transport> Http<T> {
 
 /// The error body every refusal has (`{"error":{"code","message"}}`); a body without one is
 /// unreachable, not a refusal.
-fn refusal(status: u16, text: &str) -> SourceError {
+pub fn refusal(status: u16, text: &str) -> SourceError {
     #[derive(serde::Deserialize)]
     struct Body {
         error: Detail,
@@ -182,14 +179,14 @@ impl Transport for Curl {
         command
             .args(["--silent", "--show-error", "--max-time", "15", "--request", method, "--write-out", "\n%{http_code}", "--config", "-"])
             .args(["--header", "Content-Type: application/json", "--user-agent", "loomfox"])
-            .args(body.map(|body| ["--data", body]).into_iter().flatten())
             .args(["--", url])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut child = loomfox_core::platform::spawn_detached(&mut command).map_err(|error| format!("Couldn't run curl: {error}"))?;
+        // The token and the body (an email, a code) go on stdin, never on the command line.
         if let Some(mut stdin) = child.stdin.take() {
-            let _ = writeln!(stdin, "header = \"Authorization: Bearer {}\"", token.replace(['"', '\\', '\n'], ""));
+            let _ = stdin.write_all(curl_config(token, body).as_bytes());
         }
         let output = child.wait_with_output().map_err(|error| format!("Couldn't run curl: {error}"))?;
         if !output.status.success() {
@@ -200,6 +197,20 @@ impl Transport for Curl {
         let (body, code) = text.rsplit_once('\n').ok_or_else(|| t!("cloud.unreachable").into_owned())?;
         Ok((code.trim().parse().map_err(|_| t!("cloud.unreachable").into_owned())?, body.to_string()))
     }
+}
+
+/// curl's config for one request: the sign-in header (when there is a token) and the body,
+/// each a quoted string with `"` and `\` escaped.
+fn curl_config(token: &str, body: Option<&str>) -> String {
+    let quoted = |text: &str| text.replace('\\', "\\\\").replace('"', "\\\"").replace(['\n', '\r'], " ");
+    let mut config = String::new();
+    if !token.is_empty() {
+        config.push_str(&format!("header = \"Authorization: Bearer {}\"\n", quoted(token)));
+    }
+    if let Some(body) = body {
+        config.push_str(&format!("data = \"{}\"\n", quoted(body)));
+    }
+    config
 }
 
 /// Made-up computers, by name. An action changes the fixture the way Cloud would.
@@ -349,12 +360,25 @@ mod tests {
         "monthly_spend_cap_cents":2000,"spend_cap_reached":true}"#;
 
     #[test]
+    fn curl_gets_the_token_and_body_quoted_and_no_header_without_a_token() {
+        assert_eq!(curl_config("", Some(r#"{"email":"a@b.c"}"#)), "data = \"{\\\"email\\\":\\\"a@b.c\\\"}\"\n");
+        assert_eq!(curl_config("lfx_t", None), "header = \"Authorization: Bearer lfx_t\"\n");
+        assert!(!curl_config("", None).contains("Authorization"));
+    }
+
+    #[test]
     fn http_reads_the_computer_and_its_month() {
         let source = http(vec![Ok((200, COMPUTER.into())), Ok((200, USAGE.into()))]);
         let known = source.read().unwrap().unwrap();
         assert_eq!(screen(&known.computer, known.usage.as_ref()), Screen::PausedCap);
         let asked = source.transport.asked.lock().unwrap().clone();
         assert_eq!(asked, ["GET https://cloud.example/v1/cloud/computer ", "GET https://cloud.example/v1/cloud/computer/usage "]);
+    }
+
+    #[test]
+    fn a_taken_back_sign_in_is_a_refusal_the_page_reads_as_signed_out() {
+        let source = http(vec![Ok((401, r#"{"error":{"code":"unauthorized","message":"Sign in again to continue."}}"#.into()))]);
+        assert!(matches!(source.read(), Err(SourceError::Refused { code, .. }) if code == "unauthorized"));
     }
 
     #[test]
