@@ -41,7 +41,7 @@ const NOTE_H: f32 = 18.0;
 /// An org chart card: a 30px face beside four lines: the name, its role, the computer it works
 /// on, and what it is on.
 pub(in crate::shell) const ORG_W: f32 = 172.0;
-pub(in crate::shell) const ORG_H: f32 = 100.0;
+pub(in crate::shell) const ORG_H: f32 = 108.0;
 /// The chart is never drawn smaller than this to fit its card.
 const MIN_SCALE: f32 = 0.5;
 /// The dots behind the chart.
@@ -454,17 +454,21 @@ impl Shell {
                 .when(dim, |this| this.opacity(0.38))
                 .cursor_pointer()
                 .child(
+                    // Top-aligned, so the bottom edge stays clear for the + that hangs over it.
                     div()
                         .size_full()
                         .flex()
-                        .items_center()
+                        .items_start()
+                        .pt(k(12.0))
                         .gap(k(10.0))
                         .when(lifted, |this| this.invisible())
                         .child(org_face(fox, 30.0 * scale))
                         .child(
+                            // Text stops short of the drag handle on the right edge.
                             div()
                                 .flex_1()
                                 .min_w_0()
+                                .pr(k(14.0))
                                 .flex()
                                 .flex_col()
                                 .gap(k(2.0))
@@ -472,8 +476,10 @@ impl Shell {
                                 // a line each, so a long role is not cut to a few letters beside
                                 // the name.
                                 .child(
+                                    // Short of the ⋯ menu over the top right.
                                     div()
                                         .truncate()
+                                        .pr(k(18.0))
                                         .text_size(k(13.5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(hex(0xf6f5f4))
