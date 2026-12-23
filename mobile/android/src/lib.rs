@@ -16,6 +16,7 @@ mod touch;
 mod ui;
 
 mod app;
+mod chats;
 mod jvm;
 mod keep;
 mod link;

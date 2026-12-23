@@ -13,7 +13,7 @@ use crate::icons::{
 };
 use crate::style::{self, BAD, CARD, CARD_EDGE, DIM, FIELD_EDGE, LINE, MUTED, OK, ON_ORANGE, ORANGE, PAGE, RAISED, SOFT, TEXT, color};
 use crate::touch::safe_area;
-use crate::view::{NeedView, Step};
+use crate::view::{self, NeedView, Step};
 use crate::when;
 
 impl Root {
@@ -62,21 +62,7 @@ impl Root {
         let content: AnyElement = if self.computers.iter().all(|computer| computer.net == Net::Opening) {
             div().into_any_element()
         } else if reachable.is_empty() {
-            let name = names(&unreachable);
-            div()
-                .pt(px(120.))
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(px(18.))
-                .child(style::state(
-                    WIFI_OFF,
-                    ORANGE,
-                    format!("Can’t reach {name}"),
-                    format!("Your bots keep working on {name}. To see them here, join the same Wi-Fi as {name}, or turn on Tailscale on both."),
-                ))
-                .child(style::small("try-again", "Try again", true).on_click(cx.listener(|this, _, _, cx| this.refresh(cx))))
-                .into_any_element()
+            offline_state(&names(&unreachable), cx).pt(px(120.)).into_any_element()
         } else if all.is_empty() {
             div()
                 .pt(px(140.))
@@ -240,7 +226,10 @@ impl Root {
             },
             NeedView::Message { from, kind, subject, body, .. } => {
                 let asked = if kind == "question" { format!("{from} asks: {subject}") } else { format!("{from}: {subject}") };
-                card = card.child(ask(&asked)).child(why_line(body).line_clamp(2)).children(on_tag);
+                // The card shows the start of the message as one paragraph: a clamp of text with
+                // line breaks in it cuts each line at the edge instead of ending in an ellipsis.
+                let preview = body.split_whitespace().collect::<Vec<_>>().join(" ");
+                card = card.child(ask(&asked)).child(why_line(&preview).line_clamp(2).text_ellipsis()).children(on_tag);
                 let need_r = need.clone();
                 card = card.child(
                     style::small(SharedString::from(format!("reply-{key}")), "Reply", true)
@@ -393,11 +382,11 @@ impl Root {
                     },
                 };
             },
-            NeedView::Message { from, subject, body: text, choices, company, id, .. } => {
+            NeedView::Message { from, subject, body: text, choices, company, id, channel, thread, .. } => {
                 body = body.child(heading(subject)).child(div().text_size(px(15.5)).line_height(px(22.)).text_color(color(SOFT)).child(text.clone()));
                 if answered.is_none() {
                     for (ix, choice) in choices.iter().enumerate() {
-                        let request = Request::Reply { company: company.clone(), mail: id.clone(), text: choice.clone() };
+                        let request = view::answer_request(company, id, channel, thread, choice.clone());
                         let need_c = need.clone();
                         body = body.child(
                             div()
@@ -432,7 +421,7 @@ impl Root {
                     None => {
                         let text = reply.as_ref().map(|reply| reply.read(cx).text().to_string()).unwrap_or_default();
                         let ready = !text.trim().is_empty() && !busy;
-                        let (company, id, need_s, reply_s) = (company.clone(), id.clone(), need.clone(), reply.clone());
+                        let (company, id, channel, thread, need_s, reply_s) = (company.clone(), id.clone(), channel.clone(), thread.clone(), need.clone(), reply.clone());
                         let send = cx.listener(move |this, _, window, cx| {
                             let Some(input) = reply_s.as_ref() else { return };
                             let text = input.read(cx).text().trim().to_string();
@@ -440,7 +429,7 @@ impl Root {
                                 return;
                             }
                             input.update(cx, |input, cx| input.set_text("", window, cx));
-                            this.answer(computer, need_s.clone(), Request::Reply { company: company.clone(), mail: id.clone(), text }, "answered", cx);
+                            this.answer(computer, need_s.clone(), view::answer_request(&company, &id, &channel, &thread, text), "answered", cx);
                         });
                         vec![
                             div()
@@ -514,6 +503,22 @@ impl Root {
             .child(div().id("need-body").flex_1().min_h_0().overflow_y_scroll().child(body))
             .child(style::bottom_bar(bottom, bar).border_t_1().border_color(color(LINE)))
     }
+}
+
+/// What shows while no computer can be reached (v1-offline-tailscale), with Try again.
+pub fn offline_state(name: &str, cx: &mut Context<Root>) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(18.))
+        .child(style::state(
+            WIFI_OFF,
+            ORANGE,
+            format!("Can’t reach {name}"),
+            format!("Your bots keep working on {name}. To see them here, join the same Wi-Fi as {name}, or turn on Tailscale on both."),
+        ))
+        .child(style::small("try-again", "Try again", true).on_click(cx.listener(|this, _, _, cx| this.refresh(cx))))
 }
 
 /// "MacBook Pro", "MacBook Pro and Studio Mac", "MacBook Pro, Studio Mac and Office PC".

@@ -10,6 +10,9 @@ use std::time::{Duration, Instant};
 use gpui::{App, AppContext, Context, Entity, FocusHandle, KeyDownEvent, Render, Subscription, Task, WeakEntity, Window, div, prelude::*};
 use loomfox_link::proto::Request;
 
+use crate::android::navigation_bar::{NavigationBar, NavigationItem};
+use crate::chats::{ChatList, Picked, Thread};
+use crate::icons::{INBOX, MESSAGE_CIRCLE};
 use crate::keep;
 use crate::link::{Mac, Problem};
 use crate::pair::{Done, Pairing};
@@ -29,6 +32,13 @@ const SIGNED_OUT_AFTER: u32 = 3;
 const SIGNED_OUT_FOR: Duration = Duration::from_secs(120);
 /// How long a card stays put before Approve on it counts.
 const SETTLE: Duration = Duration::from_millis(500);
+
+/// The tabs along the bottom.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tab {
+    Needs,
+    Chats,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Net {
@@ -83,7 +93,17 @@ pub struct Root {
     pub errors: HashMap<String, String>,
     /// Where each card in the list sits and since when.
     pub shown: HashMap<String, (usize, Instant)>,
-    _subscriptions: Vec<Subscription>,
+    pub tab: Tab,
+    /// The company Chats shows.
+    pub company: Option<Picked>,
+    pub chats: ChatList,
+    pub thread: Option<Thread>,
+    /// The company sheet is open.
+    pub switching: bool,
+    pub search: Entity<TextInput>,
+    /// When each conversation was last opened (Unix seconds), for its unread count.
+    pub seen: HashMap<String, u64>,
+    pub _subscriptions: Vec<Subscription>,
     _poll: Task<()>,
 }
 
@@ -106,6 +126,13 @@ impl Root {
                 this.refresh(cx);
             }
         });
+        let search = cx.new(|cx| TextInput::new(cx).placeholder("Search").bare().font_size(gpui::px(16.)));
+        let searching = cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
+            if let InputEvent::Change(_) = event {
+                cx.notify();
+            }
+        });
+        let seen = jvm::keep_read("seen").and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
         let mut root = Self {
             focus,
             pairing: None,
@@ -114,7 +141,14 @@ impl Root {
             busy: Vec::new(),
             errors: HashMap::new(),
             shown: HashMap::new(),
-            _subscriptions: vec![activation],
+            tab: Tab::Needs,
+            company: jvm::keep_read("company").and_then(|text| serde_json::from_str(&text).ok()),
+            chats: ChatList::default(),
+            thread: None,
+            switching: false,
+            search,
+            seen,
+            _subscriptions: vec![activation, searching],
             _poll: poll,
         };
         root.start(cx);
@@ -194,12 +228,16 @@ impl Root {
             })
             .detach();
         }
+        if self.tab == Tab::Chats {
+            self.refresh_chats(cx);
+        }
     }
 
     fn heard(&mut self, key: &str, companies: Option<Result<Vec<CompanyView>, Problem>>, needs: Result<Vec<NeedView>, Problem>, cx: &mut Context<Self>) {
         let Some(ix) = self.computers.iter().position(|computer| computer.mac.computer.key == key) else { return };
         let computer = &mut self.computers[ix];
         computer.asking = false;
+        let listed = matches!(companies, Some(Ok(_)));
         if let Some(Ok(companies)) = companies {
             computer.companies = companies;
         }
@@ -224,6 +262,12 @@ impl Root {
                 computer.net = Net::Connected;
             },
         }
+        if listed && self.company.is_none() {
+            self.keep_company();
+            if self.tab == Tab::Chats {
+                self.refresh_chats(cx);
+            }
+        }
         cx.notify();
     }
 
@@ -244,6 +288,10 @@ impl Root {
             && opened.computer > ix
         {
             opened.computer -= 1;
+        }
+        if self.company.as_ref().is_some_and(|picked| picked.computer == computer.mac.computer.key) {
+            self.company = None;
+            self.keep_company();
         }
         if self.computers.is_empty() {
             // With no computer left the phone's key pair has no use: it goes, and pairing
@@ -341,11 +389,32 @@ impl Root {
     /// Back: from an opened need to the list. False when there is nowhere to go back to, so
     /// Android takes Back (and leaves the app).
     pub fn back(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.opened.take().is_some() {
+        let went = if self.switching {
+            self.switching = false;
+            true
+        } else {
+            self.opened.take().is_some() || self.thread.take().is_some()
+        };
+        // Needs you is where the app starts, so Back from another tab goes there before it
+        // leaves the app.
+        let went = went || (self.pairing.is_none() && self.tab != Tab::Needs && {
+            self.tab = Tab::Needs;
+            true
+        });
+        if went {
             cx.notify();
-            return true;
         }
-        false
+        went
+    }
+
+    pub fn show_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        if self.tab != tab {
+            self.tab = tab;
+            if tab == Tab::Chats {
+                self.refresh_chats(cx);
+            }
+            cx.notify();
+        }
     }
 
     pub fn weak(cx: &Context<Self>) -> WeakEntity<Self> {
@@ -369,12 +438,43 @@ impl Render for Root {
         if window.focused(cx).is_none() {
             window.focus(&self.focus, cx);
         }
-        let body = match &self.pairing {
-            Some(pairing) => pairing.clone().into_any_element(),
-            None => match self.opened.is_some() {
-                true => self.need_page(window, cx).into_any_element(),
-                false => self.needs_page(window, cx).into_any_element(),
-            },
+        let body = if let Some(pairing) = &self.pairing {
+            pairing.clone().into_any_element()
+        } else if self.opened.is_some() {
+            self.need_page(window, cx).into_any_element()
+        } else if self.thread.is_some() {
+            self.thread_page(window, cx).into_any_element()
+        } else {
+            let page = match self.tab {
+                Tab::Needs => self.needs_page(window, cx).into_any_element(),
+                Tab::Chats => self.chats_page(window, cx).into_any_element(),
+            };
+            let waiting = self.all_needs().len();
+            let mut needs_tab = NavigationItem::new(INBOX, INBOX, "Needs you");
+            if waiting > 0 {
+                needs_tab = needs_tab.badge(waiting.to_string());
+            }
+            let root = Root::weak(cx);
+            let tabs = NavigationBar::new("tabs")
+                .item(needs_tab)
+                .item(NavigationItem::new(MESSAGE_CIRCLE, MESSAGE_CIRCLE, "Chats"))
+                .selected(match self.tab {
+                    Tab::Needs => 0,
+                    Tab::Chats => 1,
+                })
+                .on_select(move |ix, _, cx| {
+                    let tab = if *ix == 0 { Tab::Needs } else { Tab::Chats };
+                    update_root(&root, cx, |root, cx| root.show_tab(tab, cx));
+                });
+            div()
+                .size_full()
+                .relative()
+                .flex()
+                .flex_col()
+                .child(div().flex_1().min_h_0().child(page))
+                .child(tabs)
+                .child(self.company_sheet(cx))
+                .into_any_element()
         };
         div()
             .id("root")
@@ -383,8 +483,16 @@ impl Render for Root {
             .bg(color(PAGE))
             .text_color(color(TEXT))
             .font_family("Inter")
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" && this.back(cx) {
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key != "escape" {
+                    return;
+                }
+                // Back first puts away the keyboard of a field being typed in, as Android does.
+                if !this.focus.is_focused(window) {
+                    window.focus(&this.focus, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                } else if this.back(cx) {
                     cx.stop_propagation();
                 }
             }))

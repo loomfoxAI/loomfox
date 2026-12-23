@@ -91,6 +91,11 @@ pub enum NeedView {
         agent: String,
         #[serde(default)]
         choices: Vec<String>,
+        /// A bot calling you in a channel (revision 2): the channel, and the thread to answer in.
+        #[serde(default)]
+        channel: Option<String>,
+        #[serde(default)]
+        thread: Option<String>,
     },
     OnMac {
         company: String,
@@ -167,7 +172,98 @@ pub struct Sent {
     pub line: String,
 }
 
+/// How an answer to a bot's message goes back: a call in a channel is answered in its thread
+/// there, as in the channel itself; anything else is a reply to the mail.
+pub fn answer_request(company: &str, mail: &str, channel: &Option<String>, thread: &Option<String>, text: String) -> loomfox_link::proto::Request {
+    use loomfox_link::proto::Request;
+    match channel {
+        Some(channel) => Request::Post { company: company.to_string(), channel: channel.clone(), text, thread: thread.clone() },
+        None => Request::Reply { company: company.to_string(), mail: mail.to_string(), text },
+    }
+}
+
 /// The bridge's words after a reply was sent, when the answer carries them.
 pub fn sent_line(value: &Value) -> Option<String> {
     serde_json::from_value::<Sent>(value.clone()).ok().map(|sent| sent.line).filter(|line| !line.is_empty())
+}
+
+/// A list the computer sent, read item by item like `needs`.
+pub fn list<T: serde::de::DeserializeOwned>(value: Value) -> Vec<T> {
+    match value {
+        Value::Array(items) => items.into_iter().filter_map(|item| serde_json::from_value(item).ok()).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// A channel. Revision 2 adds who is in it, who answers a post that @-mentions nobody (worked
+/// out on the computer: the phone never guesses it), its newest post and when others posted.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct ChannelView {
+    pub name: String,
+    #[serde(default)]
+    pub purpose: String,
+    #[serde(default)]
+    pub task: Option<TaskRef>,
+    #[serde(default)]
+    pub members: Vec<String>,
+    #[serde(default)]
+    pub answers: Vec<String>,
+    #[serde(default)]
+    pub called_only: bool,
+    #[serde(default)]
+    pub last: Option<PostView>,
+    #[serde(default)]
+    pub arrivals: Vec<u64>,
+}
+
+/// A channel post. `by` is `you` for yours; `called` (revision 2) is who a post of yours went to.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct PostView {
+    pub id: String,
+    pub at: String,
+    pub by: String,
+    pub by_name: String,
+    pub text: String,
+    #[serde(default)]
+    pub thread: Option<String>,
+    #[serde(default)]
+    pub called: Vec<String>,
+}
+
+/// A post of yours, written: who it called, by name.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Posted {
+    pub post: PostView,
+    pub called: Vec<String>,
+    #[serde(default)]
+    pub failed: Vec<String>,
+}
+
+/// A bot you can DM. Revision 2 adds its agent, your DM's newest turn, what it works on now and
+/// when it answered you.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct BotView {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub paused: bool,
+    #[serde(default)]
+    pub agent: String,
+    #[serde(default)]
+    pub last: Option<TurnView>,
+    #[serde(default)]
+    pub working: Option<String>,
+    #[serde(default)]
+    pub arrivals: Vec<u64>,
+}
+
+/// One turn of a DM. `by` is `you` for yours.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct TurnView {
+    pub at: String,
+    pub by: String,
+    pub by_name: String,
+    pub text: String,
 }
